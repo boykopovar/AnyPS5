@@ -40,6 +40,7 @@
 #include "Optimization/include/Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
+#include "ShaderDiskCache.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
@@ -1523,6 +1524,9 @@ std::uint32_t CachedFragmentOutputs(const Context& context, std::span<const Comp
             Require(location < 32, "fragment output location exceeds the output mask");
             outputs |= 1u << location;
         }
+        for (const auto& shader : shaders) {
+            if (shader.program != nullptr) ShaderRecompiler::ShaderDiskCache::ReleaseRead(shader.program->spirv);
+        }
     } catch (const std::exception& error) {
         if (keyed) {
             std::lock_guard lock(validationMutex());
@@ -1656,8 +1660,8 @@ std::array<std::uint32_t, 4> MeshIndexBufferDescriptor(const Pm4::DrawParameters
 }
 
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t indexCount) {
-    const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 ? 2u : 3u;
-    const auto step = mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
+    const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 || mesh.inputPrimitive == 3 ? 2u : 3u;
+    const auto step = mesh.inputPrimitive == 3 || mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
     Require(mesh.primitivesPerGroup != 0, "mesh pipeline groups no primitive (zero primitives per group)");
     const auto maxGroups = context.meshLimits.maxMeshWorkGroupCount[0];
     const auto layerStride = std::min(maxGroups, ShaderRecompiler::MeshLayerStrideLimit);
@@ -1773,16 +1777,16 @@ std::atomic<std::uint64_t> IndirectRecordChecks{0};
 
 std::uint64_t IndirectRecordCheckCountForTest() { return IndirectRecordChecks.load(std::memory_order_relaxed); }
 
-bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
-    if (bytes == 0) return false;
+bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     IndirectRecordChecks.fetch_add(1, std::memory_order_relaxed);
-    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
-    if (Recorder::SnapshotWriteOverlaps(address, bytes) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
+    const auto anyRange = [ranges](const auto& matches) { return std::ranges::any_of(ranges, [&](const auto& range) { return matches(range.first, static_cast<std::size_t>(range.second - range.first)); }); };
+    if (anyRange(Recorder::SnapshotWriteOverlaps) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (LeaseWritesPending()) return true;
-    if (context.recorder != nullptr && (!context.recorder->PendingWriteSettled(address, bytes) || context.recorder->PendingLabelIn(address, bytes) || context.recorder->QueuedStoreOverlaps(address, bytes))) return true;
-    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+    const auto recorded = [&](std::uint64_t address, std::size_t bytes) { return !context.recorder->PendingWriteSettled(address, bytes) || context.recorder->PendingLabelIn(address, bytes) || context.recorder->QueuedStoreOverlaps(address, bytes); };
+    if (context.recorder != nullptr && anyRange(recorded)) return true;
+    const auto overlaps = [&](const auto& writer) { return anyRange([&](std::uint64_t address, std::size_t bytes) { return writer->CopiedWritesOverlap(address, bytes); }); };
     if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
     const auto drawWriters = DrawCopiedWriters();
     return std::any_of(drawWriters->begin(), drawWriters->end(), overlaps);
@@ -2386,7 +2390,7 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
         APS5_LOG_CHARS_OUT_DEBUG("Mesh path");
         Require(context.meshShader, "device does not support mesh shaders");
         const auto& mesh = *state.stages.mesh;
-        const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 ? 2u : 3u;
+        const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 || mesh.inputPrimitive == 3 ? 2u : 3u;
         Require(mesh.primitivesPerGroup != 0, "mesh pipeline groups no primitive (zero primitives per group)");
         Require(((state.stages.registerValue >> 19u) & 3u) == 0 || !draw.indexed, "indexed fast-launch draws are unsupported");
         if (args == nullptr && draw.indexCount < inputSize) {
@@ -2394,7 +2398,7 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
             return plan;
         }
         if (args == nullptr) {
-            const auto step = mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
+            const auto step = mesh.inputPrimitive == 3 || mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
             const auto primitives = (draw.indexCount - inputSize) / step + 1u;
             const auto groups = (primitives - 1u) / mesh.primitivesPerGroup + 1u;
             const auto grid = MeshGridFor(context, groups, draw.instanceCount);
@@ -2861,7 +2865,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const bool listTopology = state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         const bool skipRestart = state.primitiveRestart && (!listTopology || context.primitiveListRestart || state.stages.mesh);
         const auto use = draw.indexSize == 2 ? (skipRestart ? Recorder::SnapshotUse::Index16Restart : Recorder::SnapshotUse::Index16) : (skipRestart ? Recorder::SnapshotUse::Index32Restart : Recorder::SnapshotUse::Index32);
-        const bool restartTable = skipRestart && state.stages.mesh && (state.stages.mesh->inputPrimitive == 5 || state.stages.mesh->inputPrimitive == 6);
+        const bool restartTable = skipRestart && state.stages.mesh && (state.stages.mesh->inputPrimitive == 3 || state.stages.mesh->inputPrimitive == 5 || state.stages.mesh->inputPrimitive == 6);
         const auto* behindWriter = needsResolvedVertexIndex || strideZeroIndexSensitive ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
         if (behindWriter == nullptr && !waitForIndices(static_cast<std::size_t>(indexBytes))) {
             inputs.result = DrawResult::RecorderLost;
@@ -3519,6 +3523,19 @@ void recordDrawCommands(const Context& context, VkCommandBuffer commands, const 
     notes.guestWork = true;
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> IndirectRecordViews(const Pm4::DrawParameters::IndirectDraw& args) {
+    auto views = GuestViewsOf(args.arguments, static_cast<std::size_t>(args.RangeBytes()));
+    if (args.countIndirect) {
+        const auto count = GuestViewsOf(args.countAddress, sizeof(std::uint32_t));
+        views.insert(views.end(), count.begin(), count.end());
+    }
+    return views;
+}
+
+bool RecordViewsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> views, std::uint64_t begin, std::uint64_t end) {
+    return std::ranges::any_of(views, [&](const auto& view) { return begin < view.second && view.first < end; });
+}
+
 struct IndirectArgumentsPlan {
     bool snapshot = false;
     bool rewritten = false;
@@ -3531,7 +3548,8 @@ IndirectArgumentsPlan PlanIndirectArguments(Recorder* recorder, const IndirectRe
     const bool rewritten = args->vertexRule == Rule::Constant || args->instanceRule == Rule::Constant;
     const auto bytes = static_cast<std::size_t>(args->RangeBytes());
     const auto* source = reinterpret_cast<const std::byte*>(args->arguments);
-    const bool snapshot = !args->countIndirect && bytes != 0 && !Recorder::SnapshotWriteOverlaps(args->arguments, bytes) && (recorder == nullptr || recorder->PendingLeaseSerial(args->arguments, bytes) == 0) && GuestMemory::Accessible(source, bytes, false);
+    const auto writtenByRecordedWork = [&] { return std::ranges::any_of(GuestViewsOf(args->arguments, bytes), [](const auto& view) { return Recorder::SnapshotWriteOverlaps(view.first, static_cast<std::size_t>(view.second - view.first)); }); };
+    const bool snapshot = !args->countIndirect && bytes != 0 && !writtenByRecordedWork() && (recorder == nullptr || recorder->PendingLeaseSerial(args->arguments, bytes) == 0) && GuestMemory::Accessible(source, bytes, false);
     return {snapshot, rewritten};
 }
 
@@ -3600,6 +3618,8 @@ void recordCaptureReuseBarrier(const Context& context, VkCommandBuffer commands)
 }
 
 std::shared_ptr<Buffer> meshArgumentBuffer(const Context& context, std::span<const std::uint32_t> restartTable) {
+    static constexpr std::array<std::uint32_t, 1> NoRestart{0u};
+    if (restartTable.empty() && context.speculatesPointerLoads) restartTable = NoRestart;
     const auto tableBytes = restartTable.empty() ? 0u : sizeof(std::uint32_t) * (restartTable.size() + 1u);
     auto arguments = std::make_shared<Buffer>(context, ShaderRecompiler::MeshArgumentBytes + tableBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     if (!restartTable.empty()) {
@@ -3610,6 +3630,10 @@ std::shared_ptr<Buffer> meshArgumentBuffer(const Context& context, std::span<con
         std::memcpy(bytes + sizeof(length), restartTable.data(), restartTable.size_bytes());
     }
     return arguments;
+}
+
+bool directDrawNeedsMeshArguments(const Context& context, const State& state, std::span<const std::uint32_t> restartTable) {
+    return !restartTable.empty() || (state.stages.mesh.has_value() && context.speculatesPointerLoads);
 }
 
 std::shared_ptr<Buffer> directMeshArguments(const Context& context, const Pm4::DrawParameters& draw, std::span<const std::uint32_t> restartTable) {
@@ -4100,6 +4124,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     auto& resources = *record.resources;
     const auto* args = record.indirect != nullptr ? record.indirect->args : nullptr;
     const bool gpuIndirect = args != nullptr && record.indirect->path == IndirectDrawPath::Gpu;
+    const auto recordViews = gpuIndirect ? IndirectRecordViews(*args) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     using CommandClass = Recorder::CommandClass;
     const auto countBarrier = [&](std::uint32_t count) { Recorder::CountBarriers(CommandClass::Draw, count); };
     // The pass is named by its attachment views (stable while the kept targets live, so unique
@@ -4124,8 +4149,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         const auto bytes = static_cast<std::size_t>(end - begin);
         if (resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes)) return true;
         if (std::ranges::any_of(bindlessReads, [&](const auto& range) { return range.first < end && begin < range.first + range.second; })) return true;
-        if (!gpuIndirect) return false;
-        return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
+        return RecordViewsOverlap(recordViews, begin, end);
     };
     if (recorder->HasQueuedKeyStores() && (resources.HoldsLease() || recorder->AnyQueuedKeyStore(touches))) {
         recorder->FlushKeyStores();
@@ -4136,6 +4160,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->FlushStores();
         outcome.storesFlushed = true;
     }
+    if (ResidentOwedAny()) {
+        const auto reaches = [&](std::uint64_t begin, std::uint64_t end) { return touches(begin, end) || std::any_of(inputs.inPlaceReads.begin(), inputs.inPlaceReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }); };
+        if (LandResidentOwedTouching(*recorder, reaches, resources.HoldsLease() || resources.UsesAddressTable(), {}, ResidentOwed::Landing::Draw)) outcome.storesFlushed = true;
+    }
     const bool capture = CaptureInputsEnabled();
     const bool meshIndirect = state.stages.mesh && args != nullptr;
     const bool captured = state.stages.mesh && state.tessellationCapture != nullptr;
@@ -4145,10 +4173,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     passReads.clear();
     if (!addressBased) resources.DeviceReads(passReads);
     const auto deviceReads = passReads.size();
-    if (gpuIndirect) {
-        passReads.emplace_back(args->arguments, args->arguments + args->RangeBytes());
-        if (args->countIndirect) passReads.emplace_back(args->countAddress, args->countAddress + 4);
-    }
+    passReads.insert(passReads.end(), recordViews.begin(), recordViews.end());
     passReads.insert(passReads.end(), inputs.inPlaceReads.begin(), inputs.inPlaceReads.end());
     for (const auto& entry : record.moved) {
         if (entry.inPlace == VK_NULL_HANDLE) continue;
@@ -4264,7 +4289,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     VkBuffer argumentBuffer = VK_NULL_HANDLE;
     VkDeviceSize argumentOffset = 0;
     bool rewritten = false;
-    if (!meshIndirect && !inputs.restartTable.empty()) meshArguments = directMeshArguments(context, draw, inputs.restartTable);
+    if (!meshIndirect && directDrawNeedsMeshArguments(context, state, inputs.restartTable)) meshArguments = directMeshArguments(context, draw, inputs.restartTable);
     std::shared_ptr<void> savedDepth;
     static const bool timeEachDraw = std::getenv("APS5_PROFILE_GPU_DRAWS") != nullptr;
     auto eachDrawTiming = Recorder::NoTiming;
@@ -5796,20 +5821,25 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     } else if (args != nullptr) {
         static const bool gpuIndirectDraws = std::getenv("APS5_NO_GPU_INDIRECT_DRAW") == nullptr;
         const auto decide = [&](std::uint64_t address, std::size_t bytes, const HostImport*& import) {
-            if (StorageTexture::FlushPending(address, bytes, nullptr, "indirect draw arguments")) {
+            const auto views = GuestViewsOf(address, bytes);
+            const auto anyView = [&](const auto& matches) { return std::ranges::any_of(views, [&](const auto& view) { return matches(view.first, static_cast<std::size_t>(view.second - view.first)); }); };
+            bool stored = false;
+            for (const auto& [begin, end] : views) stored |= StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "indirect draw arguments");
+            if (stored) {
                 if (recorder != nullptr) {
                     Recorder::CountSync(2);
                     recorder->Sync();
                 }
                 return IndirectDrawPath::PendingImage;
             }
-            if (recorder != nullptr && recorder->PendingLabelIn(address, bytes)) return IndirectDrawPath::PendingLabelOrCopy;
-            const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+            if (recorder != nullptr && anyView([&](std::uint64_t at, std::size_t length) { return recorder->PendingLabelIn(at, length); })) return IndirectDrawPath::PendingLabelOrCopy;
+            const auto overlaps = [&](const auto& writer) { return anyView([&](std::uint64_t at, std::size_t length) { return writer->CopiedWritesOverlap(at, length); }); };
             if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
             if (std::any_of(DrawCopiedWriters()->begin(), DrawCopiedWriters()->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
             if ((import = HostImportFor(context, address, bytes)) == nullptr) return IndirectDrawPath::NotImported;
             static const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
-            if (settledReads && recorder != nullptr && !LeaseWritesPending() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !recorder->QueuedStoreOverlaps(address, bytes) && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
+            const auto written = [&](std::uint64_t at, std::size_t length) { return Recorder::SnapshotWriteOverlaps(at, length) || recorder->QueuedStoreOverlaps(at, length) || !recorder->PendingWriteSettled(at, length); };
+            if (settledReads && recorder != nullptr && !LeaseWritesPending() && !anyView(written)) return IndirectDrawPath::Settled;
             return IndirectDrawPath::Gpu;
         };
         const auto rangeBytes = args->RangeBytes();
@@ -5836,6 +5866,8 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             // resolve did for every indirect dispatch before its GPU path.
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             FinishLeaseWrites();
+            FlushGpuWritesAtEveryView(args->arguments, static_cast<std::size_t>(rangeBytes));
+            if (args->countIndirect) FlushGpuWritesAtEveryView(args->countAddress, sizeof(std::uint32_t));
             const auto count = std::min(args->countIndirect ? Pm4::ReadDrawCount(*args) : args->count, args->count);
             records.reserve(count);
             for (std::uint32_t record = 0; record < count; ++record) records.push_back(Pm4::ReadDrawArguments(*args, record));
@@ -6205,11 +6237,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     const bool heap = BindlessHeapStages(shaders) != 0u;
     std::shared_ptr<void> heldRing;
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
+    const auto recordViews = gpuIndirect ? IndirectRecordViews(*args) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (resources->WritesOverlap(begin, bytes) || resources->ReadsOverlap(begin, bytes)) return true;
-        if (!gpuIndirect) return false;
-        return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
+        return resources->WritesOverlap(begin, bytes) || resources->ReadsOverlap(begin, bytes) || RecordViewsOverlap(recordViews, begin, end);
     };
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return touches(begin, end) || std::any_of(inputs.inPlaceReads.begin(), inputs.inPlaceReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }); }, resources->HoldsLease() || resources->UsesAddressTable() || resources->HasCopiedWrites()));
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
@@ -6239,6 +6270,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded && recorder->HasQueuedKeyStores() && (resources->HoldsLease() || recorder->AnyQueuedKeyStore(touches))) recorder->FlushKeyStores();
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
+    if (recorded && ResidentOwedAny()) {
+        const auto reaches = [&](std::uint64_t begin, std::uint64_t end) { return touches(begin, end) || std::any_of(inputs.inPlaceReads.begin(), inputs.inPlaceReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }); };
+        static_cast<void>(LandResidentOwedTouching(*recorder, reaches, resources->HoldsLease() || resources->UsesAddressTable(), {}, ResidentOwed::Landing::Draw));
+    }
     const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
     if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
     std::optional<CommandState> batchRecording;
@@ -6303,7 +6338,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     } else if (state.stages.mesh && args != nullptr) {
         meshArguments = recordMeshArguments(context, commands, recorder, recorded, state, draw, indirect, countBarrier, inputs.restartTable);
         argumentBuffer = meshArguments->Handle();
-    } else if (!inputs.restartTable.empty()) {
+    } else if (directDrawNeedsMeshArguments(context, state, inputs.restartTable)) {
         meshArguments = directMeshArguments(context, draw, inputs.restartTable);
     } else if (gpuIndirect) {
         rewritten = recordIndirectArguments(context, commands, recorder, recorded, indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);

@@ -305,10 +305,6 @@ int main() {
             std::puts("skipped, the device has no VK_EXT_mesh_shader");
             return VulkanTestSkipped;
         }
-        if (device->DeviceName().starts_with("llvmpipe")) {
-            std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
-            return VulkanTestSkipped;
-        }
         for (std::size_t i = 0; i < Corners.size(); ++i) {
             const auto& corner = Corners[i];
             Vertices[i] = {{corner.x * corner.w, corner.y * corner.w, 0.5f * corner.w, corner.w}, {VertexValues[i], 0.0f, 0.0f, 1.0f}};

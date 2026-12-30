@@ -428,6 +428,7 @@ struct Sock {
     std::uint64_t connectAttempt = 0;
 #endif
     bool aborted = false;
+    std::uint32_t aborts = 0;
     bool unboundReceiveStopped = false;
     bool oobInline = false;
     int reported_error = 0;
@@ -1072,7 +1073,16 @@ int connect_within(NativeSocket native, const sockaddr* address, NativeLength le
 #endif
 
 #ifdef _WIN32
-int wait_for_connect(NativeSocket native, int microseconds) {
+constexpr int CONNECT_ENDED = -2;
+
+bool socket_ended(int s, const Sock& socket) {
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    return current == g_socks.end() || current->second.native != socket.native || current->second.aborts != socket.aborts;
+}
+
+int wait_for_connect(int s, const Sock& socket, int microseconds) {
+    const NativeSocket native = socket.native->value;
     constexpr std::int64_t slice = 10000;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
     for (;;) {
@@ -1087,6 +1097,7 @@ int wait_for_connect(NativeSocket native, int microseconds) {
         const timeval limit{0, static_cast<long>(wait)};
         const int ready = ::select(0, nullptr, &writable, &failed, &limit);
         if (ready != 0 || wait == 0) return ready;
+        if (socket_ended(s, socket)) return CONNECT_ENDED;
         KernelReapRaisedDeliveries_nid_no_patch();
     }
 }
@@ -1887,6 +1898,7 @@ int APS5_VABI sceNetSocketAbort(int s, int flags) {
         auto it = g_socks.find(s);
         if (it == g_socks.end()) return fail(NET_EBADF);
         it->second.aborted = true;
+        ++it->second.aborts;
         native = it->second.native;
     }
 #ifdef _WIN32
@@ -2045,6 +2057,13 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
             result = ::accept(listener.native->value,
                 addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
         } while (result == INVALID_NATIVE_SOCKET && host_timeout_ended_accept(*listener.native));
+#ifdef _WIN32
+        if (result == INVALID_NATIVE_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !listener.native->nonblock) {
+            const bool ended = socket_ended(s, listener);
+            WSASetLastError(ended ? WSAECONNABORTED : WSAEWOULDBLOCK);
+            if (ended) return result;
+        }
+#endif
         if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
 #ifdef _WIN32
         readShut = WSAGetLastError() == WSAEWOULDBLOCK;
@@ -2439,7 +2458,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     WSASetLastError(connectError);
     if (connectError == WSAEWOULDBLOCK) {
         if (socket.native->nonblock) return fail(NET_EINPROGRESS);
-        const int ready = wait_for_connect(socket.native->value, connectTimeout);
+        const int ready = wait_for_connect(s, socket, connectTimeout);
+        if (ready == CONNECT_ENDED) return fail(NET_ECONNABORTED);
         if (ready < 0) return fail(native_error());
         if (ready == 0) {
             socket.native->connectExpired = true;

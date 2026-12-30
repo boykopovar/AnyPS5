@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -582,6 +583,7 @@ int main() {
             Require(sameOverlays(cachedFirst, cachedSecond) && sameOverlays(cachedFirst, uncached), "BDA shadow overlay cache: cached fast path diverged from uncached overlays");
 
             if (AddressSpaceCounters().enabled) {
+                static_cast<void>(AgcDriver::DriverDetail::Driver::Get());
                 using Range = ShaderRecompiler::BdaAbi::Range;
                 struct Table {
                     std::uint64_t serial = 0;
