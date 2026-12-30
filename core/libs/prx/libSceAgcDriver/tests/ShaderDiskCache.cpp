@@ -2881,7 +2881,13 @@ void verifyBindingPlanSelection() {
     require(ldsRejected, "an LDS-target load accepted a type-2 buffer descriptor");
     snapshot.buffers[1].dwords[0] &= ~3u;
     snapshot.buffers[1].dwords[3] = 0xf1014facu;
-    static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
+    ldsRejected = false;
+    try { static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot)); }
+    catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).find("buffer descriptor uses an unsupported type") != std::string_view::npos, "an LDS-target load through a type-3 V# failed for another reason");
+        ldsRejected = true;
+    }
+    require(ldsRejected, "an LDS-target load accepted a type-3 buffer descriptor");
     info.buffers[1].lds = false;
     snapshot.buffers[1].dwords[3] = 0x31014facu;
 }

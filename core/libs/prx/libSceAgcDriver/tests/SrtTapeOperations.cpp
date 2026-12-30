@@ -47,7 +47,7 @@ const std::vector<std::uint32_t> LeavesWhenIndexReachesCount{
     0xbf8c3f70u,
     0xe0700000u, 0x80060100u,
     0xbf810000u};
-constexpr const char* InvalidBuffer = "indexed shader buffer addressing is not implemented for this descriptor";
+constexpr const char* InvalidBuffer = "buffer descriptor uses an unsupported type";
 
 void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -183,7 +183,7 @@ std::string BuildError(std::uint32_t index) {
     static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     std::array<std::uint32_t, 4> output{};
     const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
-    alignas(16) std::array<std::uint32_t, 36> srt{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+    alignas(16) std::array<std::uint32_t, 36> srt{0xffffffffu, 0xffffffffu, 0xffffffffu, 0x7fffffffu};
     srt[OutputDword] = static_cast<std::uint32_t>(outputAddress);
     srt[OutputDword + 1u] = static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu);
     srt[OutputDword + 2u] = static_cast<std::uint32_t>(sizeof(output));
