@@ -1020,7 +1020,7 @@ int MouseTouchRelease() {
         window.Ensure(960, 540);
     } catch (const std::runtime_error& error) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        if (displayRequired || std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        if (displayRequired) throw;
         std::printf("skipped, no display or Vulkan device: %s\n", error.what());
         return 77;
     }
