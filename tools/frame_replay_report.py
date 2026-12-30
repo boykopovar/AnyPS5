@@ -551,11 +551,12 @@ def _comparison_delta(before, after):
         return change, None
 
 
-def _comparison_metric_cell(metric):
+def _comparison_metric_cell(metric, healthy_trials):
     if metric["median"] is None:
         return "unavailable"
     median, low, high = (str(metric[key]).removesuffix(".0") for key in ("median", "min", "max"))
-    return f"{median} [{low}, {high}]"
+    sample = f" (n={metric['n']})" if metric["n"] < healthy_trials else ""
+    return f"{median} [{low}, {high}]{sample}"
 
 
 def _comparison_percent_cell(value):
@@ -679,7 +680,7 @@ def replay_comparison_report(report, markdown=False):
              "| Arm | Completed healthy / attempted trials | Replay seconds median [min, max] | Replay throughput median [min, max] | Ready-frame p50 ms median [min, max] | Warm ms per frame median [min, max] | Warm GPU ms per frame median [min, max] |",
              "| --- | --- | --- | --- | --- | --- | --- |"]
     for arm, observation in observations.items():
-        cells = [_comparison_metric_cell(metric) for metric in observation["metrics"].values()]
+        cells = [_comparison_metric_cell(metric, observation["healthy_trials"]) for metric in observation["metrics"].values()]
         lines.append(f"| {arm} | {observation['healthy_trials']} / {observation['attempted_trials']} | " + " | ".join(cells) + " |")
     lines.extend(["", "| Run | Arm | Phase | Exit | Evidence issues |", "| --- | --- | --- | --- | --- |"])
     for index, row in enumerate(result["runs"], 1):

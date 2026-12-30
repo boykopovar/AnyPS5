@@ -233,6 +233,15 @@ class ReplayComparisonReportTests(unittest.TestCase):
         self.assertIn("| -99.975% |", text)
         self.assertIn("| ≈-100% |", text)
 
+    def test_partial_metrics_show_their_sample_size(self):
+        ready = {"p50": 0, "each": [0, 0]}
+        first = comparison_trial("baseline", 1, replay_s=0.1, frame_ms=ready)
+        second = comparison_trial("baseline", 2, replay_s=0.2, frame_ms={"each": []})
+        text = comparison_report(first, second, markdown=True)
+        self.assertIn("| baseline | 2 / 2 | 0.15 [0.1, 0.2] | unavailable | 0 [0, 0] (n=1) |", text)
+        both = comparison_report(first, comparison_trial("baseline", 2, replay_s=0.2, frame_ms=ready), markdown=True)
+        self.assertNotIn("(n=1)", both)
+
 
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):
