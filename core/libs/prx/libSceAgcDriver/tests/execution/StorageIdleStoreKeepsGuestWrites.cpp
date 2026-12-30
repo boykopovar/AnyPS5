@@ -646,6 +646,7 @@ struct QueuedRead {
     bool readerStores;
     bool laterUnit;
     bool endsDuringStore;
+    bool acrossBlocks = false;
 };
 
 std::atomic<bool> queuedReadOpen{false};
@@ -667,9 +668,13 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     const auto older = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address(), 2u * Width), 0);
     device.WaitIdle();
     const auto address = surface.Address() + UnitBytes;
-    const auto newerTexels = Texels(UnitBytes, 14);
-    FillGuest(surface, UnitBytes, newerTexels);
-    const auto newer = StorageTexture::Create(context, *context.detiler, StorageSurface(address, Width), 0);
+    const auto newerOffset = queued.acrossBlocks ? std::size_t{0} : UnitBytes;
+    const auto newerTexels = Texels(SurfaceBytes - newerOffset, 14);
+    auto newerResource = StorageSurface(surface.Address() + newerOffset, queued.acrossBlocks ? 2u * Width : Width);
+    if (queued.acrossBlocks) newerResource.tileMode = TextureTileMode::kLinear;
+    Require(DescribeSurface(newerResource).guestBytes == newerTexels.size(), "overlapping pending images: the image behind a queued read has an unexpected size");
+    FillGuest(surface, newerOffset, newerTexels);
+    const auto newer = StorageTexture::Create(context, *context.detiler, newerResource, 0);
     device.WaitIdle();
     FillGuest(surface, 0, Texels(SurfaceBytes, 3));
     queuedReadOpen.store(false, std::memory_order_release);
@@ -698,10 +703,10 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     for (std::size_t at = 0; at < UnitBytes; ++at) wrong += read[at] != olderTexels[UnitBytes + at] ? 1u : 0u;
     const bool held = newer->PendingOverlapsRange(address, UnitBytes);
     StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
-    std::vector<std::byte> stored(UnitBytes);
-    AgcDriver::GuestMemory::Read(address, stored);
+    std::vector<std::byte> stored(newerTexels.size());
+    AgcDriver::GuestMemory::Read(surface.Address() + newerOffset, stored);
     std::size_t lost = 0;
-    for (std::size_t at = 0; at < UnitBytes; ++at) lost += stored[at] != newerTexels[at] ? 1u : 0u;
+    for (std::size_t at = 0; at < stored.size(); ++at) lost += stored[at] != newerTexels[at] ? 1u : 0u;
     std::printf("overlapping pending images, a queued read between two images, %s: %zu of %zu bytes it reads are not the older image's, %zu bytes do not hold the newer image at the end\n", queued.name, wrong, UnitBytes, lost);
     Require(lost == 0, "overlapping pending images: the older image replaced a newer one that a queued read had held back");
     if (queued.endsDuringStore) return;
@@ -926,7 +931,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
     };
     if (!imported) {
-        for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}}) {
+        for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}}) {
             StoreBeforeQueuedRead(surface, *device, queued);
             device->WaitIdle();
         }

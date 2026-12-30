@@ -11114,7 +11114,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         std::erase_if(adjacent, [&](const Adjacent& entry) {
             const auto shared = sharedWith(entry);
             if (shared.first >= shared.second) return false;
-            if (!outsideOf({shared}, stores).empty()) return true;
+            if (!outsideOf(outsideOf({shared}, stores), newer).empty()) return true;
             entry.texture->layerOriginal[entry.layer] = false;
             entry.texture->cancelStoredSave(entry.layer);
             return false;
