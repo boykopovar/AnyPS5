@@ -1412,6 +1412,8 @@ std::vector<unsigned char> ReadGuestBytes(const void* source, std::size_t size, 
     return bytes;
 }
 
+constexpr const char* UnreadableSignature = "ECDSA_verify: unreadable signature";
+
 bool ReadDerLength(const unsigned char*& cursor, const unsigned char* end, unsigned char tag, std::size_t& length) {
     if (end - cursor < 2 || cursor[0] != tag) return false;
     length = cursor[1];
@@ -1427,37 +1429,33 @@ bool ReadDerLength(const unsigned char*& cursor, const unsigned char* end, unsig
 }
 
 bool ReadDerElement(const unsigned char*& cursor, const unsigned char* end, unsigned char tag, DerBytes& content) {
+    constexpr std::size_t HeaderSize = 2 + sizeof(int);
+    const std::vector<unsigned char> header = ReadGuestBytes(cursor, std::min(static_cast<std::size_t>(end - cursor), HeaderSize), UnreadableSignature);
+    const unsigned char* local = header.data();
     std::size_t length = 0;
-    if (!ReadDerLength(cursor, end, tag, length) || static_cast<std::size_t>(end - cursor) < length) return false;
+    if (!ReadDerLength(local, header.data() + header.size(), tag, length)) return false;
+    cursor += local - header.data();
+    if (static_cast<std::size_t>(end - cursor) < length) return false;
     content = {cursor, length};
     cursor += length;
     return true;
 }
 
 bool ReadDerInteger(const unsigned char*& cursor, const unsigned char* end, DerBytes& magnitude) {
-    if (!ReadDerElement(cursor, end, 0x02, magnitude) || magnitude.size == 0 || (magnitude.data[0] & 0x80)) return false;
-    if (magnitude.data[0] == 0) {
-        if (magnitude.size > 1 && !(magnitude.data[1] & 0x80)) return false;
+    if (!ReadDerElement(cursor, end, 0x02, magnitude) || magnitude.size == 0) return false;
+    const std::vector<unsigned char> leading = ReadGuestBytes(magnitude.data, std::min(magnitude.size, std::size_t{2}), UnreadableSignature);
+    if (leading[0] & 0x80) return false;
+    if (leading[0] == 0) {
+        if (leading.size() > 1 && !(leading[1] & 0x80)) return false;
         ++magnitude.data;
         --magnitude.size;
     }
     return true;
 }
 
-std::vector<unsigned char> ReadSignature(const unsigned char* signature, int length) {
-    constexpr std::size_t HeaderSize = 2 + sizeof(int);
-    const auto size = static_cast<std::size_t>(length);
-    const std::vector<unsigned char> header = ReadGuestBytes(signature, std::min(size, HeaderSize), "ECDSA_verify: unreadable signature");
-    const unsigned char* cursor = header.data();
-    std::size_t content = 0;
-    if (!ReadDerLength(cursor, header.data() + header.size(), 0x30, content)) return {};
-    if (static_cast<std::size_t>(cursor - header.data()) + content != size) return {};
-    return ReadGuestBytes(signature, size, "ECDSA_verify: unreadable signature");
-}
-
-bool DecodeSignature(const std::vector<unsigned char>& signature, DerBytes& r, DerBytes& s) {
-    const unsigned char* cursor = signature.data();
-    const unsigned char* const end = cursor + signature.size();
+bool DecodeSignature(const unsigned char* signature, int length, DerBytes& r, DerBytes& s) {
+    const unsigned char* cursor = signature;
+    const unsigned char* const end = signature + length;
     DerBytes sequence;
     if (!ReadDerElement(cursor, end, 0x30, sequence) || cursor != end) return false;
     const unsigned char* const sequenceEnd = sequence.data + sequence.size;
@@ -1466,7 +1464,8 @@ bool DecodeSignature(const std::vector<unsigned char>& signature, DerBytes& r, D
 
 bool ReadInRange(const DerBytes& magnitude, const mbedtls_mpi& order, mbedtls_mpi& out) {
     if (magnitude.size > mbedtls_mpi_size(&order)) return false;
-    Check(mbedtls_mpi_read_binary(&out, magnitude.data, magnitude.size), "ECDSA_verify");
+    const std::vector<unsigned char> bytes = ReadGuestBytes(magnitude.data, magnitude.size, UnreadableSignature);
+    Check(mbedtls_mpi_read_binary(&out, bytes.data(), bytes.size()), "ECDSA_verify");
     return mbedtls_mpi_cmp_int(&out, 0) > 0 && mbedtls_mpi_cmp_mpi(&out, &order) < 0;
 }
 
@@ -1488,6 +1487,7 @@ bool ReadMagnitude(const Bignum* scalar, mbedtls_mpi& out, const char* message, 
     Bignum number{};
     GuestCopyInOrThrow(&number, scalar, sizeof(number), message);
     const std::size_t size = number.top > 0 ? static_cast<std::size_t>(number.top) * sizeof(*number.d) : 0;
+    if (size > std::size_t{MBEDTLS_MPI_MAX_LIMBS} * sizeof(mbedtls_mpi_uint)) Check(MBEDTLS_ERR_MPI_ALLOC_FAILED, what);
     std::vector<unsigned char> bytes = ReadGuestBytes(number.d, size, message);
     const int result = bytes.empty() ? mbedtls_mpi_lset(&out, 0) : mbedtls_mpi_read_binary_le(&out, bytes.data(), bytes.size());
     if (!bytes.empty()) mbedtls_platform_zeroize(bytes.data(), bytes.size());
@@ -1901,8 +1901,7 @@ int APS5_VABI ECDSA_verify_nid_postfix(int, const unsigned char* digest, int dig
     if (signature == nullptr) APS5_INVALID_ARG_EX;
     DerBytes encodedR;
     DerBytes encodedS;
-    const std::vector<unsigned char> encodedSignature = ReadSignature(signature, signatureLength);
-    if (!DecodeSignature(encodedSignature, encodedR, encodedS)) return -1;
+    if (!DecodeSignature(signature, signatureLength, encodedR, encodedS)) return -1;
     if (key == nullptr) APS5_INVALID_ARG_EX;
     if (!key->group || !key->publicKey) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdsa, 0xfff, EcdsaMissingParameters, __FILE__, __LINE__);

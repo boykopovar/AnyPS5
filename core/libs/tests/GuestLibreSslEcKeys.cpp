@@ -647,7 +647,15 @@ static void CheckPointGuestPointers() {
         RequireInvalid([&] { EC_POINT_mul_nid_postfix(group, product, bad, nullptr, nullptr, nullptr); }, "EC_POINT_mul: unreadable scalar");
         RequireInvalid([&] { EC_POINT_mul_nid_postfix(group, product, nullptr, point, bad, nullptr); }, "EC_POINT_mul: unreadable scalar");
     }
-    Require(Encode(group, product, Uncompressed) == triple, "an unreadable scalar leaves the result");
+    const Bignum oversized{reinterpret_cast<std::uint64_t*>(unmapped), 0x400000, 0x400000, 0, 0};
+    bool limited = false;
+    try {
+        EC_POINT_mul_nid_postfix(group, product, &oversized, nullptr, nullptr, nullptr);
+    } catch (const std::exception& error) {
+        limited = std::string(error.what()) != "EC_POINT_mul: unreadable scalar";
+    }
+    Require(limited, "a scalar over the integer size limit is rejected before its limbs are read");
+    Require(Encode(group, product, Uncompressed) == triple, "a rejected scalar leaves the result");
 
     EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(415);
     Require(EC_KEY_set_private_key_nid_postfix(key, &scalar) == 1, "a readable private key");
@@ -695,6 +703,12 @@ static void CheckVerifyGuestPointers() {
     Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), unmapped, -1, key) == -1, "a negative length reads no signature");
     RequireInvalid([&] { ECDSA_verify_nid_postfix(0, digest, sizeof(digest), unmapped, signatureLength, key); }, "ECDSA_verify: unreadable signature");
     RequireInvalid([&] { ECDSA_verify_nid_postfix(0, unmapped, sizeof(digest), signature, signatureLength, key); }, "ECDSA_verify: unreadable digest");
+    Bytes wide{0x30, 0x82, 0x20, 0x07, 0x02, 0x82, 0x20, 0x00, 1};
+    wide.resize(8 + 0x2000, 1);
+    wide.insert(wide.end(), {0x02, 0x01, 0x01});
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), wide.data(), static_cast<int>(wide.size()), key) == 0, "an integer wider than the order is out of range");
+    wide.back() = 0x81;
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), wide.data(), static_cast<int>(wide.size()), key) == -1, "a negative integer is malformed");
     unsigned char* const shortSignature = signatures.At(10);
     std::memcpy(shortSignature, signature, 10);
     RequireInvalid([&] { ECDSA_verify_nid_postfix(0, digest, sizeof(digest), shortSignature, signatureLength, key); }, "ECDSA_verify: unreadable signature");
