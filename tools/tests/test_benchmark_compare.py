@@ -644,6 +644,19 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(capture.read_bytes(), before[capture])
 
+    def test_empty_selection_has_no_wall_span(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "1", []),
+            ("B", "candidate", "1", [benchmark_interval([], start=2, end=3)]))
+        comparison = benchmark_compare.benchmark_report(report)
+        empty, recorded = [benchmark_compare.benchmark_report(run["summary"]) for run in report["runs"]]
+        for text in (comparison, empty):
+            self.assertIn("wall span n/a", text)
+            self.assertNotIn("None to None", text)
+        for text in (comparison, recorded):
+            self.assertIn("wall span 2 to 3 s", text)
+        self.assertIn("| 1 | A | B | False | n/a | n/a |", comparison)
+
     def test_benchmark_markdown_preserves_recorded_microseconds(self):
         report = benchmark_comparison(
             ("A", "baseline", "1", [benchmark_interval([1000000])]),

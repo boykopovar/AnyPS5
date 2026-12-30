@@ -529,10 +529,16 @@ def benchmark_percent_display(value):
     return str(value) if text == "-100" and value != -100 else text
 
 
+def benchmark_selection_text(summary):
+    selection = summary["selection"]
+    span = f"{selection['start_s']} to {selection['end_s']} s" if selection["count"] else "n/a"
+    return (f"retained intervals {selection['indices']}; wall span {span}; "
+            f"{summary['intervals_dropped']} older intervals dropped.")
+
+
 def benchmark_report(report):
     if report["format"] == "aps5-bench-summary/1":
         metadata, metrics = report["metadata"], report["metrics"]
-        selection = report["selection"]
         quantiles = " / ".join(benchmark_duration_display(metrics["frame_ms"][key]) for key in ("p50", "p90", "p99"))
         lines = ["# Native benchmark", "",
                  f"Capture: {cell(report['source']['path'])}; SHA-256 {report['source']['sha256']}.",
@@ -542,8 +548,7 @@ def benchmark_report(report):
                  f"content version: {cell(metadata.get('content_version'))}.",
                  f"CPU: {cell(metadata.get('cpu'))}; threads: {cell(metadata.get('cpu_threads'))}; "
                  f"memory: {cell(metadata.get('memory_mib'))} MiB; environment: {cell(metadata['env'])}.",
-                 f"Selected retained intervals {selection['indices']}; wall span {selection['start_s']} to {selection['end_s']} s; "
-                 f"{report['intervals_dropped']} older intervals dropped.",
+                 f"Selected {benchmark_selection_text(report)}",
                  f"Frames: {metrics['frames']}; wall FPS: {benchmark_display(metrics['fps'])}; "
                  f"raw p50/p90/p99: {quantiles} ms.",
                  f"Raw mean/max: {benchmark_duration_display(metrics['mean_frame_ms'])} / "
@@ -592,9 +597,7 @@ def benchmark_report(report):
             if row["summary"]:
                 summary = row["summary"]
                 lines.append(f"- {cell(row['id'])}: {cell(summary['source']['path'])}; "
-                             f"SHA-256 {summary['source']['sha256']}; retained intervals {summary['selection']['indices']}; "
-                             f"wall span {summary['selection']['start_s']} to {summary['selection']['end_s']} s; "
-                             f"{summary['intervals_dropped']} older intervals dropped.")
+                             f"SHA-256 {summary['source']['sha256']}; {benchmark_selection_text(summary)}")
         lines.extend(["", "## Recorded build and title", "",
                       "| Run | Commit | Dirty | Title ID | Title | Content version |",
                       "| --- | --- | --- | --- | --- | --- |"])
