@@ -786,7 +786,8 @@ int GuestSockets::Close(int descriptor) {
         closeOnExecDescriptors.erase(descriptor);
         MarkReleasing(descriptor);
     }
-    if (const auto hook = g_closingForTests.load()) hook(descriptor);
+    const auto hook = g_closingForTests.load();
+    if (hook) hook(descriptor);
     EqueueDescriptorClosed(descriptor);
     ReleaseMarkedNumber(descriptor);
 #ifdef _WIN32

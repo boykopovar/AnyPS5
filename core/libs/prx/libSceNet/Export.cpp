@@ -2573,8 +2573,12 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
         return ::recvfrom(socket.native->value, static_cast<char*>(buf), static_cast<int>(len),
             native_flags, returnAddress ? reinterpret_cast<sockaddr*>(&peer) : nullptr, returnAddress ? &peer_length : nullptr);
     };
-    int result = waitForRemainder ? receive_remainder(*socket.native, flags, receive)
-                                 : native_transfer(*socket.native, flags, false, receive);
+    int result;
+    if (waitForRemainder) {
+        result = receive_remainder(*socket.native, flags, receive);
+    } else {
+        result = native_transfer(*socket.native, flags, false, receive);
+    }
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
     if (result < 0 && receive_shut_down(socket)) {

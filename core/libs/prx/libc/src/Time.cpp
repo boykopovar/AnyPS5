@@ -570,7 +570,8 @@ std::size_t formatGuestTime(char* destination, std::size_t size, const char* for
     if (fits) *buffer.cursor = '\0';
     const auto length = static_cast<std::size_t>(buffer.cursor - local.get());
     if (!GuestCopyOut_nid_no_patch(destination, local.get(), length + (fits ? 1 : 0))) return 0;
-    return fits ? length : 0;
+    if (!fits) return 0;
+    return length;
 }
 
 char** HostZoneNames() {

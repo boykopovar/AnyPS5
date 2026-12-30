@@ -438,23 +438,17 @@ bool NanWithoutException(T value) {
 
 template<typename T>
 T GuestFmin(T x, T y) {
-    if (NanWithoutException(x))
-        return y;
-    if (NanWithoutException(y))
-        return x;
-    if (std::signbit(x) != std::signbit(y))
-        return std::signbit(x) ? x : y;
+    if (NanWithoutException(x)) return y;
+    if (NanWithoutException(y)) return x;
+    if (std::signbit(x) != std::signbit(y)) return std::signbit(x) ? x : y;
     return x < y ? x : y;
 }
 
 template<typename T>
 T GuestFmax(T x, T y) {
-    if (NanWithoutException(x))
-        return y;
-    if (NanWithoutException(y))
-        return x;
-    if (std::signbit(x) != std::signbit(y))
-        return std::signbit(x) ? y : x;
+    if (NanWithoutException(x)) return y;
+    if (NanWithoutException(y)) return x;
+    if (std::signbit(x) != std::signbit(y)) return std::signbit(x) ? y : x;
     return x < y ? y : x;
 }
 

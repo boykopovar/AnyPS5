@@ -955,10 +955,11 @@ void GuestAllocationsRequireAvailable_nid_postfix(void*, const void* pointer, st
 bool GuestAllocationsOverlaps_nid_postfix(void*, const void* pointer, std::size_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     require(address != 0 && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
+    const auto end = address + bytes;
     const auto first = firstRangeTouching(address);
     for (auto it = first; it != registry().ranges.end(); ++it) {
         const auto& [base, range] = *it;
-        if (base >= address + bytes) break;
+        if (base >= end) break;
         if (base + range->bytes > address) return true;
     }
     return false;
