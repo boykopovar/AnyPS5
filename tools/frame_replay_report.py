@@ -568,6 +568,13 @@ def _comparison_percent_cell(value):
     return f"{value:+}%" if rounded == "-100" else f"{rounded}%"
 
 
+def _comparison_text(value):
+    text = value.strip().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"([\\|`*_\[\]~]|^[#+-])", r"\\\1", text)
+    return re.sub(r"^(\d+)([.)])(?=\s|$)", r"\1\\\2", text)
+
+
 def replay_comparison_report(report, markdown=False):
     if not isinstance(report, dict) or report.get("format") != "aps5-frame-replay-comparison/1" or not isinstance(report.get("runs"), list):
         raise ValueError("expected aps5-frame-replay-comparison/1 with runs")
@@ -675,7 +682,6 @@ def replay_comparison_report(report, markdown=False):
                                             *[f"{item} (runs: {', '.join(labels)})" for item, labels in unknown_runs.items()]]))
     if not markdown:
         return result
-    escape = lambda value: str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|").replace("`", "\\`").replace("\r", " ").replace("\n", " ")
     lines = ["# Frame replay observations", "", f"Self-baseline: {'yes' if self_baseline else 'no'}.", "",
              "| Arm | Completed healthy / attempted trials | Replay seconds median [min, max] | Replay throughput median [min, max] | Ready-frame p50 ms median [min, max] | Warm ms per frame median [min, max] | Warm GPU ms per frame median [min, max] |",
              "| --- | --- | --- | --- | --- | --- | --- |"]
@@ -691,8 +697,7 @@ def replay_comparison_report(report, markdown=False):
         if row["log_limit"]:
             status += " (log limit)"
         issues = "; ".join(row["assessment"]["issues"]) or "none recorded"
-        cells = (index, row["arm"], row["phase"], row["iteration"], status, issues)
-        lines.append("| " + " | ".join(escape(value) for value in cells) + " |")
+        lines.append(f"| {index} | {row['arm']} | {row['phase']} | {row['iteration']} | {status} | {_comparison_text(issues)} |")
     lines.extend(["", "| Trial pair | Replay seconds change | Throughput change | Ready-frame p50 change | Warm ms per frame change | Warm GPU ms per frame change | Evidence issues |",
                   "| --- | --- | --- | --- | --- | --- | --- |"])
     for pair in pairs:
@@ -700,10 +705,10 @@ def replay_comparison_report(report, markdown=False):
         for key in METRICS:
             value = pair["metrics"].get(key, {}).get("change_pct")
             cells.append(_comparison_percent_cell(value))
-        lines.append(f"| {pair['iteration']} | " + " | ".join(cells) + " | " + escape("; ".join(pair["issues"]) or "none recorded") + " |")
+        lines.append(f"| {pair['iteration']} | " + " | ".join(cells) + " | " + _comparison_text("; ".join(pair["issues"]) or "none recorded") + " |")
     for label in ("issues", "unknowns", "notes"):
         lines.extend(["", f"{label.capitalize()}:", ""])
-        lines.extend(f"- {escape(value)}" for value in result.get(label, []))
+        lines.extend(f"- {_comparison_text(value)}" for value in result.get(label, []))
     return "\n".join(lines) + "\n"
 
 

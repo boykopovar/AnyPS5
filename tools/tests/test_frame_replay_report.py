@@ -252,6 +252,16 @@ class ReplayComparisonReportTests(unittest.TestCase):
         self.assertIn("| 2 | candidate | trial | 3 | 0 (log limit) |", text)
         self.assertIn("| 3 | baseline | trial | 3 | unavailable |", text)
 
+    def test_diagnostics_keep_literal_markdown_characters(self):
+        run = comparison_trial("baseline", 1)
+        run["assessment"]["issues"] = [r"Run \| *missing* _frames_"]
+        run["assessment"]["unknowns"] = ["[trial](7) ~~slow~~", "2. Missing frame", "# Trial"]
+        text = comparison_report(run, markdown=True)
+        self.assertIn(r"| Run \\\| \*missing\* \_frames\_ |", text)
+        self.assertIn(r"- \[trial\](7) \~\~slow\~\~ (runs: baseline trial 1)", text)
+        self.assertIn(r"- 2\. Missing frame (runs: baseline trial 1)", text)
+        self.assertIn(r"- \# Trial (runs: baseline trial 1)", text)
+
 
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):
