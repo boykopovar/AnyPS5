@@ -678,6 +678,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
         const auto reservation = ReserveFileStreamReopen_nid_no_patch(stream);
         if (!reservation) { errno = 9; return nullptr; }
         ReopenCleanup cleanup(stream, *reservation);
+        if (parsed->writes && !nullDevice && ReadOnlyMountPath_nid_no_patch(path)) { errno = 30; return nullptr; }
 #ifdef _WIN32
         const bool directory = !parsed->writes && [&] {
             std::error_code status;
@@ -812,6 +813,7 @@ FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode)
     const bool nullDevice = IsNullDevicePath(filename);
     if (nullDevice) fpath = NullDevicePath;
     else if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
+    if (parsed->writes && !nullDevice && ReadOnlyMountPath_nid_no_patch(fpath)) { errno = 30; return nullptr; }
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
     if (parsed->native.front() != 'r' && !nullDevice)
         if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }

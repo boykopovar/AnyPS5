@@ -138,6 +138,7 @@ struct Entry {
     bool pipe = false;
     std::shared_ptr<File::PipeSignal> pipeSignal;
     bool fixedSizeWrites = false;
+    bool readOnlyMount = false;
     bool nullDevice = false;
 };
 
@@ -722,9 +723,9 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
     Unsupported("ioctl", std::string("request ") + hex, *kind, fd);
 }
 
-void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites) {
+void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites, bool readOnlyMount) {
     std::lock_guard lock(g_mutex);
-    g_entries[fd] = Entry{.closeOnExec = (openFlags & OpenCloseOnExec) != 0, .status = std::make_shared<int>(openFlags & OpenStatusFlags), .fixedSizeWrites = fixedSizeWrites};
+    g_entries[fd] = Entry{.closeOnExec = (openFlags & OpenCloseOnExec) != 0, .status = std::make_shared<int>(openFlags & OpenStatusFlags), .fixedSizeWrites = fixedSizeWrites, .readOnlyMount = readOnlyMount};
 #ifdef _WIN32
     GuestFileLockForget_nid_no_patch(fd);
 #endif
@@ -773,6 +774,12 @@ void ForgetDescriptor(int fd) {
     File::ForgetArchivedFile(fd);
     std::lock_guard lock(g_mutex);
     g_entries.erase(fd);
+}
+
+bool ReadOnlyMountDescriptor(int fd) {
+    std::lock_guard lock(g_mutex);
+    const auto found = g_entries.find(fd);
+    return found != g_entries.end() && found->second.readOnlyMount;
 }
 
 bool HasFixedSizeWrites(int fd) {

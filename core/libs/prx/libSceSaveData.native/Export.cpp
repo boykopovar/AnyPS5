@@ -2045,7 +2045,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
         }
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    AddPathAlias_nid_no_patch(mountPoint.c_str(), absolutePath.c_str());
+    SetPathAlias_nid_no_patch(mountPoint.c_str(), absolutePath.c_str(), open && rdonly && !rdwr);
     g_slots[slot].used = true;
     g_slots[slot].user_id = localMount.user_id;
     g_slots[slot].mount_point = mountPoint;

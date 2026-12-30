@@ -162,6 +162,7 @@ static std::filesystem::file_status LinkStatus(const std::filesystem::path& path
 }
 
 static int RenamePath_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    if (ReadOnlyMountPath_nid_no_patch(source) || ReadOnlyMountPath_nid_no_patch(destination)) return 30;
     constexpr int GuestEnoent = 2;
     constexpr int GuestEnotdir = 20;
     constexpr int GuestEisdir = 21;

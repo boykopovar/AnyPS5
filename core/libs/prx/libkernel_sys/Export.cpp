@@ -827,6 +827,7 @@ int APS5_VABI link_nid_postfix(const char* existing, const char* created) {
     if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(created, createdCopy)) return static_cast<int>(Fail(error));
     if (const int error = ResolvePathError_nid_no_patch(created, destination)) return static_cast<int>(Fail(error));
+    if (ReadOnlyMountPath_nid_no_patch(source) || ReadOnlyMountPath_nid_no_patch(destination)) return static_cast<int>(Fail(30));
     if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
     return LinkNative(source, destination);
 }
@@ -849,6 +850,7 @@ int APS5_VABI linkat_nid_postfix(int fd1, const char* path1, int fd2, const char
         if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(path2, copy2)) return static_cast<int>(Fail(error));
     if (const int error = ResolveAtPath(fd2, copy2.c_str(), destination)) return static_cast<int>(Fail(error));
+    if (ReadOnlyMountPath_nid_no_patch(source) || ReadOnlyMountPath_nid_no_patch(destination)) return static_cast<int>(Fail(30));
     if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
     if (linkItself) return LinkSymbolicLinkItself(source, destination);
     return LinkNative(source, destination);
@@ -992,6 +994,7 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
     } else {
         if (const int error = ResolveDirectoryPath(dirfd, createdCopy.c_str(), native)) return static_cast<int>(Fail(error));
     }
+    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
     std::error_code error;
 #ifdef _WIN32
     if (GetFileAttributesW(native.wstring().c_str()) != INVALID_FILE_ATTRIBUTES) return static_cast<int>(Fail(GuestEexist));
@@ -1091,6 +1094,7 @@ int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) 
     if (copy.size() >= GuestPathMax || HasLongComponent(copy.c_str())) return static_cast<int>(Fail(GuestEnametoolong));
     std::filesystem::path native;
     if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
+    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
     while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
 #ifdef _WIN32
     const auto host = HostLongPath(native);
@@ -1133,6 +1137,7 @@ int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag)
     } else {
         if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
     }
+    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
     const auto change = flag == GuestAtSymlinkNofollow ? ChmodNativeLink_nid_no_patch : ChmodNative_nid_no_patch;
     if (change(native, mode & 0777) != 0) return static_cast<int>(Fail(errno == ENOENT && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestFileError(errno)));
     RecordWrittenPath_nid_no_patch(native);
@@ -1214,6 +1219,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
     if (copy.size() >= GuestPathMax || HasLongComponent(copy.c_str())) return static_cast<int>(Fail(GuestEnametoolong));
     std::filesystem::path native;
     if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
+    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
     const bool trailingSlash = !native.has_filename() && native.has_relative_path();
     while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
     const auto recorded = native;
@@ -1341,6 +1347,7 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
     } else {
         if (const int error = ResolveDirectoryPath(newfd, toCopy.c_str(), destination)) return static_cast<int>(Fail(error));
     }
+    if (ReadOnlyMountPath_nid_no_patch(source) || ReadOnlyMountPath_nid_no_patch(destination)) return static_cast<int>(Fail(30));
 
     const std::string_view toView(toCopy);
     const bool newTrailingSlash = !toView.empty() && toView.back() == '/';

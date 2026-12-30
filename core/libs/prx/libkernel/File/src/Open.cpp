@@ -424,6 +424,8 @@ static int CreationThroughSeparatorError(const std::filesystem::path& native, in
 #endif
 
 static int OpenNative(const std::filesystem::path& native, int requestedFlags, std::uint16_t mode, bool* lockedAtOpen = nullptr) {
+    const bool readOnlyMount = ReadOnlyMountPath_nid_no_patch(native);
+    if (readOnlyMount && (requestedFlags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC))) return SCE_KERNEL_ERROR_EROFS;
     if ((requestedFlags & SCE_KERNEL_O_DIRECTORY) != 0) requestedFlags &= ~SCE_KERNEL_O_CREAT;
     if (AppArchiveHasDirectory_nid_no_patch(native)) {
         std::error_code error;
@@ -535,7 +537,7 @@ static int OpenNative(const std::filesystem::path& native, int requestedFlags, s
     }
     if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)))
         RecordWrittenPath_nid_no_patch(native);
-    File::RememberDescriptor(fd, flags);
+    File::RememberDescriptor(fd, flags, false, readOnlyMount);
     return fd;
 }
 
@@ -889,6 +891,7 @@ static int KernelUnlink(const char* path) {
     if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot == GuestEinval ? GuestEperm : dot);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
+    if (ReadOnlyMountPath_nid_no_patch(native)) return SCE_KERNEL_ERROR_EROFS;
 #ifdef _WIN32
     std::error_code unlinkPathError;
     const auto metadataUnlinkPath = NativeMetadataPath(native, unlinkPathError);
