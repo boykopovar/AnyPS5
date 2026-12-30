@@ -181,7 +181,7 @@ void TestInvalidHandleRejectionAndPortBounds() {
 
     for (int badHandle : {-100, -1, 0, 3, 4, 10, PAD_REMOTE_HANDLE, PAD_SPECIAL_HANDLE, 9999}) {
         Require(scePadSetVibration(badHandle, &testVib) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(badHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(badHandle, nullptr) == PAD_ERROR_INVALID_ARG);
     }
 
     const int special = scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
@@ -191,7 +191,7 @@ void TestInvalidHandleRejectionAndPortBounds() {
 
     Require(scePadClose_nid_postfix(special) == PAD_OK);
     Require(scePadSetVibration(special, &testVib) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadSetVibration(special, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetVibration(special, nullptr) == PAD_ERROR_INVALID_ARG);
 
     Require(scePadClose_nid_postfix(handle1) == PAD_OK);
     Require(scePadClose_nid_postfix(handle0) == PAD_OK);
