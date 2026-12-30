@@ -1823,6 +1823,45 @@ static void TestUpdateFinalGuestPointers() {
     RequireGuestFault([&] { EVP_EncryptFinal_ex_nid_postfix(Context(tornCtx), output, &outl); }, "EVP_EncryptFinal_ex_nid_postfix");
     outl = 0x1234;
     RequireGuestFault([&] { EVP_DecryptFinal_ex_nid_postfix(Context(tornCtx), output, &outl); }, "EVP_DecryptFinal_ex_nid_postfix");
+
+    RequireGuestFault([&] { EVP_CipherUpdate_nid_postfix(unmappedCtx, output, &outl, input, 16); }, "EVP_CipherUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_CipherFinal_ex_nid_postfix(unmappedCtx, output, &outl); }, "EVP_CipherFinal_ex_nid_postfix");
+
+    GuardedBuffer tornOutl;
+    unsigned char* const tornOutlBytes = tornOutl.Front() + pageSize - 2;
+    const int tornSeed = 0x1234;
+    std::memcpy(tornOutlBytes, &tornSeed, 2);
+    unsigned char tornOutlPrefix[2];
+    std::memcpy(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix));
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    std::memset(output, 0x5a, sizeof(output));
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(context), output, reinterpret_cast<int*>(tornOutlBytes), input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(std::memcmp(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix)) == 0);
+    RequireGuestFault([&] { EVP_DecryptUpdate_nid_postfix(Context(context), output, reinterpret_cast<int*>(tornOutlBytes), input, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    Require(std::memcmp(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix)) == 0);
+    RequireGuestFault([&] { EVP_EncryptFinal_ex_nid_postfix(Context(context), output, reinterpret_cast<int*>(tornOutlBytes)); }, "EVP_EncryptFinal_ex_nid_postfix");
+    Require(std::memcmp(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix)) == 0);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    const auto* wrap = reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_wrap_nid_postfix());
+    const auto wrapKey = Hex("000102030405060708090a0b0c0d0e0f");
+    unsigned char wrapContext[ContextBytes] {};
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(wrapContext), wrap, nullptr, nullptr, nullptr) == 0);
+    SetFlags(wrapContext, 1);
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(wrapContext), wrap, nullptr, wrapKey.data(), nullptr) == 1);
+    int wrapLength = 0x1234;
+    Require(EVP_EncryptUpdate_nid_postfix(Context(wrapContext), nullptr, &wrapLength, unmappedIn, 16) == 1 && wrapLength == 24);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(wrapContext)) == 1);
+
+    const auto* gcm = reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_gcm_nid_postfix());
+    const auto gcmKey = Hex(Sp80038aKey128);
+    const auto gcmIv = Hex("000102030405060708090a0b0c0d0e0f");
+    unsigned char gcmContext[ContextBytes] {};
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(gcmContext), gcm, nullptr, gcmKey.data(), gcmIv.data()) == 1);
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(gcmContext), nullptr, &outl, unmappedIn, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(outl == 0x1234);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(gcmContext)) == 1);
 }
 
 int main() {

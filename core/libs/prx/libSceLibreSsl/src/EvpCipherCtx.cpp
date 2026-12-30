@@ -71,26 +71,19 @@ void CopyGuestBytesOutFaulting(void* guestAddress, const void* hostAddress, std:
 
 void RequireGuestReadableFaulting(const void* guestAddress, std::size_t size, const char* caller) {
     if (!size) return;
-    unsigned char chunk[32];
+    unsigned char value;
     const auto* bytes = static_cast<const unsigned char*>(guestAddress);
-    std::size_t offset = 0;
-    while (offset < size) {
-        const std::size_t step = size - offset < sizeof(chunk) ? size - offset : sizeof(chunk);
-        CopyGuestBytesInFaulting(chunk, bytes + offset, step, caller);
-        offset += step;
-    }
+    for (std::size_t offset = 0; offset < size; offset += 4096 - (reinterpret_cast<std::uintptr_t>(bytes + offset) & 4095))
+        CopyGuestBytesInFaulting(&value, bytes + offset, 1, caller);
 }
 
 void RequireGuestWritableFaulting(void* guestAddress, std::size_t size, const char* caller) {
     if (!size) return;
-    unsigned char chunk[32];
+    unsigned char value;
     auto* bytes = static_cast<unsigned char*>(guestAddress);
-    std::size_t offset = 0;
-    while (offset < size) {
-        const std::size_t step = size - offset < sizeof(chunk) ? size - offset : sizeof(chunk);
-        CopyGuestBytesInFaulting(chunk, bytes + offset, step, caller);
-        CopyGuestBytesOutFaulting(bytes + offset, chunk, step, caller);
-        offset += step;
+    for (std::size_t offset = 0; offset < size; offset += 4096 - (reinterpret_cast<std::uintptr_t>(bytes + offset) & 4095)) {
+        CopyGuestBytesInFaulting(&value, bytes + offset, 1, caller);
+        CopyGuestBytesOutFaulting(bytes + offset, &value, 1, caller);
     }
 }
 
@@ -161,6 +154,7 @@ int LoadLength(const int* length, const char* function) {
 
 void SetLength(int* length, int value, const char* function) {
     if (!length) throw std::invalid_argument(std::string(function) + ": null output length");
+    RequireGuestWritableFaulting(length, sizeof(value), function);
     CopyGuestBytesOutFaulting(length, &value, sizeof(value), function);
 }
 
@@ -185,11 +179,12 @@ int DoCipher(LibreSslEvpCipherCtx* ctx, unsigned char* out, const unsigned char*
     const auto cipher = LoadCipherFaulting(cipherPointer, function);
     if (!cipher.doCipher) throw std::invalid_argument(std::string(function) + ": cipher without do_cipher");
     RequireGuestWritableFaulting(ctx, sizeof(LibreSslEvpCipherCtx), function);
+    const bool wrapLengthQuery = !out && (cipher.flags & CipherModeMask) == CipherModeWrap;
     if (length && length <= static_cast<std::size_t>(INT32_MAX)) {
-        if (in) RequireGuestReadableFaulting(in, probeFullOutput ? length : 1, function);
+        if (in && !wrapLengthQuery) RequireGuestReadableFaulting(in, probeFullOutput ? length : 1, function);
         if (out) RequireGuestWritableFaulting(out, probeFullOutput ? length : 1, function);
     } else if (!probeFullOutput && length > static_cast<std::size_t>(INT32_MAX)) {
-        if (in) RequireGuestReadableFaulting(in, 1, function);
+        if (in && !wrapLengthQuery) RequireGuestReadableFaulting(in, 1, function);
         if (out) RequireGuestWritableFaulting(out, 1, function);
     }
     return cipher.doCipher(ctx, out, in, length);
@@ -595,7 +590,7 @@ int APS5_VABI EVP_DecryptUpdate_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned 
 
 int APS5_VABI EVP_CipherUpdate_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
     if (!ctx) GuestFault_nid_no_patch(__func__);
-    return LoadField<int>(ctx, EncryptField, __func__) ? EncryptUpdate(ctx, out, outl, in, inl, __func__) : DecryptUpdate(ctx, out, outl, in, inl, __func__);
+    return LoadFieldFaulting<int>(ctx, EncryptField, __func__) ? EncryptUpdate(ctx, out, outl, in, inl, __func__) : DecryptUpdate(ctx, out, outl, in, inl, __func__);
 }
 
 int APS5_VABI EVP_EncryptFinal_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl) {
@@ -608,7 +603,7 @@ int APS5_VABI EVP_DecryptFinal_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigne
 
 int APS5_VABI EVP_CipherFinal_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl) {
     if (!ctx) GuestFault_nid_no_patch(__func__);
-    return LoadField<int>(ctx, EncryptField, __func__) ? EncryptFinal(ctx, out, outl, __func__) : DecryptFinal(ctx, out, outl, __func__);
+    return LoadFieldFaulting<int>(ctx, EncryptField, __func__) ? EncryptFinal(ctx, out, outl, __func__) : DecryptFinal(ctx, out, outl, __func__);
 }
 
 void APS5_VABI EVP_cleanup_nid_postfix(void) {
