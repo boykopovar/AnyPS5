@@ -86,6 +86,7 @@ enum class PipelineInputGenerator : std::uint32_t {
     BarycentricGeometry = 2,
     BarycentricTessellation = 3,
     TessellationCaptureGeometry = 4,
+    StereoGeometry = 5,
 };
 
 enum class PipelineInputGeneratorParameter : std::uint32_t {
@@ -96,7 +97,8 @@ enum class PipelineInputGeneratorParameter : std::uint32_t {
     MaxGeometryTotalOutputComponents = 4,
     MaxFragmentInputComponents = 5,
     ProvokingVertexLast = 6,
-    Count = 7,
+    StereoViewport = 7,
+    Count = 8,
 };
 
 struct PipelineInputImageView {
@@ -327,6 +329,8 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
     const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
+[[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordCopiedGraphicsPipelineStage(
+    const ShaderRecompiler::RecompileResult& source, std::shared_ptr<const ShaderRecompiler::RecompileResult> copy);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordPatchedGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileResult& donor, ShaderRecompiler::RecompileResult&& patched);
 [[nodiscard]] std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result);

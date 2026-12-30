@@ -280,7 +280,7 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
     });
     report.builds = jobs.size();
     Graphics::FlushPipelineJournal();
-    const auto journal = Graphics::ReadJournalComputeRecipes(Graphics::PipelineJournalPath());
+    const auto journal = Graphics::ReadJournalPipelineRecipes(Graphics::PipelineJournalPath());
     const std::set<ComputeKey> published = journal ? std::set<ComputeKey>(journal->keys.begin(), journal->keys.end()) : std::set<ComputeKey>{};
 
     std::vector<Recipe> carried;

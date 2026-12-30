@@ -359,6 +359,45 @@ void RecordedMaskKeepingZMaskReadsBack(AgcDriver::VulkanDevice& device, const Sh
     }
 }
 
+void FinishFill(const GuestBlock& htile) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (bool submitted = false, settled = false; !settled; std::this_thread::yield()) {
+        Require(std::chrono::steady_clock::now() < deadline, "the GPU never finished a fill over the HTILE");
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (!submitted) AgcDriver::Graphics::Recorder::Active()->Submit();
+        submitted = true;
+        settled = AgcDriver::Graphics::Recorder::Active()->PendingWriteSettled(htile.Address(), HtileFillBytes);
+    }
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::Graphics::Recorder::Active()->FinishedWriteOverlaps(htile.Address(), HtileFillBytes), "the recorder took a finished fill over the HTILE from its list at once");
+}
+
+void FinishedClearYieldsToTitle(AgcDriver::VulkanDevice& device, const Shaders& shaders, bool masked, bool halfFilledAgain) {
+    const std::string clear = masked ? "HTILE mask clear" : "fill of 0 over the HTILE";
+    const std::array<std::uint32_t, 4> none{};
+    const std::array<std::uint32_t, 4> words{0x010u, 0x0a0u, 0x150u, 0x3f0u};
+    auto& htile = NewBlock();
+    const Surface surface{NewBlock().Address(), 0, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+    Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+    for (const bool takenBack : {false, true}) {
+        Require(Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), HtileFillBytes, masked ? words : none), "the " + clear + " was not recorded on the GPU");
+            if (masked) device.NoteHtileMask({htile.Address(), HtileFillBytes, 0x3f0u, 0u});
+        }
+        FinishFill(htile);
+        if (takenBack) std::fill_n(WordsAt(htile, 0), HtileFillBytes / 4u, 0xfffc000fu);
+        if (takenBack && halfFilledAgain) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), HtileFillBytes / 2u, none), "a fill of 0 over half of the HTILE was not recorded on the GPU");
+        }
+        const auto covered = Draw(device, shaders, surface, {.depthWrite = true});
+        if (takenBack) Require(covered == 0u, "an HTILE that the title expanded after a finished " + clear + (halfFilledAgain ? ", half of it filled again," : "") + " cleared the depth");
+        else Require(covered == Covered, "a finished " + clear + " did not clear the depth to DB_DEPTH_CLEAR (1.0)");
+    }
+}
+
 void RecordHtileWords(const AgcDriver::Graphics::Context& context, AgcDriver::Graphics::Recorder& recorder, const GuestBlock& htile, std::uint32_t word) {
     using namespace AgcDriver::Graphics;
     recorder.Activate();
@@ -707,6 +746,18 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto shaders = Compile(*device);
+        if (argc == 2 && std::string(argv[1]) == "--finished-clear") {
+            if (!StoresFills(*device, NewBlock())) {
+                std::puts("skipped finished HTILE clears: the device does not store fills into imported guest memory");
+                return VulkanTestSkipped;
+            }
+            FinishedClearYieldsToTitle(*device, shaders, false, false);
+            FinishedClearYieldsToTitle(*device, shaders, false, true);
+            FinishedClearYieldsToTitle(*device, shaders, true, false);
+            LibcRunShutdown_nid_postfix();
+            std::puts("finished HTILE clear tests passed");
+            return 0;
+        }
         DmaFillClearsDepth(*device, shaders);
         DepthOnlyFillKeepsStencil(*device, shaders);
         DepthOnlyBindKeepsStencilClear(*device, shaders);

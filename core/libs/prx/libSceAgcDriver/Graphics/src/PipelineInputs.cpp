@@ -52,10 +52,11 @@ constexpr std::array<TargetFlag, 18> targetFlags{{
     {"allowBdaLookupUnroll", &ShaderRecompiler::SpirvTarget::allowBdaLookupUnroll},
 }};
 
-constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
     {"laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle},
+    {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
@@ -298,7 +299,7 @@ bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputSta
         if (!validShaderStage(shaderStage)) return false;
         stage.stage = static_cast<ShaderRecompiler::ShaderStage>(shaderStage);
         const auto generator = cursor.Raw<std::uint32_t>();
-        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::TessellationCaptureGeometry)) return false;
+        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::StereoGeometry)) return false;
         stage.generator = static_cast<PipelineInputGenerator>(generator);
         const auto substitution = cursor.Raw<std::uint8_t>();
         if (substitution > static_cast<std::uint8_t>(PipelineInputSubstitution::Copied)) return false;
@@ -1063,6 +1064,10 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
 
 }
 
+bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason) {
+    return !contents.recordErrors && reason.starts_with(HoldLimitReason);
+}
+
 std::uint64_t PipelineInputsMaxBytes() {
     return std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u), std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
 }
@@ -1536,10 +1541,6 @@ PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
 
 void SetPipelineInputsReadLimitForTest(std::size_t bytes) {
     readHoldLimit.store(bytes, std::memory_order_relaxed);
-}
-
-bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason) {
-    return !contents.recordErrors && reason.starts_with(HoldLimitReason);
 }
 
 std::size_t PipelineInputsReadHoldLimit() {
