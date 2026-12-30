@@ -295,6 +295,17 @@ public:
         ExpectCleared(owner, drawn, clear, "the target kept when " + what + " was refused");
     }
 
+    void ExpectKeptUnderWrite(const ColorTarget& owner, const std::function<void()>& use, const std::string& what) {
+        ExpectRefused(use, what);
+        std::string refusal;
+        try {
+            static_cast<void>(Held(owner));
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find("writes to a resident multisampled DCC target") != std::string::npos, what + " was refused but dropped the target whose samples it would lose");
+    }
+
     bool Watched() const { return AgcDriver::GuestMemory::Watched(arena.At(0), ArenaBytes); }
 
     void Pass(const AgcDriver::Graphics::ColorMetadataPass& pass) { device.ColorMetadataPass(pass); }
@@ -316,7 +327,7 @@ void MetadataOverOwner(AgcDriver::VulkanDevice& device) {
         if (dcc) scene.FillKeys(next, 0xc0u);
         else scene.FillCmask(next, 0x00u);
         if (!scene.Watched()) {
-            scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{next, Green}}); }, "drawing " + name + " over refilled metadata in unwatched memory");
+            scene.ExpectKeptUnderWrite(owner, [&] { scene.Draw({{next, Green}}); }, "drawing " + name + " over refilled metadata in unwatched memory");
             continue;
         }
         scene.Draw({{next, Green}});
@@ -346,13 +357,13 @@ void RefilledOverOwner(AgcDriver::VulkanDevice& device) {
     scene.FillKeys(kept, 0x00u);
     scene.Draw({{kept, Green}});
     scene.FillKeys(owner, 0x00u);
+    if (!scene.Watched()) {
+        scene.ExpectKept(kept, Green, 0u, [&] { scene.Draw({{owner, Red}}); }, "drawing a DCC target over the keys of another one in unwatched memory");
+        return;
+    }
     scene.Draw({{owner, Red}});
     Require(scene.Resident(kept), "the owner over the keys of a DCC target dropped it, so no resident target is refilled");
     scene.FillKeys(kept, 0xc0u);
-    if (!scene.Watched()) {
-        scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{kept, Blue}}); }, "drawing a refilled DCC target in unwatched memory");
-        return;
-    }
     scene.Draw({{kept, Blue}});
     Require(!scene.Resident(owner), "drawing a refilled DCC target kept the owner of the memory under its keys");
     scene.ExpectCleared(kept, Blue, 0xffffffffu, "a refilled DCC target");
@@ -379,12 +390,16 @@ void RecreatedOverOwner(AgcDriver::VulkanDevice& device) {
         scene.FillKeys(first, 0x00u);
         scene.Draw({{first, Green}});
         scene.FillKeys(owner, 0x00u);
+        if (!scene.Watched()) {
+            scene.ExpectKept(first, Green, 0u, [&] { scene.Draw({{owner, Red}}); }, "drawing a DCC target over the keys of a target to recreate in unwatched memory");
+            return;
+        }
         scene.Draw({{owner, Red}});
-        if (refilled) scene.FillKeys(moved, 0xc0u);
-        if (!refilled || !scene.Watched()) {
-            scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{moved, Blue}}); }, refilled ? "recreating a DCC target over refilled keys in unwatched memory" : "recreating a DCC target whose keys lie under samples drawn after their last fill");
+        if (!refilled) {
+            scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{moved, Blue}}); }, "recreating a DCC target whose keys lie under samples drawn after their last fill");
             continue;
         }
+        scene.FillKeys(moved, 0xc0u);
         scene.Draw({{moved, Blue}});
         Require(!scene.Resident(owner), "recreating a DCC target kept the owner of the memory under its refilled keys");
         scene.ExpectCleared(moved, Blue, 0xffffffffu, "a recreated DCC target");
