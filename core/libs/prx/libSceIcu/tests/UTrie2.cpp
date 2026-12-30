@@ -1,13 +1,29 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -741,6 +757,134 @@ std::int8_t APS5_VABI BlockingRange_nid_no_patch(const void* context, std::int32
     return 1;
 }
 
+class GuardedPages {
+public:
+    explicit GuardedPages(std::size_t readable) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+#else
+        page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+        pages = (readable + page - 1) / page;
+        total = (pages + 1) * page;
+#ifdef _WIN32
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Expect(base != nullptr, "allocate guarded pages");
+        DWORD previous{};
+        Expect(VirtualProtect(base + pages * page, page, PAGE_NOACCESS, &previous) != 0, "protect guard page");
+#else
+        void* mapped = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Expect(mapped != MAP_FAILED, "allocate guarded pages");
+        base = static_cast<unsigned char*>(mapped);
+        Expect(mprotect(base + pages * page, page, PROT_NONE) == 0, "protect guard page");
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, total);
+#endif
+    }
+
+    unsigned char* End() const { return base + pages * page; }
+
+    void ReadOnly() {
+#ifdef _WIN32
+        DWORD previous{};
+        Expect(VirtualProtect(base, pages * page, PAGE_READONLY, &previous) != 0, "make pages read-only");
+#else
+        Expect(mprotect(base, pages * page, PROT_READ) == 0, "make pages read-only");
+#endif
+    }
+
+private:
+    unsigned char* base = nullptr;
+    std::size_t page = 0;
+    std::size_t pages = 0;
+    std::size_t total = 0;
+};
+
+template <typename TCall>
+bool FaultsKeepingErrno(TCall call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).starts_with("utrie2_openFromSerialized called with an input the console module faults on") &&
+               errno == 71;
+    }
+    return false;
+}
+
+std::vector<std::uint32_t> SerializedDummy(std::int32_t valueBits) {
+    std::int32_t status = Success;
+    UTrie2* trie = utrie2_openDummy_nid_postfix(valueBits, 0x1234u, 0xBEEFu, &status);
+    Expect(trie != nullptr && status == Success, "dummy trie for guest pointer tests");
+    status = Success;
+    const std::int32_t needed = utrie2_serialize_nid_postfix(trie, nullptr, 0, &status);
+    std::vector<std::uint32_t> buffer(static_cast<std::size_t>(needed / 4));
+    status = Success;
+    Expect(utrie2_serialize_nid_postfix(trie, buffer.data(), needed, &status) == needed && status == Success,
+           "serialize dummy trie for guest pointer tests");
+    utrie2_close_nid_postfix(trie);
+    return buffer;
+}
+
+void TestOpenFromSerializedGuestPointers() {
+    const auto* unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    for (const std::int32_t valueBits : {ValueBits16, ValueBits32}) {
+        const std::vector<std::uint32_t> serialized = SerializedDummy(valueBits);
+        const std::size_t bytes = serialized.size() * sizeof(std::uint32_t);
+        const auto length = static_cast<std::int32_t>(bytes);
+        std::int32_t status = Success;
+        std::int32_t actualLength = -1;
+
+        for (const std::int32_t claimed : {length, std::numeric_limits<std::int32_t>::max()}) {
+            Expect(FaultsKeepingErrno([&] {
+                       utrie2_openFromSerialized_nid_postfix(valueBits, unmapped, claimed, &actualLength, &status);
+                   }) &&
+                       status == Success && actualLength == -1,
+                   "openFromSerialized faults on unmapped data");
+        }
+
+        GuardedPages truncated(bytes);
+        unsigned char* tail = truncated.End() - (bytes - sizeof(std::uint32_t));
+        std::memcpy(tail, serialized.data(), bytes - sizeof(std::uint32_t));
+        Expect(FaultsKeepingErrno([&] {
+                   utrie2_openFromSerialized_nid_postfix(valueBits, tail, length, &actualLength, &status);
+               }) &&
+                   status == Success && actualLength == -1,
+               "openFromSerialized faults when the serialized trie runs into an unmapped page");
+
+        GuardedPages readOnly(sizeof(std::int32_t));
+        auto* readOnlyLength = reinterpret_cast<std::int32_t*>(readOnly.End() - sizeof(std::int32_t));
+        *readOnlyLength = -1;
+        readOnly.ReadOnly();
+        for (std::int32_t* output : {readOnlyLength, reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10})}) {
+            Expect(FaultsKeepingErrno([&] {
+                       utrie2_openFromSerialized_nid_postfix(valueBits, serialized.data(), length, output, &status);
+                   }) &&
+                       status == Success && *readOnlyLength == -1,
+                   "openFromSerialized faults on an unwritable actualLength");
+        }
+
+        UTrie2* trie = utrie2_openFromSerialized_nid_postfix(valueBits, tail, length - 4, &actualLength, &status);
+        Expect(trie == nullptr && status == InvalidFormat && actualLength == -1,
+               "openFromSerialized reads no further than a too-short length");
+        status = Success;
+        trie = utrie2_openFromSerialized_nid_postfix(valueBits, serialized.data(), length, &actualLength, &status);
+        Expect(trie != nullptr && status == Success && actualLength == length, "openFromSerialized after faults");
+        utrie2_close_nid_postfix(trie);
+    }
+}
+
 void TestConcurrentCloseWaitsForActiveUse() {
     TrieFixture fixture = BuildFixture(ValueBits32, true);
     std::int32_t status = Success;
@@ -780,5 +924,6 @@ int main() {
     TestCloseIsTerminal();
     TestCloseDuringEnumIsDeferred();
     TestConcurrentCloseWaitsForActiveUse();
+    TestOpenFromSerializedGuestPointers();
     return 0;
 }

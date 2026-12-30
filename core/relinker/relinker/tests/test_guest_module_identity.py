@@ -7,6 +7,7 @@ import sys
 from test_windows_import_modules import consumer, dynamic, executable, provider
 from guest_import_fixtures import fixture_directory
 from test_guest_module_directories import needed_libraries
+from test_guest_symbol_names import imported_symbols, module_symbols
 
 
 def declared_provider(value, identities, soname=None, tag=0x61000043, symbol='shared'):
@@ -170,6 +171,28 @@ def main():
                 consumer_artifact = output.parent / 'app0/sce_module/consumer.prx.guest.prx'
                 assert needed_libraries(consumer_artifact.read_bytes()) == [
                     '$ORIGIN/libmonosgen-2.0.prx.guest.prx', 'libkernel.prx'], needed_libraries(consumer_artifact.read_bytes())
+
+            for importer in ('executable', 'module'):
+                providers = {'aaa.prx': declared_provider(11, ('libOther',)),
+                             'physical.prx': declared_provider(22, ('libGuest',))}
+                if importer == 'module':
+                    providers['own.prx'] = declared_provider(22, ('libOwn',), symbol='own')
+                    providers['consumer.prx'] = consumer('physical.prx', module_name='libGuest')
+                    result, output = convert(f'{windows}-declared-{importer}', windows, 'own.prx', module_name='libOwn',
+                        symbol='own#A#B', providers=providers, extra_dependencies=('aaa.prx',))
+                else:
+                    result, output = convert(f'{windows}-declared-{importer}', windows, 'physical.prx',
+                        providers=providers, extra_dependencies=('aaa.prx',))
+                assert result.returncode == 0, (importer, result.stdout, result.stderr)
+                if windows:
+                    run(output)
+                else:
+                    artifacts = output.parent / 'app0/sce_module'
+                    image = output if importer == 'executable' else artifacts / 'consumer.prx.guest.prx'
+                    imports = {name for name in imported_symbols(image.read_bytes()) if name.startswith('shared')}
+                    assert len(imports) == 1, (importer, imports)
+                    assert imports <= set(module_symbols((artifacts / 'physical.prx.guest.prx').read_bytes())), (importer, imports)
+                    assert not imports & set(module_symbols((artifacts / 'aaa.prx.guest.prx').read_bytes())), (importer, imports)
 
             for tag in (0x6100000d, 0x61000043):
                 for suffix in ('.suprx', '.prx', '.sprx', '.debug_prx'):

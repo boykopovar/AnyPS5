@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyContext.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -15,6 +16,9 @@ using LibreSsl3::DigestMethod;
 constexpr std::uint64_t Cleaned = 2;
 constexpr std::uint64_t Reuse = 4;
 constexpr std::uint64_t KeepKeyContext = 0x400;
+constexpr int EvpLibrary = 6;
+constexpr int AnyFunction = 0xfff;
+constexpr int MallocFailure = 65;
 
 void* RequireData(DigestContext* context, const char* function) {
     if (!context || !context->data) NotImplemented_nid_no_patch(function);
@@ -84,6 +88,43 @@ void RequireWritable(void* destination, std::size_t size, const char* function) 
     if (!writable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
+void Reset(DigestContext* context, const char* function) {
+    const DigestContext initial = CopyIn(context, function);
+    if (initial.engine) NotImplemented_nid_no_patch(function);
+    RequireWritable(context, sizeof(DigestContext), function);
+    if (initial.digest && !(initial.flags & Cleaned)) {
+        const DigestMethod digest = CopyIn(initial.digest, function);
+        if (digest.cleanup) digest.cleanup(context);
+    }
+    const DigestContext current = CopyIn(context, function);
+    if (current.engine) NotImplemented_nid_no_patch(function);
+    const DigestMethod digest = current.digest ? CopyIn(current.digest, function) : DigestMethod{};
+    if (current.digest && digest.contextSize && current.data && !(current.flags & Reuse)) {
+        if (digest.contextSize < 0) NotImplemented_nid_no_patch(function);
+        const auto dataSize = static_cast<std::size_t>(digest.contextSize);
+        const int savedErrno = errno;
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(current.data, dataSize);
+            writable = write.Open() && GuestWritable_nid_no_patch(current.data, dataSize);
+            if (writable) Clear(current.data, dataSize);
+        }
+        errno = savedErrno;
+        if (!writable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        free_nid_postfix(current.data);
+    }
+    if (current.keyContext && !(current.flags & KeepKeyContext)) {
+        const auto pctx = CopyIn(static_cast<const LibreSsl3PkeyContext*>(current.keyContext), function);
+        const auto* method = static_cast<const LibreSsl3PkeyMethod*>(pctx.method);
+        if (method && FindNativePkeyMethod_nid_no_patch(method->keyType) == method) {
+            EVP_PKEY_CTX_free_nid_postfix(static_cast<LibreSsl3PkeyContext*>(current.keyContext));
+        } else {
+            NotImplemented_nid_no_patch(function);
+        }
+    }
+    CopyOut(context, DigestContext{}, function);
+}
+
 } // namespace
 
 extern "C" {
@@ -102,59 +143,36 @@ DigestContext* APS5_VABI EVP_MD_CTX_new_nid_postfix() {
 
 void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
     if (!context) return;
-    const DigestContext initial = CopyIn(context, __func__);
-    if (initial.engine) NotImplemented_nid_no_patch(__func__);
-    RequireWritable(context, sizeof(DigestContext), __func__);
-    if (initial.digest && !(initial.flags & Cleaned)) {
-        const DigestMethod digest = CopyIn(initial.digest, __func__);
-        if (digest.cleanup) digest.cleanup(context);
-    }
-    const DigestContext current = CopyIn(context, __func__);
-    if (current.engine) NotImplemented_nid_no_patch(__func__);
-    const DigestMethod digest = current.digest ? CopyIn(current.digest, __func__) : DigestMethod{};
-    if (current.digest && digest.contextSize && current.data && !(current.flags & Reuse)) {
-        if (digest.contextSize < 0) NotImplemented_nid_no_patch(__func__);
-        const auto dataSize = static_cast<std::size_t>(digest.contextSize);
-        const int savedErrno = errno;
-        bool writable = false;
-        {
-            const GuestArena::HostWrite write(current.data, dataSize);
-            writable = write.Open() && GuestWritable_nid_no_patch(current.data, dataSize);
-            if (writable) Clear(current.data, dataSize);
-        }
-        errno = savedErrno;
-        if (!writable) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        free_nid_postfix(current.data);
-    }
-    if (current.keyContext && !(current.flags & KeepKeyContext)) {
-        const auto pctx = CopyIn(static_cast<const LibreSsl3PkeyContext*>(current.keyContext), __func__);
-        const auto* method = static_cast<const LibreSsl3PkeyMethod*>(pctx.method);
-        if (method && FindNativePkeyMethod_nid_no_patch(method->keyType) == method) {
-            EVP_PKEY_CTX_free_nid_postfix(static_cast<LibreSsl3PkeyContext*>(current.keyContext));
-        } else {
-            NotImplemented_nid_no_patch(__func__);
-        }
-    }
-    CopyOut(context, DigestContext{}, __func__);
+    Reset(context, __func__);
     free_nid_postfix(context);
 }
 
+int APS5_VABI EVP_MD_CTX_init_nid_disambig1_nid_postfix(DigestContext* context) {
+    if (context) Reset(context, __func__);
+    return 1;
+}
+
 int APS5_VABI EVP_DigestInit_nid_postfix(DigestContext* context, const DigestMethod* digest) {
-    if (!context || !digest) NotImplemented_nid_no_patch(__func__);
-    const DigestMethod method = CopyIn(digest, __func__);
-    if (method.contextSize < 0 || !method.init) NotImplemented_nid_no_patch(__func__);
+    if (!context) GuestFault_nid_no_patch(__func__);
     RequireWritable(context, sizeof(DigestContext), __func__);
+    if (!digest) {
+        CopyOut(context, DigestContext{}, __func__);
+        GuestFault_nid_no_patch(__func__);
+    }
+    const DigestMethod method = CopyIn(digest, __func__);
     DigestContext initialized{};
     initialized.digest = digest;
     if (method.contextSize) {
         initialized.update = method.update;
-        initialized.data = calloc_nid_postfix(1, static_cast<std::size_t>(method.contextSize));
+        if (method.contextSize > 0) initialized.data = calloc_nid_postfix(1, static_cast<std::size_t>(method.contextSize));
         if (!initialized.data) {
             CopyOut(context, initialized, __func__);
-            NotImplemented_nid_no_patch(__func__);
+            LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, MallocFailure);
+            return 0;
         }
     }
     CopyOut(context, initialized, __func__);
+    if (!method.init) GuestFault_nid_no_patch(__func__);
     return method.init(context);
 }
 

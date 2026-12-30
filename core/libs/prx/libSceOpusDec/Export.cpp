@@ -40,11 +40,7 @@ int APS5_VABI sceOpusDecCancel(void* argument1) {
 }
 
 int APS5_VABI sceOpusDecCreate(void* argument1, std::int32_t argument2, std::int32_t argument3) {
-    if (argument1 == nullptr) return static_cast<int>(ErrorBase);
-    if (argument2 != 8000 && argument2 != 12000 && argument2 != 16000 && argument2 != 24000 && argument2 != 48000) return static_cast<int>(ErrorBase + 0x2);
-    if (argument3 != 1 && argument3 != 2) return static_cast<int>(ErrorBase + 0x3);
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return library.Create(argument1, argument2, argument3);
 }
 
 int APS5_VABI sceOpusDecCtl(void* state, int request, ...) {
@@ -71,8 +67,8 @@ int APS5_VABI sceOpusDecDecodeFloatWithPriority(void* state, const std::uint8_t*
 }
 
 int APS5_VABI sceOpusDecDecodeFloatWithPriorityAndTimeout(void* state, const std::uint8_t* data, int bytes, float* pcm, int capacity, int priority,
-                                                         std::uint32_t timeout, std::uint32_t*) {
-    return OpusDecodeVariantWithTimeout(library, ErrorBase, state, data, bytes, pcm, capacity, priority, true, timeout, __func__);
+                                                         std::uint32_t, std::uint32_t*) {
+    return OpusDecodeVariant(library, ErrorBase, state, data, bytes, pcm, capacity, priority, true);
 }
 
 int APS5_VABI sceOpusDecDecodeWithPriority(void* state, const std::uint8_t* data, int bytes, std::int16_t* pcm, int capacity, int priority) {
@@ -80,8 +76,8 @@ int APS5_VABI sceOpusDecDecodeWithPriority(void* state, const std::uint8_t* data
 }
 
 int APS5_VABI sceOpusDecDecodeWithPriorityAndTimeout(void* state, const std::uint8_t* data, int bytes, std::int16_t* pcm, int capacity, int priority,
-                                                    std::uint32_t timeout, std::uint32_t*) {
-    return OpusDecodeVariantWithTimeout(library, ErrorBase, state, data, bytes, pcm, capacity, priority, false, timeout, __func__);
+                                                    std::uint32_t, std::uint32_t*) {
+    return OpusDecodeVariant(library, ErrorBase, state, data, bytes, pcm, capacity, priority, false);
 }
 
 }
@@ -89,9 +85,7 @@ int APS5_VABI sceOpusDecDecodeWithPriorityAndTimeout(void* state, const std::uin
 extern "C" {
 
 int APS5_VABI sceOpusDecGetAjmContext(const void* state, std::uint32_t* ajmContext) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    if (ajmContext == nullptr) return 0;
-    NotImplemented_nid_no_patch(__func__);
+    return library.GetAjmContext(state, ajmContext, OpusDecoderLibrary::SingleContextOffset);
 }
 
 }
@@ -138,67 +132,77 @@ int APS5_VABI sceOpusMultistreamDecGetSize(std::int32_t channels, std::int32_t s
     return 0x290;
 }
 
-int APS5_VABI sceOpusMultistreamDecCreate(void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t, std::uint32_t streams, std::uint32_t coupledStreams) {
+int APS5_VABI sceOpusMultistreamDecCreate(void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t mappingFamily, std::uint32_t streams, std::uint32_t coupledStreams,
+                                         const std::uint8_t* mapping) {
     if (state == nullptr) return static_cast<int>(ErrorBase);
     if (const int result = CheckMultistreamCreate(sampleRate, channels, streams, coupledStreams)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.CreateMultistream(state, sampleRate, static_cast<int>(channels), mappingFamily, static_cast<int>(streams), static_cast<int>(coupledStreams), mapping);
 }
 
-int APS5_VABI sceOpusMultistreamDecCreateEx(const void* context, void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t, std::uint32_t streams, std::uint32_t coupledStreams) {
+int APS5_VABI sceOpusMultistreamDecCreateEx(const void* context, void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t mappingFamily, std::uint32_t streams, std::uint32_t coupledStreams,
+                                           const std::uint8_t* mapping) {
     if (context == nullptr || state == nullptr) return static_cast<int>(ErrorBase);
     if (const int result = CheckMultistreamCreate(sampleRate, channels, streams, coupledStreams)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.CreateMultistreamEx(static_cast<const std::uint32_t*>(context), state, sampleRate, static_cast<int>(channels), mappingFamily, static_cast<int>(streams), static_cast<int>(coupledStreams), mapping);
 }
 
 int APS5_VABI sceOpusMultistreamDecDecode(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.DecodeMultistream(state, data, bytes, pcm, capacity, false);
 }
 
 int APS5_VABI sceOpusMultistreamDecDecodeFloat(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.DecodeMultistream(state, data, bytes, pcm, capacity, true);
 }
 
 int APS5_VABI sceOpusMultistreamDecDecodeWithPriority(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.DecodeMultistream(state, data, bytes, pcm, capacity, false);
 }
 
 int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriority(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.DecodeMultistream(state, data, bytes, pcm, capacity, true);
 }
 
-int APS5_VABI sceOpusMultistreamDecDecodeWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
+int APS5_VABI sceOpusMultistreamDecDecodeWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority,
+                                                               std::uint32_t, std::uint32_t*) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.DecodeMultistream(state, data, bytes, pcm, capacity, false);
 }
 
-int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
+int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority,
+                                                                    std::uint32_t, std::uint32_t*) {
     if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.DecodeMultistream(state, data, bytes, pcm, capacity, true);
 }
 
 int APS5_VABI sceOpusMultistreamDecDestroy(void* state) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    NotImplemented_nid_no_patch(__func__);
+    return library.DestroyMultistream(state);
 }
 
 int APS5_VABI sceOpusMultistreamDecCancel(void* state) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    NotImplemented_nid_no_patch(__func__);
+    return library.CancelMultistream(state);
 }
 
-int APS5_VABI sceOpusMultistreamDecCtl(void* state) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceOpusMultistreamDecCtl(void* state, int request, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list list;
+    __builtin_sysv_va_start(list, request);
+    const auto arguments = OpusDecoderLibrary::ReadCtlArguments(request, [&] { return __builtin_va_arg(list, int); }, [&] { return __builtin_va_arg(list, std::int32_t*); });
+    __builtin_sysv_va_end(list);
+#else
+    std::va_list list;
+    va_start(list, request);
+    const auto arguments = OpusDecoderLibrary::ReadCtlArguments(request, [&] { return va_arg(list, int); }, [&] { return va_arg(list, std::int32_t*); });
+    va_end(list);
+#endif
+    return library.CtlMultistream(state, request, arguments);
 }
 
 int APS5_VABI sceOpusMultistreamDecGetAjmContext(const void* state, std::uint32_t* ajmContext) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    if (ajmContext == nullptr) return 0;
-    NotImplemented_nid_no_patch(__func__);
+    return library.GetAjmContext(state, ajmContext, OpusDecoderLibrary::MultistreamContextOffset);
 }
 
 }

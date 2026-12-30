@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libSceSaveDataDialog.native/SaveDataDialog.hpp"
 #include "prx/libc/include/General.hpp"
@@ -32,10 +34,12 @@ static int g_status = SAVE_DATA_DIALOG_STATUS_NONE;
 static int g_mode = 0;
 static void* g_user_data = nullptr;
 static char g_dir_name[32] = {};
+static std::mutex g_mutex;
 
 extern "C" {
 
 int APS5_VABI sceSaveDataDialogInitialize(void) {
+ std::lock_guard lock(g_mutex);
  if (g_status != SAVE_DATA_DIALOG_STATUS_NONE) {
   return SAVE_DATA_DIALOG_ERROR_ALREADY_INITIALIZED;
  }
@@ -47,14 +51,17 @@ int APS5_VABI sceSaveDataDialogInitialize(void) {
 }
 
 int APS5_VABI sceSaveDataDialogGetStatus(void) {
+ std::lock_guard lock(g_mutex);
  return g_status;
 }
 
 int APS5_VABI sceSaveDataDialogUpdateStatus(void) {
+ std::lock_guard lock(g_mutex);
  return g_status;
 }
 
 int APS5_VABI sceSaveDataDialogGetResult(void* result) {
+ std::lock_guard lock(g_mutex);
  if (g_status != SAVE_DATA_DIALOG_STATUS_FINISHED) {
   return SAVE_DATA_DIALOG_ERROR_NOT_FINISHED;
  }
@@ -96,6 +103,7 @@ int APS5_VABI sceSaveDataDialogGetResult(void* result) {
 }
 
 int APS5_VABI sceSaveDataDialogOpen(const void* param) {
+ std::lock_guard lock(g_mutex);
  if (g_status != SAVE_DATA_DIALOG_STATUS_INITIALIZED && g_status != SAVE_DATA_DIALOG_STATUS_FINISHED) {
   return SAVE_DATA_DIALOG_ERROR_INVALID_STATE;
  }
@@ -116,6 +124,7 @@ int APS5_VABI sceSaveDataDialogOpen(const void* param) {
  }
  char dir_name[sizeof(g_dir_name)] = {};
  if (items.dir_names != nullptr) {
+  const char* preferred = p.mode == SAVE_DATA_DIALOG_MODE_LIST ? std::getenv("ANYPS5_SAVEDATA_DIALOG_DIR") : nullptr;
   for (std::uint32_t i = 0; i < items.dir_names_num; i++) {
    SaveDataDirName name{};
    if (!GuestCopyIn_nid_no_patch(&name, &items.dir_names[i], sizeof(name))) {
@@ -127,8 +136,9 @@ int APS5_VABI sceSaveDataDialogOpen(const void* param) {
      errno = savedErrno;
      return SAVE_DATA_DIALOG_ERROR_ARG_NULL;
     }
-    std::snprintf(dir_name, sizeof(dir_name), "%s", name.data);
-    break;
+    const bool match = preferred != nullptr && std::strcmp(preferred, name.data) == 0;
+    if (dir_name[0] == '\0' || match) std::snprintf(dir_name, sizeof(dir_name), "%s", name.data);
+    if (preferred == nullptr || *preferred == '\0' || match) break;
    }
   }
  }
@@ -142,6 +152,7 @@ int APS5_VABI sceSaveDataDialogOpen(const void* param) {
 }
 
 int APS5_VABI sceSaveDataDialogClose(const void* closeParam) {
+ std::lock_guard lock(g_mutex);
  (void)closeParam;
  if (g_status != SAVE_DATA_DIALOG_STATUS_RUNNING) {
   return SAVE_DATA_DIALOG_ERROR_NOT_RUNNING;
@@ -155,6 +166,7 @@ int APS5_VABI sceSaveDataDialogIsReadyToDisplay(void) {
 }
 
 int APS5_VABI sceSaveDataDialogTerminate(void) {
+ std::lock_guard lock(g_mutex);
  if (g_status == SAVE_DATA_DIALOG_STATUS_NONE) {
   return SAVE_DATA_DIALOG_ERROR_NOT_INITIALIZED;
  }
@@ -166,6 +178,7 @@ int APS5_VABI sceSaveDataDialogTerminate(void) {
 }
 
 int APS5_VABI sceSaveDataDialogProgressBarInc(int target, std::uint32_t delta) {
+ std::lock_guard lock(g_mutex);
  (void)delta;
  if (g_status != SAVE_DATA_DIALOG_STATUS_RUNNING) {
   return SAVE_DATA_DIALOG_ERROR_NOT_RUNNING;
@@ -177,6 +190,7 @@ int APS5_VABI sceSaveDataDialogProgressBarInc(int target, std::uint32_t delta) {
 }
 
 int APS5_VABI sceSaveDataDialogProgressBarSetValue(int target, std::uint32_t rate) {
+ std::lock_guard lock(g_mutex);
  if (g_status != SAVE_DATA_DIALOG_STATUS_RUNNING) {
   return SAVE_DATA_DIALOG_ERROR_NOT_RUNNING;
  }

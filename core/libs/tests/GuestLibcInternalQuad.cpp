@@ -1,7 +1,9 @@
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +11,7 @@
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
@@ -253,20 +256,57 @@ bool Throws(Call call) {
 }
 
 template <typename T, typename Quad, typename Quadph>
-void TestRejected(Quad quad, Quadph quadph, const char* name) {
+void TestNonFinite(Quad quad, Quadph quadph, const char* name) {
     for (const T bad : {std::numeric_limits<T>::quiet_NaN(), std::numeric_limits<T>::infinity(), -std::numeric_limits<T>::infinity()}) {
-        for (const int retcode : {0, 1}) {
-            T x = bad;
-            Require(Throws<std::runtime_error>([&] { quad(&x, retcode); }), name);
-        }
         T x = bad;
-        Require(Throws<std::runtime_error>([&] { quadph(&x, T(0.25)); }), name);
-        T finite = T(1);
-        Require(Throws<std::runtime_error>([&] { quadph(&finite, bad); }), name);
-        Require(finite == T(1), name);
+        Require(quad(&x, 0) == 0u && std::isnan(x), name);
+        x = bad;
+        Require(quad(&x, 1) == 0x80000000u && std::isnan(x), name);
+        x = bad;
+        Require(quadph(&x, T(1.5)) == 3u && std::isnan(x), name);
+        T finite = T(2);
+        Require(quadph(&finite, bad) == 1u && std::isnan(finite), name);
     }
     Require(Throws<std::invalid_argument>([&] { quad(nullptr, 0); }), name);
     Require(Throws<std::invalid_argument>([&] { quadph(nullptr, T(0)); }), name);
+}
+
+template <typename T, typename Quad, typename Quadph>
+void TestArgumentMemory(Quad quad, Quadph quadph, const char* name) {
+    constexpr std::size_t bytes = std::is_same_v<T, long double> ? 10 : sizeof(T);
+    const T argument = T(3);
+    T expected = argument;
+    const unsigned int quadrant = quad(&expected, 0);
+    T expectedPhase = argument;
+    const unsigned int phaseQuadrant = quadph(&expectedPhase, T(1.5));
+
+    GuardedBuffer pages;
+    unsigned char* const edge = pages.At<unsigned char>(bytes);
+    T* const last = reinterpret_cast<T*>(edge);
+    std::memcpy(edge, &argument, bytes);
+    Require(quad(last, 0) == quadrant && std::memcmp(edge, &expected, bytes) == 0 && edge[-1] == 0xa5, name);
+    std::memcpy(edge, &argument, bytes);
+    Require(quadph(last, T(1.5)) == phaseQuadrant && std::memcmp(edge, &expectedPhase, bytes) == 0 && edge[-1] == 0xa5, name);
+    Require(Throws<std::invalid_argument>([&] { quad(reinterpret_cast<T*>(edge + 1), 0); }), name);
+    Require(Throws<std::invalid_argument>([&] { quadph(reinterpret_cast<T*>(edge + 1), T(0)); }), name);
+    Require(Throws<std::invalid_argument>([&] { quad(reinterpret_cast<T*>(std::uintptr_t{0x10}), 1); }), name);
+
+    std::memcpy(edge, &argument, bytes);
+    pages.ReadOnly();
+    Require(Throws<std::invalid_argument>([&] { quad(last, 0); }), name);
+    Require(Throws<std::invalid_argument>([&] { quadph(last, T(1.5)); }), name);
+    Require(std::memcmp(edge, &argument, bytes) == 0, name);
+}
+
+template <typename T, typename Quad>
+void TestUnchangedArgument(Quad quad, const char* name) {
+    constexpr std::size_t bytes = std::is_same_v<T, long double> ? 10 : sizeof(T);
+    const T argument = T(0.5);
+    GuardedBuffer pages;
+    unsigned char* const edge = pages.At<unsigned char>(bytes);
+    std::memcpy(edge, &argument, bytes);
+    pages.ReadOnly();
+    Require(quad(reinterpret_cast<T*>(edge), 0) == 0u, name);
 }
 
 }
@@ -275,8 +315,14 @@ int main() {
     TestDouble();
     TestFloat();
     TestExtended();
-    TestRejected<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph reject a NaN, an infinity and a null pointer");
-    TestRejected<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph reject a NaN, an infinity and a null pointer");
-    TestRejected<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph reject a NaN, an infinity and a null pointer");
+    TestNonFinite<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph return a NaN for a NaN or infinite argument and reject a null pointer");
+    TestNonFinite<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph return a NaN for a NaN or infinite argument and reject a null pointer");
+    TestNonFinite<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph return a NaN for a NaN or infinite argument and reject a null pointer");
+    TestArgumentMemory<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph check the argument memory");
+    TestArgumentMemory<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph check the argument memory");
+    TestArgumentMemory<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph check the argument memory");
+    TestUnchangedArgument<double>(_Quad_nid_postfix, "_Quad does not store a remainder equal to its argument");
+    TestUnchangedArgument<float>(_FQuad_nid_postfix, "_FQuad does not store a remainder equal to its argument");
+    TestUnchangedArgument<long double>(_LQuad_nid_postfix, "_LQuad does not store a remainder equal to its argument");
     return 0;
 }

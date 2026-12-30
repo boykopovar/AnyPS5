@@ -131,28 +131,95 @@ static void CheckBounds() {
     Unmount(point);
 }
 
+static void WriteTitleMetadata() {
+    const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
+    std::filesystem::create_directories(paramJson.parent_path());
+    std::ofstream stream(paramJson, std::ios::binary | std::ios::trunc);
+    stream << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
+    Require(static_cast<bool>(stream));
+}
+
+static void CheckBackupIcon() {
+    WriteTitleMetadata();
+    SceSaveDataDirName directory{};
+    std::memcpy(directory.data, "backup", sizeof("backup"));
+    const auto backUp = [](const SaveDataMountPoint& point) {
+        Require(sceSaveDataUmountWithBackup(&point) == 0);
+        SaveDataEvent event{};
+        Require(sceSaveDataGetEventResult(nullptr, &event) == 0);
+        Require(event.error_code == 0);
+    };
+    auto point = Mount(directory.data);
+    backUp(point);
+
+    std::array<unsigned char, 15> bytes{};
+    bytes.fill(0xCD);
+    SaveDataIcon icon{};
+    icon.buf = bytes.data() + 1;
+    icon.buf_size = bytes.size() - 2;
+    icon.data_size = 0x123456;
+    const auto untouched = icon;
+    SaveDataCheckBackupData request{};
+    request.dir_name = &directory;
+    request.icon = &icon;
+    Require(sceSaveDataCheckBackupData(&request) == 0);
+    Require(std::memcmp(&icon, &untouched, sizeof(icon)) == 0);
+    Require(std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0xCD; }));
+
+    auto payload = Payload();
+    point = Mount(directory.data, ReadWrite);
+    Save(point, payload.data(), payload.size(), payload.size());
+    backUp(point);
+    point = Mount(directory.data, ReadWrite);
+    auto changed = payload;
+    std::reverse(changed.begin(), changed.end());
+    Save(point, changed.data(), changed.size(), changed.size());
+    Unmount(point);
+
+    Require(sceSaveDataCheckBackupData(&request) == 0);
+    Require(icon.buf == untouched.buf && icon.buf_size == untouched.buf_size && icon.data_size == payload.size());
+    Require(std::equal(bytes.begin() + 1, bytes.end() - 1, payload.begin()));
+    Require(bytes.front() == 0xCD && bytes.back() == 0xCD);
+}
+
 static void CheckReadOnly() {
     auto payload = Payload();
     auto point = Mount("readonly");
     Save(point, payload.data(), payload.size(), payload.size());
+    Require(sceSaveDataSetParam(&point, 1, "original", sizeof("original")) == 0);
     Unmount(point);
     point = Mount("readonly", ReadOnly);
     Load(point, payload.data(), payload.size());
-    Unmount(point);
+    Require(std::filesystem::create_directory("app0"));
+    std::ofstream("app0/replacement.png", std::ios::binary) << "replacement";
+    SaveDataIcon icon{};
+    icon.buf = payload.data();
+    icon.buf_size = payload.size();
+    icon.data_size = 7;
+    constexpr int BadMounted = static_cast<int>(0x809F000D);
+    const int buffer = sceSaveDataSaveIcon(&point, &icon);
+    const int path = sceSaveDataSaveIconByPath(&point, "/app0/replacement.png");
+    const int metadata = sceSaveDataSetParam(&point, 1, "changed", sizeof("changed"));
+    Require(buffer == BadMounted && path == BadMounted && metadata == BadMounted);
+    Load(point, payload.data(), payload.size());
+    Require(sceSaveDataPrepare(&point, nullptr) == 0);
+    Require(sceSaveDataSaveIcon(&point, &icon) == 0);
+    Load(point, payload.data(), 7);
+    Require(sceSaveDataSaveIconByPath(&point, "/app0/replacement.png") == 0);
+    Require(sceSaveDataSetParam(&point, 1, "staged", sizeof("staged")) == 0);
+    Require(sceSaveDataUmount2(2, &point) == 0);
     point = Mount("readonly", ReadWrite);
+    Load(point, payload.data(), payload.size());
+    SaveDataParam saved{};
+    Require(sceSaveDataGetParam(&point, 0, &saved, sizeof(saved), nullptr) == 0);
+    Require(std::strcmp(saved.title, "original") == 0);
     Save(point, payload.data(), payload.size(), 7);
     Load(point, payload.data(), 7);
     Unmount(point);
 }
 
 static void CheckPreparedCreate2() {
-    const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
-    std::filesystem::create_directories(paramJson.parent_path());
-    {
-        std::ofstream stream(paramJson, std::ios::binary | std::ios::trunc);
-        stream << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
-        Require(static_cast<bool>(stream));
-    }
+    WriteTitleMetadata();
     const int resource = sceSaveDataCreateTransactionResource(0);
     Require(resource > 0);
     SceSaveDataDirName directory{};
@@ -287,6 +354,7 @@ int main(int argc, char** argv) {
         Require(sceSaveDataInitialize3(nullptr) == 0);
         if (operation == "roundtrip") CheckRoundTrip();
         else if (operation == "bounds") CheckBounds();
+        else if (operation == "backup") CheckBackupIcon();
         else if (operation == "readonly") CheckReadOnly();
         else if (operation == "prepared_create2") CheckPreparedCreate2();
         else if (operation == "arguments") CheckArguments();

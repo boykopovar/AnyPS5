@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -41,23 +42,111 @@
 #include <iterator>
 #include <limits>
 #include <list>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
-#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 struct FcLangSet;
 
 namespace {
 
+inline std::size_t MixPtr(std::uintptr_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccduLL;
+    x ^= x >> 33;
+    return static_cast<std::size_t>(x);
+}
+
+template <typename TPtr>
+class FlatPtrSet {
+public:
+    bool Contains(std::type_identity_t<TPtr> key) const noexcept {
+        if (slots.empty() || key == nullptr) return false;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const TPtr cur = slots[index];
+            if (cur == key) return true;
+            if (cur == nullptr) return false;
+            index = (index + 1) & mask;
+        }
+    }
+
+    bool Insert(std::type_identity_t<TPtr> key) {
+        if (key == nullptr) return false;
+        if ((count + 1) * 10 >= slots.size() * 7) Reserve(slots.empty() ? 64 : slots.size() * 2);
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const TPtr cur = slots[index];
+            if (cur == key) return false;
+            if (cur == nullptr) {
+                slots[index] = key;
+                ++count;
+                return true;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    bool Erase(std::type_identity_t<TPtr> key) noexcept {
+        if (slots.empty() || key == nullptr) return false;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const TPtr cur = slots[index];
+            if (cur == nullptr) return false;
+            if (cur == key) break;
+            index = (index + 1) & mask;
+        }
+        --count;
+        std::size_t hole = index;
+        for (;;) {
+            index = (index + 1) & mask;
+            const TPtr nextKey = slots[index];
+            if (nextKey == nullptr) {
+                slots[hole] = nullptr;
+                return true;
+            }
+            const std::size_t ideal = Hash(nextKey) & mask;
+            if (((hole - ideal) & mask) < ((index - ideal) & mask)) {
+                slots[hole] = nextKey;
+                hole = index;
+            }
+        }
+    }
+
+private:
+    static std::size_t Hash(TPtr key) noexcept {
+        return MixPtr(reinterpret_cast<std::uintptr_t>(key));
+    }
+
+    void Reserve(std::size_t capacity) {
+        std::vector<TPtr> grown(capacity, nullptr);
+        const std::size_t mask = capacity - 1;
+        for (const TPtr key : slots) {
+            if (key == nullptr) continue;
+            std::size_t index = Hash(key) & mask;
+            while (grown[index] != nullptr) index = (index + 1) & mask;
+            grown[index] = key;
+        }
+        slots = std::move(grown);
+    }
+
+    std::vector<TPtr> slots;
+    std::size_t count = 0;
+};
+
 struct LangSetRegistry {
     std::mutex mutex;
-    std::unordered_set<const FcLangSet*> live;
-    std::unordered_set<FcLangSet*> owned;
+    FlatPtrSet<const FcLangSet*> live;
+    FlatPtrSet<FcLangSet*> owned;
 };
 
 LangSetRegistry& GetLangSetRegistry() {
@@ -68,20 +157,29 @@ LangSetRegistry& GetLangSetRegistry() {
 }
 
 struct FcLangSet {
-    std::array<bool, std::size(fontconfig_data::Languages)> known{};
-    std::set<std::string> extra;
+    static constexpr std::size_t KnownLanguageWords = (std::size(fontconfig_data::Languages) + 63u) / 64u;
+    std::array<std::uint64_t, KnownLanguageWords> known{};
+    std::vector<std::string> extra;
     std::vector<std::string> extraOrder;
+
+    bool HasKnown(std::size_t index) const noexcept {
+        return (known[index >> 6] & (std::uint64_t{1} << (index & 63u))) != 0;
+    }
+
+    void SetKnown(std::size_t index) noexcept {
+        known[index >> 6] |= std::uint64_t{1} << (index & 63u);
+    }
 
     FcLangSet() {
         auto& registry = GetLangSetRegistry();
         std::lock_guard lock(registry.mutex);
-        registry.live.insert(this);
+        registry.live.Insert(this);
     }
 
     FcLangSet(const FcLangSet& other) : known(other.known), extra(other.extra), extraOrder(other.extraOrder) {
         auto& registry = GetLangSetRegistry();
         std::lock_guard lock(registry.mutex);
-        registry.live.insert(this);
+        registry.live.Insert(this);
     }
 
     FcLangSet& operator=(const FcLangSet& other) = default;
@@ -89,7 +187,7 @@ struct FcLangSet {
     ~FcLangSet() {
         auto& registry = GetLangSetRegistry();
         std::lock_guard lock(registry.mutex);
-        registry.live.erase(this);
+        registry.live.Erase(this);
     }
 };
 
@@ -164,7 +262,26 @@ private:
 };
 
 int CompareIgnoringCase(std::string_view first, std::string_view second) {
-    CaseWalker left(first), right(second);
+    const std::size_t common = std::min(first.size(), second.size());
+    std::size_t i = 0;
+    while (i < common) {
+        const auto fc = static_cast<unsigned char>(first[i]);
+        const auto sc = static_cast<unsigned char>(second[i]);
+        if (fc >= 0xc0 || sc >= 0xc0) {
+            CaseWalker left(first.substr(i)), right(second.substr(i));
+            for (;;) {
+                const auto a = left.Next();
+                const auto b = right.Next();
+                if (!a || a != b) return static_cast<int>(a) - b;
+            }
+        }
+        const auto a = Lower(fc);
+        const auto b = Lower(sc);
+        if (!a || a != b) return static_cast<int>(a) - b;
+        ++i;
+    }
+    if (first.size() == second.size()) return 0;
+    CaseWalker left(first.substr(i)), right(second.substr(i));
     for (;;) {
         const auto a = left.Next();
         const auto b = right.Next();
@@ -241,13 +358,19 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = savedErrno; }
 };
 
+[[noreturn]] void RejectHandle(const void* handle, const char* caller) {
+    ErrnoGuard guard;
+    if (!GuestReadable_nid_no_patch(handle, sizeof(int))) GuestFault_nid_no_patch(caller);
+    throw std::invalid_argument(std::string(caller) + ": not a live object of this library");
+}
+
 class GuestWriteScope {
 public:
     GuestWriteScope(void* pointer, std::size_t bytes, const char* caller)
         : saved(), guard(pointer ? pointer : nullptr, pointer ? bytes : 0) {
         if (!bytes) return;
         if (!pointer || !guard.Open() || !GuestWritable_nid_no_patch(pointer, bytes))
-            NotImplemented_nid_no_patch(caller);
+            GuestFault_nid_no_patch(caller);
     }
     GuestWriteScope(const GuestWriteScope&) = delete;
     GuestWriteScope& operator=(const GuestWriteScope&) = delete;
@@ -258,21 +381,19 @@ private:
 };
 
 FcLangSet& RequireLangSet(FcLangSet* set, const char* caller) {
-    if (!set) NotImplemented_nid_no_patch(caller);
+    if (!set) GuestFault_nid_no_patch(caller);
     auto& registry = GetLangSetRegistry();
     std::lock_guard lock(registry.mutex);
-    const auto it = registry.live.find(set);
-    if (it == registry.live.end()) NotImplemented_nid_no_patch(caller);
-    return *const_cast<FcLangSet*>(*it);
+    if (!registry.live.Contains(set)) RejectHandle(set, caller);
+    return *set;
 }
 
 const FcLangSet& RequireLangSet(const FcLangSet* set, const char* caller) {
-    if (!set) NotImplemented_nid_no_patch(caller);
+    if (!set) GuestFault_nid_no_patch(caller);
     auto& registry = GetLangSetRegistry();
     std::lock_guard lock(registry.mutex);
-    const auto it = registry.live.find(set);
-    if (it == registry.live.end()) NotImplemented_nid_no_patch(caller);
-    return **it;
+    if (!registry.live.Contains(set)) RejectHandle(set, caller);
+    return *set;
 }
 
 struct ReleaseCharSet {
@@ -285,12 +406,12 @@ CharSetValue RetainCharSet(const FcCharSet* source, const char* caller = "Retain
     auto* set = const_cast<FcCharSet*>(source);
     if (set) {
         if (reinterpret_cast<std::uintptr_t>(set) % alignof(FcCharSet) != 0)
-            NotImplemented_nid_no_patch(caller);
+            RejectHandle(set, caller);
         {
             ErrnoGuard guard;
             GuestArena::GuestArenaPrepareHostRead_nid_no_patch(set, sizeof(FcCharSet));
             if (!GuestReadable_nid_no_patch(set, sizeof(FcCharSet)))
-                NotImplemented_nid_no_patch(caller);
+                GuestFault_nid_no_patch(caller);
         }
         GuestWriteScope writeScope(set, sizeof(FcCharSet), caller);
         set->references.fetch_add(1, std::memory_order_relaxed);
@@ -326,7 +447,7 @@ struct PatternValue {
         case FcTypeMatrix: value.u.m = &matrix; break;
         case FcTypeCharSet: value.u.c = charset.get(); break;
         case FcTypeLangSet: value.u.l = langset.get(); break;
-        default: NotImplemented_nid_no_patch(__func__);
+        default: throw std::logic_error("Fontconfig pattern holds a value of type " + std::to_string(type));
         }
         return value;
     }
@@ -334,29 +455,30 @@ struct PatternValue {
 
 template <typename T>
 void ReadGuestValue(T& destination, const T* source, const char* caller) {
-    if (!source) NotImplemented_nid_no_patch(caller);
+    if (!source) GuestFault_nid_no_patch(caller);
     ErrnoGuard guard;
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(destination));
     if (!GuestReadable_nid_no_patch(source, sizeof(destination)) || !GuestCopyIn_nid_no_patch(&destination, source, sizeof(destination)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 template <typename T>
 void WriteGuestValue(T* destination, const T& value, const char* caller) {
-    if (!destination) NotImplemented_nid_no_patch(caller);
+    if (!destination) GuestFault_nid_no_patch(caller);
     GuestWriteScope writeScope(destination, sizeof(value), caller);
     if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 template <typename T, typename TExtract>
 FcResult GetPatternTyped(const FcPattern* pattern, const char* object, int id, T* destination, FcType expectedType,
                          TExtract extract, const char* caller) {
+    if (!object) GuestFault_nid_no_patch(caller);
     FcValue found{};
     const auto result = FcPatternGet_nid_postfix(pattern, object, id, &found);
     if (result != FcResultMatch) return result;
     if (found.type != expectedType) return FcResultTypeMismatch;
-    if (!destination) NotImplemented_nid_no_patch(caller);
+    if (!destination) GuestFault_nid_no_patch(caller);
     WriteGuestValue(destination, extract(found), caller);
     return FcResultMatch;
 }
@@ -387,15 +509,17 @@ bool ValuesEqual(const PatternValue& first, const PatternValue& second) {
     case FcTypeLangSet: return first.langset->known == second.langset->known && first.langset->extra == second.langset->extra;
     case FcTypeMatrix: return first.matrix.xx == second.matrix.xx && first.matrix.xy == second.matrix.xy
         && first.matrix.yx == second.matrix.yx && first.matrix.yy == second.matrix.yy;
-    default: NotImplemented_nid_no_patch(__func__);
+    default: throw std::logic_error("Fontconfig pattern holds a value of type " + std::to_string(first.type));
     }
 }
 
 }
 
 struct FcPattern {
+    using ObjectEntry = std::pair<std::string, std::list<PatternValue>>;
+
     std::atomic<unsigned> references{1};
-    std::map<std::string, std::list<PatternValue>, std::less<>> objects;
+    std::vector<ObjectEntry> objects;
 
     FcPattern() = default;
     FcPattern(const FcPattern& other) : objects(other.objects) {}
@@ -403,9 +527,50 @@ struct FcPattern {
 
 namespace {
 
+using PatternObjectVector = std::vector<FcPattern::ObjectEntry>;
+
+PatternObjectVector::iterator LowerBoundObject(PatternObjectVector& objects, std::string_view name) {
+    return std::lower_bound(objects.begin(), objects.end(), name,
+                            [](const FcPattern::ObjectEntry& entry, std::string_view key) { return entry.first < key; });
+}
+
+PatternObjectVector::const_iterator LowerBoundObject(const PatternObjectVector& objects, std::string_view name) {
+    return std::lower_bound(objects.begin(), objects.end(), name,
+                            [](const FcPattern::ObjectEntry& entry, std::string_view key) { return entry.first < key; });
+}
+
+PatternObjectVector::iterator FindObject(PatternObjectVector& objects, std::string_view name) {
+    const auto it = LowerBoundObject(objects, name);
+    return it != objects.end() && it->first == name ? it : objects.end();
+}
+
+PatternObjectVector::const_iterator FindObject(const PatternObjectVector& objects, std::string_view name) {
+    const auto it = LowerBoundObject(objects, name);
+    return it != objects.end() && it->first == name ? it : objects.end();
+}
+
+std::list<PatternValue>& EmplaceOrGetObject(PatternObjectVector& objects, std::string_view name) {
+    if (!objects.empty() && objects.back().first < name) {
+        return objects.emplace_back(std::string(name), std::list<PatternValue>{}).second;
+    }
+    const auto it = LowerBoundObject(objects, name);
+    if (it != objects.end() && it->first == name) return it->second;
+    return objects.emplace(it, std::string(name), std::list<PatternValue>{})->second;
+}
+
+void EmplaceObject(PatternObjectVector& objects, std::string_view name, std::list<PatternValue> values) {
+    if (objects.empty() || objects.back().first < name) {
+        objects.emplace_back(std::string(name), std::move(values));
+        return;
+    }
+    const auto it = LowerBoundObject(objects, name);
+    if (it != objects.end() && it->first == name) it->second = std::move(values);
+    else objects.emplace(it, std::string(name), std::move(values));
+}
+
 struct PatternRegistry {
     std::mutex mutex;
-    std::unordered_set<FcPattern*> live;
+    FlatPtrSet<FcPattern*> live;
 };
 
 PatternRegistry& GetPatternRegistry() {
@@ -417,40 +582,38 @@ FcPattern* RegisterPattern(std::unique_ptr<FcPattern> pattern) {
     FcPattern* raw = pattern.get();
     auto& registry = GetPatternRegistry();
     std::lock_guard lock(registry.mutex);
-    registry.live.insert(raw);
+    registry.live.Insert(raw);
     return pattern.release();
 }
 
 FcPattern& RequirePattern(FcPattern* pattern, const char* caller) {
-    if (!pattern) NotImplemented_nid_no_patch(caller);
+    if (!pattern) GuestFault_nid_no_patch(caller);
     auto& registry = GetPatternRegistry();
     std::lock_guard lock(registry.mutex);
-    const auto it = registry.live.find(pattern);
-    if (it == registry.live.end()) NotImplemented_nid_no_patch(caller);
-    return **it;
+    if (!registry.live.Contains(pattern)) RejectHandle(pattern, caller);
+    return *pattern;
 }
 
 const FcPattern& RequirePattern(const FcPattern* pattern, const char* caller) {
-    if (!pattern) NotImplemented_nid_no_patch(caller);
+    if (!pattern) GuestFault_nid_no_patch(caller);
     auto& registry = GetPatternRegistry();
     std::lock_guard lock(registry.mutex);
-    const auto it = registry.live.find(const_cast<FcPattern*>(pattern));
-    if (it == registry.live.end()) NotImplemented_nid_no_patch(caller);
-    return **it;
+    if (!registry.live.Contains(const_cast<FcPattern*>(pattern))) RejectHandle(pattern, caller);
+    return *pattern;
 }
 
 FcBool AddValue(FcPattern* pattern, const char* object, PatternValue value, const char* caller) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(caller);
+    if (!pattern || !object) GuestFault_nid_no_patch(caller);
     auto& validated = RequirePattern(pattern, caller);
     const std::string name = FontconfigReadGuestCString_nid_no_patch(object, caller);
     if (!ValidType(name, value.type)) return 0;
-    const auto found = validated.objects.find(name);
-    if (found != validated.objects.end()) {
+    const auto found = LowerBoundObject(validated.objects, name);
+    if (found != validated.objects.end() && found->first == name) {
         found->second.push_back(std::move(value));
     } else {
         std::list<PatternValue> values;
         values.push_back(std::move(value));
-        validated.objects.emplace(name, std::move(values));
+        validated.objects.emplace(found, name, std::move(values));
     }
     return 1;
 }
@@ -509,7 +672,7 @@ bool SameTerritoryFamily(std::string_view first, std::string_view second) {
     return dash != std::string_view::npos && second.find('-') == dash && first.substr(0, dash) == second.substr(0, dash);
 }
 
-FcLangResult CompareLanguageSet(const FcLangSet& set, const std::set<std::string>& languages) {
+FcLangResult CompareLanguageSet(const FcLangSet& set, const std::vector<std::string>& languages) {
     auto best = FcLangDifferentLang;
     for (auto entry = languages.begin(); best > FcLangEqual && entry != languages.end(); ++entry)
         best = std::min(best, FcLangSetHasLang(&set, reinterpret_cast<const FcChar8*>(entry->c_str())));
@@ -517,15 +680,29 @@ FcLangResult CompareLanguageSet(const FcLangSet& set, const std::set<std::string
 }
 
 FcLangResult CompareLanguageSets(const FcLangSet& first, const FcLangSet& second) {
-    for (std::size_t i = 0; i < first.known.size(); ++i)
-        if (first.known[i] && second.known[i]) return FcLangEqual;
+    for (std::size_t w = 0; w < first.known.size(); ++w) {
+        if ((first.known[w] & second.known[w]) != 0) return FcLangEqual;
+    }
     auto best = FcLangDifferentLang;
-    for (std::size_t i = 0; i < first.known.size() && best == FcLangDifferentLang; ++i) {
-        if (!first.known[i]) continue;
-        for (std::size_t j = 0; j < second.known.size(); ++j) {
-            if (second.known[j] && SameTerritoryFamily(fontconfig_data::Languages[i], fontconfig_data::Languages[j])) {
-                best = FcLangDifferentTerritory;
-                break;
+    for (std::size_t w1 = 0; w1 < first.known.size() && best == FcLangDifferentLang; ++w1) {
+        std::uint64_t mask1 = first.known[w1];
+        while (mask1 != 0 && best == FcLangDifferentLang) {
+            const unsigned bit1 = static_cast<unsigned>(std::countr_zero(mask1));
+            mask1 &= mask1 - 1;
+            const std::size_t i = (w1 << 6) + bit1;
+            for (std::size_t w2 = 0; w2 < second.known.size(); ++w2) {
+                std::uint64_t mask2 = second.known[w2];
+                bool matched = false;
+                while (mask2 != 0) {
+                    const unsigned bit2 = static_cast<unsigned>(std::countr_zero(mask2));
+                    mask2 &= mask2 - 1;
+                    if (SameTerritoryFamily(fontconfig_data::Languages[i], fontconfig_data::Languages[(w2 << 6) + bit2])) {
+                        best = FcLangDifferentTerritory;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) break;
             }
         }
     }
@@ -662,7 +839,7 @@ FcLangSet* APS5_VABI FcLangSetCreate() {
         auto created = std::make_unique<FcLangSet>();
         auto& registry = GetLangSetRegistry();
         std::lock_guard lock(registry.mutex);
-        registry.owned.insert(created.get());
+        registry.owned.Insert(created.get());
         return created.release();
     } catch (const std::bad_alloc&) {
         return nullptr;
@@ -671,35 +848,33 @@ FcLangSet* APS5_VABI FcLangSetCreate() {
 
 void APS5_VABI FcLangSetDestroy(FcLangSet* set) {
     if (!set) return;
-    FcLangSet* victim = nullptr;
     {
         auto& registry = GetLangSetRegistry();
         std::lock_guard lock(registry.mutex);
-        const auto it = registry.owned.find(set);
-        if (it == registry.owned.end()) NotImplemented_nid_no_patch(__func__);
-        victim = *it;
-        registry.owned.erase(it);
+        if (!registry.owned.Erase(set)) RejectHandle(set, __func__);
     }
-    delete victim;
+    delete set;
 }
 
 FcBool APS5_VABI FcLangSetAdd(FcLangSet* set, const FcChar8* language) {
-    if (!set || !language) NotImplemented_nid_no_patch(__func__);
+    if (!set || !language) GuestFault_nid_no_patch(__func__);
     auto& validated = RequireLangSet(set, __func__);
     try {
         const std::string name = FontconfigReadGuestCString_nid_no_patch(reinterpret_cast<const char*>(language), __func__);
         const auto entry = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), std::string_view(name),
             [](auto known, auto candidate) { return CompareLanguageIndex(known, candidate) < 0; });
         if (entry != std::end(fontconfig_data::Languages) && CompareLanguageIndex(*entry, name) == 0) {
-            validated.known[entry - std::begin(fontconfig_data::Languages)] = true;
+            validated.SetKnown(static_cast<std::size_t>(entry - std::begin(fontconfig_data::Languages)));
             return 1;
         }
-        const auto [insertedEntry, inserted] = validated.extra.emplace(name);
-        if (inserted) {
+        const auto extraIt = std::lower_bound(validated.extra.begin(), validated.extra.end(), name);
+        if (extraIt == validated.extra.end() || *extraIt != name) {
+            const auto insertedOffset = static_cast<std::ptrdiff_t>(extraIt - validated.extra.begin());
+            validated.extra.emplace(extraIt, name);
             try {
                 validated.extraOrder.emplace_back(name);
             } catch (...) {
-                validated.extra.erase(insertedEntry);
+                validated.extra.erase(validated.extra.begin() + insertedOffset);
                 throw;
             }
         }
@@ -710,24 +885,24 @@ FcBool APS5_VABI FcLangSetAdd(FcLangSet* set, const FcChar8* language) {
 }
 
 FcLangResult APS5_VABI FcLangSetHasLang(const FcLangSet* set, const FcChar8* language) {
-    if (!set || !language) NotImplemented_nid_no_patch(__func__);
+    if (!set || !language) GuestFault_nid_no_patch(__func__);
     const auto& validated = RequireLangSet(set, __func__);
     const std::string name = FontconfigReadGuestCString_nid_no_patch(reinterpret_cast<const char*>(language), __func__);
     const auto entry = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), std::string_view(name),
         [](auto known, auto candidate) { return CompareLanguageIndex(known, candidate) < 0; });
     const auto index = static_cast<int>(entry - std::begin(fontconfig_data::Languages));
-    if (entry != std::end(fontconfig_data::Languages) && CompareLanguageIndex(*entry, name) == 0 && validated.known[index])
+    if (entry != std::end(fontconfig_data::Languages) && CompareLanguageIndex(*entry, name) == 0 && validated.HasKnown(static_cast<std::size_t>(index)))
         return FcLangEqual;
     auto best = FcLangDifferentLang;
     for (int i = index - 1; i >= 0; --i) {
         const auto result = CompareLanguages(name, fontconfig_data::Languages[i]);
         if (result == FcLangDifferentLang) break;
-        if (validated.known[i]) best = std::min(best, result);
+        if (validated.HasKnown(static_cast<std::size_t>(i))) best = std::min(best, result);
     }
     for (auto i = static_cast<std::size_t>(index); i < std::size(fontconfig_data::Languages); ++i) {
         const auto result = CompareLanguages(name, fontconfig_data::Languages[i]);
         if (result == FcLangDifferentLang) break;
-        if (validated.known[i]) best = std::min(best, result);
+        if (validated.HasKnown(i)) best = std::min(best, result);
     }
     for (const auto& extra : validated.extra) best = std::min(best, CompareLanguages(name, extra));
     return best;
@@ -742,28 +917,26 @@ FcPattern* APS5_VABI FcPatternCreate() {
 }
 
 void APS5_VABI FcPatternDestroy_nid_postfix(FcPattern* pattern) {
-    if (!pattern) return;
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     FcPattern* victim = nullptr;
     {
         auto& registry = GetPatternRegistry();
         std::lock_guard lock(registry.mutex);
-        const auto it = registry.live.find(pattern);
-        if (it == registry.live.end()) NotImplemented_nid_no_patch(__func__);
-        if ((*it)->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            victim = *it;
-            registry.live.erase(it);
+        if (!registry.live.Contains(pattern)) RejectHandle(pattern, __func__);
+        if (pattern->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            victim = pattern;
+            registry.live.Erase(pattern);
         }
     }
     delete victim;
 }
 
 void APS5_VABI FcPatternReference(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     auto& registry = GetPatternRegistry();
     std::lock_guard lock(registry.mutex);
-    const auto it = registry.live.find(pattern);
-    if (it == registry.live.end()) NotImplemented_nid_no_patch(__func__);
-    (*it)->references.fetch_add(1, std::memory_order_relaxed);
+    if (!registry.live.Contains(pattern)) RejectHandle(pattern, __func__);
+    pattern->references.fetch_add(1, std::memory_order_relaxed);
 }
 
 FcPattern* APS5_VABI FcPatternDuplicate_nid_postfix(const FcPattern* pattern) {
@@ -778,23 +951,22 @@ FcPattern* APS5_VABI FcPatternDuplicate_nid_postfix(const FcPattern* pattern) {
 
 FcPattern* APS5_VABI FcPatternFilter(FcPattern* pattern, const FcObjectSet* objects) {
     if (!objects) return FcPatternDuplicate_nid_postfix(pattern);
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
-    const auto& validated = RequirePattern(pattern, __func__);
     FcObjectSet objectSet{};
     ReadGuestValue(objectSet, objects, __func__);
-    if (objectSet.nobject < 0 || (objectSet.nobject > 0 && !objectSet.objects)) NotImplemented_nid_no_patch(__func__);
+    if (objectSet.nobject > 0 && !objectSet.objects) GuestFault_nid_no_patch(__func__);
     try {
         auto copy = std::make_unique<FcPattern>();
         const auto arrayBase = reinterpret_cast<std::uintptr_t>(objectSet.objects);
         for (int i = 0; i < objectSet.nobject; ++i) {
             const auto offset = static_cast<std::size_t>(i);
-            if (offset > (std::numeric_limits<std::uintptr_t>::max() - arrayBase) / sizeof(const char*)) NotImplemented_nid_no_patch(__func__);
+            if (offset > (std::numeric_limits<std::uintptr_t>::max() - arrayBase) / sizeof(const char*)) GuestFault_nid_no_patch(__func__);
             const char* namePointer = nullptr;
             ReadGuestValue(namePointer, reinterpret_cast<const char* const*>(arrayBase + offset * sizeof(const char*)), __func__);
             const std::string name = FontconfigReadGuestCString_nid_no_patch(namePointer, __func__);
-            const auto entry = validated.objects.find(name);
+            const auto& validated = RequirePattern(pattern, __func__);
+            const auto entry = FindObject(validated.objects, name);
             if (entry == validated.objects.end()) continue;
-            auto& values = copy->objects[entry->first];
+            auto& values = EmplaceOrGetObject(copy->objects, entry->first);
             for (const auto& value : entry->second) values.push_back(value);
         }
         return RegisterPattern(std::move(copy));
@@ -827,20 +999,20 @@ FcBool APS5_VABI FcPatternEqual(const FcPattern* first, const FcPattern* second)
 }
 
 FcBool APS5_VABI FcPatternDel_nid_postfix(FcPattern* pattern, const char* object) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     auto& validated = RequirePattern(pattern, __func__);
     const std::string name = FontconfigReadGuestCString_nid_no_patch(object, __func__);
-    const auto entry = validated.objects.find(name);
+    const auto entry = FindObject(validated.objects, name);
     if (entry == validated.objects.end()) return 0;
     validated.objects.erase(entry);
     return 1;
 }
 
 FcBool APS5_VABI FcPatternRemove(FcPattern* pattern, const char* object, int id) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     auto& validated = RequirePattern(pattern, __func__);
     const std::string name = FontconfigReadGuestCString_nid_no_patch(object, __func__);
-    const auto entry = validated.objects.find(name);
+    const auto entry = FindObject(validated.objects, name);
     if (entry == validated.objects.end() || id < 0 || static_cast<std::size_t>(id) >= entry->second.size()) return 0;
     entry->second.erase(std::next(entry->second.begin(), id));
     if (entry->second.empty()) validated.objects.erase(entry);
@@ -848,14 +1020,13 @@ FcBool APS5_VABI FcPatternRemove(FcPattern* pattern, const char* object, int id)
 }
 
 FcResult APS5_VABI FcPatternGet_nid_postfix(const FcPattern* pattern, const char* object, int id, FcValue* value) {
-    if (!object) NotImplemented_nid_no_patch(__func__);
+    if (!object) GuestFault_nid_no_patch(__func__);
     const std::string name = FontconfigReadGuestCString_nid_no_patch(object, __func__);
     if (!pattern) return FcResultNoMatch;
     const auto& validated = RequirePattern(pattern, __func__);
-    const auto entry = validated.objects.find(name);
+    const auto entry = FindObject(validated.objects, name);
     if (entry == validated.objects.end()) return FcResultNoMatch;
     if (id < 0 || static_cast<std::size_t>(id) >= entry->second.size()) return FcResultNoId;
-    if (!value) NotImplemented_nid_no_patch(__func__);
     WriteGuestValue(value, std::next(entry->second.begin(), id)->View(), __func__);
     return FcResultMatch;
 }
@@ -893,6 +1064,7 @@ FcResult APS5_VABI FcPatternGetLangSet(const FcPattern* pattern, const char* obj
 }
 
 FcBool APS5_VABI FcPatternAddInteger_nid_postfix(FcPattern* pattern, const char* object, int value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeInteger;
@@ -902,6 +1074,7 @@ FcBool APS5_VABI FcPatternAddInteger_nid_postfix(FcPattern* pattern, const char*
 }
 
 FcBool APS5_VABI FcPatternAddBool_nid_postfix(FcPattern* pattern, const char* object, FcBool value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeBool;
@@ -911,6 +1084,7 @@ FcBool APS5_VABI FcPatternAddBool_nid_postfix(FcPattern* pattern, const char* ob
 }
 
 FcBool APS5_VABI FcPatternAddDouble(FcPattern* pattern, const char* object, double value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeDouble;
@@ -920,7 +1094,7 @@ FcBool APS5_VABI FcPatternAddDouble(FcPattern* pattern, const char* object, doub
 }
 
 FcBool APS5_VABI FcPatternAddString(FcPattern* pattern, const char* object, const FcChar8* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     if (!value) return 0;
     try {
         PatternValue entry;
@@ -931,7 +1105,7 @@ FcBool APS5_VABI FcPatternAddString(FcPattern* pattern, const char* object, cons
 }
 
 FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, const FcCharSet* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     try {
@@ -943,7 +1117,7 @@ FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, con
 }
 
 FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, const FcLangSet* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     const auto& validated = RequireLangSet(value, __func__);
@@ -956,7 +1130,7 @@ FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, con
 }
 
 FcBool APS5_VABI FcPatternAddMatrix(FcPattern* pattern, const char* object, const FcMatrix* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     try {
@@ -978,8 +1152,8 @@ FcPattern* APS5_VABI FcFontRenderPrepare(FcConfig* config, FcPattern* pattern, F
             if (IsNameLanguage(object)) continue;
             if (object == "family" || object == "style" || object == "fullname") {
                 const auto language = object + "lang";
-                const auto fontLanguages = validatedFont.objects.find(language);
-                const auto patternLanguages = validatedPattern.objects.find(language);
+                const auto fontLanguages = FindObject(validatedFont.objects, language);
+                const auto patternLanguages = FindObject(validatedPattern.objects, language);
                 if (fontLanguages != validatedFont.objects.end() && patternLanguages != validatedPattern.objects.end()) {
                     std::size_t chosen = 1;
                     if (!CompareLists(Matcher::Lang, patternLanguages->second, fontLanguages->second, nullptr, &chosen))
@@ -999,29 +1173,30 @@ FcPattern* APS5_VABI FcFontRenderPrepare(FcConfig* config, FcPattern* pattern, F
                             ++tag;
                         }
                     }
-                    prepared->objects.emplace(object, std::move(names));
-                    prepared->objects.emplace(language, std::move(languages));
+                    EmplaceObject(prepared->objects, object, std::move(names));
+                    EmplaceObject(prepared->objects, language, std::move(languages));
                     continue;
                 }
                 if (fontLanguages != validatedFont.objects.end()) {
-                    prepared->objects.emplace(object, values);
-                    prepared->objects.emplace(language, fontLanguages->second);
+                    EmplaceObject(prepared->objects, object, values);
+                    EmplaceObject(prepared->objects, language, fontLanguages->second);
                     continue;
                 }
             }
-            const auto requested = validatedPattern.objects.find(object);
+            const auto requested = FindObject(validatedPattern.objects, object);
             if (requested == validatedPattern.objects.end()) {
-                prepared->objects.emplace(object, values);
+                EmplaceObject(prepared->objects, object, values);
                 continue;
             }
             PatternValue best;
             if (!CompareLists(MatcherFor(object), requested->second, values, &best, nullptr)) return nullptr;
             std::list<PatternValue> chosen;
             chosen.push_back(std::move(best));
-            prepared->objects.emplace(object, std::move(chosen));
+            EmplaceObject(prepared->objects, object, std::move(chosen));
         }
         for (const auto& [object, values] : validatedPattern.objects)
-            if (!validatedFont.objects.contains(object) && !IsNameLanguage(object)) prepared->objects.emplace(object, values);
+            if (FindObject(validatedFont.objects, object) == validatedFont.objects.end() && !IsNameLanguage(object))
+                EmplaceObject(prepared->objects, object, values);
         if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
         return RegisterPattern(std::move(prepared));
     } catch (const std::bad_alloc&) {
@@ -1032,12 +1207,12 @@ FcPattern* APS5_VABI FcFontRenderPrepare(FcConfig* config, FcPattern* pattern, F
 }
 
 std::string FontconfigReadGuestCString_nid_no_patch(const char* source, const char* caller) {
-    if (!source) NotImplemented_nid_no_patch(caller);
+    if (!source) GuestFault_nid_no_patch(caller);
     std::string result;
     const auto base = reinterpret_cast<std::uintptr_t>(source);
     std::size_t offset = 0;
     for (;;) {
-        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) NotImplemented_nid_no_patch(caller);
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(caller);
         const auto current = base + offset;
         const std::size_t toPageEnd = 4096u - (current % 4096u);
         const std::size_t chunk = toPageEnd < 256u ? toPageEnd : 256u;
@@ -1049,7 +1224,7 @@ std::string FontconfigReadGuestCString_nid_no_patch(const char* source, const ch
             GuestArena::GuestArenaPrepareHostRead_nid_no_patch(address, chunk);
             ok = GuestReadable_nid_no_patch(address, chunk) && GuestCopyIn_nid_no_patch(buffer, address, chunk);
         }
-        if (!ok) NotImplemented_nid_no_patch(caller);
+        if (!ok) GuestFault_nid_no_patch(caller);
         if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', chunk))) {
             result.append(buffer, static_cast<std::size_t>(end - buffer));
             return result;
@@ -1062,20 +1237,51 @@ std::string FontconfigReadGuestCString_nid_no_patch(const char* source, const ch
 std::vector<std::string> FontconfigLanguages_nid_no_patch(const FcLangSet* set, bool enumerate) {
     const auto& validated = RequireLangSet(set, __func__);
     std::vector<std::string> result;
-    const auto* order = enumerate ? fontconfig_data::Languages : fontconfig_data::FormatLanguages;
-    for (std::size_t i = 0; i < std::size(fontconfig_data::Languages); ++i) {
-        const auto language = order[i];
-        const auto found = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), language);
-        if (found != std::end(fontconfig_data::Languages) && *found == language &&
-            validated.known[found - std::begin(fontconfig_data::Languages)]) result.emplace_back(language);
+    if (enumerate) {
+        for (std::size_t w = 0; w < validated.known.size(); ++w) {
+            std::uint64_t word = validated.known[w];
+            while (word != 0) {
+                const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+                const std::size_t idx = w * 64u + bit;
+                if (idx < std::size(fontconfig_data::Languages)) result.emplace_back(fontconfig_data::Languages[idx]);
+                word &= word - 1;
+            }
+        }
+    } else {
+        static constexpr std::uint16_t kMissing = std::numeric_limits<std::uint16_t>::max();
+        static_assert(std::size(fontconfig_data::Languages) < kMissing);
+        static const auto formatIndices = [] {
+            std::array<std::uint16_t, std::size(fontconfig_data::FormatLanguages)> map{};
+            for (std::size_t i = 0; i < std::size(fontconfig_data::FormatLanguages); ++i) {
+                const auto language = fontconfig_data::FormatLanguages[i];
+                const auto found = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), language);
+                map[i] = (found != std::end(fontconfig_data::Languages) && *found == language)
+                    ? static_cast<std::uint16_t>(found - std::begin(fontconfig_data::Languages))
+                    : kMissing;
+            }
+            return map;
+        }();
+        for (std::size_t i = 0; i < std::size(fontconfig_data::FormatLanguages); ++i) {
+            const auto idx = formatIndices[i];
+            if (idx != kMissing && validated.HasKnown(idx)) result.emplace_back(fontconfig_data::FormatLanguages[i]);
+        }
     }
     for (const auto& extra : validated.extraOrder) result.push_back(extra);
     return result;
 }
 
 std::string FontconfigDowncase_nid_no_patch(std::string_view text) {
-    CaseWalker walker(text);
     std::string result;
-    while (const auto c = walker.Next()) result.push_back(static_cast<char>(c));
+    result.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c == 0) return result;
+        if (c >= 0xc0) {
+            CaseWalker walker(text.substr(i));
+            while (const auto next = walker.Next()) result.push_back(static_cast<char>(next));
+            return result;
+        }
+        result.push_back(static_cast<char>(Lower(c)));
+    }
     return result;
 }

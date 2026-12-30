@@ -3,12 +3,15 @@
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <iterator>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace {
@@ -28,10 +31,22 @@ void Require(bool value, const char* what) {
     std::abort();
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 struct UserMessage {
     std::int32_t buttonType;
     std::int32_t pad;
     const char* message;
+    const char* const* buttons = nullptr;
 };
 
 struct Param {
@@ -56,7 +71,7 @@ void Results() {
     Require(sceMsgDialogInitialize() == 0, "initialize");
     Require(sceMsgDialogGetResult(&result) == ErrNotFinished, "a result before any dialog");
     Require(sceMsgDialogGetResult(nullptr) == ErrArgNull, "a null result pointer");
-    UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};
+    UserMessage focusNo{7, 0, "Delete?"};
     Param focusParam(MsgDialog::ModeUserMsg, &focusNo);
     Require(sceMsgDialogOpen(&focusParam) == 0, "open without a presenter");
     for (int read = 0; read < 3; ++read) Require(sceMsgDialogGetResult(&result) == ErrNotFinished, "a result of a running dialog");
@@ -66,7 +81,7 @@ void Results() {
     Require(sceMsgDialogGetResult(&result) == 0, "the result of a finished dialog");
     Require(result.mode == 0 && result.result == 0 && result.button_id == 2, "a YES_NO_FOCUS_NO dialog without UI did not answer NO with result 0");
     Require(std::all_of(std::begin(result.reserved), std::end(result.reserved), [](char byte) { return byte == 0; }), "the reserved bytes of the result were not cleared");
-    Require(sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)) == ErrArgNull, "an unwritable result pointer");
+    Require(Faults([] { sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)); }, "sceMsgDialogGetResult"), "an unwritable result pointer faults");
 
     ModalDialogSetPresenter_nid_postfix(true);
     UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};
@@ -81,6 +96,24 @@ void Results() {
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogGetStatus() == StatusFinished, "the second dialog did not finish");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the picked YES button was not returned");
+    const char* labels[] = {"Save", "Discard"};
+    UserMessage custom{9, 0, "Keep changes?", labels};
+    Param customParam(MsgDialog::ModeUserMsg, &custom);
+    Require(sceMsgDialogOpen(&customParam) == 0 && Session() == ModalDialogState::Showing, "the custom buttons were skipped");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the first custom button was not returned");
+    Require(sceMsgDialogOpen(&customParam) == 0, "the custom dialog did not reopen");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "cancel did not choose the second custom button");
+    for (const int buttonType : {7, 8}) {
+        UserMessage focusSecond{buttonType, 0, "Delete?"};
+        Param secondParam(MsgDialog::ModeUserMsg, &focusSecond);
+        Require(sceMsgDialogOpen(&secondParam) == 0 && Session() == ModalDialogState::Showing, "a dialog that focuses the second button was not shown");
+        ModalDialogView view;
+        Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && !view.buttons[0].selected && view.buttons[1].selected, "the second button was not focused");
+        ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+        Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "confirming the focused second button did not return it");
+    }
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing, "a third dialog was not shown");
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
@@ -88,6 +121,44 @@ void Results() {
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
+void ClosePreservesConcurrentAnswer() {
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0, "initialize for concurrent close");
+    UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};
+    Param param(MsgDialog::ModeUserMsg, &yesNo);
+    constexpr int rounds = 512;
+    std::atomic<bool> confirm{false};
+    std::thread player([&] {
+        for (int round = 0; round < rounds; ++round) {
+            while (!confirm.load()) std::this_thread::yield();
+            ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+            confirm.store(false);
+        }
+    });
+    for (int round = 0; round < rounds; ++round) {
+        Require(sceMsgDialogOpen(&param) == 0, "open for concurrent close");
+        ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+        ModalDialogView view;
+        Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && view.buttons[1].selected, "NO was not focused");
+        confirm.store(true);
+        const int code = sceMsgDialogClose();
+        while (confirm.load()) std::this_thread::yield();
+        MsgDialogResult result{};
+        Require(sceMsgDialogGetResult(&result) == 0, "missing result after concurrent close");
+        std::size_t chosen = 0;
+        const auto state = Session(&chosen);
+        if (state == ModalDialogState::Answered) {
+            Require(chosen == 1 && result.button_id == MsgDialog::ButtonIdNo, "concurrent close discarded NO");
+            Require(code == ErrNotRunning, "close succeeded after the answer");
+        } else {
+            Require(state == ModalDialogState::Closed && code == 0 && result.button_id == MsgDialog::ButtonIdOk, "close lost to late input");
+        }
+    }
+    player.join();
+    Require(sceMsgDialogTerminate() == 0, "terminate after concurrent close");
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
@@ -206,14 +277,36 @@ void WithoutFlips() {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void LogTextSanitization() {
+    const std::string utf8 = "Caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x98\x80";
+    Require(MsgDialog::LogText(utf8) == utf8, "valid multi-byte UTF-8 text was not preserved");
+
+    const std::string controls = std::string("a\0b\x01\x1F\n~\x7F", 8);
+    Require(MsgDialog::LogText(controls) == "a?b??\n~?", "ASCII control bytes or DEL were not sanitized");
+
+    const std::string splitAt159 = std::string(159, 'a') + "\xC3\xA9";
+    Require(MsgDialog::LogText(splitAt159) == std::string(159, 'a'), "truncation at 160 bytes split a 2-byte UTF-8 character");
+
+    const std::string fitAt160 = std::string(158, 'a') + "\xC3\xA9";
+    Require(MsgDialog::LogText(fitAt160) == fitAt160, "2-byte UTF-8 character fitting in 160 bytes was truncated");
+
+    const std::string split3At158 = std::string(158, 'a') + "\xE4\xB8\xAD";
+    Require(MsgDialog::LogText(split3At158) == std::string(158, 'a'), "truncation at 160 bytes split a 3-byte UTF-8 character");
+
+    const std::string invalidBytes = "ok\xFF\x80\xC0\xAF\xE0\x9F\xBF\xED\xA0\x80\xF0\x8F\xBF\xBF\xF4\x90\x80\x80!";
+    Require(MsgDialog::LogText(invalidBytes) == "ok??????????????????!", "invalid UTF-8 bytes were not replaced with '?'");
+}
+
 }
 
 int main() {
     Results();
+    ClosePreservesConcurrentAnswer();
     Headless();
     Shown();
     NotPresented();
     WithoutFlips();
     OtherLibraryDialog();
+    LogTextSanitization();
     ModalDialogSetPresenter_nid_postfix(false);
 }

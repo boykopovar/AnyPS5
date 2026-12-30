@@ -40,6 +40,7 @@ int main() {
     Require(!WKPageCanDelete(pageRef));
     Require(!WKPageIsPlayingAudio(pageRef));
     Require(!WKPageSupportsTextEncoding(pageRef));
+    Require(!WKPageSupportsTextZoom(pageRef));
 
     WKPageSetControlledByAutomation(pageRef, true);
     Require(WKPageGetIsControlledByAutomation(pageRef));
@@ -65,8 +66,10 @@ int main() {
 
     page->mainFrame = NKWebKit::Make<NKWebKit::Frame>();
     Require(WKPageSupportsTextEncoding(pageRef));
+    Require(WKPageSupportsTextZoom(pageRef));
     page->mainFrame->isDisplayingStandaloneImageDocument = true;
     Require(!WKPageSupportsTextEncoding(pageRef));
+    Require(!WKPageSupportsTextZoom(pageRef));
 
     const void* historyType = WKPageGetSessionHistoryURLValueType();
     const void* itemType = WKPageGetSessionBackForwardListItemValueType();
@@ -84,9 +87,9 @@ int main() {
     RequireThrows<std::logic_error>([&] { WKPageSetApplicationNameForUserAgent(pageRef, suspendedText); });
     RequireThrows<std::logic_error>([&] { WKPageSetCustomUserAgent(pageRef, suspendedText); });
     RequireThrows<std::logic_error>([&] { WKPageSetCustomTextEncodingName(pageRef, suspendedText); });
-    RequireThrows<std::logic_error>([&] { WKPageSetBackgroundExtendsBeyondPage(pageRef, true); });
+    RequireThrows<std::logic_error>([&] { WKPageSetBackgroundExtendsBeyondPage(pageRef, false); });
     WKRelease(suspendedText);
-    Require(!WKPageBackgroundExtendsBeyondPage(pageRef));
+    Require(WKPageBackgroundExtendsBeyondPage(pageRef));
     Require(WKPageIsClosed(pageRef) == false);
     page->isSuspended = false;
 
@@ -99,6 +102,7 @@ int main() {
     RequireThrows<std::invalid_argument>([] { WKPageCanDelete(nullptr); });
     RequireThrows<std::invalid_argument>([] { WKPageIsPlayingAudio(nullptr); });
     RequireThrows<std::invalid_argument>([] { WKPageSupportsTextEncoding(nullptr); });
+    RequireThrows<std::invalid_argument>([] { WKPageSupportsTextZoom(nullptr); });
     auto frame = NKWebKit::Make<NKWebKit::Frame>();
     RequireThrows<std::invalid_argument>([&] { WKPageIsPlayingAudio(frame.Get()); });
     RequireThrows<std::invalid_argument>([&] { WKPageSetMediaCaptureEnabled(frame.Get(), true); });

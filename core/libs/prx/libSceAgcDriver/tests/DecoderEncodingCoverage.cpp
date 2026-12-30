@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <optional>
+#include <thread>
 #include <vector>
 
 using namespace ShaderRecompiler;
@@ -87,10 +89,61 @@ constexpr std::array<Case, 63> kEncodings{{
     {{{0x3cc0c18du}}, 1u, RdnaInstructionFamily::VOP2, RdnaOpcode::VXnorB32, "v_xnor_b32"},
 }};
 
+constexpr std::array<Case, 2> kGcnEncodings{{
+    {{{0xc7400000u}}, 1u, RdnaInstructionFamily::SMEM, RdnaOpcode::SDcacheInv, "gcn s_dcache_inv_vol"},
+    {{{0xc7c00000u}}, 1u, RdnaInstructionFamily::SMEM, RdnaOpcode::SDcacheInv, "gcn s_dcache_inv"},
+}};
+
+bool GcnOverrideStaysOnItsThread() {
+    const auto seenElsewhere = [] {
+        bool seen = false;
+        std::thread([&seen] { seen = GcnGuestShaders(); }).join();
+        return seen;
+    };
+    for (const bool title : {false, true}) {
+        SetGcnGuestShaders(title);
+        if (GcnGuestShaders() != title || ExchangeThreadGcnGuestShadersOverride(std::nullopt).has_value()) return false;
+        {
+            const ScopedGcnGuestShadersOverride outer(!title);
+            if (GcnGuestShaders() == title || seenElsewhere() != title) return false;
+            {
+                const ScopedGcnGuestShadersOverride inner(title);
+                if (GcnGuestShaders() != title) return false;
+            }
+            if (GcnGuestShaders() == title) return false;
+            const auto replaced = ExchangeThreadGcnGuestShadersOverride(std::nullopt);
+            if (replaced != std::optional<bool>(!title) || GcnGuestShaders() != title) return false;
+            if (ExchangeThreadGcnGuestShadersOverride(replaced).has_value() || GcnGuestShaders() == title) return false;
+        }
+        if (GcnGuestShaders() != title) return false;
+    }
+    SetGcnGuestShaders(false);
+    return true;
+}
+
 }
 
 int main() {
     int failures = 0;
+    if (!GcnOverrideStaysOnItsThread()) {
+        std::fprintf(stderr, "a thread's GCN decoding override was lost, kept too long or seen by another thread\n");
+        ++failures;
+    }
+    SetGcnGuestShaders(true);
+    for (const auto& test : kGcnEncodings) {
+        try {
+            const auto decoded = RdnaInstructionDecoder{}.Decode(std::vector<std::uint32_t>{test.words[0], EndProgram});
+            const RdnaInstruction& first = decoded.instructions.at(0u);
+            if (first.op != test.op || first.family != test.family) {
+                std::fprintf(stderr, "%s decodes to the wrong opcode or family\n", test.name);
+                ++failures;
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s was refused: %s\n", test.name, error.what());
+            ++failures;
+        }
+    }
+    SetGcnGuestShaders(false);
     for (const auto& test : kEncodings) {
         std::vector<std::uint32_t> code(test.words.begin(), test.words.begin() + test.wordCount);
         code.resize(Padding, NoOperation);

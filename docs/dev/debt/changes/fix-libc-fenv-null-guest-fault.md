@@ -1,0 +1,9 @@
+# libc
+
+## change [feholdexcept]
+
+- [feholdexcept](../../../core/libs/prx/libc/src/Math.cpp) (libSceLibcInternal, implemented in libc, NID `1kduKXMqx7k`) - null storage calls `GuestFault_nid_no_patch` before modifying the environment, as the system `libSceLibcInternal` of PS5 firmware 13.60 faults on it. Otherwise it matches that library: it saves both units in the 32-byte environment (the x87 `fnstenv` block and MXCSR at offset 28), masks the x87 exceptions keeping rounding and precision, clears the x87 status, sets MXCSR to `(csr & ~0x3f) | 0x1f80` and returns 0, as FreeBSD 11 amd64 [fenv.c](https://github.com/freebsd/freebsd-src/blob/4554bee35405b36ea19e9e60d6abe6ea534e36e0/lib/msun/amd64/fenv.c) does. The NID comes from the public 3.20 stub inventory
+
+## change [feupdateenv, __fe_dfl_env]
+
+- [feupdateenv, __fe_dfl_env](../../../core/libs/prx/libc/src/Math.cpp) (libSceLibcInternal, implemented in libc, NID `YXQ4gXamCrY`) - a null environment calls `GuestFault_nid_no_patch`, as the system `libSceLibcInternal` of PS5 firmware 13.60 faults on it (`SIGSEGV`). MXCSR bits the host's `FXSAVE` mask lacks (zero mask: `0xffbf`) still throw before changing state: that library faults on `0xffff9fc0` (`SIGBUS`), but the host mask is not the console's. Otherwise it matches that library: it restores the 32-byte environment and raises the union of the x87 and MXCSR flags pending before the call in both units, as FreeBSD 11.4 amd64 [fenv.c](https://github.com/freebsd/freebsd-src/blob/d106002967eff712894ab8b5337bbbff106ce5e0/lib/msun/amd64/fenv.c) does, and an unmasked pending flag traps. `__fe_dfl_env` holds the 32 bytes that library exports: x87 control `0xffff037f`, status `0xffff0000`, tag `0xffffffff`, `0xffff` at offset 26 and MXCSR `0x9fc0`. State belongs to the current host thread

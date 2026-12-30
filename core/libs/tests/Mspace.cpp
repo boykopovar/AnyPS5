@@ -8,7 +8,9 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +23,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+
+#include "GuardedBuffer.hpp"
 
 static void Require(bool value) {
     if (!value) { std::fputs("Mspace check failed\n", stderr); std::abort(); }
@@ -220,13 +224,169 @@ static void CheckReallocalignInPlace() {
     Require(sceLibcMspaceDestroy_nid_postfix(handle) == 0);
 }
 
+static void CheckShrunkBlockGivesBackItsTail() {
+    const auto check = [](auto&& resize) {
+        alignas(64) static std::array<unsigned char, 65536> storage{};
+        void* arena = sceLibcMspaceCreate_nid_postfix("shrink", storage.data(), storage.size(), 0);
+        Require(arena == storage.data());
+        auto* block = static_cast<unsigned char*>(sceLibcMspaceMalloc_nid_postfix(arena, 40000));
+        Require(block != nullptr);
+        for (int i = 0; i < 1000; ++i) block[i] = static_cast<unsigned char>(i);
+        Require(resize(arena, block, 1000) == block);
+        void* second = sceLibcMspaceMalloc_nid_postfix(arena, 40000);
+        if (second == nullptr) std::fputs("a block shrunk to 1000 bytes still holds its old 40000\n", stderr);
+        Require(second != nullptr);
+        std::memset(second, 0xff, 40000);
+        for (int i = 0; i < 1000; ++i) Require(block[i] == static_cast<unsigned char>(i));
+        sceLibcMspaceFree_nid_postfix(arena, second);
+        MallocManagedSize stats{sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+        Require(sceLibcMspaceMallocStats_nid_postfix(arena, &stats) == 0);
+        Require(stats.currentInuseSize == sceLibcMspaceMallocUsableSize_nid_postfix(block) && stats.currentInuseSize < 2000);
+        sceLibcMspaceFree_nid_postfix(arena, block);
+        Require(sceLibcMspaceMalloc_nid_postfix(arena, storage.size() - 256) != nullptr);
+        Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
+    };
+    check([](void* arena, void* block, std::size_t size) { return sceLibcMspaceRealloc_nid_postfix(arena, block, size); });
+    check([](void* arena, void* block, std::size_t size) { return sceLibcMspaceReallocalign_nid_postfix(arena, block, 32, size); });
+}
+
+static void CheckAcceptedFlags() {
+    alignas(64) static std::array<unsigned char, 65536> storage{};
+    void* diagnostics = sceLibcMspaceCreate_nid_postfix("diagnostics", storage.data(), storage.size(), 4);
+    Require(diagnostics == storage.data());
+    Require(sceLibcMspaceDestroy_nid_postfix(diagnostics) == 0);
+    void* both = sceLibcMspaceCreate_nid_postfix("both", storage.data(), storage.size(), 5);
+    Require(both == storage.data());
+    Require(sceLibcMspaceDestroy_nid_postfix(both) == 0);
+    *__error_nid_postfix() = 0;
+    Require(sceLibcMspaceCreate_nid_postfix("unknown", storage.data(), storage.size(), 8) == nullptr);
+    Require(*__error_nid_postfix() == 22);
+}
+
+static void CheckUnreadableArena() {
+    auto faults = [](auto&& call, const char* exportName) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with(exportName) && message.find("faults on") != std::string::npos;
+        }
+        return false;
+    };
+    {
+        GuardedBuffer guard;
+        const std::size_t size = 4064;
+        auto* base = guard.At<char>(size);
+        void* arena = sceLibcMspaceCreate_nid_postfix("readonly", base, size, 0);
+        Require(arena == base);
+        guard.ReadOnly();
+        MallocManagedSize beforeCalloc{sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+        Require(sceLibcMspaceMallocStats_nid_postfix(arena, &beforeCalloc) == 0);
+        Require(faults([&] { sceLibcMspaceCalloc_nid_postfix(arena, 1, 64); }, "sceLibcMspaceCalloc_nid_postfix"));
+        MallocManagedSize afterCalloc{sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+        Require(sceLibcMspaceMallocStats_nid_postfix(arena, &afterCalloc) == 0);
+        Require(afterCalloc.currentInuseSize == beforeCalloc.currentInuseSize);
+        Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
+    }
+    {
+        GuardedBuffer guard;
+        const std::size_t size = 4064;
+        auto* base = guard.At<char>(size);
+        void* arena = sceLibcMspaceCreate_nid_postfix("readonly", base, size, 0);
+        Require(arena == base);
+        void* first = sceLibcMspaceMalloc_nid_postfix(arena, 64);
+        void* second = sceLibcMspaceMalloc_nid_postfix(arena, 64);
+        void* tail = sceLibcMspaceMalloc_nid_postfix(arena, size - 64 - 128);
+        Require(first != nullptr && second != nullptr && tail != nullptr);
+        sceLibcMspaceFree_nid_postfix(arena, tail);
+        guard.ReadOnly();
+        Require(faults([&] { sceLibcMspaceRealloc_nid_postfix(arena, first, 256); }, "sceLibcMspaceRealloc_nid_postfix"));
+        Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
+    }
+    {
+        GuardedBuffer guard;
+        const std::size_t size = 4064;
+        auto* base = guard.At<char>(size);
+        void* arena = sceLibcMspaceCreate_nid_postfix("readonly", base, size, 0);
+        Require(arena == base);
+        void* first = sceLibcMspaceMalloc_nid_postfix(arena, 64);
+        void* second = sceLibcMspaceMalloc_nid_postfix(arena, 64);
+        void* tail = sceLibcMspaceMalloc_nid_postfix(arena, size - 64 - 128);
+        Require(first != nullptr && second != nullptr && tail != nullptr);
+        sceLibcMspaceFree_nid_postfix(arena, tail);
+        guard.ReadOnly();
+        Require(faults([&] { sceLibcMspaceReallocalign_nid_postfix(arena, first, 32, 256); },
+                       "sceLibcMspaceReallocalign_nid_postfix"));
+        Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
+    }
+}
+
+static void CheckStatsBlock() {
+    alignas(64) static std::array<unsigned char, 65536> storage{};
+    void* arena = sceLibcMspaceCreate_nid_postfix("stats", storage.data(), storage.size(), 0);
+    Require(arena == storage.data());
+    void* block = sceLibcMspaceMalloc_nid_postfix(arena, 1024);
+    Require(block != nullptr);
+    using Stats = decltype(&sceLibcMspaceMallocStats_nid_postfix);
+    const auto faults = [](Stats stats, void* heap, MallocManagedSize* target, const std::string& name) {
+        errno = 71;
+        try {
+            stats(heap, target);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what()).starts_with(name + " called with an input the console module faults on") && errno == 71;
+        }
+        return false;
+    };
+    const std::array<std::pair<Stats, const char*>, 2> functions{{{sceLibcMspaceMallocStats_nid_postfix, "sceLibcMspaceMallocStats"},
+                                                                  {sceLibcMspaceMallocStatsFast_nid_postfix, "sceLibcMspaceMallocStatsFast"}}};
+    for (const auto& [stats, name] : functions) {
+        for (const unsigned version : {0u, 1u, 2u, 0xaaaau}) {
+            for (const unsigned size : {0u, 8u, 0x27u, 0x28u, 0x29u, 0x30u, 0x40u, 0xffffu}) {
+                if (size == sizeof(MallocManagedSize) && version == 1) continue;
+                MallocManagedSize record;
+                std::memset(&record, 0xaa, sizeof(record));
+                record.size = static_cast<std::uint16_t>(size);
+                record.version = static_cast<std::uint16_t>(version);
+                const MallocManagedSize before = record;
+                Require(stats(arena, &record) == 1);
+                Require(std::memcmp(&record, &before, sizeof(record)) == 0);
+            }
+        }
+        MallocManagedSize record;
+        std::memset(&record, 0xaa, sizeof(record));
+        record.size = sizeof(record);
+        record.version = 1;
+        Require(stats(arena, &record) == 0);
+        Require(record.size == sizeof(record) && record.version == 1 && record.reserved == 0xaaaaaaaau);
+        Require(record.maxSystemSize == storage.size() && record.currentSystemSize == storage.size());
+        Require(record.maxInuseSize == 1024 && record.currentInuseSize == 1024);
+        Require(stats(arena, nullptr) == 0);
+        record.version = 0;
+        Require(faults(stats, arena, reinterpret_cast<MallocManagedSize*>(0x10), name));
+        Require(faults(stats, nullptr, &record, name));
+        Require(faults(stats, reinterpret_cast<void*>(0x10), &record, name));
+        GuardedBuffer guarded;
+        auto* const page = guarded.At<MallocManagedSize>(1);
+        page->size = sizeof(record);
+        page->version = 1;
+        guarded.ReadOnly();
+        Require(faults(stats, arena, page, name));
+    }
+    sceLibcMspaceFree_nid_postfix(arena, block);
+    Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
+}
+
 int main() {
+    CheckStatsBlock();
     CheckUnwritableResult();
+    CheckUnreadableArena();
     CheckPaf();
     CheckAlignment();
+    CheckAcceptedFlags();
     CheckAdjacentBlocks();
     CheckMovedBlockKeepsUsableBytes();
     CheckReallocalignInPlace();
+    CheckShrunkBlockGivesBackItsTail();
     alignas(16) std::array<unsigned char, 65536> storage{};
     void* arena = sceLibcMspaceCreate_nid_postfix("test", storage.data(), storage.size(), 0);
     Require(arena != nullptr);
@@ -306,7 +466,7 @@ int main() {
     Require(stats.currentSystemSize == storage.size() && stats.maxSystemSize == storage.size());
     Require(stats.currentInuseSize == 0 && stats.maxInuseSize >= storage.size() - 256);
     MallocManagedSize shortStats{8, 1, 0, 0, 0, 0, 0};
-    Require(sceLibcMspaceMallocStatsFast_nid_postfix(arena, &shortStats) == 22);
+    Require(sceLibcMspaceMallocStatsFast_nid_postfix(arena, &shortStats) == 1);
     void* memaligned = sceLibcMspaceMemalign_nid_postfix(arena, 256, 100);
     Require(memaligned && (reinterpret_cast<std::uintptr_t>(memaligned) & 255) == 0);
     Require(sceLibcMspaceMemalign_nid_postfix(arena, 24, 100) == nullptr);
@@ -323,7 +483,7 @@ int main() {
     Require(sceLibcMspaceReallocalign_nid_postfix(arena, regrown, 0, 16) == regrown);
     Require(sceLibcMspaceReallocalign_nid_postfix(arena, regrown, 3, 16) == regrown);
     Require(sceLibcMspaceReallocalign_nid_postfix(arena, regrown, std::size_t{1} << 63, 16) == nullptr);
-    Require(sceLibcMspaceReallocalign_nid_postfix(arena, regrown, 64, 0) == regrown && regrown[63] == 64);
+    Require(sceLibcMspaceReallocalign_nid_postfix(arena, regrown, 64, 0) == regrown && regrown[31] == 32);
     Require(*__error_nid_postfix() == 0);
     unsigned char* rounded = static_cast<unsigned char*>(sceLibcMspaceReallocalign_nid_postfix(arena, nullptr, 100, 0));
     Require(rounded && (reinterpret_cast<std::uintptr_t>(rounded) & 127) == 0);

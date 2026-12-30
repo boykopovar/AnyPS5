@@ -4,8 +4,10 @@
 #include "prx/libSceNpTrophy2/include/NpTrophy2Types.hpp"
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
 #include "tests/ExportLookup.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -13,7 +15,6 @@
 #include <cstring>
 #include <filesystem>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +24,8 @@ struct NpUniversalDataSystemEventPropertyObject;
 
 static constexpr int InitialUser = 0x10000000;
 static constexpr int InvalidTrophyId = static_cast<int>(0x8055390Au);
+static constexpr int IconFileNotFound = static_cast<int>(0x80553911u);
+static constexpr int InvalidGroupId = static_cast<int>(0x8055390Bu);
 
 static const char TropConf[] = R"({"defaultLanguage":"en-US","trophies":[
     {"id":"0","grade":"P"},
@@ -51,6 +54,16 @@ static bool ThrowsInvalidArgument(TCall call) {
     try {
         call();
     } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+template <typename TCall>
+static bool ThrowsRuntimeError(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
         return true;
     }
     return false;
@@ -182,12 +195,79 @@ static void ReportTrophyData(int context) {
     NpTrophy2GroupData groupData{};
     Require(sceNpTrophy2GetGroupInfo(context, 1, 1, &group, &groupData) == 0 && std::strcmp(group.title, "Expansion") == 0 && group.num_trophies == 2 && group.num_bronze == 2 && groupData.group_id == 1,
             "group 1 is not reported");
-    NpTrophy2GroupData unknownGroup{};
-    Require(ThrowsInvalidArgument([context, &unknownGroup] { sceNpTrophy2GetGroupInfo(context, 1, 7, nullptr, &unknownGroup); }), "a group that is not in the package was reported");
+    for (const int unknownId : {2, 7, -2}) {
+        NpTrophy2GroupDetails unknownDetails{};
+        NpTrophy2GroupData unknown{};
+        std::memset(&unknownDetails, 0x5a, sizeof(unknownDetails));
+        std::memset(&unknown, 0x5a, sizeof(unknown));
+        Require(sceNpTrophy2GetGroupInfo(context, 1, unknownId, &unknownDetails, &unknown) == InvalidGroupId, "a group that is not in the package did not return the invalid group id error");
+        Require(untouched(&unknownDetails, sizeof(unknownDetails)) && untouched(&unknown, sizeof(unknown)), "a group that is not in the package wrote its details or data");
+    }
     std::vector<NpTrophy2GroupDetails> groups(4);
     Require(sceNpTrophy2GetGroupInfoArray(context, 1, 0, 4, groups.data(), nullptr, &count) == 0 && count == 2 && groups[0].group_id == -1 && std::strcmp(groups[0].title, "Synthetic Game") == 0 &&
                 groups[0].num_trophies == 6 && groups[1].group_id == 1,
             "the group list does not hold the base game and group 1");
+}
+
+using IconCall = int (*)(int context, std::int32_t id, void* buffer, std::size_t* size);
+
+static int GameIcon(int context, std::int32_t, void* buffer, std::size_t* size) {
+    return sceNpTrophy2GetGameIcon(context, 1, buffer, size);
+}
+
+static int GroupIcon(int context, std::int32_t id, void* buffer, std::size_t* size) {
+    return sceNpTrophy2GetGroupIcon(context, 1, id, buffer, size);
+}
+
+static int TrophyIcon(int context, std::int32_t id, void* buffer, std::size_t* size) {
+    return sceNpTrophy2GetTrophyIcon(context, 1, id, buffer, size);
+}
+
+static int RewardIcon(int context, std::int32_t id, void* buffer, std::size_t* size) {
+    return sceNpTrophy2GetRewardIcon(context, 1, id, buffer, size);
+}
+
+static bool IconIs(IconCall call, int context, std::int32_t id, const std::string& icon) {
+    std::size_t size = 0;
+    if (call(context, id, nullptr, &size) != 0 || size != icon.size()) return false;
+    std::string buffer(icon.size() + 4, '\x5a');
+    size = buffer.size();
+    if (call(context, id, buffer.data(), &size) != 0 || size != icon.size()) return false;
+    return buffer.compare(0, icon.size(), icon) == 0 && buffer.substr(icon.size()) == std::string(4, '\x5a');
+}
+
+static bool IconMissing(IconCall call, int context, std::int32_t id) {
+    std::size_t size = 1234;
+    char buffer[8] = {};
+    return call(context, id, nullptr, &size) == IconFileNotFound && size == 0 && call(context, id, buffer, nullptr) == IconFileNotFound;
+}
+
+static void ReportIcons(int context) {
+    Require(IconIs(GameIcon, context, 0, "game icon") && IconIs(GroupIcon, context, 1, "group icon") && IconIs(TrophyIcon, context, 1, "trophy 1 icon"),
+            "the game, group 1 or trophy 1 icon was not the package's file");
+    Require(IconMissing(GroupIcon, context, -1) && IconMissing(GroupIcon, context, 7) && IconMissing(TrophyIcon, context, 2) && IconMissing(TrophyIcon, context, 99) &&
+                IconMissing(RewardIcon, context, 1),
+            "an icon that is not in the package was reported");
+    char small[4] = {};
+    std::size_t smallSize = sizeof(small);
+    Require(ThrowsRuntimeError([context, &small, &smallSize] { sceNpTrophy2GetGameIcon(context, 1, small, &smallSize); }), "an icon was copied into a buffer too small for it");
+    Require(ThrowsInvalidArgument([context] { sceNpTrophy2GetTrophyIcon(context, 1, 1, nullptr, nullptr); }), "an icon was reported without a size to write");
+    auto* const unwritable = reinterpret_cast<std::size_t*>(0x10);
+    char buffer[64] = {};
+    errno = 71;
+    Require(ThrowsInvalidArgument([context, unwritable] { sceNpTrophy2GetGameIcon(context, 1, nullptr, unwritable); }) &&
+                ThrowsInvalidArgument([context, unwritable] { sceNpTrophy2GetGroupIcon(context, 1, 7, nullptr, unwritable); }) &&
+                ThrowsInvalidArgument([context, unwritable, &buffer] { sceNpTrophy2GetTrophyIcon(context, 1, 1, buffer, unwritable); }) &&
+                ThrowsInvalidArgument([context, unwritable] { sceNpTrophy2GetRewardIcon(context, 1, 1, nullptr, unwritable); }) && errno == 71,
+            "an icon size was read or written through a pointer that is not guest memory, or errno changed");
+    std::size_t capacity = 4096;
+    errno = 71;
+    Require(ThrowsInvalidArgument([context, &capacity] { sceNpTrophy2GetGameIcon(context, 1, reinterpret_cast<void*>(0x10), &capacity); }) && capacity == 4096 && errno == 71,
+            "an icon was copied to a buffer that is not guest memory, its size was written, or errno changed");
+    std::size_t hiddenSize = 0;
+    Require(ThrowsRuntimeError([context, &hiddenSize] { sceNpTrophy2GetTrophyIcon(context, 1, 6, nullptr, &hiddenSize); }) &&
+                ThrowsRuntimeError([context, &hiddenSize] { sceNpTrophy2GetRewardIcon(context, 1, 6, nullptr, &hiddenSize); }),
+            "the icon of a hidden trophy that is locked was given out");
 }
 
 static void PostUnlocks(int context) {
@@ -207,6 +287,7 @@ static void PostUnlocks(int context) {
             "a progressive, platinum or unknown trophy posted through UDS unlocked, or changed the counts");
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
     Require(unlocks.trophies == (std::vector<std::int32_t>{1, 2, 3, 6, 4}), "the listener did not see each posted unlock once, in order, or saw a refused one");
+    Require(IconIs(TrophyIcon, context, 6, "secret icon") && IconIs(RewardIcon, context, 6, "hat icon"), "the icon or reward icon of a hidden trophy was not given out once it unlocked");
 }
 
 static void ReportPlaceholders() {
@@ -221,6 +302,7 @@ static void ReportPlaceholders() {
         Require(std::strcmp(game.title, "Game") == 0 && std::strcmp(details.name, "Trophy") == 0 &&
                     sceNpTrophy2GetTrophyInfoArray(context, 1, 0, 10, nullptr, &listed, &count) == 0 && count == 1,
                 "a missing or malformed trophy package does not leave the placeholders");
+        Require(IconMissing(GameIcon, context, 0) && IconMissing(TrophyIcon, context, 1), "a missing or malformed trophy package reported an icon");
     }
 }
 
@@ -229,7 +311,7 @@ static void ReportExportLinked() {
     Require(linked != nullptr, "sceNpUniversalDataSystemIntInitialize is not linked");
 }
 
-static void ResolveInternalExports(const char* path) {
+static void ResolveInternalExports(const std::filesystem::path& path) {
     struct Export {
         int (APS5_VABI* function)(void);
         const char* name;
@@ -258,15 +340,17 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(root);
     std::filesystem::current_path(root);
     Write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
-    Write("app0/sce_sys/trophy2/trophy00.ucp", Ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMeta}}));
+    Write("app0/sce_sys/trophy2/trophy00.ucp", Ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMeta}, {"icon0_en-US.png", "game icon"}, {"gr0001_en-US.png", "group icon"},
+                                                    {"trop0001.png", "trophy 1 icon"}, {"trop0006.png", "secret icon"}, {"reward0006.png", "hat icon"}}));
     Write("app0/sce_sys/trophy2/trophy02.ucp", "not a package");
 
     const auto context = TrophyContext(0);
     ReportTrophyData(context);
+    ReportIcons(context);
     PostUnlocks(context);
     ReportPlaceholders();
     ReportExportLinked();
-    ResolveInternalExports(argc > 1 ? argv[1] : nullptr);
+    ResolveInternalExports(argc > 1 ? ArgumentPath(argv, 1) : std::filesystem::path());
 
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);

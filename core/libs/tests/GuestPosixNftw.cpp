@@ -34,7 +34,7 @@ constexpr int FtwPhys = 0x01;
 constexpr int FtwDepth = 0x04;
 constexpr int FtwMount = 0x02;
 constexpr int FtwChdir = 0x08;
-constexpr int FtwUnknown = 0x10;
+constexpr int FtwIgnored = 0x10;
 constexpr int GuestEnoent = 2;
 constexpr int GuestEinval = 22;
 
@@ -139,17 +139,35 @@ void TestMissingRootReportsNs() {
 void TestRejectsBadArguments() {
     g_records.clear();
     *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(nullptr, Recorder, 4, FtwPhys | FtwDepth) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(nullptr, nullptr, 1, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(nullptr, Recorder, 0, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    *__error_nid_postfix() = 0;
     Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 0, 0) == -1);
     Require(*__error_nid_postfix() == GuestEinval);
     Require(g_records.empty());
+}
 
-    bool thrown = false;
-    try {
-        nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwUnknown);
-    } catch (const std::exception&) {
-        thrown = true;
-    }
-    Require(thrown);
+void TestIgnoresUnknownFlagBits() {
+    g_records.clear();
+    Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 4, FtwIgnored) == 0);
+    const std::map<std::string, std::pair<int, int>> expected = {
+        {"/anyps5-nftw-test", {FtwD, 0}},
+        {"/anyps5-nftw-test/a.txt", {FtwF, 1}},
+        {"/anyps5-nftw-test/d", {FtwD, 1}},
+        {"/anyps5-nftw-test/d/b.txt", {FtwF, 2}},
+        {"/anyps5-nftw-test/d/e", {FtwD, 2}},
+        {"/anyps5-nftw-test/d/e/c.txt", {FtwF, 3}},
+        {"/anyps5-nftw-test/f", {FtwD, 1}},
+    };
+    Require(g_records.size() == expected.size());
+    Require(ByPath(g_records) == expected);
 }
 
 #ifndef _WIN32
@@ -188,6 +206,18 @@ void TestTrailingSlashBase() {
     Require(nftw_nid_postfix("/anyps5-nftw-test/", Recorder, 4, 0) == 0);
     Require(!g_records.empty());
     Require(g_records[0].base == static_cast<int>(g_records[0].path.size()));
+}
+
+void TestRootDirectoryBase() {
+    g_records.clear();
+    g_stopAt = 1;
+    g_stopReturn = 7;
+    Require(nftw_nid_postfix("/", Recorder, 4, 0) == 7);
+    Require(g_records.size() == 1);
+    Require(g_records[0].path == "/" && g_records[0].type == FtwD && g_records[0].level == 0);
+    Require(g_records[0].base == 0);
+    g_stopAt = 0;
+    g_stopReturn = 0;
 }
 
 std::string CurrentDirectory() {
@@ -356,8 +386,10 @@ int main() {
     TestCallbackStopsWalk();
     TestMissingRootReportsNs();
     TestRejectsBadArguments();
+    TestIgnoresUnknownFlagBits();
     TestStopBelowRoot();
     TestTrailingSlashBase();
+    TestRootDirectoryBase();
     TestPhysicalFollowsRootLink(root);
     TestChangeDirectoryRefused();
     TestMountWithinOneFilesystem();

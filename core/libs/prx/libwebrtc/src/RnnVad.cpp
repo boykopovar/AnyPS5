@@ -105,6 +105,10 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#if defined(__x86_64__)
+#include "prx/libc/include/GuestCpu.hpp"
+#include <immintrin.h>
+#endif
 
 #include <cmath>
 #include <cstddef>
@@ -372,7 +376,7 @@ float TansigApproximated(float x) {
         x = -x;
         sign = -1.f;
     }
-    const int i = static_cast<int>(std::floor(0.5f + 25 * x));
+    const int i = static_cast<int>(0.5f + 25.f * x);
     float y = TansigTable[i];
     x -= 0.04f * i;
     y = y + x * (1.f - y * y) * (1.f - y * x);
@@ -423,12 +427,43 @@ WebRtcRnnVadFloatVector View(const Floats& values, std::size_t size) {
     return {values.get(), values.get() + size, values.get() + size};
 }
 
-float DotProductAvx2(const float* x, const float* y, int size) {
-    float accumulator[8] = {};
-    const int incompleteBlockIndex = (size >> 3) << 3;
+#if defined(__x86_64__)
+bool CpuHasAvx2Fma() {
+    static const bool supported = [] {
+        if (static_cast<int>(GuestCpu::Cpuid(0, 0)[0]) < 7)
+            return false;
+        const auto leaf1 = GuestCpu::Cpuid(1, 0);
+        if ((leaf1[2] & 0x18001000u) != 0x18001000u)
+            return false;
+        if ((GuestCpu::Xgetbv(0) & 0x6u) != 0x6u)
+            return false;
+        return (GuestCpu::Cpuid(7, 0)[1] & 0x00000020u) != 0;
+    }();
+    return supported;
+}
+
+[[gnu::target("avx2,fma")]]
+void DotProductAvx2Hw(const float* x, const float* y, int incompleteBlockIndex, float* accumulator) {
+    __m256 acc = _mm256_setzero_ps();
     for (int i = 0; i < incompleteBlockIndex; i += 8)
-        for (int lane = 0; lane < 8; ++lane)
-            accumulator[lane] = std::fma(x[i + lane], y[i + lane], accumulator[lane]);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i), acc);
+    _mm256_storeu_ps(accumulator, acc);
+}
+#endif
+
+float DotProductAvx2(const float* x, const float* y, int size) {
+    alignas(32) float accumulator[8] = {};
+    const int incompleteBlockIndex = (size >> 3) << 3;
+#if defined(__x86_64__)
+    if (CpuHasAvx2Fma()) {
+        DotProductAvx2Hw(x, y, incompleteBlockIndex, accumulator);
+    } else
+#endif
+    {
+        for (int i = 0; i < incompleteBlockIndex; i += 8)
+            for (int lane = 0; lane < 8; ++lane)
+                accumulator[lane] = std::fma(x[i + lane], y[i + lane], accumulator[lane]);
+    }
     float low[4];
     for (int lane = 0; lane < 4; ++lane)
         low[lane] = accumulator[lane + 4] + accumulator[lane];
@@ -441,11 +476,20 @@ float DotProductAvx2(const float* x, const float* y, int size) {
 }
 
 float DotProductSse2(const float* x, const float* y, int size) {
+#if defined(__x86_64__)
+    __m128 acc = _mm_setzero_ps();
+    const int incompleteBlockIndex = (size >> 2) << 2;
+    for (int i = 0; i < incompleteBlockIndex; i += 4)
+        acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(x + i), _mm_loadu_ps(y + i)));
+    alignas(16) float accumulator[4];
+    _mm_store_ps(accumulator, acc);
+#else
     float accumulator[4] = {};
     const int incompleteBlockIndex = (size >> 2) << 2;
     for (int i = 0; i < incompleteBlockIndex; i += 4)
         for (int lane = 0; lane < 4; ++lane)
             accumulator[lane] = accumulator[lane] + x[i + lane] * y[i + lane];
+#endif
     float dotProduct = (accumulator[0] + accumulator[2]) + (accumulator[1] + accumulator[3]);
     for (int i = incompleteBlockIndex; i < size; ++i)
         dotProduct += x[i] * y[i];
@@ -491,9 +535,28 @@ WebRtcRnnVad CopyInConstructed(const WebRtcRnnVad* vad, const char* function) {
 }
 
 void ComputeOutput(WebRtcRnnVadFullyConnectedLayer& layer, const float* input) {
-    for (int o = 0; o < layer.outputSize; ++o)
+    const int inputSize = layer.inputSize;
+    const int outputSize = layer.outputSize;
+    const float* const bias = layer.bias.begin;
+    const float* const weights = layer.weights.begin;
+    if (layer.activation.call == CallActivation) {
+        if (layer.activation.function == TansigApproximated) {
+            for (int o = 0; o < outputSize; ++o)
+                layer.output[o] = TansigApproximated(bias[o] + DotProduct(layer.cpuFeatures, input, weights + o * inputSize, inputSize));
+            return;
+        }
+        if (layer.activation.function == SigmoidApproximated) {
+            for (int o = 0; o < outputSize; ++o)
+                layer.output[o] = SigmoidApproximated(bias[o] + DotProduct(layer.cpuFeatures, input, weights + o * inputSize, inputSize));
+            return;
+        }
+        for (int o = 0; o < outputSize; ++o)
+            layer.output[o] = layer.activation.function(bias[o] + DotProduct(layer.cpuFeatures, input, weights + o * inputSize, inputSize));
+        return;
+    }
+    for (int o = 0; o < outputSize; ++o)
         layer.output[o] = layer.activation.call(layer.activation.function,
-                                                layer.bias.begin[o] + DotProduct(layer.cpuFeatures, input, layer.weights.begin + o * layer.inputSize, layer.inputSize));
+                                                bias[o] + DotProduct(layer.cpuFeatures, input, weights + o * inputSize, inputSize));
 }
 
 void ComputeUpdateResetGate(const WebRtcRnnVadGatedRecurrentLayer& layer, const float* input, const float* bias, const float* weights,

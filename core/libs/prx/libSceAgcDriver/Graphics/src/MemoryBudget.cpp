@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 
 namespace AgcDriver::Graphics {
 
@@ -49,8 +50,20 @@ void CapDeviceLocalBudget(const VkPhysicalDeviceMemoryProperties& memory, VkPhys
 VkPhysicalDeviceMemoryProperties CappedDeviceLocalHeaps(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t cap) {
     auto capped = memory;
     if (cap == 0) return capped;
-    for (std::uint32_t heap = 0; heap < std::min<std::uint32_t>(capped.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++heap) {
-        if ((capped.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) capped.memoryHeaps[heap].size = std::min<VkDeviceSize>(capped.memoryHeaps[heap].size, cap);
+    const auto count = std::min<std::uint32_t>(capped.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    const auto deviceLocal = [&](std::uint32_t heap) { return (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0; };
+    std::optional<std::uint32_t> largest;
+    for (std::uint32_t heap = 0; heap < count; ++heap) {
+        if (deviceLocal(heap) && (!largest || memory.memoryHeaps[heap].size > memory.memoryHeaps[*largest].size)) largest = heap;
+    }
+    for (std::uint32_t heap = 0; heap < count; ++heap) {
+        if (deviceLocal(heap)) capped.memoryHeaps[heap].size = std::min<VkDeviceSize>(capped.memoryHeaps[heap].size, cap);
+    }
+    if (largest) {
+        const auto top = capped.memoryHeaps[*largest].size;
+        for (std::uint32_t heap = 0; heap < *largest; ++heap) {
+            if (deviceLocal(heap) && top != 0 && capped.memoryHeaps[heap].size >= top) capped.memoryHeaps[heap].size = top - 1u;
+        }
     }
     return capped;
 }

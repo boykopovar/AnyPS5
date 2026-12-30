@@ -90,11 +90,12 @@ struct Capacity {
 
 class Request {
 public:
-    Request(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url);
+    Request(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout = false);
     ~Request();
     Request(const Request&) = delete;
     Request& operator=(const Request&) = delete;
     int Send(const void* data, std::size_t size);
+    int SendOwned(std::vector<std::uint8_t> body);
     int Read(void* data, std::size_t size);
     int Status(int* status);
     int ContentLength(int* kind, std::uint64_t* length);
@@ -103,13 +104,14 @@ public:
     void Cancel();
     void Stop(bool terminated);
 private:
+    int SendImpl(const void* data, std::size_t size, std::vector<std::uint8_t>& nativeBody);
     struct State;
     std::unique_ptr<State> state;
 };
 
 int AddHeader(Settings& settings, const char* name, const char* value, std::uint32_t mode);
 std::shared_ptr<Capacity> CreateCapacity_nid_no_patch(int maximum);
-std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url);
+std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout = false);
 
 }
 

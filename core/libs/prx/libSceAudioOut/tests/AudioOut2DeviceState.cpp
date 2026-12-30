@@ -16,7 +16,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 namespace {
 
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
 constexpr int errorInvalidParam = static_cast<int>(0x80268001);
 constexpr int errorNotInitialized = static_cast<int>(0x80268006);
 constexpr int errorInvalidPointer = static_cast<int>(0x8026800C);
@@ -101,7 +101,12 @@ void ContextSetAttributesChecksArguments(AudioOut2ContextHandle context) {
     constexpr int errorInvalidParam = static_cast<int>(0x80268001);
     const std::uint32_t one = 1;
     const AudioOut2Attribute attribute{2, 0, &one, sizeof(one)};
-    Require(sceAudioOut2ContextSetAttributes(0, &attribute, 1) == errorInvalidHandle);
+    Require(sceAudioOut2ContextSetAttributes(0, &attribute, 1) == 0);
+    Require(sceAudioOut2ContextSetAttributes(0, nullptr, 1) == errorInvalidParam);
+    {
+        const AudioOut2Attribute refused{0x100, 0, &one, sizeof(one)};
+        Require(sceAudioOut2ContextSetAttributes(0, &refused, 1) == errorInvalidParam);
+    }
     Require(sceAudioOut2ContextSetAttributes(context, nullptr, 1) == errorInvalidParam);
     Require(sceAudioOut2ContextSetAttributes(context, nullptr, 0) == errorInvalidParam);
     Require(sceAudioOut2ContextSetAttributes(context, &attribute, 1) == 0);

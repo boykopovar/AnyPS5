@@ -19,20 +19,47 @@ std::uint32_t roundToExtent(double value) {
     return static_cast<std::uint32_t>(std::lround(value));
 }
 
+AspectFitRect centeredRect(AspectFitSize size, std::uint32_t destinationWidth, std::uint32_t destinationHeight) {
+    const auto x = (static_cast<std::int64_t>(destinationWidth) - static_cast<std::int64_t>(size.width)) / 2;
+    const auto y = (static_cast<std::int64_t>(destinationHeight) - static_cast<std::int64_t>(size.height)) / 2;
+    return AspectFitRect{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), size.width, size.height};
+}
+
+PresentationAspect configuredAspect() {
+    static const auto aspect = SelectPresentationAspect(std::getenv("ANYPS5_ASPECT"));
+    return aspect;
+}
+
 }
 
 PresentationAspect SelectPresentationAspect(const char* value) {
     const std::string_view text = value == nullptr ? std::string_view{} : std::string_view{value};
     if (text.empty() || text == "keep") return PresentationAspect::Keep;
     if (text == "stretch") return PresentationAspect::Stretch;
-    throw std::runtime_error("ANYPS5_ASPECT must be keep or stretch, not \"" + std::string(text) + "\"");
+    if (text == "native") return PresentationAspect::Native;
+    throw std::runtime_error("ANYPS5_ASPECT must be keep, stretch or native, not \"" + std::string(text) + "\"");
 }
 
 AspectFitRect ComputePresentationRect(PresentationAspect aspect, std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t destinationWidth, std::uint32_t destinationHeight) {
-    if (aspect == PresentationAspect::Keep) return ComputeContainRect_nid_postfix(sourceWidth, sourceHeight, destinationWidth, destinationHeight);
+    if (aspect != PresentationAspect::Stretch) {
+        const auto size = ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, destinationWidth, destinationHeight, aspect != PresentationAspect::Native);
+        return centeredRect(size, destinationWidth, destinationHeight);
+    }
     require(sourceWidth != 0 && sourceHeight != 0, "source extent must be non-zero");
     require(destinationWidth != 0 && destinationHeight != 0, "bounds extent must be non-zero");
     return AspectFitRect{0, 0, destinationWidth, destinationHeight};
+}
+
+AspectFitRect ComputeOverlayPresentationRect(AspectFitSize overlaySize, AspectFitSize destinationSize, AspectFitSize mainSize) {
+    const auto aspect = configuredAspect();
+    if (aspect != PresentationAspect::Native || mainSize.width == 0 || mainSize.height == 0) {
+        return ComputePresentationRect(aspect, overlaySize.width, overlaySize.height, destinationSize.width, destinationSize.height);
+    }
+    const auto main = ComputePresentationRect(aspect, mainSize.width, mainSize.height, destinationSize.width, destinationSize.height);
+    auto overlay = ComputeContainRect_nid_postfix(overlaySize.width, overlaySize.height, main.width, main.height);
+    overlay.x += main.x;
+    overlay.y += main.y;
+    return overlay;
 }
 
 extern "C" {
@@ -51,9 +78,7 @@ AspectFitSize ComputeContainSize_nid_postfix(std::uint32_t sourceWidth, std::uin
 
 AspectFitRect ComputeContainRect_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t destinationWidth, std::uint32_t destinationHeight) {
     const auto size = ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, destinationWidth, destinationHeight, true);
-    const auto x = (static_cast<std::int64_t>(destinationWidth) - static_cast<std::int64_t>(size.width)) / 2;
-    const auto y = (static_cast<std::int64_t>(destinationHeight) - static_cast<std::int64_t>(size.height)) / 2;
-    return AspectFitRect{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), size.width, size.height};
+    return centeredRect(size, destinationWidth, destinationHeight);
 }
 
 std::uint32_t ComputeWidthForHeight_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t height) {
@@ -67,18 +92,16 @@ std::uint32_t ComputeHeightForWidth_nid_postfix(std::uint32_t sourceWidth, std::
 }
 
 bool PresentationStretches_nid_postfix() {
-    static const bool stretches = SelectPresentationAspect(std::getenv("ANYPS5_ASPECT")) == PresentationAspect::Stretch;
-    return stretches;
+    return configuredAspect() == PresentationAspect::Stretch;
 }
 
 AspectFitSize ComputePresentationSize_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t boundsWidth, std::uint32_t boundsHeight) {
-    if (!PresentationStretches_nid_postfix()) return ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight, true);
-    const auto rect = ComputePresentationRect(PresentationAspect::Stretch, sourceWidth, sourceHeight, boundsWidth, boundsHeight);
+    const auto rect = ComputePresentationRect_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight);
     return AspectFitSize{rect.width, rect.height};
 }
 
 AspectFitRect ComputePresentationRect_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t destinationWidth, std::uint32_t destinationHeight) {
-    return ComputePresentationRect(PresentationStretches_nid_postfix() ? PresentationAspect::Stretch : PresentationAspect::Keep, sourceWidth, sourceHeight, destinationWidth, destinationHeight);
+    return ComputePresentationRect(configuredAspect(), sourceWidth, sourceHeight, destinationWidth, destinationHeight);
 }
 
 }

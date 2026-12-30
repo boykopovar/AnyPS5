@@ -6,7 +6,7 @@
 
 ## change [sceKernelGetCpumodeGame]
 
-- [sceKernelGetCpumodeGame](../../../core/libs/prx/libkernel_sys/Export.cpp) (libkernel_sys) - returning `SCE_KERNEL_ERROR_EFAULT` (`0x8002000E`) for an unwritable mode pointer is a host-safety fallback; firmware 13.42 disassembly stores the result directly (`16a8c: mov %eax,(%r14)`), so the console faults. The success path was measured in a payload process on a PS5 Pro (firmware 13.60): return 0 with mode 0 written
+- [sceKernelGetCpumodeGame](../../../core/libs/prx/libkernel_sys/Export.cpp) (libkernel_sys) - a null or unwritable mode pointer calls `GuestFault_nid_no_patch`, because firmware 13.42 disassembly stores the result directly (`16a8c: mov %eax,(%r14)`), so the console faults. The success path was measured in a payload process on a PS5 Pro (firmware 13.60): return 0 with mode 0 written
 
 # libkernel
 

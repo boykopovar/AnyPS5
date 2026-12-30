@@ -41,6 +41,13 @@ const char* OcspCrlReasonString(long reason);
 const char* OcspResponseStatusString(long status);
 void* D2iX509(void** certificate, const unsigned char** in, long length);
 void X509Free(void* certificate);
+void* X509StoreNew();
+void X509StoreFree(void* store);
+int X509StoreAddCert(void* store, void* certificate);
+void* X509StoreObjects(void* store);
+void* X509InfoNew();
+void X509InfoFree(void* info);
+void* Malloc(std::size_t size);
 void* X509GetExtD2i(void* certificate, int nid, int* critical, int* index);
 std::string ExtensionDer(int nid, void* value);
 void ExtensionFree(int nid, void* value);
@@ -582,9 +589,10 @@ void CompareCertificates() {
         faulty = Chance(60);
         Der der = Certificate();
         if (faulty && Chance(70)) der = Mutate(der);
-        std::size_t length = der.size();
-        if (Fault(6)) length = Pick(static_cast<unsigned>(der.size() + 1));
+        const bool truncate = Fault(6);
+        const std::size_t truncatedLength = truncate ? Pick(static_cast<unsigned>(der.size() + 1)) : 0;
         if (Chance(3)) der.push_back(static_cast<unsigned char>(generator()));
+        const std::size_t length = truncate ? truncatedLength : der.size();
         der.resize(der.size() + 32);
         const bool reuse = Chance(10);
         LibreSslX509* mine = nullptr;
@@ -625,6 +633,152 @@ void CompareCertificates() {
         if (theirResult) LibreSslReference::X509Free(theirResult);
         ERR_clear_error_nid_postfix();
         LibreSslReference::ErrClearError();
+    }
+}
+
+struct StoreObject {
+    std::int32_t type;
+    const LibreSslX509* certificate;
+};
+
+std::string DescribeStore(const LibreSslStack* objects, const std::vector<const LibreSslX509*>& certificates) {
+    std::string text = DescribeStack(objects);
+    for (int index = 0; index < objects->num; ++index) {
+        const auto* object = reinterpret_cast<const StoreObject*>(objects->data[index]);
+        const auto at = std::find(certificates.begin(), certificates.end(), object->certificate);
+        text += " " + std::to_string(object->type) + ":" + (at == certificates.end() ? std::string("?") : std::to_string(at - certificates.begin()));
+    }
+    return text;
+}
+
+std::string References(const std::vector<const LibreSslX509*>& certificates) {
+    std::string text = " refs";
+    for (const auto* certificate : certificates) text += " " + std::to_string(certificate->references);
+    return text;
+}
+
+bool SameSubject(const LibreSslX509Name* left, const LibreSslX509Name* right) {
+    return left->canonEnclen == right->canonEnclen && (left->canonEnclen == 0 || std::memcmp(left->canonEnc, right->canonEnc, static_cast<std::size_t>(left->canonEnclen)) == 0);
+}
+
+void CompareStores() {
+    faulty = false;
+    constexpr unsigned maxAttempts = 256;
+    for (int round = 0; round < 3000; ++round) {
+        std::vector<LibreSslX509*> mine;
+        std::vector<void*> theirs;
+        const unsigned wanted = 1 + Pick(14);
+        for (unsigned attempt = 0; attempt < maxAttempts && mine.size() < wanted; ++attempt) {
+            const Der der = Certificate();
+            const unsigned char* in = der.data();
+            LibreSslX509* certificate = d2i_X509_nid_postfix(nullptr, &in, static_cast<std::int64_t>(der.size()));
+            in = der.data();
+            void* reference = LibreSslReference::D2iX509(nullptr, &in, static_cast<long>(der.size()));
+            if (certificate && reference) {
+                mine.push_back(certificate);
+                theirs.push_back(reference);
+                continue;
+            }
+            if (certificate) X509_free_nid_postfix(certificate);
+            if (reference) LibreSslReference::X509Free(reference);
+        }
+        ERR_clear_error_nid_postfix();
+        LibreSslReference::ErrClearError();
+        if (mine.size() != wanted) {
+            Record("X509_STORE_add_cert", false, [&] {
+                return "store fixture round " + std::to_string(round + 1) + " produced " + std::to_string(mine.size()) +
+                    " of " + std::to_string(wanted) + " required certificate pairs in " + std::to_string(maxAttempts) +
+                    " attempts; remaining store rounds aborted";
+            });
+            for (auto* certificate : mine) X509_free_nid_postfix(certificate);
+            for (void* certificate : theirs) LibreSslReference::X509Free(certificate);
+            return;
+        }
+        const std::vector<const LibreSslX509*> mineView(mine.begin(), mine.end());
+        std::vector<const LibreSslX509*> theirView;
+        for (void* certificate : theirs) theirView.push_back(static_cast<const LibreSslX509*>(certificate));
+        auto* mineStore = X509_STORE_new_nid_postfix();
+        void* theirStore = LibreSslReference::X509StoreNew();
+        std::vector<const LibreSslX509Name*> added;
+        std::string mineLog;
+        std::string theirLog;
+        for (std::size_t index = 0; index < mine.size(); ++index) {
+            const auto* subject = mine[index]->certificateInfo->subject;
+            if (std::any_of(added.begin(), added.end(), [&](const LibreSslX509Name* name) { return SameSubject(name, subject); })) continue;
+            added.push_back(subject);
+            const bool none = Chance(5);
+            std::string mineStep;
+            const auto error = Attempt([&] { mineStep = std::to_string(X509_STORE_add_cert_nid_postfix(mineStore, none ? nullptr : mine[index])); });
+            mineLog += " add " + (error.empty() ? mineStep : error) + Errors(ERR_get_error_nid_postfix) + " " + DescribeStore(static_cast<const LibreSslStack*>(mineStore->objects), mineView);
+            const int theirResult = LibreSslReference::X509StoreAddCert(theirStore, none ? nullptr : theirs[index]);
+            theirLog += " add " + std::to_string(theirResult) + Errors(LibreSslReference::ErrGetError) + " " +
+                DescribeStore(static_cast<const LibreSslStack*>(LibreSslReference::X509StoreObjects(theirStore)), theirView);
+        }
+        mineLog += References(mineView);
+        theirLog += References(theirView);
+        X509_STORE_free_nid_postfix(mineStore);
+        LibreSslReference::X509StoreFree(theirStore);
+        mineLog += " freed" + References(mineView);
+        theirLog += " freed" + References(theirView);
+        Record("X509_STORE_add_cert", mineLog == theirLog, [&] { return "\n      mine  " + mineLog + "\n      theirs" + theirLog; });
+        for (auto* certificate : mine) X509_free_nid_postfix(certificate);
+        for (void* certificate : theirs) LibreSslReference::X509Free(certificate);
+    }
+}
+
+std::string FreeInfo(LibreSslX509Info* info, LibreSslX509* certificate, int references, bool data, const std::function<void(LibreSslX509Info*)>& release) {
+    const int extra = static_cast<int>(certificate ? certificate->references : 0);
+    std::string text = "info " + std::to_string(info->references) + " cert " + std::to_string(extra);
+    release(info);
+    text += " -> cert " + (references == 1 && extra == 1 ? std::string("released") : std::to_string(certificate ? certificate->references : 0));
+    if (references > 1) text += " info " + std::to_string(info->references) + " cipher " + std::to_string(reinterpret_cast<std::uintptr_t>(info->cipher)) + " length " + std::to_string(info->encryptedLength);
+    return text + (data ? " data" : "");
+}
+
+void CompareInfoFrees() {
+    faulty = false;
+    for (int round = 0; round < 3000; ++round) {
+        const Der der = Certificate();
+        const unsigned char* in = der.data();
+        LibreSslX509* mine = Chance(80) ? d2i_X509_nid_postfix(nullptr, &in, static_cast<std::int64_t>(der.size())) : nullptr;
+        in = der.data();
+        auto* theirs = mine ? static_cast<LibreSslX509*>(LibreSslReference::D2iX509(nullptr, &in, static_cast<long>(der.size()))) : nullptr;
+        if (mine && !theirs) {
+            X509_free_nid_postfix(mine);
+            mine = nullptr;
+        }
+        const int certificateReferences = 1 + static_cast<int>(Pick(3));
+        if (mine) {
+            mine->references = certificateReferences;
+            theirs->references = certificateReferences;
+        }
+        const int references = 1 + static_cast<int>(Pick(3));
+        const bool data = Chance(60);
+        auto* mineInfo = static_cast<LibreSslX509Info*>(calloc_nid_postfix(1, sizeof(LibreSslX509Info)));
+        auto* theirInfo = static_cast<LibreSslX509Info*>(LibreSslReference::X509InfoNew());
+        for (auto* info : {mineInfo, theirInfo}) {
+            info->references = references;
+            info->encryptedLength = data ? 5 : 0;
+        }
+        mineInfo->certificate = mine;
+        theirInfo->certificate = theirs;
+        mineInfo->encryptedData = data ? static_cast<char*>(malloc_nid_postfix(5)) : nullptr;
+        theirInfo->encryptedData = data ? static_cast<char*>(LibreSslReference::Malloc(5)) : nullptr;
+        const std::string mineText = FreeInfo(mineInfo, mine, references, data, [](LibreSslX509Info* info) { X509_INFO_free_nid_postfix(info); });
+        const std::string theirText = FreeInfo(theirInfo, theirs, references, data, [](LibreSslX509Info* info) { LibreSslReference::X509InfoFree(info); });
+        Record("X509_INFO_free", mineText == theirText, [&] { return "\n      mine   " + mineText + "\n      theirs " + theirText; });
+        if (references > 1) {
+            mineInfo->references = 1;
+            theirInfo->references = 1;
+            X509_INFO_free_nid_postfix(mineInfo);
+            LibreSslReference::X509InfoFree(theirInfo);
+        }
+        if (mine && certificateReferences > 1) {
+            mine->references = 1;
+            theirs->references = 1;
+            X509_free_nid_postfix(mine);
+            LibreSslReference::X509Free(theirs);
+        }
     }
 }
 
@@ -1355,7 +1509,11 @@ int main() {
     CompareDigestVerify();
     CompareDesParity();
     CompareStrings();
-    if (sizeof(long) == 8) CompareCertificates();
+    if (sizeof(long) == 8) {
+        CompareCertificates();
+        CompareStores();
+        CompareInfoFrees();
+    }
     CompareExtensions();
     CompareCreatedObjects();
     CompareCipherLists();

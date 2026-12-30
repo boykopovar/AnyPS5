@@ -3,7 +3,8 @@
  * src/lib/libcrypto/asn1/asn1_lib.c (v 1.38); src/lib/libcrypto/asn1/a_object.c (v 1.29); src/lib/libcrypto/asn1/a_int.c (v 1.31);
  * src/lib/libcrypto/asn1/a_bitstr.c (v 1.24); src/lib/libcrypto/asn1/x_name.c (v 1.33); src/lib/libcrypto/asn1/x_x509.c (v 1.24);
  * src/lib/libcrypto/asn1/x_pubkey.c (v 1.26); src/lib/libcrypto/asn1/x_algor.c (v 1.21); src/lib/libcrypto/asn1/x_val.c (v 1.11);
- * src/lib/libcrypto/asn1/x_exten.c (v 1.16); src/lib/libcrypto/x509/x509_ext.c (v 1.9); src/lib/libcrypto/x509v3/v3_lib.c (v 1.17);
+ * src/lib/libcrypto/asn1/x_exten.c (v 1.16); src/lib/libcrypto/asn1/x_info.c (v 1.17);
+ * src/lib/libcrypto/x509/x509_ext.c (v 1.9); src/lib/libcrypto/x509v3/v3_lib.c (v 1.17);
  * src/lib/libcrypto/x509v3/ext_dat.h (v 1.13); src/lib/libcrypto/x509v3/v3_genn.c (v 1.12); src/lib/libcrypto/x509v3/v3_bcons.c (v 1.15);
  * src/lib/libcrypto/x509v3/v3_akeya.c (v 1.7); src/lib/libcrypto/x509v3/v3_extku.c (v 1.15); src/lib/libcrypto/x509v3/v3_info.c (v 1.25);
  * src/lib/libcrypto/x509v3/v3_pku.c (v 1.13); src/lib/libcrypto/x509v3/v3_pcons.c (v 1.11); src/lib/libcrypto/x509v3/v3_pmaps.c (v 1.11);
@@ -178,10 +179,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "prx/libc/include/General.hpp"
+#include "X509Aux.hpp"
 
 static_assert(sizeof(LibreSslAsn1Type) == 16 && offsetof(LibreSslAsn1Type, value) == 8);
 static_assert(sizeof(LibreSslX509Algorithm) == 16 && offsetof(LibreSslX509Algorithm, parameter) == 8);
@@ -193,16 +197,18 @@ static_assert(sizeof(LibreSslX509CertInfo) == 104 && offsetof(LibreSslX509CertIn
     && offsetof(LibreSslX509CertInfo, subject) == 40 && offsetof(LibreSslX509CertInfo, extensions) == 72 && offsetof(LibreSslX509CertInfo, enc) == 80);
 static_assert(sizeof(LibreSslX509) == 176 && offsetof(LibreSslX509, references) == 28 && offsetof(LibreSslX509, name) == 32);
 static_assert(offsetof(LibreSslX509, exData) == 40 && offsetof(LibreSslX509, pathLength) == 48 && offsetof(LibreSslX509, extensionFlags) == 64);
+static_assert(sizeof(LibreSslX509Info) == 72 && offsetof(LibreSslX509Info, iv) == 32 && offsetof(LibreSslX509Info, encryptedLength) == 48);
+static_assert(offsetof(LibreSslX509Info, encryptedData) == 56 && offsetof(LibreSslX509Info, references) == 64);
 static_assert(sizeof(LibreSslGeneralName) == 16 && offsetof(LibreSslGeneralName, value) == 8 && sizeof(LibreSslOtherName) == 16 && sizeof(LibreSslEdiPartyName) == 16);
 static_assert(sizeof(LibreSslBasicConstraints) == 16 && offsetof(LibreSslBasicConstraints, pathLength) == 8 && sizeof(LibreSslAuthorityKeyId) == 24);
 static_assert(sizeof(LibreSslAccessDescription) == 16 && sizeof(LibreSslPrivateKeyUsagePeriod) == 16 && sizeof(LibreSslPolicyConstraints) == 16);
 static_assert(sizeof(LibreSslPolicyMapping) == 16 && sizeof(LibreSslGeneralSubtree) == 24 && sizeof(LibreSslNameConstraints) == 16);
 static_assert(sizeof(LibreSslProxyPolicy) == 16 && sizeof(LibreSslProxyCertInfo) == 16 && sizeof(LibreSslSxnetId) == 16 && sizeof(LibreSslSxnet) == 16);
-static_assert(sizeof(LibreSslDistPointName) == 24 && offsetof(LibreSslDistPointName, name) == 8 && offsetof(LibreSslDistPointName, dpName) == 16);
-static_assert(sizeof(LibreSslDistPoint) == 32 && offsetof(LibreSslDistPoint, dpReasons) == 24);
-static_assert(sizeof(LibreSslIssuingDistPoint) == 32 && offsetof(LibreSslIssuingDistPoint, onlyUser) == 8 && offsetof(LibreSslIssuingDistPoint, onlyCa) == 12);
-static_assert(offsetof(LibreSslIssuingDistPoint, onlySomeReasons) == 16 && offsetof(LibreSslIssuingDistPoint, indirectCrl) == 24 && offsetof(LibreSslIssuingDistPoint, onlyAttributes) == 28);
-static_assert(sizeof(LibreSslOcspCrlId) == 24 && sizeof(LibreSslOcspServiceLocator) == 16);
+static_assert(sizeof(LibreSslDistributionPointName) == 24 && offsetof(LibreSslDistributionPointName, name) == 8 && offsetof(LibreSslDistributionPointName, dpName) == 16);
+static_assert(sizeof(LibreSslDistributionPoint) == 32 && offsetof(LibreSslDistributionPoint, reasonFlags) == 24);
+static_assert(sizeof(LibreSslIssuingDistributionPoint) == 32 && offsetof(LibreSslIssuingDistributionPoint, onlyUser) == 8 && offsetof(LibreSslIssuingDistributionPoint, onlyCa) == 12);
+static_assert(offsetof(LibreSslIssuingDistributionPoint, onlySomeReasons) == 16 && offsetof(LibreSslIssuingDistributionPoint, indirectCrl) == 24 && offsetof(LibreSslIssuingDistributionPoint, onlyAttributes) == 28);
+static_assert(sizeof(LibreSslOcspCrlId) == 24 && sizeof(LibreSslServiceLocator) == 16);
 static_assert(offsetof(LibreSslX509, subjectKeyId) == 96 && offsetof(LibreSslX509, nameConstraints) == 136 && offsetof(LibreSslX509, sha1Hash) == 144 && offsetof(LibreSslX509, auxiliary) == 168);
 
 namespace {
@@ -314,6 +320,8 @@ struct Buffer {
 
 static_assert(sizeof(Buffer) == 24 && offsetof(Buffer, data) == 8 && offsetof(Buffer, max) == 16);
 
+using KeyRelease = void (APS5_VABI*)(void*);
+
 struct Item;
 
 struct Template {
@@ -331,7 +339,7 @@ struct Item {
     const Template* templates = nullptr;
     int count = 0;
     std::int64_t size = 0;
-    int (*callback)(Operation, Value*) = nullptr;
+    int (*callback)(Operation, Value*, KeyRelease) = nullptr;
     int referenceOffset = -1;
     int encodingOffset = -1;
     bool (*create)(Value*) = nullptr;
@@ -515,7 +523,7 @@ void ObjectFree(LibreSslAsn1Object* object) {
 }
 
 bool ItemNew(Value* value, const Item& item);
-void ItemFree(Value* value, const Item& item);
+void ItemFree(Value* value, const Item& item, KeyRelease releaseKey = nullptr);
 int ItemDecode(Value* value, const unsigned char** in, std::int64_t length, const Item& item, int tag, int tagClass, char optional, TagCache* cache);
 
 Value NewValue(const Item& item) {
@@ -524,8 +532,8 @@ Value NewValue(const Item& item) {
     return nullptr;
 }
 
-void FreeValue(Value value, const Item& item) {
-    ItemFree(&value, item);
+void FreeValue(Value value, const Item& item, KeyRelease releaseKey = nullptr) {
+    ItemFree(&value, item, releaseKey);
 }
 
 LibreSslAsn1Object* ObjectFromContent(LibreSslAsn1Object** target, const unsigned char** in, std::int64_t length) {
@@ -854,7 +862,7 @@ bool ItemNew(Value* value, const Item& item) {
         break;
     case Kind::Sequence:
         if (item.callback) {
-            const int result = item.callback(NewPre, value);
+            const int result = item.callback(NewPre, value, nullptr);
             if (!result) {
                 Asn1Error(AuxError);
                 ItemFree(value, item);
@@ -869,7 +877,7 @@ bool ItemNew(Value* value, const Item& item) {
         for (int index = 0; index < item.count; ++index) {
             if (!TemplateNew(Field(value, item.templates[index]), item.templates[index])) return memoryError();
         }
-        if (item.callback && !item.callback(NewPost, value)) {
+        if (item.callback && !item.callback(NewPost, value, nullptr)) {
             Asn1Error(AuxError);
             ItemFree(value, item);
             return false;
@@ -877,7 +885,7 @@ bool ItemNew(Value* value, const Item& item) {
         break;
     case Kind::Choice:
         if (item.callback) {
-            const int result = item.callback(NewPre, value);
+            const int result = item.callback(NewPre, value, nullptr);
             if (!result) {
                 Asn1Error(AuxError);
                 ItemFree(value, item);
@@ -888,7 +896,7 @@ bool ItemNew(Value* value, const Item& item) {
         *value = calloc_nid_postfix(1, static_cast<std::size_t>(item.size));
         if (!*value) return memoryError();
         *Selector(value, item) = -1;
-        if (item.callback && !item.callback(NewPost, value)) {
+        if (item.callback && !item.callback(NewPost, value, nullptr)) {
             Asn1Error(AuxError);
             ItemFree(value, item);
             return false;
@@ -898,25 +906,25 @@ bool ItemNew(Value* value, const Item& item) {
     return true;
 }
 
-void TemplateFree(Value* value, const Template& field) {
+void TemplateFree(Value* value, const Template& field, KeyRelease releaseKey = nullptr) {
     if (field.flags & StackMask) {
         auto* stack = static_cast<LibreSslStack*>(*value);
         for (int index = 0; stack && index < stack->num; ++index) {
             Value element = stack->data[index];
-            ItemFree(&element, *field.item);
+            ItemFree(&element, *field.item, releaseKey);
         }
         StackFree(stack);
         *value = nullptr;
     } else {
-        ItemFree(value, *field.item);
+        ItemFree(value, *field.item, releaseKey);
     }
 }
 
-void ItemFree(Value* value, const Item& item) {
+void ItemFree(Value* value, const Item& item, KeyRelease releaseKey) {
     if (!value || !*value) return;
     switch (item.kind) {
     case Kind::Primitive:
-        if (item.templates) TemplateFree(value, *item.templates);
+        if (item.templates) TemplateFree(value, *item.templates, releaseKey);
         else PrimitiveFree(value, &item);
         break;
     case Kind::MultiString:
@@ -927,18 +935,19 @@ void ItemFree(Value* value, const Item& item) {
         break;
     case Kind::Sequence:
         if (Lock(value, -1, item) > 0) return;
-        if (item.callback && item.callback(FreePre, value) == 2) return;
+        if (item.callback && item.callback(FreePre, value, nullptr) == 2) return;
         EncodingFree(value, item);
-        for (int index = item.count - 1; index >= 0; --index) TemplateFree(Field(value, item.templates[index]), item.templates[index]);
-        if (item.callback) item.callback(FreePost, value);
+        for (int index = item.count - 1; index >= 0; --index)
+            TemplateFree(Field(value, item.templates[index]), item.templates[index], releaseKey);
+        if (item.callback) item.callback(FreePost, value, releaseKey);
         free_nid_postfix(*value);
         *value = nullptr;
         break;
     case Kind::Choice: {
-        if (item.callback && item.callback(FreePre, value) == 2) return;
+        if (item.callback && item.callback(FreePre, value, nullptr) == 2) return;
         const int selector = *Selector(value, item);
-        if (selector >= 0 && selector < item.count) TemplateFree(Field(value, item.templates[selector]), item.templates[selector]);
-        if (item.callback) item.callback(FreePost, value);
+        if (selector >= 0 && selector < item.count) TemplateFree(Field(value, item.templates[selector]), item.templates[selector], releaseKey);
+        if (item.callback) item.callback(FreePost, value, releaseKey);
         free_nid_postfix(*value);
         *value = nullptr;
         break;
@@ -984,7 +993,7 @@ int GetObject(const unsigned char** in, std::int64_t* length, int* tag, int* tag
     };
     const unsigned char* p = *in;
     std::int64_t max = limit;
-    if (!max) return headerError();
+    if (max <= 0) return headerError();
     int result = *p & Constructed;
     const int objectClass = *p & ClassMask;
     const int low = *p & HighTag;
@@ -1118,8 +1127,8 @@ bool FindEnd(const unsigned char** in, std::int64_t length, char indefinite) {
 
 bool CollectData(Buffer* buffer, const unsigned char** p, std::int64_t length) {
     if (buffer) {
-        const std::size_t used = buffer->length;
-        if (!Grow(buffer, used + static_cast<std::size_t>(length), true)) {
+        const int used = static_cast<int>(buffer->length);
+        if (!Grow(buffer, static_cast<std::size_t>(used + length), true)) {
             Asn1Error(MallocFailure);
             return false;
         }
@@ -1497,7 +1506,7 @@ int SequenceDecode(Value* value, const unsigned char** in, std::int64_t length, 
         Asn1Error(NestedAsn1Error);
         return fail();
     }
-    if (item.callback && !item.callback(DecodePre, value)) return auxiliaryFail();
+    if (item.callback && !item.callback(DecodePre, value, nullptr)) return auxiliaryFail();
     int index = 0;
     for (; index < item.count; ++index) {
         const Template& field = item.templates[index];
@@ -1543,7 +1552,7 @@ int SequenceDecode(Value* value, const unsigned char** in, std::int64_t length, 
         return auxiliaryFail();
     }
     *in = p;
-    if (item.callback && !item.callback(DecodePost, value)) return auxiliaryFail();
+    if (item.callback && !item.callback(DecodePost, value, nullptr)) return auxiliaryFail();
     return 1;
 }
 
@@ -1552,7 +1561,7 @@ int ChoiceDecode(Value* value, const unsigned char** in, std::int64_t length, co
         ItemFree(value, item);
         return 0;
     };
-    if (item.callback && !item.callback(DecodePre, value)) {
+    if (item.callback && !item.callback(DecodePre, value, nullptr)) {
         Asn1Error(AuxError);
         return fail();
     }
@@ -1586,7 +1595,7 @@ int ChoiceDecode(Value* value, const unsigned char** in, std::int64_t length, co
     }
     *Selector(value, item) = index;
     *in = p;
-    if (item.callback && !item.callback(DecodePost, value)) {
+    if (item.callback && !item.callback(DecodePost, value, nullptr)) {
         Asn1Error(AuxError);
         return fail();
     }
@@ -1730,9 +1739,11 @@ bool CanonicalString(const Asn1String& in, CanonicalValue& out) {
     }
     out.type = Utf8String;
     out.flags = 0;
-    unsigned char* text = nullptr;
-    const int length = ASN1_STRING_to_UTF8_nid_postfix(&text, const_cast<Asn1String*>(&in));
+    unsigned char* buffer = nullptr;
+    const int length = ASN1_STRING_to_UTF8_nid_postfix(&buffer, const_cast<Asn1String*>(&in));
+    const std::unique_ptr<unsigned char, decltype(&free_nid_postfix)> textOwner(buffer, free_nid_postfix);
     if (length == -1) return false;
+    const unsigned char* text = textOwner.get();
     int start = 0;
     int remaining = length;
     while (remaining > 0 && !(text[start] & 0x80) && IsSpace(text[start])) {
@@ -1761,7 +1772,6 @@ bool CanonicalString(const Asn1String& in, CanonicalValue& out) {
             ++index;
         }
     }
-    free_nid_postfix(text);
     return true;
 }
 
@@ -1884,7 +1894,12 @@ int NameDecode(Value* value, const unsigned char** in, std::int64_t length, int 
     }
     StackFree(sets);
     internal = nullptr;
-    result = Canonicalize(name);
+    try {
+        result = Canonicalize(name);
+    } catch (const std::bad_alloc&) {
+        Asn1Error(MallocFailure);
+        return fail();
+    }
     if (!result) return fail();
     name->modified = 0;
     *value = created;
@@ -1892,7 +1907,7 @@ int NameDecode(Value* value, const unsigned char** in, std::int64_t length, int 
     return result;
 }
 
-int CertificateCallback(Operation operation, Value* value) {
+int CertificateCallback(Operation operation, Value* value, KeyRelease) {
     auto* certificate = static_cast<LibreSslX509*>(*value);
     switch (operation) {
     case NewPost:
@@ -1907,9 +1922,9 @@ int CertificateCallback(Operation operation, Value* value) {
         certificate->exData.stack = nullptr;
         break;
     case FreePre:
-        if (certificate->exData.stack || certificate->auxiliary || certificate->subjectKeyId || certificate->authorityKeyId || certificate->crlDistributionPoints ||
+        if (certificate->exData.stack || certificate->subjectKeyId || certificate->authorityKeyId || certificate->crlDistributionPoints ||
             certificate->policyCache || certificate->alternativeNames || certificate->nameConstraints)
-            NotImplemented_nid_no_patch("X509_free of a certificate with ex_data, auxiliary data or cached extensions");
+            NotImplemented_nid_no_patch("X509_free of a certificate with ex_data or cached extensions");
         break;
     case DecodePost:
         free_nid_postfix(certificate->name);
@@ -1918,6 +1933,8 @@ int CertificateCallback(Operation operation, Value* value) {
     case FreePost:
         free_nid_postfix(certificate->name);
         certificate->name = nullptr;
+        LibreSsl::X509AuxiliaryFree(certificate->auxiliary);
+        certificate->auxiliary = nullptr;
         break;
     default:
         break;
@@ -1925,8 +1942,12 @@ int CertificateCallback(Operation operation, Value* value) {
     return 1;
 }
 
-int PublicKeyCallback(Operation operation, Value* value) {
-    if (operation == FreePre && static_cast<LibreSslX509PublicKey*>(*value)->key) NotImplemented_nid_no_patch("X509_PUBKEY_free of a decoded EVP_PKEY");
+int PublicKeyCallback(Operation operation, Value* value, KeyRelease releaseKey) {
+    if (operation != FreePost) return 1;
+    auto* key = static_cast<LibreSslX509PublicKey*>(*value);
+    void* cachedKey = std::atomic_ref<void*>(key->key).exchange(nullptr, std::memory_order_acq_rel);
+    if (releaseKey) releaseKey(cachedKey);
+    else EVP_PKEY_free_nid_postfix(cachedKey);
     return 1;
 }
 
@@ -1997,6 +2018,46 @@ const Template CertificateTemplates[] = {
 };
 const Item CertificateItem{.kind = Kind::Sequence, .type = Sequence, .templates = CertificateTemplates, .count = 3, .size = sizeof(LibreSslX509),
     .callback = CertificateCallback, .referenceOffset = offsetof(LibreSslX509, references)};
+} // namespace
+
+static_assert(sizeof(LibreSslX509CertInfo) == 104);
+static_assert(offsetof(LibreSslX509CertInfo, serialNumber) == 8);
+static_assert(offsetof(LibreSslX509CertInfo, issuer) == 24);
+static_assert(offsetof(LibreSslX509CertInfo, subject) == 40);
+static_assert(offsetof(LibreSslX509, certificateInfo) == 0);
+static_assert(offsetof(LibreSslX509, exData) == 40);
+static_assert(offsetof(LibreSslX509, extensionFlags) == 64);
+static_assert(offsetof(LibreSslX509, keyUsage) == 72);
+static_assert(offsetof(LibreSslX509, subjectKeyId) == 96);
+static_assert(offsetof(LibreSslX509, authorityKeyId) == 104);
+static_assert(sizeof(Asn1String) == 24 && offsetof(Asn1String, data) == 8);
+static_assert(sizeof(LibreSslGeneralName) == 16 && offsetof(LibreSslGeneralName, value) == 8);
+static_assert(offsetof(LibreSslStack, data) == 8);
+static_assert(offsetof(LibreSslX509Name, modified) == 8 && offsetof(LibreSslX509Name, bytes) == 16);
+static_assert(offsetof(LibreSslX509Name, canonEnc) == 24 && offsetof(LibreSslX509Name, canonEnclen) == 32);
+
+namespace {
+
+constexpr int VerifyOk = 0;
+constexpr int SubjectIssuerMismatch = 29;
+constexpr int SkidMismatch = 30;
+constexpr int IssuerSerialMismatch = 31;
+constexpr int KeyUsageNoCertSign = 32;
+constexpr int KeyUsageNoDigitalSignature = 39;
+constexpr std::uint64_t ExtensionKeyUsage = 0x2;
+constexpr std::uint64_t ExtensionsCached = 0x100;
+constexpr std::uint64_t ExtensionProxy = 0x400;
+constexpr std::uint64_t UsageDigitalSignature = 0x80;
+constexpr std::uint64_t UsageKeyCertSign = 0x4;
+constexpr int DirectoryName = 4;
+
+struct AuthorityKeyId {
+    const Asn1String* keyId;
+    const LibreSslStack* issuer;
+    const Asn1String* serial;
+};
+
+static_assert(sizeof(AuthorityKeyId) == 24);
 
 const Item FalseBooleanItem{.kind = Kind::Primitive, .type = Boolean};
 const Item EnumeratedItem{.kind = Kind::Primitive, .type = Enumerated};
@@ -2087,20 +2148,20 @@ const Template GeneralSubtreeTemplates[] = {
 const Item GeneralSubtreeItem{.kind = Kind::Sequence, .type = Sequence, .templates = GeneralSubtreeTemplates, .count = 3, .size = sizeof(LibreSslGeneralSubtree)};
 
 const Template NameConstraintsTemplates[] = {
-    {ImplicitTag | ContextClass | SequenceOf | Optional, 0, offsetof(LibreSslNameConstraints, permittedSubtrees), &GeneralSubtreeItem},
-    {ImplicitTag | ContextClass | SequenceOf | Optional, 1, offsetof(LibreSslNameConstraints, excludedSubtrees), &GeneralSubtreeItem},
+    {ImplicitTag | ContextClass | SequenceOf | Optional, 0, offsetof(LibreSslNameConstraints, permitted), &GeneralSubtreeItem},
+    {ImplicitTag | ContextClass | SequenceOf | Optional, 1, offsetof(LibreSslNameConstraints, excluded), &GeneralSubtreeItem},
 };
 const Item NameConstraintsItem{.kind = Kind::Sequence, .type = Sequence, .templates = NameConstraintsTemplates, .count = 2, .size = sizeof(LibreSslNameConstraints)};
 
 const Template ProxyPolicyTemplates[] = {
-    {0, 0, offsetof(LibreSslProxyPolicy, policyLanguage), &ObjectItem},
+    {0, 0, offsetof(LibreSslProxyPolicy, language), &ObjectItem},
     {Optional, 0, offsetof(LibreSslProxyPolicy, policy), &OctetStringItem},
 };
 const Item ProxyPolicyItem{.kind = Kind::Sequence, .type = Sequence, .templates = ProxyPolicyTemplates, .count = 2, .size = sizeof(LibreSslProxyPolicy)};
 
 const Template ProxyCertInfoTemplates[] = {
-    {Optional, 0, offsetof(LibreSslProxyCertInfo, pathLengthConstraint), &IntegerItem},
-    {0, 0, offsetof(LibreSslProxyCertInfo, proxyPolicy), &ProxyPolicyItem},
+    {Optional, 0, offsetof(LibreSslProxyCertInfo, pathLength), &IntegerItem},
+    {0, 0, offsetof(LibreSslProxyCertInfo, policy), &ProxyPolicyItem},
 };
 const Item ProxyCertInfoItem{.kind = Kind::Sequence, .type = Sequence, .templates = ProxyCertInfoTemplates, .count = 2, .size = sizeof(LibreSslProxyCertInfo)};
 
@@ -2116,8 +2177,8 @@ const Template SxnetTemplates[] = {
 };
 const Item SxnetItem{.kind = Kind::Sequence, .type = Sequence, .templates = SxnetTemplates, .count = 2, .size = sizeof(LibreSslSxnet)};
 
-int DistPointNameCallback(Operation operation, Value* value) {
-    auto* name = static_cast<LibreSslDistPointName*>(*value);
+int DistPointNameCallback(Operation operation, Value* value, KeyRelease) {
+    auto* name = static_cast<LibreSslDistributionPointName*>(*value);
     if (operation == NewPost) {
         name->dpName = nullptr;
     } else if (operation == FreePost && name->dpName) {
@@ -2128,30 +2189,30 @@ int DistPointNameCallback(Operation operation, Value* value) {
 }
 
 const Template DistPointNameTemplates[] = {
-    {ImplicitTag | ContextClass | SequenceOf, 0, offsetof(LibreSslDistPointName, name), &GeneralNameItem},
-    {ImplicitTag | ContextClass | SetOf, 1, offsetof(LibreSslDistPointName, name), &NameEntryItem},
+    {ImplicitTag | ContextClass | SequenceOf, 0, offsetof(LibreSslDistributionPointName, name), &GeneralNameItem},
+    {ImplicitTag | ContextClass | SetOf, 1, offsetof(LibreSslDistributionPointName, name), &NameEntryItem},
 };
-const Item DistPointNameItem{.kind = Kind::Choice, .type = Undefined, .templates = DistPointNameTemplates, .count = 2, .size = sizeof(LibreSslDistPointName),
-    .callback = DistPointNameCallback, .selectorOffset = offsetof(LibreSslDistPointName, type)};
+const Item DistPointNameItem{.kind = Kind::Choice, .type = Undefined, .templates = DistPointNameTemplates, .count = 2, .size = sizeof(LibreSslDistributionPointName),
+    .callback = DistPointNameCallback, .selectorOffset = offsetof(LibreSslDistributionPointName, type)};
 
 const Template DistPointTemplates[] = {
-    {ExplicitTag | ContextClass | Optional, 0, offsetof(LibreSslDistPoint, distPoint), &DistPointNameItem},
-    {ImplicitTag | ContextClass | Optional, 1, offsetof(LibreSslDistPoint, reasons), &BitStringItem},
-    {ImplicitTag | ContextClass | SequenceOf | Optional, 2, offsetof(LibreSslDistPoint, crlIssuer), &GeneralNameItem},
+    {ExplicitTag | ContextClass | Optional, 0, offsetof(LibreSslDistributionPoint, name), &DistPointNameItem},
+    {ImplicitTag | ContextClass | Optional, 1, offsetof(LibreSslDistributionPoint, reasons), &BitStringItem},
+    {ImplicitTag | ContextClass | SequenceOf | Optional, 2, offsetof(LibreSslDistributionPoint, crlIssuer), &GeneralNameItem},
 };
-const Item DistPointItem{.kind = Kind::Sequence, .type = Sequence, .templates = DistPointTemplates, .count = 3, .size = sizeof(LibreSslDistPoint)};
+const Item DistPointItem{.kind = Kind::Sequence, .type = Sequence, .templates = DistPointTemplates, .count = 3, .size = sizeof(LibreSslDistributionPoint)};
 const Template CrlDistPointsTemplate{SequenceOf, 0, 0, &DistPointItem};
 const Item CrlDistPointsItem{.kind = Kind::Primitive, .type = Undefined, .templates = &CrlDistPointsTemplate};
 
 const Template IssuingDistPointTemplates[] = {
-    {ExplicitTag | ContextClass | Optional, 0, offsetof(LibreSslIssuingDistPoint, distPoint), &DistPointNameItem},
-    {ImplicitTag | ContextClass | Optional, 1, offsetof(LibreSslIssuingDistPoint, onlyUser), &FalseBooleanItem},
-    {ImplicitTag | ContextClass | Optional, 2, offsetof(LibreSslIssuingDistPoint, onlyCa), &FalseBooleanItem},
-    {ImplicitTag | ContextClass | Optional, 3, offsetof(LibreSslIssuingDistPoint, onlySomeReasons), &BitStringItem},
-    {ImplicitTag | ContextClass | Optional, 4, offsetof(LibreSslIssuingDistPoint, indirectCrl), &FalseBooleanItem},
-    {ImplicitTag | ContextClass | Optional, 5, offsetof(LibreSslIssuingDistPoint, onlyAttributes), &FalseBooleanItem},
+    {ExplicitTag | ContextClass | Optional, 0, offsetof(LibreSslIssuingDistributionPoint, name), &DistPointNameItem},
+    {ImplicitTag | ContextClass | Optional, 1, offsetof(LibreSslIssuingDistributionPoint, onlyUser), &FalseBooleanItem},
+    {ImplicitTag | ContextClass | Optional, 2, offsetof(LibreSslIssuingDistributionPoint, onlyCa), &FalseBooleanItem},
+    {ImplicitTag | ContextClass | Optional, 3, offsetof(LibreSslIssuingDistributionPoint, onlySomeReasons), &BitStringItem},
+    {ImplicitTag | ContextClass | Optional, 4, offsetof(LibreSslIssuingDistributionPoint, indirectCrl), &FalseBooleanItem},
+    {ImplicitTag | ContextClass | Optional, 5, offsetof(LibreSslIssuingDistributionPoint, onlyAttributes), &FalseBooleanItem},
 };
-const Item IssuingDistPointItem{.kind = Kind::Sequence, .type = Sequence, .templates = IssuingDistPointTemplates, .count = 6, .size = sizeof(LibreSslIssuingDistPoint)};
+const Item IssuingDistPointItem{.kind = Kind::Sequence, .type = Sequence, .templates = IssuingDistPointTemplates, .count = 6, .size = sizeof(LibreSslIssuingDistributionPoint)};
 
 const Template OcspCrlIdTemplates[] = {
     {ExplicitTag | ContextClass | Optional, 0, offsetof(LibreSslOcspCrlId, crlUrl), &Ia5StringItem},
@@ -2161,10 +2222,10 @@ const Template OcspCrlIdTemplates[] = {
 const Item OcspCrlIdItem{.kind = Kind::Sequence, .type = Sequence, .templates = OcspCrlIdTemplates, .count = 3, .size = sizeof(LibreSslOcspCrlId)};
 
 const Template OcspServiceLocatorTemplates[] = {
-    {0, 0, offsetof(LibreSslOcspServiceLocator, issuer), &NameItem},
-    {SequenceOf | Optional, 0, offsetof(LibreSslOcspServiceLocator, locator), &AccessDescriptionItem},
+    {0, 0, offsetof(LibreSslServiceLocator, issuer), &NameItem},
+    {SequenceOf | Optional, 0, offsetof(LibreSslServiceLocator, locator), &AccessDescriptionItem},
 };
-const Item OcspServiceLocatorItem{.kind = Kind::Sequence, .type = Sequence, .templates = OcspServiceLocatorTemplates, .count = 2, .size = sizeof(LibreSslOcspServiceLocator)};
+const Item OcspServiceLocatorItem{.kind = Kind::Sequence, .type = Sequence, .templates = OcspServiceLocatorTemplates, .count = 2, .size = sizeof(LibreSslServiceLocator)};
 
 enum class Decoder { Template, Nonce, Policies };
 
@@ -2250,13 +2311,93 @@ Value ExtensionDecode(const LibreSslX509Extension* extension) {
     return nullptr;
 }
 
-const LibreSslX509CertInfo& CertInfo(const LibreSslX509* certificate, const char* function) {
+LibreSslX509CertInfo CertInfo(const LibreSslX509* certificate, const char* function) {
     if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
-    if (!certificate->certificateInfo) throw std::invalid_argument(std::string(function) + ": null certificate info");
-    return *certificate->certificateInfo;
+    void* infoPtr = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&infoPtr, &certificate->certificateInfo, sizeof(infoPtr))) GuestFault_nid_no_patch(function);
+    if (!infoPtr) throw std::invalid_argument(std::string(function) + ": null certificate info");
+    LibreSslX509CertInfo info{};
+    if (!GuestCopyIn_nid_no_patch(&info, infoPtr, sizeof(info))) GuestFault_nid_no_patch(function);
+    return info;
 }
 
-} // namespace
+[[noreturn]] void CheckIssuedFail(const char* what) {
+    throw std::invalid_argument(std::string("X509_check_issued: ") + what);
+}
+
+template<typename TValue> TValue Read(const void* source, const char* what) {
+    if (!source) CheckIssuedFail(what);
+    TValue value{};
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) CheckIssuedFail(what);
+    return value;
+}
+
+std::vector<unsigned char> ReadBytes(const unsigned char* source, int length, const char* what) {
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(length));
+    if (length != 0) {
+        if (!source || !GuestCopyIn_nid_no_patch(bytes.data(), source, bytes.size())) CheckIssuedFail(what);
+    }
+    return bytes;
+}
+
+bool StringsDiffer(const Asn1String* first, const Asn1String* second) {
+    const auto left = Read<Asn1String>(first, "unreadable string");
+    const auto right = Read<Asn1String>(second, "unreadable string");
+    if (left.length != right.length) return true;
+    if (left.length < 0) CheckIssuedFail("negative string length");
+    if (ReadBytes(left.data, left.length, "unreadable string data") != ReadBytes(right.data, right.length, "unreadable string data")) return true;
+    return left.type != right.type;
+}
+
+struct CanonicalName {
+    bool failed = false;
+    int length = 0;
+    const unsigned char* bytes = nullptr;
+};
+
+CanonicalName Canonical(const void* name) {
+    const auto fields = Read<LibreSslX509Name>(name, "unreadable name");
+    if (fields.modified) NotImplemented_nid_no_patch("X509_check_issued: re-encoding a modified X509_NAME");
+    if (!fields.canonEnc && static_cast<int>(Read<std::size_t>(fields.bytes, "unreadable name encoding")) < 0) return {true};
+    return {false, fields.canonEnclen, fields.canonEnc};
+}
+
+bool NamesDiffer(const void* first, const void* second) {
+    const CanonicalName left = Canonical(first);
+    if (left.failed) return true;
+    const CanonicalName right = Canonical(second);
+    if (right.failed) return true;
+    if (left.length != right.length) return true;
+    if (left.length < 0) CheckIssuedFail("negative canonical length");
+    return ReadBytes(left.bytes, left.length, "unreadable canonical encoding") != ReadBytes(right.bytes, right.length, "unreadable canonical encoding");
+}
+
+const void* FirstDirectoryName(const LibreSslStack* names) {
+    const auto stack = Read<LibreSslStack>(names, "unreadable authority key issuer names");
+    for (int index = 0; index < stack.num; ++index) {
+        const auto* entry = Read<const LibreSslGeneralName*>(stack.data + index, "unreadable authority key issuer name array");
+        const auto name = Read<LibreSslGeneralName>(entry, "unreadable general name");
+        if (name.type == DirectoryName) return name.value;
+    }
+    return nullptr;
+}
+
+int CheckAuthorityKeyId(const LibreSslX509& issuer, const LibreSslX509CertInfo& issuerInfo, const void* authorityKeyId) {
+    const auto id = Read<AuthorityKeyId>(authorityKeyId, "unreadable authority key identifier");
+    if (id.keyId && issuer.subjectKeyId && StringsDiffer(id.keyId, issuer.subjectKeyId)) return SkidMismatch;
+    if (id.serial && StringsDiffer(static_cast<const Asn1String*>(issuerInfo.serialNumber), id.serial)) return IssuerSerialMismatch;
+    if (id.issuer) {
+        const void* name = FirstDirectoryName(id.issuer);
+        if (name && NamesDiffer(name, issuerInfo.issuer)) return IssuerSerialMismatch;
+    }
+    return VerifyOk;
+}
+
+bool RejectsKeyUsage(const LibreSslX509& certificate, std::uint64_t usage) {
+    return (certificate.extensionFlags & ExtensionKeyUsage) != 0 && (certificate.keyUsage & usage) == 0;
+}
+
+}
 
 extern "C" {
 
@@ -2270,8 +2411,28 @@ LibreSslX509* APS5_VABI d2i_X509_nid_postfix(LibreSslX509** certificate, const u
     return nullptr;
 }
 
+void APS5_VABI LibreSslX509FreeWithKeyRelease_nid_no_patch(LibreSslX509* certificate, KeyRelease releaseKey) {
+    FreeValue(certificate, CertificateItem, releaseKey);
+}
+
 void APS5_VABI X509_free_nid_postfix(LibreSslX509* certificate) {
     FreeValue(certificate, CertificateItem);
+}
+
+void APS5_VABI LibreSslX509InfoFree_nid_no_patch(LibreSslX509Info* info,
+                                                  void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
+    if (!info) return;
+    std::atomic_ref<std::int32_t> references(info->references);
+    if (references.load() <= 1 && info->crl) NotImplemented_nid_no_patch("X509_INFO_free of an X509_CRL");
+    if (references.load() <= 1 && info->privateKey) NotImplemented_nid_no_patch("X509_INFO_free of an X509_PKEY");
+    if (references.fetch_sub(1) - 1 > 0) return;
+    releaseCertificate(info->certificate);
+    free_nid_postfix(info->encryptedData);
+    free_nid_postfix(info);
+}
+
+void APS5_VABI X509_INFO_free_nid_postfix(LibreSslX509Info* info) {
+    LibreSslX509InfoFree_nid_no_patch(info, X509_free_nid_postfix);
 }
 
 void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, int nid, int* critical, int* index) {
@@ -2321,6 +2482,26 @@ void* APS5_VABI X509_get_subject_name_nid_postfix(const LibreSslX509* certificat
 
 void* APS5_VABI X509_get_serialNumber_nid_postfix(const LibreSslX509* certificate) {
     return CertInfo(certificate, __func__).serialNumber;
+}
+
+int APS5_VABI X509_check_issued_nid_postfix(LibreSslX509* issuer, LibreSslX509* subject) {
+    const auto issuerFields = Read<LibreSslX509>(issuer, "unreadable issuer");
+    const auto issuerInfo = Read<LibreSslX509CertInfo>(issuerFields.certificateInfo, "unreadable issuer certificate info");
+    const auto subjectFields = Read<LibreSslX509>(subject, "unreadable subject");
+    const auto subjectInfo = Read<LibreSslX509CertInfo>(subjectFields.certificateInfo, "unreadable subject certificate info");
+    if (NamesDiffer(issuerInfo.subject, subjectInfo.issuer)) return SubjectIssuerMismatch;
+    if ((issuerFields.extensionFlags & ExtensionsCached) == 0) NotImplemented_nid_no_patch("X509_check_issued: caching the issuer's extensions");
+    if ((subjectFields.extensionFlags & ExtensionsCached) == 0) NotImplemented_nid_no_patch("X509_check_issued: caching the subject's extensions");
+    if (subjectFields.authorityKeyId) {
+        const int result = CheckAuthorityKeyId(issuerFields, issuerInfo, subjectFields.authorityKeyId);
+        if (result != VerifyOk) return result;
+    }
+    if (subjectFields.extensionFlags & ExtensionProxy) {
+        if (RejectsKeyUsage(issuerFields, UsageDigitalSignature)) return KeyUsageNoDigitalSignature;
+    } else if (RejectsKeyUsage(issuerFields, UsageKeyCertSign)) {
+        return KeyUsageNoCertSign;
+    }
+    return VerifyOk;
 }
 
 }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace Pad {
@@ -45,6 +47,7 @@ inline std::optional<std::vector<RecordedSample>> ParseRecording(std::string_vie
     std::string line;
     if (!std::getline(lines, line)) return std::nullopt;
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
     if (line != RecordingHeader) return std::nullopt;
     std::vector<RecordedSample> samples;
     while (std::getline(lines, line)) {
@@ -73,6 +76,28 @@ inline std::optional<std::vector<RecordedSample>> ParseRecording(std::string_vie
     return samples;
 }
 
+class RecordingClock {
+public:
+    std::optional<RecordedSample> Next(std::uint64_t nowUs, const RecordedState& state) {
+        if (!started) {
+            started = true;
+            startUs = nowUs;
+        } else if (state == last) {
+            return std::nullopt;
+        }
+        const std::uint64_t elapsedMs = nowUs > startUs ? (nowUs - startUs) / 1000u : 0;
+        lastMs = std::max(lastMs, elapsedMs);
+        last = state;
+        return RecordedSample{lastMs, state};
+    }
+
+private:
+    bool started = false;
+    std::uint64_t startUs = 0;
+    std::uint64_t lastMs = 0;
+    RecordedState last;
+};
+
 class RecordingWriter {
 public:
     explicit RecordingWriter(const std::filesystem::path& path) : filePath(path) {
@@ -86,38 +111,33 @@ public:
 
     void Record(std::uint64_t nowUs, const RecordedState& state) {
         if (!Active()) return;
-        if (!started) {
-            started = true;
-            startUs = nowUs;
-        } else if (state == last) {
-            return;
-        }
-        const std::uint64_t elapsedMs = nowUs > startUs ? (nowUs - startUs) / 1000u : 0;
-        const std::uint64_t sampleMs = std::max(lastMs, elapsedMs);
-        lastMs = sampleMs;
-        last = state;
-        file << FormatRecordedSample({sampleMs, state}) << std::flush;
+        const auto sample = clock.Next(nowUs, state);
+        if (!sample) return;
+        file << FormatRecordedSample(*sample) << std::flush;
         if (!file) throw std::runtime_error("APS5_PAD_RECORD: cannot write '" + filePath.string() + "'");
     }
 
 private:
     std::filesystem::path filePath;
     std::ofstream file;
-    bool started = false;
-    std::uint64_t startUs = 0;
-    std::uint64_t lastMs = 0;
-    RecordedState last;
+    RecordingClock clock;
 };
 
 class RecordingPlayer {
 public:
     explicit RecordingPlayer(const std::filesystem::path& path) {
         if (path.empty()) return;
+        std::error_code dirError;
+        if (std::filesystem::is_directory(path, dirError)) throw std::runtime_error("APS5_PAD_REPLAY: cannot read '" + path.string() + "'");
         std::ifstream input(path, std::ios::binary);
         if (!input) throw std::runtime_error("APS5_PAD_REPLAY: cannot read '" + path.string() + "'");
-        std::ostringstream text;
-        text << input.rdbuf();
-        auto parsed = ParseRecording(text.str());
+        std::string text;
+        char buffer[4096];
+        while (input.read(buffer, sizeof(buffer)) || input.gcount() > 0) {
+            text.append(buffer, static_cast<std::size_t>(input.gcount()));
+        }
+        if (input.bad()) throw std::runtime_error("APS5_PAD_REPLAY: cannot read '" + path.string() + "'");
+        auto parsed = ParseRecording(text);
         if (!parsed) {
             throw std::runtime_error("APS5_PAD_REPLAY: '" + path.string() + "' is not a recording: it needs the line '" + std::string(RecordingHeader) +
                 "', then one line '<ms> <buttons hex> <lx> <ly> <rx> <ry> <l2> <r2>' per change in time order");

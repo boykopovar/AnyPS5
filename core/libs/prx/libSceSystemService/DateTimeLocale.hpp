@@ -87,7 +87,7 @@ inline std::optional<int> DateFormatOfStrftime(std::string_view pattern) {
     for (std::size_t index = 0; index < pattern.size(); ++index) {
         if (pattern[index] != '%') continue;
         ++index;
-        while (index < pattern.size() && (pattern[index] == '-' || pattern[index] == '_' || pattern[index] == '0' || pattern[index] == '^' || pattern[index] == '#')) ++index;
+        while (index < pattern.size() && (pattern[index] == '-' || pattern[index] == '_' || pattern[index] == '0' || pattern[index] == '^' || pattern[index] == '#' || pattern[index] == '+')) ++index;
         while (index < pattern.size() && pattern[index] >= '0' && pattern[index] <= '9') ++index;
         while (index < pattern.size() && (pattern[index] == 'E' || pattern[index] == 'O')) ++index;
         if (index >= pattern.size()) return std::nullopt;
@@ -98,6 +98,7 @@ inline std::optional<int> DateFormatOfStrftime(std::string_view pattern) {
             case 'y': case 'Y': unique = Detail::AppendField(order, Detail::YEAR); break;
             case 'D': unique = Detail::AppendField(order, Detail::MONTH) && Detail::AppendField(order, Detail::DAY) && Detail::AppendField(order, Detail::YEAR); break;
             case 'F': unique = Detail::AppendField(order, Detail::YEAR) && Detail::AppendField(order, Detail::MONTH) && Detail::AppendField(order, Detail::DAY); break;
+            case 'v': unique = Detail::AppendField(order, Detail::DAY) && Detail::AppendField(order, Detail::MONTH) && Detail::AppendField(order, Detail::YEAR); break;
             case 'c': case 'x': case 'X': return std::nullopt;
             default: break;
         }
@@ -112,7 +113,7 @@ inline std::optional<int> TimeFormatOfStrftime(std::string_view pattern) {
     for (std::size_t index = 0; index < pattern.size(); ++index) {
         if (pattern[index] != '%') continue;
         ++index;
-        while (index < pattern.size() && (pattern[index] == '-' || pattern[index] == '_' || pattern[index] == '0' || pattern[index] == '^' || pattern[index] == '#')) ++index;
+        while (index < pattern.size() && (pattern[index] == '-' || pattern[index] == '_' || pattern[index] == '0' || pattern[index] == '^' || pattern[index] == '#' || pattern[index] == '+')) ++index;
         while (index < pattern.size() && pattern[index] >= '0' && pattern[index] <= '9') ++index;
         while (index < pattern.size() && (pattern[index] == 'E' || pattern[index] == 'O')) ++index;
         if (index >= pattern.size()) return std::nullopt;
@@ -336,25 +337,28 @@ inline HostPatterns HostPatternsOfThisHost() {
 #endif
 }
 
-inline bool EqualsAuto(std::string_view text) {
-    constexpr std::string_view automatic = "auto";
-    if (text.size() != automatic.size()) return false;
+inline bool EqualsIgnoreCase(std::string_view text, std::string_view expected) {
+    if (text.size() != expected.size()) return false;
     for (std::size_t index = 0; index < text.size(); ++index) {
         const char letter = text[index] >= 'A' && text[index] <= 'Z' ? static_cast<char>(text[index] - 'A' + 'a') : text[index];
-        if (letter != automatic[index]) return false;
+        if (letter != expected[index]) return false;
     }
     return true;
 }
 
-inline int ParseSetting(const char* configured, std::string_view variable, std::string_view description, int last, int fallback, const std::function<int()>& host, std::string_view caller) {
+inline bool EqualsAuto(std::string_view text) {
+    return EqualsIgnoreCase(text, "auto");
+}
+
+inline int ParseSetting(const char* configured, std::string_view variable, std::string_view description, int last, int fallback, const std::function<int()>& host, std::string_view caller, bool acceptHost = false) {
     if (configured == nullptr || configured[0] == '\0') return fallback;
     const std::string_view text(configured);
-    if (EqualsAuto(text)) return host();
+    if (EqualsAuto(text) || (acceptHost && EqualsIgnoreCase(text, "host"))) return host();
     int value = -1;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (error != std::errc{} || end != text.data() + text.size() || value < 0 || value > last) {
         throw std::runtime_error(std::string(caller) + ": " + std::string(variable) + " must be a console " + std::string(description) + " number from 0 to " +
-            std::to_string(last) + " or auto, not \"" + std::string(text) + "\"");
+            std::to_string(last) + (acceptHost ? ", auto or host" : " or auto") + ", not \"" + std::string(text) + "\"");
     }
     return value;
 }
@@ -379,7 +383,7 @@ inline int ConsoleTimeFormat(std::string_view caller) {
     return ParseSetting(std::getenv("ANYPS5_TIME_FORMAT"), "ANYPS5_TIME_FORMAT", "time format", TIME_FORMAT_24HOUR, TIME_FORMAT_24HOUR, [] {
         static const int format = ResolveHostTimeFormat(HostPatternsOnce(), PrintNotice);
         return format;
-    }, caller);
+    }, caller, true);
 }
 
 }

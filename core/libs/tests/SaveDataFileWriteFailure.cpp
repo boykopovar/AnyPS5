@@ -1,5 +1,6 @@
 #include "prx/libSceSaveData/SaveDataFile.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -41,11 +46,54 @@ static bool ReplaceFile(const std::filesystem::path& temporary, const std::files
 #endif
 }
 
+#ifndef _WIN32
+static int flushError = 0;
+static struct stat flushedFile {};
+
+extern "C" int fsync(int descriptor) {
+    Require(::fstat(descriptor, &flushedFile) == 0);
+    if (flushError == 0) return 0;
+    errno = flushError;
+    return -1;
+}
+
+static void CheckFlushBeforeReplace(const std::filesystem::path& path) {
+    const std::vector<char> oldData{'o', 'l', 'd'};
+    const std::vector<char> replacement{'l', 'o', 'n', 'g', 'e', 'r'};
+    WriteFile(path, oldData);
+
+    bool attempted = false;
+    Require(savedata::replace_file_with(path, replacement.data(), replacement.size(),
+        [&](const auto& temporary, const auto& destination) {
+            attempted = true;
+            struct stat status {};
+            Require(::stat(temporary.c_str(), &status) == 0);
+            Require(flushedFile.st_ino == status.st_ino && flushedFile.st_dev == status.st_dev);
+            Require(flushedFile.st_size == static_cast<off_t>(replacement.size()));
+            return ReplaceFile(temporary, destination);
+        }));
+    Require(attempted);
+    Require(ReadFile(path) == replacement);
+
+    for (const int error : {EIO, EINVAL}) {
+        flushError = error;
+        Require(!savedata::replace_file(path, oldData.data(), oldData.size()));
+        flushError = 0;
+        Require(ReadFile(path) == replacement);
+        Require(std::distance(std::filesystem::directory_iterator(path.parent_path()), std::filesystem::directory_iterator{}) == 1);
+    }
+    std::filesystem::remove(path);
+}
+#endif
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() /
         ("anyps5-savedata-write-failure-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
+#ifndef _WIN32
+    CheckFlushBeforeReplace(root / "flushed.dat");
+#endif
 
     const auto savePath = root / std::filesystem::path(u8"m\u00e9moire-\u65e5\u672c.dat");
     const std::vector<char> oldData{'o', 'l', 'd'};

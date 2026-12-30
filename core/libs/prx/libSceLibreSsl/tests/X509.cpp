@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
+#include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -206,17 +208,23 @@ void Ber() {
     X509_free_nid_postfix(certificate);
 }
 
-void Fails(const Bytes& encoded, std::initializer_list<int> reasons, const char* message) {
+void Fails(const Bytes& encoded, std::int64_t length, std::initializer_list<int> reasons, const char* message) {
     ERR_clear_error_nid_postfix();
     const unsigned char* in = encoded.data();
-    Require(!d2i_X509_nid_postfix(nullptr, &in, static_cast<std::int64_t>(encoded.size())) && in == encoded.data(), message);
+    Require(!d2i_X509_nid_postfix(nullptr, &in, length) && in == encoded.data(), message);
     for (const int reason : reasons) Require(ERR_get_error_nid_postfix() == Asn1Code(reason), message);
     Require(ERR_get_error_nid_postfix() == 0, message);
+}
+
+void Fails(const Bytes& encoded, std::initializer_list<int> reasons, const char* message) {
+    Fails(encoded, static_cast<std::int64_t>(encoded.size()), reasons, message);
 }
 
 void Errors() {
     Fails({}, {123, 102, 58}, "empty input");
     const Bytes encoded = Signed(Info());
+    Fails(encoded, -1, {123, 102, 58}, "a negative input length does not consume the certificate");
+    Fails(encoded, std::numeric_limits<std::int64_t>::min(), {123, 102, 58}, "the minimum input length does not consume the certificate");
     Fails(Bytes(encoded.begin(), encoded.end() - 1), {155, 102, 58}, "a truncated certificate");
     Fails(Signed(Tlv(0x30, Cat({Tlv(0x02, {0x01}), Algorithm(), Issuer(), Validity(), Subject("Leaf")}))), {121, 58}, "a missing public key");
     Fails(Signed(Tlv(0x30, Cat({Tlv(0x02, {0x01}), Algorithm(), Issuer(), Validity(), Subject("Leaf"), PublicKey(), Tlv(0x05, {})}))), {168, 58, 58}, "trailing data in the signed part");
@@ -226,6 +234,39 @@ void Errors() {
         {214, 58, 58, 58, 58, 58}, "an odd length BMPString");
     Fails(Signed(Tlv(0x30, Cat({Tlv(0x02, {0x01}), Algorithm(), Tlv(0x30, Tlv(0x31, Entry(CommonName, 0x0c, {0xff}))), Validity(), Subject("Leaf"), PublicKey()}))),
         {134, 58, 58, 58}, "an invalid UTF8String name value");
+}
+
+LibreSslX509Info* NewInfo(LibreSslX509* certificate, int references) {
+    auto* info = static_cast<LibreSslX509Info*>(calloc_nid_postfix(1, sizeof(LibreSslX509Info)));
+    info->certificate = certificate;
+    info->references = references;
+    info->encryptedLength = 3;
+    info->encryptedData = static_cast<char*>(malloc_nid_postfix(3));
+    return info;
+}
+
+void InfoFree() {
+    X509_INFO_free_nid_postfix(nullptr);
+    LibreSslX509* certificate = Decode(Signed(Info()));
+    certificate->references = 3;
+    LibreSslX509Info* info = NewInfo(certificate, 2);
+    X509_INFO_free_nid_postfix(info);
+    Require(info->references == 1 && certificate->references == 3, "a shared X509_INFO only loses a reference");
+    X509_INFO_free_nid_postfix(info);
+    Require(certificate->references == 2, "the last X509_INFO_free releases its certificate");
+    info = NewInfo(nullptr, 1);
+    free_nid_postfix(info->encryptedData);
+    info->encryptedData = nullptr;
+    X509_INFO_free_nid_postfix(info);
+    info = NewInfo(certificate, 1);
+    certificate->references = 1;
+    int crl = 0;
+    info->crl = &crl;
+    info->references = 2;
+    X509_INFO_free_nid_postfix(info);
+    Require(info->references == 1, "a shared X509_INFO with a CRL only loses a reference");
+    info->crl = nullptr;
+    X509_INFO_free_nid_postfix(info);
 }
 
 std::set<void*> live;
@@ -309,9 +350,9 @@ void Constraints() {
     Require(authority && Holds(authority->keyId, 4, {1, 2, 3}, 0) && authority->issuer->num == 1 && NameAt(authority->issuer, 0)->type == 4 &&
         Holds(authority->serial, 2, {0x05}, 0), "authorityKeyIdentifier decodes its implicitly tagged fields");
     const auto* distribution = static_cast<const LibreSslStack*>(Lookup(certificate, 103, nullptr, nullptr));
-    const auto* point = distribution ? reinterpret_cast<const LibreSslDistPoint*>(distribution->data[0]) : nullptr;
-    Require(point && distribution->num == 1 && point->distPoint->type == 0 && !point->distPoint->dpName && point->distPoint->name->num == 1 &&
-        Holds(static_cast<const Asn1String*>(NameAt(point->distPoint->name, 0)->value), 22, Text("http://crl/"), 0) && !point->reasons && !point->crlIssuer && point->dpReasons == 0,
+    const auto* point = distribution ? reinterpret_cast<const LibreSslDistributionPoint*>(distribution->data[0]) : nullptr;
+    Require(point && distribution->num == 1 && point->name->type == 0 && !point->name->dpName && point->name->name->num == 1 &&
+        Holds(static_cast<const Asn1String*>(NameAt(point->name->name, 0)->value), 22, Text("http://crl/"), 0) && !point->reasons && !point->crlIssuer && point->reasonFlags == 0,
         "a distribution point holds its full name");
     const auto* information = static_cast<const LibreSslStack*>(Lookup(certificate, 177, nullptr, nullptr));
     const auto* description = information ? reinterpret_cast<const LibreSslAccessDescription*>(information->data[0]) : nullptr;
@@ -433,6 +474,11 @@ int APS5_VABI PosixAlign_nid_no_patch(void**, std::size_t, std::size_t) {
     std::abort();
 }
 
+void InfoFreeReleases(LibreSslX509* certificate) {
+    X509_INFO_free_nid_postfix(NewInfo(certificate, 1));
+    Require(live.empty(), "X509_INFO_free frees the info, its encrypted data and its only certificate");
+}
+
 void Allocator() {
     std::array<void*, 10> api{
         reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch), reinterpret_cast<void*>(Calloc_nid_no_patch),
@@ -464,6 +510,8 @@ void Allocator() {
     }
     failAt = 0;
     Require(failures > 50, "most allocations are checked");
+    LibreSslX509* certificate = Decode(encoded);
+    InfoFreeReleases(certificate);
 }
 
 } // namespace
@@ -480,6 +528,7 @@ int main(int argc, char**) {
     References();
     Ber();
     Errors();
+    InfoFree();
     GeneralNames();
     Constraints();
     Positions();

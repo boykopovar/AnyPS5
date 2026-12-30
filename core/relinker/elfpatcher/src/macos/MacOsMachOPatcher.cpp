@@ -2,6 +2,7 @@
 #include <elfpatcher/macos/MacOsImage.hpp>
 #include <domain/ImportModule.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProcessParameterRecord.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <elfpatcher/windows/WindowsRelocationBuilder.hpp>
 #include <io/BufferUtils.hpp>
@@ -71,14 +72,16 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     if (traceImports && std::find(needed.begin(), needed.end(), "libc.prx") == needed.end())
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
 
+    const auto recordedHeaders = WithProcessParameterRecord(originalHeaders);
     MacOsImageInput input;
     input.Executable = true;
     input.Identifier = identifier;
     input.FunctionSymbolRoots = functionSymbolRoots;
     input.Source = &sourceElf;
-    input.Headers = &originalHeaders;
+    input.Headers = &recordedHeaders;
     input.Image = &image;
     input.Message = message;
+    input.TailEntries = dynamicSection.TailEntries;
     for (std::size_t offset = 24; offset < dynamicSection.DynSymData.size(); offset += 24) {
         const auto& symbols = dynamicSection.DynSymData;
         const auto section = Io::ReadU16(symbols, offset + 6);
@@ -100,7 +103,7 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     for (const auto& import : relocations.Imports) {
         const auto name = import.Name == "vNe1w4diLCs" ? std::string("Aps5GuestTlsGetAddr_nid_no_patch") : import.Name;
         input.Binds.push_back({"_" + name, import.TargetRva, static_cast<std::int64_t>(import.Addend), import.Weak});
-        if (traceImports && import.Function && !import.Weak && import.Addend == 0 && !import.Name.empty())
+        if (traceImports && import.Function && import.Addend == 0 && !import.Name.empty())
             input.Traced.push_back({import.TargetRva, import.Name, import.Library});
     }
     input.TraceImports = traceImports;

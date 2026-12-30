@@ -33,24 +33,36 @@ void* State(Jxr::BitIo* io, const char* function) {
     return io;
 }
 
-void* Stream(Jxr::BitIo* io, const char* function) {
-    State(io, function);
-    Require(io->current != nullptr, function, "null current pointer");
+Jxr::BitIo LoadBitIo(const Jxr::BitIo* io, const char* function) {
+    Require(io != nullptr, function, "null bit state");
+    Jxr::BitIo guestIo{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = savedErrno;
+    Require(copied, function, "unreadable bit state");
+    return guestIo;
+}
+
+void* Stream(Jxr::BitIo* io, const char* function, Jxr::BitIo& guestIo) {
+    guestIo = LoadBitIo(io, function);
+    Require(guestIo.current != nullptr, function, "null current pointer");
     return io;
 }
 
 void* Read(Jxr::BitIo* io, std::uint32_t bits, std::uint32_t limit, const char* function) {
-    Stream(io, function);
+    Jxr::BitIo guestIo{};
+    Stream(io, function, guestIo);
     Require(bits <= limit, function, "bit count over the jxrlib limit");
-    Require((io->mask & 1) == 0, function, "odd read wrap mask");
+    Require((guestIo.mask & 1) == 0, function, "odd read wrap mask");
     return io;
 }
 
 void* Write(Jxr::BitIo* io, std::uint32_t bits, std::uint32_t limit, const char* function) {
-    Stream(io, function);
+    Jxr::BitIo guestIo{};
+    Stream(io, function, guestIo);
     Require(bits <= limit, function, "bit count over the jxrlib limit");
-    Require(io->bitsUsed < 16, function, "write position outside the 16-bit word");
-    Require(reinterpret_cast<std::uintptr_t>(io->current) % alignof(std::uint16_t) == 0, function,
+    Require(guestIo.bitsUsed < 16, function, "write position outside the 16-bit word");
+    Require(reinterpret_cast<std::uintptr_t>(guestIo.current) % alignof(std::uint16_t) == 0, function,
             "unaligned write position");
     return io;
 }
@@ -65,8 +77,9 @@ std::uint32_t LoadBigEndian(const std::uint8_t* bytes) {
         (std::uint32_t{bytes[2]} << 8) | bytes[3];
 }
 
-void PutMasked(Jxr::BitIo* io, std::uint32_t value, std::uint32_t bits) {
-    if (bits == 0 && io->bitsUsed == 0) return;
+void PutMasked(Jxr::BitIo* io, std::uint32_t value, std::uint32_t bits, const char* function) {
+    const auto guestIo = LoadBitIo(io, function);
+    if (bits == 0 && guestIo.bitsUsed == 0) return;
     JxrPutBit16z_nid_no_patch(io, value & (0xffffu >> (16 - bits)), bits);
 }
 
@@ -80,22 +93,49 @@ std::int64_t APS5_VABI attachISRead_nid_postfix(Jxr::BitIo* io, Jxr::Stream* str
     Require(stream != nullptr, __func__, "null stream");
     GuestArena::HostWrite ioWrite(io, sizeof(Jxr::BitIo));
     Require(ioWrite.Open() && GuestWritable_nid_no_patch(io, sizeof(Jxr::BitIo)), __func__, "unwritable bit state");
-    Require(stream->getPosition != nullptr, __func__, "null get-position callback");
-    stream->getPosition(stream, &io->referenceOffset);
+    Jxr::Stream guestStream{};
+    const int streamReadErrno = errno;
+    const bool copiedStream = GuestCopyIn_nid_no_patch(&guestStream, stream, sizeof(guestStream));
+    errno = streamReadErrno;
+    Require(copiedStream, __func__, "unreadable stream");
+    Require(guestStream.getPosition != nullptr, __func__, "null get-position callback");
     const auto ioAddress = reinterpret_cast<std::uintptr_t>(io);
+    auto* const referenceOffset = reinterpret_cast<std::size_t*>(ioAddress + offsetof(Jxr::BitIo, referenceOffset));
+    guestStream.getPosition(stream, referenceOffset);
     Require(ioAddress >= 8192, __func__, "bit state address underflows the packet buffer");
     auto* const start = reinterpret_cast<std::uint8_t*>(ioAddress - 8192);
-    io->start = start;
-    io->current = start;
-    Require(stream->setPosition != nullptr, __func__, "null set-position callback");
-    stream->setPosition(stream, io->referenceOffset);
-    Require(stream->read != nullptr, __func__, "null read callback");
-    stream->read(stream, io->start, 8192);
-    io->referenceOffset += 8192;
-    io->accumulator = LoadBigEndian(io->start);
-    io->bitsUsed = 0;
-    io->mask = ~static_cast<std::int32_t>(8192) & ~std::int32_t{1};
-    io->stream = stream;
+    auto localIo = LoadBitIo(io, __func__);
+    localIo.start = start;
+    localIo.current = start;
+    {
+        const int pointerWriteErrno = errno;
+        const bool wrotePointers = GuestCopyOut_nid_no_patch(io, &localIo, sizeof(localIo));
+        errno = pointerWriteErrno;
+        Require(wrotePointers, __func__, "unwritable bit state");
+    }
+    const int setPositionErrno = errno;
+    const bool copiedSetPosition = GuestCopyIn_nid_no_patch(&guestStream, stream, sizeof(guestStream));
+    errno = setPositionErrno;
+    Require(copiedSetPosition, __func__, "unreadable stream");
+    Require(guestStream.setPosition != nullptr, __func__, "null set-position callback");
+    guestStream.setPosition(stream, localIo.referenceOffset);
+    const int readErrno = errno;
+    const bool copiedRead = GuestCopyIn_nid_no_patch(&guestStream, stream, sizeof(guestStream));
+    errno = readErrno;
+    Require(copiedRead, __func__, "unreadable stream");
+    Require(guestStream.read != nullptr, __func__, "null read callback");
+    localIo = LoadBitIo(io, __func__);
+    guestStream.read(stream, localIo.start, 8192);
+    localIo = LoadBitIo(io, __func__);
+    localIo.referenceOffset += 8192;
+    localIo.accumulator = LoadBigEndian(localIo.start);
+    localIo.bitsUsed = 0;
+    localIo.mask = ~static_cast<std::int32_t>(8192) & ~std::int32_t{1};
+    localIo.stream = stream;
+    const int ioWriteErrno = errno;
+    const bool wroteIo = GuestCopyOut_nid_no_patch(io, &localIo, sizeof(localIo));
+    errno = ioWriteErrno;
+    Require(wroteIo, __func__, "unwritable bit state");
     return 0;
 }
 
@@ -182,16 +222,16 @@ void APS5_VABI putBit16z_nid_postfix(Jxr::BitIo* io, std::uint32_t value, std::u
 
 void APS5_VABI putBit16_nid_postfix(Jxr::BitIo* io, std::uint32_t value, std::uint32_t bits) {
     Write(io, bits, 16, __func__);
-    PutMasked(io, value, bits);
+    PutMasked(io, value, bits, __func__);
 }
 
 void APS5_VABI putBit32_nid_postfix(Jxr::BitIo* io, std::uint32_t value, std::uint32_t bits) {
     Write(io, bits, 32, __func__);
     if (bits > 16) {
-        PutMasked(io, value >> (bits - 16), 16);
+        PutMasked(io, value >> (bits - 16), 16, __func__);
         bits -= 16;
     }
-    PutMasked(io, value, bits);
+    PutMasked(io, value, bits, __func__);
 }
 
 void APS5_VABI fillToByte_nid_postfix(Jxr::BitIo* io) {

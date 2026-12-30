@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -111,6 +112,22 @@ std::string Hex(const std::vector<unsigned char>& bytes) {
     return text;
 }
 
+void PutLimbs(std::vector<std::uint64_t>& limbs, std::size_t offset, const std::vector<unsigned char>& bigEndian) {
+    for (std::size_t index = 0; index < bigEndian.size(); ++index) {
+        const std::size_t bit = (bigEndian.size() - 1 - index) * 8;
+        limbs[offset + bit / 64] |= static_cast<std::uint64_t>(bigEndian[index]) << (bit % 64);
+    }
+}
+
+bool SetterFaults(EcGroup* group, EcPoint* point, const LibreSsl3Bignum* x, const LibreSsl3Bignum* y) {
+    try {
+        EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, x, y, nullptr);
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
 std::vector<unsigned char> Bytes(const Bignum* value) {
     const int bits = BN_num_bits_nid_postfix(value);
     Require(bits >= 0);
@@ -118,6 +135,60 @@ std::vector<unsigned char> Bytes(const Bignum* value) {
     std::vector<unsigned char> bytes(static_cast<std::size_t>(length));
     if (length != 0) Require(BN_bn2bin_nid_postfix(value, bytes.data()) == length);
     return bytes;
+}
+
+void VerifyPointDup(EcGroup* group, EcGroup* otherCurve, EcPoint* point, EcPoint* infinity,
+    Bignum* unitBignum, Bignum* x, Bignum* y) {
+    ClearErrors();
+    EcPoint* duplicatedGenerator = EC_POINT_dup_nid_postfix(point, group);
+    Require(duplicatedGenerator != nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, duplicatedGenerator, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == std::vector<unsigned char>(GeneratorX.begin(), GeneratorX.end()));
+    Require(Bytes(y) == std::vector<unsigned char>(GeneratorY.begin(), GeneratorY.end()));
+    EC_POINT_free_nid_postfix(duplicatedGenerator);
+
+    ClearErrors();
+    EcPoint* duplicatedInfinity = EC_POINT_dup_nid_postfix(infinity, group);
+    Require(duplicatedInfinity != nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, duplicatedInfinity, AsNative(x), AsNative(y), nullptr) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(EcRPointAtInfinity));
+    Require(ERR_get_error_nid_postfix() == 0);
+    EC_POINT_free_nid_postfix(duplicatedInfinity);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(point, otherCurve) == nullptr);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(EcRIncompatibleObjects));
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(point, nullptr) == nullptr);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(ErrRPassedNullParameter));
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(nullptr, group) == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(nullptr, nullptr) == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    EcPoint* offCurve = EC_POINT_new_nid_postfix(group);
+    Require(offCurve != nullptr);
+    ClearErrors();
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, offCurve, AsNative(unitBignum), AsNative(unitBignum), nullptr) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(EcRPointIsNotOnCurve));
+    Require(ERR_get_error_nid_postfix() == 0);
+    EcPoint* duplicatedOffCurve = EC_POINT_dup_nid_postfix(offCurve, group);
+    Require(duplicatedOffCurve != nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, duplicatedOffCurve, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == std::vector<unsigned char>{0x01});
+    Require(Bytes(y) == std::vector<unsigned char>{0x01});
+    EC_POINT_free_nid_postfix(duplicatedOffCurve);
+    EC_POINT_free_nid_postfix(offCurve);
 }
 
 void Run() {
@@ -225,6 +296,41 @@ void Run() {
 
     Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, AsNative(generatorX), AsNative(generatorY), nullptr) == 1);
 
+    constexpr std::size_t WideLimbs = 20000;
+    std::vector<std::uint64_t> wideLimbs(WideLimbs, 0);
+    PutLimbs(wideLimbs, WideLimbs - 4, prime);
+    PutLimbs(wideLimbs, 0, generatorXBytes);
+    LibreSsl3Bignum wideX{wideLimbs.data(), static_cast<std::int32_t>(WideLimbs), static_cast<std::int32_t>(WideLimbs), 0, 0};
+    ClearErrors();
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, &wideX, AsNative(generatorY), nullptr) == 1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == generatorXBytes);
+    Require(Bytes(y) == generatorYBytes);
+
+    std::vector<std::uint64_t> negativeWideLimbs(WideLimbs, 0);
+    PutLimbs(negativeWideLimbs, WideLimbs - 4, prime);
+    PutLimbs(negativeWideLimbs, 0, negatedX);
+    LibreSsl3Bignum negativeWideX{negativeWideLimbs.data(), static_cast<std::int32_t>(WideLimbs), static_cast<std::int32_t>(WideLimbs), 1, 0};
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, AsNative(generatorX), AsNative(generatorX), nullptr) == 0);
+    ClearErrors();
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, &negativeWideX, AsNative(generatorY), nullptr) == 1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == generatorXBytes);
+    Require(Bytes(y) == generatorYBytes);
+
+    const auto* const unmapped = reinterpret_cast<const LibreSsl3Bignum*>(std::uintptr_t{0x10});
+    LibreSsl3Bignum unmappedLimbs{reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10}), 1, 1, 0, 0};
+    Require(SetterFaults(group, point, unmapped, AsNative(generatorY)));
+    Require(SetterFaults(group, point, AsNative(generatorX), unmapped));
+    Require(SetterFaults(group, point, &unmappedLimbs, AsNative(generatorY)));
+    Require(SetterFaults(group, point, AsNative(generatorX), &unmappedLimbs));
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == generatorXBytes);
+    Require(Bytes(y) == generatorYBytes);
+    ClearErrors();
+
     const unsigned char one = 1;
     Bignum* scalar = BN_bin2bn_nid_postfix(&one, 1, nullptr);
     Require(scalar != nullptr);
@@ -234,6 +340,8 @@ void Run() {
     Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, product, AsNative(x), AsNative(y), nullptr) == 1);
     Require(Bytes(x) == std::vector<unsigned char>(GeneratorX.begin(), GeneratorX.end()));
     Require(Bytes(y) == std::vector<unsigned char>(GeneratorY.begin(), GeneratorY.end()));
+
+    VerifyPointDup(group, otherCurve, point, infinity, unitBignum, x, y);
 
     BN_free_nid_postfix(onlyX);
     BN_free_nid_postfix(onlyY);
