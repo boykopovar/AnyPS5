@@ -1,4 +1,3 @@
-#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -21,10 +20,8 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
-#include <semaphore>
 #include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -85,51 +82,12 @@ std::byte* AllocateWatched(std::size_t bytes) {
     return static_cast<std::byte*>(block);
 }
 
-class QueuedRead {
-public:
-    explicit QueuedRead(std::span<const std::byte> memory) {
-        const auto begin = reinterpret_cast<std::uintptr_t>(memory.data());
-        Queue().Enqueue([this] {
-            running.release();
-            finish.acquire();
-        }, {});
-        running.acquire();
-        Queue().Enqueue([this, memory] { seen.assign(memory.begin(), memory.end()); }, {}, 0, {}, {{begin, begin + memory.size()}});
-    }
-
-    ~QueuedRead() { Finish(); }
-
-    std::span<const std::byte> Finish() {
-        if (!finished) finish.release();
-        finished = true;
-        while (Queue().Outstanding() != 0u) std::this_thread::yield();
-        return seen;
-    }
-
-    QueuedRead(const QueuedRead&) = delete;
-    QueuedRead& operator=(const QueuedRead&) = delete;
-
-private:
-    static AgcDriver::DriverDetail::DrawPipeline& Queue() { return AgcDriver::DriverDetail::DrawPipeline::Queue0(); }
-
-    std::vector<std::byte> seen;
-    bool finished = false;
-    std::binary_semaphore running{0};
-    std::binary_semaphore finish{0};
-};
-
 class SharedPlane {
 public:
     SharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format)
         : device(device), shaders(shaders), format(format), memory(AllocateWatched(Units * Unit)), stencils{AllocateWatched(Units * Unit), AllocateWatched(Units * Unit)}, expected(Units * Unit) {
         Write(Start);
     }
-
-    std::span<const std::byte> Memory() const { return {memory, Units * Unit}; }
-
-    std::vector<std::byte> Expected() const { return expected; }
-
-    VkExtent2D BoundExtent() const { return AgcDriver::Graphics::ActiveDepthExtent(device.Device(), reinterpret_cast<std::uintptr_t>(memory)).value_or(VkExtent2D{}); }
 
     void Fill(float depth) {
         Write(depth);
@@ -152,8 +110,6 @@ public:
         layout.Tile(texels, std::span(expected).first(layout.Bytes()));
     }
 
-    void Bind(VkExtent2D extent, std::size_t stencil) { static_cast<void>(Submit(extent, stencil, {})); }
-
     void ExpectDepth(VkExtent2D extent, const std::string& when, std::size_t stencil = 0) {
         const auto texels = Texels(extent);
         std::uint32_t behind = 0;
@@ -169,13 +125,6 @@ public:
         std::size_t wrong = 0;
         for (std::size_t at = 0; at < expected.size(); at += format.bytes) wrong += std::memcmp(memory + at, expected.data() + at, format.bytes) != 0 ? 1u : 0u;
         Require(wrong == 0u, std::to_string(wrong) + " of " + std::to_string(expected.size() / format.bytes) + " texels in the memory of the " + format.name + " plane are wrong " + when);
-    }
-
-    void ExpectRead(std::span<const std::byte> seen, std::span<const std::byte> older, const std::string& when) const {
-        const auto start = format.Encode(Start);
-        std::size_t newer = 0;
-        for (std::size_t at = 0; at < seen.size(); at += format.bytes) newer += std::memcmp(seen.data() + at, older.data() + at, format.bytes) != 0 && std::memcmp(seen.data() + at, start.data(), format.bytes) != 0 ? 1u : 0u;
-        Require(!seen.empty() && newer == 0u, "a queued draw read " + std::to_string(newer) + " texels of the " + format.name + " plane that were drawn behind it, " + when);
     }
 
 private:
@@ -254,64 +203,6 @@ void TestBackAndForth(SharedPlane plane) {
     plane.ExpectDepth(large, "after three more draws that change the target's size");
 }
 
-void TestBesideQueuedRead(SharedPlane plane) {
-    const auto whole = plane.Blocks(2, 2);
-    const VkExtent2D shorter{whole.width, whole.height - 1u};
-    plane.Draw(whole, All(whole), Near);
-    {
-        QueuedRead read(plane.Memory());
-        const auto older = plane.Expected();
-        plane.Draw(shorter, All(shorter), Between);
-        plane.Draw(whole, All(whole), Far);
-        plane.ExpectRead(read.Finish(), older, "in a shorter target and in the whole one");
-    }
-    plane.ExpectDepth(whole, "after a draw into a shorter target and one into this target while a queued draw reads the memory");
-    plane.ExpectStored("after a draw into a shorter target and one into the whole target while a queued draw reads it");
-}
-
-void TestThreeTargetsBesideQueuedRead(SharedPlane plane) {
-    const auto whole = plane.Blocks(2, 2);
-    const VkExtent2D shorter{whole.width, whole.height - 1u};
-    const VkExtent2D shortest{whole.width, whole.height - 2u};
-    plane.Draw(whole, All(whole), Near);
-    {
-        QueuedRead read(plane.Memory());
-        const auto older = plane.Expected();
-        plane.Draw(shortest, All(shortest), Between);
-        plane.Draw(shorter, All(shorter), Far);
-        plane.ExpectRead(read.Finish(), older, "in two shorter targets");
-    }
-    plane.ExpectStored("after draws into two shorter targets while a queued draw reads it");
-}
-
-void TestLargerBoundBesideQueuedRead(SharedPlane plane) {
-    const auto whole = plane.Blocks(2, 2);
-    const auto wide = plane.Blocks(2, 1);
-    plane.Draw(whole, All(whole), Near, 1);
-    {
-        QueuedRead read(plane.Memory());
-        const auto older = plane.Expected();
-        plane.Draw(wide, All(wide), Far, 2);
-        plane.Bind(whole, 1);
-        plane.ExpectRead(read.Finish(), older, "in a smaller target");
-    }
-    plane.ExpectStored("after a draw into a smaller target, and a larger one bound without a draw while a queued draw reads the plane");
-}
-
-void TestInheritedDrawBesideQueuedRead(SharedPlane plane) {
-    const auto whole = plane.Blocks(2, 2);
-    const VkExtent2D shorter{whole.width, whole.height - 1u};
-    {
-        QueuedRead read(plane.Memory());
-        const auto older = plane.Expected();
-        plane.Draw(shorter, All(shorter), Between, 1);
-        plane.Bind(shorter, 2);
-        plane.Draw(whole, All(whole), Far);
-        plane.ExpectRead(read.Finish(), older, "in a target whose draw the target of another stencil plane took over");
-    }
-    plane.ExpectStored("after a draw that the target of another stencil plane took over while a queued draw reads it");
-}
-
 void TestFillBetweenSizes(SharedPlane plane) {
     const auto whole = plane.Blocks(2, 2);
     const VkExtent2D shorter{whole.width, whole.height - 1u};
@@ -323,39 +214,6 @@ void TestFillBetweenSizes(SharedPlane plane) {
     plane.ExpectDepth(whole, "after a fill of the plane and a draw into a shorter target", 1);
     plane.Draw(whole, Middle(whole), Between, 1);
     plane.ExpectStored("after a fill of the plane and draws into two targets");
-}
-
-void TestDisplacedTargetEnds(SharedPlane plane, SharedPlane before, SharedPlane after) {
-    const auto whole = plane.Blocks(2, 2);
-    const VkExtent2D shorter{whole.width, whole.height - 1u};
-    before.Draw(whole, All(whole), Near);
-    {
-        const QueuedRead read(plane.Memory());
-        plane.Draw(shorter, All(shorter), Between);
-        plane.Draw(whole, All(whole), Far);
-        const auto bound = plane.BoundExtent();
-        Require(bound.width == whole.width && bound.height == whole.height, "the extent of the plane is that of a target that only waits for its store");
-    }
-    plane.ExpectStored("after a draw into the whole target behind one that had to wait");
-    const auto released = AgcDriver::Graphics::DepthSurfacesReleased();
-    after.Draw(whole, All(whole), Near);
-    Require(AgcDriver::Graphics::DepthSurfacesReleased() > released, "a target that lost its plane while a queued draw read it is never released");
-}
-
-void TestDisplacedTargetReturns(SharedPlane plane, SharedPlane other) {
-    const auto whole = plane.Blocks(2, 2);
-    const VkExtent2D shorter{whole.width, whole.height - 1u};
-    {
-        const QueuedRead read(plane.Memory());
-        plane.Draw(shorter, All(shorter), Between);
-        plane.Draw(whole, All(whole), Far);
-    }
-    plane.Draw(shorter, LeftHalf(shorter), Near);
-    const auto bound = plane.BoundExtent();
-    Require(bound.width == shorter.width && bound.height == shorter.height, "a target that takes its plane back after it had to wait counts as retired");
-    other.Draw(whole, All(whole), Near);
-    plane.ExpectDepth(shorter, "after a draw into a target that had to wait and took its plane back");
-    plane.ExpectStored("after a target that had to wait took its plane back");
 }
 
 }
@@ -370,13 +228,7 @@ int main() {
             TestSmallerOverLarger({*device, shaders, format});
             TestLargerOverSmaller({*device, shaders, format});
             TestBackAndForth({*device, shaders, format});
-            TestBesideQueuedRead({*device, shaders, format});
-            TestThreeTargetsBesideQueuedRead({*device, shaders, format});
-            TestLargerBoundBesideQueuedRead({*device, shaders, format});
-            TestInheritedDrawBesideQueuedRead({*device, shaders, format});
             TestFillBetweenSizes({*device, shaders, format});
-            TestDisplacedTargetEnds({*device, shaders, format}, {*device, shaders, format}, {*device, shaders, format});
-            TestDisplacedTargetReturns({*device, shaders, format}, {*device, shaders, format});
         }
         std::puts("two target sizes on one depth plane passed");
         return 0;

@@ -172,6 +172,15 @@ void RequirePattern(const std::byte* plane, const Layout& layout, const std::str
     }
 }
 
+void RequireDrawAgainstPattern(std::span<const std::byte> pixels, VkExtent2D extent, const std::string& what) {
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) {
+            const bool passed = std::to_integer<std::uint8_t>(pixels[(static_cast<std::size_t>(y) * extent.width + x) * 4u]) == 255u;
+            if (passed != (Expected(extent, x, y) > 0.5f)) Require(false, what + ": a draw at depth 0.5 under LESS " + (passed ? "passed" : "failed") + " at " + std::to_string(x) + "," + std::to_string(y) + " against " + std::to_string(Expected(extent, x, y)) + ", the depth another surface drew");
+        }
+    }
+}
+
 void RequireDrawAgainstPlane(std::span<const std::byte> pixels, const std::byte* plane, const Layout& layout, const std::string& what) {
     bool differs = false;
     for (std::uint32_t y = 0; y < layout.extent.height; ++y) {
@@ -247,15 +256,6 @@ void TileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     RequirePattern(plane, secondLayout, what + ": the plane drawn in the second tiling, after the reused surface was bound");
     RequireDrawAgainstPlane(pixels, plane, firstLayout, what + ": back in the first tiling on the reused surface");
     Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) == sampled, what + ": the sampled surface of the first tiling was not reused");
-}
-
-void RequireDrawAgainstPattern(std::span<const std::byte> pixels, VkExtent2D extent, const std::string& what) {
-    for (std::uint32_t y = 0; y < extent.height; ++y) {
-        for (std::uint32_t x = 0; x < extent.width; ++x) {
-            const bool passed = std::to_integer<std::uint8_t>(pixels[(static_cast<std::size_t>(y) * extent.width + x) * 4u]) == 255u;
-            if (passed != (Expected(extent, x, y) > 0.5f)) Require(false, what + ": a draw at depth 0.5 under LESS " + (passed ? "passed" : "failed") + " at " + std::to_string(x) + "," + std::to_string(y) + " against " + std::to_string(Expected(extent, x, y)) + ", the depth another surface drew");
-        }
-    }
 }
 
 void TileModeSwitchWithOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
