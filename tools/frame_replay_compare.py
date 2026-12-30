@@ -132,11 +132,14 @@ def _write_json(path, value):
 
 
 def _read_json(path, strip_bom=False):
-    with path.open("rb") as stream:
-        data = stream.read(evidence.MAX_JSON_BYTES + 1)
-    if len(data) > evidence.MAX_JSON_BYTES:
-        raise ValueError(f"JSON exceeds {evidence.MAX_JSON_BYTES} bytes")
-    return evidence.load_replay_json(data.removeprefix(b"\xef\xbb\xbf") if strip_bom else data)
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(evidence.MAX_JSON_BYTES + 1)
+        if len(data) > evidence.MAX_JSON_BYTES:
+            raise ValueError(f"JSON exceeds {evidence.MAX_JSON_BYTES} bytes")
+        return evidence.load_replay_json(data.removeprefix(b"\xef\xbb\xbf") if strip_bom else data)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def _copy_tree(source, target, manifest):
