@@ -255,8 +255,8 @@ ArchiveRegistry& Archives() {
 }
 
 bool MatchMountPrefix(const std::string& mountPath, const std::string& path, std::string& relativeOut) {
-    if (mountPath == "/") {
-        if (path.empty() || path.front() != '/') return false;
+    if (mountPath.empty() || mountPath == "/") {
+        if (path.starts_with('/') != mountPath.starts_with('/')) return false;
         relativeOut = CleanRelative(path);
         return true;
     }
@@ -345,7 +345,6 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
     archive->descriptor = descriptor.Release();
     archive->order = order;
     archive->mountPath = CleanPath(mountPath);
-    if (archive->mountPath.empty()) archive->mountPath = "/";
     archive->ignoreCase = (header.flags & PsarcFlagIgnoreCase) != 0;
     archive->blockSize = header.blockSize;
     archive->entries.resize(header.tocEntries);

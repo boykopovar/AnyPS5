@@ -271,6 +271,18 @@ int main() {
     REQUIRE(!sceFiosFileExistsSync(nullptr, "/abs/casefile.txt"));
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, absArchive) == SCE_FIOS_OK);
 
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive1, psarc1.c_str(), "/", mountBuf1.data(), mountBuf1.size(), nullptr, 5) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive2, psarc2.c_str(), ".", mountBuf2.data(), mountBuf2.size(), nullptr, 1) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFileReadSync(nullptr, "/hello.txt", slice.data(), slice.size(), 0) == static_cast<SceFiosSize>(textPayload.size()));
+    REQUIRE(std::memcmp(slice.data(), textPayload.data(), textPayload.size()) == 0);
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, "hello.txt") == static_cast<SceFiosSize>(overrideText.size()));
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, "./hello.txt", nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFHReadSync(nullptr, fh, slice.data(), slice.size()) == static_cast<SceFiosSize>(overrideText.size()));
+    REQUIRE(std::memcmp(slice.data(), overrideText.data(), overrideText.size()) == 0);
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive2) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
+
     const auto shadowLowPath = tempRoot / "shadow_low.psarc";
     WriteFile(shadowLowPath, BuildPsarc({
         {"item", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
