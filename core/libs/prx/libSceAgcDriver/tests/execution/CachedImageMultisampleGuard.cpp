@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -366,6 +367,25 @@ void CheckStoredImage(AgcDriver::VulkanDevice& device, bool draw, ShaderRecompil
     requireGuarded("a 4x target drawn again after a fresh store is not guarded");
 }
 
+std::vector<std::uint32_t> LevelTexels(const Context& context, VkImage image, std::uint32_t level, std::uint32_t side) {
+    std::vector<std::uint32_t> texels(std::size_t{side} * side);
+    Buffer readback(context, texels.size() * sizeof(std::uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    CommandBatch batch(context);
+    const auto barrier = [&](VkPipelineStageFlags source, VkAccessFlags written, VkPipelineStageFlags target, VkAccessFlags read) {
+        const VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, written, read};
+        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), source, target, 0u, 1u, &memory, 0u, nullptr, 0u, nullptr);
+    };
+    barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0u, 1u};
+    copy.imageExtent = {side, side, 1u};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), image, VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1u, &copy);
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    std::memcpy(texels.data(), readback.Bytes().data(), texels.size() * sizeof(std::uint32_t));
+    return texels;
+}
+
 void CheckStoredLevel(AgcDriver::VulkanDevice& device, bool draw, bool compressed) {
     std::printf("checking a %s store to level 0 of an image whose level 1 a %s 4x target covers\n", draw ? "draw" : "compute", compressed ? "compressed" : "plain");
     constexpr std::uint32_t side = 256u;
@@ -435,9 +455,19 @@ void CheckStoredLevel(AgcDriver::VulkanDevice& device, bool draw, bool compresse
     auto resources = build();
     requirePublished(0x40302010u, "a fresh store to level 0");
     Require(resources->Reusable(), "the storage image resources are not reusable");
+    const auto stored = CachedStorageSurface(context, DecodeTextureResource(binding.guestDescriptor));
+    Require(stored != nullptr, "the stored image is not cached");
+    const auto requireLevel = [&](std::uint32_t value, const std::string& what) {
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        const auto texels = LevelTexels(context, stored->Image(), 1u, side / 2u);
+        Require(std::ranges::all_of(texels, [&](std::uint32_t texel) { return texel == value; }), what + " left level 1 of its image without the published samples");
+    };
+    requireLevel(0x40302010u, "a fresh store to level 0");
     drawTarget(0x80706050u);
     Require(draw ? resources->Revalidate(stages) : resources->Revalidate(shader), "a cached store to level 0 was refused over a published 4x target under level 1");
     requirePublished(0x80706050u, "a cached store to level 0");
+    requireLevel(0x80706050u, "a cached store to level 0");
 }
 
 void CheckRepeatedSurface(AgcDriver::VulkanDevice& device) {
@@ -469,6 +499,10 @@ void CheckRepeatedSurface(AgcDriver::VulkanDevice& device) {
     Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE && HostOnly(target.address), "the 4x target over the repeated surface does not report host-only samples");
     static_cast<void>(RepeatStorageSurface(context, surface, stored));
     Require(!HostOnly(target.address), "a repeated surface left the samples of the 4x target under it unpublished");
+    device.SubmitRecorded(true);
+    device.WaitIdle();
+    const auto texels = LevelTexels(context, stored->Image(), 0u, surface.width);
+    Require(std::ranges::all_of(texels, [](std::uint32_t texel) { return texel == value; }), "a repeated surface does not hold the published samples");
 }
 
 void CheckStoredVolume(AgcDriver::VulkanDevice& device, bool draw, std::uint32_t swizzle, const std::vector<std::uint32_t>& guardedBlocks, bool stores, bool claimed) {
