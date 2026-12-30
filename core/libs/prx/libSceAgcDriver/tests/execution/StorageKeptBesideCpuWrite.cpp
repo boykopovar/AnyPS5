@@ -461,6 +461,52 @@ bool StoredOnceWhenWrittenOver(const Surface& image, bool requireWatch) {
     return Report(name, failure);
 }
 
+std::uint64_t ImportsMade() {
+    std::uint64_t made = 0;
+    for (const auto& requester : AgcDriver::Graphics::HostImportCounters().requesters) made += requester.made;
+    return made;
+}
+
+void ProtectAndRestore(std::uint8_t* block) {
+    for (const bool writable : {false, true}) {
+        GuestAllocations::Mutation().Protect(block, SurfaceBytes, true, writable, true, [&] {
+#ifdef _WIN32
+            DWORD prior = 0;
+            Require(VirtualProtect(block, SurfaceBytes, writable ? PAGE_READWRITE : PAGE_READONLY, &prior) != 0, "storage kept beside a CPU write: cannot change the surface's protection");
+#else
+            Require(mprotect(block, SurfaceBytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0, "storage kept beside a CPU write: cannot change the surface's protection");
+#endif
+        });
+    }
+}
+
+bool ResultsSurviveNewImport(const Surface& image, const AgcDriver::Graphics::Context* importer, std::span<const std::size_t> writtenPages, const char* name, bool requireImport) {
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    GuestSurface reference;
+    Dispatch(reference.Data(), image);
+    StorageTexture::FlushAllPending("test");
+    Read(reference.Data(), bytes);
+    std::vector<std::uint8_t> expected(reference.Data(), reference.Data() + bytes);
+    Require(std::any_of(expected.begin(), expected.end(), [](std::uint8_t byte) { return byte != 0; }), "storage kept beside a CPU write: the reference dispatch stored nothing");
+    for (const auto page : writtenPages) std::fill_n(expected.begin() + page, PageBytes, CpuByte);
+
+    GuestSurface surface;
+    Dispatch(surface.Data(), image);
+    Require(std::all_of(surface.Data(), surface.Data() + bytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the new import, so none was pending");
+    if (!AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(surface.Data()), bytes)) {
+        Require(!requireImport, "storage kept beside a CPU write: the image left the write watch, so no page of it can be told apart");
+        std::cout << "storage kept beside a CPU write, " << image.name << ", " << name << ": not run, the image is outside the write watch\n";
+        return true;
+    }
+    ProtectAndRestore(surface.Data());
+    const auto made = ImportsMade();
+    if (importer != nullptr) Require(AgcDriver::Graphics::HostImportFor(*importer, reinterpret_cast<std::uint64_t>(surface.Data()), bytes) != nullptr, "storage kept beside a CPU write: the surface was not imported again");
+    for (const auto page : writtenPages) std::memset(surface.Data() + page, CpuByte, PageBytes);
+    Read(surface.Data(), bytes);
+    Require(!requireImport || ImportsMade() != made, "storage kept beside a CPU write: the store did not import the surface again");
+    return Report(std::string(image.name) + ", " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
+}
+
 enum class Late { None, DuringStore };
 
 bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const Steps& steps, const Steps& between = {}, Late late = Late::None) {
@@ -561,6 +607,7 @@ int main(int argc, char** argv) {
         const std::span<char*> options(argv + 1, static_cast<std::size_t>(argc - 1));
         const auto given = [&](std::string_view option) { return std::ranges::any_of(options, [&](const char* text) { return text == option; }); };
         const bool watchedImports = given("--watched-imports");
+        std::optional<AgcDriver::Graphics::Context> importer;
         {
             std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -571,6 +618,7 @@ int main(int argc, char** argv) {
                     std::puts("skipped, the driver compares host imports on this device instead of watching them, so no page was split");
                     return VulkanTestSkipped;
                 }
+                importer = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
             }
         }
         const bool requireWatch = watchedImports || given("--require-write-watch");
@@ -603,8 +651,14 @@ int main(int argc, char** argv) {
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "written again there during the store", requireWatch, LateInWrittenPage) && passed;
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "another page written during the store", requireWatch, LateInOtherPage) && passed;
             passed = OrdersAgree(surface, requireWatch) && passed;
+            constexpr std::array<std::size_t, 1> writtenPage{WrittenPageOffset};
+            passed = ResultsSurviveNewImport(surface, nullptr, writtenPage, "one page written, imported again by the store", watchedImports) && passed;
+            if (!importer) continue;
+            passed = ResultsSurviveNewImport(surface, &*importer, {}, "no page written, imported again before the store", true) && passed;
+            passed = ResultsSurviveNewImport(surface, &*importer, writtenPage, "one page written after a new import", true) && passed;
         }
         for (const bool unmapped : {false, true}) DropsAtNextBind(requireWarning, unmapped);
+        importer.reset();
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
         return passed ? 0 : 1;

@@ -151,7 +151,7 @@ private:
             return;
         case ElementName::HTML_audio:
         case ElementName::HTML_video:
-            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source)) stopAt(element);
+            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source) || showsFailedLoad(element)) stopAt(element);
             return;
         case ElementName::HTML_track:
             if (loadsWithoutMedia(element)) stopAt(element);
@@ -226,6 +226,10 @@ private:
 
     static bool isInPicture(const Element& element) {
         return element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_picture);
+    }
+
+    static bool showsFailedLoad(const Element& media) {
+        return Dom::AttributeValue(media, NodeName::srcAttr) && ProgramWebKitVersion() == WebKitVersion::V613;
     }
 
     static bool loadsWithoutMedia(const Element& track) {

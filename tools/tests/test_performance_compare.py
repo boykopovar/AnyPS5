@@ -304,6 +304,24 @@ class PerformanceCompareTests(unittest.TestCase):
                     self.assertIn("after.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped",
                                   result.stderr)
 
+    def test_unbound_counts_require_drop_flag(self):
+        self.write(self.before, self.baseline)
+        for draw, storage in ((7, 0), (0, 3), (7, 3), (0, 0)):
+            with self.subTest(draw=draw, storage=storage):
+                candidate = dict(self.candidate, owned_draw_counts={"OwnedDraw.unbound": draw},
+                                 owned_storage_counts={"OwnedStorage.unbound": storage})
+                self.write(self.after, candidate)
+                result = self.run_cli("--json")
+                if draw or storage:
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("after.jsonl:2: unbound counts disagree with trace_dropped", result.stderr)
+                    candidate["trace_dropped"] = True
+                    self.write(self.after, candidate)
+                    result = self.run_cli("--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["candidate"], candidate)
+
     def test_unbound_counts_and_thread_event_loss_are_reported_independently(self):
         for draw, storage in ((3, 0), (0, 2), (3, 2)):
             for lost in (0, 2):
@@ -362,7 +380,7 @@ class PerformanceCompareTests(unittest.TestCase):
 
     def test_native_unsigned_maxima(self):
         maximum = 2**64 - 1
-        document = dict(self.baseline, cpu_threads=2**32 - 1, memory_mib=maximum, presents=maximum,
+        document = dict(self.baseline, cpu_threads=2**32 - 1, memory_mib=maximum, presents=maximum, trace_dropped=True,
                         window=dict(self.baseline["window"], first_present=maximum),
                         graphics_track={"Graphics.Copy": maximum}, owned_draw_counts={"OwnedDraw.unbound": maximum})
         self.assertEqual(performance_compare.validate(document), document)

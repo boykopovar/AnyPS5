@@ -76,6 +76,18 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual([float(gpu[field]) for field in ("baseline", "candidate", "change", "change_pct")],
                          [5.0, 3.0, -2.0, -40.0])
 
+    def test_cpu_time_per_present_preserves_process_and_thread_deltas(self):
+        self.before.update(process_cpu_ms_per_present=12.0, thread_cpu_ms_per_present={"presenter": 3.0, "queue": 4.0})
+        self.after.update(process_cpu_ms_per_present=9.0, thread_cpu_ms_per_present={"presenter": 0.0})
+        rows = {row["name"]: row for row in self.rows(self.run_csv()) if row["kind"] == "cpu"}
+        expected = {"process": [12, 9, -3, -25], "thread presenter": [3, 0, -3, -100],
+                    "thread queue": [4, None, None, None]}
+        self.assertEqual(set(rows), set(expected))
+        for name, values in expected.items():
+            row = rows[name]
+            self.assertEqual(row["unit"], "ms/present")
+            self.assertEqual([float(row[key]) if row[key] else None for key in ("baseline", "candidate", "change", "change_pct")], values)
+
     def test_graphics_track_rates_are_not_lost_by_csv_export(self):
         self.before["graphics_track"] = {"Graphics.RenderPass": 8, "Graphics.RenderPass.Continued": 40,
                                         "Graphics.Barrier.draw": 80, "Graphics.BarrierMerged.draw": 16,
