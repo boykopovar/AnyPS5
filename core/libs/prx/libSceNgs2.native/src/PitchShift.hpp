@@ -34,7 +34,11 @@ struct Ngs2PitchShift {
     std::uint32_t initializedChannels = 0;
 };
 
-enum class Ngs2VoiceTransition { None, Pause, Resume, Stop, Kill };
+enum class Ngs2VoiceTransition { None, Pause, Resume, Stop, Kill, PauseAfterResume };
+
+constexpr bool Ngs2IsPauseTransition(Ngs2VoiceTransition transition) {
+    return transition == Ngs2VoiceTransition::Pause || transition == Ngs2VoiceTransition::PauseAfterResume;
+}
 
 struct Ngs2Voice;
 bool Ngs2HasPitchShift(const Ngs2Voice& voice);

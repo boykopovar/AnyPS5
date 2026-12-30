@@ -300,6 +300,58 @@ void CheckMuteBeforeReopen() {
     HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
 }
 
+void CheckDrainedOutputAfterRetry(bool advanced, bool partial) {
+    SetRequestedOutput("");
+    defaultName = outputs[0];
+    unplugged = false;
+    failNextOpens = 0;
+    failDelay = std::chrono::milliseconds(0);
+    HostVolumeConfigure_nid_no_patch("100", nullptr);
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.num_grains = partial ? 12000 : 1024;
+    params.queue_depth = 8;
+    AudioOut2ContextHandle context = 0;
+    Require(CreateWithTestClock(params, context) == 0, "the playback context was not created");
+    const auto firstDevice = device;
+    AudioOut2PortParam config{};
+    config.data_format = 2u << 8;
+    config.sampling_freq = 48000;
+    AudioOut2PortHandle port = 0;
+    Require(sceAudioOut2PortCreate(context, &config, &port) == 0, "the stereo port was not created");
+    const auto push = [&](const void* data) {
+        const AudioOut2Attribute attribute{0, 0, &data, sizeof(data)};
+        Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0, "the source was not set");
+        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0, "the source was not advanced");
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "the source was not pushed");
+    };
+    const std::vector<float> oldAudio(params.num_grains * 2, 0.5f);
+    const std::vector<float> newAudio(params.num_grains * 2, -0.5f);
+    for (int i = 0; i < 4; ++i) push(oldAudio.data());
+    if (partial) {
+        push(newAudio.data());
+        push(newAudio.data());
+    }
+    unplugged = true;
+    failNextOpens = 1;
+    push(oldAudio.data());
+    Require(failNextOpens == 0 && unplugged, "the output did not go away");
+    AdvanceClock(context, std::chrono::milliseconds(1000));
+    std::uint32_t level = 0;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0 && level == (partial ? 3u : 0u),
+            "the silent queue did not drain as expected");
+    for (int i = 0; i < 3; ++i) push(partial ? oldAudio.data() : newAudio.data());
+    Require(device != firstDevice && outputSpec.callback, "the replacement device did not open");
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0, "the recovered queue level was not read");
+    std::vector<float> played(static_cast<std::size_t>(outputSpec.samples) * outputSpec.channels);
+    outputSpec.callback(outputSpec.userdata, reinterpret_cast<Uint8*>(played.data()), static_cast<int>(played.size() * sizeof(float)));
+    for (float sample : played) Require(sample == -0.25f, "the replacement output did not start with the first unplayed sample");
+    Require(level == (partial ? 4u : 1u), "the replacement output miscounted the remaining grains");
+    Require(sceAudioOut2PortDestroy(port) == 0, "the stereo port was not destroyed");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the playback context was not destroyed");
+    HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+}
+
 void CheckLongQueueFillsToItsDepth(bool advanced) {
     SetRequestedOutput("");
     defaultName = outputs[0];
@@ -440,6 +492,10 @@ int main() {
         CheckRequestedOutput("Not connected", "Main speakers", "TV");
         CheckRequestedOutputRetriesItsFirstOpen();
         CheckMuteBeforeReopen();
+        for (bool advanced : {false, true}) {
+            CheckDrainedOutputAfterRetry(advanced, false);
+            CheckDrainedOutputAfterRetry(advanced, true);
+        }
         CheckLongQueueFillsToItsDepth(false);
         CheckLongQueueFillsToItsDepth(true);
         std::puts("AudioOut2 default output tests passed");

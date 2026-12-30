@@ -26,7 +26,7 @@ struct Cookie {
     WtfAbi::String comment;
     WtfAbi::URL commentURL{};
     WtfAbi::Vector<std::uint16_t> ports;
-    std::uint8_t sameSite{0};
+    std::uint32_t sameSite{0};
 };
 
 using CookieVector = WtfAbi::Vector<Cookie>;

@@ -229,6 +229,19 @@ int main(int argc, char**) {
     Sum(handle, x, y);
     Require(x == 52 && y == -36, "deltas are not scaled by the presented image with sub-pixel carry");
 
+    input.SetPresentation(1280, 720, 1920, 1080);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    input.SetPresentation(640, 360, 960, 540);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    Sum(handle, x, y);
+    Require(x == 2 && y == -2, "three one-pixel motions at two thirds must reach two pixels even across an equivalent presentation");
+
+    input.SetPresentation(2560, 1440, 1920, 1080);
+    for (int step = 0; step < 3; ++step) input.HandleEvent(Motion(3, -1, 1), 3);
+    Sum(handle, x, y);
+    Require(x == -4 && y == 4, "three one-pixel motions at four thirds must reach four pixels");
+
     input.SetPresentation(1920, 1080, 960, 540);
     input.HandleEvent(Motion(3, 1, 1), 3);
     input.HandleEvent(Motion(3, 1, 1), 3);

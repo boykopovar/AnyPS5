@@ -173,6 +173,7 @@ bool g_waveLdsMemoryBarriers = false;
 bool g_deviceScopeLdsMemoryBarriers = false;
 bool g_ldsLockFences = false;
 bool g_deviceAtomicWorkgroupMemoryBarriers = false;
+bool g_coherentLoopLoadBarriers = false;
 bool g_shaderFma = false;
 bool g_f16HostNans = false;
 bool g_f16FusedFma = false;
@@ -232,6 +233,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_deviceScopeLdsMemoryBarriers) request.request.target.deviceScopeLdsMemoryBarriers = true;
     if (g_ldsLockFences) request.request.target.ldsLockFences = true;
     if (g_deviceAtomicWorkgroupMemoryBarriers) request.request.target.deviceAtomicWorkgroupMemoryBarriers = true;
+    if (g_coherentLoopLoadBarriers) request.request.target.coherentLoopLoadBarriers = true;
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_f16FusedFma) request.request.target.float16FusedFma = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
@@ -242,6 +244,7 @@ bool Replay(const std::filesystem::path& path) {
         request.supportedExtensions.push_back("SPV_KHR_fma");
         request.request.target.supportedCapabilities = request.supportedCapabilities;
         request.request.target.supportedExtensions = request.supportedExtensions;
+        request.request.target.fmaFloat16 = true;
     }
     if (g_shaderInt16) {
         request.supportedCapabilities.push_back(spv::CapabilityInt16);
@@ -438,7 +441,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (field 32390 of request version 106); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--coherent-loop-load-barriers] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (field 32390 of request version 106); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
         return 2;
     }
     int failures = 0;
@@ -490,6 +493,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--device-atomic-workgroup-memory-barriers") {
             g_deviceAtomicWorkgroupMemoryBarriers = true;
+            continue;
+        }
+        if (arguments[i] == "--coherent-loop-load-barriers") {
+            g_coherentLoopLoadBarriers = true;
             continue;
         }
         if (arguments[i] == "--shader-fma") {
