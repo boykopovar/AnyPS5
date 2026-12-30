@@ -2337,26 +2337,27 @@ static std::vector<std::pair<std::uint64_t, std::uint64_t>> WrittenVolumeBytes(c
     return written;
 }
 
-static void claimPartlyStoredBlocks(const GuestTextureResource& viewed, std::uint32_t mip, MultisampleStoreClaims& claims) {
+static void claimPartlyStoredBlocks(const GuestTextureResource& viewed, std::uint32_t mip, bool firstLayer, MultisampleStoreClaims& claims) {
     const auto geometry = DescribeSurface(viewed);
-    if (geometry.thick || mip >= geometry.mips.size()) return;
+    if (viewed.dimension == TextureDimension::k3D || mip >= geometry.mips.size()) return;
     const auto& level = geometry.mips[mip];
     const auto bytesPerElement = BytesPerElement(viewed.format);
-    const auto first = geometry.layers > 1u && geometry.imageDepth <= 1u ? std::min(viewed.baseArray, geometry.layers) : 0u;
-    for (auto layer = first; layer < geometry.layers; ++layer) {
+    const auto first = geometry.layers > 1u ? std::min(viewed.baseArray, geometry.layers) : 0u;
+    const auto end = firstLayer ? std::min(first + 1u, geometry.layers) : geometry.layers;
+    for (auto layer = first; layer < end; ++layer) {
         if (!geometry.HasLayer(mip, layer)) continue;
         const auto begin = viewed.baseAddress + geometry.GuestOffset(layer, level);
         for (const auto element : PartlyCoveredBlockElements(viewed.tileMode, bytesPerElement, level, layer, viewed.pipeBankXor)) claims.Claim(begin + element, bytesPerElement);
     }
 }
 
-static void claimStoredMultisampleMemory(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint32_t mip, MultisampleStoreClaims& claims) {
+static void claimStoredMultisampleMemory(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint32_t mip, bool firstLayer, MultisampleStoreClaims& claims) {
     if (!MultisampleColorTargetOverlaps(resource.baseAddress, guestBytes)) return;
     static_cast<void>(StorageFormatForGuest(context, resource.format));
     const auto viewed = ArrayLayerWindow(resource, context.limits.maxImageArrayLayers);
     for (const auto& [begin, end] : WrittenStorageBytes(viewed, mip).bytes) claims.Claim(begin, end - begin);
     for (const auto& [begin, end] : WrittenVolumeBytes(viewed, mip)) claims.Claim(begin, end - begin);
-    claimPartlyStoredBlocks(viewed, mip, claims);
+    claimPartlyStoredBlocks(viewed, mip, firstLayer, claims);
 }
 
 static GuestTextureResource storageViewWindow(const Context& context, const GuestTextureResource& requested) {
@@ -6510,7 +6511,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     for (const auto& range : describedRanges) {
         if (!range.imageTable) {
             MultisampleStoreClaims claims;
-            if (range.storedWords) claimStoredMultisampleMemory(context, DecodeTextureResource(*range.storedWords), range.bytes, range.storedMip, claims);
+            if (range.storedWords) claimStoredMultisampleMemory(context, DecodeTextureResource(*range.storedWords), range.bytes, range.storedMip, range.storedFirstLayer, claims);
             PublishMultisampleColorUnderGpuRead_nid_no_patch(range.address, static_cast<std::size_t>(range.bytes));
             RequireNoMultisampleColorTarget(range.address, static_cast<std::size_t>(range.bytes), "a cached image access");
             claims.Commit();
@@ -8498,7 +8499,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
         const bool stored = written;
         MultisampleStoreClaims storeClaims;
-        if (stored) claimStoredMultisampleMemory(context, resource, guestBytes, mip, storeClaims);
+        if (stored) claimStoredMultisampleMemory(context, resource, guestBytes, mip, firstLayer, storeClaims);
         // The same surface as the previous element: its image was just looked up and refreshed.
         if (sameAsPrevious && StorageDedupeEnabled()) {
             storageTextures.push_back(storageTextures.back());
@@ -8522,6 +8523,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             describedRanges.back().storedWords.emplace();
             std::copy(words.begin(), words.end(), describedRanges.back().storedWords->begin());
             describedRanges.back().storedMip = mip;
+            describedRanges.back().storedFirstLayer = firstLayer;
         }
         item.imageAllocations.push_back(storageTextures.size() - 1);
     }

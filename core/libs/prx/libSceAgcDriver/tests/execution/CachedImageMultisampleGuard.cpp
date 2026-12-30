@@ -491,11 +491,14 @@ struct PartialImage {
     std::uint32_t height;
     std::uint32_t slices;
     std::uint32_t guardedBlock;
+    ShaderRecompiler::DescriptorImageShape shape;
     std::uint32_t firstSlice = 0u;
 };
 
 void CheckPartlyStoredBlock(AgcDriver::VulkanDevice& device, bool draw, const PartialImage& stored, bool stores) {
-    std::printf("checking a %s %s of a %ux%u image of the slices %u to %u in swizzle mode %u over a compressed 4x target in block %u\n", draw ? "draw" : "compute", stores ? "store" : "read", stored.width, stored.height, stored.firstSlice, stored.slices - 1u, stored.swizzle, stored.guardedBlock);
+    const bool volume = stored.shape == ShaderRecompiler::DescriptorImageShape::Image3D;
+    const bool oneSlice = stored.shape == ShaderRecompiler::DescriptorImageShape::Image2D;
+    std::printf("checking a %s %s of %s of a %ux%u %s of the slices %u to %u in swizzle mode %u over a compressed 4x target in block %u\n", draw ? "draw" : "compute", stores ? "store" : "read", oneSlice ? "the first slice" : "every slice", stored.width, stored.height, volume ? "volume" : "image", stored.firstSlice, stored.slices - 1u, stored.swizzle, stored.guardedBlock);
     constexpr std::uint32_t blocks = 4u;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     GuestBlock block((blocks + 2u) * BlockBytes);
@@ -509,20 +512,20 @@ void CheckPartlyStoredBlock(AgcDriver::VulkanDevice& device, bool draw, const Pa
     const auto address = block.Address();
     const auto width = stored.width - 1u;
     const auto height = stored.height - 1u;
-    const bool array = stored.slices > 1u;
+    const bool slices = stored.slices > 1u;
     ShaderRecompiler::DescriptorBinding binding{};
     binding.kind = ShaderRecompiler::DescriptorKind::StorageImage;
     binding.role = ShaderRecompiler::DescriptorRole::GuestImages;
     binding.binding = ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + PlaceholderDimensionsPerClass + 2u;
     binding.count = 1;
-    binding.imageShape = array ? ShaderRecompiler::DescriptorImageShape::Image2DArray : ShaderRecompiler::DescriptorImageShape::Image2D;
+    binding.imageShape = stored.shape;
     binding.imageWritten = {stores};
     binding.imageSamplers = {0u};
-    binding.guestDescriptor = {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | ((width & 3u) << 30u), (width >> 2u) | (height << 14u), 0xfacu | (stored.swizzle << 20u) | ((array ? 13u : 9u) << 28u), (stored.slices - 1u) | (stored.firstSlice << 16u), 0u, 0u, 0u};
+    binding.guestDescriptor = {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | ((width & 3u) << 30u), (width >> 2u) | (height << 14u), 0xfacu | (stored.swizzle << 20u) | ((volume ? 10u : slices ? 13u : 9u) << 28u), (stored.slices - 1u) | (stored.firstSlice << 16u), 0u, 0u, 0u};
     const auto resource = DecodeTextureResource(binding.guestDescriptor);
     const auto geometry = DescribeSurface(resource);
     Require(!geometry.thick && geometry.layers == stored.slices && !geometry.mips[0].tail && geometry.guestBytes == blocks * BlockBytes, "the image does not span four thin 64 KiB blocks");
-    for (const auto& [begin, end] : CoveredMipBytes(resource.tileMode, 4u, geometry.mips[0])) Require(array || stored.guardedBlock < begin / BlockBytes || stored.guardedBlock >= end / BlockBytes, "the image fills the whole block the 4x target covers");
+    for (const auto& [begin, end] : CoveredMipBytes(resource.tileMode, 4u, geometry.mips[0])) Require(slices || stored.guardedBlock < begin / BlockBytes || stored.guardedBlock >= end / BlockBytes, "the image fills the whole block the 4x target covers");
     ShaderRecompiler::RecompileResult vertex;
     ShaderRecompiler::RecompileResult program;
     program.bindings.push_back(binding);
@@ -556,7 +559,7 @@ void CheckPartlyStoredBlock(AgcDriver::VulkanDevice& device, bool draw, const Pa
         requireGuarded("a refused fresh image access left the 4x target claimed or retired");
         return;
     }
-    if (stored.firstSlice > stored.guardedBlock) {
+    if (volume || (slices && (stored.guardedBlock < stored.firstSlice || (oneSlice && stored.guardedBlock > stored.firstSlice)))) {
         const auto ignoreRefusal = [](const auto& use) {
             try {
                 use();
@@ -564,9 +567,9 @@ void CheckPartlyStoredBlock(AgcDriver::VulkanDevice& device, bool draw, const Pa
             }
         };
         ignoreRefusal([&] { revalidate(); });
-        requireGuarded("a cached store to other slices claimed or retired the 4x target");
+        requireGuarded("a cached store to other slices or to a volume claimed or retired the 4x target");
         ignoreRefusal([&] { build(); });
-        requireGuarded("a fresh store to other slices claimed or retired the 4x target");
+        requireGuarded("a fresh store to other slices or to a volume claimed or retired the 4x target");
         return;
     }
     Require(revalidate(), "a cached store that fills part of a 4x target's block was refused");
@@ -687,11 +690,14 @@ int main() {
         }
         for (const bool draw : {false, true}) CheckRefusedVolumeStore(*device, draw);
         for (const bool draw : {false, true}) {
+            using Shape = ShaderRecompiler::DescriptorImageShape;
             for (const auto swizzle : {9u, 25u, 27u}) {
-                for (const bool stores : {true, false}) CheckPartlyStoredBlock(*device, draw, {swizzle, 80u, 68u, 4u, 2u}, stores);
-                CheckPartlyStoredBlock(*device, draw, {swizzle, 80u, 68u, 4u, 2u, 3u}, true);
-                for (const std::uint32_t guardedBlock : {1u, 2u, 3u}) CheckPartlyStoredBlock(*device, draw, {swizzle, 200u, 150u, 1u, guardedBlock}, true);
+                for (const bool stores : {true, false}) CheckPartlyStoredBlock(*device, draw, {swizzle, 80u, 68u, 4u, 2u, Shape::Image2DArray}, stores);
+                CheckPartlyStoredBlock(*device, draw, {swizzle, 80u, 68u, 4u, 2u, Shape::Image2DArray, 3u}, true);
+                for (const std::uint32_t firstSlice : {0u, 2u}) CheckPartlyStoredBlock(*device, draw, {swizzle, 80u, 68u, 4u, 2u, Shape::Image2D, firstSlice}, true);
+                for (const std::uint32_t guardedBlock : {1u, 2u, 3u}) CheckPartlyStoredBlock(*device, draw, {swizzle, 200u, 150u, 1u, guardedBlock, Shape::Image2D}, true);
             }
+            CheckPartlyStoredBlock(*device, draw, {27u, 80u, 68u, 4u, 2u, Shape::Image3D}, true);
         }
         CheckMultisampleTable(*device);
         std::puts("cached image multisample guard tests passed");

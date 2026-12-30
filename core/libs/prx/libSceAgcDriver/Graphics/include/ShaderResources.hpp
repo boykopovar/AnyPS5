@@ -653,6 +653,7 @@ private:
         bool imageTable = false;
         std::optional<std::array<std::uint32_t, 8>> storedWords;
         std::uint32_t storedMip = 0;
+        bool storedFirstLayer = false;
     };
     std::vector<DescribedRange> describedRanges;
     struct Allocation {
