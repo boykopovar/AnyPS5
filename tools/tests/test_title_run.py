@@ -784,10 +784,9 @@ class ReportTests(unittest.TestCase):
         incomplete["reason"] = "no summary before the stall observation window"
         for other in ("rendering", "stalled", "incomplete", "crashed"):
             for reverse in (False, True):
-                before = summary({"PPSA00001": {"name": "Fixture", "version": "1.00", "seconds": 3,
-                    "missing_content": [], "runs": [run(other)]}})
-                now = copy.deepcopy(before)
-                now["titles"]["PPSA00001"]["runs"] = [incomplete]
+                title = {"name": "Fixture", "version": "1.00", "seconds": 3, "missing_content": []}
+                before = summary({"PPSA00001": {**title, "runs": [run(other)]}})
+                now = summary({"PPSA00001": {**title, "runs": [copy.deepcopy(incomplete)]}})
                 for item in (before, now):
                     item["driver_cache"] = "isolated"
                 if reverse:
