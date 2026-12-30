@@ -189,6 +189,54 @@ void TestLateTitle() {
     RequireText(TitleOf(scene), "Half");
 }
 
+void TestTitleInParts() {
+    const auto wide = [](std::string_view text) {
+        std::string bytes;
+        for (const char character : text) bytes.append({character, '\0'});
+        return bytes;
+    };
+    struct Case {
+        std::string first;
+        std::string rest;
+        bool isToldAtOnce;
+        const char* encoding = "utf-8";
+    };
+    const std::vector<Case> cases{
+        {"<!-- </title --><title>Ha", "lf</title><p>x", false},
+        {"<style></title></style><title>Ha", "lf</title><p>x", false},
+        {"<title>Half</title", "><p>x", false},
+        {"<title>Half</title>", "<p>x", true},
+        {"<title>Half</title><title>Ot", "her</title><p>x", true},
+        {wide("<title>Half</title>"), wide("<p>x"), true, "utf-16le"},
+        {wide("<title>Ha"), wide("lf</title><p>x"), false, "utf-16le"},
+    };
+    std::deque<NetworkScene> scenes;
+    for (const auto& test : cases) {
+        const auto path = "part" + std::to_string(scenes.size());
+        const auto text = PageOf(test.first + test.rest, "Content-Type: text/html; charset=" + std::string(test.encoding) + "\r\n").text;
+        server->Serve(path, {{text.substr(0, text.size() - test.rest.size()), false, test.rest}});
+        auto& scene = scenes.emplace_back();
+        scene.ListenToHistory();
+        scene.LoadURL(path);
+    }
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        scenes[index].RunUntil({"\ncommit"});
+        RequireText(TitleOf(scenes[index]), cases[index].isToldAtOnce ? "Half" : "");
+    }
+    const auto isLoading = [](const NetworkScene& scene) { return scene.events.find("\nfinish") == std::string::npos; };
+    for (int tries = 0; tries < 100 && std::ranges::any_of(scenes, isLoading); ++tries) {
+        server->SendRest();
+        RunUntilIdle();
+    }
+    for (auto& scene : scenes) {
+        scene.RunUntil({"\nfinish"});
+        const auto events = scene.Take();
+        RequirePart(events, "\ntitle Half of part");
+        Require(events.find("\ntitle ") == events.rfind("\ntitle "));
+        RequireText(TitleOf(scene), "Half");
+    }
+}
+
 void TestHeldText() {
     const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n", text = "<title>Held</title><p>x";
     server->Serve("held", {{head + text, true}});
@@ -222,5 +270,5 @@ void TestHeldText() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateTitle, &TestHeldText});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateTitle, &TestTitleInParts, &TestHeldText});
 }

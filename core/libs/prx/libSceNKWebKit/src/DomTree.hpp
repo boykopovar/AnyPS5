@@ -101,6 +101,7 @@ struct LoadedPage {
     std::vector<std::string> secureSchemes{};
     String contentLanguage{};
     bool hasContentSecurityPolicy{};
+    std::string lastModified{};
 };
 
 struct ParserEnvironment {

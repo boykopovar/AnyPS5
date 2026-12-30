@@ -48,6 +48,25 @@ void TestDisconnected() {
     Require(scene.RunURL("a.html").ends_with("\nfinish | a.html - a.html - 1.00"));
 }
 
+void TestAddressOverride() {
+    const auto port = server->root.substr(16);
+    const std::string first = "http://first.invalid" + port, second = "http://second.invalid" + port, lost = "http://lost.invalid" + port;
+    server->Serve("away", {RedirectTo(second + "a.html")});
+    server->Serve("lost", {RedirectTo(lost + "a.html")});
+    server->TakeRequests();
+    NetworkScene scene;
+    Require(scene.RunURL(first + "a.html").ends_with("\nfinish | " + first + "a.html - " + first + "a.html - 1.00"));
+    Require(scene.RunURL(first + "away").ends_with("\nfinish | " + second + "a.html - " + second + "a.html - 1.00"));
+    RequirePart(scene.RunURL(first + "lost"), "\nfail CurlErrorDomain 6 'Couldn't resolve host name' " + lost + "a.html | ");
+    const auto requests = server->TakeRequests();
+    Require(requests.size() == 4);
+    for (const std::size_t index : {0, 1, 3}) RequirePart(requests[index], "\r\nHost: first.invalid" + port.substr(0, port.size() - 1) + "\r\n");
+    RequirePart(requests[2], "\r\nHost: second.invalid" + port.substr(0, port.size() - 1) + "\r\n");
+    const Environment disconnected("APS5_NET_DISCONNECTED", "1");
+    RequirePart(scene.RunURL(first + "a.html"), "\nfail CurlErrorDomain 6 'Couldn't resolve host name' " + first + "a.html | ");
+    Require(server->TakeRequests().empty());
+}
+
 void TestOtherAddresses() {
     {
         NetworkScene scene;
@@ -96,5 +115,6 @@ void TestOtherAddresses() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestPage, &TestLongPage, &TestDisconnected, &TestOtherAddresses});
+    const Environment addresses("ANYPS5_DNS_OVERRIDE", "first.invalid=127.0.0.1,second.invalid=127.0.0.1");
+    RunNetworkTests({&TestPage, &TestLongPage, &TestDisconnected, &TestAddressOverride, &TestOtherAddresses});
 }

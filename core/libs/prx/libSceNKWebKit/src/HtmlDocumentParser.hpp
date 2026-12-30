@@ -15,6 +15,7 @@ public:
     void BeginPlainText();
     void Append(std::u16string_view text);
     void Finish();
+    const Dom::Element* OpenTextElement() { return treeBuilder.OpenTextElement(); }
 
 private:
     void pumpTokenizer();

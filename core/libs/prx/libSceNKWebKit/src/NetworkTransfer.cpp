@@ -53,6 +53,7 @@
 
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
 
+#include "common/DnsOverride.hpp"
 #include "prx/libSceNKWebKit/src/FirstError.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
@@ -90,6 +91,7 @@ enum Option : std::int32_t {
     kHeaderData = 10029,
     kProgressData = 10057,
     kCertificateFile = 10065,
+    kConnectTo = 10243,
     kWriteFunction = 20011,
     kHeaderFunction = 20079,
     kProgressFunction = 20219,
@@ -118,10 +120,18 @@ TValue Information(CURL* handle, std::int32_t information, TValue fallback) {
     return curl_easy_getinfo_nid_postfix(handle, information, &value) == 0 ? value : fallback;
 }
 
-std::vector<CurlSlist> ListOf(std::vector<std::string>& headers) {
-    std::vector<CurlSlist> list(headers.size());
-    for (std::size_t i = 0; i < list.size(); ++i) list[i] = {headers[i].data(), i + 1 < list.size() ? &list[i + 1] : nullptr};
+std::vector<CurlSlist> ListOf(std::vector<std::string>& lines) {
+    std::vector<CurlSlist> list(lines.size());
+    for (std::size_t i = 0; i < list.size(); ++i) list[i] = {lines[i].data(), i + 1 < list.size() ? &list[i + 1] : nullptr};
     return list;
+}
+
+std::vector<std::string> RoutesOf(const std::string& address) {
+    const auto start = address.find("://") + 3;
+    const auto host = address.substr(start, address.find_first_of(":/?#", start) - start);
+    DnsOverride::Address overridden{};
+    if (!DnsOverride::LookupOverride(host.c_str(), overridden)) return {};
+    return {"::" + DnsOverride::LookupNode(host) + ":"};
 }
 
 std::string CertificateFile() {
@@ -206,9 +216,12 @@ std::int32_t Transfer::perform() {
     if (!owner) throw std::bad_alloc();
     handle = owner.get();
     auto headers = ListOf(request.headers);
+    auto routes = RoutesOf(request.address);
+    auto connectTo = ListOf(routes);
 
     SetOption(handle, kUrl, request.address.c_str());
     SetOption(handle, kHttpHeader, headers.empty() ? nullptr : headers.data());
+    if (!connectTo.empty()) SetOption(handle, kConnectTo, connectTo.data());
     SetOption(handle, kHttpGet, std::int64_t{1});
     SetOption(handle, kNoSignal, std::int64_t{1});
     SetOption(handle, kProtocols, kHttpAndHttps);

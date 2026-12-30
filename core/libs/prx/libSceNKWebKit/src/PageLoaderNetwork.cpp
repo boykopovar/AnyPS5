@@ -151,7 +151,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <string_view>
 #include <utility>
 
 namespace NKWebKit {
@@ -212,11 +211,6 @@ std::string TargetOf(DocumentLoad& load, const std::string& location) {
     auto address = WithoutSignIn(target.text);
     if (const auto fragment = load.url.find('#'); fragment != std::string::npos && address.find('#') == std::string::npos) address += load.url.substr(fragment);
     return address;
-}
-
-bool HasEndOfTitle(const std::vector<std::uint8_t>& bytes) {
-    constexpr std::string_view end = "</title";
-    return std::ranges::search(bytes, end, [](std::uint8_t byte, char character) { return (byte >= 'A' && byte <= 'Z' ? byte - 'A' + 'a' : byte) == character; }).size() != 0;
 }
 
 }  // namespace
@@ -302,6 +296,7 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
         load->source.encoding = received.Encoding();
         load->source.contentLanguage = received.ContentLanguage();
         load->source.hasContentSecurityPolicy = !received.Header("content-security-policy").empty();
+        load->source.lastModified = EncodeUtf8(Latin1Text(received.Header("last-modified")));
         load->progress.Expect(received.expectedLength);
         loader.webPageReceiveResponse(load);
     });
@@ -407,7 +402,7 @@ void PageLoader::webPageCommitArrivingDocument(const Load& load) {
     webPageReadSource(*load);
     webPageCommitDocument(load);
     arrivingLoad = load;
-    load->isTitleArriving = !HasEndOfTitle(load->source.bytes);
+    load->isTitleArriving = load->content.isTitleOpen;
     if (load->content.decoded.isReadAtEnd) return;
     webPageTellWhatParsingFinds(load);
     webPageTellTitle(load);

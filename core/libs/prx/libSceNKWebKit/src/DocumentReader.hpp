@@ -20,12 +20,14 @@ struct DocumentSource {
     std::u16string mimeType;
     std::u16string contentLanguage{};
     bool hasContentSecurityPolicy = false;
+    std::string lastModified{};
 };
 
 struct LoadedDocument {
     DecodedDocument decoded;
     Dom::Ref<Dom::Document> document;
     std::optional<std::u16string> title;
+    bool isTitleOpen = false;
     Dom::InsecureContent insecureContent{};
 };
 

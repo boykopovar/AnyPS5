@@ -78,7 +78,7 @@ LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings
     LoadedDocument result{DecodeDocument(source.bytes, source.encoding, settings.defaultEncoding, source.isMarkup), nullptr, std::nullopt};
     if (!result.decoded.text) return result;
     const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(KnownNameOf(result.decoded.decodedAs)), settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
-        source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), source.hasContentSecurityPolicy};
+        source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), source.hasContentSecurityPolicy, source.lastModified};
     if (!source.isMarkup) {
         result.document = Html::ParseTextDocument(*result.decoded.text, {true, false, caller, page}, source.url);
         return result;
@@ -87,9 +87,14 @@ LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings
         CheckDocument(document, settings, caller);
         if (TitleOf(document) && IsInBody(*TitleElementOf(document))) NotImplemented_nid_no_patch((caller + ": a document with a title that a frameset removes").c_str());
     };
-    result.document = Html::ParseDocument(*result.decoded.text, {true, settings.isScriptingEnabled, caller, page, check}, source.url);
+    result.document = Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, check}, source.url);
+    Html::DocumentParser parser(*result.document);
+    parser.Append(*result.decoded.text);
+    const auto* openText = parser.OpenTextElement();
+    parser.Finish();
     CheckDocument(*result.document, settings, caller);
     result.title = TitleOf(*result.document);
+    result.isTitleOpen = openText && openText == TitleElementOf(*result.document);
     result.insecureContent = Dom::UnsupportedStateOf(*result.document).insecureContent;
     return result;
 }

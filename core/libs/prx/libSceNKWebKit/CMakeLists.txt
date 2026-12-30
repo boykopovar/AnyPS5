@@ -18,7 +18,7 @@ endif()
 install(FILES ${CMAKE_SOURCE_DIR}/3rdparty/quickjs/LICENSE DESTINATION licenses/quickjs)
 
 file(GLOB nkWebKitSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
-add_library(libSceNKWebKit SHARED EXCLUDE_FROM_ALL Export.cpp DateParsing.cpp CharactersToNumber.cpp ../libkernel/Time/TimedWait.cpp ${nkWebKitSources})
+add_library(libSceNKWebKit SHARED EXCLUDE_FROM_ALL Export.cpp DateParsing.cpp CharactersToNumber.cpp ../libkernel/Time/TimedWait.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp ${nkWebKitSources})
 target_include_directories(libSceNKWebKit PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libSceNKWebKit PUBLIC libSceJsc libSceIcu PRIVATE qjs libc libkernel libkernel_sys icu_common libSceLibreSsl libcairo libScePosixForWebKit libSceNKWebKitRequirements libcurl)
 include(${CMAKE_SOURCE_DIR}/cmake/LibPsl.cmake)
@@ -170,7 +170,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(nkwebkit_networktransfer_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/transfer/NetworkTransfer.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/NetworkTransfer.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/LoadError.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/HttpResponse.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/Text.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/NetworkTransfer.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/LoadError.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/HttpResponse.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/Text.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp)
     target_include_directories(nkwebkit_networktransfer_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(nkwebkit_networktransfer_tests PRIVATE libc libkernel)
     configure_windows_unwind(nkwebkit_networktransfer_tests)

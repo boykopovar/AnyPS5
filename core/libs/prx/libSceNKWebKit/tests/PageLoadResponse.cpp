@@ -77,6 +77,48 @@ void TestLanguage() {
     RequireText(languageOf("Content-Language: de\r\nContent-Type: text/plain\r\n"), "de");
 }
 
+std::string ModifiedOf(const NKWebKit::Dom::Document& document) {
+    return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(_ZNK7WebCore8Document12lastModifiedEv(&document).impl));
+}
+
+std::string TimeText(std::int64_t seconds) {
+    GuestTm local{};
+    Require(localtime_r_nid_postfix(&seconds, &local));
+    char text[64];
+    std::snprintf(text, sizeof(text), "%02d/%02d/%04d %02d:%02d:%02d", local.tm_mon + 1, local.tm_mday, 1900 + local.tm_year, local.tm_hour, local.tm_min, local.tm_sec);
+    return text;
+}
+
+bool IsModifiedNow(const NKWebKit::Dom::Document& document) {
+    auto now = static_cast<std::int64_t>(_ZN3WTF8WallTime3nowEv().m_value);
+    const auto text = ModifiedOf(document);
+    for (const auto end = static_cast<std::int64_t>(_ZN3WTF8WallTime3nowEv().m_value); now <= end; ++now) {
+        if (TimeText(now) == text) return true;
+    }
+    return false;
+}
+
+void TestLastModified() {
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V613) return;
+    const std::string gmt = "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+    NetworkScene scene;
+    const auto documentOf = [&scene](const std::string& headers, const std::string& type = "text/html") {
+        server->Serve("dated", {PageOf("x", "Content-Type: " + type + "\r\n" + headers)});
+        scene.RunURL("dated");
+        return NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+    };
+    const auto document = documentOf(gmt);
+    RequireText(ModifiedOf(*document), TimeText(784'111'777));
+    Require(IsModifiedNow(*documentOf("")) && IsModifiedNow(*document));
+    RequireText(ModifiedOf(*documentOf(gmt, "text/plain")), TimeText(784'111'777));
+    RequireText(ModifiedOf(*documentOf(gmt + "last-modified:  Sunday, 06-Nov-94 08:49:38 GMT \r\n")), TimeText(784'111'778));
+    RequireText(ModifiedOf(*documentOf("Last-Modified: Sun Nov  6 08:49:37 1994\r\n")), "11/06/1994 08:49:37");
+    RequireText(ModifiedOf(*documentOf("Last-Modified: Thu, 01 Jan 1970 00:00:00 GMT\r\n")), TimeText(0));
+    for (const auto* value : {"", "yesterday", "Sun, 06 Nov 1994 25:49:37 GMT"}) Require(IsModifiedNow(*documentOf("Last-Modified: " + std::string(value) + "\r\n")));
+    scene.Run("file:///page/a.html");
+    Require(IsModifiedNow(*NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document));
+}
+
 void TestCookies() {
     const auto name = "k" + std::to_string(Program());
     server->Serve("login", {RedirectTo("/login", "Set-Cookie: " + name + "=1; Path=/\r\nSet-Cookie: other=2; Path=/elsewhere\r\n"), PageOf("<title>In</title>")});
@@ -158,5 +200,5 @@ void TestUserAgent() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestLanguage, &TestCookies, &TestHeaders, &TestUserAgent});
+    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent});
 }

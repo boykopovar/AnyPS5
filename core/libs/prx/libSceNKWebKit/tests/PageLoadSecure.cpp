@@ -163,7 +163,7 @@ void TestCertificates() {
     };
     for (const auto& [certificate, key, host, list, isShown] : {Row{ServerPem, ServerKey, "localhost", RootPem, true}, Row{AddressServerPem, AddressServerKey, "127.0.0.1", RootPem, true},
              Row{ServerPem, ServerKey, "localhost", ClientPem, false}, Row{ServerPem, ServerKey, "127.0.0.1", RootPem, false}, Row{AddressServerPem, AddressServerKey, "localhost", RootPem, false},
-             Row{ExpiredServerPem, ExpiredServerKey, "localhost", RootPem, false}}) {
+             Row{ExpiredServerPem, ExpiredServerKey, "localhost", RootPem, false}, Row{AddressServerPem, AddressServerKey, "secure.invalid", RootPem, false}}) {
         const CertificateList trusted(list);
         SecureServer secure(certificate, key);
         const auto address = secure.AddressAt(host);
@@ -293,5 +293,6 @@ void TestProxy() {
 }  // namespace
 
 int main() {
+    const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
     RunNetworkTests({&TestCertificates, &TestInsecureForms, &TestSignIn, &TestProxy});
 }
