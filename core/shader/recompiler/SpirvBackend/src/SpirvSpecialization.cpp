@@ -249,6 +249,14 @@ struct BlockScope {
 struct ScalarType {
     std::uint32_t width;
     bool boolean;
+    bool signedInteger = false;
+
+    std::uint32_t mask() const { return width >= 32u ? UINT32_MAX : (1u << width) - 1u; }
+
+    std::uint32_t literal(std::uint32_t bits) const {
+        if (signedInteger && width != 0u && width < 32u && (bits & (1u << (width - 1u))) != 0u) return bits | ~mask();
+        return bits;
+    }
 };
 
 template <typename T>
@@ -368,9 +376,9 @@ public:
             if (op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString) decoratedResults.insert(instruction.at(1));
             if (op == spv::OpGroupDecorate) for (std::size_t index = 2; index < instruction.size(); ++index) decoratedResults.insert(instruction[index]);
             if (op == spv::OpTypeBool) types.emplace(instruction.at(1), ScalarType{1u, true});
-            if (op == spv::OpTypeInt) types.emplace(instruction.at(1), ScalarType{instruction.at(2), false});
+            if (op == spv::OpTypeInt) types.emplace(instruction.at(1), ScalarType{instruction.at(2), false, instruction.at(3) != 0u});
             if (op == spv::OpTypeVector) vectorTypes.insert(instruction.at(1));
-            if (op == spv::OpConstant && types.contains(instruction.at(1)) && types.at(instruction[1]).width <= 32u) values.emplace(instruction.at(2), instruction.at(3));
+            if (op == spv::OpConstant && types.contains(instruction.at(1)) && types.at(instruction[1]).width <= 32u) values.emplace(instruction.at(2), instruction.at(3) & types.at(instruction[1]).mask());
             if (op == spv::OpConstantTrue || op == spv::OpConstantFalse) values.emplace(instruction.at(2), op == spv::OpConstantTrue ? 1u : 0u);
             if ((op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse) && values.contains(instruction.at(2))) canonical.emplace(std::pair{instruction.at(1), values.at(instruction[2])}, instruction[2]);
             if (op == spv::OpConstantComposite && instruction.size() >= 3u) composites.emplace(instruction.at(2), std::vector<std::uint32_t>(instruction.begin() + 3, instruction.end()));
@@ -413,6 +421,7 @@ public:
                 changed = reuseValues();
             }
         }
+        removeUncalledFunctions();
         removeDeadComputations();
         removeUnreachableBlocks();
         removeUnusedConstants();
@@ -645,11 +654,11 @@ private:
             const auto result = evaluate(instruction, constPointers);
             if (!result) continue;
             const auto type = types.at(instruction[1]);
-            const auto bits = type.width == 32u ? *result : *result & ((1u << type.width) - 1u);
+            const auto bits = *result & type.mask();
             values[instruction[2]] = bits;
             const auto [existing, created] = canonical.emplace(std::pair{instruction[1], bits}, instruction[2]);
             if (!created) aliases.emplace(instruction[2], existing->second);
-            constants.push_back(type.boolean ? Make(bits != 0u ? spv::OpConstantTrue : spv::OpConstantFalse, {instruction[1], instruction[2]}) : Make(spv::OpConstant, {instruction[1], instruction[2], bits}));
+            constants.push_back(type.boolean ? Make(bits != 0u ? spv::OpConstantTrue : spv::OpConstantFalse, {instruction[1], instruction[2]}) : Make(spv::OpConstant, {instruction[1], instruction[2], type.literal(bits)}));
             instruction.clear();
             changed = true;
         }
@@ -901,6 +910,54 @@ private:
             }
         }
         return referenced;
+    }
+
+    void removeUncalledFunctions() {
+        std::map<std::uint32_t, std::pair<std::size_t, std::size_t>> functions;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> calls;
+        std::vector<std::uint32_t> pending;
+        IdSet globals;
+        globals.Reset(bound);
+        bool entryPoint = false;
+        std::uint32_t current = 0;
+        for (std::size_t index = 0; index < instructions.size(); ++index) {
+            const auto& instruction = instructions[index];
+            if (instruction.empty()) continue;
+            const auto op = Opcode(instruction);
+            if (op == spv::OpEntryPoint) {
+                pending.push_back(instruction.at(2));
+                entryPoint = true;
+            }
+            if (op == spv::OpVariable && current == 0u) globals.insert(instruction.at(2));
+            if (op == spv::OpFunction) {
+                current = instruction.at(2);
+                functions[current].first = index;
+            }
+            if (op == spv::OpFunctionCall) calls[current].push_back(instruction.at(3));
+            if (op == spv::OpFunctionEnd) functions.at(current).second = index;
+            if (current == 0u) continue;
+            bool usesGlobal = false;
+            if (!visitIds(instruction, [&](std::size_t operand) { usesGlobal |= globals.contains(instruction[operand]); }) || usesGlobal) pending.push_back(current);
+        }
+        if (!entryPoint) return;
+        std::set<std::uint32_t> called;
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            if (called.insert(id).second) pending.insert(pending.end(), calls[id].begin(), calls[id].end());
+        }
+        for (const auto& [id, range] : functions) {
+            if (called.contains(id)) continue;
+            for (auto index = range.first; index <= range.second; ++index) {
+                auto& instruction = instructions[index];
+                if (instruction.empty()) continue;
+                bool hasResult = false;
+                bool hasType = false;
+                spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+                if (hasResult) removed.insert(instruction.at(hasType ? 2u : 1u));
+                instruction.clear();
+            }
+        }
     }
 
     void removeUnreachableBlocks() {

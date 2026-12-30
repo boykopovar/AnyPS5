@@ -230,7 +230,13 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     guard.SetFirstPageReadOnly(false);
     std::memset(&presets, 0x5A, sizeof(presets));
     Require(RequireErrno(0x1306, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets); }, "GamePresets valid errno") == USER_SERVICE_OK, "GamePresets valid");
+    Require(presets.this_size == 0x5A5A5A5A5A5A5A5Aull, "GamePresets other size kept");
     Require(presets.display_sub_titles <= 2u, "GamePresets subtitles preset");
+    std::memset(&presets, 0x5A, sizeof(presets));
+    presets.this_size = sizeof(presets);
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets) == USER_SERVICE_OK, "GamePresets sized");
+    Require(presets.this_size == sizeof(presets), "GamePresets size field kept");
+    Require(presets.difficulty == 0u && presets.priority == 0u && presets.audio_language == 0u, "GamePresets other fields");
 
     const char* priorPtr = std::getenv("ANYPS5_SUBTITLES");
     const bool hadPrior = priorPtr != nullptr;

@@ -225,6 +225,18 @@ class ClosedPipeTests(unittest.TestCase):
         finally:
             subject.sys.stdout = original
 
+    def test_equal_cost_predecessors_use_lowest_operation_index_independent_of_wait_order(self):
+        first = dict(name="first", lane="cpu", start_us=0, end_us=3, signals=["first"])
+        second = dict(name="second", lane="cpu", start_us=0, end_us=3, signals=["second"])
+        consumer = dict(name="consumer", lane="gpu", start_us=4, end_us=6)
+        graphs = [subject.linked_operations([first, second, dict(consumer, waits=tokens)])
+                  for tokens in (["first", "second"], ["second", "first"])]
+        for graph, tokens in zip(graphs, (["first", "second"], ["second", "first"])):
+            self.assertEqual(graph["critical_path"], [0, 2])
+            self.assertEqual(graph["path_work_us"], 5)
+            self.assertEqual([link["token"] for link in graph["links"]], tokens)
+        self.assertEqual(graphs[0]["critical_path"], graphs[1]["critical_path"])
+
 
 if __name__ == "__main__":
     unittest.main()

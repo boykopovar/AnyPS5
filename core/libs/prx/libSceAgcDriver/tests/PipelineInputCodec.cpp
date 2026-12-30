@@ -714,10 +714,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         loadedBatch.portableGraphics.size() == 1,
         "batch appended portable records did not round trip");
 
+    SetPipelineInputsReadLimitForTest(std::size_t{8} << 20u);
     std::vector<std::vector<std::byte>> records;
     records.reserve(9);
     {
-        std::vector<std::byte> largeMemory(std::size_t{45} << 20u, std::byte{0});
+        std::vector<std::byte> largeMemory(std::size_t{45} << 14u, std::byte{0});
         for (unsigned i = 0; i < 8; ++i) {
             largeMemory[0] = static_cast<std::byte>(i);
             const std::array regions{MemoryRegion{0x7000, largeMemory}};
@@ -727,7 +728,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         }
     }
     PipelineInputRequest legacyRequest{};
-    legacyRequest.request.assign(std::size_t{40} << 20u, 'L');
+    legacyRequest.request.assign(std::size_t{40} << 14u, 'L');
     legacyRequest.id = PipelineRequestInputId(legacyRequest);
     records.push_back(EncodePipelineInputRequest(legacyRequest));
     const auto budgetPath = directory / "portable-budget";
@@ -737,9 +738,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     Require(budgeted.headerValid && budgeted.records == 9 && budgeted.requests.size() == 1 &&
         budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
         budgeted.skipped.size() == 1 &&
-        budgeted.skipped.contains("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
-        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1,
-        "portable records displaced a legacy request under the 512 MiB budget");
+        budgeted.skipped.contains("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
+        budgeted.skipped.at("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") == 1 &&
+        SkipsOnlyPortableInputs(budgeted, "unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
+        !SkipsOnlyPortableInputs(budgeted, "unreadable: torn tail"),
+        "portable records displaced a legacy request under the 8 MiB budget");
 
     const auto sizedCompute = [&](char tag, std::size_t bytes) {
         auto input = computeA;
@@ -753,17 +756,17 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         request.id = PipelineRequestInputId(request);
         return request;
     };
-    constexpr std::size_t chunk = std::size_t{64} << 20u;
-    constexpr auto budgetSkip = "unreadable: pipeline input records exceed the 512 MiB a read holds in memory";
+    constexpr std::size_t chunk = std::size_t{64} << 14u;
+    constexpr auto budgetSkip = "unreadable: pipeline input records exceed the 8 MiB a read holds in memory";
 
     {
         std::vector<std::vector<std::byte>> records;
         for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
-        const auto displaced = sizedCompute('C', std::size_t{40} << 20u);
-        const auto retained = sizedCompute('A', std::size_t{10} << 20u);
+        const auto displaced = sizedCompute('C', std::size_t{40} << 14u);
+        const auto retained = sizedCompute('A', std::size_t{10} << 14u);
         records.push_back(EncodePortableComputeInput(displaced));
         records.push_back(EncodePortableComputeInput(retained));
-        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 20u)));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 14u)));
         records.push_back(EncodePortableComputeInput(retained));
         const auto path = directory / "portable-displaced-retained";
         WriteRecords(path, records);
@@ -777,11 +780,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     {
         std::vector<std::vector<std::byte>> records;
         for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
-        const auto displaced = sizedCompute('D', std::size_t{50} << 20u);
-        const auto deferred = sizedCompute('R', std::size_t{30} << 20u);
+        const auto displaced = sizedCompute('D', std::size_t{50} << 14u);
+        const auto deferred = sizedCompute('R', std::size_t{30} << 14u);
         records.push_back(EncodePortableComputeInput(displaced));
         records.push_back(EncodePortableComputeInput(deferred));
-        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 20u)));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 14u)));
         records.push_back(EncodePortableComputeInput(deferred));
         const auto path = directory / "portable-budget-rejected-retained";
         WriteRecords(path, records);
@@ -793,7 +796,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     }
 
     {
-        const auto retained = sizedCompute('K', std::size_t{1} << 20u);
+        const auto retained = sizedCompute('K', std::size_t{1} << 14u);
         std::vector<std::vector<std::byte>> records;
         records.push_back(EncodePortableComputeInput(retained));
         records.push_back(EncodePortableComputeInput(retained));
@@ -805,6 +808,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
             !loaded.skipped.contains(budgetSkip),
             "a retained portable record repeated in the store was not skipped as a duplicate");
     }
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
 }
 
 void SetInputStoreLimit(const char* mebibytes) {
@@ -1013,32 +1017,51 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
 
 }
 
-void CheckRecordedNanRepairTarget() {
+void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler::SpirvTarget::*member) {
     using ShaderRecompiler::SpirvTarget;
-    const auto field = [](const PipelineInputTarget& fields) {
-        return std::ranges::find_if(fields, [](const auto& entry) { return entry.first == "inlineNanRepairs"; });
+    const auto field = [&](const PipelineInputTarget& fields) {
+        return std::ranges::find_if(fields, [&](const auto& entry) { return entry.first == name; });
     };
-    SpirvTarget inlineRepairs{};
-    inlineRepairs.inlineNanRepairs = true;
-    const auto withRepairs = PipelineInputTargetFields(inlineRepairs);
-    const auto recorded = field(withRepairs);
-    Require(recorded != withRepairs.end() && recorded->second == 1u, "the recorded target dropped inline NaN repairs");
+    SpirvTarget enabled{};
+    enabled.*member = true;
+    const auto withField = PipelineInputTargetFields(enabled);
+    const auto recorded = field(withField);
+    Require(recorded != withField.end() && recorded->second == 1u, "the recorded target dropped " + name);
     SpirvTarget restored{};
     bool gcnGuestShaders = false;
-    const auto applied = ApplyPipelineInputTarget(withRepairs, restored, gcnGuestShaders);
-    Require(applied.empty() && restored.inlineNanRepairs, "a recorded target with inline NaN repairs was restored without them: '" + applied + "'");
+    const auto applied = ApplyPipelineInputTarget(withField, restored, gcnGuestShaders);
+    Require(applied.empty() && restored.*member, "a recorded target with " + name + " was restored without it: '" + applied + "'");
 
-    const auto withoutRepairs = PipelineInputTargetFields(SpirvTarget{});
-    Require(field(withoutRepairs) == withoutRepairs.end(), "a target without inline NaN repairs recorded the field, which changes the ID of its record");
+    const auto withoutField = PipelineInputTargetFields(SpirvTarget{});
+    Require(field(withoutField) == withoutField.end(), "a target without " + name + " recorded the field, which changes the ID of its record");
     SpirvTarget applyTo{};
-    applyTo.inlineNanRepairs = true;
-    Require(ApplyPipelineInputTarget(withoutRepairs, applyTo, gcnGuestShaders).empty() && !applyTo.inlineNanRepairs,
-            "a record without inline NaN repairs kept them from the target it was applied to");
+    applyTo.*member = true;
+    Require(ApplyPipelineInputTarget(withoutField, applyTo, gcnGuestShaders).empty() && !(applyTo.*member),
+            "a record without " + name + " kept it from the target it was applied to");
 
-    auto malformed = withRepairs;
-    malformed[static_cast<std::size_t>(std::distance(withRepairs.begin(), recorded))].second = 2u;
-    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target inlineNanRepairs",
-            "a malformed inline NaN repair field was accepted");
+    auto malformed = withField;
+    malformed[static_cast<std::size_t>(std::distance(withField.begin(), recorded))].second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, restored, gcnGuestShaders) == "unreadable: malformed target " + name,
+            "a malformed " + name + " field was accepted");
+}
+
+void CheckTargetRecordedBeforeFusedFma() {
+    using ShaderRecompiler::SpirvTarget;
+    bool gcnGuestShaders = false;
+    const auto without = [](PipelineInputTarget fields, std::string_view name) {
+        Require(std::erase_if(fields, [&](const auto& entry) { return entry.first == name; }) == 1u, "a target field was not recorded: " + std::string(name));
+        return fields;
+    };
+    const auto fields = PipelineInputTargetFields(SpirvTarget{});
+    SpirvTarget applyTo{};
+    applyTo.float16FusedFma = true;
+    const auto older = ApplyPipelineInputTarget(without(fields, "float16FusedFma"), applyTo, gcnGuestShaders);
+    Require(older.empty() && !applyTo.float16FusedFma, "a record made before the fused f16 FMA field was refused or kept the field: '" + older + "'");
+    Require(ApplyPipelineInputTarget(without(fields, "float16HostNans"), applyTo, gcnGuestShaders) == "incompatible: input missing: target float16HostNans",
+            "a record without the host NaN field was accepted");
+    auto malformed = fields;
+    std::ranges::find_if(malformed, [](const auto& entry) { return entry.first == "float16FusedFma"; })->second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, applyTo, gcnGuestShaders) == "unreadable: malformed target float16FusedFma", "a malformed fused f16 FMA field was accepted");
 }
 
 int main() try {
@@ -1234,7 +1257,9 @@ int main() try {
     CheckPortableOutput(root);
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
-    CheckRecordedNanRepairTarget();
+    CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
+    CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckTargetRecordedBeforeFusedFma();
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     {
@@ -1297,7 +1322,7 @@ int main() try {
         const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
-        Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
+        Require(held.recordErrors && held.skipped.contains(reason) && !SkipsOnlyPortableInputs(held, reason) && !held.requests.empty() && held.requests.size() < 8u &&
                      held.requests.front().imageViews.size() == wide.imageViews.size(),
                      "the reader retained image views past its memory limit instead of reporting the limit");
         Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),

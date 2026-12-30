@@ -128,6 +128,29 @@ static void TestAudioMuteTracksFocusIndependentlyFromHostVolume() {
     HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
 }
 
+static void TestControllerMute() {
+    HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+    HostAudioInConfigure_nid_no_patch("1");
+    const std::uint64_t initial = HostAudioInMuteState_nid_no_patch();
+    Require((initial & 1u) == 0);
+
+    HostAudioInSetControllerMute_nid_no_patch(true);
+    const std::uint64_t muted = HostAudioInMuteState_nid_no_patch();
+    Require((muted & 1u) != 0 && (muted >> 1) == (initial >> 1) + 1);
+    HostAudioInSetControllerMute_nid_no_patch(true);
+    HostVolumeFocus_nid_no_patch(false, nullptr);
+    HostVolumeFocus_nid_no_patch(true, nullptr);
+    Require(HostAudioInMuteState_nid_no_patch() == muted);
+
+    HostVolumeFocus_nid_no_patch(false, nullptr);
+    HostAudioInSetControllerMute_nid_no_patch(false);
+    Require(HostAudioInMuteState_nid_no_patch() == muted);
+    HostVolumeFocus_nid_no_patch(true, nullptr);
+    const std::uint64_t unmuted = HostAudioInMuteState_nid_no_patch();
+    Require((unmuted & 1u) == 0 && (unmuted >> 1) == (muted >> 1) + 1);
+    HostAudioInConfigure_nid_no_patch(nullptr);
+}
+
 static void TestConfigureFromEnvironmentAtomicity() {
     EnvVarGuard volumeGuard("ANYPS5_VOLUME");
     EnvVarGuard muteGuard("ANYPS5_MUTE_ON_FOCUS_LOSS");
@@ -345,6 +368,7 @@ int main() {
     TestFocusMuteState();
     TestCapturedSampleFilter();
     TestAudioMuteTracksFocusIndependentlyFromHostVolume();
+    TestControllerMute();
     TestConfigureFromEnvironmentAtomicity();
     TestCaptureMuteGenerations();
     TestDiscardQueuedAudioBelowThreshold();
