@@ -60,18 +60,6 @@ bool PrepareThrows(const SaveDataMountPoint* point, const SaveDataPrepareParam& 
     return false;
 }
 
-bool CommitThrows(std::int32_t resource, std::uint32_t mode, int* result) {
-    SaveDataCommitParam commit{};
-    commit.resource = resource;
-    commit.commit_mode = mode;
-    try {
-        *result = sceSaveDataCommit(&commit);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 bool Umount2Throws(std::uint32_t mode, const SaveDataMountPoint* point) {
     try {
         static_cast<void>(sceSaveDataUmount2(mode, point));
@@ -1210,26 +1198,35 @@ void CheckCommitBackup() {
         }
         noEvent(what);
     };
-    int result = -1;
+    const auto commit = [](std::int32_t resource, std::uint32_t mode) {
+        SaveDataCommitParam commit{};
+        commit.resource = resource;
+        commit.commit_mode = mode;
+        return sceSaveDataCommit(&commit);
+    };
 
     write("first");
-    Check(!CommitThrows(prepare.resource, 0, &result) && result == 0, "commit mode 0 succeeds");
+    Check(commit(prepare.resource, 0) == 0, "commit mode 0 succeeds");
     Check(live(0) == "first" && live(1) == "first", "commit mode 0 publishes both saves");
     Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "commit mode 0 makes no backup");
     noEvent("commit mode 0");
 
     write("second");
-    for (const std::uint32_t mode : {2u, 3u, 4u, 0x10000u, 0x80000001u}) {
-        Check(CommitThrows(prepare.resource, mode, &result), "commit throws on unknown mode " + std::to_string(mode));
-    }
-    Check(live(0) == "first" && live(1) == "first", "a refused commit mode publishes nothing");
+    Check(sceSaveDataCommit(reinterpret_cast<const SaveDataCommitParam*>(0x10)) == SaveDataErrorParameter, "commit with an unreadable parameter is PARAMETER");
+    Check(live(0) == "first" && live(1) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "an unreadable parameter publishes nothing");
+    noEvent("an unreadable parameter");
     FailStep("transaction.place", 1);
-    Check(!CommitThrows(prepare.resource, 1, &result) && result == SaveDataErrorInternal, "commit mode 1 reports a failed publication");
+    Check(commit(prepare.resource, 2) == SaveDataErrorInternal, "commit mode 2 reports a failed publication");
+    ClearFailingStep();
+    Check(live(0) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "a failed publication with mode 2 makes no backup");
+    noEvent("a failed publication with mode 2");
+    FailStep("transaction.place", 1);
+    Check(commit(prepare.resource, 1) == SaveDataErrorInternal, "commit mode 1 reports a failed publication");
     ClearFailingStep();
     Check(live(0) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "a failed publication makes no backup");
     noEvent("a failed publication");
 
-    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "commit mode 1 succeeds");
+    Check(commit(prepare.resource, 1) == 0, "commit mode 1 succeeds");
     for (std::size_t i = 0; i < saves.size(); ++i) {
         Check(live(i) == "second", "commit mode 1 publishes " + saves[i]);
         Check(backup(i) == "second", "commit mode 1 backs up " + saves[i]);
@@ -1240,7 +1237,7 @@ void CheckCommitBackup() {
 
     write("third");
     FailStep("backup.copy", 1);
-    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "a failed backup does not fail the commit");
+    Check(commit(prepare.resource, 1) == 0, "a failed backup does not fail the commit");
     ClearFailingStep();
     Check(live(0) == "third" && live(1) == "third", "the commit with a failed backup publishes both saves");
     Check(backup(0) == "second" && backup(1) == "third", "a failed backup keeps the previous copy and the other save is backed up");
@@ -1249,8 +1246,25 @@ void CheckCommitBackup() {
     Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == 0, "the other backup reports success");
     noEvent("a commit with a failed backup");
 
+    write("fourth");
+    for (const std::uint32_t mode : {2u, 4u, 0x10000u, 0x80000000u}) {
+        Check(commit(prepare.resource, mode) == 0, "commit mode " + std::to_string(mode) + " succeeds");
+        Check(live(0) == "fourth" && live(1) == "fourth", "commit mode " + std::to_string(mode) + " publishes both saves");
+        Check(backup(0) == "second" && backup(1) == "third", "commit mode " + std::to_string(mode) + " makes no backup");
+        noEvent("commit mode " + std::to_string(mode));
+    }
+
+    write("fifth");
+    for (const std::uint32_t mode : {3u, 0x80000001u}) {
+        Check(commit(prepare.resource, mode) == 0, "commit mode " + std::to_string(mode) + " succeeds");
+        Check(live(0) == "fifth" && live(1) == "fifth", "commit mode " + std::to_string(mode) + " publishes both saves");
+        Check(backup(0) == "fifth" && backup(1) == "fifth", "commit mode " + std::to_string(mode) + " backs up both saves");
+        events(0, "commit mode " + std::to_string(mode));
+    }
+
     const std::int32_t unused = sceSaveDataCreateTransactionResource(0);
-    Check(!CommitThrows(unused, 1, &result) && result == 0, "commit mode 1 without a prepared save succeeds");
+    Check(commit(unused, 1) == 0, "commit mode 1 without a prepared save succeeds");
+    Check(commit(unused, 2) == 0, "commit mode 2 without a prepared save succeeds");
     noEvent("commit mode 1 without a prepared save");
     for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "the backed up save unmounts");
     Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0 && sceSaveDataDeleteTransactionResource(unused) == 0, "the commit backup resources release");
