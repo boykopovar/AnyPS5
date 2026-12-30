@@ -1,7 +1,9 @@
 #include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvSpannedUniformity.hpp"
+#define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp>
+#undef SPV_ENABLE_UTILITY_CODE
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -59,6 +61,7 @@ constexpr std::uint32_t LoadScalarOffset = 0xfa000000u;
 constexpr std::uint32_t LoadedNotZero = 0xbf078008u;
 constexpr std::uint32_t StoreBuffer = 0xe0700000u;
 constexpr std::uint32_t StoreBufferOperands = 0x80010200u;
+constexpr std::uint32_t StoreWideReturn = 0x80010400u;
 constexpr std::uint32_t LoadedAddress = 0x30000u;
 constexpr std::uint32_t TripCount = 0x36080083u;
 constexpr std::uint32_t CopyExec64 = 0xbe8a047eu;
@@ -68,6 +71,13 @@ constexpr std::uint32_t TripsLeft = 0x7d020880u;
 constexpr std::uint32_t DropDone64 = 0x87fe6a7eu;
 constexpr std::uint32_t DropDone32 = 0x877e6a7eu;
 constexpr std::uint32_t RepeatIfExecNonZero = 0xbf89fff7u;
+constexpr std::uint32_t WriteLoaded = 0x00000501u;
+constexpr std::uint32_t WriteLoadedAtFour = 0xd8340004u;
+constexpr std::uint32_t WorkgroupBarrier = 0xbf8a0000u;
+constexpr std::uint32_t EndIfVccZero = 0xbf860000u;
+constexpr std::array<std::uint32_t, 5> LoadThatMayFault{0x7e0c0280u, 0x7e0e0280u, 0xdc308000u, 0x057d0006u, 0xbf8c0000u};
+
+constexpr bool OptimizedModules = ANYPS5_ENABLE_SPIRV_TOOLS != 0;
 
 struct Options {
     std::uint32_t waveSize = 64u;
@@ -79,6 +89,8 @@ struct Options {
     bool spanned = false;
     bool moltenVk = false;
     bool loads = false;
+    bool sharedInt64 = false;
+    bool bufferInt64 = false;
 };
 
 struct Usage {
@@ -95,11 +107,13 @@ void Require(bool condition, const std::string& message) {
 Usage Compile(std::span<const std::uint32_t> body, const Options& options) {
     std::vector<std::uint32_t> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     if (options.arithmetic) capabilities.push_back(spv::CapabilityGroupNonUniformArithmetic);
+    if (options.sharedInt64 || options.bufferInt64) capabilities.push_back(spv::CapabilityInt64Atomics);
+    if (options.sharedInt64) capabilities.push_back(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
     const std::array<std::uint32_t, 8> loadedUserData{LoadedAddress, 0u, 0u, 0u, 0x40000u, 0u, 256u, 0x31016facu};
     const std::array<std::uint32_t, 4> loadedData{1u, 0u, 0u, 0u};
     const std::array<MemoryRegion, 1> loadedMemory{{{LoadedAddress, std::as_bytes(std::span(loadedData))}}};
     const std::array<std::uint32_t, 4> userData{};
-    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    const std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_workgroup_memory_explicit_layout"};
     std::vector<std::uint32_t> code{AddressZero, DataOne};
     code.insert(code.end(), body.begin(), body.end());
     code.insert(code.end(), {WaitLds, EndProgram});
@@ -114,11 +128,12 @@ Usage Compile(std::span<const std::uint32_t> body, const Options& options) {
     }
     request.context.compute = ShaderComputeStageInfo{{options.threads, 1u, 1u}, options.ldsDwords, {false, false, false}, false, 1u};
     request.target.vulkanVersion = 0x00403000u;
-    request.target.spirvVersion = 0x00010300u;
+    request.target.spirvVersion = options.sharedInt64 ? 0x00010600u : 0x00010300u;
     request.target.subgroupSize = options.subgroupSize;
     request.target.bdaAbiVersion = BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
-    request.target.supportedExtensions = extensions;
+    request.target.supportedExtensions = std::span(extensions).first(options.sharedInt64 ? 3u : 2u);
+    request.target.sharedInt64Atomics = options.sharedInt64;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
     request.target.maxWorkgroupSharedMemoryBytes = 49152;
@@ -390,6 +405,226 @@ Usage WithoutControlBarriers(Usage usage) {
     return usage;
 }
 
+struct Definitions {
+    std::map<std::uint32_t, std::vector<std::uint32_t>> results;
+    std::set<std::uint32_t> booleans;
+    std::uint32_t endedWave = 0;
+};
+
+Definitions CheckDefinitions(const Usage& usage, const std::string& label) {
+    Definitions definitions;
+    std::set<std::uint32_t> incoming;
+    for (std::size_t cursor = 5; cursor < usage.words.size();) {
+        const auto count = usage.words[cursor] >> spv::WordCountShift;
+        const auto op = static_cast<spv::Op>(usage.words[cursor] & spv::OpCodeMask);
+        const std::vector<std::uint32_t> instruction(usage.words.begin() + static_cast<std::ptrdiff_t>(cursor), usage.words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(op, &hasResult, &hasType);
+        if (hasResult) {
+            const auto id = instruction[hasType ? 2u : 1u];
+            Require(definitions.results.emplace(id, instruction).second, label + ": id " + Name(id) + " is defined more than once");
+        }
+        if (op == spv::OpTypeBool) definitions.booleans.insert(instruction[1]);
+        if (op == spv::OpName && count >= 3u && std::string_view(reinterpret_cast<const char*>(instruction.data() + 2)) == "ended_wave") definitions.endedWave = instruction[1];
+        if (op == spv::OpPhi) incoming.insert(instruction.begin() + 3, instruction.end());
+        cursor += count;
+    }
+    for (const auto id : incoming) Require(definitions.results.contains(id), label + ": an OpPhi reads " + Name(id) + ", which nothing defines");
+    return definitions;
+}
+
+std::set<std::uint32_t> LoadedFlags(const Definitions& definitions, std::uint32_t condition) {
+    std::set<std::uint32_t> flags;
+    std::set<std::uint32_t> seen;
+    std::vector<std::uint32_t> work{condition};
+    while (!work.empty()) {
+        const auto id = work.back();
+        work.pop_back();
+        const auto found = definitions.results.find(id);
+        if (found == definitions.results.end() || !seen.insert(id).second) continue;
+        const auto& instruction = found->second;
+        switch (static_cast<spv::Op>(instruction[0] & spv::OpCodeMask)) {
+        case spv::OpLoad:
+            if (definitions.booleans.contains(instruction[1])) flags.insert(instruction[3]);
+            break;
+        case spv::OpCopyObject:
+        case spv::OpLogicalNot:
+        case spv::OpLogicalAnd:
+        case spv::OpLogicalOr:
+            work.insert(work.end(), instruction.begin() + 3, instruction.end());
+            break;
+        default:
+            break;
+        }
+    }
+    return flags;
+}
+
+std::set<spv::Op> Sources(const Definitions& definitions, std::uint32_t condition) {
+    std::set<spv::Op> sources;
+    std::set<std::uint32_t> seen;
+    std::vector<std::uint32_t> work{condition};
+    while (!work.empty()) {
+        const auto id = work.back();
+        work.pop_back();
+        const auto found = definitions.results.find(id);
+        if (found == definitions.results.end() || !seen.insert(id).second) continue;
+        const auto& instruction = found->second;
+        const auto op = static_cast<spv::Op>(instruction[0] & spv::OpCodeMask);
+        sources.insert(op);
+        if (op != spv::OpFunctionCall && op != spv::OpGroupNonUniformBallot && instruction.size() > 3u) work.insert(work.end(), instruction.begin() + 3, instruction.end());
+    }
+    return sources;
+}
+
+struct SkippedLanes {
+    bool faulted = false;
+    bool ended = false;
+};
+
+void CheckSkippedLanes(const Usage& usage, spv::Op atomic, std::uint32_t halves, const SkippedLanes& skipped, const std::string& label) {
+    const auto definitions = CheckDefinitions(usage, label);
+    Require(!skipped.ended || definitions.endedWave != 0u, label + ": the program does not keep ended waves, so this case does not cover them");
+    const auto module = ParseCfg(usage.words);
+    std::size_t loops = 0;
+    for (const auto& function : module.functions) {
+        if (function.blocks.empty()) continue;
+        const auto dominators = Dominators(function);
+        for (const auto& head : function.blocks) {
+            if (head.loopMerge == 0u || !dominators.contains(head.label)) continue;
+            const auto body = LoopBody(function, head.label);
+            if (std::none_of(body.begin(), body.end(), [&](std::uint32_t member) { return Contains(function.blocks.at(function.index.at(member)), atomic); })) continue;
+            std::vector<std::set<std::uint32_t>> flags;
+            std::vector<std::set<spv::Op>> sources;
+            for (const auto& instruction : head.body) {
+                if (static_cast<spv::Op>(instruction[0] & spv::OpCodeMask) != spv::OpPhi || !definitions.booleans.contains(instruction[1])) continue;
+                for (std::size_t operand = 3; operand + 1u < instruction.size(); operand += 2) {
+                    if (body.contains(instruction[operand + 1u])) continue;
+                    flags.push_back(LoadedFlags(definitions, instruction[operand]));
+                    sources.push_back(Sources(definitions, instruction[operand]));
+                }
+            }
+            if (flags.empty()) continue;
+            ++loops;
+            Require(flags.size() == halves, label + ": the lane loop tracks " + std::to_string(flags.size()) + " pending masks, expected " + std::to_string(halves));
+            std::set<std::uint32_t> faults;
+            for (std::size_t index = 0; index < flags.size(); ++index) {
+                auto& half = flags[index];
+                const bool ended = half.erase(definitions.endedWave) != 0u || (OptimizedModules && sources[index].contains(spv::OpGroupNonUniformBallot));
+                Require(ended == skipped.ended, label + ": a half " + (skipped.ended ? "keeps the lanes of an ended wave pending" : "reads the ended wave flag"));
+                if (OptimizedModules) {
+                    Require(sources[index].contains(spv::OpFunctionCall) == skipped.faulted, label + ": a half " + (skipped.faulted ? "does not depend on its load" : "depends on a load"));
+                    continue;
+                }
+                Require(half.size() == (skipped.faulted ? 1u : 0u), label + ": a half reads " + std::to_string(half.size()) + " fault flags, expected " + (skipped.faulted ? "its own" : "none"));
+                faults.insert(half.begin(), half.end());
+            }
+            Require(OptimizedModules || faults.size() == (skipped.faulted ? halves : 0u), label + ": both halves read the same fault flag");
+            for (const auto over : dominators.at(head.label)) {
+                const auto& block = function.blocks.at(function.index.at(over));
+                if (over == head.label || block.body.size() < 2u) continue;
+                const auto& merge = block.body[block.body.size() - 2u];
+                const auto& branch = block.body.back();
+                if (static_cast<spv::Op>(merge[0] & spv::OpCodeMask) != spv::OpSelectionMerge || static_cast<spv::Op>(branch[0] & spv::OpCodeMask) != spv::OpBranchConditional) continue;
+                Require(dominators.at(head.label).contains(merge[1]) || LoadedFlags(definitions, branch[1]).empty(), label + ": the lane loop runs only on the invocations that a fault or an ended wave leaves");
+            }
+        }
+    }
+    Require(loops == 1u, label + ": " + std::to_string(loops) + " lane loops around the atomic, expected one");
+}
+
+std::vector<std::uint32_t> AfterLoad(std::initializer_list<std::uint32_t> atomic) {
+    std::vector<std::uint32_t> body(LoadThatMayFault.begin(), LoadThatMayFault.end());
+    body.insert(body.end(), atomic.begin(), atomic.end());
+    body.insert(body.end(), {WriteLoadedAtFour, WriteLoaded});
+    return body;
+}
+
+std::vector<std::uint32_t> AfterEndedWave(std::initializer_list<std::uint32_t> atomic, bool loads) {
+    std::vector<std::uint32_t> tail;
+    if (loads) tail.insert(tail.end(), LoadThatMayFault.begin(), LoadThatMayFault.end());
+    tail.insert(tail.end(), atomic.begin(), atomic.end());
+    if (loads) tail.insert(tail.end(), {WriteLoadedAtFour, WriteLoaded});
+    tail.push_back(WorkgroupBarrier);
+    std::vector<std::uint32_t> body{LowLanes, WorkgroupBarrier, EndIfVccZero | static_cast<std::uint32_t>(tail.size() + 1u)};
+    body.insert(body.end(), tail.begin(), tail.end());
+    return body;
+}
+
+constexpr std::initializer_list<std::uint32_t> ReturningAdd = {DsAddRtnU32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn};
+constexpr std::initializer_list<std::uint32_t> ReturningMin = {DsMinRtnU32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn};
+constexpr std::initializer_list<std::uint32_t> ReturningSwap = {DsWrxchgRtnB32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn};
+constexpr std::initializer_list<std::uint32_t> ReturningAdd64 = {DsAddRtnU64, WideOperands, WaitLds, StoreBuffer, StoreWideReturn};
+
+void CheckLoopWithSkippedLanes(std::span<const std::uint32_t> body, const Options& options, spv::Op atomic, bool aggregated, const SkippedLanes& skipped, const std::string& label) {
+    const std::uint32_t halves = options.waveSize == 64u && !options.spanned ? 2u : 1u;
+    const std::uint32_t scope = options.threads <= options.waveSize ? spv::ScopeWorkgroup : spv::ScopeSubgroup;
+    const auto usage = Compile(body, options);
+    CheckSkippedLanes(usage, atomic, halves, skipped, label);
+    if (aggregated) Require(Count(usage, atomic) == 1u && GroupArithmetic(usage) != 0u && LoopControlBarriers(usage, atomic) == 0u, label + ": not aggregated into one atomic");
+    else CheckRoundBarrier(usage, atomic, halves, {scope, options.ldsDwords == DeviceMemoryLdsDwords}, label);
+}
+
+void CheckFaultedAndEndedLanes() {
+    struct Atomic {
+        const char* name;
+        std::initializer_list<std::uint32_t> body;
+        spv::Op op;
+        bool aggregated;
+    };
+    const std::array<Atomic, 3> atomics{{
+        {"ds_add_rtn_u32", ReturningAdd, spv::OpAtomicIAdd, true},
+        {"ds_min_rtn_u32", ReturningMin, spv::OpAtomicUMin, true},
+        {"ds_wrxchg_rtn_b32", ReturningSwap, spv::OpAtomicExchange, false},
+    }};
+    std::string failures;
+    const auto check = [&](std::span<const std::uint32_t> body, const Options& options, spv::Op op, bool aggregated, const SkippedLanes& skipped, const std::string& label) {
+        try {
+            CheckLoopWithSkippedLanes(body, options, op, aggregated, skipped, label);
+        } catch (const std::exception& error) {
+            const std::string text = error.what();
+            const auto reason = text.substr(0, text.find("RecompileRequest:"));
+            failures += "\n  " + (reason.starts_with(label) ? reason : label + ": " + reason);
+        }
+    };
+    for (const auto& atomic : atomics) {
+        for (const std::uint32_t waveSize : {64u, 32u}) {
+            for (const std::uint32_t threads : {waveSize, 256u}) {
+                Options options;
+                options.moltenVk = true;
+                options.waveSize = waveSize;
+                options.threads = threads;
+                const auto label = std::string(atomic.name) + ", wave" + std::to_string(waveSize) + ", " + std::to_string(threads) + " threads";
+                check(AfterLoad(atomic.body), options, atomic.op, atomic.aggregated, {true, false}, label + ", after a load that may fault");
+                if (threads == waveSize) continue;
+                check(AfterEndedWave(atomic.body, false), options, atomic.op, atomic.aggregated, {false, true}, label + ", in waves that may have ended");
+                check(AfterEndedWave(atomic.body, true), options, atomic.op, atomic.aggregated, {true, true}, label + ", in waves that may have ended, after a load that may fault");
+            }
+        }
+    }
+    Options spanned;
+    spanned.moltenVk = true;
+    spanned.threads = 64u;
+    spanned.spanned = true;
+    check(AfterLoad(ReturningSwap), spanned, spv::OpAtomicExchange, false, {true, false}, "ds_wrxchg_rtn_b32, spanned wave64, after a load that may fault");
+    for (const std::uint32_t waveSize : {64u, 32u}) {
+        for (const std::uint32_t threads : {waveSize, 256u}) {
+            for (const bool deviceMemory : {false, true}) {
+                Options options;
+                options.waveSize = waveSize;
+                options.threads = threads;
+                options.loads = true;
+                options.sharedInt64 = !deviceMemory;
+                options.bufferInt64 = deviceMemory;
+                if (deviceMemory) options.ldsDwords = DeviceMemoryLdsDwords;
+                check(std::vector<std::uint32_t>(ReturningAdd64), options, spv::OpAtomicCompareExchange, false, {!OptimizedModules, false}, "ds_add_rtn_u64 with native 64-bit atomics" + std::string(deviceMemory ? ", LDS in device memory" : "") + ", wave" + std::to_string(waveSize) + ", " + std::to_string(threads) + " threads");
+            }
+        }
+    }
+    Require(failures.empty(), "lane-ordered atomics beside lanes that must not write:" + failures);
+}
+
 void CheckAddAggregates() {
     const auto unordered = Compile({DsAddRtnU32, ReturnOperands, WaitLds, DsWriteB32, WriteReturn}, {64u, false});
     Require(Count(unordered, spv::OpAtomicIAdd) == 2u && GroupArithmetic(unordered) == 0u, "without lane order, a wave64 ds_add_rtn_u32 on a 32-lane host does not emit one OpAtomicIAdd per half: " + std::to_string(Count(unordered, spv::OpAtomicIAdd)));
@@ -647,6 +882,7 @@ int main(int argc, char** argv) {
         CheckUnscopedWavesTakeThePlainPath();
         CheckDivergentGuestFlow();
         CheckLoadedCondition();
+        CheckFaultedAndEndedLanes();
         std::puts("SPIR-V LDS atomic lane order tests passed");
         return 0;
     } catch (const std::exception& error) {

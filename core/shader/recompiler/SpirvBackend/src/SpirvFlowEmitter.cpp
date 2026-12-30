@@ -1519,7 +1519,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             state.laneValueShared = shared;
             if (half == 0 || (inst->Opcode() != IrOpcode::Barrier && inst->Opcode() != IrOpcode::MeshAllocate)) {
                 const bool appendCollective = inst->Opcode() == IrOpcode::DataAppend || inst->Opcode() == IrOpcode::DataConsume || inst->Opcode() == IrOpcode::DataOrderedCount || inst->Opcode() == IrOpcode::DataOrderedSwap;
-                if (!IsOrderedConditionalExchange(state, *inst) && (state.bdaFaultMasksWrites || state.endedWavesStay) && WritesGuestState(inst->Opcode()) && !appendCollective) EmitUnlessInvocationFaulted(lane, functionState, *inst);
+                if (!IsOrderedConditionalExchange(state, *inst) && (state.bdaFaultMasksWrites || state.endedWavesStay) && WritesGuestState(inst->Opcode()) && !appendCollective && LdsAtomicLaneOrder(state, *inst) == LaneOrder::Host) EmitUnlessInvocationFaulted(lane, functionState, *inst);
                 else EmitStructuredInstruction(lane, functionState, *inst);
             }
         }
