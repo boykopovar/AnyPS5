@@ -1094,7 +1094,7 @@ int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) 
     if (copy.size() >= GuestPathMax || HasLongComponent(copy.c_str())) return static_cast<int>(Fail(GuestEnametoolong));
     std::filesystem::path native;
     if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
-    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
+    if (const int error = ReadOnlyMountError_nid_no_patch(native, 30, 17)) return static_cast<int>(Fail(error));
     while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
 #ifdef _WIN32
     const auto host = HostLongPath(native);
@@ -1137,7 +1137,7 @@ int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag)
     } else {
         if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
     }
-    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return static_cast<int>(Fail(error));
     const auto change = flag == GuestAtSymlinkNofollow ? ChmodNativeLink_nid_no_patch : ChmodNative_nid_no_patch;
     if (change(native, mode & 0777) != 0) return static_cast<int>(Fail(errno == ENOENT && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestFileError(errno)));
     RecordWrittenPath_nid_no_patch(native);
@@ -1219,7 +1219,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
     if (copy.size() >= GuestPathMax || HasLongComponent(copy.c_str())) return static_cast<int>(Fail(GuestEnametoolong));
     std::filesystem::path native;
     if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native)) return static_cast<int>(Fail(error));
-    if (ReadOnlyMountPath_nid_no_patch(native)) return static_cast<int>(Fail(30));
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return static_cast<int>(Fail(error));
     const bool trailingSlash = !native.has_filename() && native.has_relative_path();
     while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
     const auto recorded = native;

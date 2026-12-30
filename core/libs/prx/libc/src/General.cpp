@@ -1206,13 +1206,21 @@ extern "C" bool ReadOnlyMountPath_nid_no_patch(const std::filesystem::path& path
     auto& aliases = Aliases();
     std::lock_guard lock(aliases.mutex);
     for (const auto& entry : aliases.readOnlyRoots) {
-        const auto relative = path.lexically_relative(entry.second);
-        if (!relative.empty() && *relative.begin() != "..") return true;
+        if (RelativeComponents(path.lexically_normal(), entry.second)) return true;
     }
     return false;
 }
 
-extern "C" void SetPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath, bool readOnly) {
+extern "C" int ReadOnlyMountError_nid_no_patch(const std::filesystem::path& path, int missing, int existing) {
+    if (!ReadOnlyMountPath_nid_no_patch(path)) return 0;
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found) return missing;
+    if (error == std::errc::not_a_directory) return 20;
+    return error ? 30 : existing;
+}
+
+extern "C" void SetPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath, bool readOnly, bool redirect) {
     if (guestPrefix == nullptr || hostPath == nullptr) {
         APS5_INVALID_ARG_EX;
     }
@@ -1221,7 +1229,7 @@ extern "C" void SetPathAlias_nid_no_patch(const char* guestPrefix, const char* h
     aliases.generation.fetch_add(1, std::memory_order_release);
     const auto prefix = TrimSlashes(guestPrefix);
     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
-    std::erase_if(aliases.readOnlyRoots, [&](const auto& entry) { return SameName(entry.first, prefix); });
+    if (!redirect) std::erase_if(aliases.readOnlyRoots, [&](const auto& entry) { return SameName(entry.first, prefix); });
     if (readOnly) aliases.readOnlyRoots.emplace_back(prefix, std::filesystem::path(hostPath).lexically_normal());
     for (auto& entry : aliases.entries) {
         if (SameName(entry.first, prefix)) {

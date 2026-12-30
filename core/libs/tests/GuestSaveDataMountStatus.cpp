@@ -510,6 +510,12 @@ void CheckReadOnlyFiles() {
     Check(MountSave(&name, 1, &mounted), "open the existing save read-only");
     const std::string root = mounted.mount_point.data;
     const auto file = root + "/progress";
+#ifdef _WIN32
+    const auto folded = live.parent_path() / "FILE-ACCESS";
+    std::error_code caseError;
+    if (std::filesystem::equivalent(folded, live, caseError))
+        Check(ReadOnlyMountPath_nid_no_patch(folded / "progress"), "Windows save name casing preserves mount access");
+#endif
     const auto other = root + "/other";
     const auto folder = root + "/empty";
     const int fd = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY, 0);
@@ -520,6 +526,28 @@ void CheckReadOnlyFiles() {
         Check(sceKernelFutimes(fd, nullptr) == SCE_KERNEL_ERROR_EROFS, "reject descriptor timestamp changes");
         Check(sceKernelFtruncate(fd, 0) == SCE_KERNEL_ERROR_EROFS, "reject descriptor truncation");
         sceKernelClose(fd);
+    }
+    const int existing = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT, 0600);
+    Check(existing >= 0, "read an existing save with O_CREAT");
+    if (existing >= 0) sceKernelClose(existing);
+    Check(sceKernelOpen(file.c_str(), SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600) == SCE_KERNEL_ERROR_EEXIST, "exclusive creation finds the existing file");
+    Check(sceKernelOpen(other.c_str(), SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_ENOENT, "missing read-write open reports ENOENT");
+    Check(sceKernelMkdir(folder.c_str(), 0700) == SCE_KERNEL_ERROR_EEXIST, "mkdir finds the existing directory");
+    Check(sceKernelTruncate_nid_postfix(other.c_str(), 0) == SCE_KERNEL_ERROR_ENOENT, "missing truncate reports ENOENT");
+    Check(!fopen_nid_postfix(other.c_str(), "r+b") && *__error_nid_postfix() == 2, "missing update stream reports ENOENT");
+    Check(access_nid_postfix(other.c_str(), 2) == -1 && *__error_nid_postfix() == 2, "missing write access reports ENOENT");
+    Check(sceKernelUnlink(other.c_str()) == SCE_KERNEL_ERROR_ENOENT, "missing unlink reports ENOENT");
+    Check(sceKernelRmdir(other.c_str()) == SCE_KERNEL_ERROR_ENOENT, "missing rmdir reports ENOENT");
+    Check(sceKernelRename(other.c_str(), file.c_str()) == SCE_KERNEL_ERROR_ENOENT, "missing rename source reports ENOENT");
+    Check(sceKernelChmod_nid_postfix(other.c_str(), 0600) == SCE_KERNEL_ERROR_ENOENT, "missing chmod reports ENOENT");
+    Check(sceKernelUtimes_nid_postfix(other.c_str(), nullptr) == SCE_KERNEL_ERROR_ENOENT, "missing utimes reports ENOENT");
+    auto* reader = fopen_nid_postfix(file.c_str(), "rb");
+    Check(reader != nullptr, "open a read-only stream");
+    if (reader) {
+        const int streamFd = fileno_nid_postfix(reader);
+        Check(sceKernelFchmod(streamFd, 0600) == SCE_KERNEL_ERROR_EROFS, "stream descriptor retains the mount mode");
+        Check(sceKernelFutimes(streamFd, nullptr) == SCE_KERNEL_ERROR_EROFS, "stream descriptor cannot update timestamps");
+        fclose_nid_postfix(reader);
     }
     const auto reject = [](int result, const char* message) {
         if (result >= 0) sceKernelClose(result);
@@ -552,7 +580,7 @@ void CheckReadOnlyFiles() {
         Check(renameat_nid_postfix(dir, "progress", dir, "renamed") == -1 && *__error_nid_postfix() == 30, "reject relative rename");
         Check(fchmodat_nid_postfix(dir, "progress", 0600, 0) == -1 && *__error_nid_postfix() == 30, "reject relative chmod");
         Check(symlinkat_nid_postfix("progress", dir, "pointer") == -1 && *__error_nid_postfix() == 30, "reject relative symbolic link creation");
-        sceKernelClose(dir);
+        Check(mkdirat_nid_postfix(dir, "empty", 0700) == -1 && *__error_nid_postfix() == 17, "relative mkdir reports EEXIST");
     }
     SceSaveDataDirName sibling{"file-access-more"};
     SaveDataMountResult second{};
@@ -566,6 +594,10 @@ void CheckReadOnlyFiles() {
     Check(sceSaveDataUmount2(0, &second.mount_point) == 0, "release the sibling");
     Check(Snapshot(live) == before, "the live files and directories are unchanged");
     Check(sceSaveDataPrepare(&mounted.mount_point, nullptr) == 0, "prepare a writable working copy");
+    if (dir >= 0) {
+        Check(unlinkat_nid_postfix(dir, "progress", 0) == -1 && *__error_nid_postfix() == 30, "the original directory remains read-only after prepare");
+        sceKernelClose(dir);
+    }
     stream = fopen_nid_postfix(file.c_str(), "wb");
     Check(stream != nullptr, "allow a stream on the working copy");
     if (stream) fclose_nid_postfix(stream);

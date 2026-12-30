@@ -425,7 +425,14 @@ static int CreationThroughSeparatorError(const std::filesystem::path& native, in
 
 static int OpenNative(const std::filesystem::path& native, int requestedFlags, std::uint16_t mode, bool* lockedAtOpen = nullptr) {
     const bool readOnlyMount = ReadOnlyMountPath_nid_no_patch(native);
-    if (readOnlyMount && (requestedFlags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC))) return SCE_KERNEL_ERROR_EROFS;
+    if (readOnlyMount && (requestedFlags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC))) {
+        const bool create = (requestedFlags & SCE_KERNEL_O_CREAT) != 0;
+        const bool exclusive = create && (requestedFlags & SCE_KERNEL_O_EXCL) != 0;
+        const bool write = (requestedFlags & (SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_TRUNC)) != 0;
+        const int error = ReadOnlyMountError_nid_no_patch(native, create ? 30 : 2, exclusive ? 17 : write ? 30 : 0);
+        if (error) return SceKernelError(error);
+        requestedFlags &= ~SCE_KERNEL_O_CREAT;
+    }
     if ((requestedFlags & SCE_KERNEL_O_DIRECTORY) != 0) requestedFlags &= ~SCE_KERNEL_O_CREAT;
     if (AppArchiveHasDirectory_nid_no_patch(native)) {
         std::error_code error;
@@ -614,9 +621,13 @@ void EndClosingStreamDescriptor([[maybe_unused]] void* closing) {
 #endif
 }
 
+void RememberReadOnlyStream(int fd) {
+    File::RememberDescriptor(fd, SCE_KERNEL_O_RDONLY, false, true);
+}
+
 struct ClosedDescriptorRegistration {
-    ClosedDescriptorRegistration() { LibcRegisterClosedDescriptors_nid_no_patch(&BeginClosingStreamDescriptor, &EndClosingStreamDescriptor); }
-    ~ClosedDescriptorRegistration() { LibcRegisterClosedDescriptors_nid_no_patch(nullptr, nullptr); }
+    ClosedDescriptorRegistration() { LibcRegisterClosedDescriptors_nid_no_patch(&BeginClosingStreamDescriptor, &EndClosingStreamDescriptor, &RememberReadOnlyStream); }
+    ~ClosedDescriptorRegistration() { LibcRegisterClosedDescriptors_nid_no_patch(nullptr, nullptr, nullptr); }
     ClosedDescriptorRegistration(const ClosedDescriptorRegistration&) = delete;
     ClosedDescriptorRegistration& operator=(const ClosedDescriptorRegistration&) = delete;
 };
@@ -891,7 +902,7 @@ static int KernelUnlink(const char* path) {
     if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot == GuestEinval ? GuestEperm : dot);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
-    if (ReadOnlyMountPath_nid_no_patch(native)) return SCE_KERNEL_ERROR_EROFS;
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return SceKernelError(error);
 #ifdef _WIN32
     std::error_code unlinkPathError;
     const auto metadataUnlinkPath = NativeMetadataPath(native, unlinkPathError);
