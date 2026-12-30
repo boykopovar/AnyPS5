@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -1066,6 +1067,70 @@ void CheckUmount2BackupModes() {
     Check(sceSaveDataDelete(&forceDel) == 0, "umount2(1) save deletes cleanly");
 }
 
+void SetDirectoryTime(const std::filesystem::path& path, std::int64_t seconds) {
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        Check(false, "open the save directory to set its time");
+        return;
+    }
+    const auto ticks = seconds * 10000000LL + 116444736000000000LL;
+    const FILETIME time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    Check(SetFileTime(handle, nullptr, nullptr, &time) != 0, "set the save directory time");
+    CloseHandle(handle);
+#else
+    const std::chrono::sys_seconds time{std::chrono::seconds{seconds}};
+    std::filesystem::last_write_time(path, std::chrono::file_clock::from_sys(time));
+#endif
+}
+
+void CheckTransactionSaveTime() {
+    SceSaveDataDirName name{"time-old"};
+    const auto live = std::filesystem::path("_sd") / name.data;
+    std::filesystem::create_directories(live);
+    WriteText(live / "data", "original");
+    std::filesystem::create_directories("_sd/time-new");
+    constexpr std::int64_t original = 1700000000;
+    SetDirectoryTime(live, original);
+    SetDirectoryTime("_sd/time-new", original + 3600);
+    const auto checkNewest = [](const char* expected, std::int64_t time, const char* step) {
+        SceSaveDataDirName pattern{"time-%"};
+        SaveDataDirNameSearchCond cond{};
+        cond.user_id = 7;
+        cond.dir_name = &pattern;
+        cond.key = 3;
+        cond.order = 1;
+        SceSaveDataDirName found{};
+        SaveDataParam param{};
+        SaveDataDirNameSearchResult result{};
+        result.dir_names = &found;
+        result.dir_names_num = 1;
+        result.params = &param;
+        Check(sceSaveDataDirNameSearch2(&cond, &result) == 0 && result.hit_num == 2 && result.set_num == 1 &&
+              std::strcmp(found.data, expected) == 0 && param.mtime == time, step);
+    };
+    checkNewest("time-new", original + 3600, "find the newer save before prepare");
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountReadWrite, &mounted), "mount the older save");
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    Check(prepare.resource > 0 && sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare the older save");
+    std::int64_t prepared = 0;
+    Check(sceSaveDataGetParam(&mounted.mount_point, 5, &prepared, sizeof(prepared), nullptr) == 0 &&
+          prepared == original, "prepare must preserve the directory time of a save without parameters");
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    Check(sceSaveDataCommit(&commit) == 0, "commit without changing the save");
+    checkNewest("time-new", original + 3600, "an unchanged commit must not move the older save to the front");
+    const auto working = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(working / "extra", "new data");
+    SetDirectoryTime(working, original + 7200);
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "unmount the edited save");
+    checkNewest("time-old", original + 7200, "unmount must publish the edited directory time");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "release the save time transaction");
+}
+
 void CheckTransactionInvalidation() {
     SceSaveDataDirName name{};
     std::memcpy(name.data, "transaction", sizeof("transaction"));
@@ -1618,6 +1683,7 @@ int main() {
     CheckLinkedPaths();
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
+    CheckTransactionSaveTime();
     CheckTransactionInvalidation();
     CheckTransactionPerFile();
     CheckCommitBackup();

@@ -948,9 +948,32 @@ struct TransactionDirectory {
     TransactionDirectory& operator=(const TransactionDirectory&) = delete;
 };
 
+static void copy_directory_time(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    std::error_code error;
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &data)) {
+        throw std::filesystem::filesystem_error("SaveData: cannot read the modification time of", source, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    }
+    const HANDLE handle = CreateFileW(destination.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        throw std::filesystem::filesystem_error("SaveData: cannot open the directory", destination, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    }
+    if (!SetFileTime(handle, nullptr, nullptr, &data.ftLastWriteTime)) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    CloseHandle(handle);
+#else
+    const auto written = std::filesystem::last_write_time(source, error);
+    require_no_error(error, "SaveData: cannot read the modification time of", source);
+    std::filesystem::last_write_time(destination, written, error);
+#endif
+    require_no_error(error, "SaveData: cannot set the modification time of", destination);
+}
+
 static void copy_transaction_save(const std::string& source, const std::string& destination) {
     require_plain_tree(source);
     copy_tree("transaction.copy", source, destination);
+    copy_directory_time(source, destination);
     for (const char* suffix : {".param", ".blocks"}) {
         if (plain_type(source + suffix) != std::filesystem::file_type::not_found) {
             copy_file_step("transaction.copy", source + suffix, destination + suffix);
