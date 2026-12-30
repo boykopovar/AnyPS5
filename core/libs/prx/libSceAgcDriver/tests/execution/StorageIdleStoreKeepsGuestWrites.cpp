@@ -655,6 +655,7 @@ struct QueuedRead {
     bool endsDuringStore;
     bool acrossBlocks = false;
     bool endsBetweenBlocks = false;
+    std::uint32_t olderRows = 0;
 };
 
 std::atomic<bool> queuedReadOpen{false};
@@ -677,7 +678,9 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     const auto context = device.graphicsContext();
     const auto olderTexels = Texels(SurfaceBytes, 13);
     FillGuest(surface, 0, olderTexels);
-    const auto older = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address(), 2u * Width), 0);
+    auto olderResource = StorageSurface(surface.Address(), 2u * Width);
+    if (queued.olderRows != 0) olderResource.tileMode = TextureTileMode::kLinear;
+    const auto older = StorageTexture::Create(context, *context.detiler, olderResource, 0);
     device.WaitIdle();
     const auto address = surface.Address() + UnitBytes;
     const auto newerOffset = queued.acrossBlocks ? std::size_t{0} : UnitBytes;
@@ -688,14 +691,16 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     FillGuest(surface, newerOffset, newerTexels);
     const auto newer = StorageTexture::Create(context, *context.detiler, newerResource, 0);
     device.WaitIdle();
-    FillGuest(surface, 0, Texels(SurfaceBytes, 3));
+    const auto guest = Texels(SurfaceBytes, 3);
+    FillGuest(surface, 0, guest);
     queuedReadOpen.store(false, std::memory_order_release);
     std::vector<std::byte> read(UnitBytes);
     const QueuedReadEnd queuedReadEnd;
     auto& queue = DrawPipeline::Queue0();
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        older->MarkWholeWritten();
+        if (queued.olderRows == 0) older->MarkWholeWritten();
+        else Require(older->MarkDrawn(0, 1, {{0, 0}, {Width, queued.olderRows}}), "overlapping pending images: the image in front of a queued read does not track its rectangle");
     }
     queue.Enqueue([&] {
         while (!queuedReadOpen.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -715,7 +720,8 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     }
     EndQueuedRead(address, UnitBytes);
     std::size_t wrong = 0;
-    for (std::size_t at = 0; at < UnitBytes; ++at) wrong += read[at] != olderTexels[UnitBytes + at] ? 1u : 0u;
+    const auto olderEnd = queued.olderRows == 0 ? SurfaceBytes : std::size_t{Width} * queued.olderRows * 4u;
+    for (std::size_t at = UnitBytes; at < SurfaceBytes; ++at) wrong += read[at - UnitBytes] != (at < olderEnd ? olderTexels : guest)[at] ? 1u : 0u;
     const bool held = newer->PendingOverlapsRange(address, UnitBytes);
     StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
     std::vector<std::byte> stored(newerTexels.size());
@@ -986,7 +992,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
     };
     if (!imported) {
-        for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}, QueuedRead{"stored while it ends between two blocks", false, false, true, true, true}}) {
+        for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}, QueuedRead{"stored ahead of it by a drawn rectangle", false, false, false, false, false, Width + 8u}, QueuedRead{"stored while it ends between two blocks", false, false, true, true, true}}) {
             StoreBeforeQueuedRead(surface, *device, queued);
             device->WaitIdle();
         }
