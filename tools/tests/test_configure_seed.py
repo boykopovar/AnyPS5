@@ -581,6 +581,20 @@ class ConfigureSeedRoundTripTests(ConfigureSeedProject):
 
 
 class ChecksParsingTests(unittest.TestCase):
+    def test_cache_padding_matches_cmake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            cache.write_bytes(b"//Test LEADING\nLEADING:INTERNAL=  value \t\n"
+                              b"//Test BLANK\nBLANK:INTERNAL= \t \n"
+                              b"//Test QUOTED\nQUOTED:INTERNAL='value\t '  \n"
+                              b"//CHECK_TYPE_SIZE: sizeof(long)\nSIZE:INTERNAL=0 \t\n"
+                              b"//Result of TRY_COMPILE\nHAVE_SIZE:INTERNAL=TRUE\n")
+            self.assertEqual(configure_seed.checks(cache), {
+                "LEADING": ("  value", "Test LEADING"),
+                "BLANK": (" \t ", "Test BLANK"),
+                "QUOTED": ("value\t ", "Test QUOTED"),
+            })
+
     def test_later_non_check_assignment_supersedes_a_check(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"

@@ -99,6 +99,14 @@ class Tests(unittest.TestCase):
                     }],
                 })
 
+    def test_value_padding_does_not_change_checks(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_bytes(b"//Test A\nA:INTERNAL=1\n//Test B\nB:INTERNAL='text '\n")
+        candidate.write_bytes(b"//Test A\r\nA:INTERNAL=1 \t\r\n//Test B\r\nB:INTERNAL='text ' \t\r\n")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
+
     def test_missing_file_is_a_usage_error(self):
         a = self.root / "a"
         a.write_text("OPT:BOOL=ON\n", encoding="utf-8")
