@@ -80,6 +80,12 @@ struct RequestFailure {
     int code;
 };
 
+struct CallbackLockGuard {
+    std::unique_lock<std::mutex>*& slot;
+    CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
+    ~CallbackLockGuard() { slot = nullptr; }
+};
+
 struct Limit {
     Clock::time_point at;
     int code;
@@ -470,6 +476,12 @@ struct Request::State {
     ~State() { Close(); }
 
     std::string Address() const { return std::string(url.secure ? "https://" : "http://") + url.authority + url.path; }
+
+    void Acquire() {
+        const int active = capacity->active.fetch_add(1);
+        acquired = true;
+        Require(active < capacity->maximum, "sceHttp2: connection slot waiting is not implemented");
+    }
 
     void Close() {
         callbackLock = nullptr;
@@ -1320,14 +1332,8 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
         std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;; ++redirects) {
             if (state->cancelled.load()) state->Check(state->Total());
-            const int active = state->capacity->active.fetch_add(1);
-            state->acquired = true;
-            Require(active < state->capacity->maximum, "sceHttp2: connection slot waiting is not implemented");
-            struct CallbackLockGuard {
-                std::unique_lock<std::mutex>*& slot;
-                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
-                ~CallbackLockGuard() { slot = nullptr; }
-            } callbackGuard(state->callbackLock, lock);
+            state->Acquire();
+            const CallbackLockGuard callbackGuard(state->callbackLock, lock);
             state->networkResult = state->Connect();
             if (state->networkResult < 0) { state->Close(); return state->networkResult; }
             if (!state->useHttp2) state->SendHttp1(payload, payloadSize);
@@ -1420,6 +1426,25 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
     } catch (...) { state->Fail(); throw; }
 }
 
+int Request::OpenWebSocket() {
+    auto lock = state->Lock();
+    if (state->networkResult) return state->networkResult;
+    state->started = true;
+    state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
+    try {
+        state->Check(state->Total());
+        if (std::getenv("APS5_NET_DISCONNECTED")) state->Raise(NetworkError, "sceHttp2: network disconnected");
+        state->Acquire();
+        const CallbackLockGuard callbackGuard(state->callbackLock, lock);
+        if (const int result = state->Connect(); result < 0) state->Raise(result, "sceHttp2: WebSocket connection failed");
+        Unknown("sceHttp2SendRequestAsync: WebSocket handshake is not implemented");
+    } catch (const RequestFailure& failure) {
+        state->networkResult = failure.code;
+        state->Close();
+        return failure.code;
+    } catch (...) { state->Fail(); throw; }
+}
+
 int Request::Read(void* data, std::size_t size) {
     auto lock = state->Lock();
     if (state->networkResult) return ResponseUnavailable;
@@ -1443,11 +1468,7 @@ int Request::Read(void* data, std::size_t size) {
         state->Check(deadline);
         if (!state->useHttp2) state->FinishHttp1Gzip(deadline);
         else {
-            struct CallbackLockGuard {
-                std::unique_lock<std::mutex>*& slot;
-                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
-                ~CallbackLockGuard() { slot = nullptr; }
-            } callbackGuard(state->callbackLock, lock);
+            const CallbackLockGuard callbackGuard(state->callbackLock, lock);
             while (!state->ended && !state->streamFailure && (state->bodyOffset == state->body.size() || state->Inflating())) state->Pump(deadline);
             if (state->streamFailure) state->Raise(state->streamFailure, "sceHttp2: RST_STREAM");
         }

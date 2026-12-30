@@ -96,6 +96,7 @@ public:
     Request& operator=(const Request&) = delete;
     int Send(const void* data, std::size_t size);
     int SendOwned(std::vector<std::uint8_t> body);
+    int OpenWebSocket();
     int Read(void* data, std::size_t size);
     int Status(int* status);
     int ContentLength(int* kind, std::uint64_t* length);

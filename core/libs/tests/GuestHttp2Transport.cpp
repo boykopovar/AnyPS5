@@ -3169,21 +3169,31 @@ void OverriddenHost(int ssl) {
     HostNotFound(ssl);
 }
 
-void Refused(int ssl) {
-    mbedtls_net_context listener;
-    mbedtls_net_init(&listener);
-    Require(mbedtls_net_bind(&listener, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0, "refused bind");
-    sockaddr_in address{};
+struct Listener {
+    mbedtls_net_context socket;
+    std::string authority;
+    Listener() {
+        mbedtls_net_init(&socket);
+        Require(mbedtls_net_bind(&socket, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0, "listener bind");
+        sockaddr_in address{};
 #ifdef _WIN32
-    int size = sizeof(address);
+        int size = sizeof(address);
 #else
-    socklen_t size = sizeof(address);
+        socklen_t size = sizeof(address);
 #endif
-    Require(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &size) == 0, "refused port");
-    const auto url = "https://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/";
-    mbedtls_net_free(&listener);
+        Require(getsockname(socket.fd, reinterpret_cast<sockaddr*>(&address), &size) == 0, "listener port");
+        authority = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    }
+    Listener(const Listener&) = delete;
+    Listener& operator=(const Listener&) = delete;
+    ~Listener() { mbedtls_net_free(&socket); }
+};
+
+std::string RefusedAuthority() { return Listener().authority; }
+
+void Refused(int ssl) {
     Client client(ssl);
-    client.Create(url);
+    client.Create("https://" + RefusedAuthority() + "/");
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8041013d), "raw connection refused error");
     AfterFailedSend(client, static_cast<int>(0x8041013d));
 }
@@ -3939,6 +3949,157 @@ void Version3CrossProtocolRedirects(int ssl) {
     }
 }
 
+namespace {
+
+struct WebSocketObservation {
+    std::mutex mutex;
+    std::vector<std::pair<int, int>> errors;
+    std::thread::id thread;
+    bool deletes = false;
+    int deleted = -1;
+
+    std::size_t Count() {
+        std::lock_guard lock(mutex);
+        return errors.size();
+    }
+};
+
+void APS5_VABI WebSocketError(std::int32_t request, std::int32_t error, void* argument) {
+    auto& observation = *static_cast<WebSocketObservation*>(argument);
+    std::lock_guard lock(observation.mutex);
+    observation.errors.emplace_back(request, error);
+    observation.thread = std::this_thread::get_id();
+    if (observation.deletes) observation.deleted = sceHttp2DeleteRequest(request);
+}
+
+void APS5_VABI UnexpectedText(std::int32_t, const char*, std::uint32_t, void*) { Require(false, "WebSocket text before a connection"); }
+void APS5_VABI UnexpectedData(std::int32_t, const void*, std::size_t, std::uint32_t, void*) { Require(false, "WebSocket data before a connection"); }
+void APS5_VABI UnexpectedClose(std::int32_t, const std::uint16_t*, const char*, std::uint32_t, void*) { Require(false, "WebSocket close before a connection"); }
+
+struct WebSocketClient : Client {
+    std::array<std::uint8_t, 64> buffer{};
+    WebSocketObservation observation;
+    WebSocketClient(int ssl, const std::string& url) : Client(ssl) {
+        request = sceHttp2WebSocketCreateRequest(tmpl, url.c_str(), UnexpectedText, UnexpectedData, UnexpectedClose, WebSocketError, buffer.data(), buffer.size(), &observation, nullptr);
+        Require(request > 0, "WebSocket request handle");
+    }
+    void ExpectFailure(int expected, std::size_t calls = 1) {
+        Http2AsyncResult result{};
+        std::uint32_t timeout = 10000000;
+        Require(sceHttp2WaitAsync(request, &result, &timeout, nullptr) == 0, "failed WebSocket completes its request");
+        Require(result.req_id == request && result.event_type == 0 && result.result == expected, "failed WebSocket completion");
+        std::lock_guard lock(observation.mutex);
+        Require(observation.errors.size() == calls && observation.errors.back() == std::pair(request, expected), "failed WebSocket error callback");
+        Require(observation.thread != std::this_thread::get_id(), "WebSocket error callback thread");
+    }
+    void ExpectNotConnected() {
+        const std::uint16_t status = 1000;
+        constexpr int notConnected = static_cast<int>(0x817b1065);
+        Require(sceHttp2WebSocketSendTextMessageAsync(request, "hi", 0, nullptr, nullptr) == notConnected, "text on a failed WebSocket");
+        Require(sceHttp2WebSocketSendDataMessageAsync(request, "hi", 2, 0, nullptr, nullptr) == notConnected, "data on a failed WebSocket");
+        Require(sceHttp2WebSocketCloseAsync(request, &status, "bye", 0, nullptr, nullptr) == notConnected, "close on a failed WebSocket");
+    }
+};
+
+void WebSocketFailure(int ssl, const std::string& url, int expected) {
+    std::fprintf(stderr, "HTTP2 WebSocket failure scenario %s\n", url.c_str());
+    WebSocketClient client(ssl, url);
+    Require(sceHttp2SetRequestContentLength(client.request, 42) == 0, "declared length on a WebSocket request");
+    {
+        AsyncQueue queue(client.request);
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "WebSocket submission");
+        queue.ExpectEvent();
+        client.ExpectFailure(expected);
+    }
+    client.ExpectNotConnected();
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "repeated WebSocket submission");
+    client.ExpectFailure(expected, 2);
+    client.ExpectNotConnected();
+}
+
+void WebSocketHandshakeFailure(int ssl, Mode mode, int expected) {
+    Server server(mode);
+    WebSocketFailure(ssl, "wss" + server.Url().substr(5), expected);
+    server.Join();
+}
+
+std::atomic<bool> webSocketLookupEntered{false};
+std::atomic<bool> webSocketLookupReleased{false};
+
+int WebSocketHeldLookup(const char*) {
+    webSocketLookupEntered = true;
+    while (!webSocketLookupReleased) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return -1;
+}
+
+enum class WebSocketStop { Abort, Delete, DeleteTemplate };
+
+void WebSocketStopped(int ssl, WebSocketStop stop) {
+    std::fprintf(stderr, "HTTP2 WebSocket stopped while connecting scenario %d\n", static_cast<int>(stop));
+    webSocketLookupEntered = webSocketLookupReleased = false;
+    Http2SetLookupHook_nid_no_patch(WebSocketHeldLookup);
+    WebSocketClient client(ssl, "ws://held.invalid/");
+    AsyncPhases phases(client.request);
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "held WebSocket submission");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!webSocketLookupEntered) {
+        Require(std::chrono::steady_clock::now() < deadline, "WebSocket lookup deadline");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    client.ExpectNotConnected();
+    if (stop == WebSocketStop::Abort) {
+        Require(sceHttp2AbortRequest(client.request) == 0, "abort a connecting WebSocket");
+        client.ExpectFailure(static_cast<int>(0x817b1080));
+    } else {
+        Require((stop == WebSocketStop::Delete ? sceHttp2DeleteRequest(client.request) : sceHttp2DeleteTemplate(client.tmpl)) == 0, "delete a connecting WebSocket");
+        phases.Wait(AsyncPhase::Completed);
+        Require(client.observation.Count() == 0, "a deleted WebSocket reports no error");
+    }
+    webSocketLookupReleased = true;
+    Http2SetLookupHook_nid_no_patch(nullptr);
+}
+
+void WebSocketDeletedByCallback(int ssl) {
+    std::fprintf(stderr, "HTTP2 WebSocket deleted by its error callback scenario\n");
+    WebSocketClient client(ssl, "ws://" + RefusedAuthority() + "/");
+    client.observation.deletes = true;
+    AsyncPhases phases(client.request);
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "self-deleting WebSocket submission");
+    phases.Wait(AsyncPhase::Completed);
+    Require(client.observation.Count() == 1 && client.observation.deleted == 0, "an error callback deletes its request");
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == static_cast<int>(0x817b1100), "a request deleted by its callback is gone");
+}
+
+void WebSocketUnsupported(int ssl) {
+    std::fprintf(stderr, "HTTP2 WebSocket unsupported scenarios\n");
+    const Listener listener;
+    WebSocketClient client(ssl, "ws://" + listener.authority + "/");
+    Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "synchronous send on a WebSocket request");
+    Require(Throws([&] { sceHttp2SendRequestAsync(client.request, "body", 4, nullptr, nullptr); }), "WebSocket request with a body");
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "accepted WebSocket submission");
+    Http2AsyncResult result{};
+    Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "WebSocket handshake");
+    Require(client.observation.Count() == 0, "an accepted WebSocket connection reports no error");
+    const int malformed = sceHttp2WebSocketCreateRequest(client.tmpl, "ws:/bad", UnexpectedText, UnexpectedData, UnexpectedClose, WebSocketError, client.buffer.data(), client.buffer.size(), &client.observation, nullptr);
+    Require(malformed > 0 && Throws([&] { sceHttp2SendRequestAsync(malformed, nullptr, 0, nullptr, nullptr); }), "WebSocket URL without an authority");
+}
+
+void WebSocketOffline(int ssl) {
+#ifdef _WIN32
+    Require(_putenv_s("APS5_NET_DISCONNECTED", "1") == 0, "offline environment");
+#else
+    Require(setenv("APS5_NET_DISCONNECTED", "1", 1) == 0, "offline environment");
+#endif
+    lookups = 0;
+    Http2SetLookupHook_nid_no_patch(CountedLookup);
+    WebSocketFailure(ssl, "wss://example.invalid/", static_cast<int>(0x80431063));
+    Http2SetLookupHook_nid_no_patch(nullptr);
+    Require(lookups == 0, "an offline WebSocket makes no lookup");
+}
+
+}
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
@@ -4063,6 +4224,16 @@ int main(int argc, char** argv) {
         DeleteBetweenCheckLoads(ssl);
         ResolveTimeouts(ssl);
         Retries(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--websocket-failures") {
+        for (const std::string scheme : {"ws://", "WSS://"}) {
+            WebSocketFailure(ssl, scheme + "nonexistent.invalid/", static_cast<int>(0x804101e6));
+            WebSocketFailure(ssl, scheme + RefusedAuthority() + "/socket?id=1", static_cast<int>(0x8041013d));
+        }
+        WebSocketHandshakeFailure(ssl, Mode::CloseHandshake, static_cast<int>(0x8095170d));
+        for (const auto stop : {WebSocketStop::Abort, WebSocketStop::Delete, WebSocketStop::DeleteTemplate}) WebSocketStopped(ssl, stop);
+        WebSocketDeletedByCallback(ssl);
+        WebSocketUnsupported(ssl);
+        WebSocketOffline(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--async") {
         Async(ssl);
         AsyncWithoutQueue(ssl);

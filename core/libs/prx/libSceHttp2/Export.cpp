@@ -76,6 +76,11 @@ struct Http2AsyncState {
     bool retired = false;
 };
 
+struct Http2WebSocket {
+    Http2WebSocketErrorCallback error;
+    void* argument;
+};
+
 struct Http2Handle {
     Http2Kind kind;
     int owner;
@@ -88,7 +93,7 @@ struct Http2Handle {
     std::shared_ptr<Http2::Request> transport;
     std::shared_ptr<Http2::Capacity> capacity;
     std::shared_ptr<Http2AsyncState> async = std::make_shared<Http2AsyncState>();
-    bool webSocket = false;
+    std::shared_ptr<const Http2WebSocket> webSocket;
     std::size_t ownerIndex = ~std::size_t{0};
     std::vector<int> children;
 };
@@ -241,7 +246,7 @@ static void ReleaseOwnedHandles(int owner, bool terminated) {
 static bool IsWebSocket(int id) {
     std::lock_guard lock(g_handlesMutex);
     const Http2Handle* handle = FindHandle(id, Http2Kind::Request);
-    return handle != nullptr && handle->webSocket;
+    return handle != nullptr && handle->webSocket != nullptr;
 }
 
 static int WebSocketScheme(const char* url) {
@@ -252,6 +257,20 @@ static int WebSocketScheme(const char* url) {
     if (const int result = sceHttpUriParse(&element, url, pool.data(), nullptr, pool.size()); result < 0) return result;
     if (strcasecmp_nid_postfix(element.scheme, "ws") == 0 || strcasecmp_nid_postfix(element.scheme, "wss") == 0) return 0;
     return ERROR_UNSUPPORTED_SCHEME;
+}
+
+static std::string WebSocketTarget(const std::string& url) {
+    const std::size_t scheme = url.find("://");
+    if (scheme != 2 && scheme != 3) NotImplemented_nid_no_patch("sceHttp2SendRequestAsync: WebSocket URL without an authority");
+    return (scheme == 2 ? "http" : "https") + url.substr(scheme);
+}
+
+static void ReportWebSocketError(const std::shared_ptr<Http2AsyncState>& state, const Http2WebSocket& webSocket, int request, int error) {
+    {
+        std::lock_guard lock(state->mutex);
+        if (state->deleted || state->retired) return;
+    }
+    webSocket.error(request, error, webSocket.argument);
 }
 
 static bool HasSettings(const Http2Handle& handle) {
@@ -303,15 +322,18 @@ static bool IsConnectionHeader(const std::string& name) {
     return true;
 }
 
-static std::shared_ptr<Http2::Request> Transport(int id, bool create, std::shared_ptr<Http2AsyncState>* async = nullptr, bool ignoresTotalTimeout = false) {
+static std::shared_ptr<Http2::Request> Transport(int id, bool create, std::shared_ptr<Http2AsyncState>* async = nullptr, bool ignoresTotalTimeout = false, std::shared_ptr<const Http2WebSocket>* webSocket = nullptr) {
     std::lock_guard lock(g_handlesMutex);
     auto* handle = FindHandle(id, Http2Kind::Request);
     if (!handle) return nullptr;
+    if (create && handle->webSocket && !webSocket) NotImplemented_nid_no_patch("sceHttp2SendRequest: WebSocket request");
     if (create && !handle->transport) {
-        handle->transport = Http2::CreateRequest_nid_no_patch(id, handle->version, handle->sslContext, handle->capacity, handle->settings, handle->method, handle->url, ignoresTotalTimeout);
+        const std::string target = handle->webSocket ? WebSocketTarget(handle->url) : handle->url;
+        handle->transport = Http2::CreateRequest_nid_no_patch(id, handle->version, handle->sslContext, handle->capacity, handle->settings, handle->method, target, ignoresTotalTimeout);
     }
     if (!handle->transport) NotImplemented_nid_no_patch("sceHttp2: request has not been sent");
     if (async) *async = handle->async;
+    if (webSocket) *webSocket = handle->webSocket;
     return handle->transport;
 }
 
@@ -532,10 +554,12 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
     if (kqueue_option && !Http2Guest::CopyIn(&async.emplace(), kqueue_option, sizeof(Http2AsyncOption)))
         return ERROR_INVALID_VALUE;
     std::shared_ptr<Http2AsyncState> state;
-    const auto request = Transport(req_id, true, &state, true);
+    if (size && IsWebSocket(req_id)) NotImplemented_nid_no_patch("sceHttp2SendRequestAsync: WebSocket request with a body");
+    std::shared_ptr<const Http2WebSocket> webSocket;
+    const auto request = Transport(req_id, true, &state, true, &webSocket);
     if (!request) return ERROR_INVALID_ID;
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::SubmissionResolved);
-    const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
+    const bool disconnected = !webSocket && std::getenv("APS5_NET_DISCONNECTED") != nullptr;
     std::vector<std::uint8_t> body;
     if (size && !disconnected) {
         body.resize(size);
@@ -563,11 +587,12 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
-        Libc::StartDetachedHostThread([request, state, operation, async, body = std::move(body), req_id]() mutable {
+        Libc::StartDetachedHostThread([request, state, operation, async, webSocket, body = std::move(body), req_id]() mutable {
             int result = 0;
             std::exception_ptr failure;
             try {
-                result = request->SendOwned(std::move(body));
+                result = webSocket ? request->OpenWebSocket() : request->SendOwned(std::move(body));
+                if (webSocket) ReportWebSocketError(state, *webSocket, req_id, result);
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -821,7 +846,6 @@ int APS5_VABI sceHttp2SetResolveRetry(int id, int32_t retry) {
 }
 
 int APS5_VABI sceHttp2WebSocketCreateRequest(std::int32_t templateId, const char* url, Http2WebSocketTextCallback textCallback, Http2WebSocketDataCallback dataCallback, Http2WebSocketCloseCallback closeCallback, Http2WebSocketErrorCallback errorCallback, void* receiveBuffer, std::size_t receiveBufferSize, void* userData, const void* option) {
-    (void)userData;
     if (textCallback == nullptr || dataCallback == nullptr || closeCallback == nullptr || errorCallback == nullptr || receiveBuffer == nullptr || receiveBufferSize == 0 || option != nullptr) return ERROR_INVALID_VALUE;
     static constexpr std::byte zeros[0x1000]{};
     for (std::size_t offset = 0; offset < receiveBufferSize;) {
@@ -840,7 +864,7 @@ int APS5_VABI sceHttp2WebSocketCreateRequest(std::int32_t templateId, const char
     handle.settings = parent->settings;
     handle.method = "GET";
     handle.url = url;
-    handle.webSocket = true;
+    handle.webSocket = std::make_shared<const Http2WebSocket>(Http2WebSocket{errorCallback, userData});
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
     AttachChild(templateId, id);
