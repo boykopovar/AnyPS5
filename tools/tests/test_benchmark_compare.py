@@ -644,6 +644,18 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(capture.read_bytes(), before[capture])
 
+    def test_benchmark_markdown_preserves_recorded_microseconds(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "1", [benchmark_interval([1000000])]),
+            ("B", "candidate", "1", [benchmark_interval([1000001])]))
+        text = benchmark_compare.benchmark_report(report)
+        self.assertIn("| A | baseline | 1 | included | 1 | 1 | 1000 | 1000 |", text)
+        self.assertIn("| B | candidate | 1 | included | 1 | 1 | 1000.001 | 1000.001 |", text)
+        summary = benchmark_compare.benchmark_report(report["runs"][1]["summary"])
+        self.assertIn("raw p50/p90/p99: 1000.001 / 1000.001 / 1000.001 ms", summary)
+        self.assertIn("Raw mean/max: 1000.001 / 1000.001 ms", summary)
+        self.assertIn("| 1920x1080 | 1 | 1000.001 |", summary)
+
     def test_comparison_markdown_retains_recorded_identity_and_attempts(self):
         runs = self.abba()[:2]
         identity = {"gpu": "FixtureGPU alpha", "driver": "Fixture driver 42", "os": "FixtureOS 27",

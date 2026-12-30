@@ -520,10 +520,15 @@ def benchmark_display(value):
     return "n/a" if value is None else f"{value:.6g}"
 
 
+def benchmark_duration_display(value):
+    return "n/a" if value is None else f"{value:.10g}"
+
+
 def benchmark_report(report):
     if report["format"] == "aps5-bench-summary/1":
         metadata, metrics = report["metadata"], report["metrics"]
         selection = report["selection"]
+        quantiles = " / ".join(benchmark_duration_display(metrics["frame_ms"][key]) for key in ("p50", "p90", "p99"))
         lines = ["# Native benchmark", "",
                  f"Capture: {cell(report['source']['path'])}; SHA-256 {report['source']['sha256']}.",
                  f"Commit: {cell(metadata['commit'])}; dirty: {cell(metadata['dirty'])}; "
@@ -535,15 +540,17 @@ def benchmark_report(report):
                  f"Selected retained intervals {selection['indices']}; wall span {selection['start_s']} to {selection['end_s']} s; "
                  f"{report['intervals_dropped']} older intervals dropped.",
                  f"Frames: {metrics['frames']}; wall FPS: {benchmark_display(metrics['fps'])}; "
-                 f"raw p50/p90/p99: {' / '.join(benchmark_display(metrics['frame_ms'][key]) for key in ('p50', 'p90', 'p99'))} ms.",
-                 f"Raw mean/max: {benchmark_display(metrics['mean_frame_ms'])} / {benchmark_display(metrics['frame_ms']['max'])} ms; "
+                 f"raw p50/p90/p99: {quantiles} ms.",
+                 f"Raw mean/max: {benchmark_duration_display(metrics['mean_frame_ms'])} / "
+                 f"{benchmark_duration_display(metrics['frame_ms']['max'])} ms; "
                  f"GPU busy per frame: {benchmark_display(metrics['gpu_busy_ms_per_frame'])} ms.",
                  "", "| Retained interval | Ordinal | Start (s) | End (s) | Presents | Frames | Resolution at close | FPS | p99 (ms) |",
                  "| ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: |"]
         for row in report["intervals"]:
             lines.append(f"| {row['index']} | {row['ordinal']} | {row['start_s']} | {row['end_s']} | "
                          f"{row['first_present']}–{row['last_present']} | {row['metrics']['frames']} | {cell(row['resolution'])} | "
-                         f"{benchmark_display(row['metrics']['fps'])} | {benchmark_display(row['metrics']['frame_ms']['p99'])} |")
+                         f"{benchmark_display(row['metrics']['fps'])} | "
+                         f"{benchmark_duration_display(row['metrics']['frame_ms']['p99'])} |")
     else:
         lines = ["# Native benchmark comparison", "",
                  f"Series SHA-256: {report['manifest']['sha256']}.",
@@ -557,7 +564,8 @@ def benchmark_report(report):
         for index, row in enumerate(report["runs"], 1):
             metrics = row["summary"]["metrics"] if row["summary"] else None
             values = ([str(metrics["frames"]), benchmark_display(metrics["fps"]),
-                       benchmark_display(metrics["frame_ms"]["p50"]), benchmark_display(metrics["frame_ms"]["p99"])]
+                       benchmark_duration_display(metrics["frame_ms"]["p50"]),
+                       benchmark_duration_display(metrics["frame_ms"]["p99"])]
                       if metrics else ["n/a"] * 4)
             lines.append(f"| {index} | {cell(row['id'])} | {row['arm']} | {cell(row['pair'])} | {row['status']} | "
                          f"{' | '.join(values)} | {cell(row.get('reason', ''))} |")
