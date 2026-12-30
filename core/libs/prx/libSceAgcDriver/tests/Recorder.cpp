@@ -17666,6 +17666,16 @@ void writeDuringPublish(std::uint64_t begin, std::uint64_t end) {
     AgcDriver::GuestMemory::CollectWritesUncached(begin, bytes);
 }
 
+const Context* publishCheckContext = nullptr;
+std::future<bool> publishCheck;
+bool publishCheckAnswered = false;
+
+void checkIndirectDuringPublish(std::uint64_t begin, std::uint64_t) {
+    SetPublishSelectedHook(nullptr);
+    publishCheck = std::async(std::launch::async, [begin] { return IndirectRecordsPending(*publishCheckContext, std::array{std::pair<std::uint64_t, std::uint64_t>{begin, begin + 4}}); });
+    publishCheckAnswered = publishCheck.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+}
+
 void idleWriteBackRaceTests(const Device& device, Recorder& recorder) {
     Require(AgcDriver::GuestMemory::WriteWatched(), "(v) kept-unit settle tests require host write watching");
     const auto& base = device.GetContext();
@@ -17753,10 +17763,11 @@ void idleWriteBackRaceTests(const Device& device, Recorder& recorder) {
         }
         Require(direct || HostImportFor(context, address, surfaceBytes) == nullptr, "(v) watched memory was imported although host imports are off for it");
         std::string failures;
-        for (const char* scenario : {"idle", "publish:idle", "publish:idle-race"}) {
+        for (const char* scenario : {"idle", "publish:idle", "publish:idle-race", "publish:indirect"}) {
             const bool publish = std::strncmp(scenario, "publish:", 8) == 0;
             const bool race = std::strcmp(scenario, "publish:idle-race") == 0;
-            if (race && !direct) continue;
+            const bool indirect = std::strcmp(scenario, "publish:indirect") == 0;
+            if ((race || indirect) && !direct) continue;
             std::memset(memory, 0x11, surfaceBytes);
             AgcDriver::GuestMemory::CollectWritesUncached(address, surfaceBytes);
             auto image = StorageTexture::Create(context, detiler, resource, 0);
@@ -17769,6 +17780,32 @@ void idleWriteBackRaceTests(const Device& device, Recorder& recorder) {
                 context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
                 image->MarkDirty();
+            }
+            if (indirect) {
+                StorageTexture::FlushPending(address, surfaceBytes, nullptr, "storage refresh", PublishScope::None);
+                recorder.Submit();
+                device.WaitQueue();
+                recorder.Sync();
+                Require(AnyShadowedOverlaps(address, surfaceBytes) && !StorageTexture::AnyPendingOverlaps(std::array{std::pair<std::uint64_t, std::uint64_t>{address, address + surfaceBytes}}), "(v) " + what + " " + scenario + ": the results are not held by unit shadows alone");
+                auto indirectContext = context;
+                indirectContext.recorder = &recorder;
+                publishCheckContext = &indirectContext;
+                const bool held = GpuMutex().HeldByThisThread();
+                if (!held) GpuMutex().lock();
+                SetPublishSelectedHook(checkIndirectDuringPublish);
+                const auto published = PublishShadow(address, surfaceBytes, PublishScope::Whole, PublishReason::Address);
+                SetPublishSelectedHook(nullptr);
+                GpuMutex().unlock();
+                const bool checked = publishCheck.valid();
+                const bool pending = checked && publishCheck.get();
+                if (held) GpuMutex().lock();
+                Require(published != 0 && checked, "(v) " + what + " " + scenario + ": the publish selected no unit");
+                Require(!publishCheckAnswered && pending, "(v) " + what + " " + scenario + ": indirect arguments a publish in progress writes were taken as settled");
+                recorder.Submit();
+                device.WaitQueue();
+                recorder.Sync();
+                std::cout << "(v) " << what << " " << scenario << ": ok\n";
+                continue;
             }
             std::memset(memory, 0x3c, 19 * unitBytes);
             if (publish) {

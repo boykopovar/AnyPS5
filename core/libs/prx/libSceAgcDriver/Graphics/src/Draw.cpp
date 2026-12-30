@@ -1797,7 +1797,7 @@ bool IndirectRecordsPending(const Context& context, std::span<const std::pair<st
     if (StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     const auto anyRange = [ranges](const auto& matches) { return std::ranges::any_of(ranges, [&](const auto& range) { return matches(range.first, static_cast<std::size_t>(range.second - range.first)); }); };
     const auto recordedStore = [&](std::uint64_t address, std::size_t bytes) { return context.recorder->QueuedStoreMayOverlap(address, bytes) || context.recorder->PendingLabelIn(address, bytes); };
-    const bool listed = LeaseWritesMayBePending() || CopiedWriterCount.load(std::memory_order_acquire) != 0 || (context.recorder != nullptr && anyRange(recordedStore));
+    const bool listed = AnyPublishInProgress() || LeaseWritesMayBePending() || CopiedWriterCount.load(std::memory_order_acquire) != 0 || (context.recorder != nullptr && anyRange(recordedStore));
     if (anyRange(Recorder::SnapshotWriteOverlaps)) return true;
     if (!listed) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
