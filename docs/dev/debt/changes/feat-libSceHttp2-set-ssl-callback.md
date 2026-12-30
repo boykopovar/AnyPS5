@@ -1,0 +1,5 @@
+# libSceHttp2
+
+## change [libSceHttp2 TLS settings]
+
+- [libSceHttp2 TLS settings](../../../core/libs/prx/libSceHttp2/Export.cpp) - minimum SSL versions outside 2 to 5 and flags outside `0x3d` throw. SSL callbacks use the verification adapter described below. Supported certificate-check bits follow SharpProspero and use libSceSsl's TLS 1.2 backend and CA context; native defaults and error translation are unverified. Settings on object kinds other than templates/requests throw, except for the request options below, context SSL flags and the context SSL callback; other native restrictions are unverified. Settings become immutable when transport is created. Zero timeout values and negative resolve retries throw; a failed lookup is retried up to the set count. Host HTTP allocations are not charged to the context pool, so `sceHttp2GetMemoryPoolStats` reports a live context's pool size with zero peak and current use. PPSA01494, PPSA30839 and PPSA31162 read them for logging without checking the result and stopped at startup while it threw.

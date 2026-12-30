@@ -1578,6 +1578,35 @@ void SslCallbacks(int trusted) {
         Require(nullSslCalls == 1, "SSL null user argument delivery");
     }
     {
+        Client client(trusted);
+        SslObservation observed;
+        observed.context = trusted;
+        Require(sceHttp2SetSslCallback(client.context, SslCallback, &observed) == 0, "context SSL callback");
+        {
+            Server server(Mode::Normal);
+            client.request = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
+            Require(client.request > 0, "earlier template SSL request");
+            observed.request = client.request;
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "earlier template SSL send");
+            Response(client, 200);
+            server.Join();
+            Require(observed.calls == 0, "context SSL callback does not reach an earlier template");
+        }
+        const int inherited = sceHttp2CreateTemplate(client.context, "loopback-agent", 3, 0);
+        Require(inherited > 0, "context SSL callback template");
+        Require(sceHttp2SslDisableOption(inherited, 0x4) == 0, "context SSL numeric loopback name policy");
+        {
+            Server server(Mode::Normal);
+            client.request = sceHttp2CreateRequestWithURL(inherited, "GET", server.Url().c_str(), 0);
+            Require(client.request > 0, "context SSL callback request");
+            observed.request = client.request;
+            Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "context SSL callback accepted handshake");
+            Response(client, 200);
+            server.Join();
+            Require(observed.calls == 1 && observed.errors == 0, "context SSL callback inherited by a new template");
+        }
+    }
+    {
         Server target(Mode::Normal);
         Server redirect(Mode::Redirect, target.Url(), 307);
         Client client(trusted, 1);

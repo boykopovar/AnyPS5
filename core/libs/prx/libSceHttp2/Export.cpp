@@ -637,14 +637,10 @@ int APS5_VABI sceHttp2SetSendTimeOut(int id, uint32_t usec) {
 }
 
 int APS5_VABI sceHttp2SetSslCallback(int id, HttpsCallback cb_func, void* user_arg) {
-    {
-        std::lock_guard lock(g_handlesMutex);
-        if (FindHandle(id, Http2Kind::CookieBox)) return ERROR_INVALID_ID;
-    }
     return Update(id, __func__, [&](auto& settings) {
         settings.sslCallback = cb_func;
         settings.sslArgument = user_arg;
-    });
+    }, true, true);
 }
 
 int APS5_VABI sceHttp2SetStripGZIPHeadersEnabled(int id, int enable) {

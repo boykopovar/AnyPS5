@@ -362,6 +362,7 @@ int main(int argc, char** argv) {
         Require(sceHttp2SetRedirectCallback(id, RejectRedirect, nullptr) == 0);
     }
     Require(sceHttp2SetSslCallback(-1, RejectSsl, nullptr) == InvalidId);
+    Require(sceHttp2SetSslCallback(context, RejectSsl, nullptr) == 0);
     for (const int id : {tmpl, request}) {
         Require(sceHttp2SetSslCallback(id, RejectSsl, &callbackCalls) == 0);
         Require(sceHttp2SetSslCallback(id, nullptr, &callbackCalls) == 0);
@@ -536,6 +537,7 @@ int main(int argc, char** argv) {
     Require(sceHttp2DeleteTemplate(sibling) == InvalidId);
     Require(sceHttp2SetMinSslVersion(context, 0) == InvalidId);
     Require(sceHttp2SslEnableOption(context, 0x3d) == InvalidId);
+    Require(sceHttp2SetSslCallback(context, RejectSsl, nullptr) == InvalidId);
     Require(sceHttp2DeleteCookieBox(box) == 0);
     Require(sceHttp2DeleteCookieBox(box) == InvalidId);
     Require(sceHttp2Term(context) == InvalidId);

@@ -178,7 +178,7 @@ int main() {
         Require(sceHttp2SetCookieRecvCallback(invalid, nullptr, nullptr) == InvalidId);
         Require(sceHttp2SetCookieSendCallback(invalid, nullptr, nullptr) == InvalidId);
         Require(sceHttp2SetRedirectCallback(invalid, nullptr, nullptr) == InvalidId);
-        if (invalid != context) Require(sceHttp2SetSslCallback(invalid, nullptr, nullptr) == InvalidId);
+        Require(sceHttp2SetSslCallback(invalid, nullptr, nullptr) == (invalid == context ? 0 : InvalidId));
         if (invalid != context) Require(sceHttp2AuthCacheFlush(invalid) == InvalidId);
         if (invalid != context && invalid != box) Require(sceHttp2SetRequestContentLength(invalid, 42) == InvalidId);
         Require(sceHttp2RedirectCacheFlush(invalid) == 0);
