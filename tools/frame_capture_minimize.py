@@ -1,5 +1,6 @@
 import argparse
 import errno
+import hashlib
 import io
 import json
 import math
@@ -214,6 +215,17 @@ class TrialLimitReached(Exception):
     pass
 
 
+def display_signature(path):
+    with path.open("rb") as stream:
+        header = stream.read(54)
+        if len(header) != 54 or header[:2] != b"BM" or int.from_bytes(header[2:6], "little") != os.fstat(stream.fileno()).st_size:
+            raise ValueError(f"invalid or incomplete replay bitmap: {path.name}")
+        digest = hashlib.sha256(header)
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+        return header[18:26], digest.digest()
+
+
 class Minimizer:
     CALL_KINDS = {
         "register-shader", "resolve-shader-abi", "resolve-graphics-abi",
@@ -229,6 +241,9 @@ class Minimizer:
         self.trials = 0
         self.filter = Path(args.filter).resolve()
         self.replay = Path(args.replay).resolve()
+        reference = getattr(args, "reference_replay", None)
+        self.reference_replay = Path(reference).resolve() if reference is not None else None
+        self.original_display_pair = None
         self.capture = Path(args.capture).resolve()
         self.output = Path(os.path.abspath(args.output))
         self.remove_output_on_error = False
@@ -341,6 +356,47 @@ class Minimizer:
         matched = returncode == self.args.expect_exit_code and self.pattern.search(stdout_text + "\n" + stderr_text) is not None
         return matched, f"exit={returncode}, predicate={'matched' if matched else 'not matched'}"
 
+    def check_replay(self, capture, workdir):
+        if self.reference_replay is None:
+            return self.replay_once(capture, workdir)
+
+        signatures = []
+        for arm, replay in (("baseline", self.reference_replay), ("candidate", self.replay)):
+            arm_dir = workdir / arm
+            arm_dir.mkdir()
+            frames = arm_dir / "frames"
+            command = [*self.command(replay), str(capture), "--strict", "--no-synthesize"]
+            command.extend(argument.replace("{trial_dir}", str(arm_dir)) for argument in self.args.replay_arg)
+            command.extend(("--frames", str(frames)))
+            try:
+                with (arm_dir / "replay.stdout").open("wb") as stdout, (arm_dir / "replay.stderr").open("wb") as stderr:
+                    status = run_replay(command, stdout, stderr, self.args.replay_timeout)
+            except ReplayCleanupError:
+                self.cleanup_failed = True
+                raise
+            except subprocess.TimeoutExpired:
+                return False, f"{arm} replay timed out after {self.args.replay_timeout:g}s"
+            if status != 0:
+                return False, f"{arm} replay exited with status {status}"
+            try:
+                signatures.append(display_signature(frames / f"replay-{self.args.match_display}.bmp"))
+            except FileNotFoundError:
+                return False, f"{arm} replay did not produce display {self.args.match_display}"
+            except ValueError as error:
+                return False, f"{arm} replay: {error}"
+
+        baseline, candidate = signatures
+        if baseline[0] != candidate[0]:
+            return False, f"display {self.args.match_display} has different dimensions"
+        if baseline == candidate:
+            return False, f"display {self.args.match_display} is identical"
+        pair = tuple(signatures)
+        if self.original_display_pair is None:
+            self.original_display_pair = pair
+        if pair != self.original_display_pair:
+            return False, f"display {self.args.match_display} differs from the original output pair"
+        return True, f"display {self.args.match_display} matches the original output pair"
+
     def predicate(self, calls, chunks):
         if self.trials >= self.args.max_trials:
             raise TrialLimitReached
@@ -356,7 +412,7 @@ class Minimizer:
             for run in range(self.args.confirm_runs):
                 workdir = root / f"replay-{run + 1}"
                 workdir.mkdir()
-                matched, detail = self.replay_once(capture, workdir)
+                matched, detail = self.check_replay(capture, workdir)
                 if not matched:
                     print(f"trial {self.trials}: rejected ({detail})", file=sys.stderr)
                     return False
@@ -444,14 +500,26 @@ def parse_args(argv=None):
     parser.add_argument("--replay", required=True, type=Path)
     parser.add_argument("--filter", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--match-regex", required=True, help="regular expression that identifies the failure in replay stdout or stderr")
-    parser.add_argument("--expect-exit-code", required=True, type=int)
+    predicate = parser.add_mutually_exclusive_group(required=True)
+    predicate.add_argument("--match-regex", help="regular expression that identifies the failure in replay stdout or stderr")
+    predicate.add_argument("--match-display", type=int, help="index of a display buffer whose baseline and candidate bitmaps must stay different")
+    parser.add_argument("--expect-exit-code", type=int)
+    parser.add_argument("--reference-replay", type=Path, help="baseline replay executable for --match-display")
     parser.add_argument("--confirm-runs", type=int, default=2)
     parser.add_argument("--max-trials", type=int, default=1000)
     parser.add_argument("--replay-timeout", type=float, default=600)
     parser.add_argument("--temp-dir", type=Path)
     parser.add_argument("--replay-arg", action="append", default=[], help="argument passed through to agc_frame_replay; {trial_dir} expands to a fresh per-run directory")
     args = parser.parse_args(argv)
+    if args.match_display is not None:
+        if args.match_display < 0 or args.reference_replay is None:
+            parser.error("--match-display requires a nonnegative display index and --reference-replay")
+        if args.expect_exit_code is not None:
+            parser.error("--expect-exit-code is only valid with --match-regex")
+        if "--frames" in args.replay_arg:
+            parser.error("--match-display manages the --frames output directory")
+    elif args.expect_exit_code is None or args.reference_replay is not None:
+        parser.error("--match-regex requires --expect-exit-code and cannot use --reference-replay")
     if args.confirm_runs < 2:
         parser.error("--confirm-runs must be at least 2")
     if args.max_trials < 1:
@@ -498,7 +566,7 @@ def main(argv=None):
         print(f"output already exists: {args.output}", file=sys.stderr)
         return 2
     try:
-        pattern = re.compile(args.match_regex)
+        pattern = re.compile(args.match_regex) if args.match_regex is not None else None
     except (re.error, RecursionError, OverflowError) as error:
         print(f"invalid --match-regex: {error}", file=sys.stderr)
         return 2
@@ -512,7 +580,7 @@ def main(argv=None):
         for run in range(args.confirm_runs):
             workdir = Path(tempfile.mkdtemp(prefix="aps5-frame-baseline-", dir=args.temp_dir))
             try:
-                matched, detail = minimizer.replay_once(minimizer.capture, workdir)
+                matched, detail = minimizer.check_replay(minimizer.capture, workdir)
             finally:
                 minimizer.cleanup(workdir, ignore_errors=True)
             if not matched:
@@ -527,7 +595,7 @@ def main(argv=None):
         for run in range(args.confirm_runs):
             workdir = Path(tempfile.mkdtemp(prefix="aps5-frame-final-", dir=args.temp_dir))
             try:
-                matched, detail = minimizer.replay_once(minimizer.output, workdir)
+                matched, detail = minimizer.check_replay(minimizer.output, workdir)
             finally:
                 minimizer.cleanup(workdir, ignore_errors=True)
             if not matched:
