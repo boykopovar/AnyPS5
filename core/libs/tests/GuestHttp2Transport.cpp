@@ -2673,19 +2673,19 @@ void AsyncReadSubmission(int ssl) {
         queue.ExpectNoEvent();
         phases.Release(AsyncPhase::WorkerEntered);
         queue.ExpectEvent();
-        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &queue.option, nullptr) == busy, "async read while its completion is unconsumed is busy");
-        queue.ExpectNoEvent();
+        std::array<char, 64> later{};
+        Require(sceHttp2ReadDataAsync(client.request, later.data(), later.size(), nullptr, nullptr) == 0, "async read while its completion is unconsumed is accepted");
         Http2AsyncResult result{};
         Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "in-flight async read completion");
         Require(result.req_id == client.request && result.event_type == 1 && result.result == 13, "in-flight async read result");
         Require(std::string(buffer.data(), 13) == "response body", "in-flight async read body");
-        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == 0, "async read after busy clears");
         Http2AsyncResult ended{};
         Require(sceHttp2WaitAsync(client.request, &ended, nullptr, nullptr) == 0, "ended async read completion");
         Require(ended.req_id == client.request && ended.event_type == 1 && ended.result == 0, "ended async read result");
+        Require(later == std::array<char, 64>{}, "ended async read leaves its buffer untouched");
         Http2AsyncResult extra{};
         std::uint32_t poll = 0;
-        Require(sceHttp2WaitAsync(client.request, &extra, &poll, nullptr) == static_cast<int>(0x817b1065), "busy submission queues no extra completion");
+        Require(sceHttp2WaitAsync(client.request, &extra, &poll, nullptr) == static_cast<int>(0x817b1065), "accepted submissions queue one completion each");
         Require(sceHttp2DeleteRequest(client.request) == 0, "delete async read submission request");
         server.Join();
     }
@@ -2701,11 +2701,15 @@ void AsyncReadSubmission(int ssl) {
         Require(buffer == std::array<char, 8>{}, "busy read leaves its buffer untouched");
         server.Release();
         queue.ExpectEvent();
-        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == busy, "async read while a send completion is unconsumed is busy");
+        Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), nullptr, nullptr) == 0, "async read while a send completion is unconsumed is accepted");
         Http2AsyncResult result{};
-        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "send completion after busy read");
-        Require(result.req_id == client.request && result.event_type == 0 && result.result == 0, "send completion after busy read result");
-        Require(sceHttp2DeleteRequest(client.request) == 0, "delete request after busy read");
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "send completion after accepted read");
+        Require(result.req_id == client.request && result.event_type == 0 && result.result == 0, "send completion after accepted read result");
+        Http2AsyncResult readResult{};
+        Require(sceHttp2WaitAsync(client.request, &readResult, nullptr, nullptr) == 0, "read completion after unconsumed send completion");
+        Require(readResult.req_id == client.request && readResult.event_type == 1 && readResult.result == 8, "read completion after unconsumed send completion result");
+        Require(std::string(buffer.data(), buffer.size()) == "response", "read completion after unconsumed send completion body");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete request after accepted read");
         server.Join();
     }
 }

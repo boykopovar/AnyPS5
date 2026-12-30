@@ -508,7 +508,7 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
-        if (state->InFlight() != 0 || !state->pending.empty()) return ERROR_BUSY;
+        if (state->InFlight() != 0) return ERROR_BUSY;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
         Libc::StartDetachedHostThread([request, state, operation, async, data, size, req_id] {
             ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerEntered);
