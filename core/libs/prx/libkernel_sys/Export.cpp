@@ -29,6 +29,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/FilesystemForwards.hpp"
 #include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -59,6 +60,19 @@
 #endif
 
 namespace {
+
+struct FilesystemLinkForwardsRegistration {
+    FilesystemLinkForwardsRegistration() {
+        static const FilesystemLinkForwards_nid_no_patch forwards{link_nid_postfix, symlink_nid_postfix, readlink_nid_postfix};
+        RegisterFilesystemLinkForwards_nid_no_patch(&forwards);
+    }
+    ~FilesystemLinkForwardsRegistration() { RegisterFilesystemLinkForwards_nid_no_patch(nullptr); }
+    FilesystemLinkForwardsRegistration(const FilesystemLinkForwardsRegistration&) = delete;
+    FilesystemLinkForwardsRegistration& operator=(const FilesystemLinkForwardsRegistration&) = delete;
+};
+
+const FilesystemLinkForwardsRegistration linkRegistration;
+
 #ifdef _WIN32
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 static void IgnoreInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
