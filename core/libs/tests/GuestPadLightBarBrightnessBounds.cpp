@@ -14,10 +14,10 @@ int main() {
     Require(scePadEnableExtensionPort(false) == PAD_OK);
 
     for (int handle : {-1, 0, PAD_REMOTE_HANDLE, 12345, 9999}) {
-        Require(scePadSetLightBarBaseBrightness(handle, 0) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetLightBarBaseBrightness(handle, 1) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetLightBarBaseBrightness(handle, 255) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadIsLightBarBaseBrightnessControllable(handle) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetLightBarBaseBrightness(handle, 0) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetLightBarBaseBrightness(handle, 1) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetLightBarBaseBrightness(handle, 255) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadIsLightBarBaseBrightnessControllable(handle) == PAD_ERROR_NOT_INITIALIZED);
     }
 
     Require(scePadInit_nid_postfix() == PAD_OK);

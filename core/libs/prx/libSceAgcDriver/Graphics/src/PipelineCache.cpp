@@ -550,7 +550,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         const auto memory = hostMemory();
         const auto reserve = saveReserveBytes(memory);
         if (AffordsSave(memory.available, held, reserve, 0)) return true;
-        if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
+        static const bool noForcedSave = [] {
+            const char* env = std::getenv("APS5_NO_FORCED_CACHE_SAVE");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }();
+        if (!noForcedSave && AffordsSave(memory.available, held, reserve, putOffInARow)) {
             std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(bytes) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(putOffInARow));
             return true;
         }
@@ -691,7 +695,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
 #endif
     if (!throughMapping) {
         file.resize(sizeof(FileHeader) + size);
-        if (!ShaderRecompiler::WriteFileAtomically(path, file)) {
+        if (!ShaderRecompiler::WriteFileAtomically(path, file, true)) {
             std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
             return;
         }

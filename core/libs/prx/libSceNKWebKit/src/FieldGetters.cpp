@@ -1,6 +1,19 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+
+#include "prx/libSceNKWebKit/src/InspectorCallStackAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstdint>
+#include <type_traits>
+
+namespace {
+
+bool IsBuiltAgainstWebKit616() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -88,7 +101,9 @@ void* APS5_VABI _ZNK9Inspector15ScriptCallFrame9sourceURLEv(const void* self) {
 }
 
 void* APS5_VABI _ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x10;
+    if (!IsBuiltAgainstWebKit616()) return const_cast<char*>(static_cast<const char*>(self)) + 0x10;
+    void* const* slot = *reinterpret_cast<void* const* const*>(static_cast<const char*>(self) + 0x18);
+    return slot ? *slot : nullptr;
 }
 
 void* APS5_VABI _ZNK9Inspector18InjectedScriptBase4nameEv(const void* self) {
@@ -363,7 +378,7 @@ std::uint64_t APS5_VABI _ZNK9Inspector15RemoteInspector6clientEv(const void* sel
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector18InjectedScriptBase12globalObjectEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x18);
+    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + (IsBuiltAgainstWebKit616() ? 0x10 : 0x18));
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector18InjectedScriptBase20inspectorEnvironmentEv(const void* self) {
@@ -432,6 +447,7 @@ std::uint32_t APS5_VABI _ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(const v
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore22DefaultFilterOperation15representedTypeEv(const void* self) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return *(static_cast<const std::uint8_t*>(self) + 0x0D);
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x10);
 }
 
@@ -484,15 +500,15 @@ std::uint32_t APS5_VABI _ZNK9Inspector15ScriptArguments13argumentCountEv(const v
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallFrame10lineNumberEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x1c);
+    return NKWebKit::InspectorAbi::WithScriptCallFrameLayout([self]<typename Frame>(std::type_identity<Frame>) { return static_cast<const Frame*>(self)->lineNumber; });
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallFrame12columnNumberEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x20);
+    return NKWebKit::InspectorAbi::WithScriptCallFrameLayout([self]<typename Frame>(std::type_identity<Frame>) { return static_cast<const Frame*>(self)->column; });
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallFrame8sourceIDEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x18);
+    return NKWebKit::InspectorAbi::WithScriptCallFrameLayout([self]<typename Frame>(std::type_identity<Frame>) { return static_cast<std::uint32_t>(static_cast<const Frame*>(self)->sourceID); });
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallStack4sizeEv(const void* self) {

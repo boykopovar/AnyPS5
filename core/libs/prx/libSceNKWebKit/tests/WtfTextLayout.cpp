@@ -600,29 +600,34 @@ template<typename Layout> void TestWriteJSON() {
     _ZN3WTF8JSONImpl9ArrayBase11pushIntegerEi(array.Get(), 7);
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     auto value = _ZN3WTF8JSONImpl5Value6createEi(-3);
-    const auto write = [](const Value* source, std::u16string_view expected) {
+    const auto write = [](const auto* source, auto writeJSON, std::u16string_view expected) {
         Object<Layout> builder;
         source->vptr->writeJSON(source, *builder.Builder());
         builder.CheckState();
         Check(builder.Text() == expected);
-        source->vptr->writeJSON(source, *builder.Builder());
+        writeJSON(source, builder.Builder());
         builder.CheckState();
         Check(builder.Text() == std::u16string(expected) + std::u16string(expected));
     };
-    write(array.Get(), u"[true,7]");
-    write(object.Get(), u"{}");
-    write(value.Get(), u"-3");
+    const auto throughVtable = [](const Value* source, StringBuilder* output) { source->vptr->writeJSON(source, *output); };
+    write(array.Get(), &_ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE, u"[true,7]");
+    write(object.Get(), throughVtable, u"{}");
+    write(value.Get(), &_ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE, u"-3");
 
     auto& vptr = array->elements.buffer[1].ptr->vptr;
-    const auto* const original = vptr;
-    auto recording = *original;
+    const auto original = vptr;
+    NKWebKit::JsonAbi::ValueVtable recording{};
     recording.writeJSON = &RecordOutput;
     vptr = &recording;
     Object<Layout> builder;
     array->vptr->writeJSON(array.Get(), *builder.Builder());
-    vptr = original;
     builder.CheckState();
     Check(nestedOutput == builder.Builder() && builder.Text() == u"[true,]");
+    nestedOutput = nullptr;
+    _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(array.Get(), builder.Builder());
+    vptr = original;
+    builder.CheckState();
+    Check(nestedOutput == builder.Builder() && builder.Text() == u"[true,][true,]");
 }
 
 template<typename Layout> void TestTextStream() {
