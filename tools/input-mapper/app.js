@@ -16,14 +16,14 @@ const scopedSources = sources => controllerScopes.flatMap(scope => sources.map(s
 const controllerButtonSources = scopedSources(sdlControllerButtons);
 const controllerAxisSources = scopedSources(sdlControllerAxes);
 const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
-const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
-const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
-const axisRemapValue = axis => axisRemaps.find(remap => remap.axis === axis)?.destination ?? '';
-const mappingSnapshot = () => JSON.stringify([
-    actions.flatMap(action => entries.filter(entry => entry.action === action)),
-    settingDefinitions.map(({name}) => settingValue(name)),
-    controllerButtonSources.map(controllerRemapValue),
-    controllerAxisSources.map(axisRemapValue)
+const settingValue = (name, values = settings) => values.find(setting => setting.name === name)?.value ?? '';
+const controllerRemapValue = (button, remaps = controllerRemaps) => remaps.find(remap => remap.button === button)?.destination ?? '';
+const axisRemapValue = (axis, remaps = axisRemaps) => remaps.find(remap => remap.axis === axis)?.destination ?? '';
+const mappingSnapshot = (source = {entries, settings, controllerRemaps, axisRemaps}) => JSON.stringify([
+    actions.flatMap(action => source.entries.filter(entry => entry.action === action)),
+    settingDefinitions.map(({name}) => settingValue(name, source.settings)),
+    controllerButtonSources.map(button => controllerRemapValue(button, source.controllerRemaps)),
+    controllerAxisSources.map(axis => axisRemapValue(axis, source.axisRemaps))
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -153,9 +153,10 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty(includeTitleId = true) {
-    return mappingSnapshot() !== savedConfiguration.mapping ||
-        (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
+function isDirty(replacement = {}) {
+    const {mapping, titleId} = snapshot();
+    return (mapping !== savedConfiguration.mapping && mapping !== replacement.mapping) ||
+        (titleId !== savedConfiguration.titleId && titleId !== replacement.titleId);
 }
 
 function readDraft() {
@@ -703,8 +704,8 @@ byId('file').addEventListener('change', async event => {
             return;
         }
         const titleId = inputTitleId(file.name);
-        const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
-        if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
+        const replacement = {mapping: mappingSnapshot(result), titleId: titleId ?? byId('profile-title-id').value};
+        if (!await confirmReplacement(isDirty(replacement)) || request !== replacementRequest) return;
         if (captureTarget) cancelCapture();
         importReport = result;
         saveRequest++;
@@ -714,7 +715,7 @@ byId('file').addEventListener('change', async event => {
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
         axisRemaps = result.axisRemaps;
-        savedConfiguration.mapping = mappingSnapshot();
+        savedConfiguration.mapping = replacement.mapping;
         if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
         renderInputSettings();

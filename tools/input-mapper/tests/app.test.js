@@ -560,6 +560,39 @@ test('importing the destination already entered applies without a discard prompt
     assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
 });
 
+for (const filename of ['anyps5-input.PPSA00002.ini', 'profile.ini']) {
+    test(`importing matching edits from ${filename} skips the discard prompt`, async t => {
+        const storage = draftStorage();
+        const app = await setup(t, 'import-match-' + filename, storage);
+        await app.importFile('anyps5-input.ini', 'Cross = KEY:J\nMouseSensitivity = 2\n');
+        changeValue(app.get('mappings').querySelectorAll('.binding select')[1], 'K');
+        changeValue(app.get('profile-title-id'), 'PPSA00002', 'input');
+        await app.importFile(filename, 'MouseSensitivity = 2\nCross = KEY:K\n');
+
+        assert.equal(app.dialogOpens(), 0);
+        assert.equal(app.get('preview').value, 'Cross = KEY:K\nMouseSensitivity = 2\n');
+        assert.equal(app.get('profile-title-id').value, 'PPSA00002');
+        const draft = JSON.parse(storage.getItem(draftKey));
+        if (filename === 'profile.ini') {
+            assert.equal(draft.mappingDirty, false);
+            assert.equal(draft.titleDirty, true);
+        } else assert.equal(draft, null);
+    });
+}
+
+test('a matching preview still prompts before an import drops a duplicate binding', async t => {
+    const app = await setup(t, 'import-duplicate-edit');
+    const original = 'Cross = KEY:J\n';
+    await app.importFile('anyps5-input.ini', original);
+    const mappings = app.get('mappings');
+    mappings.querySelector('[data-action="Cross"] .add-binding').click();
+    changeValue(mappings.querySelectorAll('.binding select').at(-1), 'J');
+    assert.equal(app.get('preview').value, original);
+    await app.importFile('matching.ini', original);
+    assert.equal(app.dialogOpens(), 1);
+    assert.equal(mappings.querySelectorAll('.binding').length, 2);
+});
+
 test('importing a custom filename preserves the dirty profile destination', async t => {
     const app = await setup(t, 'import-keeps-dirty-profile-destination');
     await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:F\n');
