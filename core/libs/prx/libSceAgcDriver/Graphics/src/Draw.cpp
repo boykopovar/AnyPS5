@@ -1641,6 +1641,26 @@ void CheckBufferAliases(const ShaderResources& resources, std::span<const Compil
     }
 }
 
+static void requireNoDepthAttachmentStores(const Context& context, const State& state, std::span<const CompiledShader> shaders, std::uint64_t indexAddress) {
+    if (!state.depth || state.depth->samples == 1u || state.depth->firstSlice != 0u || state.depth->lastSlice != 0u || !writesDepthTarget(state) || !ResidentDepthGuardOverlaps_nid_no_patch(state.depth->address, 1u)) return;
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) continue;
+        for (const auto& binding : shader.program->bindings) {
+            if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+            const auto& words = binding.guestDescriptor;
+            for (std::size_t element = 0; element < words.size() / 4u; ++element) {
+                if (element < binding.bufferWritten.size() && !binding.bufferWritten[element]) continue;
+                const auto* word = words.data() + element * 4u;
+                const ShaderRecompiler::ShaderBufferResource descriptor{{word[0], word[1], word[2], word[3]}};
+                auto size = ShaderResources::GuestBufferBytes(context, binding, element);
+                size = ShaderResources::SwizzledBytesUpTo(descriptor, size, state.color.MemoryAddress());
+                size = ShaderResources::SwizzledBytesUpTo(descriptor, size, indexAddress);
+                Require(descriptor.Base48() == 0u || !DepthTargetOverlaps(*state.depth, descriptor.Base48(), size), "a writable shader buffer overlaps a native depth attachment");
+            }
+        }
+    }
+}
+
 std::array<std::uint32_t, 4> MeshIndexBufferDescriptor(const Pm4::DrawParameters& draw) {
     constexpr std::uint32_t RawWord3 = 0x31016facu;
     if (!draw.indexed) return {0u, 0u, 0u, RawWord3};
@@ -5720,6 +5740,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (binding.multisampled) attachmentOwners.push_back(binding.multisampleOwner);
     }
     const DrawMultisampleAttachments attachments(attachmentOwners);
+    requireNoDepthAttachmentStores(context, state, shaders, draw.indexAddress);
     resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
     if (profile) resolvedDrawResources.fetch_add(1, std::memory_order_relaxed);
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
