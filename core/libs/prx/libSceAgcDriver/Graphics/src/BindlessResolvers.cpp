@@ -313,6 +313,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
+    if (const auto* source = texture->StorageSource()) resolution.storageImage = source->Image();
+    resolution.externalImage = texture->ViewsExternalImage();
     resolution.dcc = state->resource.dccAddress != 0u;
     const bool copied = texture->IsDepthCopy() || texture->RefreshedPerUse();
     resolution.perUse = copied || resolution.dcc;

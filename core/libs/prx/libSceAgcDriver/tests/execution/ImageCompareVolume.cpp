@@ -151,7 +151,7 @@ void FillInput(const Variant& variant, std::uint32_t seed) {
         auto* row = Input.data() + tid * InputWords;
         row[0] = random() & 0x3f3f3fu;
         const float reference = tid % 16u == 5u ? std::numeric_limits<float>::quiet_NaN() : tid % 2u == 0u ? Stored(variant.volume.format, random() % 5u) : unit() * 1.5f - 0.25f;
-        row[1] = std::bit_cast<std::uint32_t>(reference);
+        row[1] = std::bit_cast<std::uint32_t>(tid % 4u == 0u ? std::nextafter(reference, 0.0f) : reference);
         for (std::uint32_t axis = 0; axis < 3u; ++axis) {
             float coordinate = unit() * 2.6f - 0.8f;
             if (tid % 4u == 1u) coordinate = (static_cast<float>(static_cast<int>(random() % 1024u) - 256) + 0.5f) / (256.0f * static_cast<float>(extents[axis]));

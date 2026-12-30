@@ -1135,6 +1135,76 @@ void CheckSharedMapQueriesPerMapping() {
     Require(queries < Pages, ("a shared mapping queried the address space for every page: " + std::to_string(queries) + " queries for " + std::to_string(Pages) + " pages").c_str());
 }
 
+void CheckDirectMapsSkipKnownLayout() {
+    constexpr std::size_t Count = 64;
+    auto& mappings = Mappings::Get();
+    std::array<std::uint64_t, 2> queries{};
+    for (const bool shortcuts : {false, true}) {
+        mappings.UseShortcuts(shortcuts);
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Count * Bytes, nullptr);
+        auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, (3 * Count + 2) * Bytes));
+        Require(section && memory, "cannot allocate direct map test memory");
+        auto* first = memory + Bytes;
+        auto* second = first + (Count + 1) * Bytes;
+        for (std::size_t i = 0; i < Count; ++i) mappings.Map(first + i * Bytes, Bytes, section, i * Bytes, PAGE_READWRITE, true, true);
+        for (std::size_t i = 0; i < Count; i += 2) first[i * Bytes + 5 * Small + 3] = static_cast<unsigned char>(i + 1);
+        for (std::size_t i = 0; i < Count; ++i) mappings.Map(second + i * Bytes, Bytes, section, i * Bytes, PAGE_READWRITE, true, true);
+        const auto before = Mappings::MemoryQueries();
+        for (std::size_t i = Count; i-- > 0;) mappings.Map(second + (Count + i) * Bytes, Bytes, section, (Count - 1 - i) * Bytes, PAGE_READWRITE, true, true);
+        queries[shortcuts ? 1 : 0] = Mappings::MemoryQueries() - before;
+        for (std::size_t i = 0; i < Count; ++i) {
+            const auto* mirrored = second + (Count + Count - 1 - i) * Bytes;
+            const auto expected = i % 2 == 0 ? static_cast<unsigned char>(i + 1) : 0;
+            Require(first[i * Bytes + 5 * Small + 3] == expected && second[i * Bytes + 5 * Small + 3] == expected && mirrored[5 * Small + 3] == expected, "a block mapped at three addresses lost its bytes");
+            second[i * Bytes + 9 * Small] = static_cast<unsigned char>(i + 101);
+            Require(first[i * Bytes + 9 * Small] == static_cast<unsigned char>(i + 101) && mirrored[9 * Small] == static_cast<unsigned char>(i + 101), "a store to a block mapped at three addresses is not seen at all of them");
+        }
+        MEMORY_BASIC_INFORMATION info{};
+        for (auto* hole : {memory, first + Count * Bytes}) Require(VirtualQuery(hole, &info, sizeof(info)) == sizeof(info) && info.State == MEM_RESERVE && info.RegionSize == Bytes, "mapping beside a hole changed the hole");
+        mappings.Reset(first + Bytes, Bytes);
+        mappings.Map(first + Bytes, Bytes, section, 0, PAGE_READWRITE, true, true);
+        Require(first[Bytes + 5 * Small + 3] == 1, "a remapped block does not show the block it was remapped to");
+        mappings.Reset(first, (3 * Count + 1) * Bytes);
+        mappings.ForgetSection(section);
+        CloseHandle(section);
+        VirtualFree(first, 0, MEM_RELEASE);
+        VirtualFree(memory, 0, MEM_RELEASE);
+    }
+    mappings.UseShortcuts(true);
+    Require(queries[1] <= 2 * Count && queries[0] >= 4 * queries[1], ("mapping " + std::to_string(Count) + " blocks queried the address space " + std::to_string(queries[1]) + " times, " + std::to_string(queries[0]) + " without the shortcuts").c_str());
+}
+
+void CheckSharedResidentRunKeepsWrittenPages() {
+    constexpr std::size_t Run = 0x40000;
+    auto& mappings = Mappings::Get();
+    for (const bool collected : {false, true}) {
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Run, nullptr);
+        auto* first = static_cast<unsigned char*>(mappings.Reserve(nullptr, Run));
+        auto* second = static_cast<unsigned char*>(mappings.Reserve(nullptr, Run));
+        Require(section && first && second, "cannot allocate shared resident run test memory");
+        mappings.Map(first, Run, section, 0, PAGE_READWRITE, true, true);
+        first[3 * Small + 7] = 11;
+        first[Run - 1] = 12;
+        if (collected) {
+            std::array<void*, Run / Small> pages{};
+            std::size_t count = pages.size();
+            Require(mappings.Collect(reinterpret_cast<std::uintptr_t>(first), Run, pages.data(), &count, true, Collection::Armed), "collecting a resident run failed");
+            first[20 * Small] = 13;
+        }
+        mappings.Map(second, Run, section, 0, PAGE_READWRITE, true, true);
+        for (std::size_t at = 0; at < Run; ++at) {
+            const unsigned char expected = at == 3 * Small + 7 ? 11 : at == Run - 1 ? 12 : collected && at == 20 * Small ? 13 : 0;
+            if (first[at] != expected || second[at] != expected) throw std::runtime_error("a resident run lost bytes when it became shared, at " + std::to_string(at));
+        }
+        mappings.Reset(first, Run);
+        mappings.Reset(second, Run);
+        mappings.ForgetSection(section);
+        VirtualFree(first, 0, MEM_RELEASE);
+        VirtualFree(second, 0, MEM_RELEASE);
+        CloseHandle(section);
+    }
+}
+
 std::size_t MappedViews(const unsigned char* begin, std::size_t bytes) {
     std::set<void*> bases;
     for (auto cursor = begin; cursor < begin + bytes;) {
@@ -1861,6 +1931,8 @@ int main(int argc, char** argv) {
         CheckSplitRunReportsRacingStores();
         CheckForgottenSectionKeepsNoPages();
         CheckSharedMapQueriesPerMapping();
+        CheckDirectMapsSkipKnownLayout();
+        CheckSharedResidentRunKeepsWrittenPages();
         CheckSharedRunIsOneView();
         CheckReleasedPrivateAllocation();
         CheckPinnedResidentPageShared();
