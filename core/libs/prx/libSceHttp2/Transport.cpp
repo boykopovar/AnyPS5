@@ -1432,12 +1432,13 @@ int Request::OpenWebSocket() {
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
+        if (!state->supportedScheme) state->Raise(UnsupportedScheme, "sceHttp2: unsupported URL scheme");
         state->Check(state->Total());
         if (std::getenv("APS5_NET_DISCONNECTED")) state->Raise(NetworkError, "sceHttp2: network disconnected");
         state->Acquire();
         const CallbackLockGuard callbackGuard(state->callbackLock, lock);
         if (const int result = state->Connect(); result < 0) state->Raise(result, "sceHttp2: WebSocket connection failed");
-        Unknown("sceHttp2SendRequestAsync: WebSocket handshake is not implemented");
+        state->Raise(UnsupportedScheme, "sceHttp2: WebSocket handshake is not implemented");
     } catch (const RequestFailure& failure) {
         state->networkResult = failure.code;
         state->Close();

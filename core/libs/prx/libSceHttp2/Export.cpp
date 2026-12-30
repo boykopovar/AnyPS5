@@ -74,6 +74,7 @@ struct Http2AsyncState {
     std::size_t InFlight() const { return active.size(); }
     bool deleted = false;
     bool retired = false;
+    bool reporting = false;
 };
 
 struct Http2WebSocket {
@@ -227,18 +228,19 @@ static void DetachChild(int owner, int childId) {
     child->ownerIndex = ~std::size_t{0};
 }
 
-static void ReleaseOwnedHandles(int owner, bool terminated) {
+static void ReleaseOwnedHandles(int owner, bool terminated, std::vector<std::shared_ptr<Http2AsyncState>>& released) {
     auto* ownerHandle = FindAnyHandle(owner);
     if (!ownerHandle || ownerHandle->children.empty()) return;
     std::vector<int> children = std::move(ownerHandle->children);
     ownerHandle->children.clear();
     for (const int id : children) {
         if (FindAnyHandle(id) == nullptr) continue;
-        ReleaseOwnedHandles(id, terminated);
+        ReleaseOwnedHandles(id, terminated, released);
         auto* current = FindAnyHandle(id);
         if (current == nullptr) continue;
         RetireAsync(current->async, id);
         if (current->transport) current->transport->Stop(terminated);
+        if (current->webSocket) released.push_back(current->async);
         g_handles.erase(id);
     }
 }
@@ -261,16 +263,37 @@ static int WebSocketScheme(const char* url) {
 
 static std::string WebSocketTarget(const std::string& url) {
     const std::size_t scheme = url.find("://");
-    if (scheme != 2 && scheme != 3) NotImplemented_nid_no_patch("sceHttp2SendRequestAsync: WebSocket URL without an authority");
+    if (scheme != 2 && scheme != 3) return url;
     return (scheme == 2 ? "http" : "https") + url.substr(scheme);
 }
+
+static thread_local bool g_reportingWebSocketError = false;
 
 static void ReportWebSocketError(const std::shared_ptr<Http2AsyncState>& state, const Http2WebSocket& webSocket, int request, int error) {
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return;
+        state->reporting = true;
     }
+    struct Report {
+        Http2AsyncState& state;
+        explicit Report(Http2AsyncState& state) : state(state) { g_reportingWebSocketError = true; }
+        ~Report() {
+            g_reportingWebSocketError = false;
+            {
+                std::lock_guard lock(state.mutex);
+                state.reporting = false;
+            }
+            state.changed.notify_all();
+        }
+    } const report(*state);
     webSocket.error(request, error, webSocket.argument);
+}
+
+static void AwaitWebSocketReport(const std::shared_ptr<Http2AsyncState>& state) {
+    if (g_reportingWebSocketError) return;
+    std::unique_lock lock(state->mutex);
+    state->changed.wait(lock, [&] { return !state->reporting; });
 }
 
 static bool HasSettings(const Http2Handle& handle) {
@@ -326,9 +349,8 @@ static std::shared_ptr<Http2::Request> Transport(int id, bool create, std::share
     std::lock_guard lock(g_handlesMutex);
     auto* handle = FindHandle(id, Http2Kind::Request);
     if (!handle) return nullptr;
-    if (create && handle->webSocket && !webSocket) NotImplemented_nid_no_patch("sceHttp2SendRequest: WebSocket request");
     if (create && !handle->transport) {
-        const std::string target = handle->webSocket ? WebSocketTarget(handle->url) : handle->url;
+        const std::string target = webSocket && handle->webSocket ? WebSocketTarget(handle->url) : handle->url;
         handle->transport = Http2::CreateRequest_nid_no_patch(id, handle->version, handle->sslContext, handle->capacity, handle->settings, handle->method, target, ignoresTotalTimeout);
     }
     if (!handle->transport) NotImplemented_nid_no_patch("sceHttp2: request has not been sent");
@@ -438,17 +460,22 @@ int APS5_VABI sceHttp2DeleteRequest(int req_id) {
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::Deleting);
     AbortAsync(async, req_id);
     if (transport) transport->Stop(false);
+    AwaitWebSocketReport(async);
     return 0;
 }
 
 int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
-    std::lock_guard lock(g_handlesMutex);
-    const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
-    if (!tmpl) return ERROR_INVALID_ID;
-    const int owner = tmpl->owner;
-    ReleaseOwnedHandles(tmpl_id, false);
-    DetachChild(owner, tmpl_id);
-    g_handles.erase(tmpl_id);
+    std::vector<std::shared_ptr<Http2AsyncState>> released;
+    {
+        std::lock_guard lock(g_handlesMutex);
+        const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
+        if (!tmpl) return ERROR_INVALID_ID;
+        const int owner = tmpl->owner;
+        ReleaseOwnedHandles(tmpl_id, false, released);
+        DetachChild(owner, tmpl_id);
+        g_handles.erase(tmpl_id);
+    }
+    for (const auto& async : released) AwaitWebSocketReport(async);
     return 0;
 }
 
@@ -554,9 +581,8 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
     if (kqueue_option && !Http2Guest::CopyIn(&async.emplace(), kqueue_option, sizeof(Http2AsyncOption)))
         return ERROR_INVALID_VALUE;
     std::shared_ptr<Http2AsyncState> state;
-    if (size && IsWebSocket(req_id)) NotImplemented_nid_no_patch("sceHttp2SendRequestAsync: WebSocket request with a body");
     std::shared_ptr<const Http2WebSocket> webSocket;
-    const auto request = Transport(req_id, true, &state, true, &webSocket);
+    const auto request = Transport(req_id, true, &state, true, size ? nullptr : &webSocket);
     if (!request) return ERROR_INVALID_ID;
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::SubmissionResolved);
     const bool disconnected = !webSocket && std::getenv("APS5_NET_DISCONNECTED") != nullptr;
@@ -710,10 +736,14 @@ int APS5_VABI sceHttp2SetMinSslVersion(int id, uint32_t ssl_version) {
 }
 
 int APS5_VABI sceHttp2Term(int lib_http2_ctx_id) {
-    std::lock_guard lock(g_handlesMutex);
-    if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
-    ReleaseOwnedHandles(lib_http2_ctx_id, true);
-    g_handles.erase(lib_http2_ctx_id);
+    std::vector<std::shared_ptr<Http2AsyncState>> released;
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
+        ReleaseOwnedHandles(lib_http2_ctx_id, true, released);
+        g_handles.erase(lib_http2_ctx_id);
+    }
+    for (const auto& async : released) AwaitWebSocketReport(async);
     return 0;
 }
 
