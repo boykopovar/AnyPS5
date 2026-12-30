@@ -411,12 +411,14 @@
 #include <vector>
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include "mbedtls/bignum.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/platform_util.h"
 
 EcGroup::EcGroup(const NamedCurve& named) : curve(named) {
     mbedtls_ecp_group_init(&group);
@@ -489,12 +491,55 @@ EcPoint::~EcPoint() {
     mbedtls_ecp_point_free(&point);
 }
 
+EcPrivateKey::EcPrivateKey() : curve{0, MBEDTLS_ECP_DP_NONE, 0} {
+    mbedtls_mpi_init(&value);
+}
+
 EcPrivateKey::EcPrivateKey(const NamedCurve& named) : curve(named) {
     mbedtls_mpi_init(&value);
 }
 
+namespace {
+void ClearCachedPrivateKey(Bignum* value) {
+    if (value->d && value->dmax > 0) mbedtls_platform_zeroize(value->d, static_cast<std::size_t>(value->dmax) * sizeof(*value->d));
+    BN_free_nid_postfix(value);
+}
+
+void RefreshCachedPrivateKey(EcPrivateKey& privateKey, const char* function) {
+    static_assert(std::endian::native == std::endian::little);
+    static_assert(sizeof(mbedtls_mpi_uint) == sizeof(std::uint64_t));
+    privateKey.guestValueValid = false;
+    const mbedtls_mpi& source = privateKey.value;
+    const mbedtls_mpi_uint* limbs = source.MBEDTLS_PRIVATE(p);
+    std::size_t top = source.MBEDTLS_PRIVATE(n);
+    while (top > 0 && (limbs == nullptr || limbs[top - 1] == 0)) top--;
+    Bignum* target = privateKey.guestValue;
+    if (top > 0 && (!target->d || static_cast<std::size_t>(target->dmax) < top)) {
+        auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(top, sizeof(std::uint64_t)));
+        if (grown == nullptr) throw std::runtime_error(std::string(function) + ": cannot store the private key");
+        if (target->d) {
+            if (target->dmax > 0) mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+            free_nid_postfix(target->d);
+        }
+        target->d = grown;
+        target->dmax = static_cast<int>(top);
+    } else if (target->d && target->dmax > 0) {
+        mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+    }
+    target->top = 0;
+    target->neg = 0;
+    if (top > 0) {
+        for (std::size_t i = 0; i < top; i++) target->d[i] = static_cast<std::uint64_t>(limbs[i]);
+        target->top = static_cast<int>(top);
+        target->neg = source.MBEDTLS_PRIVATE(s) < 0 ? 1 : 0;
+    }
+    privateKey.guestValueValid = true;
+}
+}
+
 EcPrivateKey::~EcPrivateKey() {
     mbedtls_mpi_free(&value);
+    if (guestValue) ClearCachedPrivateKey(guestValue);
 }
 
 EcKey::~EcKey() {
@@ -758,9 +803,11 @@ constexpr int ReasonEcLibrary = 16;
 constexpr int ReasonMallocFailure = 65;
 constexpr int ReasonPassedNullParameter = 67;
 constexpr int EcBufferTooSmall = 100;
+constexpr int EcInvalidEncoding = 102;
 constexpr int EcInvalidForm = 104;
 constexpr int EcPointAtInfinity = 106;
 constexpr int EcPointIsNotOnCurve = 107;
+constexpr int EcInvalidCompressionBit = 109;
 constexpr int EcInvalidPrivateKey = 123;
 constexpr int EcUnknownGroup = 129;
 constexpr int EcdsaBadSignature = 100;
@@ -769,6 +816,11 @@ constexpr int EcdhNoPrivateValue = 100;
 constexpr int EcdhPointArithmeticFailure = 101;
 constexpr int EcdhKdfFailed = 102;
 constexpr int EcdhKeyTruncation = 104;
+
+int RejectPoint(int reason) {
+    LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, reason, __FILE__, __LINE__);
+    return 0;
+}
 
 void Check(int result, const char* function) {
     if (result != 0) throw std::runtime_error(std::string(function) + ": mbedtls error " + std::to_string(result));
@@ -1421,8 +1473,12 @@ EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radica
 
 extern "C" {
 
-EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
+EcGroup* LibreSslEcGroupNewByCurveName_nid_no_patch(int nid) {
     return NewGroup(nid).release();
+}
+
+EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
+    return LibreSslEcGroupNewByCurveName_nid_no_patch(nid);
 }
 
 void APS5_VABI EC_GROUP_free_nid_postfix(EcGroup* group) {
@@ -1477,24 +1533,25 @@ std::size_t APS5_VABI EC_POINT_point2oct_nid_postfix(const EcGroup* group, const
 int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* point, const unsigned char* buffer, std::size_t length, void*) {
     if (group == nullptr || point == nullptr) APS5_INVALID_ARG_EX;
     RequireSameCurve(*group, point->curve, "EC_POINT_oct2point: a point of another curve");
-    if (length == 0) return 0;
+    if (length == 0) return RejectPoint(EcBufferTooSmall);
     if (buffer == nullptr) APS5_INVALID_ARG_EX;
     const int yBit = buffer[0] & 1;
     const int form = buffer[0] & ~1;
-    if (form != 0 && form != PointConversionCompressed && form != PointConversionUncompressed && form != PointConversionHybrid) return 0;
-    if ((form == 0 || form == PointConversionUncompressed) && yBit) return 0;
+    if (form != 0 && form != PointConversionCompressed && form != PointConversionUncompressed && form != PointConversionHybrid) return RejectPoint(EcInvalidEncoding);
+    if ((form == 0 || form == PointConversionUncompressed) && yBit) return RejectPoint(EcInvalidEncoding);
     if (form == 0) {
-        if (length != 1) return 0;
+        if (length != 1) return RejectPoint(EcInvalidEncoding);
         Check(mbedtls_ecp_set_zero(&point->point), __func__);
         return 1;
     }
     const std::size_t fieldSize = FieldSize(*group);
-    if (length != (form == PointConversionCompressed ? 1 + fieldSize : 1 + 2 * fieldSize)) return 0;
+    if (length != (form == PointConversionCompressed ? 1 + fieldSize : 1 + 2 * fieldSize)) return RejectPoint(EcInvalidEncoding);
     const mbedtls_ecp_group& curve = group->group;
     Mpi coordinate;
     Check(mbedtls_mpi_read_binary(&coordinate.value, buffer + 1, fieldSize), __func__);
-    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return 0;
+    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return RejectPoint(EcInvalidEncoding);
     if (form == PointConversionCompressed) {
+        ERR_clear_error_nid_postfix();
         Point decoded;
         if (group->curve.serial == 0 && mbedtls_mpi_get_bit(&curve.P, 1) != 0) {
             Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, buffer, length), __func__);
@@ -1522,7 +1579,6 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
             Check(mbedtls_mpi_add_mpi(&rhs.value, &rhs.value, &curve.B), __func__);
             Check(mbedtls_mpi_mod_mpi(&rhs.value, &rhs.value, &curve.P), __func__);
             if (group->curve.serial != 0) {
-                ERR_clear_error_nid_postfix();
                 const EcRootResult root = EcModSqrt_nid_no_patch(y.value, rhs.value, curve.P);
                 if (root == EcRootResult::NotASquare) {
                     ERR_clear_error_nid_postfix();
@@ -1535,11 +1591,13 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
                     return 0;
                 }
             } else if (ModSqrt(&y.value, &rhs.value, &curve.P) != 1) {
-                return 0;
+                return RejectPoint(EcInvalidCompressedPoint);
             }
             if (mbedtls_mpi_get_bit(&y.value, 0) != yBit) {
+                Mpi p;
+                Check(mbedtls_mpi_copy(&p.value, &curve.P), __func__);
                 if (mbedtls_mpi_cmp_int(&y.value, 0) == 0) {
-                    return 0;
+                    return RejectPoint(Jacobi(coordinate, p) == 1 ? EcInvalidCompressionBit : EcInvalidCompressedPoint);
                 }
                 Check(mbedtls_mpi_sub_mpi(&y.value, &curve.P, &y.value), __func__);
             }
@@ -1549,17 +1607,17 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
             Check(mbedtls_mpi_write_binary(&y.value, decodedBytes.data() + 1 + fieldSize, fieldSize), __func__);
             Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, decodedBytes.data(), decodedBytes.size()), __func__);
         }
-        if (mbedtls_ecp_check_pubkey(&curve, &decoded.value) != 0) return 0;
+        if (mbedtls_ecp_check_pubkey(&curve, &decoded.value) != 0) return RejectPoint(EcInvalidCompressedPoint);
         Check(mbedtls_ecp_copy(&point->point, &decoded.value), __func__);
         return 1;
     }
     Check(mbedtls_mpi_read_binary(&coordinate.value, buffer + 1 + fieldSize, fieldSize), __func__);
-    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return 0;
-    if (form == PointConversionHybrid && yBit != (buffer[length - 1] & 1)) return 0;
+    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return RejectPoint(EcInvalidEncoding);
+    if (form == PointConversionHybrid && yBit != (buffer[length - 1] & 1)) return RejectPoint(EcInvalidEncoding);
     std::vector<unsigned char> uncompressed(buffer, buffer + length);
     uncompressed[0] = PointConversionUncompressed;
     Check(mbedtls_ecp_point_read_binary(&curve, &point->point, uncompressed.data(), uncompressed.size()), __func__);
-    return mbedtls_ecp_check_pubkey(&curve, &point->point) == 0 ? 1 : 0;
+    return mbedtls_ecp_check_pubkey(&curve, &point->point) == 0 ? 1 : RejectPoint(EcPointIsNotOnCurve);
 }
 
 int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, const Bignum* generatorScalar, const EcPoint* point, const Bignum* pointScalar, BignumContext*) {
@@ -1599,12 +1657,16 @@ EcKey* APS5_VABI EC_KEY_new_nid_postfix(void) {
     return new EcKey;
 }
 
-EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid) {
+EcKey* LibreSslEcKeyNewByCurveName_nid_no_patch(int nid) {
     std::unique_ptr<EcGroup> group = NewGroup(nid);
     if (!group) return nullptr;
     EcKey* key = new EcKey;
     key->group = group.release();
     return key;
+}
+
+EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid) {
+    return LibreSslEcKeyNewByCurveName_nid_no_patch(nid);
 }
 
 void APS5_VABI EC_KEY_free_nid_postfix(EcKey* key) {
@@ -1618,16 +1680,63 @@ const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key) {
     return key->group;
 }
 
+const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (key->privateKey == nullptr) return nullptr;
+    EcPrivateKey& privateKey = *key->privateKey;
+    const std::lock_guard lock(privateKey.mutex);
+    if (privateKey.guestValue == nullptr) {
+        Bignum* guestValue = BN_new_nid_postfix();
+        if (guestValue == nullptr) return nullptr;
+        privateKey.guestValue = guestValue;
+        try {
+            RefreshCachedPrivateKey(privateKey, __func__);
+        } catch (...) {
+            privateKey.guestValue = nullptr;
+            ClearCachedPrivateKey(guestValue);
+            throw;
+        }
+    } else if (!privateKey.guestValueValid) {
+        RefreshCachedPrivateKey(privateKey, __func__);
+    }
+    return privateKey.guestValue;
+}
+
+int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (privateKey == nullptr) {
+        delete key->privateKey;
+        key->privateKey = nullptr;
+        return 0;
+    }
+    static_assert(std::endian::native == std::endian::little);
+    std::unique_ptr<EcPrivateKey> replacement = key->group
+        ? std::make_unique<EcPrivateKey>(key->group->curve)
+        : std::make_unique<EcPrivateKey>();
+    const std::size_t size = privateKey->top > 0 ? static_cast<std::size_t>(privateKey->top) * sizeof(*privateKey->d) : 0;
+    if (size == 0) Check(mbedtls_mpi_lset(&replacement->value, 0), __func__);
+    else Check(mbedtls_mpi_read_binary_le(&replacement->value, reinterpret_cast<const unsigned char*>(privateKey->d), size), __func__);
+    if (privateKey->neg && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
+        replacement->value.MBEDTLS_PRIVATE(s) = -1;
+    delete key->privateKey;
+    key->privateKey = replacement.release();
+    return 1;
+}
+
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
     if (group) {
         if (key->publicKey) RequireSameCurve(*group, key->publicKey->curve, "EC_KEY_set_group: a curve other than the one of the key's public key");
-        if (key->privateKey) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
+        if (key->privateKey && key->privateKey->curve.nid != 0) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
     }
     EcGroup* copy = group ? new EcGroup(group->curve, group->group, group->cofactor) : nullptr;
     if (copy) copy->asn1Flag = group->asn1Flag;
     delete key->group;
     key->group = copy;
+    if (copy && key->privateKey && key->privateKey->curve.nid == 0) {
+        const std::lock_guard lock(key->privateKey->mutex);
+        key->privateKey->curve = copy->curve;
+    }
     return copy ? 1 : 0;
 }
 
@@ -1668,7 +1777,10 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     }
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
+    const std::lock_guard lock(key->privateKey->mutex);
+    key->privateKey->guestValueValid = false;
     Check(GroupGenerateKey(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
+    if (key->privateKey->guestValue != nullptr) RefreshCachedPrivateKey(*key->privateKey, __func__);
     return 1;
 }
 
@@ -1688,6 +1800,11 @@ int APS5_VABI EC_KEY_check_key_nid_postfix(const EcKey* key) {
         return 0;
     }
     if (key->privateKey) {
+        const std::lock_guard lock(key->privateKey->mutex);
+        if (mbedtls_mpi_cmp_int(&key->privateKey->value, 0) <= 0 || mbedtls_mpi_cmp_mpi(&key->privateKey->value, &group.group.N) >= 0) {
+            LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcInvalidPrivateKey, __FILE__, __LINE__);
+            return 0;
+        }
         Point product;
         Check(GroupMul(&group.group, &product.value, &key->privateKey->value, &group.group.G, HostRandom, nullptr), __func__);
         if (mbedtls_ecp_point_cmp(&product.value, &publicKey) != 0) {
@@ -1705,27 +1822,35 @@ int APS5_VABI ECDSA_size_nid_postfix(const EcKey* key) {
     return 1 + DerLengthSize(2 * integerSize) + 2 * integerSize;
 }
 
-int APS5_VABI ECDSA_sign_nid_postfix(int, const unsigned char* digest, int digestLength, unsigned char* signature, unsigned int* signatureLength, EcKey* key) {
-    if (key == nullptr || signatureLength == nullptr) APS5_INVALID_ARG_EX;
+bool EcdsaSignNumbers_nid_no_patch(const unsigned char* digest, int digestLength, EcKey* key, mbedtls_mpi* r, mbedtls_mpi* s,
+    const char* function) {
     if (!key->group || !key->privateKey) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdsa, 0xfff, ReasonPassedNullParameter, __FILE__, __LINE__);
-        const unsigned int empty = 0;
-        if (!GuestCopyOut_nid_no_patch(signatureLength, &empty, sizeof(empty))) throw std::invalid_argument(std::string(__func__) + ": unwritable signature length");
-        return 0;
+        return false;
     }
-    if (digestLength < 0 || (digest == nullptr && digestLength > 0)) APS5_INVALID_ARG_EX;
+    if (digestLength < 0 || (digest == nullptr && digestLength > 0)) throw std::invalid_argument(std::string(function) + ": invalid argument");
     std::vector<unsigned char> message;
     unsigned char chunk[4096];
     const auto address = reinterpret_cast<std::uintptr_t>(digest);
     for (std::size_t offset = 0, total = static_cast<std::size_t>(digestLength); offset < total;) {
         const std::size_t step = std::min(sizeof(chunk) - (address + offset) % sizeof(chunk), total - offset);
-        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address + offset), step)) throw std::invalid_argument(std::string(__func__) + ": unreadable digest");
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address + offset), step)) throw std::invalid_argument(std::string(function) + ": unreadable digest");
         message.insert(message.end(), chunk, chunk + step);
         offset += step;
     }
+    Check(GroupEcdsaSign(&key->group->group, r, s, &key->privateKey->value, message.data(), message.size(), HostRandom, nullptr), function);
+    return true;
+}
+
+int APS5_VABI ECDSA_sign_nid_postfix(int, const unsigned char* digest, int digestLength, unsigned char* signature, unsigned int* signatureLength, EcKey* key) {
+    if (key == nullptr || signatureLength == nullptr) APS5_INVALID_ARG_EX;
     Mpi r;
     Mpi s;
-    Check(GroupEcdsaSign(&key->group->group, &r.value, &s.value, &key->privateKey->value, message.data(), message.size(), HostRandom, nullptr), __func__);
+    if (!EcdsaSignNumbers_nid_no_patch(digest, digestLength, key, &r.value, &s.value, __func__)) {
+        const unsigned int empty = 0;
+        if (!GuestCopyOut_nid_no_patch(signatureLength, &empty, sizeof(empty))) throw std::invalid_argument(std::string(__func__) + ": unwritable signature length");
+        return 0;
+    }
     const std::vector<unsigned char> encoded = EncodeSignature(r.value, s.value);
     if (signature != nullptr && !GuestCopyOut_nid_no_patch(signature, encoded.data(), encoded.size())) throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
     const auto length = static_cast<unsigned int>(encoded.size());

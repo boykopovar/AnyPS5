@@ -147,8 +147,8 @@ void focusMuteKeepsUserState() {
     state.SetMuteOnFocusLoss(true);
     state.VolumeDown();
     state.ToggleMute();
-    state.FocusChanged(false);
-    state.FocusChanged(true);
+    require(!state.FocusChanged(false), "losing focus while manually muted reports no change");
+    require(!state.FocusChanged(true), "gaining focus while manually muted reports no change");
     require(state.Muted() && state.Volume() == 95, "a focus round trip leaves the user's mute and volume");
     state.ToggleMute();
     state.FocusChanged(false);

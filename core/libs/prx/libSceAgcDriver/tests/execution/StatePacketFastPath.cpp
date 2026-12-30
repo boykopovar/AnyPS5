@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -75,7 +76,7 @@ public:
         check((queue == 0 ? sceAgcDriverSubmitDcb(&packet) : sceAgcDriverSubmitAcb(queue, &packet)) == 0, "submit failed");
         AgcDriverWaitIdle_nid_postfix();
         const auto used = fastPackets() - before;
-        const auto want = killSwitch() ? 0u : expected;
+        const auto want = APS5_ENABLE_TIMING_LOG || killSwitch() ? 0u : expected;
         check(used == want, "the fast path took " + std::to_string(used) + " packets, expected " + std::to_string(want));
     }
 
@@ -109,6 +110,18 @@ void testStatePackets() {
     check(queue.indexBase == ((std::uint64_t{1} << 32u) | 0x2000u), "index base differs");
     check(queue.instanceCount == 7u, "instance count differs");
     check(queue.indexType == 2u, "the index type written by register 0x243 after INDEX_TYPE differs");
+}
+
+void testGcnConfigRegisters() {
+    struct GcnGuest {
+        GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } gcn;
+    Stream stream;
+    stream.State(0x68, 0x8102, {0xabab0102u, 0xcdcd0103u});
+    stream.Run(0);
+    const auto queue = DriverTestAccess::Queue(0);
+    check(queue.context.at(0x102) == 0xabab0102u && queue.context.at(0x103) == 0xcdcd0103u, "a PS4 SET_CONFIG_REG did not write the context registers");
 }
 
 void testSkippedOpcodes() {
@@ -192,6 +205,7 @@ void testRing() {
 int main() {
     try {
         testStatePackets();
+        testGcnConfigRegisters();
         testSkippedOpcodes();
         testPredicated();
         testRing();

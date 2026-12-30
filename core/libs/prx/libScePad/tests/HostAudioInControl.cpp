@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -125,6 +126,29 @@ static void TestAudioMuteTracksFocusIndependentlyFromHostVolume() {
 
     HostAudioInConfigure_nid_no_patch(nullptr);
     HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+}
+
+static void TestControllerMute() {
+    HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+    HostAudioInConfigure_nid_no_patch("1");
+    const std::uint64_t initial = HostAudioInMuteState_nid_no_patch();
+    Require((initial & 1u) == 0);
+
+    HostAudioInSetControllerMute_nid_no_patch(true);
+    const std::uint64_t muted = HostAudioInMuteState_nid_no_patch();
+    Require((muted & 1u) != 0 && (muted >> 1) == (initial >> 1) + 1);
+    HostAudioInSetControllerMute_nid_no_patch(true);
+    HostVolumeFocus_nid_no_patch(false, nullptr);
+    HostVolumeFocus_nid_no_patch(true, nullptr);
+    Require(HostAudioInMuteState_nid_no_patch() == muted);
+
+    HostVolumeFocus_nid_no_patch(false, nullptr);
+    HostAudioInSetControllerMute_nid_no_patch(false);
+    Require(HostAudioInMuteState_nid_no_patch() == muted);
+    HostVolumeFocus_nid_no_patch(true, nullptr);
+    const std::uint64_t unmuted = HostAudioInMuteState_nid_no_patch();
+    Require((unmuted & 1u) == 0 && (unmuted >> 1) == (muted >> 1) + 1);
+    HostAudioInConfigure_nid_no_patch(nullptr);
 }
 
 static void TestConfigureFromEnvironmentAtomicity() {
@@ -317,16 +341,42 @@ static void TestPadUnknownOarlr0ca9n8() {
     Require(libScePadUnknown_oARLr0ca9N8_nid_no_patch(specialHandle, &out) == PAD_ERROR_INVALID_HANDLE && out == 0xAA);
 }
 
+static void TestPadSetProcessPrivilegeBeforeInit() {
+    Require(scePadSetProcessPrivilege(0) == PAD_OK);
+    Require(scePadSetProcessPrivilege(1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(-1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::min()) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::max()) == PAD_OK);
+}
+
+static void TestPadSetProcessPrivilegeAfterInit() {
+    Require(scePadSetProcessPrivilege(0) == PAD_OK);
+    Require(scePadSetProcessPrivilege(1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(-1) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::min()) == PAD_OK);
+    Require(scePadSetProcessPrivilege(std::numeric_limits<int>::max()) == PAD_OK);
+
+    const int handle = scePadOpen_nid_postfix(0x10000001, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(handle > 0);
+    Require(scePadSetProcessPrivilege(2) == PAD_OK);
+    Require(scePadSetProcessPrivilege(0) == PAD_OK);
+    Require(scePadClose_nid_postfix(handle) == PAD_OK);
+    Require(scePadSetProcessPrivilege(-1) == PAD_OK);
+}
+
 int main() {
     TestFocusMuteState();
     TestCapturedSampleFilter();
     TestAudioMuteTracksFocusIndependentlyFromHostVolume();
+    TestControllerMute();
     TestConfigureFromEnvironmentAtomicity();
     TestCaptureMuteGenerations();
     TestDiscardQueuedAudioBelowThreshold();
     TestDiscardQueuedAudioInChunks();
     TestDiscardQueuedAudioContinuesAfterPartialRead();
     TestDiscardQueuedAudioStopsOnNoProgress();
+    TestPadSetProcessPrivilegeBeforeInit();
     TestPadUnknownOarlr0ca9n8();
+    TestPadSetProcessPrivilegeAfterInit();
     return 0;
 }

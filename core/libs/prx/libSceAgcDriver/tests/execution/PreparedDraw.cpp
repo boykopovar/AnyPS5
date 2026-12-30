@@ -1,15 +1,21 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -159,6 +165,42 @@ void PlansKeepTheirOwnContentKey(AgcDriver::VulkanDevice& device, Scene& scene) 
 
 alignas(256) std::array<std::byte, Extent * Extent * 4u> secondPixels{};
 alignas(256) std::array<std::byte, Extent * Extent * 4u> thirdPixels{};
+
+void LoadRenderOverride(AgcDriver::VulkanDevice& device, const char* settings) {
+    static std::uint32_t loads = 0;
+    const auto root = std::filesystem::temp_directory_path() / ("anyps5-prepared-draw-override-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "hotreload");
+    const auto file = root / "hotreload" / "render_state.txt";
+    {
+        std::ofstream out(file, std::ios::trunc);
+        Require(static_cast<bool>(out), "prepared draw: cannot write the render override file " + file.string());
+        out << settings;
+    }
+    std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now() + std::chrono::seconds(++loads));
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    const bool loaded = AgcDriver::Graphics::PollRenderOverride();
+    std::filesystem::current_path(previous);
+    std::filesystem::remove_all(root);
+    Require(loaded, std::string("prepared draw: the render override was not loaded: ") + settings);
+    const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    device.DropGraphicsPipelines();
+}
+
+void PlansMadeUnderAnotherRenderOverrideArePlannedAgain(AgcDriver::VulkanDevice& device, Scene& scene) {
+    static_cast<void>(AgcDriver::Graphics::TakePreparedDrawCounts());
+    auto prepared = device.PrepareDraw(scene.state, scene.draw, scene.shaders, true);
+    Require(prepared != nullptr, "prepared draw: a draw prepared before a render override change was not prepared");
+    LoadRenderOverride(device, "disable_cull=1\n");
+    scene.Draw(prepared.get(), scene.draw, true, "a draw prepared before the render override changed");
+    auto counts = AgcDriver::Graphics::TakePreparedDrawCounts();
+    Require(counts.planned == 1 && counts.used == 0 && counts.inlinePlans == 1, "prepared draw: the committer took a plan made under another render override (" + Counts(counts) + ")");
+    prepared = device.PrepareDraw(scene.state, scene.draw, scene.shaders, true);
+    scene.Draw(prepared.get(), scene.draw, true, "a draw prepared under the current render override");
+    counts = AgcDriver::Graphics::TakePreparedDrawCounts();
+    Require(counts.planned == 1 && counts.used == 1 && counts.inlinePlans == 0, "prepared draw: the committer did not take a plan made under the current render override (" + Counts(counts) + ")");
+    LoadRenderOverride(device, "disable_cull=0\n");
+}
 
 void PlansPreparedOnAnotherThreadAreCommittedAfterItEnds(AgcDriver::VulkanDevice& device, Scene& scene) {
     struct Target {
@@ -324,6 +366,7 @@ void Run(AgcDriver::VulkanDevice& device) {
 
     LateContentKeysEqualEarlyOnesAndTellDrawsApart(device, scene);
     PlansPreparedOnAnotherThreadAreCommittedAfterItEnds(device, scene);
+    PlansMadeUnderAnotherRenderOverrideArePlannedAgain(device, scene);
 
     auto modified = scene.draw;
     modified.flags = 1u;
@@ -345,6 +388,11 @@ void Run(AgcDriver::VulkanDevice& device) {
 
 int main() {
     try {
+#ifdef _WIN32
+        _putenv_s("APS5_HOT_RELOAD", "1");
+#else
+        setenv("APS5_HOT_RELOAD", "1", 1);
+#endif
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Run(*device);

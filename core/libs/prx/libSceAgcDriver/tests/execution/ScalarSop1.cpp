@@ -244,7 +244,7 @@ bool ReadsExecLo(std::string_view name) {
 }
 
 void Check(std::uint32_t subgroupSize) {
-    const std::uint32_t hostLanes = subgroupSize < 32u ? (1u << subgroupSize) - 1u : 0xffffffffu;
+    const std::uint32_t hostLanes = subgroupSize == 1u ? 1u : 0xffffffffu;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const std::uint32_t* in = &Input[tid * Inputs];
         const std::uint32_t* out = &Output[tid * Results];

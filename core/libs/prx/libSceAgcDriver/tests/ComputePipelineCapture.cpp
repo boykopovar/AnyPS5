@@ -1,9 +1,12 @@
 #include "../tools/ComputePipelineFixture.hpp"
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -42,8 +45,16 @@ void RejectWithMessage(TAction action, const char* expected) {
 class Directory {
 public:
     Directory() {
-        path = std::filesystem::temp_directory_path() / ("anyps5-compute-capture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        Require(std::filesystem::create_directory(path), "could not create test directory");
+        static std::atomic<std::uint64_t> next{0};
+        const auto base = std::filesystem::temp_directory_path();
+        for (;;) {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto suffix = std::to_string(stamp) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+            path = base / ("anyps5-compute-capture-" + suffix);
+            std::error_code error;
+            if (std::filesystem::create_directory(path, error)) return;
+            Require(!error || error == std::errc::file_exists, "could not create test directory");
+        }
     }
     ~Directory() {
         std::error_code error;

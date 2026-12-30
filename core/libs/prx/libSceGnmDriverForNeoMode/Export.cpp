@@ -106,12 +106,18 @@ constexpr int ComputeQueueUnavailable = static_cast<int>(0x80D170FFu);
 constexpr std::uint32_t FlipCommandWords = 0x100;
 constexpr std::uint32_t MaxCommandBufferBytes = 0x3ffffd;
 
-bool ValidSubmit(std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
+bool ValidSubmit(const char* func, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
     if (count == 0) return true;
     if (!dcbAddresses || !dcbSizes || (ccbSizes && !ccbAddresses)) return false;
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (dcbSizes[i] == 0 || dcbSizes[i] >= MaxCommandBufferBytes) return false;
-        if (ccbSizes && ccbSizes[i] >= MaxCommandBufferBytes) return false;
+        std::uint32_t dcbSize = 0;
+        if (!GuestCopyIn_nid_no_patch(&dcbSize, dcbSizes + i, sizeof(dcbSize))) GuestFault_nid_no_patch(func);
+        if (dcbSize == 0 || dcbSize >= MaxCommandBufferBytes) return false;
+        if (ccbSizes) {
+            std::uint32_t ccbSize = 0;
+            if (!GuestCopyIn_nid_no_patch(&ccbSize, ccbSizes + i, sizeof(ccbSize))) GuestFault_nid_no_patch(func);
+            if (ccbSize >= MaxCommandBufferBytes) return false;
+        }
     }
     return true;
 }
@@ -148,17 +154,6 @@ bool IndexedIndirectStage(std::uint32_t stage) {
 
 constexpr std::uint32_t OpSetUconfigReg = 0x79;
 constexpr std::uint32_t IaMultiVgtParam = 0x40000258u;
-
-std::uint32_t* UpdatePsRegisters(std::uint32_t* cmdbuf, const std::uint32_t* regs) {
-    auto* at = EmitPacket(cmdbuf, OpSetShReg, {8, regs[0], 0});
-    at = EmitPacket(at, OpSetShReg, {10, regs[2], regs[3]});
-    at = EmitPacket(at, OpNop, {0xc01e01c4u, regs[4], regs[5]});
-    at = EmitPacket(at, OpNop, {0xc01e01b3u, regs[6], regs[7]});
-    at = EmitPacket(at, OpNop, {0xc01e01b6u, regs[8]});
-    at = EmitPacket(at, OpNop, {0xc01e01b8u, regs[9]});
-    at = EmitPacket(at, OpNop, {0xc01e0203u, regs[10]});
-    return EmitPacket(at, OpNop, {0xc01e008fu, regs[11]});
-}
 
 } // namespace
 
@@ -734,11 +729,11 @@ int APS5_VABI sceGnmSetWaveLimitMultipliers(std::uint32_t, const std::uint8_t*) 
 }
 
 int APS5_VABI sceGnmSubmitAndFlipCommandBuffersForWorkload(std::uint64_t, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t) {
-    return ValidSubmit(count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
+    return ValidSubmit(__func__, count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
 }
 
 int APS5_VABI sceGnmSubmitCommandBuffersForWorkload(std::uint64_t, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
-    return ValidSubmit(count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
+    return ValidSubmit(__func__, count, dcbAddresses, dcbSizes, ccbAddresses, ccbSizes) ? GpuUnavailable : SubmitInvalid;
 }
 
 int APS5_VABI sceGnmUnregisterAllResourcesForOwner(void) {

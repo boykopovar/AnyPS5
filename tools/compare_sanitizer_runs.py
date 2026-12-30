@@ -1,6 +1,8 @@
 import argparse
+import errno
 import html
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -104,7 +106,10 @@ def markdown(comparison):
             continue
         lines += [f"#### {label}", "", "| Test | Before | After | Details |", "| - | - | - | - |"]
         for test in comparison[key]:
-            details = test["known_reason"] if test["known_reason"] is not None else test["report"] or ""
+            if key in ("new_unexpected", "persistent_unexpected") and test["known_reason"] is not None:
+                details = f"Not run: {test['report']}" if test["report"] else "Not run"
+            else:
+                details = test["known_reason"] or test["report"] or ""
             lines.append("| " + " | ".join(cell(value) for value in (test["name"], test["before"] or "absent",
                                                                    test["after"] or "absent", details)) + " |")
         lines += [""]
@@ -125,7 +130,20 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError) as error:
         print(f"compare_sanitizer_runs: {error}", file=sys.stderr)
         return 2
-    sys.stdout.write(json.dumps(comparison, ensure_ascii=False, allow_nan=False, indent=2) + "\n" if args.json else markdown(comparison))
+    output = json.dumps(comparison, ensure_ascii=False, allow_nan=False, indent=2) + "\n" if args.json else markdown(comparison)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 1 if comparison["new_unexpected_failure"] else 0
 
 

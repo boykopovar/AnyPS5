@@ -99,7 +99,7 @@ void CheckDifferential(const char* locale, const char* keyword, const char* disp
 }
 
 void CheckExpected(const char* locale, const char* keyword, const char* displayLocale,
-                   const std::u16string& expected) {
+                   const std::u16string& expected, UErrorCode written = U_USING_DEFAULT_WARNING) {
     std::int32_t status = U_ZERO_ERROR;
     const std::int32_t preflight = uloc_getDisplayKeywordValue_nid_postfix(
         locale, keyword, displayLocale, nullptr, 0, &status);
@@ -111,7 +111,7 @@ void CheckExpected(const char* locale, const char* keyword, const char* displayL
     const std::int32_t length = uloc_getDisplayKeywordValue_nid_postfix(
         locale, keyword, displayLocale, dest.data() + 1, static_cast<std::int32_t>(expected.size()) + 1, &status);
     Require(length == static_cast<std::int32_t>(expected.size()));
-    Require(status == U_USING_DEFAULT_WARNING);
+    Require(status == written);
     Require(dest[0] == Sentinel);
     Require(std::equal(expected.begin(), expected.end(), dest.begin() + 1));
     Require(dest[expected.size() + 1] == u'\0');
@@ -159,9 +159,10 @@ void DifferentialMatrix() {
 void ExpectedValuesAndEdgeCases() {
     CheckExpected("fr_FR@calendar=gregorian", "calendar", "en_US", u"gregorian");
     CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "collation", "en_US", u"PHONEBOOK");
-    CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "currency", "en_US", u"EUR");
-    CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "CURRENCY", nullptr, u"EUR");
-    CheckExpected("de-DE-u-co-phonebk", "co", "en_US", u"phonebk");
+    CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "currency", "en_US", u"Euro", U_USING_FALLBACK_WARNING);
+    CheckExpected("de_DE@collation=PHONEBOOK;currency=EUR", "CURRENCY", nullptr, u"Euro", U_USING_FALLBACK_WARNING);
+    CheckExpected("de-DE-u-co-phonebk", "co", "en_US", u"");
+    CheckExpected("de-DE-u-co-phonebk", "collation", "en_US", u"phonebook");
     CheckExpected("de_DE@collation=phonebook", "collation", "en_US", u"phonebook");
     CheckExpected("en_US", "calendar", "en_US", u"");
 
@@ -186,7 +187,7 @@ void ExpectedValuesAndEdgeCases() {
     std::fill_n(currencyOverflow, 6, Sentinel);
     const std::int32_t currLen = uloc_getDisplayKeywordValue_nid_postfix(
         "en_US@currency=EUR", "currency", "en_US", currencyOverflow + 1, 2, &status);
-    Require(currLen == 3);
+    Require(currLen == 4);
     Require(status == U_BUFFER_OVERFLOW_ERROR);
     for (const char16_t unit : currencyOverflow) Require(unit == Sentinel);
 
@@ -291,9 +292,19 @@ void GuestMemorySafety() {
     Require(errno == 49);
 }
 
+void UseSameDefaultLocale() {
+    std::int32_t guestStatus = U_ZERO_ERROR;
+    uloc_setDefault_nid_postfix("en_US", &guestStatus);
+    Require(guestStatus == U_ZERO_ERROR);
+    UErrorCode hostStatus = U_ZERO_ERROR;
+    uloc_setDefault("en_US", &hostStatus);
+    Require(hostStatus == U_ZERO_ERROR);
+}
+
 } // namespace
 
 int main() {
+    UseSameDefaultLocale();
     DifferentialMatrix();
     ExpectedValuesAndEdgeCases();
     GuestMemorySafety();

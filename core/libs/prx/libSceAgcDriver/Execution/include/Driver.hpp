@@ -16,6 +16,8 @@ namespace AgcDriver {
 
 void Submit(const Packet* packet, std::uint32_t queue);
 
+class IPacketObserver;
+
 struct AwaitedWait {
     std::uint64_t address = 0;
     std::uint64_t reference = 0;
@@ -50,6 +52,38 @@ struct DrawProfileTotals {
     std::array<double, MaxPhases> phaseMicroseconds{};
 };
 
+struct UnsettledQueue {
+    std::uint32_t queue = 0;
+    bool executing = false;
+    std::uint64_t dword = 0;
+    std::uint32_t opcode = 0;
+    std::array<char, 32> packet{};
+    std::uint64_t pending = 0;
+};
+
+struct PipelineBuildInFlight {
+    std::uint64_t program = 0;
+    std::uint64_t words = 0;
+    std::uint64_t milliseconds = 0;
+    bool ahead = false;
+};
+
+struct UnsettledState {
+    static constexpr std::size_t MaxQueues = 16;
+    static constexpr std::size_t MaxBuilds = 8;
+    std::array<UnsettledQueue, MaxQueues> running{};
+    std::size_t runningCount = 0;
+    std::array<PipelineBuildInFlight, MaxBuilds> builds{};
+    std::size_t buildCount = 0;
+    std::uint64_t uncommittedQueue0 = 0;
+    std::uint32_t runningWorkers = 0;
+    std::uint32_t orderHolders = 0;
+    bool drawPipelineBusy = false;
+    bool drawFinisherBusy = false;
+    bool queuedLabelsPending = false;
+    bool completionsPending = false;
+};
+
 }
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes);
@@ -63,6 +97,8 @@ extern "C" void AgcDriverGuestMemoryTransaction_nid_no_patch(void (*body)(void* 
 extern "C" void AgcDriverSetGuestMemoryTransactionHookForTest_nid_no_patch(void (*hook)());
 extern "C" void AgcDriverWaitIdle_nid_postfix();
 extern "C" void AgcDriverResetReplayQueueState_nid_no_patch();
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure);
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure);
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords);
 extern "C" void AgcDriverUseGcnShaders_nid_postfix();
@@ -72,21 +108,26 @@ extern "C" void AgcDriverUnlockVulkanLoader_nid_postfix();
 extern "C" void AgcDriverShutdown_nid_postfix();
 extern "C" void AgcDriverRequestScreenshot_nid_postfix();
 extern "C" void AgcDriverTracePresent_nid_postfix(std::uint32_t width, std::uint32_t height);
+extern "C" void AgcDriverWaitForVideoOutReopen_nid_no_patch(std::uint32_t handle, std::uint64_t address, std::size_t bytes);
 extern "C" void AgcDriverSuspendPoint_nid_postfix();
+extern "C" void AgcDriverWaitGnmSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSerialProgress_nid_postfix(std::uint64_t* accepted, std::uint64_t* completed);
 extern "C" bool AgcDriverHoldSettled_nid_postfix(std::int64_t milliseconds);
 extern "C" void AgcDriverReleaseSettled_nid_postfix();
 extern "C" bool AgcDriverSettledHeld_nid_postfix();
 extern "C" bool AgcDriverSettled_nid_postfix();
+extern "C" void AgcDriverUnsettledState_nid_postfix(AgcDriver::UnsettledState* state);
 extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait* waits, std::size_t capacity);
 extern "C" void AgcDriverTrackRewindTails_nid_postfix();
 extern "C" bool AgcDriverRewindTailsUnread_nid_postfix();
 extern "C" void AgcDriverCheckFailure_nid_postfix();
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix();
+extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* building, std::uint64_t* built, std::uint64_t* replayDone, std::uint64_t* replayTotal);
 extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix();
+extern "C" void AgcDriverProfileLine_nid_postfix(const char* line);
 extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTotals* totals);
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)());
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader);

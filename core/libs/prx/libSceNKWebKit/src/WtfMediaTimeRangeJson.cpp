@@ -96,9 +96,15 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMediaTimeRangeExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -111,6 +117,24 @@ using WTF::MediaTime;
 
 bool HasFlag(const MediaTime& time, unsigned flag) {
     return time.m_timeFlags & flag;
+}
+
+void CopyGuestBytes(void* destination, const void* source, std::size_t size, const char* message) {
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    const bool readable = GuestReadable_nid_no_patch(source, size) && GuestCopyIn_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    if (!readable) throw std::invalid_argument(message);
+}
+
+MediaTime ReadTime(const std::uint8_t* bytes) {
+    std::int64_t value = 0;
+    std::uint32_t scale = 0;
+    std::uint8_t flags = 0;
+    std::memcpy(&value, bytes, sizeof(value));
+    std::memcpy(&scale, bytes + offsetof(MediaTime, m_timeScale), sizeof(scale));
+    std::memcpy(&flags, bytes + offsetof(MediaTime, m_timeFlags), sizeof(flags));
+    return MediaTime(value, scale, flags);
 }
 
 std::string JSONNumber(double value) {
@@ -149,7 +173,16 @@ extern "C" {
 
 String APS5_VABI _ZNK3WTF14MediaTimeRange12toJSONStringEv(const MediaTimeRange* self) {
     if (!self) throw std::invalid_argument("null WTF::MediaTimeRange");
-    return Make("{\"start\":" + JSONObject(self->start) + ",\"end\":" + JSONObject(self->end) + "}");
+    std::uint8_t bytes[sizeof(MediaTimeRange)]{};
+    CopyGuestBytes(bytes, self, sizeof(bytes), "WTF::MediaTimeRange::toJSONString: unreadable MediaTimeRange");
+    return Make("{\"start\":" + JSONObject(ReadTime(bytes)) + ",\"end\":" + JSONObject(ReadTime(bytes + sizeof(MediaTime))) + "}");
+}
+
+String APS5_VABI _ZNK3WTF9MediaTime12toJSONStringEv(const MediaTime* self) {
+    if (!self) throw std::invalid_argument("null WTF::MediaTime");
+    std::uint8_t bytes[sizeof(MediaTime)]{};
+    CopyGuestBytes(bytes, self, sizeof(bytes), "WTF::MediaTime::toJSONString: unreadable MediaTime");
+    return Make(JSONObject(ReadTime(bytes)));
 }
 
 }

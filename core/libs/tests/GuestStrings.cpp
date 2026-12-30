@@ -5,6 +5,7 @@
 #endif
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -1053,6 +1054,18 @@ int main() {
     std::memset(modeRow, '!', sizeof(modeRow));
     strmode_nid_postfix(0106755, modeRow + 1);
     Require(modeRow[0] == '!' && std::memcmp(modeRow + 1, "-rwsr-sr-x ", 12) == 0 && modeRow[13] == '!');
+    {
+        GuardedBuffer output;
+        char* const full = output.At<char>(sizeof(modeBuffer));
+        strmode_nid_postfix(0100644, full);
+        Require(std::memcmp(full, "-rw-r--r-- ", sizeof(modeBuffer)) == 0);
+        for (std::size_t available = 1; available < sizeof(modeBuffer); ++available) {
+            *__error_nid_postfix() = 71;
+            strmode_nid_postfix(0040755, output.At<char>(available));
+            Require(*__error_nid_postfix() == 71);
+            Require(std::memcmp(full, "-rw-r--r-- ", sizeof(modeBuffer)) == 0);
+        }
+    }
     {
         auto rejects = [](auto&& call) {
             errno = 71;

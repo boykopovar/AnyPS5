@@ -1,18 +1,37 @@
 #include "prx/libSceImeBackend/include/Api.hpp"
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void CheckParamInit() {
     sceImeBackendParamInit(nullptr);
-    errno = 71;
-    sceImeBackendParamInit(reinterpret_cast<void*>(0x10));
-    Require(errno == 71);
+    Require(Faults([] { sceImeBackendParamInit(reinterpret_cast<void*>(0x10)); }));
     for (const unsigned char fill : {static_cast<unsigned char>(0xaa), static_cast<unsigned char>(0x00), static_cast<unsigned char>(0xff)}) {
         std::array<unsigned char, 0x40> buffer{};
         buffer.fill(fill);
@@ -38,10 +57,58 @@ void CheckForTestFunction() {
     }
 }
 
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+void CheckWritableProbeFailure() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        SceImeBackendParam param {};
+        param.mode = 0;
+        param.maxLength = 4;
+        param.type = 0;
+        param.field18 = 0;
+        if (sceImeBackendOpen(&param, nullptr) != 0) _exit(23);
+        int mode = -1;
+        std::uint16_t selected = 0;
+        char16_t output[4] = {};
+        char16_t text[8] = {};
+        try {
+            if (sceImeBackendGetConvertMode(&mode) != static_cast<int>(0x80bc1031u)) _exit(30);
+            if (sceImeBackendGetCandidateSelect(&selected) != static_cast<int>(0x80bc1031u)) _exit(31);
+            if (sceImeBackendGetCandidateList(&selected, output) != static_cast<int>(0x80bc1031u)) _exit(32);
+            if (sceImeBackendGetString(0, text, 4) != static_cast<int>(0x80bc1031u)) _exit(33);
+        } catch (const std::runtime_error&) {
+            _exit(34);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status));
+    Require(WEXITSTATUS(status) == 0);
+}
+#endif
+
 }
 
 int main() {
     CheckParamInit();
     CheckForTestFunction();
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckWritableProbeFailure();
+#endif
     return 0;
 }

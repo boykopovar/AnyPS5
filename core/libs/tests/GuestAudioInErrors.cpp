@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <exception>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -65,6 +67,16 @@ bool Throws(Call call) {
         call();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
@@ -143,7 +155,6 @@ void TestHandleStatusInfo(const GuardPage& guard) {
 
 void TestGainErrors(const GuardPage& guard) {
     float* const badPointers[] = {
-        nullptr,
         reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10)),
         static_cast<float*>(guard.Unreadable()),
         static_cast<float*>(guard.ReadOnly()),
@@ -153,9 +164,8 @@ void TestGainErrors(const GuardPage& guard) {
         float gain = -2.5f;
         ExpectErrno([&] { return sceAudioInGetGain(badHandle, &gain); }, InvalidHandle);
         Require(gain == 1.0f);
-        for (float* pointer : badPointers) {
-            ExpectErrno([&] { return sceAudioInGetGain(badHandle, pointer); }, InvalidPointer);
-        }
+        ExpectErrno([&] { return sceAudioInGetGain(badHandle, nullptr); }, InvalidPointer);
+        for (float* pointer : badPointers) Require(Faults([&] { sceAudioInGetGain(badHandle, pointer); }));
     }
 
     const int handle = sceAudioInOpen(UserId, 0, 0, 128, 48000, 2);
@@ -163,17 +173,15 @@ void TestGainErrors(const GuardPage& guard) {
     float gain = 0.0f;
     ExpectErrno([&] { return sceAudioInGetGain(handle, &gain); }, 0);
     Require(gain == 1.0f);
-    for (float* pointer : badPointers) {
-        ExpectErrno([&] { return sceAudioInGetGain(handle, pointer); }, InvalidPointer);
-    }
+    ExpectErrno([&] { return sceAudioInGetGain(handle, nullptr); }, InvalidPointer);
+    for (float* pointer : badPointers) Require(Faults([&] { sceAudioInGetGain(handle, pointer); }));
 
     Require(sceAudioInClose(handle) == 0);
     gain = 0.25f;
     ExpectErrno([&] { return sceAudioInGetGain(handle, &gain); }, InvalidState);
     Require(gain == 1.0f);
-    for (float* pointer : badPointers) {
-        ExpectErrno([&] { return sceAudioInGetGain(handle, pointer); }, InvalidPointer);
-    }
+    ExpectErrno([&] { return sceAudioInGetGain(handle, nullptr); }, InvalidPointer);
+    for (float* pointer : badPointers) Require(Faults([&] { sceAudioInGetGain(handle, pointer); }));
 }
 
 void TestInputErrors(const GuardPage& guard) {

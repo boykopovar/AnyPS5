@@ -1,5 +1,7 @@
 import argparse
+import errno
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -38,13 +40,27 @@ def main(argv=None):
     except (ValueError, RecursionError) as error:
         parser.exit(2, f"{parser.prog}: {args.timeline}: {error}\n")
     if args.json:
-        print(json.dumps(result, indent=2))
+        output = json.dumps(result, indent=2) + "\n"
     else:
-        print(f"Preview only: {result['event_count']} events, ending at {result['duration_ms']} ms. No controller command file was written.")
-        print("at_ms hold_ms button_mask")
+        lines = [f"Preview only: {result['event_count']} events, ending at {result['duration_ms']} ms. No controller command file was written.",
+                 "at_ms hold_ms button_mask"]
         for event in result["events"]:
             sticks = f" left {event['left_stick']} right {event['right_stick']}" if "left_stick" in event else ""
-            print(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{sticks}")
+            lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{sticks}")
+        output = "\n".join(lines) + "\n"
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

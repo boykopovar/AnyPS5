@@ -4,12 +4,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceVideoOut/include/ImeTextInput.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -29,6 +31,7 @@ constexpr int ErrorNotInUse = static_cast<int>(0x80bc0107u);
 constexpr int ErrorInvalidMaxTextLength = static_cast<int>(0x80bc0016u);
 constexpr int ErrorInvalidInputTextBuffer = static_cast<int>(0x80bc0017u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
+constexpr int ErrorInternal = static_cast<int>(0x80bc00ffu);
 
 void Require(bool value) { if (!value) std::abort(); }
 
@@ -103,6 +106,32 @@ void Close() {
     Require(sceImeDialogGetStatus() == StatusNone);
 }
 
+void CheckInitialTextSurrogateBoundary() {
+    char16_t buffer[] = u"A\U0001F600";
+    ImeKeyboardView view;
+    Open(DialogParam(buffer, 3));
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"A\U0001F600" && view.caret == 3);
+    Press(SDL_SCANCODE_LEFT);
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.caret == 1);
+    Press(SDL_SCANCODE_RETURN);
+    Require(EndStatus() == EndStatusOk && std::u16string(buffer) == u"A\U0001F600");
+    Close();
+
+    Open(DialogParam(buffer, 2));
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"A" && view.caret == 1);
+    Type("B");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"AB" && view.caret == 2);
+    Press(SDL_SCANCODE_ESCAPE);
+    Require(EndStatus() == EndStatusUserCanceled && std::u16string(buffer) == u"A\U0001F600");
+    Close();
+
+    Open(DialogParam(buffer, 2));
+    Require(std::u16string(buffer) == u"A\U0001F600");
+    Press(SDL_SCANCODE_RETURN);
+    Require(EndStatus() == EndStatusOk && std::u16string(buffer) == u"A");
+    Close();
+}
+
 }
 
 int main() {
@@ -146,6 +175,8 @@ int main() {
     Require(sceImeDialogAbort() == ErrorNotOpened);
     Close();
     Require(sceImeDialogTerm() == ErrorNotInUse);
+
+    CheckInitialTextSurrogateBoundary();
 
     buffer[0] = u'\0';
     Open(param);
@@ -299,6 +330,56 @@ int main() {
     Require(!ImeCapturesPad_nid_postfix());
     Close();
 
+    ModalDialogSetPresenter_nid_postfix(true);
+    for (const auto button : {PadCircle, PadCross}) {
+        ModalDialogRequest request;
+        request.buttons = {u"Yes", u"No"};
+        request.cancel = 1;
+        Require(ModalDialogOpen_nid_postfix(request));
+        ModalDialogView modal;
+        Require(ModalDialogReadView_nid_postfix(modal));
+        ModalDialogPublishPad_nid_postfix({0, 128, 128, 0});
+
+        Open(param);
+        Require(ImeCapturesPad_nid_postfix());
+        Pad(0);
+        Pad(button);
+        if (button == PadCross) Require(sceImeDialogAbort() == 0);
+        Require(EndStatus() == (button == PadCircle ? EndStatusUserCanceled : EndStatusAborted));
+        Require(!ImeCapturesPad_nid_postfix());
+        Close();
+
+        std::size_t chosen = ModalDialogNoButton;
+        for (int i = 0; i < 2; ++i) {
+            ModalDialogPublishPad_nid_postfix({button, 128, 128, 0});
+            Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Showing);
+        }
+        ModalDialogPublishPad_nid_postfix({0, 128, 128, 0});
+        ModalDialogPublishPad_nid_postfix({button, 128, 128, 0});
+        Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Answered);
+        Require(chosen == (button == PadCircle ? 1u : 0u));
+        ModalDialogReset_nid_postfix();
+    }
+    for (const auto right : {ImeHostPad{PadRight, 128, 128, 0}, ImeHostPad{0, 240, 128, 0}}) {
+        ModalDialogRequest request;
+        request.buttons = {u"One", u"Two", u"Three"};
+        Require(ModalDialogOpen_nid_postfix(request));
+        ModalDialogView modal;
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[1].selected);
+        Open(param);
+        ImePublishPad_nid_postfix(right);
+        Require(sceImeDialogAbort() == 0);
+        Close();
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[1].selected);
+        ModalDialogPublishPad_nid_postfix({});
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[2].selected);
+        ModalDialogReset_nid_postfix();
+    }
+    ModalDialogSetPresenter_nid_postfix(false);
+
     Open(param);
     Pad(0);
     Tap(PadCross);
@@ -383,6 +464,20 @@ int main() {
     Require(errno == 71);
     {
         unsigned char subInfo[0x128] = {};
+        const auto subInfoFaults = [&](const void* value) {
+            try {
+                sceImeDialogInitInternalWithSubInfo(&param, nullptr, value);
+            } catch (const std::runtime_error& error) {
+                const char* message = error.what();
+                constexpr const char* name = "sceImeDialogInitInternalWithSubInfo";
+                return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+            }
+            return false;
+        };
+        Require(subInfoFaults(nullptr));
+        Require(sceImeDialogGetStatus() == StatusNone);
+        Require(subInfoFaults(reinterpret_cast<const void*>(0x10)));
+        Require(sceImeDialogGetStatus() == StatusNone);
         Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, subInfo) == ErrorInvalidAddress);
         Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, nullptr) == ErrorInvalidAddress);
         Require(sceImeDialogInitInternalWithSubInfo(&param, nullptr, subInfo) == 0);
@@ -392,6 +487,22 @@ int main() {
         Require(sceImeDialogTerm() == 0);
         Require(sceImeDialogGetStatus() == StatusNone);
     }
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusNone);
+    Open(param);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusRunning);
+    Require(sceImeDialogAbort() == 0);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusFinished);
+    Require(EndStatus() == EndStatusAborted);
+    Close();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }

@@ -1,5 +1,9 @@
 #include "TypeInfoVtable.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
+#include "prx/libc/include/LibcxxStringstream.hpp"
+#include "prx/libc/include/LibcxxWideStreams.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <cstring>
 #include <stdexcept>
@@ -141,7 +145,7 @@ constinit const ClassTypeRecord SharedCountType {
 }
 
 extern "C" {
-constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
+extern constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
     &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
     "NSt3__119__shared_weak_countE",
     0, 1, &SharedCountType, 0,
@@ -191,9 +195,13 @@ const std::type_info* AsTypeInfo(const FundamentalTypeRecord& record) {
 static_assert(sizeof(LibcException::ClassTypeRecord) == 2 * sizeof(void*));
 
 extern "C" {
-constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
+extern constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
     static_cast<const void*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy),
     "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
+};
+extern constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIwNS_11char_traitsIwEEEE_nid_postfix {
+    static_cast<const void*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy),
+    "NSt3__115basic_streambufIwNS_11char_traitsIwEEEE",
 };
 LibcException::SiTypeRecord _ZTISt9type_info_nid_postfix {ClassVtable(), "St9type_info", nullptr};
 LibcException::SiTypeRecord _ZTIN10__cxxabiv116__shim_type_infoE_nid_postfix {SingleVtable(), "N10__cxxabiv116__shim_type_infoE", AsTypeInfo(_ZTISt9type_info_nid_postfix)};
@@ -284,4 +292,54 @@ extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS
     {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
 };
 
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", 0, 1,
+    {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
+};
+
+const LibcException::TypeRecord libcxxWideIosType_nid_no_patch {
+    SingleVtable(), "NSt3__19basic_iosIwNS_11char_traitsIwEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__18ios_baseE_nid_postfix),
+};
+
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIwNS_11char_traitsIwEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_istreamIwNS_11char_traitsIwEEEE", 0, 1,
+    {{&libcxxWideIosType_nid_no_patch, PublicVirtualBase}},
+};
+
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIwNS_11char_traitsIwEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_ostreamIwNS_11char_traitsIwEEEE", 0, 1,
+    {{&libcxxWideIosType_nid_no_patch, PublicVirtualBase}},
+};
+
+extern const LibcException::TypeRecord libcxxStandardOutputBufferType_nid_no_patch {
+    SingleVtable(), "N6AnyPS520StandardOutputBufferE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
+constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__18ios_baseE_nid_postfix {
+    0, &_ZTINSt3__18ios_baseE_nid_postfix,
+    {_ZNSt3__18ios_baseD1Ev_nid_postfix, _ZNSt3__18ios_baseD0Ev_nid_postfix},
+};
+
+extern const LibcException::MultipleTypeRecord<2> _ZTINSt3__114basic_iostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__114basic_iostreamIcNS_11char_traitsIcEEEE", 2, 2,
+    {{reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix), 2},
+     {reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix), 0x1002}},
+};
+
+const LibcException::TypeRecord libcxxStringstreamType_nid_no_patch {
+    SingleVtable(), "NSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__114basic_iostreamIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
+constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix {
+    0, &_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix,
+    {_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+     _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED0Ev_nid_postfix},
+};
 }

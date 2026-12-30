@@ -135,7 +135,9 @@ static void CheckContract(const void* address) {
         Require(sceKernelGetModuleInfoForUnwind(found, flags, &info) == static_cast<int>(0x80020016), "flags other than 1 or 2 must return EINVAL");
         Require(AllBytes(info, 0, 0), "flags other than 1 or 2 must clear the structure");
     }
-    Require(FailureText(found, 0, nullptr) == "sceKernelGetModuleInfoForUnwind: a null output with flags other than 1 or 2, which the console clears without checking", "a null output with bad flags must throw");
+    for (const int flags : {0, 3, -1}) {
+        Require(FailureText(found, flags, nullptr).rfind("sceKernelGetModuleInfoForUnwind called with an input the console module faults on", 0) == 0, "a null output with bad flags must fault");
+    }
     Require(sceKernelGetModuleInfoForUnwind(found, 1, nullptr) == static_cast<int>(0x8002000e), "a null output must return EFAULT");
     for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x12f}}) {
         auto info = Filled(size);
@@ -147,11 +149,53 @@ static void CheckContract(const void* address) {
     Require(wide.st_size == 0x200, "the caller's structure size must be kept");
     wide.st_size = expected.st_size;
     Require(std::memcmp(&wide, &expected, sizeof(wide)) == 0, "a larger structure must get the same answer");
-    auto second = Filled(sizeof(ModuleInfoForUnwind));
-    Require(FailureText(found, 2, &second) == "sceKernelGetModuleInfoForUnwind: flags 2, a search by the module's second address range not implemented", "flags 2 must throw");
     auto absent = Filled(sizeof(ModuleInfoForUnwind));
     Require(sceKernelGetModuleInfoForUnwind(0x10, 1, &absent) == static_cast<int>(0x80020003), "an unmapped address must return ESRCH");
     Require(AllBytes(absent, 0, 0), "ESRCH must clear the structure");
+}
+
+static void CheckDataSegments(const void* address) {
+    const auto expected = Query(address);
+    struct Search {
+        std::uint64_t address;
+        const ModuleInfoForUnwind* expected;
+        int data;
+    } search{reinterpret_cast<std::uint64_t>(address), &expected, 0};
+    dl_iterate_phdr([](dl_phdr_info* image, std::size_t, void* argument) {
+        auto& search = *static_cast<Search*>(argument);
+        const ElfW(Phdr)* first = nullptr;
+        bool contains = false;
+        for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
+            const auto& segment = image->dlpi_phdr[i];
+            if (segment.p_type != PT_LOAD) continue;
+            if (first == nullptr) first = &segment;
+            if (search.address - (image->dlpi_addr + segment.p_vaddr) < segment.p_memsz) contains = true;
+        }
+        if (!contains) return 0;
+        for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
+            const auto& segment = image->dlpi_phdr[i];
+            if (segment.p_type != PT_LOAD || segment.p_memsz == 0) continue;
+            const std::uint64_t start = image->dlpi_addr + segment.p_vaddr;
+            const bool data = (segment.p_flags & (PF_W | PF_X)) == PF_W;
+            for (const auto edge : {start, start + segment.p_memsz - 1}) {
+                auto info = Filled(sizeof(ModuleInfoForUnwind));
+                const int result = sceKernelGetModuleInfoForUnwind(edge, 2, &info);
+                if (!data) {
+                    Require(result == static_cast<int>(0x80020003), "flags 2 must reject an address outside the data segment");
+                    Require(AllBytes(info, 0, 0), "ESRCH with flags 2 must clear the structure");
+                    continue;
+                }
+                ++search.data;
+                Require(result == 0, "flags 2 must accept an address in the data segment");
+                Require(image->dlpi_addr + first->p_vaddr - info.seg0_addr < info.seg0_size, "flags 2 must report the module's first segment");
+                Require(edge - info.seg0_addr >= info.seg0_size, "flags 2 reported the data segment as segment 0");
+                Require(info.st_size == sizeof(ModuleInfoForUnwind) && std::strcmp(info.name, search.expected->name) == 0, "flags 2 reported another module");
+                Require(info.eh_frame_hdr_addr == search.expected->eh_frame_hdr_addr && info.eh_frame_addr == search.expected->eh_frame_addr && info.eh_frame_size == search.expected->eh_frame_size, "flags 2 reported other tables than flags 1");
+            }
+        }
+        return 1;
+    }, &search);
+    Require(search.data >= 2, "the module has no data segment");
 }
 
 static void CheckModule(const char* path, bool hasHeader) {
@@ -164,6 +208,7 @@ static void CheckModule(const char* path, bool hasHeader) {
         Require(Tables(add).header == 0, "no-header fixture unexpectedly has an EH header");
         RequireNoTables(add);
     }
+    CheckDataSegments(add);
     Require(dlclose_nid_postfix(module) == 0, "failed to close guest fixture");
 }
 
@@ -172,11 +217,15 @@ int main(int argc, char** argv) {
         Require(argc == 3, "expected guest fixtures with and without an EH header");
         RequireTables(reinterpret_cast<const void*>(&Query));
         CheckContract(reinterpret_cast<const void*>(&Query));
+        CheckDataSegments(reinterpret_cast<const void*>(&Query));
         CheckModule(argv[1], true);
         CheckModule(argv[2], false);
         const auto* host = reinterpret_cast<const void*>(&sceKernelGetModuleInfoForUnwind);
         Require(Tables(host).header != 0, "host fixture has no EH tables to suppress");
         RequireNoTables(host);
+        CheckDataSegments(host);
+        auto missing = Filled(sizeof(ModuleInfoForUnwind));
+        Require(sceKernelGetModuleInfoForUnwind(0x10, 2, &missing) == static_cast<int>(0x80020003) && AllBytes(missing, 0, 0), "an unmapped address must return ESRCH with flags 2");
         RequireNoTables(reinterpret_cast<const void*>(&dl_iterate_phdr));
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

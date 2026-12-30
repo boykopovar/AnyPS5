@@ -85,6 +85,7 @@ struct Submission {
 
     std::uint64_t received = 0;
     std::vector<std::uint64_t> labelWrites;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> storedRanges;
     std::set<std::size_t> heldAtSubmit;
     std::chrono::steady_clock::time_point receivedAt{};
     std::chrono::steady_clock::time_point copiedAt{};
@@ -100,18 +101,22 @@ struct Submission {
         const std::uint32_t* origin = nullptr;
     };
     std::vector<RewindReturn> rewindReturns;
-    using PreparedWaits = std::map<std::pair<std::uint32_t, std::uint32_t>, std::shared_ptr<IRenderingWait>>;
     struct IndirectSegment {
         std::size_t start;
         const std::uint32_t* target;
         std::size_t words;
-        std::shared_ptr<const PreparedWaits> waits{};
         std::uint64_t copiedAt = 0;
         bool copiedUnderWrite = false;
         std::size_t copiedWords = 0;
         std::shared_ptr<const std::vector<std::uint32_t>> source{};
     };
     std::vector<IndirectSegment> indirectSegments;
+    std::map<std::uint32_t, std::shared_ptr<IVideoOutput>> outputs;
+    const std::uint32_t* root = nullptr;
+    std::size_t rootWords = 0;
+    std::uint64_t rootCopiedAt = 0;
+    bool rootCopiedUnderWrite = false;
+    bool rootUnread = false;
     std::size_t loweredPackets = 0;
 };
 
@@ -122,6 +127,7 @@ struct QueueWorker {
     std::unordered_map<std::uint64_t, std::uint32_t> unfinishedWrites;
     std::uint64_t executingWaitFree = 0;
     bool executingWaits = false;
+    bool executing = false;
     alignas(64) std::atomic<std::uint64_t> executingPacket{0};
     QueueCensusSegment census;
     std::thread thread;

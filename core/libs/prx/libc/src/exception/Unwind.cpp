@@ -4,26 +4,26 @@
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libc/src/specifics/x86_64/RegisterContext.cpp"
+#include <algorithm>
 #include <cstdio>
+#include <mutex>
+#include <shared_mutex>
+#include <vector>
 
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
 #ifdef _WIN32
 #include <windows.h>
-#include <algorithm>
 #include <array>
 #include <map>
-#include <mutex>
 #include <set>
 #include <utility>
-#include <vector>
 #endif
 #if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
 #define LIBC_UNWIND_FIND_OBJECT 1
 #include <dlfcn.h>
 #include <map>
-#include <mutex>
 #include <tuple>
 #include <utility>
 #endif
@@ -140,6 +140,25 @@ _Unwind_Reason_Code CallPersonality(Word personality, _Unwind_Action actions, _U
 #endif
     return (actions & _UA_SEARCH_PHASE) ? _URC_FATAL_PHASE1_ERROR : _URC_FATAL_PHASE2_ERROR;
 }
+
+#if defined(__linux__)
+void* CallerUnwinder(void* returnAddress, const char* name, void* own) {
+    Dl_info caller {};
+    if (!dladdr(returnAddress, &caller) || !caller.dli_fname) return nullptr;
+    void* object = dlopen(caller.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (!object) return nullptr;
+    void* found = dlsym(object, name);
+    dlclose(object);
+    return found == own ? nullptr : found;
+}
+
+void* HostUnwinder(void* returnAddress, const char* name, void* own) {
+    if (void* found = CallerUnwinder(returnAddress, name, own)) return found;
+    void* next = dlsym(RTLD_NEXT, name);
+    return next == own ? nullptr : next;
+}
+#endif
+
 #if defined(__linux__) || defined(__APPLE__)
 int FindFrame(dl_phdr_info* info, std::size_t, void* argument) {
     auto& query = *static_cast<Lookup*>(argument);
@@ -571,7 +590,7 @@ bool CompactRules(Frame& frame, Rules& rules) {
 
 #endif
 
-bool DecodeFrame(_Unwind_Context& context, Frame& frame) {
+bool DecodeModuleFrame(_Unwind_Context& context, Frame& frame) {
     Lookup query {context.registers[16] - !context.signalFrame};
 #if defined(__linux__) || defined(__APPLE__)
 #ifdef LIBC_UNWIND_FIND_OBJECT
@@ -667,6 +686,58 @@ bool DecodeFrame(_Unwind_Context& context, Frame& frame) {
     }
     return false;
 #endif
+}
+
+struct RegisteredFrame {
+    Word start;
+    Word end;
+    const Byte* fde;
+};
+
+struct RegisteredFrames {
+    std::shared_mutex mutex;
+    std::vector<RegisteredFrame> entries;
+};
+
+RegisteredFrames& Registry() {
+    static auto& frames = *new RegisteredFrames();
+    return frames;
+}
+
+void RegisterFrame(const Byte* fde) {
+    Byte header[8];
+    if (!GuestCopyIn_nid_no_patch(header, fde, sizeof(header))) GuestFault_nid_no_patch("__register_frame");
+    Lookup query {};
+    query.fde = fde;
+    Frame frame;
+    const Byte* augmentationData;
+    const char* augmentation;
+    Byte lsdaEncoding;
+    if (!DecodeRange(frame, query, augmentationData, augmentation, lsdaEncoding)) return;
+    auto& frames = Registry();
+    std::lock_guard lock(frames.mutex);
+    frames.entries.push_back({frame.start, frame.start + frame.length, fde});
+}
+
+void DeregisterFrame(const Byte* fde) {
+    auto& frames = Registry();
+    std::lock_guard lock(frames.mutex);
+    std::erase_if(frames.entries, [fde](const RegisteredFrame& entry) { return entry.fde == fde; });
+}
+
+bool DecodeRegisteredFrame(_Unwind_Context& context, Frame& frame) {
+    Lookup query {context.registers[16] - !context.signalFrame};
+    auto& frames = Registry();
+    std::shared_lock lock(frames.mutex);
+    const auto found = std::find_if(frames.entries.begin(), frames.entries.end(), [&](const RegisteredFrame& entry) { return query.pc >= entry.start && query.pc < entry.end; });
+    if (found == frames.entries.end()) return false;
+    query.fde = found->fde;
+    frame = {};
+    return DecodeCandidate(context, frame, query);
+}
+
+bool DecodeFrame(_Unwind_Context& context, Frame& frame) {
+    return DecodeModuleFrame(context, frame) || DecodeRegisteredFrame(context, frame);
 }
 
 bool Expression(const Byte* p, const _Unwind_Context& context, Word cfa, Word& result) {
@@ -828,6 +899,34 @@ bool Step(_Unwind_Context& context) {
     return true;
 }
 
+#ifdef __APPLE__
+constexpr std::size_t CleanupCapacity = 64;
+thread_local _Unwind_Exception* installedCleanups[CleanupCapacity] {};
+thread_local std::size_t installedCleanupCount {};
+
+void RecordCleanup(_Unwind_Exception* exception) {
+    if (installedCleanupCount == CleanupCapacity) {
+        std::memmove(installedCleanups, installedCleanups + 1, (CleanupCapacity - 1) * sizeof(*installedCleanups));
+        --installedCleanupCount;
+    }
+    installedCleanups[installedCleanupCount++] = exception;
+}
+
+bool HasCleanup(_Unwind_Exception* exception) {
+    return std::find(installedCleanups, installedCleanups + installedCleanupCount, exception) != installedCleanups + installedCleanupCount;
+}
+
+bool TakeCleanup(_Unwind_Exception* exception) {
+    for (std::size_t index = installedCleanupCount; index-- != 0;) {
+        if (installedCleanups[index] != exception) continue;
+        std::memmove(installedCleanups + index, installedCleanups + index + 1, (installedCleanupCount - index - 1) * sizeof(*installedCleanups));
+        --installedCleanupCount;
+        return true;
+    }
+    return false;
+}
+#endif
+
 _Unwind_Reason_Code PhaseTwo(_Unwind_Context context, _Unwind_Exception* exception) {
     for (unsigned depth = 0; depth < 65536; ++depth) {
         Frame frame; Rules rules;
@@ -849,6 +948,9 @@ _Unwind_Reason_Code PhaseTwo(_Unwind_Context context, _Unwind_Exception* excepti
             if (frame.personality) {
                 auto result = CallPersonality(frame.personality, actions, exception, &context);
                 if (result == _URC_INSTALL_CONTEXT) {
+#ifdef __APPLE__
+                    if (!(actions & _UA_HANDLER_FRAME)) RecordCleanup(exception);
+#endif
                     context.registers[7] += context.argumentsSize;
                     LibcRestoreRegisters(context.registers);
                 }
@@ -1057,6 +1159,13 @@ bool LibcUnwindHasFrame_nid_no_patch(const std::uintptr_t* registers) {
 
 extern "C" {
 _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception* exception) {
+#if defined(__linux__)
+    if (!LibcException::Native(exception->exception_class)) {
+        using Raise = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+        const auto raise = reinterpret_cast<Raise>(LibcUnwind::CallerUnwinder(__builtin_return_address(0), "_Unwind_RaiseException", reinterpret_cast<void*>(&_Unwind_RaiseException_nid_postfix)));
+        if (raise) return raise(exception);
+    }
+#endif
     _Unwind_Context start;
     LibcCaptureRegisters(start.registers);
     if (!LibcUnwind::Step(start)) return _URC_FATAL_PHASE1_ERROR;
@@ -1078,11 +1187,14 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
     return _URC_FATAL_PHASE1_ERROR;
 }
 
-[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_no_patch(_Unwind_Exception* exception) {
+#ifdef __APPLE__
+    LibcUnwind::TakeCleanup(exception);
+#endif
 #if defined(__linux__)
     if (!LibcException::Native(exception->exception_class) && !exception->private_1) {
         using Resume = void (*)(_Unwind_Exception*);
-        const auto resume = reinterpret_cast<Resume>(dlsym(RTLD_NEXT, "_Unwind_Resume"));
+        const auto resume = reinterpret_cast<Resume>(LibcUnwind::HostUnwinder(__builtin_return_address(0), "_Unwind_Resume", reinterpret_cast<void*>(&_Unwind_Resume_nid_postfix)));
         if (!resume) std::abort();
         resume(exception);
     }
@@ -1094,7 +1206,19 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
     std::abort();
 }
 
+
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
+    _Unwind_Resume_nid_no_patch(exception);
+}
+
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception* exception) {
+#if defined(__linux__)
+    if (!LibcException::Native(exception->exception_class)) {
+        using Rethrow = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+        const auto rethrow = reinterpret_cast<Rethrow>(LibcUnwind::CallerUnwinder(__builtin_return_address(0), "_Unwind_Resume_or_Rethrow", reinterpret_cast<void*>(&_Unwind_Resume_or_Rethrow_nid_postfix)));
+        if (rethrow) return rethrow(exception);
+    }
+#endif
     if (exception->private_1) _Unwind_Resume_nid_postfix(exception);
     return _Unwind_RaiseException_nid_postfix(exception);
 }
@@ -1137,6 +1261,9 @@ _Unwind_Ptr APS5_VABI _Unwind_FindEnclosingFunction_nid_postfix(void* pc) {
 #endif
 }
 
+void APS5_VABI __register_frame_nid_postfix(const void* fde) { LibcUnwind::RegisterFrame(static_cast<const LibcUnwind::Byte*>(fde)); }
+void APS5_VABI __deregister_frame_nid_postfix(const void* fde) { LibcUnwind::DeregisterFrame(static_cast<const LibcUnwind::Byte*>(fde)); }
+
 _Unwind_Reason_Code APS5_VABI _Unwind_ForcedUnwind_nid_postfix(_Unwind_Exception* exception, _Unwind_Stop_Fn stop, void* argument) {
     if (!stop) return _URC_FATAL_PHASE2_ERROR;
     _Unwind_Context context;
@@ -1174,7 +1301,12 @@ bool LibcUnwindHasFrame_nid_no_patch(const std::uintptr_t*) {
 
 extern "C" {
 _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception*) { std::abort(); }
-[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception*) { std::abort(); }
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_no_patch(_Unwind_Exception*) { std::abort(); }
+
+
+[[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* a0) {
+    _Unwind_Resume_nid_no_patch(a0);
+}
 _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception*) { std::abort(); }
 void APS5_VABI _Unwind_DeleteException_nid_postfix(_Unwind_Exception* e) { if (e && e->exception_cleanup) e->exception_cleanup(_URC_FOREIGN_EXCEPTION_CAUGHT, e); }
 _Unwind_Word APS5_VABI _Unwind_GetGR_nid_postfix(_Unwind_Context*, int) { std::abort(); }
@@ -1188,6 +1320,8 @@ _Unwind_Ptr APS5_VABI _Unwind_GetRegionStart_nid_postfix(_Unwind_Context*) { std
 _Unwind_Ptr APS5_VABI _Unwind_GetDataRelBase_nid_postfix(_Unwind_Context*) { std::abort(); }
 _Unwind_Ptr APS5_VABI _Unwind_GetTextRelBase_nid_postfix(_Unwind_Context*) { std::abort(); }
 _Unwind_Ptr APS5_VABI _Unwind_FindEnclosingFunction_nid_postfix(void*) { std::abort(); }
+void APS5_VABI __register_frame_nid_postfix(const void*) { std::abort(); }
+void APS5_VABI __deregister_frame_nid_postfix(const void*) { std::abort(); }
 _Unwind_Reason_Code APS5_VABI _Unwind_ForcedUnwind_nid_postfix(_Unwind_Exception*, _Unwind_Stop_Fn, void*) { std::abort(); }
 _Unwind_Reason_Code APS5_VABI _Unwind_Backtrace_nid_postfix(_Unwind_Trace_Fn, void*) { std::abort(); }
 }

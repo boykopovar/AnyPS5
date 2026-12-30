@@ -1,5 +1,6 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -96,15 +97,22 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
             completion.error = invalid;
             return;
         }
+        bool archiveDirectory = false;
+        if (const auto archiveFile = Fios::ArchiveOpenFile(target, &archiveDirectory)) {
+            Fios::CompleteRead(completion, Fios::ArchiveReadFile(*archiveFile, buffer, static_cast<std::uint64_t>(length), offset), static_cast<std::uint64_t>(length));
+            return;
+        }
+        if (archiveDirectory) {
+            completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
+            return;
+        }
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_RDONLY, 0);
         if (descriptor < 0) {
             completion.error = Fios::FromKernelError(descriptor);
             return;
         }
-        const std::int64_t count = Fios::ReadFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
+        Fios::CompleteRead(completion, Fios::ReadFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true), static_cast<std::uint64_t>(length));
         sceKernelClose(descriptor);
-        if (count < 0) completion.error = static_cast<std::int32_t>(count);
-        else completion.result = count;
     }, policy);
 }
 

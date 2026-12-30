@@ -60,6 +60,15 @@ static bool RunGuarded(JpegBinding* b, Call call) {
     return true;
 }
 
+struct UnregisteredHostDecompress {
+    JpegBinding* binding = nullptr;
+
+    ~UnregisteredHostDecompress() {
+        if (!binding) return;
+        RunGuarded(binding, [this] { jpeg_destroy_decompress(&binding->host_cinfo); });
+    }
+};
+
 static void HostEmitMessage(j_common_ptr cinfo, int msg_level) {
     auto* b = static_cast<JpegBinding*>(cinfo->client_data);
     if (!b || !b->guest_cinfo || !b->guest_cinfo->err) return;
@@ -258,6 +267,11 @@ static JpegBinding* FindBinding(NKWebKit::GuestJpegDecompress* cinfo) {
         tlsVal = nullptr;
     }
     return nullptr;
+}
+
+static void InvalidateSyncedMarkers(JpegBinding* b) {
+    b->synced_marker_head = nullptr;
+    b->synced_marker_tail = nullptr;
 }
 
 static void SyncMarkersToGuest(JpegBinding* b) {
@@ -501,6 +515,10 @@ NKWebKit::GuestJpegErrorMgr* APS5_VABI jpeg_std_error_nid_postfix(NKWebKit::Gues
 
 void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* cinfo, int version, size_t structsize) {
     if (!cinfo) throw std::invalid_argument("libjpeg: null decompression object");
+    NKWebKit::GuestJpegDecompress staged{};
+    if (!GuestCopyIn_nid_no_patch(&staged, cinfo, sizeof(staged)) || !GuestWritable_nid_no_patch(cinfo, sizeof(staged))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     auto b = std::make_unique<JpegBinding>();
     b->guest_cinfo = cinfo;
     b->host_cinfo.err = &b->host_err;
@@ -525,6 +543,12 @@ void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
         return;
     }
 
+    auto* const err = staged.err;
+    void* const clientData = staged.client_data;
+    staged = {};
+    staged.err = err;
+    staged.client_data = clientData;
+
     b->host_cinfo.src = &b->host_src;
     b->host_src.init_source = HostInitSource;
     b->host_src.fill_input_buffer = HostFillInputBuffer;
@@ -532,11 +556,20 @@ void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
     b->host_src.resync_to_restart = HostResyncToRestart;
     b->host_src.term_source = HostTermSource;
 
+    UnregisteredHostDecompress release{b.get()};
+    b->guest_cinfo = &staged;
     SyncHostToGuest(b.get());
+    b->guest_cinfo = cinfo;
+    if (!GuestCopyOut_nid_no_patch(cinfo, &staged, sizeof(staged))) {
+        GuestFault_nid_no_patch(__func__);
+    }
 
-    std::lock_guard<std::mutex> lock(g_jpegMutex);
-    g_jpegBindings[cinfo] = std::move(b);
-    g_jpegGeneration.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_jpegMutex);
+        g_jpegBindings[cinfo] = std::move(b);
+        g_jpegGeneration.fetch_add(1, std::memory_order_release);
+    }
+    release.binding = nullptr;
 }
 
 void APS5_VABI jpeg_destroy_decompress_nid_postfix(NKWebKit::GuestJpegDecompress* cinfo) {
@@ -560,6 +593,9 @@ int APS5_VABI jpeg_read_header_nid_postfix(NKWebKit::GuestJpegDecompress* cinfo,
     auto* b = FindBinding(cinfo);
     if (!b) throw std::invalid_argument("libjpeg: the decompression object was not created by jpeg_CreateDecompress");
     int ret = 0;
+    if (b->host_cinfo.global_state == 200) {
+        InvalidateSyncedMarkers(b);
+    }
     SyncGuestToHost(b);
     if (!RunGuarded(b, [&] { ret = jpeg_read_header(&b->host_cinfo, require_image ? TRUE : FALSE); })) {
         HandleException(b);
@@ -604,6 +640,9 @@ int APS5_VABI jpeg_finish_decompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
         HandleException(b);
         return 0;
     }
+    if (ret) {
+        InvalidateSyncedMarkers(b);
+    }
     SyncHostToGuest(b);
     return ret ? 1 : 0;
 }
@@ -623,6 +662,9 @@ int APS5_VABI jpeg_consume_input_nid_postfix(NKWebKit::GuestJpegDecompress* cinf
     auto* b = FindBinding(cinfo);
     if (!b) throw std::invalid_argument("libjpeg: the decompression object was not created by jpeg_CreateDecompress");
     int ret = 0;
+    if (b->host_cinfo.global_state == 200) {
+        InvalidateSyncedMarkers(b);
+    }
     SyncGuestToHost(b);
     if (!RunGuarded(b, [&] { ret = jpeg_consume_input(&b->host_cinfo); })) {
         HandleException(b);

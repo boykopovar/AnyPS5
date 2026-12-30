@@ -73,6 +73,8 @@ struct Handler {
     int failOn = 0;
     int calls = 0;
     bool lookupNames = false;
+    const char* lastCharacters = nullptr;
+    std::size_t lastCharactersSize = 0;
 };
 
 std::string Text(const XmlString* string) {
@@ -110,6 +112,8 @@ int APS5_VABI OnStartElement(Handler* h, void* u, const XmlString* name, const X
 }
 
 int APS5_VABI OnCharacters(Handler* h, void* u, const XmlString* text) {
+    h->lastCharacters = text->buffer;
+    h->lastCharactersSize = text->size;
     return Record(h, u, "CH:" + Text(text));
 }
 
@@ -196,6 +200,9 @@ void TestLifecycle() {
     _ZN3sce3Xml3Sax6Parser11setUserDataEPv(&parser, nullptr);
     _ZN3sce3Xml3Sax6Parser16setResolveEntityEb(&parser, true);
     _ZN3sce3Xml3Sax6Parser26setSkipIgnorableWhiteSpaceEb(&parser, false);
+    Handler earlyHandler{&g_handlerVtable};
+    Require(_ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&parser, &earlyHandler) == 0,
+            "setDocumentHandler before initialize returns without setting a result");
     _ZN3sce3Xml3Sax6ParserD2Ev(&parser);
     Require(f.allocator.log.empty(), "nothing is allocated before initialize");
 
@@ -370,6 +377,22 @@ void TestTagErrors() {
     f.Take();
 }
 
+void TestBufferOwnershipAndUnsetHandler() {
+    Fixture f;
+    Require(_ZN3sce3Xml3Sax6Parser10initializeEPKNS0_11InitializerE(&f.parser, &f.initializer) == 0, "initialize parser without handler");
+    const XmlString unreadable{reinterpret_cast<const char*>(std::uintptr_t{0x10}), 4};
+    Require(_ZN3sce3Xml3Sax6Parser5parseEPKNS0_6StringEb(&f.parser, &unreadable, true) == static_cast<int>(0x80850016),
+            "parse without a handler returns ErrorHandlerNotSet before reading the buffer");
+    Require(_ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&f.parser, &f.handler) == 0, "set handler for characters pointer check");
+    const char xml[] = "<a>hello</a>";
+    const std::size_t xmlSize = sizeof(xml) - 1;
+    const XmlString input{xml, xmlSize};
+    Require(_ZN3sce3Xml3Sax6Parser5parseEPKNS0_6StringEb(&f.parser, &input, true) == 0, "parse for characters pointer check");
+    Require(f.handler.lastCharacters != nullptr && f.handler.lastCharactersSize == 5 &&
+            f.handler.lastCharacters >= xml && f.handler.lastCharacters + f.handler.lastCharactersSize <= xml + xmlSize,
+            "characters callback receives a slice inside the caller buffer");
+}
+
 }
 
 int main() {
@@ -381,6 +404,7 @@ int main() {
     TestErrors();
     TestDoctypeEntitiesAndBoundaries();
     TestTagErrors();
+    TestBufferOwnershipAndUnsetHandler();
     std::puts("ok");
     return 0;
 }
