@@ -27,13 +27,17 @@
 #include "prx/libSceNKWebKit/include/AdClickAttributionExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -51,6 +55,86 @@ constexpr double SecondsPerDay = 24.0 * 60.0 * 60.0;
 constexpr double MaxAge = SecondsPerDay * 7.0;
 constexpr char PathPrefix[] = "/.well-known/ad-click-attribution/";
 
+template<typename T> T ReadGuest(const T* source, const char* function) {
+    T value{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+template<typename T> void RequireWritable(T* destination, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(destination, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+template<typename T> void WriteGuest(T* destination, const T& value, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(destination, sizeof(T)) && GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+template<typename T> void AppendGuestElements(std::vector<T>& destination, const T* source, std::size_t count, const char* function) {
+    if (count == 0) return;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) GuestFault_nid_no_patch(function);
+    const std::size_t totalBytes = count * sizeof(T);
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0 || totalBytes - 1 > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(function);
+    T chunk[4096 / sizeof(T)];
+    for (std::size_t elements = 0; elements < count;) {
+        const auto current = base + elements * sizeof(T);
+        const std::size_t pageRemaining = std::size_t{4096} - current % std::size_t{4096};
+        std::size_t step = pageRemaining / sizeof(T);
+        if (step == 0) step = 1;
+        step = std::min(step, std::min(std::size(chunk), count - elements));
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), step * sizeof(T));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+        destination.insert(destination.end(), chunk, chunk + step);
+        elements += step;
+    }
+}
+
+struct OwnedString {
+    bool present = false;
+    bool is8Bit = true;
+    std::vector<unsigned char> narrow;
+    std::vector<char16_t> wide;
+    StringImpl hostImpl{};
+
+    StringView View() const {
+        if (!present) return StringView{nullptr, 0, true};
+        return {is8Bit ? static_cast<const void*>(narrow.data()) : static_cast<const void*>(wide.data()),
+                static_cast<unsigned>(is8Bit ? narrow.size() : wide.size()), is8Bit};
+    }
+
+    StringImpl* HostImpl() {
+        if (!present) return nullptr;
+        hostImpl = StringImpl{2, static_cast<unsigned>(is8Bit ? narrow.size() : wide.size()),
+                              is8Bit ? static_cast<const void*>(narrow.data()) : static_cast<const void*>(wide.data()),
+                              is8Bit ? 4u : 0u};
+        return &hostImpl;
+    }
+};
+
+OwnedString CopyGuestString(const StringImpl* implPtr, const char* nullDataMessage, const char* function) {
+    OwnedString owned;
+    if (!implPtr) return owned;
+    const StringImpl impl = ReadGuest(implPtr, function);
+    owned.present = true;
+    owned.is8Bit = (impl.hashAndFlags & 4u) != 0;
+    if (!impl.length) return owned;
+    if (!impl.data) throw std::invalid_argument(nullDataMessage);
+    if (owned.is8Bit) AppendGuestElements(owned.narrow, static_cast<const unsigned char*>(impl.data), impl.length, function);
+    else AppendGuestElements(owned.wide, static_cast<const char16_t*>(impl.data), impl.length, function);
+    return owned;
+}
+
 struct Builder {
     std::u16string text;
     bool is8Bit = true;
@@ -65,8 +149,8 @@ struct Builder {
         for (unsigned index = 0; index < view.length; ++index) text.push_back(NKWebKit::WtfAbi::CodeUnitAt(view, index));
     }
 
-    void Append(const StringImpl* impl) {
-        if (impl) Append(NKWebKit::WtfAbi::ViewOf(impl));
+    void Append(const OwnedString& owned) {
+        if (owned.present) Append(owned.View());
     }
 
     void AppendNumber(std::uint32_t number) {
@@ -85,38 +169,32 @@ struct Builder {
     }
 };
 
-bool Equals(const StringImpl* impl, std::string_view literal) {
-    if (!impl) return false;
-    const StringView view = NKWebKit::WtfAbi::ViewOf(impl);
+bool Equals(const OwnedString& owned, std::string_view literal) {
+    if (!owned.present) return false;
+    const StringView view = owned.View();
     if (view.length != literal.size()) return false;
-    if (view.length && !view.data) throw std::invalid_argument("WebCore::AdClickAttribution: string with null characters and a nonzero length");
     for (unsigned index = 0; index < view.length; ++index) {
         if (NKWebKit::WtfAbi::CodeUnitAt(view, index) != static_cast<unsigned char>(literal[index])) return false;
     }
     return true;
 }
 
-bool DomainIsEmpty(const StringImpl* domain) {
-    return !domain || !domain->length || Equals(domain, "nullOrigin");
+bool DomainIsEmpty(const OwnedString& domain) {
+    return !domain.present || !domain.View().length || Equals(domain, "nullOrigin");
 }
 
 bool ConversionIsValid(const Conversion& conversion) {
     return conversion.data <= MaxEntropy && conversion.priority <= MaxEntropy;
 }
 
-bool IsValid(const AdClickAttribution& self) {
-    return self.conversion.engaged && ConversionIsValid(self.conversion.value) && self.campaignId <= MaxEntropy && !DomainIsEmpty(self.source) &&
-           !DomainIsEmpty(self.destination) && self.earliestTimeToSend.engaged;
+bool IsValid(const AdClickAttribution& self, const OwnedString& source, const OwnedString& destination) {
+    return self.conversion.engaged && ConversionIsValid(self.conversion.value) && self.campaignId <= MaxEntropy && !DomainIsEmpty(source) &&
+           !DomainIsEmpty(destination) && self.earliestTimeToSend.engaged;
 }
 
-const AdClickAttribution& Checked(const AdClickAttribution* self) {
+AdClickAttribution ReadAttribution(const AdClickAttribution* self, const char* function) {
     if (!self) throw std::invalid_argument("WebCore::AdClickAttribution: null this");
-    return *self;
-}
-
-AdClickAttribution& Checked(AdClickAttribution* self) {
-    if (!self) throw std::invalid_argument("WebCore::AdClickAttribution: null this");
-    return *self;
+    return ReadGuest(self, function);
 }
 
 const Conversion& RequiredConversion(const AdClickAttribution& self) {
@@ -146,11 +224,8 @@ double RandomNumber() {
     return static_cast<double>(bits) / (static_cast<double>(std::numeric_limits<std::uint32_t>::max()) + 1.0);
 }
 
-StringView WholeString(const URL& url) {
-    if (!url.impl) return StringView{nullptr, 0, true};
-    const StringView view = NKWebKit::WtfAbi::ViewOf(url.impl);
-    if (view.length && !view.data) throw std::invalid_argument("WebCore::AdClickAttribution: URL string with null characters and a nonzero length");
-    return view;
+OwnedString CopyUrlString(const URL& url, const char* function) {
+    return CopyGuestString(url.impl, "WebCore::AdClickAttribution: URL string with null characters and a nonzero length", function);
 }
 
 StringView Substring(const StringView& view, unsigned start, unsigned length) {
@@ -220,67 +295,93 @@ ExpectedConversion* APS5_VABI _ZN7WebCore18AdClickAttribution22parseConversionRe
     constexpr unsigned PrioritySize = 2;
     if (!result) throw std::invalid_argument("WebCore::AdClickAttribution::parseConversionRequest: null result");
     if (!redirectURL) throw std::invalid_argument("WebCore::AdClickAttribution::parseConversionRequest: null URL");
-    std::memset(result, 0, sizeof(*result));
-    const URL& url = *redirectURL;
-    const StringView whole = WholeString(url);
+    RequireWritable(result, __func__);
+    const URL url = ReadGuest(redirectURL, __func__);
+    const OwnedString ownedWhole = CopyUrlString(url, __func__);
+    const StringView whole = ownedWhole.View();
+    ExpectedConversion output{};
+    std::memset(&output, 0, sizeof(output));
     const bool hasCredentials = url.passwordEnd > url.userStart;
     const bool hasQuery = url.queryEnd > url.pathEnd;
     const bool hasFragment = (url.bits & 1) && whole.length > url.queryEnd;
-    if (!ProtocolIsHttps(url, whole) || hasCredentials || hasQuery || hasFragment) return result;
+    if (!ProtocolIsHttps(url, whole) || hasCredentials || hasQuery || hasFragment) {
+        WriteGuest(result, output, __func__);
+        return result;
+    }
     const unsigned pathStart = url.hostEnd + ((url.bits >> 3) & 7);
     const StringView path = Substring(whole, pathStart, url.pathEnd - pathStart);
-    if (!path.length || !StartsWith(path, Prefix)) return result;
+    if (!path.length || !StartsWith(path, Prefix)) {
+        WriteGuest(result, output, __func__);
+        return result;
+    }
     const unsigned prefixLength = static_cast<unsigned>(Prefix.size());
     std::uint64_t data = 0;
     if (path.length == prefixLength + DataSize) {
-        if (!ToUInt64Strict(Substring(path, prefixLength, DataSize), data) || data > MaxEntropy) return result;
-        result->value = Conversion{static_cast<std::uint32_t>(data), 0, false};
-        result->has = true;
+        if (ToUInt64Strict(Substring(path, prefixLength, DataSize), data) && data <= MaxEntropy) {
+            output.value = Conversion{static_cast<std::uint32_t>(data), 0, false};
+            output.has = true;
+        }
+        WriteGuest(result, output, __func__);
         return result;
     }
     if (path.length == prefixLength + DataSize + 1 + PrioritySize) {
-        if (!ToUInt64Strict(Substring(path, prefixLength, DataSize), data) || data > MaxEntropy) return result;
         std::uint64_t priority = 0;
-        if (!ToUInt64Strict(Substring(path, prefixLength + DataSize + 1, PrioritySize), priority) || priority > MaxEntropy) return result;
-        result->value = Conversion{static_cast<std::uint32_t>(data), static_cast<std::uint32_t>(priority), false};
-        result->has = true;
+        if (ToUInt64Strict(Substring(path, prefixLength, DataSize), data) && data <= MaxEntropy &&
+            ToUInt64Strict(Substring(path, prefixLength + DataSize + 1, PrioritySize), priority) && priority <= MaxEntropy) {
+            output.value = Conversion{static_cast<std::uint32_t>(data), static_cast<std::uint32_t>(priority), false};
+            output.has = true;
+        }
+        WriteGuest(result, output, __func__);
         return result;
     }
+    WriteGuest(result, output, __func__);
     return result;
 }
 
 OptionalSeconds* APS5_VABI _ZN7WebCore18AdClickAttribution31convertAndGetEarliestTimeToSendEONS0_10ConversionE(OptionalSeconds* result, AdClickAttribution* self, const Conversion* conversion) {
     if (!result) throw std::invalid_argument("WebCore::AdClickAttribution::convertAndGetEarliestTimeToSend: null result");
-    AdClickAttribution& attribution = Checked(self);
+    AdClickAttribution attribution = ReadAttribution(self, __func__);
     if (!conversion) throw std::invalid_argument("WebCore::AdClickAttribution::convertAndGetEarliestTimeToSend: null conversion");
-    std::memset(result, 0, sizeof(*result));
-    if (!ConversionIsValid(*conversion) || (attribution.conversion.engaged && attribution.conversion.value.priority >= conversion->priority)) return result;
-    attribution.conversion.value.data = conversion->data;
-    attribution.conversion.value.priority = conversion->priority;
-    attribution.conversion.value.wasSent = conversion->wasSent;
+    const Conversion incoming = ReadGuest(conversion, __func__);
+    RequireWritable(result, __func__);
+    OptionalSeconds output{};
+    std::memset(&output, 0, sizeof(output));
+    if (!ConversionIsValid(incoming) || (attribution.conversion.engaged && attribution.conversion.value.priority >= incoming.priority)) {
+        WriteGuest(result, output, __func__);
+        return result;
+    }
+    RequireWritable(self, __func__);
+    attribution.conversion.value.data = incoming.data;
+    attribution.conversion.value.priority = incoming.priority;
+    attribution.conversion.value.wasSent = incoming.wasSent;
     attribution.conversion.engaged = true;
     const double seconds = SecondsPerDay + RandomNumber() * SecondsPerDay;
     attribution.earliestTimeToSend.value = Now() + seconds;
     attribution.earliestTimeToSend.engaged = true;
-    result->value = seconds;
-    result->engaged = true;
+    output.value = seconds;
+    output.engaged = true;
+    WriteGuest(self, attribution, __func__);
+    WriteGuest(result, output, __func__);
     return result;
 }
 
 bool APS5_VABI _ZNK7WebCore18AdClickAttribution21hasHigherPriorityThanERKS0_(const AdClickAttribution* self, const AdClickAttribution* other) {
-    const AdClickAttribution& attribution = Checked(self);
+    const AdClickAttribution attribution = ReadAttribution(self, __func__);
     if (!other) throw std::invalid_argument("WebCore::AdClickAttribution::hasHigherPriorityThan: null other");
-    if (!other->conversion.engaged) return true;
+    const AdClickAttribution target = ReadGuest(other, __func__);
+    if (!target.conversion.engaged) return true;
     if (!attribution.conversion.engaged) return false;
-    return attribution.conversion.value.priority > other->conversion.value.priority;
+    return attribution.conversion.value.priority > target.conversion.value.priority;
 }
 
 URL APS5_VABI _ZNK7WebCore18AdClickAttribution3urlEv(const AdClickAttribution* self) {
-    const AdClickAttribution& attribution = Checked(self);
-    if (!IsValid(attribution)) return URL{};
+    const AdClickAttribution attribution = ReadAttribution(self, __func__);
+    const OwnedString source = CopyGuestString(attribution.source, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
+    const OwnedString destination = CopyGuestString(attribution.destination, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
+    if (!IsValid(attribution, source, destination)) return URL{};
     Builder builder;
     builder.Append("https://");
-    builder.Append(attribution.source);
+    builder.Append(source);
     builder.Append(PathPrefix);
     builder.AppendNumber(attribution.conversion.value.data);
     builder.Append("/");
@@ -289,57 +390,70 @@ URL APS5_VABI _ZNK7WebCore18AdClickAttribution3urlEv(const AdClickAttribution* s
 }
 
 URL APS5_VABI _ZNK7WebCore18AdClickAttribution13urlForTestingERKN3WTF3URLE(const AdClickAttribution* self, const URL* baseURL) {
-    const AdClickAttribution& attribution = Checked(self);
+    const AdClickAttribution attribution = ReadAttribution(self, __func__);
     if (!baseURL) throw std::invalid_argument("WebCore::AdClickAttribution::urlForTesting: null base URL");
-    if (!Equals(attribution.source, "localhost") && !Equals(attribution.source, "127.0.0.1")) return URL{};
+    const URL base = ReadGuest(baseURL, __func__);
+    OwnedString ownedBase = CopyUrlString(base, __func__);
+    const OwnedString source = CopyGuestString(attribution.source, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
+    if (!Equals(source, "localhost") && !Equals(source, "127.0.0.1")) return URL{};
     const Conversion& conversion = RequiredConversion(attribution);
     Builder builder;
     builder.Append("?conversion=");
     builder.AppendNumber(conversion.data);
     builder.Append("&campaign=");
     builder.AppendNumber(attribution.campaignId);
-    if (baseURL->queryEnd > baseURL->pathEnd) {
+    if (base.queryEnd > base.pathEnd) {
         builder.Append("&");
-        builder.Append(Substring(WholeString(*baseURL), baseURL->pathEnd + 1, baseURL->queryEnd - (baseURL->pathEnd + 1)));
+        builder.Append(Substring(ownedBase.View(), base.pathEnd + 1, base.queryEnd - (base.pathEnd + 1)));
     }
-    return Parse(*baseURL, builder.ToString());
+    URL safeBase = base;
+    safeBase.impl = ownedBase.HostImpl();
+    return Parse(safeBase, builder.ToString());
 }
 
 URL APS5_VABI _ZNK7WebCore18AdClickAttribution8referrerEv(const AdClickAttribution* self) {
-    const AdClickAttribution& attribution = Checked(self);
-    if (!IsValid(attribution)) return URL{};
+    const AdClickAttribution attribution = ReadAttribution(self, __func__);
+    const OwnedString source = CopyGuestString(attribution.source, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
+    const OwnedString destination = CopyGuestString(attribution.destination, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
+    if (!IsValid(attribution, source, destination)) return URL{};
     Builder builder;
     builder.Append("https://");
-    builder.Append(attribution.destination);
+    builder.Append(destination);
     builder.Append("/");
     return ValidOrNull(Parse(URL{}, builder.ToString()));
 }
 
 void APS5_VABI _ZN7WebCore18AdClickAttribution13markAsExpiredEv(AdClickAttribution* self) {
-    Checked(self).timeOfAdClick = 0.0;
+    AdClickAttribution attribution = ReadAttribution(self, __func__);
+    attribution.timeOfAdClick = 0.0;
+    WriteGuest(self, attribution, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore18AdClickAttribution10hasExpiredEv(const AdClickAttribution* self) {
-    return Now() > Checked(self).timeOfAdClick + MaxAge;
+    return Now() > ReadAttribution(self, __func__).timeOfAdClick + MaxAge;
 }
 
 void APS5_VABI _ZN7WebCore18AdClickAttribution20markConversionAsSentEv(AdClickAttribution* self) {
-    AdClickAttribution& attribution = Checked(self);
-    if (attribution.conversion.engaged) attribution.conversion.value.wasSent = true;
+    AdClickAttribution attribution = ReadAttribution(self, __func__);
+    if (!attribution.conversion.engaged) return;
+    attribution.conversion.value.wasSent = true;
+    WriteGuest(self, attribution, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore18AdClickAttribution17wasConversionSentEv(const AdClickAttribution* self) {
-    const AdClickAttribution& attribution = Checked(self);
+    const AdClickAttribution attribution = ReadAttribution(self, __func__);
     return attribution.conversion.engaged && attribution.conversion.value.wasSent;
 }
 
 String APS5_VABI _ZNK7WebCore18AdClickAttribution8toStringEv(const AdClickAttribution* self) {
-    const AdClickAttribution& attribution = Checked(self);
+    const AdClickAttribution attribution = ReadAttribution(self, __func__);
+    const OwnedString source = CopyGuestString(attribution.source, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
+    const OwnedString destination = CopyGuestString(attribution.destination, "WebCore::AdClickAttribution: string with null characters and a nonzero length", __func__);
     Builder builder;
     builder.Append("Source: ");
-    builder.Append(attribution.source);
+    builder.Append(source);
     builder.Append("\nDestination: ");
-    builder.Append(attribution.destination);
+    builder.Append(destination);
     builder.Append("\nCampaign ID: ");
     builder.AppendNumber(attribution.campaignId);
     if (attribution.conversion.engaged) {
