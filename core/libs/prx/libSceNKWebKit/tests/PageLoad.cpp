@@ -2339,6 +2339,14 @@ void TestInsecureContentOfAPage() {
         scene.Load("<form action=secured:x></form><form action=other:x></form>", "https://example.test/2");
         WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Secured").Get());
         ExpectEvents(EventsOfParsing(scene), "\n. wNet dNet", __LINE__);
+
+        Scene waiting("a scheme that another context calls secure before the process starts");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("another").Get());
+        waiting.Load("<form action=another:x></form>");
+        ExpectEvents(EventsOfParsing(waiting), "\n. wNet dNet", __LINE__);
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("late").Get());
+        waiting.Load("<form action=late:x></form>", "https://example.test/2");
+        ExpectEvents(EventsOfParsing(waiting), "\n. wSec dSec wNet dNet", __LINE__);
     }
     {
         const ProgramOf program(0x08600000);

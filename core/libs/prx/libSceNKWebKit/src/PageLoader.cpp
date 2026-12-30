@@ -977,11 +977,15 @@ void PageLoader::Terminate() {
 
 DocumentSettings PageLoader::documentSettings() const {
     const auto& preferences = static_cast<const Preferences&>(*page.preferences);
+    const auto joined = [](std::vector<std::string> schemes, const std::vector<std::string>& more) {
+        schemes.insert(schemes.end(), more.begin(), more.end());
+        return schemes;
+    };
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
             preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))},
-        PoolOf(page).secureSchemes, PoolOf(page).bypassingCSPSchemes};
+        joined(PoolOf(page).secureSchemes, process->schemesAtLaunch.secure), joined(PoolOf(page).bypassingCSPSchemes, process->schemesAtLaunch.bypassingCSP)};
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -1205,6 +1209,7 @@ void PageLoader::launchProcess(const char* function) {
         launched->launched = true;
         launched->running = true;
         launched->context = Retained<Object>::Share(&pool);
+        launched->schemesAtLaunch = SchemesOfProgram();
         launched->connection = Make<Connection>();
         dispatchInOrder([launching = std::weak_ptr(launched), sharedPool = Retained<ProcessPool>::Share(&pool)] {
             if (const auto process = launching.lock()) DidFinishLaunching(*sharedPool, *process);

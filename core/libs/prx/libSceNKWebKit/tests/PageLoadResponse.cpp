@@ -233,10 +233,9 @@ void TestUserAgent() {
 void TestSecurityPolicies() {
     const std::string type = "Content-Type: text/html\r\n", header = "Content-Security-Policy: ", reportOnly = "Content-Security-Policy-Report-Only: ";
     const std::string script = "NKWebKit page load: a document with the element script not implemented", link = "NKWebKit page load: a document with the element link not implemented";
-    const auto loads = [](std::string_view body, const std::string& headers, const char* bypassingScheme = nullptr) {
+    const auto loadsIn = [](NetworkScene& scene, std::string_view body, const std::string& headers) {
         server->Serve("policy", {PageOf(body, headers)});
-        NetworkScene scene;
-        if (bypassingScheme) WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(scene.context.Get(), Owned(WKStringCreateWithUTF8CString(bypassingScheme)).Get());
+        scene.Take();
         scene.LoadURL("policy");
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
         while (scene.events.find("\nfinish") == std::string::npos && std::chrono::steady_clock::now() < end) {
@@ -245,7 +244,16 @@ void TestSecurityPolicies() {
         }
         return TitleOf(scene);
     };
-    constexpr std::string_view scripts = "<title>Shown</title><script>1</script><script src=/a.js></script>", sheet = "<title>Shown</title><link rel=stylesheet href=byp:x>";
+    const auto bypass = [](const Scene& scene, const std::string& scheme) {
+        WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(scene.context.Get(), Owned(WKStringCreateWithUTF8CString(scheme.c_str())).Get());
+    };
+    const auto loads = [&](std::string_view body, const std::string& headers, const std::string& bypassingScheme = {}) {
+        NetworkScene scene;
+        if (!bypassingScheme.empty()) bypass(scene, bypassingScheme);
+        return loadsIn(scene, body, headers);
+    };
+    constexpr std::string_view scripts = "<title>Shown</title><script>1</script><script src=/a.js></script>";
+    const std::string number = std::to_string(Program() >> 24), sheet = "<title>Shown</title><link rel=stylesheet href=", stars = type + header + "style-src *\r\n";
     RequireText(loads(scripts, type), script);
     RequireText(loads(scripts, type + header + "script-src 'none'\r\n"), "Shown");
     RequireText(loads(scripts, type + header + "script-src *\r\n"), script);
@@ -258,10 +266,22 @@ void TestSecurityPolicies() {
     RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "script-src 'self'\r\n"), "Shown");
     RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "sandbox\r\n"), "Shown");
     RequireText(loads("<title>Shown</title><style>@import 'x'</style><p style='background:url(x)'>", type + header + "style-src 'self'\r\n"), "Shown");
-    RequireText(loads(sheet, type), link);
-    RequireText(loads(sheet, type + header + "style-src *\r\n"), "Shown");
-    RequireText(loads(sheet, type + header + "style-src *\r\n", "byp"), link);
-    RequireText(loads(sheet, type + header + "style-src *\r\n", "Byp"), Program() < ProgramSdk::Sdk900 ? link : "Shown");
+    RequireText(loads(sheet + "own" + number + ":x>", type), link);
+    RequireText(loads(sheet + "own" + number + ":x>", stars), "Shown");
+    RequireText(loads(sheet + "own" + number + ":x>", stars, "own" + number), link);
+    RequireText(loads(sheet + "cap" + number + ":x>", stars, "Cap" + number), Program() < ProgramSdk::Sdk900 ? link : "Shown");
+
+    const std::string ofAnother = sheet + "another" + number + ":x>", late = sheet + "late" + number + ":x>";
+    NetworkScene running, registering, waiting;
+    RequireText(loadsIn(running, ofAnother, stars), "Shown");
+    bypass(registering, "another" + number);
+    RequireText(loadsIn(running, ofAnother, stars), "Shown");
+    RequireText(loadsIn(waiting, ofAnother, stars), link);
+    WKPageTerminate(running.page);
+    RequireText(loadsIn(running, ofAnother, stars), link);
+    RequireText(loadsIn(registering, late, stars), "Shown");
+    bypass(registering, "late" + number);
+    RequireText(loadsIn(registering, late, stars), link);
 }
 
 }  // namespace
