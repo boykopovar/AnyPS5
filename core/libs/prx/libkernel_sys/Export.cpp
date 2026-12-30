@@ -500,13 +500,13 @@ int APS5_VABI fork_nid_postfix(void) {
     }
     UnlockGuestLibcAfterForkParent_nid_no_patch();
     UnlockGuestKernelAfterForkParent_nid_no_patch();
+    for (const auto& handler : handlers)
+        if (handler.parent != nullptr) handler.parent();
     if (child < 0) {
         const int guestError = GuestErrnoFromHost_nid_no_patch(forkErrno);
         *__error_nid_no_patch() = guestError;
         return -1;
     }
-    for (const auto& handler : handlers)
-        if (handler.parent != nullptr) handler.parent();
     errno = entryErrno;
     return static_cast<int>(child);
 #endif

@@ -16,6 +16,7 @@
 #include <limits>
 #include <iterator>
 #include <map>
+#include <new>
 #include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1437,6 +1438,35 @@ Lease GuestAllocationsAcquireAll_nid_postfix() {
     auto ranges = std::make_shared<const RangeList>(std::move(every));
     if (registry().retiring.empty()) registry().allLease = ranges;
     return Lease(std::move(ranges));
+}
+
+extern "C" void LockGuestAllocationRegistryForFork_nid_no_patch() {
+    registry().mutex.lock();
+}
+
+extern "C" void LockGuestAllocationChangeLogForFork_nid_no_patch() {
+    changeLog().mutex.lock();
+}
+
+extern "C" void UnlockGuestAllocationChangeLogAfterForkParent_nid_no_patch() {
+    changeLog().mutex.unlock();
+}
+
+extern "C" void UnlockGuestAllocationRegistryAfterForkParent_nid_no_patch() {
+    registry().mutex.unlock();
+}
+
+extern "C" void ResetGuestAllocationRegistryAfterForkChild_nid_no_patch() {
+    retiringRanges.store(0, std::memory_order_release);
+    auto& log = changeLog();
+    new (&log.mutex) std::mutex();
+    log.retiring.clear();
+    auto& state = registry();
+    new (&state.mutex) std::mutex();
+    state.readableLease.reset();
+    state.allLease.reset();
+    state.listed.clear();
+    state.retiring.clear();
 }
 
 }

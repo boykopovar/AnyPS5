@@ -3,6 +3,11 @@
 extern "C" void LockGuestHeapForFork_nid_no_patch();
 extern "C" void UnlockGuestHeapAfterForkParent_nid_no_patch();
 extern "C" void ResetGuestHeapAfterForkChild_nid_no_patch();
+extern "C" void LockGuestAllocationRegistryForFork_nid_no_patch();
+extern "C" void LockGuestAllocationChangeLogForFork_nid_no_patch();
+extern "C" void UnlockGuestAllocationChangeLogAfterForkParent_nid_no_patch();
+extern "C" void UnlockGuestAllocationRegistryAfterForkParent_nid_no_patch();
+extern "C" void ResetGuestAllocationRegistryAfterForkChild_nid_no_patch();
 extern "C" void LockGuestArenaForFork_nid_no_patch();
 extern "C" void UnlockGuestArenaAfterForkParent_nid_no_patch();
 extern "C" void ResetGuestArenaAfterForkChild_nid_no_patch();
@@ -14,7 +19,9 @@ extern "C" void UnlockGuestPathsAfterForkParent_nid_no_patch();
 extern "C" void ResetGuestPathsAfterForkChild_nid_no_patch();
 
 extern "C" void LockGuestLibcForFork_nid_no_patch() {
+    LockGuestAllocationRegistryForFork_nid_no_patch();
     LockGuestHeapForFork_nid_no_patch();
+    LockGuestAllocationChangeLogForFork_nid_no_patch();
     LockGuestArenaForFork_nid_no_patch();
     LockGuestEnvironmentForFork_nid_no_patch();
     LockGuestPathsForFork_nid_no_patch();
@@ -24,7 +31,9 @@ extern "C" void UnlockGuestLibcAfterForkParent_nid_no_patch() {
     UnlockGuestPathsAfterForkParent_nid_no_patch();
     UnlockGuestEnvironmentAfterForkParent_nid_no_patch();
     UnlockGuestArenaAfterForkParent_nid_no_patch();
+    UnlockGuestAllocationChangeLogAfterForkParent_nid_no_patch();
     UnlockGuestHeapAfterForkParent_nid_no_patch();
+    UnlockGuestAllocationRegistryAfterForkParent_nid_no_patch();
 }
 
 extern "C" void ResetGuestLibcAfterForkChild_nid_no_patch() {
@@ -32,4 +41,5 @@ extern "C" void ResetGuestLibcAfterForkChild_nid_no_patch() {
     ResetGuestArenaAfterForkChild_nid_no_patch();
     ResetGuestEnvironmentAfterForkChild_nid_no_patch();
     ResetGuestPathsAfterForkChild_nid_no_patch();
+    ResetGuestAllocationRegistryAfterForkChild_nid_no_patch();
 }

@@ -1695,6 +1695,7 @@ extern "C" void ResetGuestSignalsAfterForkChild_nid_no_patch() {
     for (auto& word : pending.words) word.store(0, std::memory_order_relaxed);
     for (auto& timer : pending.timers) timer = {};
 #ifndef _WIN32
+    const bool relayed = pending.wakeWriter.load(std::memory_order_acquire) >= 0;
     if (const int reader = pending.wakeReader.exchange(-1, std::memory_order_acq_rel); reader >= 0) ::close(reader);
     if (const int writer = pending.wakeWriter.exchange(-1, std::memory_order_acq_rel); writer >= 0) ::close(writer);
 #endif
@@ -1715,7 +1716,13 @@ extern "C" void ResetGuestSignalsAfterForkChild_nid_no_patch() {
         timer.armer = nullptr;
     }
     threads.byThread.clear();
-    if (currentSignals != nullptr) threads.byThread[scePthreadGetthreadid()] = currentSignals;
+    if (currentSignals != nullptr) {
+        currentSignals->raised.store(0, std::memory_order_relaxed);
+        threads.byThread[scePthreadGetthreadid()] = currentSignals;
+    }
+#ifndef _WIN32
+    if (relayed) EnsureWakeRelay();
+#endif
 }
 
 namespace {

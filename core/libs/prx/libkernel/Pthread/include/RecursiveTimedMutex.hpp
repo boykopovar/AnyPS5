@@ -6,7 +6,6 @@
 #include <mutex>
 #include <thread>
 
-#ifdef _LIBCPP_VERSION
 class RecursiveTimedMutex {
 public:
     void lock() {
@@ -47,8 +46,5 @@ private:
     std::atomic<std::thread::id> owner{};
     int nested = 0;
 };
-#else
-using RecursiveTimedMutex = std::recursive_timed_mutex;
-#endif
 
 #endif

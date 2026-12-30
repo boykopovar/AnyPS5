@@ -2,17 +2,25 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Atfork.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #ifdef _WIN32
 #include <stdexcept>
 #else
+#include <signal.h>
 #include <unistd.h>
 #endif
+
+extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, void (*hook)(Pthread));
 
 namespace {
 
@@ -62,6 +70,10 @@ void ReadAll(int descriptor, void* destination, std::size_t bytes) {
     }
 }
 
+void WriteAll(int descriptor, const void* source, std::size_t bytes) {
+    Require(write_nid_postfix(descriptor, reinterpret_cast<const char*>(source), bytes) == static_cast<std::int64_t>(bytes), "writing the child report");
+}
+
 void RunFork(int iteration) {
     int descriptors[2]{-1, -1};
     Require(pipe_nid_postfix(descriptors) == 0, "creating the report pipe");
@@ -107,6 +119,251 @@ void RunFork(int iteration) {
     Require(close_nid_postfix(descriptors[1]) == 0, "closing report writer");
     static_cast<void>(iteration);
 }
+
+PthreadMutex recursiveMutex = nullptr;
+
+void APS5_VABI PrepareRecursive() {
+    Require(pthread_mutex_lock_nid_postfix(&recursiveMutex) == 0, "locking the recursive mutex in prepare");
+    Require(pthread_mutex_lock_nid_postfix(&recursiveMutex) == 0, "relocking the recursive mutex in prepare");
+}
+
+void APS5_VABI ParentRecursive() {
+    Require(pthread_mutex_unlock_nid_postfix(&recursiveMutex) == 0, "unlocking the recursive mutex in parent A");
+    Require(pthread_mutex_unlock_nid_postfix(&recursiveMutex) == 0, "unlocking the recursive mutex in parent B");
+}
+
+void APS5_VABI ChildRecursive() {
+    Require(pthread_mutex_unlock_nid_postfix(&recursiveMutex) == 0, "unlocking the recursive mutex in child A");
+    Require(pthread_mutex_unlock_nid_postfix(&recursiveMutex) == 0, "unlocking the recursive mutex in child B");
+}
+
+void RunRecursiveMutexFork() {
+    PthreadMutexattr attribute = nullptr;
+    Require(pthread_mutexattr_init_nid_postfix(&attribute) == 0, "initializing the recursive mutex attribute");
+    Require(pthread_mutexattr_settype_nid_postfix(&attribute, 2) == 0, "setting the recursive mutex type");
+    Require(pthread_mutex_init_nid_postfix(&recursiveMutex, &attribute) == 0, "initializing the recursive mutex");
+    Require(pthread_mutexattr_destroy_nid_postfix(&attribute) == 0, "destroying the recursive mutex attribute");
+    Require(pthread_atfork_nid_postfix(PrepareRecursive, ParentRecursive, ChildRecursive) == 0, "registering the recursive mutex atfork handlers");
+    int descriptors[2]{-1, -1};
+    Require(pipe_nid_postfix(descriptors) == 0, "creating the recursive mutex report pipe");
+    const int child = fork_nid_postfix();
+    if (child == 0) {
+        int report[2]{-1, -1};
+        report[0] = pthread_mutex_trylock_nid_postfix(&recursiveMutex);
+        if (report[0] == 0) report[1] = pthread_mutex_unlock_nid_postfix(&recursiveMutex);
+        WriteAll(descriptors[1], report, sizeof(report));
+        ::_exit(ExpectedExit);
+    }
+    Require(child > 0, "recursive mutex fork returned the child pid");
+    Require(pthread_mutex_trylock_nid_postfix(&recursiveMutex) == 0, "recursive mutex inherited locked in parent after fork");
+    Require(pthread_mutex_unlock_nid_postfix(&recursiveMutex) == 0, "unlocking the recursive mutex in the parent after fork");
+    int status = 0;
+    Require(waitpid_nid_postfix(child, &status, 0) == child, "reaping the recursive mutex child");
+    Require(status == (ExpectedExit << 8), "recursive mutex child exit status");
+    int report[2]{-1, -1};
+    ReadAll(descriptors[0], report, sizeof(report));
+    Require(close_nid_postfix(descriptors[0]) == 0, "closing the recursive mutex report reader");
+    Require(close_nid_postfix(descriptors[1]) == 0, "closing the recursive mutex report writer");
+    Require(report[0] == 0 && report[1] == 0, "recursive mutex unavailable in the child after fork");
+}
+
+struct RegistryForkState {
+    std::atomic<int> ready{0};
+    std::atomic<int> go{0};
+    int reportDescriptor = -1;
+    int child = 43981;
+};
+
+void* APS5_VABI RegistryForkWorker(void* argument) {
+    auto& state = *static_cast<RegistryForkState*>(argument);
+    state.ready.store(1, std::memory_order_release);
+    while (state.go.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    const int child = fork_nid_postfix();
+    if (child == 0) {
+        int report = 0;
+        try {
+            void* block = GuestHeap::GuestHeapAllocate_nid_postfix(64);
+            if (block != nullptr) {
+                std::memset(block, 0x5a, 64);
+                GuestHeap::GuestHeapFree_nid_postfix(block);
+                report = 39713;
+            }
+        } catch (...) { report = 0; }
+        WriteAll(state.reportDescriptor, &report, sizeof(report));
+        ::_exit(ExpectedExit);
+    }
+    state.child = child;
+    return nullptr;
+}
+
+Pthread registryForkThread = nullptr;
+
+void RunAllocationRegistryFork() {
+    int descriptors[2]{-1, -1};
+    Require(pipe_nid_postfix(descriptors) == 0, "creating the registry report pipe");
+    RegistryForkState state;
+    state.reportDescriptor = descriptors[1];
+    Require(scePthreadCreate(&registryForkThread, nullptr, RegistryForkWorker, &state, nullptr) == 0, "creating the registry fork worker");
+    while (state.ready.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    void* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+    state.go.store(1, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    Require(scePthreadJoin(registryForkThread, nullptr) == 0, "joining the registry fork worker");
+    Require(state.child > 0, "registry fork returned the child pid");
+    int status = 0;
+    Require(waitpid_nid_postfix(state.child, &status, 0) == state.child, "reaping the registry fork child");
+    Require(status == (ExpectedExit << 8), "registry fork child exit status");
+    int report = 0;
+    ReadAll(descriptors[0], &report, sizeof(report));
+    Require(close_nid_postfix(descriptors[0]) == 0, "closing the registry report reader");
+    Require(close_nid_postfix(descriptors[1]) == 0, "closing the registry report writer");
+    Require(report == 39713, "guest heap allocation blocked in the fork child");
+}
+
+Pthread joinedTarget = nullptr;
+Pthread recycleThread = nullptr;
+Pthread cacheForkThread = nullptr;
+std::atomic<int> releaseEntered{0};
+std::atomic<int> releaseGate{0};
+
+void* APS5_VABI ImmediateEntry(void*) {
+    return nullptr;
+}
+
+void BlockFinalRelease(Pthread) {
+    releaseEntered.store(1, std::memory_order_release);
+    while (releaseGate.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+}
+
+struct RecycleForkState {
+    std::atomic<int> ready{0};
+    std::atomic<int> start{0};
+    int reportDescriptor = -1;
+    int child = 43981;
+};
+
+void* APS5_VABI RecycleJoinedWorker(void*) {
+    const int created = scePthreadCreate(&joinedTarget, nullptr, ImmediateEntry, nullptr, nullptr);
+    Require(created == 0, "recreating a guest thread over the retained handle failed");
+    return nullptr;
+}
+
+void* APS5_VABI CacheForkWorker(void* argument) {
+    auto& state = *static_cast<RecycleForkState*>(argument);
+    state.ready.store(1, std::memory_order_release);
+    while (state.start.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    const int child = fork_nid_postfix();
+    if (child == 0) {
+        Pthread childThread = nullptr;
+        int report[2]{-1, -1};
+        report[0] = scePthreadCreate(&childThread, nullptr, ImmediateEntry, nullptr, nullptr);
+        if (report[0] == 0) report[1] = scePthreadJoin(childThread, nullptr);
+        WriteAll(state.reportDescriptor, report, sizeof(report));
+        ::_exit(ExpectedExit);
+    }
+    state.child = child;
+    return nullptr;
+}
+
+void RunJoinedThreadCacheFork() {
+    Require(scePthreadCreate(&joinedTarget, nullptr, ImmediateEntry, nullptr, nullptr) == 0, "creating the retained thread");
+    Require(scePthreadJoin(joinedTarget, nullptr) == 0, "joining the retained thread");
+    APS5_Test_SetFinalThreadReleaseHook(joinedTarget, BlockFinalRelease);
+    int descriptors[2]{-1, -1};
+    Require(pipe_nid_postfix(descriptors) == 0, "creating the joined cache report pipe");
+    RecycleForkState state;
+    state.reportDescriptor = descriptors[1];
+    Require(scePthreadCreate(&cacheForkThread, nullptr, CacheForkWorker, &state, nullptr) == 0, "creating the cache fork worker");
+    while (state.ready.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    Require(scePthreadCreate(&recycleThread, nullptr, RecycleJoinedWorker, &state, nullptr) == 0, "creating the cache recycle worker");
+    while (releaseEntered.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    state.start.store(1, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    releaseGate.store(1, std::memory_order_release);
+    Require(scePthreadJoin(recycleThread, nullptr) == 0, "joining the cache recycle worker");
+    Require(scePthreadJoin(cacheForkThread, nullptr) == 0, "joining the cache fork worker");
+    Require(state.child > 0, "joined cache fork returned the child pid");
+    int status = 0;
+    Require(waitpid_nid_postfix(state.child, &status, 0) == state.child, "reaping the joined cache child");
+    Require(status == (ExpectedExit << 8), "joined cache child exit status");
+    int report[2]{-1, -1};
+    ReadAll(descriptors[0], report, sizeof(report));
+    Require(close_nid_postfix(descriptors[0]) == 0, "closing the joined cache report reader");
+    Require(close_nid_postfix(descriptors[1]) == 0, "closing the joined cache report writer");
+    Require(scePthreadJoin(joinedTarget, nullptr) == 0, "joining the replacement thread");
+    Require(report[0] == 0 && report[1] == 0, "guest thread creation blocked in the fork child");
+}
+
+int exceptionDelivered = 0;
+
+void APS5_VABI TermHandler(int) {}
+
+void APS5_VABI ExceptionHandler(int, void*) {
+    ++exceptionDelivered;
+}
+
+void RunWakeRelayFork() {
+    const GuestHandler previousHandler = signal_nid_postfix(15, TermHandler);
+    Require(reinterpret_cast<std::uintptr_t>(previousHandler) != static_cast<std::uintptr_t>(-1), "installing the term handler");
+    int descriptors[2]{-1, -1};
+    Require(pipe_nid_postfix(descriptors) == 0, "creating the wake relay report pipe");
+    const int child = fork_nid_postfix();
+    if (child == 0) {
+        GuestSignalSet blocked{};
+        Require(sigaddset_nid_postfix(&blocked, 15) == 0, "building the term signal set");
+        Require(_sigprocmask_nid_postfix(1, &blocked, nullptr) == 0, "blocking the term signal");
+        const char ready = 1;
+        WriteAll(descriptors[1], &ready, sizeof(ready));
+        const KernelTimespec timeout{2, 0};
+        const int received = sigtimedwait_nid_postfix(&blocked, nullptr, &timeout);
+        const int error = *__error_nid_postfix();
+        const int report[2]{received, received == 15 ? 0 : error};
+        WriteAll(descriptors[1], report, sizeof(report));
+        ::_exit(ExpectedExit);
+    }
+    Require(child > 0, "wake relay fork returned the child pid");
+    char ready = 0;
+    ReadAll(descriptors[0], &ready, sizeof(ready));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(::kill(child, SIGTERM) == 0, "sending SIGTERM to the fork child");
+    int status = 0;
+    Require(waitpid_nid_postfix(child, &status, 0) == child, "reaping the wake relay child");
+    Require(status == (ExpectedExit << 8), "wake relay child exit status");
+    int report[2]{-1, -1};
+    ReadAll(descriptors[0], report, sizeof(report));
+    Require(close_nid_postfix(descriptors[0]) == 0, "closing the wake relay report reader");
+    Require(close_nid_postfix(descriptors[1]) == 0, "closing the wake relay report writer");
+    Require(report[0] == 15, "the inherited term handler did not wake sigtimedwait in the child");
+    signal_nid_postfix(15, previousHandler);
+}
+
+void RunRaisedSignalFork() {
+    GuestSignalSet blocked{};
+    Require(sigaddset_nid_postfix(&blocked, 30) == 0, "building the raised signal set");
+    Require(_sigprocmask_nid_postfix(1, &blocked, nullptr) == 0, "blocking the raised signal");
+    Require(sceKernelInstallExceptionHandler(30, reinterpret_cast<void*>(&ExceptionHandler)) == 0, "installing the exception handler");
+    Require(sceKernelRaiseException(scePthreadSelf(), 30) == 0, "raising the held exception");
+    int descriptors[2]{-1, -1};
+    Require(pipe_nid_postfix(descriptors) == 0, "creating the raised signal report pipe");
+    const int child = fork_nid_postfix();
+    if (child == 0) {
+        Require(_sigprocmask_nid_postfix(2, &blocked, nullptr) == 0, "unblocking the raised signal in the child");
+        const int report[1]{exceptionDelivered};
+        WriteAll(descriptors[1], report, sizeof(report));
+        ::_exit(ExpectedExit);
+    }
+    Require(child > 0, "raised signal fork returned the child pid");
+    int status = 0;
+    Require(waitpid_nid_postfix(child, &status, 0) == child, "reaping the raised signal child");
+    Require(status == (ExpectedExit << 8), "raised signal child exit status");
+    int report = -1;
+    ReadAll(descriptors[0], &report, sizeof(report));
+    Require(close_nid_postfix(descriptors[0]) == 0, "closing the raised signal report reader");
+    Require(close_nid_postfix(descriptors[1]) == 0, "closing the raised signal report writer");
+    Require(report == 0, "the child delivered the parent held exception");
+    Require(sceKernelRemoveExceptionHandler(30) == 0, "removing the exception handler");
+}
 #endif
 
 }
@@ -126,6 +383,11 @@ int main() {
     Require(pthread_atfork_nid_postfix(PrepareB, ParentB, ChildB) == 0, "registering atfork B");
     RunFork(0);
     RunFork(1);
+    RunRecursiveMutexFork();
+    RunAllocationRegistryFork();
+    RunJoinedThreadCacheFork();
+    RunWakeRelayFork();
+    RunRaisedSignalFork();
     return 0;
 #endif
 }

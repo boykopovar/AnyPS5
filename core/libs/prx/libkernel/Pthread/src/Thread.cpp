@@ -2372,14 +2372,17 @@ void ApplyHostThreadPriority(PthreadPrivate* thread, int priority) {
 }
 
 extern "C" void LockGuestThreadsForFork_nid_no_patch() {
+    joinedLock.lock();
     CpuClocks().lock.lock();
 }
 
 extern "C" void UnlockGuestThreadsAfterForkParent_nid_no_patch() {
     CpuClocks().lock.unlock();
+    joinedLock.unlock();
 }
 
 extern "C" void ResetGuestThreadsAfterForkChild_nid_no_patch() {
+    new (&joinedLock) std::mutex();
     auto& registry = CpuClocks();
     new (&registry.lock) std::mutex();
     auto* self = CurrentGuestState().current;

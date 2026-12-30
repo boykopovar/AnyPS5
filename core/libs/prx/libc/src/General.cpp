@@ -1806,18 +1806,21 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
     if (buffer && size == 0) { errno = 22; return nullptr; }
     if (buffer && size == 1) { errno = 34; return nullptr; }
     try {
-        auto& state = Directories();
-        std::lock_guard lock(state.mutex);
-        std::error_code error;
+        std::string path;
+        {
+            auto& state = Directories();
+            std::lock_guard lock(state.mutex);
+            std::error_code error;
 #ifdef _WIN32
-        if (!IsDirectory(state.current, error)) {
+            if (!IsDirectory(state.current, error)) {
 #else
-        if (!std::filesystem::is_directory(ShortHostPath(state, state.current), error)) {
+            if (!std::filesystem::is_directory(ShortHostPath(state, state.current), error)) {
 #endif
-            errno = error ? DirectoryFailure(error) : 2; return nullptr;
+                errno = error ? DirectoryFailure(error) : 2; return nullptr;
+            }
+            const auto relative = state.current.lexically_relative(state.root);
+            path = relative == "." ? std::string("/") : "/" + GuestFileName::FromHost(relative.generic_string());
         }
-        const auto relative = state.current.lexically_relative(state.root);
-        const auto path = relative == "." ? std::string("/") : "/" + GuestFileName::FromHost(relative.generic_string());
         const auto required = path.size() + 1;
         if (buffer) {
             if (size < required) { errno = 34; return nullptr; }
