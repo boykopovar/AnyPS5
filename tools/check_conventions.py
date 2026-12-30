@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
@@ -1004,7 +1005,8 @@ def heading_anchors(text):
 
     def record(title):
         title = MARKDOWN_LINK.sub(r"\1", title).lower()
-        base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
+        base = "".join("-" if ch == " " else ch for ch in title
+                       if ch.isalnum() or ch in "-_ " or unicodedata.category(ch).startswith("M"))
         count = seen.get(base, 0)
         anchor = f"{base}-{count}" if count else base
         while anchor in anchors:

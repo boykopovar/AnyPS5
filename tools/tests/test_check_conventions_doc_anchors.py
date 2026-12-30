@@ -63,6 +63,11 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_closing_hashes_are_dropped_from_crlf_lines(self):
         self.assertEqual(feature("heading_anchors")("## Foo ##\r\n\r\n## Bar\r\n"), {"foo", "bar"})
 
+    def test_combining_marks_stay_in_the_fragment(self):
+        text = "# \u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd\n\n## Cafe\u0301 menu\n"
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"\u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd", "cafe\u0301-menu"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})
@@ -186,6 +191,14 @@ class DocAnchorCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_link_to_a_tamil_heading_of_the_same_document_passes(self):
+        heading = "\u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, {"README.md": "Readme\n"}, {"README.md": f"[top](#{heading})\n\n# {heading}\n"})
             result = self.run_checker(root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
