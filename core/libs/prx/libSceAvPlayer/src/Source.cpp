@@ -369,10 +369,13 @@ public:
             loopEpochs.clear();
             loopWarning.reset();
             audioDriving = false;
+            audioTaken = false;
+            audioSkipped = false;
             presented = false;
             lastPresented = 0;
             audioHasTimestamp = false;
             lastAudioTimestamp = 0.0;
+            earlyAudioEpoch.reset();
             reconciledAudioClock = false;
             presentationClock.Reset(static_cast<double>(start));
             for (auto* decoder : {&video, &audio}) {
@@ -576,16 +579,21 @@ private:
         return cancelledLoop(decoder.epoch) || (demuxEnded() && decoder.ended && decoder.packets.empty());
     }
 
+    bool pendingLocked(const Decoder& decoder, std::uint64_t firstEpoch) const {
+        if (!drained(decoder)) return true;
+        for (const auto& frame : decoder.frames) {
+            if (frame.epoch >= firstEpoch && !cancelledLoop(frame.epoch)) return true;
+        }
+        return false;
+    }
+
     bool finishedLocked() const {
         if (!started || reposition || demuxBusy) return false;
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
             if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && demuxState == DemuxState::End &&
                 !looping && followsClockLocked() && duration != 0 && clockMillis() >= duration) continue;
-            if (!drained(*decoder)) return false;
-            for (const auto& frame : decoder->frames) {
-                if (frame.epoch >= minEpoch && !cancelledLoop(frame.epoch)) return false;
-            }
+            if (pendingLocked(*decoder, minEpoch)) return false;
         }
         return true;
     }
@@ -640,10 +648,35 @@ private:
         reconciledAudioEpoch = clockEpoch;
     }
 
+    bool videoPending() const {
+        const auto first = syncMode == SyncModeDefault ? std::max(minEpoch, clockEpoch) : minEpoch;
+        return video.stream >= 0 && pendingLocked(video, first);
+    }
+
     void reconcileExhaustedAudioClock() {
         if (!audioDriving || !audioExhausted() || audioClockReconciled()) return;
-        if (!cancelledLoop(audio.epoch) || video.stream < 0 || presentationClock.Now() < lastAudioTimestamp) presentationClock.Rebase(lastAudioTimestamp);
+        const bool cancelled = cancelledLoop(audio.epoch);
+        const bool early = earlyAudioEpoch == clockEpoch && (demuxState == DemuxState::End || cancelled);
+        const bool ahead = presentationClock.Now() < lastAudioTimestamp;
+        if (early && ahead && videoPending()) return;
+        if (ahead || (!early && (!cancelled || video.stream < 0))) presentationClock.Rebase(lastAudioTimestamp);
         markAudioClockReconciled();
+    }
+
+    bool staleLocked(const Decoder& decoder, std::uint64_t epoch) const {
+        return epoch < minEpoch || (!decoder.video && !audioTaken && epoch < clockEpoch);
+    }
+
+    void skipUnheardAudioLocked() {
+        if (audio.stream < 0 || audioTaken) return;
+        audioSkipped = true;
+        while (!audio.frames.empty() && staleLocked(audio, audio.frames.front().epoch)) recycleFront(audio);
+        std::erase_if(audio.packets, [&](PacketItem& item) {
+            if ((item.kind != PacketKind::Data && item.kind != PacketKind::Drain) || !staleLocked(audio, item.epoch)) return false;
+            if (item.packet) audio.queuedBytes -= static_cast<std::uint64_t>(item.packet->size);
+            av_packet_free(&item.packet);
+            return true;
+        });
     }
 
     void waitBeforeAudioEof() {
@@ -672,7 +705,9 @@ private:
             const auto timestamp = static_cast<double>(front.info.timestamp);
             const bool pausedPreview = paused && front.epoch == minEpoch;
             presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
+            const bool nextPass = clockEpoch >= minEpoch;
             clockEpoch = front.epoch;
+            if (nextPass) skipUnheardAudioLocked();
         }
         if (synced || audioDriving) {
             const auto now = presentationClock.Now();
@@ -707,7 +742,11 @@ private:
             return false;
         }
         auto& frames = audio.frames;
-        while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
+        while (!frames.empty() && staleLocked(audio, frames.front().epoch)) recycleFront(audio);
+        if (audioSkipped) {
+            const auto now = presentationClock.Now();
+            while (!frames.empty() && frames.front().epoch == clockEpoch && static_cast<double>(frames.front().info.timestamp) <= now) recycleFront(audio);
+        }
         if (frames.empty() || cancelledLoop(frames.front().epoch)) {
             reconcileExhaustedAudioClock();
             return false;
@@ -723,11 +762,19 @@ private:
         audioHasTimestamp = true;
         const bool drifted = currentClock > timestamp + 50.0 || (!unsynced && timestamp > currentClock + 50.0);
         const bool exhausted = audioExhausted() && !audioClockReconciled();
-        const bool shouldRebase = !audioDriving || epoch > clockEpoch || drifted || exhausted;
+        const bool early = unsynced && audioDriving && epoch == clockEpoch && timestamp > currentClock && videoPending();
+        earlyAudioEpoch = early ? std::optional{epoch} : std::nullopt;
+        const bool shouldRebase = !audioDriving || epoch > clockEpoch || drifted || (exhausted && !early);
         audioDriving = true;
+        audioTaken = true;
+        audioSkipped = false;
         clockEpoch = std::max(clockEpoch, epoch);
-        if (shouldRebase) presentationClock.Rebase(timestamp);
-        if (exhausted) markAudioClockReconciled();
+        if (shouldRebase) {
+            presentationClock.Rebase(timestamp);
+            if (exhausted) markAudioClockReconciled();
+        } else if (exhausted) {
+            reconcileExhaustedAudioClock();
+        }
         return true;
     }
 
@@ -922,6 +969,19 @@ private:
         return static_cast<std::uint64_t>(av_rescale(1000, rate.den, rate.num));
     }
 
+    bool videoEndsBeforeTarget(int index, const AVFrame& frame, std::uint64_t timestamp, std::uint64_t target) const {
+        if (target == 0) return false;
+        const auto timeBase = format->streams[index]->time_base;
+        const auto pts = frame.best_effort_timestamp != AV_NOPTS_VALUE ? frame.best_effort_timestamp : frame.pts;
+        if (frame.duration <= 0 || pts == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) {
+            return timestamp + frameDuration(index) <= target;
+        }
+        using Wide = __int128;
+        const Wide end = (static_cast<Wide>(pts) + frame.duration) * timeBase.num * AV_TIME_BASE;
+        const Wide targetMicros = static_cast<Wide>(target) * 1000 + SourceStart(*format);
+        return end <= targetMicros * timeBase.den;
+    }
+
     std::uint64_t frameDuration() const {
         return frameDuration(video.stream.load());
     }
@@ -1025,6 +1085,7 @@ private:
                     }
                     endQueued = false;
                     presentationClock.Rebase(static_cast<double>(requested->target));
+                    earlyAudioEpoch.reset();
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
                     looping = requestedLooping;
@@ -1050,6 +1111,8 @@ private:
                     pushAll(PacketKind::Flush, demuxEpoch, requested->target);
                     demuxState = DemuxState::Reading;
                     audioDriving = false;
+                    audioTaken = false;
+                    audioSkipped = false;
                     reconciledAudioClock = false;
                 }
                 condition.NotifyAll();
@@ -1200,9 +1263,9 @@ private:
     Acquire acquireBuffer(Decoder& decoder, std::uint64_t epoch, std::uint8_t*& buffer) {
         std::unique_lock lock(mutex);
         const auto ready = [&] {
-            if (cancelledLoop(epoch)) return stopping || epoch < minEpoch;
+            if (cancelledLoop(epoch)) return stopping || staleLocked(decoder, epoch);
             if (decoder.video && decoder.free.empty()) recycleLateLocked(decoder);
-            return stopping || !decoder.free.empty() || epoch < minEpoch;
+            return stopping || !decoder.free.empty() || staleLocked(decoder, epoch);
         };
         while (!ready()) {
             const auto period = decoder.video && !cancelledLoop(epoch) && followsClockLocked() ? frameDuration() : 0;
@@ -1217,7 +1280,7 @@ private:
             } else condition.Wait(lock);
         }
         if (stopping) return Acquire::Stopping;
-        if (epoch < minEpoch) return Acquire::Stale;
+        if (staleLocked(decoder, epoch)) return Acquire::Stale;
         buffer = decoder.free.front();
         decoder.free.pop_front();
         return Acquire::Buffer;
@@ -1226,7 +1289,7 @@ private:
     void publish(Decoder& decoder, Frame frame) {
         {
             std::lock_guard lock(mutex);
-            if (frame.epoch < minEpoch) {
+            if (staleLocked(decoder, frame.epoch)) {
                 decoder.free.push_back(frame.buffer);
             } else {
                 decoder.frames.push_back(frame);
@@ -1248,7 +1311,7 @@ private:
             seamless = decoder.seamless;
             decoder.seamless = false;
         }
-        if (timestamp + frameDuration(index) <= skipBefore) {
+        if (videoEndsBeforeTarget(index, frame, timestamp, skipBefore)) {
             std::lock_guard lock(mutex);
             decoder.seamless = seamless;
             return true;
@@ -1421,8 +1484,11 @@ private:
     std::deque<std::uint64_t> loopEpochs;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> loopWarning;
     bool audioDriving = false;
+    bool audioTaken = false;
+    bool audioSkipped = false;
     bool audioHasTimestamp = false;
     double lastAudioTimestamp = 0.0;
+    std::optional<std::uint64_t> earlyAudioEpoch;
     bool reconciledAudioClock = false;
     std::uint64_t reconciledAudioEpoch = 0;
     bool holdAudioEof = false;

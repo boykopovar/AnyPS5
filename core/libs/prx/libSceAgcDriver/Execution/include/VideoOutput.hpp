@@ -40,6 +40,7 @@ public:
 class IFlipRequest {
 public:
     virtual ~IFlipRequest() = default;
+    virtual void GpuReached() {}
     virtual void GpuReady(const std::shared_ptr<FrameTiming>& timing) = 0;
     virtual void Fail(std::exception_ptr error) noexcept = 0;
 };
@@ -53,6 +54,7 @@ public:
     virtual std::shared_ptr<IRenderingWait> CaptureRenderingWait(std::uint32_t index) {
         throw std::runtime_error("VideoOut: rendering waits are unsupported by this output");
     }
+    virtual std::shared_ptr<IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) { return CaptureRenderingWait(index); }
     virtual void Fail(std::exception_ptr error) noexcept = 0;
 };
 

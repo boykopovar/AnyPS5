@@ -33,6 +33,7 @@ struct GuestSymbol {
     std::uint64_t Size;
     std::string Library;
     std::string QualifiedName;
+    std::string UnmatchedModule;
 };
 
 inline bool IdenticalOrdinaryFunctionExport(const GuestSymbol& left, const GuestSymbol& right) {

@@ -147,6 +147,11 @@ private:
     VkResult result;
 };
 
+class SamplerCreationError : public VulkanCallError {
+public:
+    using VulkanCallError::VulkanCallError;
+};
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
     if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
@@ -347,6 +352,7 @@ struct Context {
     bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool samplerFilterMinmax = false;
     bool samplerFilterMinmaxAcrossMips = false;
     bool samplerMirrorClampToEdge = false;
@@ -415,6 +421,7 @@ struct Context {
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
     bool staticSampleMaskStopsShading = true;
     bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
     bool imageViewMinLodExtension = false;

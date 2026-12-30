@@ -403,7 +403,7 @@ int main() {
             return VulkanTestSkipped;
         }
         if (!context.imageViewMinLod) {
-            std::puts("skipped, sparse level residency requires the image-view MinLod lane; the shader MinLod lane keeps every level committed");
+            std::puts(context.imageViewMinLodExtension ? "skipped, the device does not apply a T# minimum LOD through the image view (the startup probe rejected it or APS5_NO_IMAGE_VIEW_MIN_LOD is set), so textures keep every level" : "skipped, the device has no VK_EXT_image_view_min_lod, so textures keep every level");
             return VulkanTestSkipped;
         }
         if (!SparseBc1(context)) {
