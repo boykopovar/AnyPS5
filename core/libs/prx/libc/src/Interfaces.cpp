@@ -121,8 +121,9 @@ std::vector<std::uint8_t> BroadcastAddress(const std::vector<std::uint8_t>& addr
     return broadcast;
 }
 
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 constexpr std::uint8_t guestLinkFamily = 18;
+
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 constexpr std::size_t guestLinkNameArea = 8 + 16;
 constexpr std::size_t guestLinkMinimum = 54;
 constexpr std::uint8_t guestTypeOther = 0x1;
