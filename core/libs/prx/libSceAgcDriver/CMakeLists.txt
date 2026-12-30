@@ -1099,6 +1099,12 @@ foreach(agcExecutionTestName IN LISTS ANYPS5_AGC_EXECUTION_TESTS)
 endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
 
+add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
+        tests/AllocationFailure.cpp
+)
+target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+
 if(BUILD_TESTING)
     if(MINGW)
         target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
@@ -1113,11 +1119,6 @@ if(BUILD_TESTING)
     target_include_directories(agc_guest_memory_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(agc_guest_memory_test_objects PRIVATE shader_recompiler_agc_driver libc)
     set_target_properties(agc_guest_memory_test_objects PROPERTIES CXX_EXTENSIONS OFF)
-    add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
-            tests/AllocationFailure.cpp
-    )
-    target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
-    set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
 
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
