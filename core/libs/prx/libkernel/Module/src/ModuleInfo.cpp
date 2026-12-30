@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <type_traits>
 #include <vector>
 #include "SceTypes.hpp"
@@ -76,6 +77,9 @@ void SetName(TInfo& info, const std::string& name) {
 struct GuestImage {
     const void* native;
     std::uintptr_t address;
+#ifdef _WIN32
+    std::wstring path;
+#endif
 };
 
 std::uint64_t PageSpan(std::uint64_t address, std::uint64_t size) {
@@ -389,13 +393,22 @@ std::wstring ModulePath(HMODULE module) {
     std::wstring path(MAX_PATH, L'\0');
     for (;;) {
         const auto length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
-        if (length == 0) throw std::runtime_error("module info: GetModuleFileNameW failed with error " + std::to_string(GetLastError()));
+        if (length == 0) {
+            const auto error = GetLastError();
+            if (error == ERROR_MOD_NOT_FOUND) return {};
+            throw std::runtime_error("module info: GetModuleFileNameW failed with error " + std::to_string(error));
+        }
         if (length < path.size()) {
             path.resize(length);
             return path;
         }
         path.resize(path.size() * 2);
     }
+}
+
+bool PathEndsWith(const std::wstring& path, std::wstring_view suffix) {
+    return path.size() >= suffix.size() &&
+        CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) == CSTR_EQUAL;
 }
 
 std::string ImageName(HMODULE module) {
@@ -459,24 +472,24 @@ bool Fill(std::uintptr_t address, TInfo& info) {
 std::vector<GuestImage> GuestImages() {
     const HANDLE process = GetCurrentProcess();
     std::vector<HMODULE> modules(64);
-    for (;;) {
+    constexpr int maxFailures = 100;
+    for (int failures = 0;;) {
         DWORD needed = 0;
         const auto size = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
-        if (!EnumProcessModules(process, modules.data(), size, &needed))
-            throw std::runtime_error("sceKernelGetModuleList: EnumProcessModules failed with error " + std::to_string(GetLastError()));
+        if (!EnumProcessModules(process, modules.data(), size, &needed)) {
+            const auto error = GetLastError();
+            if (++failures == maxFailures) throw std::runtime_error("sceKernelGetModuleList: EnumProcessModules failed with error " + std::to_string(error));
+            Sleep(0);
+            continue;
+        }
         modules.resize(needed / sizeof(HMODULE));
         if (needed <= size) break;
     }
     const HMODULE executable = GetModuleHandleW(nullptr);
-    constexpr std::wstring_view suffix = L".prx";
     std::vector<GuestImage> images;
     for (const auto module : modules) {
-        if (module != executable) {
-            const auto path = ModulePath(module);
-            if (path.size() < suffix.size() || CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL)
-                continue;
-        }
-        images.push_back({module, reinterpret_cast<std::uintptr_t>(module)});
+        auto path = ModulePath(module);
+        if (module == executable || PathEndsWith(path, L".prx")) images.push_back({module, reinterpret_cast<std::uintptr_t>(module), std::move(path)});
     }
     return images;
 }
@@ -499,14 +512,11 @@ std::uint64_t ImageSegmentBytes(std::uintptr_t base) {
 
 std::uint64_t GuestSegmentBytes() {
     const auto executable = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    constexpr std::wstring_view suffix = L".guest.prx";
     std::uint64_t bytes = 0;
     for (const auto& image : GuestImages()) {
-        if (image.address != executable) {
-            const auto path = ModulePath(reinterpret_cast<HMODULE>(image.address));
-            if (path.size() < suffix.size() || CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL)
-                continue;
-        }
+        if (image.address != executable &&
+            (!PathEndsWith(image.path, L".guest.prx") || !PathEndsWith(ModulePath(reinterpret_cast<HMODULE>(image.address)), L".guest.prx")))
+            continue;
         bytes += ImageSegmentBytes(image.address);
     }
     return bytes;
@@ -514,9 +524,7 @@ std::uint64_t GuestSegmentBytes() {
 
 bool SystemImage(const GuestImage& image) {
     if (image.address == reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))) return false;
-    constexpr std::wstring_view suffix = L".guest.prx";
-    const auto path = ModulePath(reinterpret_cast<HMODULE>(image.address));
-    return path.size() < suffix.size() || CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL;
+    return !PathEndsWith(image.path, L".guest.prx");
 }
 #endif
 
@@ -579,7 +587,7 @@ int APS5_VABI sceKernelGetModuleInfoFromAddr_nid_no_patch(std::uint64_t address,
     MEMORY_BASIC_INFORMATION memory{};
     const bool found = Fill(static_cast<std::uintptr_t>(address), result) &&
         VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) == sizeof(memory);
-    const GuestImage image{nullptr, found ? reinterpret_cast<std::uintptr_t>(memory.AllocationBase) : 0};
+    const GuestImage image{nullptr, found ? reinterpret_cast<std::uintptr_t>(memory.AllocationBase) : 0, found ? ModulePath(reinterpret_cast<HMODULE>(memory.AllocationBase)) : std::wstring{}};
 #elif defined(__APPLE__)
     Dl_info symbol{};
     const bool found = Fill(static_cast<std::uintptr_t>(address), result) &&

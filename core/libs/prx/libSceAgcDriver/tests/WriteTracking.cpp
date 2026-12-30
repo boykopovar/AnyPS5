@@ -2720,6 +2720,35 @@ void CheckImportKeepsReadTraps() {
 #endif
 #endif
 
+void CheckImportTouchIsNotListedAsAStore() {
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    constexpr std::size_t size = 2 * Block;
+    void* memory = AllocateWatched(size);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* bytes = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, size);
+    Ranges written;
+    const auto since = CollectWrittenBlocks(base, size, std::numeric_limits<std::uint64_t>::max(), written);
+    Require(since != 0, "the block of the import touch is not collected");
+    bytes[0x9000] = 0x5a;
+    Require(ImportWatched(base, size, [&] {
+        std::thread touch([&] {
+            for (std::size_t page = 0; page < size; page += 4096) bytes[page] = bytes[page];
+            bytes[Block + 0x3000] = 0x77;
+        });
+        touch.join();
+        return true;
+    }, true, false), "the import that touches every page failed");
+    CollectWrittenBlocks(base, size, since, written);
+    Require(written == Ranges{{base, base + size}}, "a caller that keeps import touches did not get them");
+    const Ranges stores{{base + 0x9000, base + 0xa000}, {base + Block + 0x3000, base + Block + 0x4000}};
+    CollectWrittenBlocks(base, size, since, written, true);
+    Require(written == stores, "pages an import touched without changing them were listed as CPU stores, or a CPU store beside them was not");
+    bytes[0x100] = 0x33;
+    CollectWrittenBlocks(base, size, since, written, true);
+    Require(written.size() == 3 && written.front() == std::pair(base, base + 4096), "a CPU store after the import was not listed");
+}
+
 void CheckImportWindowOtherThread() {
     void* memory = AllocateWatched(2 * Block);
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -4015,6 +4044,7 @@ int main(int argc, char** argv) {
         CheckImportWindow();
         CheckImportWindowTouchIsNotAStore();
         CheckImportWindowZeroPages();
+        CheckImportTouchIsNotListedAsAStore();
         CheckImportWindowOtherThread();
         CheckImportWindowOverUnwatchedBlock();
         CheckImportWindowAcrossThreads();
