@@ -1058,6 +1058,14 @@ class ProgressTests(unittest.TestCase):
             self.run_main(["--root", directory, "--json"], libraries, shaders)
         self.assertEqual(progress.PRX, original)
 
+    def test_progress_tables_keep_counts_readable_at_narrow_widths(self):
+        page = progress.summary(*self.library_snapshot())
+        css = page.partition("<style>")[2].partition("</style>")[0]
+        narrow = css.partition("@media(max-width:1032px)")[2]
+        self.assertIn("table{overflow-wrap:anywhere}", narrow)
+        self.assertIn("td:not(:first-child,[colspan],.names){white-space:nowrap}", narrow)
+        self.assertIn("@media(max-width:480px){th,td{padding:2px}}", narrow)
+
     def test_compare_stays_a_report_of_two_snapshots(self):
         def snapshot(names):
             return {"libraries": progress.summarize([
