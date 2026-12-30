@@ -2839,7 +2839,7 @@ static void TestPortVolumeRangeLikePs4() {
     const float negativeTiny = std::bit_cast<float>(0x800116c2u);
     const float aboveFour = 4.000001f;
     const float belowFour = 3.999999f;
-    const auto check = [&](bool command, float sent, float stored, bool rendered) {
+    const auto check = [&](bool command, float sent, float stored, float gain) {
         const auto system = CreateSystem();
         const auto sampler = Sampler(system, pcm, 0);
         Patch(sampler, Mastering(system, 1));
@@ -2854,7 +2854,7 @@ static void TestPortVolumeRangeLikePs4() {
         std::vector<float> out(Grain, -1.0f);
         const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
         Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
-        for (std::size_t i = 0; rendered && i < out.size(); ++i) Require(std::isnan(stored) ? std::isnan(out[i]) : out[i] == (i < 3 ? 0.0f : 0.125f * stored));
+        for (std::size_t i = 0; i < out.size(); ++i) Require(std::isnan(gain) ? std::isnan(out[i]) : out[i] == (i < 3 ? 0.0f : 0.125f * gain));
         Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
     };
     const std::vector<std::pair<float, float>> cases{
@@ -2864,9 +2864,9 @@ static void TestPortVolumeRangeLikePs4() {
         {-aboveFour, -4.0f}, {-5.0f, -4.0f}, {-16.0f, -4.0f}, {-1e30f, -4.0f}, {-inf, -4.0f},
         {nan, nan}, {negativeNan, negativeNan}};
     for (const bool command : {false, true}) {
-        for (const auto& [sent, stored] : cases) check(command, sent, stored, true);
-        check(command, tiny, tiny, false);
-        check(command, negativeTiny, negativeTiny, false);
+        for (const auto& [sent, stored] : cases) check(command, sent, stored, stored);
+        check(command, tiny, tiny, 0.0f);
+        check(command, negativeTiny, negativeTiny, 0.0f);
     }
 
     for (const bool command : {false, true}) {

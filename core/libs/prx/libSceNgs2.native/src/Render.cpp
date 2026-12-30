@@ -440,7 +440,7 @@ static void FillPortGains(const Ngs2Voice& voice, const Ngs2Voice& source, const
     const auto* matrix = port.matrix < 0 || source.matrices[port.matrix].empty() ? nullptr : &source.matrices[port.matrix];
     const auto channels = voice.InputChannels();
     const auto sourceChannels = source.channels;
-    const float volume = port.volume;
+    const float volume = PS4_LIBRARY && std::fpclassify(port.volume) == FP_SUBNORMAL ? 0.0f : port.volume;
     if (matrix != nullptr) {
         const auto count = static_cast<std::size_t>(outputs) * sourceChannels;
         const float* levels = matrix->data();
