@@ -30,6 +30,12 @@ def number_text(value):
     return str(value) if is_finite_number(value) else "unknown"
 
 
+def display_count(value):
+    if type(value) is float and value.is_integer() and 0 <= value <= MAX_REPORT_COUNT:
+        return int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
 def count_text(value, noun):
     return f"{number_text(value)} {noun}{'' if value == 1 else 's'}"
 
@@ -188,18 +194,18 @@ def render(report, recipe=None):
     lines.append(f"Result: {result}")
     lines.append(f"Progress: {text(run.get('stage'))} after {number_text(run.get('seconds'))} seconds")
 
-    frames = run.get("framesPresented")
     if coverage.get("milestones"):
-        frames_valid = type(frames) is int and frames >= 0
-        frame_summary = count_text(frames, "frame") if frames_valid else "unknown frame count"
+        frames = display_count(run.get("framesPresented"))
+        frame_summary = count_text(frames, "frame") if frames is not None else "unknown frame count"
+        has_intervals = frames is not None and frames > 1
         fps = run.get("averageFps")
-        if frames_valid and frames > 1 and is_finite_number(fps) and fps >= 0:
+        if has_intervals and is_finite_number(fps) and fps >= 0:
             fps_text = f"{fps}.00" if type(fps) is int else f"{fps:.2f}"
             frame_summary += f", {fps_text} average FPS"
-        elif frames_valid and frames > 1:
+        elif has_intervals:
             frame_summary += ", average FPS unavailable"
         lines.append(f"Rendering: {frame_summary}")
-        frame_times = render_frame_times(run)
+        frame_times = render_frame_times(run) if has_intervals else None
         if frame_times:
             lines.append(f"Frame times: {frame_times}")
     else:

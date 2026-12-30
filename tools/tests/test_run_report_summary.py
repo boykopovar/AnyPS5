@@ -153,6 +153,22 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Rendering: 1 frame", summary)
         self.assertNotIn("average FPS", summary)
 
+    def test_whole_frame_counts_preserve_rendering_statistics(self):
+        report = self.report("stop-none.json")
+        expected = render(report)
+        report["run"]["framesPresented"] = 12580.0
+        self.assertEqual(render(report), expected)
+
+    def test_frame_times_require_two_presented_frames(self):
+        report = self.report("stop-none.json")
+        report["run"].update(frameMs={"p50": 10, "p90": 15, "p99": 20}, longestFrameMs=30)
+        for frames in (0, 1, 1.0, None, -1, 2.5, True):
+            with self.subTest(frames=frames):
+                report["run"]["framesPresented"] = frames
+                summary = render(report)
+                self.assertNotIn("Frame times:", summary)
+                self.assertNotIn("average FPS", summary)
+
     def test_cli_rejects_malformed_collected_diagnostic_lists(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"
@@ -302,6 +318,8 @@ class RunReportSummaryTests(unittest.TestCase):
         report = self.report("stop-missing-function.json")
         report["anyps5"] = {"release": "v0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567", "modified": False}
         report["stop"]["source"] = "core/libs/prx/libSceNpTrophy/Export.cpp:42"
+        report["run"].update(stage="presents", framesPresented=301, averageFps=60, fpsWindowSeconds=5)
+        report["run"]["milestones"]["firstPresent"] = 22
         report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
         report["run"]["longestFrameMs"] = 41.2
         report["run"]["redZone"] = {"leaves": 760, "unframed": 6, "imagesWithoutBounds": 1}
