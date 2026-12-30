@@ -7,6 +7,11 @@ RUN_REPORT = ROOT / "docs/user/run-report.md"
 USAGE = ROOT / "docs/user/USAGE.md"
 
 
+def section(name):
+    text = RUN_REPORT.read_text(encoding="utf-8")
+    return text.partition(f"\n## {name}\n")[2].partition("\n## ")[0]
+
+
 def rows(text):
     table = {}
     for line in text.splitlines():
@@ -17,6 +22,12 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_unknown_build_identity(self):
+        text = section("Unknown is null")
+        self.assertRegex(text, r"`anyps5\.commit`[^.]*`null`")
+        self.assertIn("no `Build` line", text)
+        self.assertNotIn("build identity is always there", text)
+
     def test_every_system_has_a_row_in_both_docs(self):
         for path in (RUN_REPORT, USAGE):
             self.assertEqual(sorted(rows(path.read_text(encoding="utf-8"))), ["Linux", "Windows", "macOS"], path.name)

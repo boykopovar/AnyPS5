@@ -65,9 +65,11 @@ The report is written once, when the run ends through the guest's `exit` or `_ex
 
 ## Unknown is null
 
-A value the runtime cannot know is `null`, never a guess. This applies to `anyps5.*`, every `game.*` and `system.*` field, the whole `system.gpu` object `run.exitCode`, `stop.source`, and instruction details. Read null as "unknown", not as false or zero.
+A value the runtime cannot know is `null`, never a guess. This applies to `anyps5.*`, every `game.*` and `system.*` field, the whole `system.gpu` object, `run.exitCode`, `stop.source`, and instruction details. Read null as "unknown", not as false or zero.
 
-Every text value in the report goes through the same filter for user names, host names, addresses and account numbers. A version made of four numbers separated by dots (`1.2.3.4`) looks like an IPv4 address, so it is left out (null) rather than risk writing an address; versions of three numbers (`01.002.000`) and release tags (`v0.1.3`) are kept. The commit and the run id are fixed-length hex and are checked by their pattern only, so the build identity is always there.
+Every text value in the report goes through the same filter for user names, host names, addresses and account numbers. A version made of four numbers separated by dots (`1.2.3.4`) looks like an IPv4 address, so it is left out (null) rather than risk writing an address; versions of three numbers (`01.002.000`) and release tags (`v0.1.3`) are kept.
+
+The run ID and commit are checked only against their hexadecimal patterns. The report always includes `run.id`. The build commit `anyps5.commit` can be `null`. When known, the commit has 40 hexadecimal digits in the report and the summary shows the first 12. If the commit, release and modification state are all unknown, as in `missing-metadata-gpu.json`, the summary has no `Build` line.
 
 `game.titleId` is copied only when it matches `PPSA` or `CUSA` style (four capital letters and five digits); otherwise it is null.
 
