@@ -4,7 +4,7 @@
 
 ## change [sceAjmInstanceCreate guest output]
 
-- [sceAjmInstanceCreate guest output](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - returning SCE_AJM_ERROR_INVALID_PARAMETER with caller errno preserved for an unwritable instance pointer via GuestCopyOut_nid_no_patch is a host-safety fallback; whether the console faults or returns an argument error on unmapped memory is unmeasured. A rejected copy happens before the instance is inserted or the slot counter advanced, so the output, instance table and slot allocation are unchanged; the console's driver instance state after such a fault is unmeasured.
+- [sceAjmInstanceCreate guest output](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - returning SCE_AJM_ERROR_INVALID_PARAMETER with caller errno preserved for an unwritable instance pointer via GuestCopyOut_nid_no_patch is a host-safety fallback; whether the console faults or returns an argument error on unmapped memory is unmeasured. A rejected copy happens before the instance is inserted or the slot counter advanced, so the instance table and slot allocation are unchanged. GuestCopyOut_nid_no_patch can modify a writable prefix before returning false, so the output may be partially written; the console's driver instance state after such a fault is unmeasured.
 
 ## change [AJM instance contexts]
 
