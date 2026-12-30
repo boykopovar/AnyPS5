@@ -117,6 +117,21 @@ public:
         sizeClass.freeList = raw;
     }
 
+    void LockForFork() {
+        for (auto& sizeClass : _classes) sizeClass.lock.lock();
+        _large.Lock();
+    }
+
+    void UnlockAfterForkParent() {
+        _large.Unlock();
+        for (auto it = _classes.rbegin(); it != _classes.rend(); ++it) it->lock.unlock();
+    }
+
+    void ResetAfterForkChild() {
+        for (auto& sizeClass : _classes) new (&sizeClass.lock) std::mutex();
+        _large.ResetAfterFork();
+    }
+
 private:
     struct SizeClass {
         std::mutex lock;
@@ -214,6 +229,10 @@ private:
                 release(oldest.raw, oldest.bytes);
             }
         }
+
+        void Lock() { _lock.lock(); }
+        void Unlock() { _lock.unlock(); }
+        void ResetAfterFork() { new (&_lock) std::mutex(); }
 
     private:
         struct Entry {
@@ -433,6 +452,18 @@ int GuestHeapStatsFast_nid_postfix(void* stats) {
     managed->maxInuseSize = value.maxInUse.load(std::memory_order_relaxed);
     managed->currentInuseSize = value.inUse.load(std::memory_order_relaxed);
     return 0;
+}
+
+extern "C" void LockGuestHeapForFork_nid_no_patch() {
+    ArenaHeap::Get().LockForFork();
+}
+
+extern "C" void UnlockGuestHeapAfterForkParent_nid_no_patch() {
+    ArenaHeap::Get().UnlockAfterForkParent();
+}
+
+extern "C" void ResetGuestHeapAfterForkChild_nid_no_patch() {
+    ArenaHeap::Get().ResetAfterForkChild();
 }
 
 }

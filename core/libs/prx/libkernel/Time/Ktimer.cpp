@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <mutex>
+#include <new>
 #include <optional>
 
 namespace {
@@ -158,6 +159,22 @@ void NotifyKtimers(KtimerState& state) {
 }
 
 extern "C" {
+
+void LockGuestTimersForFork_nid_no_patch() {
+    Ktimers().lock.lock();
+}
+
+void UnlockGuestTimersAfterForkParent_nid_no_patch() {
+    Ktimers().lock.unlock();
+}
+
+void ResetGuestTimersAfterForkChild_nid_no_patch() {
+    auto& state = Ktimers();
+    new (&state.lock) std::mutex();
+    new (&state.changed) TimedWait::Condition();
+    for (auto& timer : state.timers) timer = {};
+    state.threadStarted = false;
+}
 
 int APS5_VABI ktimer_create_nid_postfix(int clock, const GuestSigevent* event, int* timerid) {
     GuestSigevent request{SigevSignal, Sigalrm, 0, {}};

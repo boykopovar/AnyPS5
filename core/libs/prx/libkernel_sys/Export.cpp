@@ -30,6 +30,7 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/GuestFileName.hpp"
+#include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
@@ -476,8 +477,39 @@ int APS5_VABI sceKernelIsInSandbox(void) {
 }
 
 int APS5_VABI fork_nid_postfix(void) {
-    NotImplemented_nid_no_patch("fork: child processes");
+#ifdef _WIN32
+    NotImplemented_nid_no_patch("fork: child processes on Windows");
     return -1;
+#else
+    const int entryErrno = errno;
+    static_cast<void>(scePthreadSelf_nid_no_patch());
+    const auto handlers = PthreadAtforkHandlers_nid_no_patch();
+    for (auto handler = handlers.rbegin(); handler != handlers.rend(); ++handler)
+        if (handler->prepare != nullptr) handler->prepare();
+    LockGuestKernelForFork_nid_no_patch();
+    LockGuestLibcForFork_nid_no_patch();
+    const pid_t child = ::fork();
+    const int forkErrno = errno;
+    if (child == 0) {
+        ResetGuestLibcAfterForkChild_nid_no_patch();
+        ResetGuestKernelAfterForkChild_nid_no_patch();
+        for (const auto& handler : handlers)
+            if (handler.child != nullptr) handler.child();
+        errno = entryErrno;
+        return 0;
+    }
+    UnlockGuestLibcAfterForkParent_nid_no_patch();
+    UnlockGuestKernelAfterForkParent_nid_no_patch();
+    if (child < 0) {
+        const int guestError = GuestErrnoFromHost_nid_no_patch(forkErrno);
+        *__error_nid_no_patch() = guestError;
+        return -1;
+    }
+    for (const auto& handler : handlers)
+        if (handler.parent != nullptr) handler.parent();
+    errno = entryErrno;
+    return static_cast<int>(child);
+#endif
 }
 
 int APS5_VABI setsid_nid_postfix(void) {

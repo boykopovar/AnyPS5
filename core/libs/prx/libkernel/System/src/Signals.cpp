@@ -249,6 +249,7 @@ struct PendingSignals {
     TimerOverrun timers[TimerSignalSlots];
 #ifndef _WIN32
     std::atomic<int> wakeWriter{-1};
+    std::atomic<int> wakeReader{-1};
 #endif
 };
 
@@ -310,6 +311,7 @@ void EnsureWakeRelay() {
         const RelaySignalMask inherited;
         Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
     }
+    pending.wakeReader.store(ends[0], std::memory_order_release);
     pending.wakeWriter.store(ends[1], std::memory_order_release);
 }
 
@@ -1661,6 +1663,59 @@ int APS5_VABI _is_signal_return_nid_postfix(std::uint64_t programCounter) {
     return 0;
 }
 
+}
+
+extern "C" void LockGuestSignalsForFork_nid_no_patch() {
+    registration.lock();
+    Threads().lock.lock();
+    Pending().lock.lock();
+    Alarms().lock.lock();
+    CpuTimer(ItimerVirtual).lock.lock();
+    CpuTimer(ItimerProf).lock.lock();
+}
+
+extern "C" void UnlockGuestSignalsAfterForkParent_nid_no_patch() {
+    CpuTimer(ItimerProf).lock.unlock();
+    CpuTimer(ItimerVirtual).lock.unlock();
+    Alarms().lock.unlock();
+    Pending().lock.unlock();
+    Threads().lock.unlock();
+    registration.unlock();
+}
+
+extern "C" void ResetGuestSignalsAfterForkChild_nid_no_patch() {
+    new (&registration) std::mutex();
+    auto& threads = Threads();
+    new (&threads.lock) std::mutex();
+    auto& pending = Pending();
+    new (&pending.lock) std::mutex();
+    new (&pending.changed) TimedWait::Condition();
+    for (auto& queued : pending.queued) queued.clear();
+    for (auto& count : pending.lwp) count.store(0, std::memory_order_relaxed);
+    for (auto& word : pending.words) word.store(0, std::memory_order_relaxed);
+    for (auto& timer : pending.timers) timer = {};
+#ifndef _WIN32
+    if (const int reader = pending.wakeReader.exchange(-1, std::memory_order_acq_rel); reader >= 0) ::close(reader);
+    if (const int writer = pending.wakeWriter.exchange(-1, std::memory_order_acq_rel); writer >= 0) ::close(writer);
+#endif
+    auto& alarms = Alarms();
+    new (&alarms.lock) std::mutex();
+    new (&alarms.changed) TimedWait::Condition();
+    alarms.deadline.reset();
+    alarms.interval = std::chrono::microseconds(0);
+    alarms.threadStarted = false;
+    alarms.armer = nullptr;
+    for (const int which : {ItimerVirtual, ItimerProf}) {
+        auto& timer = CpuTimer(which);
+        new (&timer.lock) std::mutex();
+        new (&timer.changed) TimedWait::Condition();
+        timer.deadlineMicros.reset();
+        timer.interval = std::chrono::microseconds(0);
+        timer.threadStarted = false;
+        timer.armer = nullptr;
+    }
+    threads.byThread.clear();
+    if (currentSignals != nullptr) threads.byThread[scePthreadGetthreadid()] = currentSignals;
 }
 
 namespace {

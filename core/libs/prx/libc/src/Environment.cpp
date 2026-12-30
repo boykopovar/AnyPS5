@@ -256,3 +256,16 @@ int APS5_VABI putenv_nid_postfix(char* text) {
     } catch (const std::bad_alloc&) { return EnvironmentError(12); }
 }
 }
+
+extern "C" void LockGuestEnvironmentForFork_nid_no_patch() {
+    Environment().mutex.lock();
+}
+
+extern "C" void UnlockGuestEnvironmentAfterForkParent_nid_no_patch() {
+    Environment().mutex.unlock();
+}
+
+extern "C" void ResetGuestEnvironmentAfterForkChild_nid_no_patch() {
+    auto& environment = Environment();
+    new (&environment.mutex) std::mutex();
+}

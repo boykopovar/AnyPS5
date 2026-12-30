@@ -7,6 +7,7 @@
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -1924,4 +1925,33 @@ extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, con
 
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch() {
     return notImplementedCalls.load(std::memory_order_relaxed);
+}
+
+extern "C" void LockGuestPathsForFork_nid_no_patch() {
+    Directories().mutex.lock();
+    Aliases().mutex.lock();
+#ifndef _WIN32
+    g_hostStandardErrorMutex.lock();
+    g_hostStandardOutputMutex.lock();
+#endif
+}
+
+extern "C" void UnlockGuestPathsAfterForkParent_nid_no_patch() {
+#ifndef _WIN32
+    g_hostStandardOutputMutex.unlock();
+    g_hostStandardErrorMutex.unlock();
+#endif
+    Aliases().mutex.unlock();
+    Directories().mutex.unlock();
+}
+
+extern "C" void ResetGuestPathsAfterForkChild_nid_no_patch() {
+    auto& directories = Directories();
+    auto& aliases = Aliases();
+    new (&directories.mutex) std::mutex();
+    new (&aliases.mutex) std::mutex();
+#ifndef _WIN32
+    new (&g_hostStandardErrorMutex) std::mutex();
+    new (&g_hostStandardOutputMutex) std::mutex();
+#endif
 }

@@ -38,6 +38,7 @@
 #include <string>
 #include <future>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <system_error>
@@ -2368,6 +2369,53 @@ void ApplyHostThreadPriority(PthreadPrivate* thread, int priority) {
     (void)thread;
     (void)priority;
 #endif
+}
+
+extern "C" void LockGuestThreadsForFork_nid_no_patch() {
+    CpuClocks().lock.lock();
+}
+
+extern "C" void UnlockGuestThreadsAfterForkParent_nid_no_patch() {
+    CpuClocks().lock.unlock();
+}
+
+extern "C" void ResetGuestThreadsAfterForkChild_nid_no_patch() {
+    auto& registry = CpuClocks();
+    new (&registry.lock) std::mutex();
+    auto* self = CurrentGuestState().current;
+    if (self == nullptr) return;
+#ifdef __APPLE__
+    initialThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+#endif
+#ifndef _WIN32
+    self->threadId = std::this_thread::get_id();
+    self->hostThread = pthread_self();
+#ifdef __linux__
+    self->hostTid = static_cast<int>(gettid());
+#endif
+    self->hostCpuClockBound = false;
+    BindHostCpuClock(self);
+    new (&self->_join_cv) TimedWait::Condition();
+#endif
+    self->initialThread.store(true, std::memory_order_release);
+    self->suspended.store(false, std::memory_order_seq_cst);
+    self->parked.store(0, std::memory_order_relaxed);
+    self->osParked.store(false, std::memory_order_relaxed);
+    self->pendingException.store(0, std::memory_order_relaxed);
+    self->cancelPending.store(false, std::memory_order_relaxed);
+    self->cancelWait = nullptr;
+    self->waitCount.store(0, std::memory_order_relaxed);
+    self->_joining = false;
+    new (&self->_join_mtx) std::mutex();
+    new (&self->nameLock) std::mutex();
+    new (&self->cancelLock) std::mutex();
+    suspendAllHolder.store(nullptr, std::memory_order_seq_cst);
+    for (auto it = registry.threads.begin(); it != registry.threads.end();) {
+        if (it->second == self) ++it;
+        else it = registry.threads.erase(it);
+    }
+    registry.retiredUserNanos = 0;
+    registry.retiredSystemNanos = 0;
 }
 
 extern "C" {

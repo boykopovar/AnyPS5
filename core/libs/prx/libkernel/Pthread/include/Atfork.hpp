@@ -16,4 +16,8 @@ extern "C" int APS5_VABI pthread_atfork_nid_postfix(PthreadAtforkHandler prepare
 
 std::vector<PthreadAtforkHandlers> PthreadAtforkHandlers_nid_no_patch();
 
+extern "C" void LockGuestKernelForFork_nid_no_patch();
+extern "C" void UnlockGuestKernelAfterForkParent_nid_no_patch();
+extern "C" void ResetGuestKernelAfterForkChild_nid_no_patch();
+
 #endif

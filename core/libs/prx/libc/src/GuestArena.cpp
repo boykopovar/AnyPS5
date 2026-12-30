@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -567,6 +568,9 @@ public:
     std::uintptr_t Base() const { return _base; }
     std::size_t Size() const { return _end - _base; }
     bool WriteWatched() const { return _writeWatched; }
+    void LockForFork() { _lock.lock(); }
+    void UnlockAfterForkParent() { _lock.unlock(); }
+    void ResetAfterForkChild() { new (&_lock) std::mutex(); }
     bool OverlapsHostRegion(std::uintptr_t start, std::size_t bytes) const {
         return _hostIndex.Overlaps(_hostRegions, start, bytes);
     }
@@ -1721,5 +1725,21 @@ void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t b
     Arena::Get().ReleaseHostRegion(pointer, bytes);
 }
 #endif
+
+extern "C" void LockGuestArenaForFork_nid_no_patch() {
+    writeLog().mutex.lock();
+    Arena::Get().LockForFork();
+}
+
+extern "C" void UnlockGuestArenaAfterForkParent_nid_no_patch() {
+    Arena::Get().UnlockAfterForkParent();
+    writeLog().mutex.unlock();
+}
+
+extern "C" void ResetGuestArenaAfterForkChild_nid_no_patch() {
+    auto& log = writeLog();
+    new (&log.mutex) std::mutex();
+    Arena::Get().ResetAfterForkChild();
+}
 
 }
