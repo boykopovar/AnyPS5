@@ -161,6 +161,20 @@ test('shared key warnings keep the bracket with its KEY prefix in right-to-left 
     }
 });
 
+test('duplicate bindings keep the complete input token together in right-to-left warnings', () => {
+    const {entries} = parseIni('Cross = KEY:[\nCircle = KEY:Keypad +/-\nToggleFullscreen = PAD:L1+R1');
+    const {warnings} = validate([...entries, ...entries]);
+    for (const [index, source] of ['KEY:[', 'KEY:Keypad +/-', 'PAD:L1+R1'].entries()) {
+        const {message} = warnings[index];
+        assert.match(message, /: duplicate /u);
+        for (const {code, direction} of locales) {
+            const text = diagnostic(code, message);
+            assert.ok(text.includes(source), code);
+            assert.equal(text.includes('\u2066' + source + '\u2069'), direction === 'rtl', code);
+        }
+    }
+});
+
 test('invalid controller slots list all four players in each translated diagnostic', () => {
     const {errors} = parseIni('SDLButton:P5:a = Cross\nSDLAxis:P0:leftx = None');
     assert.equal(errors.length, 2);

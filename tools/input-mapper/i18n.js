@@ -1789,6 +1789,7 @@ const controllerSlotError = /^Controller slot must be P1, P2, P3 or P4\.$/u;
 const turboModeError = /Mode must be TURBO\.$/u;
 const turboRateError = /^(TurboRateHz) must be a whole number from (\d+) to (\d+)\.$/u;
 const sharedInput = /^((?:KEY|MOUSE|WHEEL|PAD):.+) controls (.+)\.$/u;
+const duplicateInput = /: duplicate (.+) will be omitted\.$/u;
 
 function diagnosticOwners(verb, conjunction, builtin, period = '.') {
     return [sharedInput, (_, source, owners) => {
@@ -2095,8 +2096,8 @@ export function diagnostic(locale, message) {
         const [, name, reason] = named;
         return format(`__name__: ${reason}.`).replace('__name__', () => literal(name));
     }
-    const shared = rtl && sharedInput.exec(message);
-    if (shared) return format(message).replace(shared[1], () => literal(shared[1]));
+    const input = rtl && (sharedInput.exec(message) ?? duplicateInput.exec(message));
+    if (input) return format(message).replace(input[1], () => literal(input[1]));
     return format(message);
 }
 
