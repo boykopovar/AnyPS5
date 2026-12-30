@@ -227,6 +227,11 @@ public:
         device.Draw(state, draw, shaders);
     }
 
+    void Bind(const ColorTarget& target) {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(MultisampleTargetView(context, target));
+    }
+
     Words Held(const ColorTarget& target) {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const auto bytes = ReadMultisampleTargetSamples_nid_no_patch(context, target);
@@ -284,6 +289,14 @@ public:
         Require(refusal.find(StillOwned) != std::string::npos || refusal.find("overlap another native owner") != std::string::npos, what + " failed with another error: " + refusal);
     }
 
+    void ExpectKept(const ColorTarget& owner, std::uint32_t drawn, std::uint32_t clear, const std::function<void()>& use, const std::string& what) {
+        ExpectRefused(use, what);
+        Require(Resident(owner), what + " was refused but dropped the target whose samples it would lose");
+        ExpectCleared(owner, drawn, clear, "the target kept when " + what + " was refused");
+    }
+
+    bool Watched() const { return AgcDriver::GuestMemory::Watched(arena.At(0), ArenaBytes); }
+
     void Pass(const AgcDriver::Graphics::ColorMetadataPass& pass) { device.ColorMetadataPass(pass); }
 
 private:
@@ -302,6 +315,10 @@ void MetadataOverOwner(AgcDriver::VulkanDevice& device) {
         scene.Draw({{owner, Red}});
         if (dcc) scene.FillKeys(next, 0xc0u);
         else scene.FillCmask(next, 0x00u);
+        if (!scene.Watched()) {
+            scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{next, Green}}); }, "drawing " + name + " over refilled metadata in unwatched memory");
+            continue;
+        }
         scene.Draw({{next, Green}});
         Require(!scene.Resident(owner), "drawing " + name + " kept the samples of the owner its refilled metadata replaced");
         scene.ExpectCleared(next, Green, dcc ? 0xffffffffu : Blue, name + " over the samples of another target");
@@ -318,9 +335,7 @@ void MetadataUnderNewerSamples(AgcDriver::VulkanDevice& device) {
         else scene.FillCmask(next, 0x00u);
         scene.FillKeys(owner, 0x00u);
         scene.Draw({{owner, Red}});
-        scene.ExpectRefused([&] { scene.Draw({{next, Green}}); }, "drawing " + name + " whose metadata lies under samples drawn after its last fill");
-        Require(scene.Resident(owner), "the refused draw to " + name + " dropped the owner of the memory under its metadata");
-        scene.ExpectCleared(owner, Red, 0u, "the owner that " + name + " did not replace");
+        scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{next, Green}}); }, "drawing " + name + " whose metadata lies under samples drawn after its last fill");
     }
 }
 
@@ -334,9 +349,24 @@ void RefilledOverOwner(AgcDriver::VulkanDevice& device) {
     scene.Draw({{owner, Red}});
     Require(scene.Resident(kept), "the owner over the keys of a DCC target dropped it, so no resident target is refilled");
     scene.FillKeys(kept, 0xc0u);
+    if (!scene.Watched()) {
+        scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{kept, Blue}}); }, "drawing a refilled DCC target in unwatched memory");
+        return;
+    }
     scene.Draw({{kept, Blue}});
     Require(!scene.Resident(owner), "drawing a refilled DCC target kept the owner of the memory under its keys");
     scene.ExpectCleared(kept, Blue, 0xffffffffu, "a refilled DCC target");
+}
+
+void RefilledOutsideOfDraw(AgcDriver::VulkanDevice& device) {
+    Scene scene(device);
+    const auto target = scene.Compressed(0, 40u * Tile);
+    scene.FillKeys(target, 0x00u);
+    scene.Draw({{target, Green}});
+    scene.FillKeys(target, 0xc0u);
+    scene.Bind(target);
+    Require(scene.Resident(target), "a refilled DCC target bound outside of a draw was dropped as the owner of its own keys");
+    scene.ExpectCleared(target, 0xffffffffu, 0xffffffffu, "a refilled DCC target bound outside of a draw");
 }
 
 void RecreatedOverOwner(AgcDriver::VulkanDevice& device) {
@@ -350,12 +380,11 @@ void RecreatedOverOwner(AgcDriver::VulkanDevice& device) {
         scene.Draw({{first, Green}});
         scene.FillKeys(owner, 0x00u);
         scene.Draw({{owner, Red}});
-        if (!refilled) {
-            scene.ExpectRefused([&] { scene.Draw({{moved, Blue}}); }, "recreating a DCC target whose keys lie under samples drawn after their last fill");
-            Require(scene.Resident(owner), "the refused recreation dropped the owner of the memory under the keys");
+        if (refilled) scene.FillKeys(moved, 0xc0u);
+        if (!refilled || !scene.Watched()) {
+            scene.ExpectKept(owner, Red, 0u, [&] { scene.Draw({{moved, Blue}}); }, refilled ? "recreating a DCC target over refilled keys in unwatched memory" : "recreating a DCC target whose keys lie under samples drawn after their last fill");
             continue;
         }
-        scene.FillKeys(moved, 0xc0u);
         scene.Draw({{moved, Blue}});
         Require(!scene.Resident(owner), "recreating a DCC target kept the owner of the memory under its refilled keys");
         scene.ExpectCleared(moved, Blue, 0xffffffffu, "a recreated DCC target");
@@ -439,16 +468,58 @@ void ResolvedOverCompressed(AgcDriver::VulkanDevice& device) {
 }
 
 void TargetsOfOneDraw(AgcDriver::VulkanDevice& device) {
+    for (const bool dcc : {true, false}) {
+        for (const bool plainFirst : {true, false}) {
+            Scene scene(device);
+            const std::string name = dcc ? "a DCC target" : "a CMASK target";
+            const auto compressed = dcc ? scene.Compressed(4u * Tile, 40u * Tile) : scene.FastCleared(4u * Tile, 40u * Tile, Blue);
+            const auto plain = scene.Plain(0);
+            if (dcc) scene.FillKeys(compressed, 0x00u);
+            else scene.FillCmask(compressed, 0x00u);
+            scene.Draw({{compressed, Red}});
+            const auto draw = [&] {
+                if (plainFirst) scene.Draw({{plain, Green}, {compressed, Blue}});
+                else scene.Draw({{compressed, Blue}, {plain, Green}});
+            };
+            scene.ExpectKept(compressed, Red, dcc ? 0u : Blue, draw, "drawing " + name + (plainFirst ? " after" : " before") + " a plain target over it");
+        }
+    }
     Scene scene(device);
     const auto compressed = scene.Compressed(4u * Tile, 40u * Tile);
-    scene.FillKeys(compressed, 0x00u);
-    scene.ExpectRefused([&] { scene.Draw({{compressed, Red}, {scene.Plain(0), Green}}); }, "drawing a DCC target and a plain target over it together");
     scene.FillKeys(compressed, 0x00u);
     const auto apart = scene.Plain(24u * Tile);
     const auto before = scene.GuestSamples(apart);
     scene.Draw({{compressed, Red}, {apart, Green}});
     scene.ExpectCleared(compressed, Red, 0u, "the DCC target of a draw to two targets");
     scene.ExpectDrawn(apart, Green, before, "the plain target of a draw to two targets");
+}
+
+void MetadataUnderTargetOfOneDraw(AgcDriver::VulkanDevice& device) {
+    const auto refusal = [](const std::function<void()>& use) {
+        try {
+            use();
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const std::string written = "writes to a resident multisampled DCC target";
+    for (const bool ownerFirst : {false, true}) {
+        Scene scene(device);
+        const auto owner = scene.Compressed(0, 40u * Tile);
+        const auto next = scene.Compressed(20u * Tile, 3u * Tile);
+        scene.FillKeys(owner, 0x00u);
+        scene.Draw({{owner, Red}});
+        scene.FillKeys(next, 0xc0u);
+        const auto draw = [&] {
+            if (ownerFirst) scene.Draw({{owner, Blue}, {next, Green}});
+            else scene.Draw({{next, Green}, {owner, Blue}});
+        };
+        const auto what = std::string("drawing a DCC target ") + (ownerFirst ? "after" : "before") + " the target over its refilled keys";
+        if (ownerFirst) Require(refusal(draw).find(written) != std::string::npos, what + " was accepted");
+        else scene.ExpectRefused(draw, what);
+        Require(refusal([&] { static_cast<void>(scene.Held(owner)); }).find(written) != std::string::npos, what + " was refused but dropped the target whose samples it would lose");
+    }
 }
 
 void RepeatedFrames(AgcDriver::VulkanDevice& device) {
@@ -460,6 +531,10 @@ void RepeatedFrames(AgcDriver::VulkanDevice& device) {
     for (unsigned frame = 0; frame < 4; ++frame) {
         const auto name = " of frame " + std::to_string(frame);
         scene.FillKeys(first, 0x00u);
+        if (!scene.Watched()) {
+            std::puts("host imports are compared, not watched: targets that reuse each other every frame are not tested");
+            return;
+        }
         scene.FillKeys(early, 0x40u);
         scene.Draw({{early, Red}, {first, Green}});
         scene.ExpectCleared(first, Green, 0u, "the first target" + name);
@@ -474,10 +549,11 @@ void RepeatedFrames(AgcDriver::VulkanDevice& device) {
     }
 }
 
-constexpr std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 11> Cases{{
+constexpr std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 13> Cases{{
     {"refilled metadata of a new target over another target", MetadataOverOwner},
     {"metadata of a new target under newer samples", MetadataUnderNewerSamples},
     {"refilled metadata of a resident target under another target", RefilledOverOwner},
+    {"refilled metadata of a target bound outside of a draw", RefilledOutsideOfDraw},
     {"metadata of a recreated target under another target", RecreatedOverOwner},
     {"plain target over a compressed target", PlainOverCompressed},
     {"plain target over a plain target", PlainOverPlain},
@@ -485,6 +561,7 @@ constexpr std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>,
     {"plain target at the base of a compressed target", PlainAtTheSameBase},
     {"resolve of a plain target over a compressed target", ResolvedOverCompressed},
     {"compressed and plain target of one draw", TargetsOfOneDraw},
+    {"metadata under another target of one draw", MetadataUnderTargetOfOneDraw},
     {"targets that reuse each other every frame", RepeatedFrames},
 }};
 

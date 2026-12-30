@@ -46,6 +46,9 @@
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+static std::vector<const std::atomic<bool>*>& drawAttachments();
+
 namespace {
 
 bool singleSliceAtBase(const ColorTarget& target) {
@@ -1685,10 +1688,12 @@ bool guardRetires(const GuardedRange& range, std::uint64_t address, std::size_t 
 void retireReusedOwners(const Context& context, std::uint64_t address, std::size_t bytes, const std::shared_ptr<std::atomic<bool>>& serving) {
     if (!anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
     std::vector<std::shared_ptr<std::atomic<bool>>> reused;
+    const auto& attachments = drawAttachments();
     {
         std::shared_lock lock(guardedMutex());
         for (const auto& range : guarded()) {
             if (range.fmask || range.active == serving || range.device != context.device || address >= range.address + range.bytes || range.address >= address + bytes) continue;
+            if (std::ranges::find(attachments, range.active.get()) != attachments.end()) continue;
             if (guardRetires(range, address, bytes) || GuestMemory::OverwrittenAllSince_nid_no_patch(address, bytes, range.use->writes.load(std::memory_order_acquire))) reused.push_back(range.active);
         }
     }
@@ -2173,8 +2178,6 @@ bool TakeMultisampledClear(MultisampledCmask& cmask, MultisampledColorFill& colo
     return true;
 }
 
-static std::vector<const std::atomic<bool>*>& drawAttachments();
-
 static void claimCompressedOwners(const Context& context, const ColorTarget& target, std::size_t bytes, MultisampleStoreClaims& claims) {
     const auto compressed = [](const ColorTarget& color) { return color.dccAddress != 0u || color.cmaskAddress != 0u || color.fmaskCompression; };
     if (compressed(target) || target.tileMode != ColorTileMode::RenderTarget) return;
@@ -2295,6 +2298,14 @@ bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& targ
 
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner) {
     std::static_pointer_cast<MultisampleTarget>(owner)->Keep();
+}
+
+std::shared_ptr<void> ResidentMultisampleOwner(const Context& context, const ColorTarget& target) {
+    TargetsLock lock;
+    for (const auto& owner : targets()) {
+        if (owner->active->load(std::memory_order_acquire) && owner->context.device == context.device && owner->Serves(target)) return owner;
+    }
+    return nullptr;
 }
 
 namespace {

@@ -5504,6 +5504,9 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, color.bytes, keyCount);
         }
         std::vector<std::shared_ptr<void>> bound;
+        for (const auto& color : state.colors) {
+            if (color.samples > 1) bound.push_back(ResidentMultisampleOwner(context, color.staged ? StagedMergeTarget(color) : color));
+        }
         for (std::size_t index = 0; index < state.colors.size(); ++index) {
             auto& binding = targets[index];
             binding.color = state.colors[index];

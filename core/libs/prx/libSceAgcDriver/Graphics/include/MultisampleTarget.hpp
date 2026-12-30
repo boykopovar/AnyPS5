@@ -130,6 +130,7 @@ VkImageView MultisampleTargetView(const Context& context, const ColorTarget& tar
 bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view);
 void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target, bool drawn = true);
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner);
+std::shared_ptr<void> ResidentMultisampleOwner(const Context& context, const ColorTarget& target);
 void MaterializeMultisampleTargetClear(const Context& context, const ColorTarget& target);
 VkImageView MultisampleTargetStorageView(const Context& context, const GuestTextureResource& resource, bool uintStorage = false);
 bool MultisampleTargetStorable(const Context& context, const ColorTarget& target);
