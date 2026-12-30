@@ -13765,6 +13765,32 @@ void verifyHostInterpolationFirst() {
         require(replayKey == inexactKeys[inexact], "replay changed the cache key of a host interpolation inexact-constants request");
     }
     require(inexactKeys[0] != inexactKeys[1], "the cache key ignores host interpolation inexact-constants flag");
+    static constexpr std::array<std::uint32_t, 8> mixedExact{0xc8100000u, 0xc8110001u, 0xc8140400u, 0xc8150401u, 0x7e0a4905u, 0xf800180fu, 0x05040504u, 0xbf810000u};
+    const auto mixedExactInputs = [&](bool refuseExact) {
+        auto request = slotRequest({0x3u, 0x4u}, mixedExact, true);
+        request.target.hostInterpolationInexactConstants = refuseExact;
+        const auto result = Recompile(request);
+        const auto& words = result.spirv.Words();
+        std::map<std::uint32_t, std::uint32_t> locations;
+        std::map<std::uint32_t, bool> perVertex;
+        std::vector<std::uint32_t> vars;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+            const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+            if (op == spv::OpVariable && words[at + 3] == spv::StorageClassInput) vars.push_back(words[at + 2]);
+            if (op == spv::OpDecorate && words[at + 2] == spv::DecorationLocation) locations[words[at + 1]] = words[at + 3];
+            if (op == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) perVertex[words[at + 1]] = true;
+        }
+        std::vector<std::pair<std::uint32_t, bool>> located;
+        for (const auto id : vars) {
+            if (locations.contains(id)) located.emplace_back(locations.at(id), perVertex.contains(id));
+        }
+        std::sort(located.begin(), located.end());
+        return located;
+    };
+    const auto mixedOpen = mixedExactInputs(false);
+    require(mixedOpen.size() == 2u && mixedOpen[0] == std::pair{3u, false} && mixedOpen[1] == std::pair{4u, false}, "mixed exact-use fixture did not stay host-interpolated without the guard");
+    const auto mixedGuarded = mixedExactInputs(true);
+    require(mixedGuarded.size() == 2u && mixedGuarded[0] == std::pair{3u, false} && mixedGuarded[1] == std::pair{4u, true}, "mixed exact-use guard did not keep the safe input host-interpolated and move only the floored input to per-vertex");
     auto clearRequest = slotRequest({0x3u}, interpFloor, true);
     clearRequest.target.hostInterpolationInexactConstants = true;
     auto clearBytes = decodeBase64(serializer.Serialize(clearRequest));
