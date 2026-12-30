@@ -11188,6 +11188,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // (the shared edge block included, undoing the advance), so the walk is made here and
     // consumes them.
     if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::Stored)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    if (writeBackObserver) GuestMemory::CollectWatchedParts(firstStored, static_cast<std::size_t>(lastStored - firstStored));
     settle(false);
     if (profile) Profile().storageStore += timer.lap();
 }

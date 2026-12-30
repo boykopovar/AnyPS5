@@ -2361,8 +2361,9 @@ public:
         const auto& stored = mirror.StoredUnits();
         const bool sameUnits = stored.size() == units.size();
         const bool whole = std::find(stored.begin(), stored.end(), false) == stored.end();
+        const bool drawnSince = mark != depthMark && (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u;
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit] && ((sameUnits ? stored[unit] : whole) || mark != depthMark || LeaveUnitToGuest(unit, owner))) unitGeneration[unit] = generation;
+            if (units[unit] && ((sameUnits ? stored[unit] : whole) || drawnSince || LeaveUnitToGuest(unit, owner))) unitGeneration[unit] = generation;
         }
     }
 
