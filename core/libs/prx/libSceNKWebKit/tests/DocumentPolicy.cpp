@@ -343,6 +343,15 @@ void ForEachNamed(const Document& document, TFunction function) {
     }
 }
 
+const Element& Named(const Document& document, std::u16string_view id) {
+    const Element* named = nullptr;
+    ForEachNamed(document, [&](const Element& element) {
+        if (Dom::UnitsOf(Dom::AttributeValue(element, NodeName::idAttr)) == id) named = &element;
+    });
+    Require(named);
+    return *named;
+}
+
 const Dom::Attribute* AttributeStarting(const Element& element, std::u16string_view start) {
     for (const auto& attribute : Dom::AttributesOf(element))
         if (Dom::UnitsOf(attribute.name->m_localName).starts_with(start)) return &attribute;
@@ -419,7 +428,7 @@ void TestNonces() {
     const auto document = Parse(u"<p id=a nonce=abc><p id=b nonce=abc><p id=c nonce=abc title=x>", PageWith(u"x", {}), PageAddress);
     const bool isHidden = ProgramWebKitVersion() != WebKitVersion::V610;
     Expect(NoncesOf(*document), {"abc/- abc/- abc/-", "/abc /abc /abc"}, u"x");
-    Require(!isHidden || ById(*document, "a")->elementData != ById(*document, "b")->elementData);
+    Require(!isHidden || Named(*document, u"a").elementData != Named(*document, u"b").elementData);
 }
 
 void TestSandbox() {
@@ -470,15 +479,15 @@ void TestUnknownOrigin() {
 void TestStyleText() {
     const auto text = WtfAbi::MakeString(u"top:1px"), other = WtfAbi::MakeString(u"top:2px");
     const auto free = Parse(u"<p id=a>", PageWith({}, {}), PageAddress);
-    Require(IsStyleAllowed(*ById(*free, "a"), StyleSource::Element, nullptr) && IsStyleAllowed(*ById(*free, "a"), StyleSource::Attribute, text.impl));
+    Require(IsStyleAllowed(Named(*free, u"a"), StyleSource::Element, nullptr) && IsStyleAllowed(Named(*free, u"a"), StyleSource::Attribute, text.impl));
 
     const auto document = Parse(u"<p id=a nonce=abc><p id=b>", PageWith(u"style-src 'nonce-abc' 'sha256-MtNX5WoVTp/D5tzemLRaKqY5Fv+pbxaW1oFBkGYHzT8='", {}), PageAddress);
-    const auto isAllowed = [&](std::string_view id, StyleSource source, const StringImpl* style) { return IsStyleAllowed(*ById(*document, id), source, style); };
-    Require(isAllowed("a", StyleSource::Element, other.impl) && !isAllowed("b", StyleSource::Element, other.impl));
-    Require(isAllowed("b", StyleSource::Element, text.impl));
-    Require(!isAllowed("b", StyleSource::Attribute, text.impl));
-    Require(!isAllowed("b", StyleSource::Element, nullptr) && isAllowed("a", StyleSource::Element, nullptr));
-    Require(!IsStyleRefused(*ById(*document, "b"), StyleSource::Element) && !IsStyleRefused(*ById(*document, "b"), StyleSource::Attribute));
+    const auto isAllowed = [&](std::u16string_view id, StyleSource source, const StringImpl* style) { return IsStyleAllowed(Named(*document, id), source, style); };
+    Require(isAllowed(u"a", StyleSource::Element, other.impl) && !isAllowed(u"b", StyleSource::Element, other.impl));
+    Require(isAllowed(u"b", StyleSource::Element, text.impl));
+    Require(!isAllowed(u"b", StyleSource::Attribute, text.impl));
+    Require(!isAllowed(u"b", StyleSource::Element, nullptr) && isAllowed(u"a", StyleSource::Element, nullptr));
+    Require(!IsStyleRefused(Named(*document, u"b"), StyleSource::Element) && !IsStyleRefused(Named(*document, u"b"), StyleSource::Attribute));
 }
 
 void RunAll() {
