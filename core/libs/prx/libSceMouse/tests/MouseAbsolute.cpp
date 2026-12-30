@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -235,6 +236,50 @@ void CheckGuardedAbsoluteReads(ReadAbsoluteFn readAbsolute, AbsoluteRecord (&rec
 
 }
 
+void CheckSpeedAndHand(SetValueFn setMode, ReadAbsoluteFn readAbsolute) {
+    AbsoluteRecord records[64];
+    Require(sceMouseOpen(1, 0, 0, nullptr) == MOUSE_HANDLE && readAbsolute(MOUSE_HANDLE, records, 64) == 1, "open for the speed failed");
+    const auto moved = [&](std::int32_t dx, std::int32_t dy) {
+        Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 500, 500) == MOUSE_OK, "reset for the speed failed");
+        Motion(dx, dy);
+        Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1, "the motion was not read");
+        return std::pair<int, int>(records[0].x - 500, records[0].y - 500);
+    };
+    Require(moved(20, -3) == std::pair(20, -3), "the default speed changed the motion");
+    struct { std::uint32_t speed; int one, two, five, sixteen; } const steps[]{
+        {0, 1, 1, 2, 8}, {1, 1, 2, 2, 8}, {2, 1, 2, 5, 8}, {3, 1, 2, 5, 8}, {4, 1, 2, 5, 16},
+        {5, 1, 4, 10, 32}, {6, 2, 4, 10, 32}, {7, 1, 8, 20, 64}, {8, 4, 8, 20, 64}};
+    for (const auto& step : steps) {
+        Require(sceMouseSetPointerSpeed(MOUSE_HANDLE, step.speed) == MOUSE_OK, "a speed was refused");
+        Require(moved(1, -1) == std::pair(step.one, -step.one) && moved(2, -5) == std::pair(step.two, -step.five) && moved(-16, 16) == std::pair(-step.sixteen, step.sixteen),
+                "a pointer speed did not scale the motion as firmware 13.42 does");
+    }
+    Require(sceMouseSetPointerSpeed(MOUSE_HANDLE, 8) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 500, 500) == MOUSE_OK, "set the fastest speed");
+    Motion(10, 0);
+    Require(sceMouseSetPointerSpeed(MOUSE_HANDLE, 4) == MOUSE_OK, "return to the default speed");
+    Motion(10, 0);
+    Require(readAbsolute(MOUSE_HANDLE, records, 2) == 2 && records[0].x == 540 && records[1].x == 550, "a speed changed motion from before it was set");
+    Require(setMode(MOUSE_HANDLE, 1) == MOUSE_OK, "the precision mode was refused");
+    for (const auto& [speed, distance] : {std::pair(4u, 247), std::pair(8u, 495), std::pair(0u, 24)}) {
+        Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK && sceMouseOpen(1, 0, 0, nullptr) == MOUSE_HANDLE && readAbsolute(MOUSE_HANDLE, records, 64) == 1, "reopen for the curve failed");
+        Require(setMode(MOUSE_HANDLE, 1) == MOUSE_OK && sceMouseSetPointerSpeed(MOUSE_HANDLE, speed) == MOUSE_OK, "set the curve speed");
+        Require(moved(100, 0) == std::pair(distance, 0), "a pointer speed did not scale the precise curve");
+    }
+    Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK && sceMouseOpen(1, 0, 0, nullptr) == MOUSE_HANDLE && readAbsolute(MOUSE_HANDLE, records, 64) == 1, "reopen for the hand failed");
+    Require(moved(20, 0) == std::pair(20, 0), "an open kept the speed of the closed handle");
+    Button(1, true);
+    Require(sceMouseSetHandType(MOUSE_HANDLE, 1) == MOUSE_OK, "the left hand was refused");
+    Motion(1, 0);
+    Button(4, true);
+    Button(1, false);
+    Button(2, true);
+    Require(readAbsolute(MOUSE_HANDLE, records, 64) == 5, "the button samples were not read");
+    Require(records[0].buttons == 1 && records[1].buttons == 2 && records[2].buttons == 6 && records[3].buttons == 4 && records[4].buttons == 5, "the left hand did not swap the two main buttons");
+    Button(2, false);
+    Button(4, false);
+    Require(sceMouseSetHandType(MOUSE_HANDLE, 0) == MOUSE_OK && sceMouseClose(MOUSE_HANDLE) == MOUSE_OK, "close after the hand failed");
+}
+
 int main() {
     const auto setSize = Resolve<SetValueFn>("sceMouseSetAbsoluteVirtualScreenSize");
     const auto setMode = Resolve<SetValueFn>("sceMouseSetAbsoluteHighPrecisionMode");
@@ -427,6 +472,7 @@ int main() {
 
     Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK, "close failed");
     Require(readAbsolute(MOUSE_HANDLE, records, 1) == MOUSE_ERROR_INVALID_HANDLE, "a closed handle was read");
+    CheckSpeedAndHand(setMode, readAbsolute);
     std::puts("mouse absolute position tests passed");
     return 0;
 }

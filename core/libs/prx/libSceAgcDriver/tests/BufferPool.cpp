@@ -1235,6 +1235,26 @@ void ExactSizeReuse() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "exact-size reuse leaked Vulkan objects");
 }
 
+void AddressedBuffersEndOnWords() {
+    mock = MockDevice{};
+    {
+        auto context = mockContext();
+        constexpr auto addressed = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        const auto check = [&](std::size_t bytes, VkBufferUsageFlags usage, VkDeviceSize created, const std::string& what) {
+            Buffer buffer(context, bytes, usage, HostVisible);
+            Expect(mock.sizes.at(buffer.Handle()) == created, what + " of " + std::to_string(bytes) + " bytes was created with " + std::to_string(mock.sizes.at(buffer.Handle())) + " bytes instead of " + std::to_string(created));
+            Expect(buffer.Bytes().size() == bytes, what + " of " + std::to_string(bytes) + " bytes does not report the requested size");
+        };
+        check(5, addressed, 8, "a new addressable buffer");
+        const auto allocations = mock.allocations;
+        for (const std::size_t bytes : {6, 7, 8, 5}) check(bytes, addressed, 8, "a pooled addressable buffer");
+        check(9, addressed, 12, "a pooled addressable buffer");
+        Expect(mock.allocations == allocations, "the addressable buffers did not reuse the pooled memory");
+        check(5, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 5, "a buffer without a device address");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the addressable buffers leaked Vulkan objects");
+}
+
 void KeptUntilFence() {
     mock = MockDevice{};
     auto context = mockContext();
@@ -2915,6 +2935,7 @@ int main(int argc, char** argv) {
         SizeClassesAndDirections();
         LargerClass();
         ExactSizeReuse();
+        AddressedBuffersEndOnWords();
         HostImageReuse();
         TableFill();
         TableLookups();

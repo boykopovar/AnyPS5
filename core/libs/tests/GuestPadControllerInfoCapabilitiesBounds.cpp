@@ -45,8 +45,8 @@ int main() {
 
     PadControllerInformation preInfo{};
     for (int handle : {-9999, -1, 0, 1, 2, 0x10, 0x20, 9999}) {
-        Require(scePadGetControllerInformation(handle, &preInfo) == errorInvalidHandle);
-        Require(scePadGetControllerInformation(handle, nullptr) == errorInvalidHandle);
+        Require(scePadGetControllerInformation(handle, &preInfo) == errorNotInitialized);
+        Require(scePadGetControllerInformation(handle, nullptr) == errorNotInitialized);
     }
 
     int preType = -1;
@@ -89,7 +89,7 @@ int main() {
 
     for (int handle : {-9999, -1, 0, 1, 0x20, 9999}) {
         std::array<std::uint8_t, 64> extCheckBuf{};
-        Require(scePadGetExtControllerInformation(handle, nullptr) == errorInvalidHandle);
+        Require(scePadGetExtControllerInformation(handle, nullptr) == errorInvalidArg);
         Require(scePadGetExtControllerInformation(handle, extCheckBuf.data()) == errorInvalidHandle);
     }
 
@@ -185,7 +185,7 @@ int main() {
     std::memset(&standardInfo, 0x55, sizeof(standardInfo));
     Require(scePadGetControllerInformation(standard, &standardInfo) == PAD_OK);
     Require(!standardInfo.connected);
-    Require(standardInfo.connectedCount == 0);
+    Require(standardInfo.connectedCount == 1);
     Require(standardInfo.deviceClass == PAD_DEVICE_CLASS_STANDARD);
     Require(standardInfo.touchPadInfo.pixelDensity == 44.86f);
     Require(standardInfo.touchPadInfo.resolution.x == kTouchPadWidth);
@@ -220,7 +220,7 @@ int main() {
     Require(!scePadIsBlasterConnected(0));
     Require(!scePadIsMoveConnected(9999));
 
-    Require(scePadIsRemoteController(-1, nullptr) == errorInvalidHandle);
+    Require(scePadIsRemoteController(-1, nullptr) == errorInvalidArg);
     Require(scePadIsRemoteController(standard, nullptr) == errorInvalidArg);
     bool remoteFlag = true;
     Require(scePadIsRemoteController(standard, &remoteFlag) == PAD_OK && !remoteFlag);
@@ -261,7 +261,7 @@ int main() {
     Require(scePadDeviceClassParseData(special, &sampleData, &classParsed) == PAD_OK);
     Require(classParsed.deviceClass == 0 && !classParsed.dataValid);
 
-    Require(scePadGetExtControllerInformation(-1, nullptr) == errorInvalidHandle);
+    Require(scePadGetExtControllerInformation(-1, nullptr) == errorInvalidArg);
     Require(scePadGetExtControllerInformation(standard, nullptr) == errorInvalidArg);
     Require(scePadGetExtControllerInformation(special, nullptr) == errorInvalidArg);
 
@@ -304,10 +304,10 @@ int main() {
     Require(scePadGetAccessibilityControllerState(special, &acc) == errorInvalidHandle);
 
     Require(scePadClose_nid_postfix(standard) == PAD_OK);
-    Require(scePadGetControllerInformation(standard, &standardInfo) == PAD_OK);
-    Require(scePadGetControllerType(standard, &ctrlType) == PAD_OK && ctrlType == PAD_CONTROLLER_TYPE_DUAL_SENSE);
-    Require(scePadIsLightBarBaseBrightnessControllable(standard) == 1);
-    Require(scePadGetExtControllerInformation(standard, extBuf.data()) == errorNotPermitted);
+    Require(scePadGetControllerInformation(standard, &standardInfo) == errorInvalidHandle);
+    Require(scePadGetControllerType(standard, &ctrlType) == errorInvalidHandle);
+    Require(scePadIsLightBarBaseBrightnessControllable(standard) == errorInvalidHandle);
+    Require(scePadGetExtControllerInformation(standard, extBuf.data()) == errorInvalidHandle);
     Require(scePadGetBluetoothAddress(standard, &baddr) == errorInvalidHandle);
 
     Pad::ControllerAssignment assignment;
