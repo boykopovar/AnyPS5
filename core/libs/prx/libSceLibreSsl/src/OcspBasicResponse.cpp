@@ -99,10 +99,22 @@ bool PushCertificate(LibreSslStack* stack, LibreSslX509* certificate, const char
     return true;
 }
 
+template <typename T>
+T LoadFaulting(const T* source, const char* function) {
+    T value{};
+    const int savedErrno = errno;
+    const bool ok = source && GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return value;
+}
+
 const Stack* Responses(const void* basicResponse, const char* function) {
-    const ResponseData* data = static_cast<const ResponseData*>(static_cast<const void*>(static_cast<const LibreSslOcspBasicResponse*>(basicResponse)->tbsResponseData));
+    const auto* const data = static_cast<const ResponseData*>(static_cast<const void*>(LoadFaulting(
+        reinterpret_cast<LibreSslOcspResponseData* const*>(reinterpret_cast<const std::byte*>(basicResponse) + offsetof(LibreSslOcspBasicResponse, tbsResponseData)), function)));
     if (!data) throw std::invalid_argument(function);
-    return data->responses;
+    return LoadFaulting(
+        reinterpret_cast<const Stack* const*>(reinterpret_cast<const std::byte*>(data) + offsetof(ResponseData, responses)), function);
 }
 
 } // namespace
@@ -156,15 +168,19 @@ int APS5_VABI OCSP_basic_add1_cert_nid_postfix(LibreSslOcspBasicResponse* respon
 int APS5_VABI OCSP_resp_count_nid_postfix(const void* basicResponse) {
     if (!basicResponse) return -1;
     const Stack* responses = Responses(basicResponse, __func__);
-    return responses ? responses->num : -1;
+    return responses ? LoadFaulting(reinterpret_cast<const std::int32_t*>(reinterpret_cast<const std::byte*>(responses) + offsetof(Stack, num)), __func__) : -1;
 }
 
 void* APS5_VABI OCSP_resp_get0_nid_postfix(const void* basicResponse, std::int32_t index) {
     if (!basicResponse) return nullptr;
     const Stack* responses = Responses(basicResponse, __func__);
-    if (!responses || index < 0 || index >= responses->num) return nullptr;
-    if (!responses->data) throw std::invalid_argument("OCSP_resp_get0: null response array");
-    return responses->data[index];
+    if (!responses || index < 0) return nullptr;
+    const auto* const bytes = reinterpret_cast<const std::byte*>(responses);
+    const std::int32_t num = LoadFaulting(reinterpret_cast<const std::int32_t*>(bytes + offsetof(Stack, num)), __func__);
+    if (index >= num) return nullptr;
+    void** const data = LoadFaulting(reinterpret_cast<void** const*>(bytes + offsetof(Stack, data)), __func__);
+    if (!data) throw std::invalid_argument("OCSP_resp_get0: null response array");
+    return LoadFaulting(data + index, __func__);
 }
 
 }

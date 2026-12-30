@@ -87,7 +87,8 @@ static void SetEnvironment(const char* name, const std::string& value) {
 
 namespace {
 
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
+constexpr int errorPortAlreadyDestroyed = static_cast<int>(0x80268009);
 constexpr std::uint32_t formatStereoFloat = 2u << 8;
 constexpr AudioOut2PortHandle portSentinel = 0x6B6B;
 
@@ -136,7 +137,7 @@ void DestroyedContextIsInvalid() {
     AudioOut2PortHandle port = 0;
     Require(CreatePort(context, &port) == 0, "a port was not created on a live context");
     Require(sceAudioOut2ContextDestroy(context) == 0, "a live context was not destroyed");
-    Require(sceAudioOut2PortDestroy(port) == errorInvalidHandle, "a port outlived its destroyed context");
+    Require(sceAudioOut2PortDestroy(port) == errorPortAlreadyDestroyed, "a port outlived its destroyed context");
     RequireInvalidContext(context);
 }
 
@@ -406,6 +407,22 @@ void PortCreateGuestPointers() {
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context created for the refusals was not destroyed");
 }
 
+void RefusedPortCreationIssuesNoHandle() {
+    const auto context = CreateContext();
+    AudioOut2PortHandle first = 0;
+    Require(CreatePort(context, &first) == 0 && first != 0, "the port before the refusals was not created");
+    const AudioOut2PortHandle next = first + 1;
+    auto* const unwritable = reinterpret_cast<AudioOut2PortHandle*>(std::uintptr_t{0x10});
+    Require(CreatePort(context, unwritable) == static_cast<int>(0x80260502), "an unwritable port handle slot was accepted");
+    Require(sceAudioOut2PortDestroy(next) == errorInvalidHandle, "a handle that was never written counted as a destroyed port");
+    AudioOut2PortHandle second = 0;
+    Require(CreatePort(context, &second) == 0 && second == next, "the port after the refusal did not get the next handle");
+    Require(sceAudioOut2PortDestroy(second) == 0, "the port after the refusal was not destroyed");
+    Require(CreatePort(context, unwritable) == static_cast<int>(0x80260502), "an unwritable port handle slot was accepted for a free handle");
+    Require(sceAudioOut2PortDestroy(second) == errorPortAlreadyDestroyed, "a refused creation changed the answer for a destroyed port");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context of the refused ports was not destroyed");
+}
+
 int main(int argc, char** argv) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_context_handles-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
@@ -421,6 +438,7 @@ int main(int argc, char** argv) {
         ContextMemoryRejectsUnreadableParams(static_cast<int>(selector));
         return 0;
     }
+    RefusedPortCreationIssuesNoHandle();
     FirmwareExSignatures();
     ContextMemoryNullSize();
     ContextMemoryQuery();

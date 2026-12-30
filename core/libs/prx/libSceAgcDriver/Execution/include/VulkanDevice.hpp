@@ -216,7 +216,7 @@ public:
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
-    bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
+    bool CpuReadSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
     // Recorded GPU stores over the range are ordered before the fill by its barrier; finished
@@ -460,7 +460,16 @@ public:
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
     bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    struct DescriptorLimitsForTest {
+        std::uint32_t stageStorageBuffers = 0;
+        std::uint32_t stageResources = 0;
+        std::uint32_t setStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageResources = 0;
+        bool storageBufferUpdateAfterBind = true;
+    };
     static void ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers);
+    static void ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits);
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after

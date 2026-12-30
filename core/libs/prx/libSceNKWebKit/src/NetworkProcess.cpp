@@ -98,13 +98,6 @@ std::shared_ptr<SessionCookieJar> CookieFile(const std::u16string& path) {
     return file;
 }
 
-void DeleteSessionCookies(SessionCookieJar& jar) {
-    const auto cookies = jar.allCookies();
-    for (unsigned index = 0; index < cookies.size; ++index) {
-        if (cookies.buffer[index].session) jar.deleteCookie(cookies.buffer[index]);
-    }
-}
-
 std::shared_ptr<NetworkProcess> NewNetworkProcess() {
     return {new NetworkProcess, [](const NetworkProcess* process) { EnsureOnMainRunLoop([process] { delete process; }); }};
 }
@@ -120,7 +113,7 @@ NetworkSession::NetworkSession(const NetworkSessionSettings& settings)
     : cookies(settings.isPersistent ? CookieFile(settings.cookieFile) : std::make_shared<SessionCookieJar>()) {}
 
 SessionCookieJar& NetworkSession::Cookies() {
-    if (!std::exchange(isOpen, true)) DeleteSessionCookies(*cookies);
+    if (!std::exchange(isOpen, true)) cookies->deleteSessionCookies();
     return *cookies;
 }
 

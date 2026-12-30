@@ -1,4 +1,5 @@
 #include "prx/libpng16/include/Exports.hpp"
+#include "prx/libc/include/General.hpp"
 #include <png.h>
 
 extern "C" {
@@ -100,7 +101,9 @@ png_uint_32 APS5_VABI png_get_image_width_nid_postfix(png_const_structp png_ptr,
 }
 
 png_int_32 APS5_VABI png_get_int_32_nid_postfix(png_const_bytep buf) {
-    return png_get_int_32(buf);
+    png_byte local[4];
+    if (!GuestCopyIn_nid_no_patch(local, buf, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return png_get_int_32(local);
 }
 
 png_byte APS5_VABI png_get_interlace_type_nid_postfix(png_const_structp png_ptr, png_const_infop info_ptr) {
