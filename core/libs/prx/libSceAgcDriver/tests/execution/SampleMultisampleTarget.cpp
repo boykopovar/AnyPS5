@@ -98,6 +98,7 @@ constexpr std::array<float, 3> DrawnFloat10_11_11AsReversed{2048.0f, 8192.0f, 0.
 constexpr std::uint32_t SelectXyzw = 0xfacu;
 constexpr std::uint32_t SelectXyz1 = 0x3acu;
 constexpr std::uint32_t SelectZyx1 = 0x32eu;
+constexpr std::uint32_t Format32Uint = 20;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Type2DMsaa = 14;
@@ -116,6 +117,7 @@ constexpr double EdgeMargin = 1.0 / 32.0;
 constexpr std::uint32_t FillOnes = 0x3c003c00u;
 constexpr std::array<float, 4> Ones{1.0f, 1.0f, 1.0f, 1.0f};
 constexpr std::array<float, 4> Written{0.75f, 0.25f, 0.5f, 1.0f};
+constexpr std::array<float, 4> WrittenWordAsPackedFloat{0.0f, 0.0f, 0.0074462890625f, 1.0f};
 constexpr std::uint32_t StoredSample = 1;
 constexpr std::array<std::uint32_t, 4> PointMipSampler{0u, 0xfffu << 12u, 1u << 26u, 0u};
 
@@ -570,7 +572,7 @@ std::vector<SampleWrite> SampleWrites(bool (*selected)(std::uint32_t x, std::uin
     return writes;
 }
 
-void CheckWritten(const std::vector<std::array<float, 4>>& before, const std::vector<std::array<float, 4>>& after, bool (*selected)(std::uint32_t x, std::uint32_t y, std::uint32_t sample), const std::string& what) {
+void CheckWritten(const std::vector<std::array<float, 4>>& before, const std::vector<std::array<float, 4>>& after, bool (*selected)(std::uint32_t x, std::uint32_t y, std::uint32_t sample), const std::string& what, const std::array<float, 4>& stored = Written) {
     std::uint32_t written = 0;
     for (std::uint32_t index = 0; index < after.size(); ++index) {
         const auto pixel = index / Samples;
@@ -580,7 +582,7 @@ void CheckWritten(const std::vector<std::array<float, 4>>& before, const std::ve
         const bool chosen = selected(x, y, sample);
         char where[96];
         std::snprintf(where, sizeof(where), "sample %u of pixel (%u, %u)", sample, x, y);
-        Require(after[index] == (chosen ? Written : before[index]), std::string(where) + (chosen ? " does not hold the stored color " : " changed although it was not stored to ") + what);
+        Require(after[index] == (chosen ? stored : before[index]), std::string(where) + (chosen ? " does not hold the stored color " : " changed although it was not stored to ") + what);
         written += chosen ? 1u : 0u;
     }
     Require(written != 0 && written != after.size(), "the stores covered every sample or none " + what);
@@ -4024,6 +4026,23 @@ int main(int argc, char** argv) {
         StoreSamples(*device, TargetDescriptor(mixedStore, SampleShift), SampleWrites(oneSample));
         CheckWritten(std::vector<std::array<float, 4>>(Side * Side * Samples, Ones), LoadSamples(*device, mixedStore), oneSample, "into one sample of each pixel of color memory no draw rendered to whose padding alone differs");
         std::puts("stores to one sample of each pixel of a drawn 4x target and to samples of zeroed or non-uniform color memory no draw rendered to reach exactly those samples");
+        Block packedStore(4u * BlockBytes);
+        const auto packedState = TargetState(DecodePackedFloatTarget(packedStore));
+        Draw(*device, packedState);
+        const auto packedDrawn = LoadSamples(*device, packedStore, Format11_11_10Float);
+        CheckPackedFloatSamples(packedDrawn);
+        StoreSamples(*device, TargetDescriptor(packedStore, SampleShift, Format11_11_10Float), SampleWrites(oneSample));
+        const auto packedStored = LoadSamples(*device, packedStore, Format11_11_10Float);
+        CheckWritten(packedDrawn, packedStored, oneSample, "into one sample of each pixel of a drawn 10_11_11 float target");
+        StoreSamples(*device, TargetDescriptor(packedStore, SampleShift, Format32Uint), SampleWrites(leftHalf));
+        auto packedWords = LoadSamples(*device, packedStore, Format11_11_10Float);
+        CheckWritten(packedStored, packedWords, leftHalf, "as 32-bit words into a drawn 10_11_11 float target", WrittenWordAsPackedFloat);
+        Draw(*device, packedState);
+        for (std::size_t index = 0; index < packedWords.size(); ++index) {
+            if (packedDrawn[index] != std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}) packedWords[index] = packedDrawn[index];
+        }
+        CheckLoaded(LoadSamples(*device, packedStore, Format11_11_10Float), packedWords, "from a 10_11_11 float target drawn again after dispatches stored to it");
+        std::puts("stores through format 36 (11_11_10 float) and 32_UINT descriptors to samples of a drawn 4x 10_11_11 float target reach exactly those samples, and a later draw keeps them where it covers nothing");
         for (const auto mode : {TileZ64KBX, TileD64KBX}) {
             Block swizzled(BlockBytes);
             StoreWords(swizzled, colorBytes, FillOnes);

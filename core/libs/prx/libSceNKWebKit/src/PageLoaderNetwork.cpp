@@ -367,6 +367,7 @@ void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uin
 }
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
+    if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.isComplete = !error;
     if (provisionalLoad == load) {
         if (error) return webPageEndProvisionalLoad(*error, true);
@@ -412,12 +413,8 @@ void PageLoader::webPageCommitArrivingDocument(const Load& load) {
 }
 
 void PageLoader::webPageReadArrived(const Load& load) {
-    if (load->content.readLength != load->source.bytes.size()) {
-        if (load->content.document) Dom::LeavePage(*load->content.document);
-        webPageReadSource(*load);
-    } else if (load->source.isComplete && load->content.document) {
-        CheckDocument(*load->content.document, load->settings, kPageLoad);
-    }
+    if (load->content.readLength != load->source.bytes.size()) webPageReadSource(*load);
+    else if (load->source.isComplete && load->content.document) CheckDocument(*load->content.document, load->settings, kPageLoad);
     if (!load->source.isComplete && load->content.decoded.isReadAtEnd) return webPageDropHeldText(*load);
     if (load->source.isMarkup) RequireEncoding(load->content.decoded, load->settings, kPageLoad);
     load->isTitleArriving = false;
@@ -429,7 +426,7 @@ void PageLoader::webPageDropHeldText(DocumentLoad& load) const {
     if (load.content.document) Dom::LeavePage(*load.content.document);
     auto source = load.source;
     source.bytes.clear();
-    load.content.document = ReadDocument(source, load.settings, kPageLoad).document;
+    load.content.document = ReadDocument(source, load.settings, load.pageSettings ? &load.pageSettings->Started() : nullptr, kPageLoad).document;
     load.content.title.reset();
 }
 

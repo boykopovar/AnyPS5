@@ -69,7 +69,7 @@ if(BUILD_TESTING)
         if(testName STREQUAL "wtffilesystemlinks" OR testName STREQUAL "jscstackoverflow")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel)
         endif()
-        if(testName MATCHES "^pageload(url|response|redirect|redirecterror|question|stop|thread|secure)$" AND WIN32)
+        if(testName MATCHES "^pageload(url|response|redirect|redirecterror|question|stop|thread|secure|settings|session)$" AND WIN32)
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE ws2_32)
         endif()
         if(testName STREQUAL "pageloadsecure")
@@ -179,6 +179,30 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(nkwebkit_networktransfer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(nkwebkit_sessionhistory_encoding_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/session/SessionHistoryEncoding.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SessionHistoryEncoding.cpp)
+    target_include_directories(nkwebkit_sessionhistory_encoding_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(nkwebkit_sessionhistory_encoding_tests PRIVATE libc)
+    configure_windows_unwind(nkwebkit_sessionhistory_encoding_tests)
+    add_test(NAME nkwebkit_sessionhistory_encoding COMMAND nkwebkit_sessionhistory_encoding_tests)
+    set_tests_properties(nkwebkit_sessionhistory_encoding PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(nkwebkit_sessionhistory_encoding PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(nkwebkit_page_sessionstate_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/session/PageSessionState.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SessionHistoryEncoding.cpp)
+    target_include_directories(nkwebkit_page_sessionstate_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(nkwebkit_page_sessionstate_tests PRIVATE libSceNKWebKit libc)
+    configure_windows_unwind(nkwebkit_page_sessionstate_tests)
+    add_test(NAME nkwebkit_page_sessionstate COMMAND nkwebkit_page_sessionstate_tests)
+    set_tests_properties(nkwebkit_page_sessionstate PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(nkwebkit_page_sessionstate PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
     endif()
 endif()
 

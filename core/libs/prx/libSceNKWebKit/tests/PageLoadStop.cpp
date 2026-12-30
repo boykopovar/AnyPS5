@@ -145,6 +145,14 @@ void TestStateChanges() {
     RequireText(namesOf(scene.Take()), "loading action start network response commit parsed network loading broken ");
 }
 
+void WaitForRequest() {
+    const auto end = std::chrono::steady_clock::now() + kLongestWait;
+    while (server->TakeRequests().empty()) {
+        Require(std::chrono::steady_clock::now() < end);
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
 void TestLateData() {
     server->Serve("late", {{PartOf("<title>Late</title>", true).text, true, "<p>more"}});
     server->Serve("later", {{"", true, PageOf("<title>Later</title>", "Content-Type: text/html\r\nSet-Cookie: later=1\r\n").text}});
@@ -164,8 +172,10 @@ void TestLateData() {
     }
     {
         NetworkScene scene;
+        server->TakeRequests();
         scene.LoadURL("later");
         scene.RunUntil({"\nstart"});
+        WaitForRequest();
         WKPageStopLoading(scene.page);
         server->SendRest();
         RunUntilIdle();
@@ -179,8 +189,10 @@ void TestLateData() {
 void TestLateRefusal() {
     server->Serve("closed", {{"", true, PageOf("", "WWW-Authenticate: Basic realm=\"x\"\r\n", "401 Unauthorized").text}});
     NetworkScene scene;
+    server->TakeRequests();
     scene.LoadURL(AddressWithName("closed"));
     scene.RunUntil({"\nstart"});
+    WaitForRequest();
     WKPageStopLoading(scene.page);
     server->SendRest();
     RequireText(Stopped(&RunUntilIdle), "no error");
