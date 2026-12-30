@@ -631,6 +631,10 @@ void EndQueuedRead(std::uint64_t, std::size_t) {
     while (AgcDriver::DriverDetail::DrawPipeline::QueuedItems() != 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
+struct QueuedReadEnd {
+    ~QueuedReadEnd() { EndQueuedRead(0, 0); }
+};
+
 void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& device, const QueuedRead& queued) {
     using AgcDriver::DriverDetail::DrawPipeline;
     const auto context = device.graphicsContext();
@@ -646,6 +650,7 @@ void StoreBeforeQueuedRead(GuestSurface& surface, AgcDriver::VulkanDevice& devic
     FillGuest(surface, 0, Texels(SurfaceBytes, 3));
     queuedReadOpen.store(false, std::memory_order_release);
     std::vector<std::byte> read(UnitBytes);
+    const QueuedReadEnd queuedReadEnd;
     auto& queue = DrawPipeline::Queue0();
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -697,6 +702,7 @@ void StoreUnderTwoNewer(GuestSurface& surface, AgcDriver::VulkanDevice& device, 
     const auto part = create(partlyHigh, partTexels);
     FillGuest(surface, 0, Texels(UnitBytes, 3));
     queuedReadOpen.store(!queuedRead, std::memory_order_release);
+    const QueuedReadEnd queuedReadEnd;
     if (queuedRead) {
         DrawPipeline::Queue0().Enqueue([] {
             while (!queuedReadOpen.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));

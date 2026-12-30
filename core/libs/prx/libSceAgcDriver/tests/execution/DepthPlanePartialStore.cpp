@@ -597,12 +597,13 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
             std::printf("%s: %s\n", name, error.what());
             ++failed;
         }
-        for (const auto step : {AgcDriver::Graphics::StorageTexture::StoreStep::Prepared, AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip}) AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(step, nullptr);
+        for (const auto step : {AgcDriver::Graphics::StorageTexture::StoreStep::Prepared, AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, AgcDriver::Graphics::StorageTexture::StoreStep::Stored}) AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(step, nullptr);
         StoreGap::Reset();
         guestWrittenUnit = nullptr;
         clearedInStore = nullptr;
         writtenBeforeCopy = {};
         writtenDuringCopy = {};
+        writtenBehindStore = {};
     }
     Require(failed == 0, "a depth plane lost a guest write or a clear after a store that left a guest write alone");
     std::puts("depth plane guest write left by a store test passed");
