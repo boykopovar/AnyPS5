@@ -101,9 +101,9 @@ namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
 static_assert(sizeof(CompiledShaderArtifact) == 344, "CompiledShaderArtifact changed: update the artifact encoder");
-static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
+static_assert(sizeof(ShaderInvocation) == 272, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 680, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 688, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -544,8 +544,8 @@ public:
         out.insert(out.end(), bytes.begin(), bytes.end());
     }
 
-    template<typename TValue, typename TEncode>
-    void List(const std::vector<TValue>& values, TEncode&& encode) {
+    template<typename TList, typename TEncode>
+    void List(const TList& values, TEncode&& encode) {
         Value<std::uint64_t>(values.size());
         for (const auto& value : values) encode(*this, value);
     }
@@ -1080,7 +1080,9 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
         in.Value(constant.id);
         in.Value(constant.value);
     });
-    reader.List(invocation.bindings, 8, decodeBinding);
+    std::vector<DescriptorBinding> bindings;
+    reader.List(bindings, 8, decodeBinding);
+    invocation.bindings = std::move(bindings);
     std::vector<std::uint8_t> pushConstants;
     reader.Values(pushConstants);
     invocation.pushConstants.resize(pushConstants.size());
@@ -2061,6 +2063,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_LAYOUT_PAIR",
     "APS5_NO_RESULT_MEMO",
     "APS5_NO_RESULT_MEMO_GROWTH",
+    "APS5_NO_SHARED_RESULT_BINDINGS",
     "APS5_NO_SPECIALIZED_CACHE",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
