@@ -16,8 +16,7 @@ inline void RequireWebKit613(const char* function) {
 }
 
 template <typename TObject>
-TObject& Checked(TObject* pointer, const char* function) {
-    RequireWebKit613(function);
+TObject& Readable(TObject* pointer, const char* function) {
     if (!pointer) throw std::invalid_argument(std::string(function) + ": null pointer");
     alignas(TObject) unsigned char copy[sizeof(TObject)];
     const int savedErrno = errno;
@@ -25,6 +24,12 @@ TObject& Checked(TObject* pointer, const char* function) {
     errno = savedErrno;
     if (!isReadable) throw std::invalid_argument(std::string(function) + ": unreadable pointer");
     return *pointer;
+}
+
+template <typename TObject>
+TObject& Checked(TObject* pointer, const char* function) {
+    RequireWebKit613(function);
+    return Readable(pointer, function);
 }
 
 inline const WtfAbi::AtomString& NullAtom() {

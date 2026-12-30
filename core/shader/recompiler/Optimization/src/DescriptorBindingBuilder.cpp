@@ -24,7 +24,8 @@ static_assert(PipelineSpecialization::ImageBase + ShaderInfo::MaxImages * Pipeli
 static_assert(PipelineSpecialization::MipCountBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
 static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::DescriptorQueryBase);
 static_assert(PipelineSpecialization::DescriptorQueryBase + 4u * ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
-static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::DescriptorIndexBase);
+static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::StoreChannelsBase);
+static_assert(PipelineSpecialization::StoreChannelsBase + ShaderInfo::MaxImages <= PipelineSpecialization::DescriptorIndexBase);
 static_assert(std::max({RuntimeAbi::SampledHeapCapacity, RuntimeAbi::StorageHeapCapacity, RuntimeAbi::SamplerHeapCapacity}) <= PipelineSpecialization::DescriptorIndexStride);
 static_assert(PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(RuntimeAbi::Binding::Samplers) + 1u, 0u) <= PipelineSpecialization::CompareBase);
 static_assert(PipelineSpecialization::CompareBase + ShaderInfo::MaxImages * PipelineSpecialization::CompareWords <= PipelineSpecialization::UnnormalizedBaseLevelBase);
@@ -794,7 +795,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto bias = static_cast<float>(static_cast<std::int32_t>(((words[2] & 0x3fffu) ^ 0x2000u) - 0x2000u)) / 256.0f;
             plan.specialization.push_back({PipelineSpecialization::GatherLodBase + index, state});
             plan.specialization.push_back({PipelineSpecialization::GatherLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
-            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, words[3] >> 30u});
+            const bool compared = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return pair.sampler == index && info.images.at(pair.image).depthCompare; });
+            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, (words[3] >> 30u) | (compared ? ((words[0] >> 12u) & 7u) << PipelineSpecialization::GatherCompareFunctionShift : 0u)});
         }
     }
     for (const auto& pair : info.sampledPairs) {
@@ -919,8 +921,10 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({PipelineSpecialization::StorageReadBase + index, enabled ? imageModes[storage] + 1u : 0u});
         }
         const auto& image = info.images[index];
-        if (image.resourceClass != ImageResourceClass::Storage || !image.written || image.atomic) continue;
+        if (image.resourceClass != ImageResourceClass::Storage || !image.written) continue;
         const auto code = (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu;
+        plan.specialization.push_back({PipelineSpecialization::StoreChannelsBase + index, StoreChannelClass(code)});
+        if (image.atomic) continue;
         const auto values = StoreQuantizeValues(code);
         const auto quantize = PipelineSpecialization::StoreQuantizeBase + index * PipelineSpecialization::StoreQuantizeWords;
         for (std::uint32_t word = 0; word < values.size(); ++word) plan.specialization.push_back({quantize + word, values[word]});
