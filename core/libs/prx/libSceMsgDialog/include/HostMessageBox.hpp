@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "prx/libSceIme/include/ImeClipboard.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 
 namespace MsgDialog {
@@ -16,10 +17,7 @@ inline bool HostMessageBoxEnabled(const char* value, bool apple) {
 }
 
 inline std::string HostMessageLabel(const std::u16string& label) {
-    std::string text;
-    text.reserve(label.size());
-    for (const char16_t unit : label) text += unit < 0x80 ? static_cast<char>(unit) : '?';
-    return text;
+    return ImeClipboard::Utf8(label);
 }
 
 inline std::optional<std::size_t> IndexOfHostButton(int pressed, std::size_t count, std::size_t) {

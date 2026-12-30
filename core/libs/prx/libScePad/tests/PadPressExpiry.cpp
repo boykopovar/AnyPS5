@@ -4,8 +4,10 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numbers>
 
 namespace {
 constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
@@ -112,6 +114,49 @@ void CheckStaleMotionReplay(bool sameTime) {
         ++failures;
         std::fprintf(stderr, "loss of motion should reset only the affected port\n");
     }
+}
+
+float TiltLeft(float degrees, float gravity, std::uint64_t interval, std::uint64_t duration, bool roll) {
+    constexpr float radian = std::numbers::pi_v<float> / 180.0f;
+    const float sine = 9.80665f * gravity * std::sin(degrees * radian);
+    const float up = 9.80665f * gravity * std::cos(degrees * radian);
+    PadInputState tilted;
+    tilted.hasMotion = true;
+    tilted.accel = {roll ? sine : 0.0f, up, roll ? 0.0f : sine};
+    PadPublishInputForPort_nid_postfix(0, tilted);
+    Pad::SetTiltCorrection(0, true);
+    Pad::ResetOrientation(0);
+    PadData data = Pad::ReadState(0);
+    for (std::uint64_t passed = 0; passed < duration; passed += interval) {
+        nowUs += interval;
+        data = Pad::ReadState(0);
+    }
+    const float turned = 2.0f * std::atan2(roll ? data.orientation_z : -data.orientation_x, data.orientation_w) / radian;
+    return degrees - turned;
+}
+
+void CheckTiltCorrection() {
+    const auto expect = [](const char* name, float left, float expected, float tolerance) {
+        if (std::fabs(left - expected) <= tolerance) return;
+        ++failures;
+        std::fprintf(stderr, "%s: %f degrees left, expected %f\n", name, left, expected);
+    };
+    for (const bool roll : {false, true}) {
+        expect("one report", TiltLeft(20.0f, 1.0f, 4000, 4000, roll), 19.6f, 0.01f);
+        expect("a large tilt", TiltLeft(120.0f, 1.0f, 4000, 4000, roll), 117.6f, 0.01f);
+        for (const std::uint64_t interval : {4000, 16000, 32000}) {
+            expect("0.128 seconds", TiltLeft(20.0f, 1.0f, interval, 128000, roll), 10.48f, 0.05f);
+        }
+        expect("a small error", TiltLeft(0.5f, 1.0f, 4000, 1000000, roll), 0.5f, 0.001f);
+        for (const float gravity : {0.93f, 1.07f}) {
+            expect("close to gravity", TiltLeft(20.0f, gravity, 4000, 4000, roll), 19.6f, 0.01f);
+        }
+        for (const float gravity : {0.0f, 0.91f, 1.09f, 2.0f}) {
+            expect("moved by hand", TiltLeft(20.0f, gravity, 4000, 1000000, roll), 20.0f, 0.001f);
+        }
+    }
+    Pad::SetTiltCorrection(0, false);
+    PadPublishInputForPort_nid_postfix(0, PadInputState{});
 }
 
 void CheckBoundaries() {
@@ -229,6 +274,36 @@ PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, uns
     return data;
 }
 
+void CheckContactIds() {
+    constexpr PadTouchPoint first{true, 400, 500, 0};
+    constexpr PadTouchPoint next{true, 1500, 300, 0};
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, first));
+    const auto before = ExpectTouch("first stroke", 0, 1, 400, 500);
+    Publish(0);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next));
+    const auto after = ExpectTouch("second stroke", 0, 1, 1500, 300);
+    PadData samples[3]{};
+    if (Pad::Read(samples, 3) != 3 || samples[1].touch_data_touch_num != 0 || before.touch_data_touch0_id == after.touch_data_touch0_id ||
+        samples[0].touch_data_touch0_id != before.touch_data_touch0_id || samples[2].touch_data_touch0_id != after.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "stroke ids: state and buffered reads must agree on distinct strokes\n");
+    }
+
+    const auto held = ExpectTouch("resting finger", 0, 1, 1500, 300);
+    for (int i = 0; i < 128; ++i) {
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next, first));
+        const auto pair = ExpectTouch("second finger down", 0, 2, 1500, 300);
+        if (pair.touch_data_touch0_id != held.touch_data_touch0_id || pair.touch_data_touch1_id == pair.touch_data_touch0_id) {
+            ++failures;
+            std::fprintf(stderr, "contact ids: held finger changed id or shared it with tap %d\n", i);
+            break;
+        }
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next));
+        ExpectTouch("second finger up", 0, 1, 1500, 300);
+    }
+}
+
 void CheckTouchpad() {
     constexpr PadTouchPoint finger{true, 400, 500, 0};
     constexpr PadTouchPoint other{true, 1500, 300, 0};
@@ -324,8 +399,10 @@ int main() {
     Pad::Initialize();
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
+    CheckTiltCorrection();
     CheckInteractions();
     CheckBoundaries();
     CheckTouchpad();
+    CheckContactIds();
     return failures == 0 ? 0 : 1;
 }

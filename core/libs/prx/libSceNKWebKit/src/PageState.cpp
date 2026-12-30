@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <utility>
 
@@ -10,6 +11,12 @@ std::optional<std::u16string> NullableString(const void* stringRef, const char* 
     const auto* text = NKWebKit::CastOrNull<NKWebKit::String>(stringRef, function);
     if (!text || text->null) return std::nullopt;
     return text->characters;
+}
+
+bool HasInspectorTarget(const NKWebKit::Page& page, const char* function) {
+    if (!page.isClosed) return true;
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) GuestFault_nid_no_patch(function);
+    return false;
 }
 
 }
@@ -81,11 +88,13 @@ bool APS5_VABI WKPageBackgroundExtendsBeyondPage(const void* pageRef) {
 }
 
 bool APS5_VABI WKPageGetAllowsRemoteInspection(const void* pageRef) {
-    return NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->allowsRemoteInspection;
+    const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    return HasInspectorTarget(*page, __func__) && page->allowsRemoteInspection;
 }
 
 void APS5_VABI WKPageSetAllowsRemoteInspection(const void* pageRef, bool allowsRemoteInspection) {
-    NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->allowsRemoteInspection = allowsRemoteInspection;
+    auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    if (HasInspectorTarget(*page, __func__)) page->allowsRemoteInspection = allowsRemoteInspection;
 }
 
 const void* APS5_VABI WKPageCopyPendingAPIRequestURL(const void* pageRef) {

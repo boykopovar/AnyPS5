@@ -616,6 +616,46 @@ static void Timers() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static void TimerReaddReceipt() {
+    const int kq = kqueue_nid_postfix();
+    int first = 0;
+    int second = 0;
+    KernelEvent events[2]{};
+    const KernelTimespec zero{0, 0};
+    const auto receipt = [&](const KernelEvent& change, std::uint32_t unit) {
+        Require(kevent_nid_postfix(kq, &change, 1, events, 2, &zero) == 1);
+        Require(events[0].ident == change.ident && events[0].filter == EvfiltTimer && events[0].udata == change.udata);
+        Require(events[0].flags == EvError && events[0].data == 0 && events[0].fflags == unit);
+    };
+    receipt(Change(1, EvfiltTimer, EvAdd | EvReceipt, NoteMseconds, 30, &first), 0);
+    receipt(Change(1, EvfiltTimer, EvAdd | EvReceipt, NoteMseconds, 60000, &second), NoteMseconds);
+    Require(Wait(kq, events, 2) == 1 && events[0].ident == 1 && events[0].udata == &second);
+    const KernelTimespec brief{0, 80000000};
+    const int pending = kevent_nid_postfix(kq, nullptr, 0, events, 2, &brief);
+    if (pending != 0) {
+        Require(pending == 1 && events[0].ident == 1 && events[0].data == 1 && events[0].udata == &second);
+        Require(kevent_nid_postfix(kq, nullptr, 0, events, 2, &brief) == 0);
+    }
+    Require(Apply(kq, Change(1, EvfiltTimer, EvDelete)) == 0);
+
+    Require(Apply(kq, Change(2, EvfiltTimer, EvAdd, 0, 2, &first)) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    receipt(Change(2, EvfiltTimer, EvAdd | EvReceipt, NoteSeconds, 60, &second), NoteSeconds);
+    Require(Poll(kq, events, 2) == 1);
+    Require(events[0].ident == 2 && events[0].filter == EvfiltTimer && events[0].udata == &second);
+    Require(events[0].flags == EvClear && events[0].fflags == 0 && events[0].data > 1);
+
+    Require(Throws([kq] { Apply(kq, Change(2, EvfiltTimer, EvAdd | EvReceipt, 0, 0)); }));
+    Require(Throws([kq] { Apply(kq, Change(2, EvfiltTimer, EvAdd | EvReceipt | EvEnable, 0, 1)); }));
+    Require(Throws([kq] { Apply(kq, Change(2, EvfiltTimer, EvAdd | EvReceipt, NoteMseconds | NoteUseconds, 1)); }));
+    Require(Apply(kq, Change(3, EvfiltTimer, EvAdd | EvOneshot, 0, 60000)) == 0);
+    Require(Throws([kq] { Apply(kq, Change(3, EvfiltTimer, EvAdd | EvReceipt, 0, 1)); }));
+    Require(Apply(kq, Change(4, EvfiltTimer, EvAdd | EvDisable, 0, 60000)) == 0);
+    Require(Throws([kq] { Apply(kq, Change(4, EvfiltTimer, EvAdd | EvReceipt, NoteSeconds, INTPTR_MAX)); }));
+    receipt(Change(4, EvfiltTimer, EvAdd | EvReceipt, 0, 10, &second), 0);
+    Require(close_nid_postfix(kq) == 0);
+}
+
 static void TimerReadd() {
     const int kq = kqueue_nid_postfix();
     int first = 0;
@@ -3219,6 +3259,7 @@ int main(int argc, char** argv) {
     Timers();
     KsemReadWrite();
     TimerReadd();
+    TimerReaddReceipt();
     UnsupportedFilters();
     ProcdescOnFiles();
     RandomDeviceReadWrite();
