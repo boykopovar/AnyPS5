@@ -21,7 +21,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <malloc.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 
 thread_local int destroyed = 0;
@@ -199,6 +203,44 @@ void CheckForcedUnwind() {
     int status; assert(waitpid(child, &status, 0) == child);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 63);
 }
+#ifdef __linux__
+void CheckMessageReleasedWhenCopyThrows() {
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        if (setenv("APS5_GUEST_COPY_SYSCALL", "1", 1) != 0) _exit(2);
+        sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_writev, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) _exit(2);
+        const std::string message(65536, 'm');
+        LibcException::ExceptionObject object {};
+        std::memset(&object, 0xa5, sizeof(object));
+        const auto before = mallinfo2().uordblks;
+        bool threw = false;
+        try {
+            _ZNSt11logic_errorC1EPKc_nid_postfix(&object, message.c_str());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        const auto after = mallinfo2().uordblks;
+        if (!threw) _exit(3);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&object);
+        for (std::size_t index = 0; index < sizeof(object); ++index) {
+            if (bytes[index] != 0xa5) _exit(5);
+        }
+        if (after > before + 4096) _exit(4);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
 
 template<typename TCall>
 bool FaultsAs(TCall&& call, const char* function) {
@@ -588,6 +630,9 @@ void CheckGuestExceptionPointers() {
 }
 
 int main() {
+#ifdef __linux__
+    CheckMessageReleasedWhenCopyThrows();
+#endif
     CheckGuestExceptionConstructors();
     CheckGuestExceptionPointers();
     try { ThrowInt(); assert(false); } catch (int value) { assert(value == 42); }

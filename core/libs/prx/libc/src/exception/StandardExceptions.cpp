@@ -87,6 +87,18 @@ void ReleaseMessage(const char* message) {
         header->~Message(); std::free(header);
     }
 }
+struct PendingMessage {
+    const char* text;
+    explicit PendingMessage(const char* source) : text(CopyMessage(source)) {}
+    ~PendingMessage() { ReleaseMessage(text); }
+    PendingMessage(const PendingMessage&) = delete;
+    PendingMessage& operator=(const PendingMessage&) = delete;
+    const char* keep() {
+        const char* result = text;
+        text = nullptr;
+        return result;
+    }
+};
 void DestroyPlain(ExceptionObject*) {}
 void DeletePlain(ExceptionObject* object) { _ZdlPv_nid_postfix(object); }
 void DestroyMessage(ExceptionObject* object) { ReleaseMessage(object->message); object->message = nullptr; }
@@ -182,15 +194,14 @@ void ConstructChecked(ExceptionObject* self, const ExceptionVtable& table, const
     }
     ExceptionObject built {};
     built.vtable = &table.destroy;
-    built.message = CopyMessage(hostMessage);
+    PendingMessage owned(hostMessage);
+    built.message = owned.text;
     const int savedErrno = errno;
     const bool writable = GuestWritable_nid_no_patch(self, sizeof(built));
     const bool stored = writable && GuestCopyOut_nid_no_patch(self, &built, sizeof(built));
     errno = savedErrno;
-    if (!stored) {
-        ReleaseMessage(built.message);
-        GuestFault_nid_no_patch(function);
-    }
+    if (!stored) GuestFault_nid_no_patch(function);
+    owned.keep();
 }
 void CopyChecked(ExceptionObject* self, const ExceptionObject* source, const ExceptionVtable& table, const char* function) {
     ExceptionObject copied {};
