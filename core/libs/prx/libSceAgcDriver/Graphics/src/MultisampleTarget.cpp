@@ -3177,6 +3177,39 @@ void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t by
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
+static bool overlapsColorPlane(const ColorTarget& target, std::uint64_t address, std::size_t bytes) {
+    return address < target.address + guardedColorBytes(target) && target.address < address + bytes;
+}
+
+bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || targetsMutexHeld || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return false;
+    const auto& attachments = drawAttachments();
+    bool claims = false;
+    TargetsLock lock;
+    std::shared_lock guardLock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (address >= range.address + range.bytes || range.address >= address + bytes || guardRetires(range, address, bytes)) continue;
+        const auto owner = std::ranges::find_if(targets(), [&](const auto& target) { return target->active == range.active; });
+        if (owner == targets().end() || std::ranges::find(attachments, range.active.get()) != attachments.end() || !overlapsColorPlane((*owner)->target, address, bytes)) return false;
+        claims = true;
+    }
+    return claims;
+}
+
+void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || !overlapsColorPlane(target, address, bytes) || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a shader store to the buffer 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostOnlySampleRanges(std::uint64_t address, std::size_t bytes) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     AppendHostWrittenDepthRanges(address, bytes, ranges);
