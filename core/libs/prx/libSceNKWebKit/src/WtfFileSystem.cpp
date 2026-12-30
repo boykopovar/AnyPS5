@@ -60,6 +60,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
@@ -89,12 +90,30 @@ const char* Data(const CString& representation) {
     return representation.buffer ? reinterpret_cast<const char*>(representation.buffer + 1) : nullptr;
 }
 
+}  // namespace
+
+namespace NKWebKit::WtfAbi {
+
 bool Status(const String& path, FileStat& status, bool followLinks) {
     const auto representation = FileSystemRepresentation(path);
     const char* data = Data(representation);
     if (!data) return false;
     return (followLinks ? stat_nid_postfix(data, &status) : lstat_nid_postfix(data, &status)) == 0;
 }
+
+int WriteOnce(int handle, const char* data, int length) {
+    for (;;) {
+        const auto bytesWritten = write_nid_postfix(handle, data, length);
+        if (bytesWritten >= 0) return static_cast<int>(bytesWritten);
+        if (*__error_nid_postfix() != GuestEintr) return -1;
+    }
+}
+
+}  // namespace NKWebKit::WtfAbi
+
+namespace {
+
+using NKWebKit::WtfAbi::WriteOnce;
 
 bool IsDirectory(const FileStat& status) {
     return GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeDirectory;
@@ -126,14 +145,6 @@ struct FileCloser {
     int handle;
     ~FileCloser() { _ZN3WTF14FileSystemImpl9closeFileERi(handle); }
 };
-
-int WriteOnce(int handle, const char* data, int length) {
-    for (;;) {
-        const auto bytesWritten = write_nid_postfix(handle, data, length);
-        if (bytesWritten >= 0) return static_cast<int>(bytesWritten);
-        if (*__error_nid_postfix() != GuestEintr) return -1;
-    }
-}
 
 bool CopyFileContents(const String& targetPath, const String& linkPath) {
     FileStat status{};

@@ -70,6 +70,11 @@ struct OwnedFunction {
 
 namespace NKWebKit {
 
+void DispatchOnRunLoop(WtfAbi::RunLoop& loop, std::function<void()> task) {
+    OwnedFunction owned(std::move(task));
+    _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(&loop, &owned.function);
+}
+
 void DispatchOnMainRunLoop(std::function<void()> task) {
     OwnedFunction owned(std::move(task));
     _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(_ZN3WTF7RunLoop4mainEv(), &owned.function);
