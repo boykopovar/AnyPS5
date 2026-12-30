@@ -294,6 +294,22 @@ for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
     });
 }
 
+test('an import that finishes in Help shows its report on return to Controls', async t => {
+    const app = await setup(t, 'import-while-reading-help');
+    const read = Promise.withResolvers();
+    await app.importFile('input.ini', 'Cross = KEY:J\n', read.promise);
+    viewLink('help').dispatchEvent(viewClick());
+    read.resolve();
+    await setImmediate();
+
+    const report = app.get('import-report');
+    assert.equal(app.get('preview').value, 'Cross = KEY:J\n');
+    assert.equal(report.hidden, true);
+    viewLink('controls').dispatchEvent(viewClick());
+    assert.equal(report.hidden, false);
+    assert.equal(report.children[0].textContent, 'Import read successfully');
+});
+
 test('a delayed close cannot answer the confirmation for a newer import', async t => {
     const app = await setup(t, 'stale-confirmation');
     app.get('mappings').querySelector('.add-binding').click();

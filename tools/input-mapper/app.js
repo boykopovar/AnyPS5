@@ -119,7 +119,7 @@ function renderImportReport() {
         report.append(list);
     }
     if (importReport.errors.length) report.append(element('p', t('preserved'), 'error'));
-    report.hidden = false;
+    report.hidden = activeView === 'help';
 }
 
 function applyLocale() {
