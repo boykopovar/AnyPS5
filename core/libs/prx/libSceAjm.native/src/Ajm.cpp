@@ -2143,10 +2143,12 @@ void WriteControlSideband(const JobHeader& job, const Instance& instance, std::i
 
 void ApplyControlGapless(Instance& instance, const SidebandGaplessDecode& params, std::int32_t& result) {
     const std::uint32_t processed = instance.gapless.totalSamples != 0 ? static_cast<std::uint32_t>(std::min<std::uint64_t>(instance.segmentSamples, instance.gapless.totalSamples)) : 0;
+    bool accepted = false;
     if (params.totalSamples != 0 || params.skipSamples == 0) {
         if (params.totalSamples >= processed) {
             instance.gapless.totalSamples = params.totalSamples;
             instance.segmentSamples = processed;
+            accepted = true;
         } else {
             result |= AJM_RESULT_INVALID_PARAMETER;
         }
@@ -2154,11 +2156,12 @@ void ApplyControlGapless(Instance& instance, const SidebandGaplessDecode& params
     if (params.skipSamples != 0 || params.totalSamples == 0) {
         if (params.skipSamples >= instance.gapless.skippedSamples) {
             instance.gapless.skipSamples = params.skipSamples;
+            accepted = true;
         } else {
             result |= AJM_RESULT_INVALID_PARAMETER;
         }
     }
-    instance.gaplessFromHeader = false;
+    if (accepted) instance.gaplessFromHeader = false;
 }
 
 void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
@@ -2198,14 +2201,14 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
     SidebandResampleParameters resample{1.0f, 0};
     if (job.flags & CONTROL_RESAMPLE) read(&resample, sizeof(resample));
     if (!complete) {
-        WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
+        WriteControlSideband(job, instance, AJM_RESULT_INVALID_PARAMETER);
         return;
     }
     if (job.flags & CONTROL_RESAMPLE) {
         AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample flags 0x%x ratio %.9g\n", job.instance, static_cast<unsigned long long>(job.flags), resample.flags, static_cast<double>(resample.ratio));
         if (!ValidResampleRatio(resample.ratio)) {
             AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample ratio %f refused\n", job.instance, static_cast<unsigned long long>(job.flags), static_cast<double>(resample.ratio));
-            WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
+            WriteControlSideband(job, instance, AJM_RESULT_INVALID_PARAMETER);
             return;
         }
     }

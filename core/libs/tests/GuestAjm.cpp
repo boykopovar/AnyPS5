@@ -1816,6 +1816,21 @@ struct ControlFormatOutput {
 
 static_assert(sizeof(ControlFormat) == 24 && sizeof(ControlFormatInput) == 40 && sizeof(ControlFormatOutput) == 40);
 
+struct ControlResampleInput {
+    ControlFormat format;
+    float ratio;
+    std::uint32_t flags;
+};
+
+struct ControlGaplessResampleInput {
+    ControlFormat format;
+    GaplessDecode gapless;
+    float ratio;
+    std::uint32_t flags;
+};
+
+static_assert(sizeof(ControlResampleInput) == 32 && sizeof(ControlGaplessResampleInput) == 40);
+
 void TestControlSidebandLayout(std::uint32_t context) {
     std::uint32_t instance = 0;
     Require(sceAjmInstanceCreate(context, 1, 0, &instance) == 0);
@@ -1848,6 +1863,34 @@ void TestControlSidebandLayout(std::uint32_t context) {
     std::int32_t result[2] = {-1, -1};
     RunControl(context, instance, CONTROL_START | SIDEBAND_FORMAT, &input.gapless, sizeof(input.gapless), result);
     Require(result[0] == 4);
+
+    constexpr std::uint64_t controlResample = 1ull << 15;
+    ControlFormatOutput refused{};
+    std::memset(&refused, 0xCD, sizeof(refused));
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobControl(&info, instance, SIDEBAND_FORMAT | SIDEBAND_GAPLESS_DECODE, &input, sizeof(input.format), &refused, sizeof(refused)) == 0);
+    Submit(context, info);
+    Require(refused.result == 4 && refused.internalResult == 0);
+    Require(refused.format.numChannels == 2 && refused.format.channelMask == 0x3 && refused.format.sampleRate == 48000 && refused.format.sampleEncoding == 0 && refused.format.bitrate == 1024 * 8 * 48000 / (4 * 256) && refused.format.reserved == 0);
+    Require(refused.gapless.totalSamples == 2000 && refused.gapless.skipSamples == 100 && refused.gapless.skippedSamples == 0);
+
+    const ControlResampleInput resampleInput{{1, 2, 3, 20, 5, 6}, 0.0f, 0};
+    std::memset(&refused, 0xCD, sizeof(refused));
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobControl(&info, instance, SIDEBAND_FORMAT | controlResample, &resampleInput, sizeof(resampleInput), &refused, sizeof(refused) - sizeof(refused.gapless)) == 0);
+    Submit(context, info);
+    Require(refused.result == 4 && refused.internalResult == 0);
+    Require(refused.format.numChannels == 2 && refused.format.channelMask == 0x3 && refused.format.sampleRate == 48000 && refused.format.sampleEncoding == 0 && refused.format.bitrate == 1024 * 8 * 48000 / (4 * 256) && refused.format.reserved == 0);
+    Require(refused.gapless.totalSamples == 0xCDCDCDCDu && refused.gapless.skipSamples == 0xCDCDu && refused.gapless.skippedSamples == 0xCDCDu);
+
+    const ControlGaplessResampleInput gaplessResampleInput{{1, 2, 3, 20, 5, 6}, {2000, 100, 0}, 0.0f, 0};
+    std::memset(&refused, 0xCD, sizeof(refused));
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobControl(&info, instance, SIDEBAND_FORMAT | SIDEBAND_GAPLESS_DECODE | controlResample, &gaplessResampleInput, sizeof(gaplessResampleInput), &refused, sizeof(refused)) == 0);
+    Submit(context, info);
+    Require(refused.result == 4 && refused.internalResult == 0);
+    Require(refused.format.numChannels == 2 && refused.format.sampleRate == 48000);
+    Require(refused.gapless.totalSamples == 2000 && refused.gapless.skipSamples == 100 && refused.gapless.skippedSamples == 0);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
@@ -3176,6 +3219,11 @@ void TestAt9InitializeFromRiff(std::uint32_t context) {
     Require(run(instance, file.data(), file.size()).outputWritten == 700 * 2);
     Require(run(instance, withoutFact.data(), withoutFact.size()).outputWritten == 1024 * 2);
     Require(run(instance, file.data(), file.size()).outputWritten == 700 * 2);
+    const GaplessDecode rejected{600, 50, 0};
+    std::int32_t controlResult[2] = {-1, -1};
+    RunControl(context, instance, SIDEBAND_GAPLESS_DECODE, &rejected, sizeof(rejected), controlResult);
+    Require(controlResult[0] == 4);
+    Require(run(instance, withoutFact.data(), withoutFact.size()).outputWritten == 1024 * 2);
     limit();
     Require(run(instance, withoutFact.data(), withoutFact.size()).outputWritten == 700 * 2);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
