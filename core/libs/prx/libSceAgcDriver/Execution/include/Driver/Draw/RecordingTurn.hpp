@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -23,6 +24,8 @@ public:
         std::uint64_t expired = 0;
         std::uint64_t waits = 0;
         std::uint64_t waitedNs = 0;
+        std::uint64_t stretches = 0;
+        std::uint64_t commits = 0;
     };
 
     RecordingTurn() = default;
@@ -34,12 +37,17 @@ public:
     void End();
     void Leave();
     void Await();
+    void Finish();
+    bool Awaiting() const;
+    std::size_t Waiting() const;
     Counts Totals() const;
 
 private:
     using Clock = std::chrono::steady_clock;
-    bool expire(Clock::time_point now);
+    bool expire(Clock::time_point now, Clock::time_point since);
+    bool heldOff(Clock::time_point now) const;
     void release();
+    void endStretch();
 
     const Limits limits{};
     mutable std::mutex mutex;
@@ -47,8 +55,10 @@ private:
     std::atomic<std::uint64_t> holder{0};
     std::uint64_t handedOut = 0;
     unsigned held = 0;
+    std::size_t waiting = 0;
     bool recording = false;
-    bool awaited = false;
+    std::atomic<bool> passing{false};
+    Clock::time_point stretchEnd{};
     Clock::time_point active{};
     Counts counts;
 };

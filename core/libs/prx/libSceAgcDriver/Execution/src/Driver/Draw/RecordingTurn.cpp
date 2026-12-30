@@ -18,11 +18,20 @@ thread_local ThreadTurn threadTurn;
 
 }
 
-bool RecordingTurn::expire(Clock::time_point now) {
-    if (holder.load(std::memory_order_relaxed) == 0 || now - active < (recording ? limits.longest : limits.idle)) return false;
+bool RecordingTurn::expire(Clock::time_point now, Clock::time_point since) {
+    if (holder.load(std::memory_order_relaxed) == 0 || (now - active < (recording ? limits.longest : limits.idle) && now - since < limits.longest)) return false;
     ++counts.expired;
     release();
     return true;
+}
+
+bool RecordingTurn::heldOff(Clock::time_point now) const {
+    return passing.load(std::memory_order_relaxed) && now < stretchEnd;
+}
+
+void RecordingTurn::endStretch() {
+    passing.store(false, std::memory_order_release);
+    changed.notify_all();
 }
 
 void RecordingTurn::release() {
@@ -39,17 +48,24 @@ void RecordingTurn::Begin() {
     }
     std::unique_lock lock(mutex);
     const bool mine = threadTurn.owner == this && threadTurn.turn != 0 && holder.load(std::memory_order_relaxed) == threadTurn.turn;
+    bool toOthers = false;
     if (mine && held >= limits.jobs) {
         ++counts.full;
+        toOthers = waiting != 0;
         release();
     }
     if (!mine || held == 0) {
-        const auto letPass = Clock::now() + limits.longest;
+        const auto since = Clock::now();
+        const auto letPass = since + limits.longest;
+        const auto before = handedOut;
+        ++waiting;
         for (;;) {
             const auto now = Clock::now();
-            if (holder.load(std::memory_order_relaxed) == 0 && (!awaited || now >= letPass)) break;
-            if (!expire(now)) changed.wait_for(lock, std::max<std::chrono::nanoseconds>(limits.idle / 4, std::chrono::microseconds(50)));
+            if (holder.load(std::memory_order_relaxed) == 0 && now >= letPass) break;
+            if (holder.load(std::memory_order_relaxed) == 0 && !heldOff(now) && !(toOthers && handedOut == before)) break;
+            if (!expire(now, since)) changed.wait_for(lock, std::max<std::chrono::nanoseconds>(limits.idle / 4, std::chrono::microseconds(50)));
         }
+        --waiting;
         threadTurn = {this, ++handedOut, 0};
         holder.store(threadTurn.turn, std::memory_order_release);
         ++counts.turns;
@@ -78,11 +94,19 @@ void RecordingTurn::Leave() {
 }
 
 void RecordingTurn::Await() {
-    if (holder.load(std::memory_order_acquire) == 0) return;
+    if (holder.load(std::memory_order_acquire) == 0 && !passing.load(std::memory_order_acquire)) return;
     const auto start = Clock::now();
+    bool blocked = false;
     {
         std::lock_guard lock(mutex);
-        awaited = true;
+        if (passing.load(std::memory_order_relaxed) && start >= stretchEnd) endStretch();
+        blocked = holder.load(std::memory_order_relaxed) != 0;
+        if (!passing.load(std::memory_order_relaxed)) {
+            if (!blocked) return;
+            passing.store(true, std::memory_order_release);
+            stretchEnd = start + limits.longest;
+            ++counts.stretches;
+        }
     }
     for (;;) {
         const bool spins = HandoffSpinWindow().count() > 0;
@@ -90,13 +114,30 @@ void RecordingTurn::Await() {
         std::unique_lock lock(mutex);
         if (!spins && holder.load(std::memory_order_relaxed) != 0) changed.wait_for(lock, limits.idle);
         const auto now = Clock::now();
-        if (holder.load(std::memory_order_relaxed) != 0 && !expire(now)) continue;
-        awaited = false;
-        ++counts.waits;
-        counts.waitedNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
-        changed.notify_all();
+        if (holder.load(std::memory_order_relaxed) != 0 && !expire(now, start)) continue;
+        if (blocked) {
+            ++counts.waits;
+            counts.waitedNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
+            stretchEnd = now + limits.longest;
+        }
+        ++counts.commits;
         return;
     }
+}
+
+void RecordingTurn::Finish() {
+    if (!passing.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex);
+    if (passing.load(std::memory_order_relaxed)) endStretch();
+}
+
+bool RecordingTurn::Awaiting() const {
+    return passing.load(std::memory_order_acquire);
+}
+
+std::size_t RecordingTurn::Waiting() const {
+    std::lock_guard lock(mutex);
+    return waiting;
 }
 
 RecordingTurn::Counts RecordingTurn::Totals() const {

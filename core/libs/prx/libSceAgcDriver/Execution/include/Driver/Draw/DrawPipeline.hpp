@@ -58,6 +58,7 @@ public:
         ~SideJob();
         SideJob(const SideJob&) = delete;
         SideJob& operator=(const SideJob&) = delete;
+        void End();
 
     private:
         bool begun;
