@@ -1845,6 +1845,8 @@ void recipeViews(AgcDriver::VulkanDevice& device) {
                 }
                 Require(outcome == AgcDriver::RecipeOutcome::Recorded, "recipe draw over live depth surface did not record");
             }
+            Require(DepthPlanesObligation(device.Device(), colorA.address, colorA.bytes) == nullptr, "recipe draw left an unretired depth obligation overlapping colorA");
+            Require(!DepthSurfaceOverlaps(device.Device(), colorA.address, colorA.bytes), "live depth surface still overlaps colorA after recipe draw");
             breakPass();
             const MemoEvents events;
             {
