@@ -228,13 +228,20 @@ struct PinForkState {
     int child = 43981;
 };
 
+std::atomic<bool> pinForkGate{false};
+
+bool OpenPinForkGate(std::uintptr_t, std::size_t) {
+    pinForkGate.store(true, std::memory_order_release);
+    return false;
+}
+
 void* APS5_VABI PinForkWorker(void* argument) {
     auto& state = *static_cast<PinForkState*>(argument);
     state.block = GuestHeap::GuestHeapAllocate_nid_postfix(64);
     auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(reinterpret_cast<std::uintptr_t>(state.block), 64);
     Require(pin != nullptr, "pinning the guest heap allocation");
     state.ready.store(1, std::memory_order_release);
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    while (!pinForkGate.load(std::memory_order_acquire)) std::this_thread::yield();
     pin.reset();
     return nullptr;
 }
@@ -247,6 +254,8 @@ void RunAllocationPinFork() {
     Pthread worker = nullptr;
     Require(scePthreadCreate(&worker, nullptr, PinForkWorker, &state, nullptr) == 0, "creating the pin fork worker");
     while (state.ready.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    pinForkGate.store(false, std::memory_order_release);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&OpenPinForkGate);
     const int child = fork_nid_postfix();
     if (child == 0) {
         int report = 0;
@@ -260,6 +269,7 @@ void RunAllocationPinFork() {
     Require(child > 0, "pin fork returned the child pid");
     state.child = child;
     Require(scePthreadJoin(worker, nullptr) == 0, "joining the pin fork worker");
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
     int status = 0;
     Require(waitpid_nid_postfix(state.child, &status, 0) == state.child, "reaping the pin fork child");
     Require(status == (ExpectedExit << 8), "pin fork child exit status");

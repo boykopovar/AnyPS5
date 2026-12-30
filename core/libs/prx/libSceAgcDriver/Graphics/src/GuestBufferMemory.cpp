@@ -69,6 +69,10 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+#include <new>
 #endif
 #include <array>
 #include <vector>
@@ -635,10 +639,30 @@ struct HostImports {
     std::uint64_t idleReleasedBytes = 0;
 };
 
+#ifndef _WIN32
+void ResetImportsMutexAfterForkChild();
+#endif
+
 HostImports& Imports() {
     static auto& imports = *new HostImports;
+#ifndef _WIN32
+    static const bool forkChildReset = [] {
+        if (pthread_atfork(nullptr, nullptr, ResetImportsMutexAfterForkChild) != 0)
+            std::fprintf(stderr, "[gpu] registering the imports fork child reset failed\n");
+        return true;
+    }();
+    static_cast<void>(forkChildReset);
+#endif
     return imports;
 }
+
+#ifndef _WIN32
+void ResetImportsMutexAfterForkChild() {
+    auto& state = Imports();
+    new (&state.mutex) ImportsMutex();
+    state.mapping = nullptr;
+}
+#endif
 
 bool recentImportsEnabled() {
     static const bool enabled = std::getenv("APS5_NO_RECENT_IMPORTS") == nullptr;
@@ -6817,6 +6841,8 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
     if (context.hostImportAlignment == 0) return true;
     ensurePinWaiter();
     const bool withoutGpu = !GuestMemory::GpuMutex().HeldByThisThread();
+    const auto pinnedRanges = GuestAllocations::GuestAllocationsPinMapped_nid_no_patch(ranges);
+    static_cast<void>(pinnedRanges);
     auto& state = Imports();
     std::unique_lock lock(state.mutex);
     if (!adoptDevice && (state.device != context.device || state.watchDevice != context.device)) return false;

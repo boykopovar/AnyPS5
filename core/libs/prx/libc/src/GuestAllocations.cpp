@@ -1344,6 +1344,15 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
     return Lease(std::make_shared<const RangeList>(std::move(ranges)));
 }
 
+std::vector<std::shared_ptr<const Range>> GuestAllocationsPinMapped_nid_no_patch(const Mapped& mapped) {
+    std::lock_guard lock(registry().mutex);
+    std::vector<std::shared_ptr<const Range>> pinned;
+    pinned.reserve(mapped.size());
+    for (const auto& weak : mapped)
+        if (auto range = weak.lock()) pinned.push_back(std::move(range));
+    return pinned;
+}
+
 Lease GuestAllocationsAcquireRegistered_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (registry().retiring.empty()) {
