@@ -165,7 +165,7 @@ alignas(256) std::array<std::byte, LeftTexels * 4u> LeftColors{};
 struct LeftPlane {
     AgcDriver::VulkanDevice& device;
     const DepthFastClearHarness::Shaders& shaders;
-    float* plane = static_cast<float*>(AllocateBlocks(PlaneBytes + 2u * LeftStencilBytes + Block, true));
+    float* plane = static_cast<float*>(AllocateBlocks(PlaneBytes + 2u * LeftStencilBytes + 2u * Block, true)) + UnitTexels;
     std::uintptr_t base = reinterpret_cast<std::uintptr_t>(plane);
     std::uint32_t* htile = reinterpret_cast<std::uint32_t*>(base + PlaneBytes + 2u * LeftStencilBytes);
     std::size_t htileBytes = AgcDriver::Graphics::HtileMetadataBytes(LeftExtent);
@@ -230,6 +230,20 @@ struct LeftPlane {
     void HoldsNewerDraw() const {
         Flushes();
         Require(Holds(NewerDepth) == LeftTexels, "a depth store took " + std::to_string(LeftTexels - Holds(NewerDepth)) + " texels of a newer draw");
+    }
+
+    void KeepsDrawReadingPlane() const {
+        const auto vertices = std::as_bytes(std::span(DepthFastClearHarness::Triangles()));
+        auto* before = reinterpret_cast<std::byte*>(plane) - vertices.size();
+        std::memcpy(before, vertices.data(), vertices.size());
+        const auto reader = Compile(device, before, 2u * static_cast<std::uint32_t>(DepthFastClearHarness::Triangles().size()));
+        guestWrittenUnit = plane;
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, GuestWritesPageDuringStore);
+        const auto covered = Draw(device, reader, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = NewerDepth, .maxDepth = NewerDepth}, LeftExtent, LeftColors);
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
+        Require(guestWrittenUnit == nullptr, "a draw with a vertex buffer that reaches into the plane stored nothing through the CPU");
+        Require(covered == LeftTexels && Holds(LateGuestDepth) == PageTexels, "a store inside a draw did not keep the guest's write made during it");
+        HoldsNewerDraw();
     }
 
     void KeepsNewerDraw(std::uint64_t gap) const {
@@ -405,6 +419,7 @@ constexpr LeftCase LeftCases[]{
         plane.Flushes();
         plane.HoldsClear();
     }},
+    {"store inside a draw writing depth", [](LeftPlane& plane) { plane.KeepsDrawReadingPlane(); }},
     {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane.base + LeftUnit * Block); }, true, true},
     {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane.surface.stencil); }, true},
     {"newer draw before the store of one unit", [](LeftPlane& plane) {

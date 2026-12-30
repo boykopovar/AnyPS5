@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -622,6 +623,18 @@ struct LeftPlane {
         HoldsClear();
     }
 
+    void KeepsDrawReadingPlane() const {
+        const auto vertices = std::as_bytes(std::span(DepthFastClearHarness::Triangles()));
+        auto* before = reinterpret_cast<std::byte*>(stencil) - vertices.size();
+        std::memcpy(before, vertices.data(), vertices.size());
+        const auto reader = Compile(device, before, 2u * static_cast<std::uint32_t>(DepthFastClearHarness::Triangles().size()));
+        StoresBesideGuestWrite([&] {
+            Require(Draw(device, reader, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)}, LeftExtent, LeftColors) == LeftTexels, "a draw with a vertex buffer that reaches into the plane did not cover it");
+        });
+        FlushesStencil();
+        Require(Holds(NewerStencil) == LeftStencilBytes, "a store inside a draw took " + std::to_string(LeftStencilBytes - Holds(NewerStencil)) + " bytes of that draw");
+    }
+
     void KeepsGuestWrite(std::uint8_t value) const {
         FlushesStencil();
         Require(Holds(value) == LateGuestBytes, "a flush replaced the guest's write");
@@ -766,6 +779,7 @@ constexpr LeftCase LeftCases[]{
         plane.StoresAround(plane, [&] { Require(SampleStencil(plane.device, plane.stencilBase, LeftExtent), "the plane could not be sampled"); });
         plane.KeepsGuestWrite(LateGuestStencil);
     }},
+    {"store inside a draw writing stencil", [](LeftPlane& plane) { plane.KeepsDrawReadingPlane(); }},
     {"clear during the store", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite([&] { plane.FlushesStencil(); }, [&] { plane.Clears(); });
         plane.HoldsClear();

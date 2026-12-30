@@ -7966,8 +7966,14 @@ void KeepDrawnDepthPlanesStale(bool depthWritten, bool stencilWritten) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (auto* surface : drawnDepths) {
-        if (depthWritten && mirrorable(surface->target) && !surface->AllStale()) markDrawn(*surface);
-        if (stencilWritten && !surface->stencilStale) surface->MarkStencilStale(true);
+        if (depthWritten && mirrorable(surface->target) && !surface->AllStale()) {
+            surface->unitReload.clear();
+            markDrawn(*surface);
+        }
+        if (stencilWritten && !surface->stencilStale) {
+            surface->unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+            surface->MarkStencilStale(true);
+        }
     }
 }
 
