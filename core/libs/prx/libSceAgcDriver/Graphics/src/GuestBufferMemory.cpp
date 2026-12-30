@@ -7268,6 +7268,26 @@ std::optional<std::vector<SpacePart>> changedParts(const Context& context, HostI
             entry->spaceSerial = 0;
         }
     }
+    const auto stamp = ++state.useCounter;
+    if (use != state.spaceUses.end()) {
+        use->second = stamp;
+        return parts;
+    }
+    std::size_t index = 0;
+    const auto hold = [&](std::size_t last) {
+        for (; index < last; ++index) {
+            const auto* entry = peekImport(state, direct[index].begin, direct[index].end);
+            if (entry == nullptr) continue;
+            entry->lastUse = stamp;
+            entry->spaceSerial = outline.useSerial;
+        }
+    };
+    for (const auto& part : parts) {
+        hold(part.first);
+        index = part.last;
+    }
+    hold(direct.size());
+    state.spaceUses[outline.useSerial] = stamp;
     return parts;
 }
 
@@ -7351,6 +7371,13 @@ void GuestBufferMemory::verifySpace(const AddressSpace& space, const GuestAlloca
         const auto range = addressRange(region);
         const auto& listed = space.ranges[index];
         if (listed.begin != range.begin || listed.end != range.end || listed.deviceAddress != range.deviceAddress || listed.permissions != range.permissions) fail("a range that differs from its entry", region.begin, region.end);
+        if (region.direct != nullptr) {
+            const bool writable = (listed.permissions & ShaderRecompiler::BdaAbi::Write) != 0;
+            auto registered = std::partition_point(lease.begin(), lease.end(), [&](const auto& held) { return held->address + held->bytes <= region.begin; });
+            for (; registered != lease.end() && (*registered)->address < region.end; ++registered) {
+                if (servesAddresses(**registered) && (*registered)->HostWritable() != writable) fail("a range whose write permission differs from its registered range", region.begin, region.end);
+            }
+        }
         served.emplace_back(region.begin, region.end);
     }
     for (const auto& range : space.copied) served.emplace_back(range.begin, range.end);
@@ -7426,6 +7453,8 @@ void GuestBufferMemory::AcquireRegistered() {
                 if (built->base[index].direct == nullptr) return true;
                 const auto* entry = peekImport(state, built->base[index].begin, built->base[index].end);
                 if (entry == nullptr) return false;
+                entry->lastUse = ++state.useCounter;
+                entry->spaceSerial = old->useSerial;
                 auto region = std::make_shared<Region>(built->base[index]);
                 region->direct = entry;
                 built->ranges[index] = addressRange(*region);
@@ -7452,7 +7481,7 @@ void GuestBufferMemory::AcquireRegistered() {
             built->lease = old->lease;
             built->copied = old->copied;
             built->directReads = old->directReads;
-            built->useSerial = built->serial;
+            built->useSerial = old->useSerial;
             planSpaceMirrors(*built);
             const auto imported = [&](ImageMirror* mirror) { return importsNow(context, state, old->lease, mirror->base); };
             if (std::any_of(built->heapMirrors.begin(), built->heapMirrors.end(), imported) || std::any_of(built->sparseMirrors.begin(), built->sparseMirrors.end(), imported)) return nullptr;
