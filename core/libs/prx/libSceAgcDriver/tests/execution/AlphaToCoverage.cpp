@@ -1676,9 +1676,6 @@ void ResolvePublicationOrderTests(AgcDriver::VulkanDevice& device) {
 const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (context.hostImportAlignment == 0) return "skipped, the device imports no host memory, so no multisampled DCC plane lies in a compared host import";
-#ifdef _WIN32
-    if (context.settleQueue != VK_NULL_HANDLE && context.settleQueueMutex != nullptr) return "skipped, the device has a second queue to settle host imports on, so their comparison is not permanent on Windows";
-#endif
     Require(AgcDriver::GuestMemory::WriteWatched(), "the guest arena is not write-watched");
     const auto decided = AgcDriver::Graphics::PrepareImportWatch(context);
     if (decided != AgcDriver::Graphics::ImportWatch::Unwatch) return "skipped, the device reports host imports that keep write protection, so the write-watch probe compares none of them";
@@ -1689,7 +1686,7 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     } restore{context, decided};
     const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
     const bool watchedImportsHold = probe.failure == nullptr && probe.writtenAtImport == 0 && probe.writtenAfterSubmit == 0;
-    if (!watchedImportsHold) std::cout << "the watched-import control case is skipped: the device reports watched host memory written when it imports or reads it\n";
+    if (!watchedImportsHold) std::cout << "the watched-import control case is skipped: " << (probe.failure != nullptr ? "the write-watch probe failed at " + std::string(probe.failure) : "the device reports watched host memory written when it imports or reads it") << '\n';
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
@@ -1702,6 +1699,15 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
             AgcDriver::Graphics::ClearCachedTextures(device.Device());
         }
     } clearTargets{device};
+#ifdef _WIN32
+    blocks.push_back(std::make_unique<Block>(BlockBytes));
+    {
+        const auto& settled = *blocks.back();
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::HostImportFor(context, settled.Address(), settled.bytes) != nullptr, "the host import of the settle check failed");
+        if (AgcDriver::Graphics::WatchedAfterSettle(context, settled.Address(), settled.bytes)) return "skipped, the device reports settled host imports that return to the write watch, so none of them stays compared";
+    }
+#endif
     const auto expectRange = [](std::string_view message, const char* plane, std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
         char detail[160];
         std::snprintf(detail, sizeof(detail), "(%s range 0x%llx+0x%zx, %u samples)", plane, static_cast<unsigned long long>(address), bytes, samples);
