@@ -4096,6 +4096,56 @@ void guestDispatchTests(const Device& device) {
     std::cout << "split dispatch: its parts check each table once, the next dispatch checks it again\n";
 }
 
+void guestDispatchRetryTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto faulted = [&](std::uint32_t record) { return service.Find(fixture.Key(record)).value().fault != 0u; };
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+    fixture.resolver->refuseWhilePending = true;
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+    service.Serve(served, recorder, 1u);
+    Require(faulted(0u), "a split dispatch's first part served an image whose producer is pending");
+    service.Serve(served, recorder, 1u);
+    Require(faulted(0u), "a later part served an image whose producer is still pending");
+    fixture.resolver->producer.reset();
+    service.Serve(served, recorder, 1u);
+    Require(!faulted(0u), "a later part of the same dispatch did not retry an image after its producer finished");
+    const auto checked = service.Totals().servedChecked;
+    service.Serve(served, recorder, 1u);
+    service.Serve(served, recorder, 1u);
+    Require(service.Totals().servedChecked - checked <= 1u, "a table without a waiting image is still checked at every part");
+
+    fixture.mask = 1u;
+    fixture.Dispatch(recorder, 0xd00u);
+    recorder.Submit();
+    recorder.Sync();
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[1].image);
+    service.Serve(served, recorder, 1u);
+    Require(faulted(1u), "a missed key whose producer is pending was not refused");
+    fixture.resolver->producer.reset();
+    service.Serve(served, recorder, 1u);
+    Require(!faulted(1u), "a later part of the same dispatch did not retry a missed key after its producer finished");
+    fixture.mask = Fixture::Records - 1u;
+
+    const std::array<std::uint64_t, 1> resident{service.Register(fixture.Registration(2u, 1u))};
+    service.Serve(resident, recorder, 2u);
+    fixture.memory->Unmap(fixture.Address(2u), 2u * 32u);
+    const std::array<std::uint64_t, 1> unmapped{service.Register(fixture.Registration(2u, 2u))};
+    service.Serve(unmapped, recorder, 3u);
+    fixture.memory->Touch(fixture.resolver->Surface(fixture.records[2].image), TextureService::PageBytes);
+    fixture.memory->Remap();
+    const auto stale = service.Totals().servedStale;
+    service.Serve(unmapped, recorder, 3u);
+    Require(service.Totals().servedStale - stale == 1u && service.Find(fixture.Key(3u)).has_value(), "a table mapped between two parts did not check its image");
+    recorder.Sync();
+    std::cout << "split dispatch: later parts retry images that wait for a producer and check a table mapped since\n";
+}
+
 void surfaceRangeTests(const Device& device) {
     struct Served {
         std::uint64_t rebuilds = 0;
@@ -7760,6 +7810,7 @@ int main(int argc, char** argv) {
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
         guestDispatchTests(*device);
+        guestDispatchRetryTests(*device);
         surfaceRangeTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

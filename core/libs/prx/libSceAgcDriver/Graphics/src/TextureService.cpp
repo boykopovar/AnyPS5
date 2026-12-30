@@ -901,6 +901,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         fresh = {};
         fresh.value.fault = refuse(key, refusal, permanent && !retryProducer);
         if (retryProducer) {
+            producerWaits.insert(key);
             fresh.address = found->second.resolution.address;
             fresh.bytes = found->second.resolution.bytes;
             fresh.state = prepared.state != nullptr ? prepared.state : found->second.resolution.state;
@@ -1084,6 +1085,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                         resolver->ScanProducers(std::span(&query, 1));
                         retryProducer = query.pending || resolver->ProducerSerial() != scanned;
                         if (retryProducer) {
+                            producerWaits.insert(item.key);
                             resolution.address = item.address;
                             resolution.bytes = item.bytes;
                         } else {
@@ -1932,10 +1934,19 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
             Require(found != tables.end(), "the texture service was asked to serve a table it does not hold (unregistered or unmapped)");
             found->second.lastUsed = serial;
         }
+        std::erase_if(producerWaits, [&](const DeviceImageKeys::Key& key) {
+            const auto found = entries.find(key);
+            return found == entries.end() || !found->second.retryProducer;
+        });
+        const auto waitsForProducer = [&](const Tracked& tracked) {
+            return std::ranges::any_of(producerWaits, [&](const DeviceImageKeys::Key& key) {
+                return std::ranges::any_of(tracked.registration.uses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); });
+            });
+        };
         std::vector<std::uint64_t> unread;
         for (const auto id : served) {
             const auto& tracked = tables.at(id);
-            if (guestDispatch == 0u || tracked.servedDispatch != guestDispatch || tracked.state != TableState::Done) unread.push_back(id);
+            if (guestDispatch == 0u || tracked.servedDispatch != guestDispatch || tracked.state != TableState::Done || tracked.unmapped || waitsForProducer(tracked)) unread.push_back(id);
         }
         const auto isUnread = [&](std::uint64_t id) { return std::ranges::find(unread, id) != unread.end(); };
         serving.assign(served.begin(), served.end());

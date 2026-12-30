@@ -378,6 +378,7 @@ private:
     std::set<DeviceImageKeys::Key> missPendingKeys;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
+    std::set<DeviceImageKeys::Key> producerWaits;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
