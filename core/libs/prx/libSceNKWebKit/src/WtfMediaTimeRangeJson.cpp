@@ -1,4 +1,5 @@
-// Derived from Source/WTF/wtf/MediaTime.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/5a12c04a0d361b7501778a0f172752d340be2795/Source/WTF/wtf/MediaTime.cpp
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/MediaTime.cpp
 // Derived from Source/WTF/wtf/JSONValues.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from Source/WTF/wtf/JSONValues.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 /*
@@ -94,23 +95,28 @@
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMediaTimeRangeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
-#include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <string>
 
 namespace {
 
+using NKWebKit::JsonAbi::MakeString;
+using NKWebKit::JsonAbi::Object;
+using NKWebKit::JsonAbi::Ref;
+using NKWebKit::JsonAbi::SetValue;
+using NKWebKit::JsonAbi::ToJSONString;
 using NKWebKit::MediaAbi::MediaTimeRange;
 using NKWebKit::WtfAbi::String;
 using WTF::MediaTime;
@@ -137,52 +143,54 @@ MediaTime ReadTime(const std::uint8_t* bytes) {
     return MediaTime(value, scale, flags);
 }
 
-std::string JSONNumber(double value) {
-    return std::isfinite(value) ? NKWebKit::WtfAbi::NumberToString(value) : "null";
-}
+Ref<Object> TimeObject(const MediaTime& time) {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    if (HasFlag(time, MediaTime::DoubleValue)) {
+        SetValue(*object, MakeString({"value"}), _ZN3WTF8JSONImpl5Value6createEd(_ZNK3WTF9MediaTime8toDoubleEv(&time)));
+        return object;
+    }
 
-std::string JSONObject(const MediaTime& time) {
-    if (HasFlag(time, MediaTime::DoubleValue)) return "{\"value\":" + JSONNumber(_ZNK3WTF9MediaTime8toDoubleEv(&time)) + "}";
-    std::string object = "{";
-    if (!HasFlag(time, MediaTime::Valid))
-        object += "\"invalid\":true,";
-    else if (HasFlag(time, MediaTime::Indefinite))
-        object += "\"value\":\"NaN\",";
+    const bool invalid = !HasFlag(time, MediaTime::Valid);
+    if (invalid && !NKWebKit::ProgramBuiltBefore(0x03000000))
+        SetValue(*object, MakeString({"invalid"}), _ZN3WTF8JSONImpl5Value6createEb(true));
+    else if (invalid || HasFlag(time, MediaTime::Indefinite))
+        SetValue(*object, MakeString({"value"}), _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(MakeString({"NaN"})));
     else if (HasFlag(time, MediaTime::PositiveInfinite))
-        object += "\"value\":\"POSITIVE_INFINITY\",";
+        SetValue(*object, MakeString({"value"}), _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(MakeString({"POSITIVE_INFINITY"})));
     else if (HasFlag(time, MediaTime::NegativeInfinite))
-        object += "\"value\":\"NEGATIVE_INFINITY\",";
+        SetValue(*object, MakeString({"value"}), _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(MakeString({"NEGATIVE_INFINITY"})));
     else
-        object += "\"value\":" + JSONNumber(_ZNK3WTF9MediaTime8toDoubleEv(&time)) + ",";
-    object += "\"numerator\":" + JSONNumber(static_cast<double>(time.m_timeValue));
-    object += ",\"denominator\":" + JSONNumber(static_cast<int>(time.m_timeScale));
-    object += ",\"flags\":" + JSONNumber(time.m_timeFlags);
-    return object + "}";
-}
+        SetValue(*object, MakeString({"value"}), _ZN3WTF8JSONImpl5Value6createEd(_ZNK3WTF9MediaTime8toDoubleEv(&time)));
 
-String Make(const std::string& text) {
-    void* characters = nullptr;
-    String result(NKWebKit::WtfAbi::CreateUninitialized(static_cast<unsigned>(text.size()), true, characters));
-    std::memcpy(characters, text.data(), text.size());
-    return result;
+    SetValue(*object, MakeString({"numerator"}), _ZN3WTF8JSONImpl5Value6createEd(static_cast<double>(time.m_timeValue)));
+    SetValue(*object, MakeString({"denominator"}), _ZN3WTF8JSONImpl5Value6createEi(static_cast<int>(time.m_timeScale)));
+    SetValue(*object, MakeString({"flags"}), _ZN3WTF8JSONImpl5Value6createEi(time.m_timeFlags));
+    return object;
 }
 
 }
 
 extern "C" {
 
+Ref<Object> APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv(const MediaTime* self) {
+    if (!self) throw std::invalid_argument("null WTF::MediaTime");
+    std::uint8_t bytes[sizeof(MediaTime)]{};
+    CopyGuestBytes(bytes, self, sizeof(bytes), "WTF::MediaTime::toJSONObject: unreadable MediaTime");
+    return TimeObject(ReadTime(bytes));
+}
+
 String APS5_VABI _ZNK3WTF14MediaTimeRange12toJSONStringEv(const MediaTimeRange* self) {
     if (!self) throw std::invalid_argument("null WTF::MediaTimeRange");
     std::uint8_t bytes[sizeof(MediaTimeRange)]{};
     CopyGuestBytes(bytes, self, sizeof(bytes), "WTF::MediaTimeRange::toJSONString: unreadable MediaTimeRange");
-    return Make("{\"start\":" + JSONObject(ReadTime(bytes)) + ",\"end\":" + JSONObject(ReadTime(bytes + sizeof(MediaTime))) + "}");
+    auto range = _ZN3WTF8JSONImpl6Object6createEv();
+    SetValue(*range, MakeString({"start"}), TimeObject(ReadTime(bytes)));
+    SetValue(*range, MakeString({"end"}), TimeObject(ReadTime(bytes + sizeof(MediaTime))));
+    return ToJSONString(*range);
 }
 
 String APS5_VABI _ZNK3WTF9MediaTime12toJSONStringEv(const MediaTime* self) {
-    if (!self) throw std::invalid_argument("null WTF::MediaTime");
-    std::uint8_t bytes[sizeof(MediaTime)]{};
-    CopyGuestBytes(bytes, self, sizeof(bytes), "WTF::MediaTime::toJSONString: unreadable MediaTime");
-    return Make(JSONObject(ReadTime(bytes)));
+    return ToJSONString(*_ZNK3WTF9MediaTime12toJSONObjectEv(self));
 }
 
 }

@@ -1,6 +1,9 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +20,9 @@
 
 namespace {
 
+using NKWebKit::JsonAbi::GetValue;
+using NKWebKit::JsonAbi::MakeString;
+using NKWebKit::JsonAbi::ValueType;
 using NKWebKit::MediaAbi::MediaTimeRange;
 using NKWebKit::WtfAbi::String;
 using WTF::MediaTime;
@@ -72,6 +78,16 @@ std::string Start(const MediaTime& time) {
     Require(json.compare(json.size() - suffix.size(), suffix.size(), suffix) == 0);
     const std::string object = json.substr(prefix.size(), json.size() - prefix.size() - suffix.size());
     Require(ToJSON(Rational(1, 2, Valid), time) == "{\"start\":" + Half + ",\"end\":" + object + "}");
+    const auto before = time;
+    const auto result = _ZNK3WTF9MediaTime12toJSONObjectEv(&time);
+    Require(result.Get() && result->valueType == ValueType::Object && result->refCount == 1);
+    Require(_ZN3WTF14fastMallocSizeEPKv(result.Get()) == sizeof(NKWebKit::JsonAbi::Object));
+    const String serialized = _ZNK3WTF8JSONImpl5Value12toJSONStringEv(result.Get());
+    Require(serialized.impl && (serialized.impl->hashAndFlags & 4));
+    Require(std::string(static_cast<const char*>(serialized.impl->data), serialized.impl->length) == object);
+    const String direct = _ZNK3WTF9MediaTime12toJSONStringEv(&time);
+    Require(_ZN3WTF5equalEPKNS_10StringImplES2_(serialized.impl, direct.impl));
+    Require(Same(time, before));
     return object;
 }
 
@@ -109,6 +125,60 @@ void TestDoubleTimes() {
     Require(Start(Double(std::numeric_limits<double>::infinity(), Valid | DoubleValue)) == "{\"value\":null}");
 }
 
+void TestObjectValues() {
+    const auto half = Rational(1, 2, Valid);
+    const auto key = MakeString({"value"});
+    const auto first = _ZNK3WTF9MediaTime12toJSONObjectEv(&half);
+    NKWebKit::JsonAbi::RefPtr<NKWebKit::JsonAbi::Value> held;
+    {
+        const auto second = _ZNK3WTF9MediaTime12toJSONObjectEv(&half);
+        Require(first.Get() != second.Get());
+        held = GetValue(*second, key);
+        Require(held && held->refCount == 2 && held->valueType == ValueType::Double);
+        const auto numerator = GetValue(*second, MakeString({"numerator"}));
+        const auto denominator = GetValue(*second, MakeString({"denominator"}));
+        const auto flags = GetValue(*second, MakeString({"flags"}));
+        Require(numerator && numerator->valueType == ValueType::Double);
+        Require(denominator && denominator->valueType == ValueType::Integer);
+        Require(flags && flags->valueType == ValueType::Integer);
+        _ZN3WTF8JSONImpl10ObjectBase6removeERKNS_6StringE(first.Get(), key);
+        Require(first->order.size == 3 && second->order.size == 4);
+    }
+    Require(held->refCount == 1 && held->data.number == 0.5);
+    const auto invalid = Rational(0, 0, 0);
+    const auto invalidObject = _ZNK3WTF9MediaTime12toJSONObjectEv(&invalid);
+    const auto marker = GetValue(*invalidObject, MakeString({"invalid"}));
+    Require(marker && marker->valueType == ValueType::Boolean && marker->data.boolean);
+    const auto infinity = Double(std::numeric_limits<double>::infinity(), Valid | DoubleValue);
+    const auto doubleObject = _ZNK3WTF9MediaTime12toJSONObjectEv(&infinity);
+    const auto value = GetValue(*doubleObject, key);
+    Require(value && value->valueType == ValueType::Double && std::isinf(value->data.number));
+}
+
+void TestEarlyInvalidTimes() {
+    const auto invalid = Rational(0, 0, 0);
+    Require(Start(invalid) == R"({"value":"NaN","numerator":0,"denominator":0,"flags":0})");
+    Require(Start(Rational(0, 1, Indefinite)) == R"({"value":"NaN","numerator":0,"denominator":1,"flags":16})");
+    Require(Start(Rational(5, 10, PositiveInfinite | HasBeenRounded)) == R"({"value":"NaN","numerator":5,"denominator":10,"flags":6})");
+    Require(Start(Rational(0, 1, Valid | Indefinite)) == R"({"value":"NaN","numerator":0,"denominator":1,"flags":17})");
+    Require(Start(Rational(0, 1, Valid | PositiveInfinite)) == R"({"value":"POSITIVE_INFINITY","numerator":0,"denominator":1,"flags":5})");
+
+    const auto key = MakeString({"value"});
+    NKWebKit::JsonAbi::RefPtr<NKWebKit::JsonAbi::Value> held;
+    {
+        const auto object = _ZNK3WTF9MediaTime12toJSONObjectEv(&invalid);
+        Require(object->order.size == 4 && !GetValue(*object, MakeString({"invalid"})));
+        held = GetValue(*object, key);
+        Require(held && held->valueType == ValueType::String && held->refCount == 2);
+    }
+    Require(held->refCount == 1 && _ZN3WTF5equalEPKNS_10StringImplES2_(held->data.string, MakeString({"NaN"}).impl));
+
+    const auto time = Double(1.5, DoubleValue);
+    const auto object = _ZNK3WTF9MediaTime12toJSONObjectEv(&time);
+    const auto number = GetValue(*object, key);
+    Require(object->order.size == 1 && number && number->valueType == ValueType::Double && std::isnan(number->data.number));
+}
+
 void TestWholeRange() {
     Require(ToJSON(Rational(0, 0, 0), Rational(0, 1, Valid | PositiveInfinite)) == "{\"start\":{\"invalid\":true,\"numerator\":0,\"denominator\":0,\"flags\":0},\"end\":{\"value\":\"POSITIVE_INFINITY\",\"numerator\":0,\"denominator\":1,\"flags\":5}}");
     Require(ToJSON(Double(2.5, Valid | DoubleValue), Double(-1, Valid | DoubleValue)) == "{\"start\":{\"value\":2.5},\"end\":{\"value\":-1}}");
@@ -125,6 +195,16 @@ void TestNullRange() {
 }
 
 void TestGuestPointers() {
+    const MediaTime* const missing[] = {nullptr, reinterpret_cast<const MediaTime*>(std::uintptr_t{0x10})};
+    for (const auto* time : missing) {
+        bool rejected = false;
+        try {
+            _ZNK3WTF9MediaTime12toJSONObjectEv(time);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
     bool threw = false;
     try {
         _ZNK3WTF14MediaTimeRange12toJSONStringEv(reinterpret_cast<const MediaTimeRange*>(std::uintptr_t{0x10}));
@@ -148,6 +228,7 @@ void TestGuestPointers() {
 #else
     Require(mprotect(page, 4096, PROT_READ) == 0);
 #endif
+    const auto object = _ZNK3WTF9MediaTime12toJSONObjectEv(reinterpret_cast<const MediaTime*>(page));
     const String result = _ZNK3WTF14MediaTimeRange12toJSONStringEv(reinterpret_cast<const MediaTimeRange*>(page));
     Require(result.impl != nullptr);
     Require(std::string(static_cast<const char*>(result.impl->data), result.impl->length) ==
@@ -157,14 +238,27 @@ void TestGuestPointers() {
 #else
     Require(munmap(page, 4096) == 0);
 #endif
+    const String snapshot = _ZNK3WTF8JSONImpl5Value12toJSONStringEv(object.Get());
+    Require(snapshot.impl && std::string(static_cast<const char*>(snapshot.impl->data), snapshot.impl->length) == Half);
 }
 
 }
 
 int main() {
-    TestRationalTimes();
-    TestSpecialTimes();
-    TestDoubleTimes();
+    ProgramSdk::Install();
+    for (const auto version : {0x01000000u, 0x02ffffffu}) {
+        ProgramSdk::Use(version);
+        TestEarlyInvalidTimes();
+        TestDoubleTimes();
+    }
+    for (const auto version : {0u, ProgramSdk::Sdk300, ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(version);
+        TestRationalTimes();
+        TestSpecialTimes();
+        TestDoubleTimes();
+        TestObjectValues();
+    }
+    ProgramSdk::Use(0);
     TestWholeRange();
     TestNullRange();
     TestGuestPointers();
