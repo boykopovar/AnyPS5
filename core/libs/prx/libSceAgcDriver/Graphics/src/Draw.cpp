@@ -472,6 +472,13 @@ bool writesDepthTarget(const State& state) {
     return state.depthWrite || writesStencilTarget(state);
 }
 
+bool samplesAttachedDepth(const Context& context, const State& state, const ShaderResources& resources, const RenderOverride& renderOverride) {
+    if (!state.depth || !SamplesNativeDepthTarget_nid_no_patch(context, *state.depth, resources.SampledTextures())) return false;
+    Require(!writesDepthTarget(state) && !renderOverride.forceDepthWrite, "sampling a native multisampled depth target the draw attaches is not implemented while the draw writes it");
+    Require(context.graphicsPipelineLibrary, "sampling a native multisampled depth target the draw attaches requires dynamic rendering");
+    return true;
+}
+
 bool rendersDepthTarget(const State& state) {
     return !state.rasterizerDiscard && writesDepthTarget(state);
 }
@@ -1511,7 +1518,7 @@ std::uint32_t CachedFragmentOutputs(const Context& context, std::span<const Comp
     ++last.lookups.validated;
     std::uint32_t outputs = 0;
     try {
-        for (const auto location : ValidateShaders(shaders, state, context.subgroup, context.fragmentShaderBarycentric, context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading, context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer, context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader, context.shaderResourceMinLod, context.fmaFloat16)) {
+        for (const auto location : ValidateShaders(shaders, state, context.subgroup, context.fragmentShaderBarycentric, context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading, context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer, context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader, context.shaderResourceMinLod, context.fmaFloat16, context.fmaFloat32)) {
             Require(location < 32, "fragment output location exceeds the output mask");
             outputs |= 1u << location;
         }
@@ -2667,6 +2674,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     const auto* args = draw.indirect ? &*draw.indirect : nullptr;
     const auto& vertexAttributes = shaders.front().program->vertexAttributes;
     const bool needsResolvedVertexIndex = std::ranges::any_of(vertexAttributes, VertexFetchNeedsResolvedIndex);
+    const bool strideZeroIndexSensitive = std::ranges::any_of(vertexAttributes, ZeroStrideSelect1Fetch);
     const auto indexBytes = inputs.indexBytes;
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
@@ -2793,7 +2801,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             expand([](std::uint32_t idx) { return idx; });
         }
         inputs.maxIndex = draw.indexed ? maxIdx : maxIdx + draw.firstVertex;
-        if (draw.indexed && minIdx <= maxIdx) inputs.minIndex = minIdx;
+        inputs.minIndex = draw.indexed ? minIdx : minIdx + draw.firstVertex;
         Require(inputs.maxIndex <= context.limits.maxDrawIndexedIndexValue, "index exceeds the device's indexed draw limit");
         PerformanceTrace::Transferred(TransferReason::DrawInput, expandedIndexBytes);
         inputs.indexHandle = indexCopy->Handle();
@@ -2849,7 +2857,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const bool skipRestart = state.primitiveRestart && (!listTopology || context.primitiveListRestart || state.stages.mesh);
         const auto use = draw.indexSize == 2 ? (skipRestart ? Recorder::SnapshotUse::Index16Restart : Recorder::SnapshotUse::Index16) : (skipRestart ? Recorder::SnapshotUse::Index32Restart : Recorder::SnapshotUse::Index32);
         const bool restartTable = skipRestart && state.stages.mesh && (state.stages.mesh->inputPrimitive == 5 || state.stages.mesh->inputPrimitive == 6);
-        const auto* behindWriter = needsResolvedVertexIndex ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
+        const auto* behindWriter = needsResolvedVertexIndex || strideZeroIndexSensitive ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
         if (behindWriter == nullptr && !waitForIndices(static_cast<std::size_t>(indexBytes))) {
             inputs.result = DrawResult::RecorderLost;
             return inputs;
@@ -2963,12 +2971,18 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     fetchBindingEnd.reserve(attributes.size());
     fetchOf.assign(attributes.size(), 0);
     zeroed.resize(attributes.size());
+    const auto zeroIndex = args == nullptr ? inputs.minIndex : 0u;
+    ValidateVertexAddressesAt(attributes, zeroIndex);
+    if (VertexInputNeedsPerDrawLayout(attributes, zeroIndex)) {
+        inputs.retainedVertexInput = nullptr;
+        inputs.vertexInput = BuildVertexInputLayout(context, attributes, zeroIndex);
+    }
     const auto& layout = inputs.VertexLayout();
     for (std::size_t i = 0; i < attributes.size(); ++i) {
         const auto& attribute = attributes[i];
         const auto described = std::find_if(layout.attributes.begin(), layout.attributes.end(), [&](const auto& entry) { return entry.location == attribute.location; });
         Require(described != layout.attributes.end(), "vertex attribute missing from its input layout");
-        if (VertexFetchUsesZeroBuffer(attribute)) {
+        if (VertexFetchUsesZeroBuffer(attribute, zeroIndex)) {
             zeroed[i] = zeroVertexBuffer(context, ZeroVertexFormat(attribute).bytes);
             continue;
         }
@@ -2979,7 +2993,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             continue;
         }
         // An indirect draw's counts are unknown here: the descriptor's whole range is copied.
-        const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance)) + widened;
+        const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance, zeroIndex)) + widened;
         const auto& fields = attribute.resource.fields;
         const auto stride = (fields[1] >> 16u) & 0x3fffu;
         const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
@@ -3044,7 +3058,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         } else GuestMemory::CheckRange(source, bytes, 1);
         RequireNoMultisampleTarget(begin, bytes, "a vertex buffer read", DepthReadCause::Reuse);
         const auto bindingLimit = VertexCopyGrowEnd(state, end, rangeBindingEnd[range]);
-        const bool safeBindingTail = bindingLimit == rangeBindingEnd[range] && (bindingBytes == bytes || (context.recorder != nullptr && vertexCopyTailReadable(*context.recorder, begin, bytes, bindingBytes)));
+        const bool safeBindingTail = bindingLimit == rangeBindingEnd[range] && (bindingBytes == bytes || GuestMemory::Accessible(source, bindingBytes));
         if (safeBindingTail) {
             if (const auto* import = InPlaceDrawInput(context, begin, bytes, plan.alignments[range], &inputs.vertexInputBehindGpuWrite, bytes - std::min(rangeFrom[range], bytes), reads, bindingBytes)) {
                 rangeHandles.push_back(import->buffer);
@@ -3776,6 +3790,7 @@ struct BorrowedDraw {
     std::optional<DepthSampleLocations> depthLocations;
     const DepthAnchorExpand* anchor = nullptr;
     std::optional<MaskedDepth> maskedDepth;
+    bool samplesDepth = false;
     std::shared_ptr<std::shared_ptr<const void>>* spaceKeep = nullptr;
 };
 
@@ -4086,14 +4101,24 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     // within the open batch) and the extent. The previous draw's pass is continued only when this
     // draw neither reads its attachments (a barrier would be owed, which no pass allows) nor
     // records anything outside a pass (an indirect draw's argument barrier and scratch copies).
-    const auto passKey = record.maskedDepth ? (DrawRenderPassKey(context, state, record.targetViews) ^ (0x6d61736b65640000ull | record.maskedDepth->quadPixelMask)) * 1099511628211ull : DrawRenderPassKey(context, state, record.targetViews);
+    const auto attachmentKey = record.maskedDepth ? (DrawRenderPassKey(context, state, record.targetViews) ^ (0x6d61736b65640000ull | record.maskedDepth->quadPixelMask)) * 1099511628211ull : DrawRenderPassKey(context, state, record.targetViews);
+    const auto passKey = record.samplesDepth ? (attachmentKey ^ 0x72656164647074ull) * 1099511628211ull : attachmentKey;
     const bool readsTarget = std::any_of(record.targets.begin(), record.targets.end(), [&](const std::shared_ptr<StorageTexture>& target) { return resources.ReadsImage(target.get()); });
     // A queued DCC key store over memory the draw writes or reads in place (unknown for an
     // address-based build), or over its GPU-side records, lands before it, as before a dispatch
     // (VulkanDevice::dispatch); the flush ends an open pass, so it comes before the decision.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> bindlessReads;
+    if (recorder->HasQueuedKeyStores() || recorder->HasQueuedStores()) {
+        for (const auto& shader : shaders) {
+            if (!shader.program->bindlessHeap) continue;
+            const auto ranges = BindlessReadableRanges(*shader.program);
+            bindlessReads.insert(bindlessReads.end(), ranges.begin(), ranges.end());
+        }
+    }
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
         const auto bytes = static_cast<std::size_t>(end - begin);
         if (resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes)) return true;
+        if (std::ranges::any_of(bindlessReads, [&](const auto& range) { return range.first < end && begin < range.first + range.second; })) return true;
         if (!gpuIndirect) return false;
         return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
     };
@@ -4179,16 +4204,24 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         wholeDwordWrites.insert(wholeDwordWrites.end(), passWrites.begin(), passWrites.end());
         passWrites = wholeDwordWrites;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
-    const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
     const bool heap = serveBindlessTables(context, *recorder, shaders);
     if (heap) resources.RetainDrawBindings(*recorder, drawBindings, drawUse.get());
+    const auto ownImages = static_cast<std::ptrdiff_t>(passImages.size());
+    bool heapNeedsBarrier = heap && !context.textureService->AppendStorageImages(passImages);
+    const auto heapTargets = std::remove_if(passImages.begin() + ownImages, passImages.end(), [&](const auto& read) {
+        const auto attachments = passAttachments.Span();
+        return std::any_of(attachments.begin(), attachments.end(), [&](const PassAttachment& attachment) { return attachment.image == read.first; });
+    });
+    heapNeedsBarrier = heapNeedsBarrier || heapTargets != passImages.end();
+    passImages.erase(heapTargets, passImages.end());
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const bool fenced = state.depth.has_value() || !record.proxies.empty() || heapNeedsBarrier;
     const auto indirectArguments = gpuIndirect ? PlanIndirectArguments(recorder, *record.indirect) : IndirectArgumentsPlan{};
     const bool meshArgumentsGpu = meshIndirect && MeshArgumentsNeedGpuCommands(recorder, *record.indirect);
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heap || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
+    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heapNeedsBarrier || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -4307,7 +4340,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         return;
     }
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-    record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents, VK_IMAGE_LAYOUT_GENERAL);
+    record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents, VK_IMAGE_LAYOUT_GENERAL, record.samplesDepth);
     };
     DrawNotes notes{.pooled = parallelThis};
     const auto recordBody = [&](CommandState& rec) {
@@ -4437,7 +4470,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     timer.phase(PhaseRecord);
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get(), shaders);
     timer.phase(PhaseKeep);
-    if (heap || !record.staged.empty()) {
+    if (heapNeedsBarrier || !record.staged.empty()) {
         const auto merged = recorder->Commands(PassBreak::Draw);
         for (auto& write : record.staged) {
             RecordStagedMerge(context, merged, *write.temporary, write.target, write.mask, write.samples, write.area);
@@ -4647,6 +4680,7 @@ struct DrawWork {
     std::optional<DepthSampleLocations> depthLocations;
     std::optional<DepthAnchorExpand> anchor;
     std::optional<MaskedDepth> maskedDepth;
+    bool samplesDepth = false;
     std::shared_ptr<std::shared_ptr<const void>> spaceKeep;
 };
 
@@ -5022,6 +5056,63 @@ TargetProof currentTargetProof(const Context& context) {
     return {GuestMemory::CollectEpoch(), GuestMemory::ProofSerial(), StorageTexture::PendingSerial(), GuestMemory::UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), DepthSurfacesSerial(), DepthSurfacesReleased(), MultisampleClaimSerial(), Recorder::Active(), context.device};
 }
 
+void appendTargetRange(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t start, std::uint64_t bytes) {
+    if (start == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - start) return;
+    ranges.emplace_back(start, start + bytes);
+}
+
+void appendColorTargetRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, const ColorTarget& color) {
+    const auto targetBytes = std::max<std::size_t>(color.bytes, 1u);
+    const auto keys = std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u);
+    appendTargetRange(ranges, color.address, targetBytes);
+    appendTargetRange(ranges, color.surfaceAddress, targetBytes);
+    appendTargetRange(ranges, color.arrayAddress, targetBytes);
+    appendTargetRange(ranges, color.dccAddress, keys);
+    appendTargetRange(ranges, color.chainDccAddress, keys);
+    std::uint64_t cmask = std::max(color.cmaskBytes, color.cmaskSliceBytes);
+    if (color.cmaskSliceBytes != 0 && color.layers > 1 && color.cmaskSliceBytes <= std::numeric_limits<std::uint64_t>::max() / color.layers) cmask = std::max(cmask, static_cast<std::uint64_t>(color.cmaskSliceBytes) * color.layers);
+    appendTargetRange(ranges, color.cmaskAddress, std::max<std::uint64_t>(cmask, 1u));
+    appendTargetRange(ranges, color.fmaskAddress, std::max<std::size_t>(color.gcnFmaskBytes, 1u));
+}
+
+std::uint64_t layeredTargetSpan(std::uint64_t planeBytes, std::uint64_t pitch, std::uint32_t layers) {
+    if (layers <= 1 || pitch == 0 || planeBytes > std::numeric_limits<std::uint64_t>::max() - (layers - 1u) * pitch) return planeBytes;
+    return static_cast<std::uint64_t>(layers - 1u) * pitch + planeBytes;
+}
+
+void appendDepthTargetRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, const DepthTarget& depth) {
+    const bool d16 = depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT;
+    const auto depthBytes = DepthPlaneBytes(depth, d16 ? 2u : 4u);
+    const auto stencilBytes = DepthPlaneBytes(depth, 1u);
+    const auto htileBytes = DepthHtileBytes(depth);
+    appendTargetRange(ranges, depth.address, layeredTargetSpan(depthBytes, depth.depthSlicePitch, depth.layers));
+    appendTargetRange(ranges, depth.stencilAddress, layeredTargetSpan(stencilBytes, depth.stencilSlicePitch, depth.layers));
+    appendTargetRange(ranges, depth.htileAddress, layeredTargetSpan(htileBytes, depth.htileSlicePitch, depth.layers));
+}
+
+bool allocationProofOnlyMoved(const TargetProof& before, const TargetProof& after) {
+    if (before.allocations == after.allocations) return false;
+    TargetProof adjusted = after;
+    adjusted.allocations = before.allocations;
+    return adjusted == before;
+}
+
+struct TargetAllocationChangesStorage {};
+
+bool allocationChangesDisjoint(std::uint64_t since, std::uint64_t current, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    if (since >= current) return false;
+    auto& changes = HostThreadLocal<std::vector<std::pair<std::uint64_t, std::uint64_t>>, TargetAllocationChangesStorage>();
+    changes.clear();
+    std::uint64_t actual = 0;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(since, changes, actual) || actual != current) return false;
+    for (const auto& change : changes) {
+        for (const auto& range : ranges) {
+            if (change.first < range.second && range.first < change.second) return false;
+        }
+    }
+    return true;
+}
+
 
 struct DepthFootprint {
     std::uint64_t address = 0;
@@ -5054,12 +5145,14 @@ struct ColorMemo {
     std::vector<ColorTarget> descriptors;
     std::vector<Attachment> attachments;
     std::optional<DepthFootprint> clearOfDepth;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> allocationRanges;
 };
 
 struct DepthMemo {
     bool valid = false;
     TargetProof proof;
     std::optional<DepthTarget> descriptor;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> allocationRanges;
 };
 
 struct TargetMemo {
@@ -5135,6 +5228,16 @@ bool colorProofMatches(const TargetProof& before, const TargetProof& after) {
     return false;
 }
 
+bool memoProofMatches(const TargetProof& before, const TargetProof& after, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool report) {
+    if (before == after) return true;
+    if (!allocationProofOnlyMoved(before, after)) return report ? colorProofMatches(before, after) : false;
+    if (!allocationChangesDisjoint(before.allocations, after.allocations, ranges)) {
+        if (report) noteTargetMemo(TargetMemoEvent::Allocations);
+        return false;
+    }
+    return true;
+}
+
 
 bool ownsTargetMemo(TargetMemo& memo) {
     if (targetMemoOwner.load(std::memory_order_relaxed) == &memo) return true;
@@ -5185,12 +5288,22 @@ void rememberTargets(const State& state, std::span<const TargetBinding> targets,
         colors.clearOfDepth = depthFootprint(state.depth);
         colors.descriptors.assign(state.colors.begin(), state.colors.end());
         colors.attachments.resize(targets.size());
+        colors.allocationRanges.clear();
+        for (const auto& target : targets) {
+            appendColorTargetRanges(colors.allocationRanges, target.color);
+            const auto& image = target.resident->Descriptor();
+            appendTargetRange(colors.allocationRanges, image.baseAddress, target.resident->GuestBytes());
+            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::uint64_t>(target.resident->GuestBytes() / 256u, 1u));
+        }
+        if (state.depth) appendDepthTargetRanges(colors.allocationRanges, *state.depth);
         for (std::size_t index = 0; index < targets.size(); ++index) colors.attachments[index] = {targets[index].resident, targets[index].proxied, views[index]};
     }
     depth.valid = enabled && (!state.depth || state.depth->samples == 1u);
     if (depth.valid) {
         depth.proof = proof;
         depth.descriptor = state.depth;
+        depth.allocationRanges.clear();
+        if (state.depth) appendDepthTargetRanges(depth.allocationRanges, *state.depth);
     }
 }
 
@@ -5213,7 +5326,10 @@ bool repeatColors(const Context& context, const State& state, const TargetProof&
         noteTargetMemo(TargetMemoEvent::Invalid);
         return false;
     }
-    if (!colorProofMatches(memo.proof, proof)) return false;
+    if (!memoProofMatches(memo.proof, proof, memo.allocationRanges, true)) return false;
+    memo.proof = proof;
+    auto& depth = ThreadTargetMemo().depth;
+    if (depth.valid && !depth.descriptor && memoProofMatches(depth.proof, proof, depth.allocationRanges, false)) depth.proof = proof;
     if (memo.descriptors.size() != state.colors.size()) {
         noteTargetMemo(TargetMemoEvent::Descriptor);
         return false;
@@ -5251,9 +5367,12 @@ bool repeatColors(const Context& context, const State& state, const TargetProof&
 }
 
 VkImageView repeatDepth(const Context& context, const State& state, const TargetProof* proof) {
-    const auto& memo = ThreadTargetMemo().depth;
-    if (!state.depth || !memo.valid || !TargetMemoEnabled() || targetMemoOwner.load(std::memory_order_relaxed) != &ThreadTargetMemo() || memo.proof != (proof != nullptr ? *proof : currentTargetProof(context)) || !memo.descriptor) return VK_NULL_HANDLE;
+    auto& memo = ThreadTargetMemo().depth;
+    if (!state.depth || !memo.valid || !TargetMemoEnabled() || targetMemoOwner.load(std::memory_order_relaxed) != &ThreadTargetMemo() || !memo.descriptor) return VK_NULL_HANDLE;
+    const auto current = proof != nullptr ? *proof : currentTargetProof(context);
+    if (!memoProofMatches(memo.proof, current, memo.allocationRanges, false)) return VK_NULL_HANDLE;
     if (*memo.descriptor != *state.depth) return VK_NULL_HANDLE;
+    memo.proof = current;
     return RepeatDepthSurfaceView(context, *state.depth, state.depthWrite, writesStencilTarget(state));
 }
 
@@ -5810,7 +5929,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots);
         resolved.moved.clear();
     }
-    if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
+    prepared.samplesDepth = samplesAttachedDepth(context, state, *resources, plan.renderOverride);
     APS5_LOG_CHARS_OUT_DEBUG("Creating Pipeline");
     // The state is copied only when a mask must change.
     auto& masked = prepared.masked;
@@ -5898,6 +6017,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         framebufferOwners.push_back(binding.multisampled ? binding.multisampleOwner : binding.resident);
     }
     Require(!pipeline->ReordersSamples() || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.staged; }), "a partial write of a multisampled packed color target on a device that puts the guest's samples in order is not implemented");
+    Require(!pipeline->ReordersSamples() || !prepared.samplesDepth, "sampling a native multisampled depth target the draw attaches on a device that puts the guest's samples in order is not implemented");
     if (sampleZeroColor) {
         if (pipeline->ReordersSamples()) RefuseSampleZeroColor("the copy is not implemented for a draw that puts the guest's samples in order");
         for (std::size_t index = 0; index < targets.size(); ++index) {
@@ -6025,6 +6145,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         record.depthLocations = depthLocations;
         record.anchor = prepared.anchor ? &*prepared.anchor : nullptr;
         record.maskedDepth = prepared.maskedDepth;
+        record.samplesDepth = prepared.samplesDepth;
         record.spaceKeep = &prepared.spaceKeep;
         record.masked = prepared.masked.has_value() ? &*prepared.masked : nullptr;
         recordDraw(context, state, draw, shaders, inputs, record, outcome, timer, ownWaitedMs, prepared.trace);
@@ -6089,6 +6210,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     if (heap) {
         Require(recorder != nullptr, "a bindless image draw needs the recorder");
+        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         static_cast<void>(serveBindlessTables(context, *recorder, shaders));
         if (!recorded) {
             heldRing = context.bindlessTable->HoldRing();
@@ -6219,7 +6342,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (stencilTarget) stencilTarget->Load(context, commands);
     const auto savedDepth = prepared.maskedDepth ? RecordMaskedDepthSave(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent) : nullptr;
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-    pipeline->Begin(recording, *framebuffer, state.renderExtent, stencilAttachment ? pipelineState : state, masked.has_value() ? &*masked : nullptr);
+    pipeline->Begin(recording, *framebuffer, state.renderExtent, stencilAttachment ? pipelineState : state, masked.has_value() ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, prepared.samplesDepth);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
     const auto drawUse = recorded ? resources->BeginDrawUse(*recorder, true) : nullptr;
     resources->BindDrawUse(commands, pipeline->Layout(), drawUse.get());
@@ -6432,12 +6555,9 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     if (draw.indexCount == 0 || draw.instanceCount == 0) return;
     const auto& tessellation = *state.stages.tessellation;
     const auto& geometry = *state.stages.tessellationGeometry;
-    std::vector<CompiledShader> first;
-    std::vector<CompiledShader> second;
-    for (const auto& shader : shaders) {
-        if (shader.stage != Stage::Mesh && shader.stage != Stage::Fragment) first.push_back(shader);
-        if (shader.stage == Stage::Mesh || shader.stage == Stage::Fragment) second.push_back(shader);
-    }
+    const auto passes = TessellationGeometryPasses(shaders);
+    const auto& first = passes[0];
+    const auto& second = passes[1];
     Require(second.size() == 2u && second.front().stage == Stage::Mesh && std::ranges::count_if(first, [](const CompiledShader& shader) { return shader.stage == Stage::Geometry; }) == 1, "tessellation followed by a geometry stage needs its capture and mesh stages");
     const auto patches = static_cast<std::uint64_t>(draw.indexCount / tessellation.inputControlPoints);
     const auto level = static_cast<std::uint64_t>(std::ceil(std::clamp(state.stages.maxTessellationLevel, 1.0f, 64.0f))) + 1u;
@@ -6692,6 +6812,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         result.recorded = true;
         return result;
     }
+    if (VertexInputNeedsPerDrawLayout(shaders.front().program->vertexAttributes, inputs.minIndex)) return miss(DrawRecipeMiss::Proof);
     // The resident-target proof on the stored images (design_cpu_final 3.7): while an image is
     // still the storage cache's for its surface (StorageImageCached: the cache entry, removed under
     // the cache mutex before an eviction's flush, and the LRU touch a lookup would make), it is
@@ -6786,8 +6907,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         for (const auto& color : state.colors) {
             if (std::ranges::find(sources, color.surfaceAddress) != sources.end()) return miss(DrawRecipeMiss::Proof);
         }
-        if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
+    const bool samplesDepth = samplesAttachedDepth(context, state, *resources, plan.renderOverride);
     CheckBufferAliases(*resources, shaders, state.color, draw.indexAddress, inputs.indexBytes);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
@@ -6824,6 +6945,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     record.targets = targets.Span();
     record.multisampleTargets = std::move(multisampleOwners);
     record.multisampleImages = std::move(multisampleImages);
+    record.samplesDepth = samplesDepth;
     InlineList<std::pair<std::uint32_t, std::uint32_t>, 8> slices;
     for (const auto& color : state.colors) slices.EmplaceBack(color.arraySlice, color.arrayLastSlice != 0 ? color.layers : 1u);
     record.targetSlices = slices.Span();

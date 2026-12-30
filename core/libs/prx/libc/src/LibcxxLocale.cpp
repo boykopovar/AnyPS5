@@ -43,7 +43,7 @@ LibcxxFacet* ClassicTimePut();
 
 bool IsStaticFacet(const LibcxxFacet* facet) {
     return facet == &unprovidedFacet || facet == ClassicTimePut()
-        || facet == LibcxxNumPutFacet_nid_no_patch();
+        || facet == LibcxxNumPutFacet_nid_no_patch() || facet == LibcxxWideNumPutFacet_nid_no_patch();
 }
 
 LibcxxLocaleId* const classicFacetIds[] {
@@ -58,6 +58,7 @@ LibcxxLocaleId* const classicFacetIds[] {
     &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
     &_ZNSt3__15ctypeIwE2idE_nid_postfix,
     &_ZNSt3__17collateIwE2idE_nid_postfix,
+    &_ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix,
 };
 
 bool IsInstallableFacet(const LibcxxFacet* facet) {
@@ -137,6 +138,8 @@ LibcxxLocaleImp* MakeClassic() {
             imp->facets[index] = ClassicTimePut();
         } else if (id == &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix) {
             imp->facets[index] = LibcxxNumPutFacet_nid_no_patch();
+        } else if (id == &_ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix) {
+            imp->facets[index] = LibcxxWideNumPutFacet_nid_no_patch();
         } else if (LibcxxFacet* provided = GuestLocale::LibcxxClassicFacet_nid_no_patch(id)) {
             imp->facets[index] = provided;
         } else {
