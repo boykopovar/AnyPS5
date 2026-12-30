@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -174,6 +175,7 @@ Told Run(const std::string& address, std::chrono::seconds timeout = 60s, std::ve
     NKWebKit::NetworkTransfer::Client client;
     client.didReceiveResponse = [&](NKWebKit::HttpResponse response) {
         told.responses.push_back(std::move(response));
+        std::this_thread::sleep_for(1ms);
         running->Continue();
     };
     client.didReceiveData = [&](std::vector<std::uint8_t> bytes) { told.data.append(bytes.begin(), bytes.end()); };
