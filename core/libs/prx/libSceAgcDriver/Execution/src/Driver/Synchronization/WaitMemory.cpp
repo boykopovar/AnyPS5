@@ -554,6 +554,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 submitted = true;
             }
         }
+        const bool strandedDue = behindCompletion || ownStoreUnlanded || parkedPastFlush;
+        if (reap && strandedDue && !submitted) submitted = submitStrandedWork(*localDevice);
         if (submitted) {
             ++outcomes.pollSubmits;
             if (pollProfile) ++poll.submits;
