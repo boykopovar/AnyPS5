@@ -3572,6 +3572,74 @@ void verifyDescriptorWebNestedSelectCap() {
     RefuseDescriptorWeb(code, 0x28000u, "; descriptor web: more than 512 descriptor states", "descriptor web nested select cap: a chain of 300 nested per-lane selects in one block, about 600 descriptor states, was not refused");
 }
 
+void verifyDescriptorWebFirstLane() {
+    using namespace ShaderRecompiler;
+    using Words = std::vector<std::uint32_t>;
+    using Sampler = std::array<std::uint32_t, 4>;
+    constexpr std::uint32_t address = 0x2a000u;
+    const auto program = [](const Words& body) {
+        Words code{0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0x7e0a0300u};
+        code.insert(code.end(), body.begin(), body.end());
+        code.insert(code.end(), {0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
+        return code;
+    };
+    const auto joined = [](std::initializer_list<Words> parts) {
+        Words words;
+        for (const auto& part : parts) words.insert(words.end(), part.begin(), part.end());
+        return words;
+    };
+    const auto plan = [&](const Words& body, std::size_t images, bool faultBuffer, const std::vector<Sampler>& samplers, const char* message) {
+        WithDescriptorWebRequest(program(body), address, [&](RecompileRequest& request) {
+            const auto info = GetResourcePlan(request)->info;
+            require(info.images.size() == images && info.samplers.size() == samplers.size() && info.usesFaultBuffer == faultBuffer, message);
+            AgcDriver::ShaderMemory memory({});
+            const auto capture = memory.Capture(request);
+            require(std::ranges::all_of(samplers, [&](const Sampler& words) {
+                return std::ranges::any_of(capture->snapshot.samplers, [&](const DescriptorValue& value) { return std::equal(words.begin(), words.end(), value.dwords.begin()); });
+            }), message);
+            const auto memoryRegions = memory.Regions();
+            request.context.memory = memoryRegions;
+            static_cast<void>(Recompile(request, *capture));
+        });
+    };
+    const Words masked{0xbf078010u, 0xbf840001u, 0x7daa0080u};
+    const Words unmasked{0xbefe03c1u};
+    const Words chosenLod{0x7e0a0280u, 0xbf078010u, 0xbf840001u, 0x7e0a0210u};
+    const Words lodBehindNull{0x7e0a0280u, 0xbf078011u, 0xbf840004u, 0xf4000709u, 0xfa000000u, 0xbf8cc07fu, 0x7e0a021cu};
+    const Words chosenLanes{0xbf078010u, 0xbf840001u, 0x340a0081u};
+    const Words laneLod{0x340a0082u};
+    const Words lodSampler{0x340c0a88u, 0x380c0c15u, 0x7e2a0506u};
+    const Words chosenImage{0xbf068010u, 0xbf840002u, 0xf40c0200u, 0xfa000060u, 0xbf8cc07fu};
+    const Sampler base{};
+    const Sampler oneLevel{0u, 0x100u, 0u, 0u};
+
+    plan(joined({masked, chosenLod, lodSampler}), 1u, false, {base, oneLevel}, "descriptor web first lane: an S# dword that every active lane took on one of two paths was not planned as the two paths' S#s");
+    plan(joined({masked, lodBehindNull, lodSampler}), 1u, false, {base, base}, "descriptor web first lane: the S# of a path that was not taken and reads through a null pointer was not captured");
+    plan(joined({chosenImage, chosenLanes, masked, laneLod, lodSampler}), 2u, true, {base}, "descriptor web first lane: a T# chosen by a branch was split beside an S# that differs between the active lanes");
+
+    const Words secondImage{0xf40c0800u, 0xfa000040u, 0xbf8cc07fu};
+    const Words firstWords{0x7e040208u, 0x7e060209u, 0x7e08020au, 0x7e0a020bu, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu};
+    const Words secondWordsOnOnePath{0xbf068010u, 0xbf840008u, 0x7e040220u, 0x7e060221u, 0x7e080222u, 0x7e0a0223u, 0x7e0c0224u, 0x7e0e0225u, 0x7e100226u, 0x7e120227u};
+    const Words laneImage{0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u};
+    const Words programCounter{0xbea61f00u};
+    plan(joined({secondImage, programCounter, masked, firstWords, secondWordsOnOnePath, laneImage}), 1u, true, {base}, "descriptor web first lane: a path whose T# holds the program counter was not folded");
+    const Words laneTexel{0x7e600500u, 0x7e620500u, 0x7e640500u, 0x7e660500u, 0x7e680500u, 0x7e6a0500u, 0x7e6c0500u, 0x7e6e0500u, 0xf0000108u, 0x000c0200u, 0xbf8c3f70u};
+    plan(joined({secondImage, laneTexel, masked, firstWords, secondWordsOnOnePath, laneImage}), 2u, true, {base}, "descriptor web first lane: a path not taken that holds no T#, or an image read whose texel no active lane holds, was refused");
+
+    RefuseDescriptorWeb(program(joined({masked, chosenLod, unmasked, lodSampler})), address, "GetSamplerResource dword 1 is not a valid runtime value", "descriptor web first lane: an S# dword read under an EXEC with lanes that never took the value was accepted");
+    const Words savedMask{0xbe9e037eu};
+    const Words readAgain{0xbefe031eu, 0x7e0e0215u, 0x7e2a0507u};
+    plan(joined({masked, chosenLod, savedMask, unmasked, lodSampler, readAgain}), 1u, true, {base}, "descriptor web first lane: an S# dword read under all lanes and then under the EXEC that wrote it was planned as if both reads were under that EXEC");
+    const Words someLanesLod{0x7e0a0280u, 0x7d8a0011u, 0xbe9c3c6au, 0xbf880001u, 0x7e0a0210u, 0xbefe031cu};
+    plan(joined({masked, someLanesLod, lodSampler}), 1u, true, {base}, "descriptor web first lane: an S# dword that only some of the read's lanes took on a path of their own was planned per lane");
+    const Words loopedMask{
+        0xbe9c0315u, 0x7e0a0280u, 0xbe9d0380u,
+        0xbefe03c1u, 0x7daa001du, 0xbf880009u,
+        0x340c0a88u, 0x380c0c1cu, 0x7e2a0506u, 0xf09c0f08u, 0x00a20800u, 0x7e0a0210u, 0x801d811du, 0xbf0a821du, 0xbf85fff4u,
+        0xbe95031cu};
+    plan(loopedMask, 1u, true, {base, base}, "descriptor web first lane: an S# dword written under the previous loop pass's EXEC was taken for one every lane of this pass holds");
+}
+
 void verifyOutOfRangeConstantReads() {
     std::vector<std::uint32_t> code{0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xf4080a00u, 0xfa000080u, 0xbf8cc07fu, 0xf42c0814u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850008u};
     for (std::uint32_t dword = 0; dword < 8u; dword++) {
@@ -19181,6 +19249,10 @@ int main(int argc, char** argv) {
             verifyDescriptorPhis();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-first-lane") {
+            verifyDescriptorWebFirstLane();
+            return 0;
+        }
         require(argc == 1, "unknown shader memory test arguments");
         verifyRegisterSources();
         verifyEvaluatedValues();
@@ -19197,6 +19269,7 @@ int main(int argc, char** argv) {
         verifyDescriptorWebSelectOrder();
         verifyDescriptorWebStateCap();
         verifyDescriptorWebNestedSelectCap();
+        verifyDescriptorWebFirstLane();
         verifyDescriptorWebLaneInvariantDword();
         verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
