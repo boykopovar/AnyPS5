@@ -285,6 +285,7 @@ void checkPicture(std::uint32_t codec, std::uint32_t profile, std::uint32_t widt
     check(sceVideodec2CreateDecoder_nid_postfix(&config, &memory, &handle) == 0, "picture decoder creation failed");
     std::vector<std::uint8_t> storage;
     const auto buffer = AlignedFrameStorage(storage, memory.maxFrameBufferSize, memory.frameBufferAlignment);
+    std::ranges::fill(buffer, 0xcd);
     const InputData input{sizeof(InputData), unit.data(), unit.size(), 0, 0, 0};
     FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
     OutputInfo output{sizeof(OutputInfo)};
@@ -371,6 +372,45 @@ void testClip(std::uint32_t codec, std::uint32_t profile, const std::vector<std:
     }
     check(pictures == hashes.size(), "missing pictures after flush");
     check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
+}
+
+std::uint16_t sample10(std::span<const std::uint8_t> row, std::size_t column) {
+    return static_cast<std::uint16_t>(row[column * 2] | (row[column * 2 + 1] << 8));
+}
+
+void testOddVp9() {
+    constexpr std::array<std::uint8_t, 53> yuv420{
+        0x82, 0x49, 0x83, 0x42, 0x40, 0x02, 0x00, 0x01, 0x06, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x00, 0x00,
+        0x00, 0x20, 0x00, 0x00, 0x07, 0x8c, 0xff, 0xff, 0xff, 0x13, 0x28, 0x60, 0xff, 0xff, 0xff, 0x75,
+        0x33, 0xc0, 0x00, 0x00, 0x03, 0x1f, 0xff, 0xff, 0xff, 0xaa, 0xe6, 0xc0, 0xf7, 0xff, 0xff, 0xff,
+        0xea, 0xb1, 0xe0, 0x00, 0x00};
+    constexpr std::array<std::uint8_t, 55> yuv444{
+        0xa2, 0x49, 0x83, 0x42, 0x40, 0x00, 0x40, 0x00, 0x20, 0xc0, 0x07, 0x04, 0x83, 0x83, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x00, 0x55, 0x86, 0x7f, 0xff, 0xff, 0xc4, 0xca, 0x18, 0x3f, 0xff, 0xff, 0xdd,
+        0x4c, 0xf0, 0x00, 0x06, 0x7f, 0xff, 0xff, 0xff, 0x55, 0xcd, 0x80, 0x16, 0xff, 0xff, 0xff, 0xfd,
+        0x56, 0x3c, 0x00, 0x4a, 0xf0, 0x80, 0x00};
+    constexpr std::array<std::uint8_t, 67> yuv420TenBit{
+        0x92, 0x49, 0x83, 0x42, 0x20, 0x03, 0xf0, 0x00, 0x83, 0x00, 0x1c, 0x12, 0x0e, 0x0c, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x00, 0x07, 0x8c, 0xff, 0xff, 0xff, 0xb5, 0x6c, 0xa0, 0x12, 0xff, 0xff, 0xff,
+        0xf1, 0x70, 0x07, 0xfe, 0x2e, 0x60, 0x5f, 0xe7, 0xba, 0xdf, 0xf3, 0xde, 0x6c, 0x00, 0x00, 0x00,
+        0x02, 0xe7, 0xff, 0xff, 0xff, 0xc1, 0xd2, 0x00, 0x30, 0x7f, 0xff, 0xff, 0xfc, 0xa7, 0xc9, 0xc0,
+        0x0b, 0xa1, 0x00};
+    const auto verify = [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        const auto pitch = output.framePitchInBytes;
+        const auto lastY = buffer.subspan(16 * pitch);
+        const auto lastUv = buffer.subspan((17 + 8) * pitch);
+        check(lastY[0] == 48 && lastY[32] == 176 && lastY[33] == 0xcd, "odd VP9 luma row or padding differs");
+        check(buffer[17 * pitch] == 32 && lastUv[32] == 32 && lastUv[33] == 224 && lastUv[34] == 0xcd, "odd VP9 chroma row or padding differs");
+    };
+    checkPicture(CodecVp9, 0, 33, 17, yuv420, verify);
+    checkPicture(CodecVp9, 1, 33, 17, yuv444, verify);
+    checkPicture(CodecVp9, 2, 127, 17, yuv420TenBit, [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
+        const auto pitch = output.framePitchInBytes;
+        const auto lastY = buffer.subspan(16 * pitch);
+        const auto lastUv = buffer.subspan((17 + 8) * pitch);
+        check(sample10(lastY, 126) == 848 && lastY[254] == 0xcd, "odd ten-bit VP9 luma row or padding differs");
+        check(sample10(lastUv, 126) == 352 && sample10(lastUv, 127) == 720, "odd ten-bit VP9 chroma row differs");
+    });
 }
 
 void testVp9PictureMetadata() {
@@ -492,9 +532,8 @@ void testHigh10Avc() {
         0xde, 0xa9, 0x38, 0xd3, 0xd2, 0x1c, 0x53, 0xed};
     checkPicture(CodecAvc, 110, 160, 32, high10, [](const OutputInfo& output, std::span<const std::uint8_t> buffer) {
         check(output.framePitch == 256 && output.framePitchInBytes == 512, "AVC High 10 pitch differs");
-        const auto uv = output.framePitchInBytes * output.frameHeight;
-        const auto sample = [&](std::size_t offset) { return buffer[offset] | (buffer[offset + 1] << 8); };
-        check(sample(0) == 64 && sample(160) == 940 && sample(uv) == 256 && sample(uv + 2) == 768, "AVC High 10 samples differ");
+        const auto uv = buffer.subspan(output.framePitchInBytes * output.frameHeight);
+        check(sample10(buffer, 0) == 64 && sample10(buffer, 80) == 940 && sample10(uv, 0) == 256 && sample10(uv, 1) == 768, "AVC High 10 samples differ");
     });
 }
 
@@ -1473,6 +1512,7 @@ int main(int argc, char** argv) {
         }
         testClip(CodecHevc, 1, hevcLengthPrefixed, HevcHashes);
         testClip(CodecVp9, 0, ivfFrames(), Vp9Hashes);
+        testOddVp9();
         testVp9PictureMetadata();
         testTenBit();
         testDecodeAfterFlush();

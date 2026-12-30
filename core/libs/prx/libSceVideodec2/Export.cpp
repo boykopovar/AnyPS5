@@ -71,6 +71,7 @@ bool CopyOutGuestBytes(void* destination, const void* source, std::size_t bytes)
 }
 
 bool CopyOutGuestRows(void* destination, std::size_t destinationPitch, const void* source, std::size_t sourcePitch, std::size_t rowBytes, std::size_t rows) {
+    if (rowBytes == destinationPitch && rowBytes == sourcePitch) return CopyOutGuestBytes(destination, source, rowBytes * rows);
     const int savedErrno = errno;
     const bool copied = GuestCopyOutRows_nid_no_patch(destination, destinationPitch, source, sourcePitch, rowBytes, rows);
     errno = savedErrno;
@@ -567,17 +568,8 @@ void InterleaveChroma10(std::uint8_t* __restrict__ dst, const std::uint8_t* __re
     }
 }
 
-bool CopyOutNv12Planes(std::uint8_t* target, const std::uint8_t* lumaSrc, const std::uint8_t* chromaSrc, std::uint64_t chromaOffset, std::uint32_t pitch, std::uint32_t rowBytes, std::uint32_t height) {
-    if (rowBytes == pitch) {
-        if (!CopyOutGuestBytes(target, lumaSrc, static_cast<std::size_t>(pitch) * height)) return false;
-        return CopyOutGuestBytes(target + chromaOffset, chromaSrc, static_cast<std::size_t>(pitch) * (height / 2));
-    }
-    if (!CopyOutGuestRows(target, pitch, lumaSrc, pitch, rowBytes, height)) return false;
-    return CopyOutGuestRows(target + chromaOffset, pitch, chromaSrc, pitch, rowBytes, height / 2);
-}
-
 bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std::uint64_t bytes) {
-    if (frame.width <= 0 || frame.height <= 0 || frame.width % 2 != 0 || frame.height % 2 != 0) throw std::runtime_error("Videodec2: unsupported frame dimensions");
+    if (frame.width <= 0 || frame.height <= 0) throw std::runtime_error("Videodec2: unsupported frame dimensions");
     const auto width = static_cast<std::uint32_t>(frame.width);
     const auto height = static_cast<std::uint32_t>(frame.height);
     const auto format = static_cast<AVPixelFormat>(frame.format);
@@ -589,18 +581,16 @@ bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std
     const auto rowBytes = width * sampleBytes;
     const auto pitch = PitchBytes(width, sampleBytes);
     const auto luma = ChromaOffset(width, height, sampleBytes);
-    const auto chromaRows = height / 2;
+    const auto pairs = (width + 1) / 2;
+    const auto chromaRowBytes = pairs * 2 * sampleBytes;
+    const auto chromaRows = (height + 1) / 2;
     const auto totalBytes = luma + static_cast<std::uint64_t>(pitch) * chromaRows;
     if (totalBytes > bytes) return false;
     if (sampleBytes == 2 || format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
-        const auto chromaBytes = static_cast<std::size_t>(rowBytes) * chromaRows;
+        const auto chromaBytes = static_cast<std::size_t>(chromaRowBytes) * chromaRows;
         if (frame.linesize[0] >= 0) {
             const auto srcPitch = static_cast<std::size_t>(frame.linesize[0]);
-            if (rowBytes == pitch && srcPitch == pitch) {
-                if (!CopyOutGuestBytes(target, frame.data[0], static_cast<std::size_t>(pitch) * height)) throw std::runtime_error("Videodec2: invalid argument pointer");
-            } else {
-                if (!CopyOutGuestRows(target, pitch, frame.data[0], srcPitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
-            }
+            if (!CopyOutGuestRows(target, pitch, frame.data[0], srcPitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
         } else {
             const auto lumaBytes = static_cast<std::size_t>(rowBytes) * height;
             if (decoder.frameStaging.size() < lumaBytes) decoder.frameStaging.resize(lumaBytes);
@@ -611,19 +601,14 @@ bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std
             if (!CopyOutGuestRows(target, pitch, decoder.frameStaging.data(), rowBytes, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
         }
         if (decoder.frameStaging.size() < chromaBytes) decoder.frameStaging.resize(chromaBytes);
-        const auto pairs = width / 2;
         for (std::uint32_t row = 0; row < chromaRows; ++row) {
             const auto* u = frame.data[1] + static_cast<std::ptrdiff_t>(row) * frame.linesize[1];
             const auto* v = frame.data[2] + static_cast<std::ptrdiff_t>(row) * frame.linesize[2];
-            auto* uv = decoder.frameStaging.data() + static_cast<std::size_t>(row) * rowBytes;
+            auto* uv = decoder.frameStaging.data() + static_cast<std::size_t>(row) * chromaRowBytes;
             if (sampleBytes == 2) InterleaveChroma10(uv, u, v, pairs);
             else InterleaveChroma8(uv, u, v, pairs);
         }
-        if (rowBytes == pitch) {
-            if (!CopyOutGuestBytes(target + luma, decoder.frameStaging.data(), chromaBytes)) throw std::runtime_error("Videodec2: invalid argument pointer");
-        } else {
-            if (!CopyOutGuestRows(target + luma, pitch, decoder.frameStaging.data(), rowBytes, rowBytes, chromaRows)) throw std::runtime_error("Videodec2: invalid argument pointer");
-        }
+        if (!CopyOutGuestRows(target + luma, pitch, decoder.frameStaging.data(), chromaRowBytes, chromaRowBytes, chromaRows)) throw std::runtime_error("Videodec2: invalid argument pointer");
         return true;
     }
     if (decoder.frameStaging.size() < static_cast<std::size_t>(totalBytes)) decoder.frameStaging.resize(static_cast<std::size_t>(totalBytes));
@@ -635,7 +620,8 @@ bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std
     decoder.scaler = sws_getCachedContext(decoder.scaler, frame.width, frame.height, samples, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
     if (decoder.scaler == nullptr) return false;
     if (sws_scale(decoder.scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) != frame.height) return false;
-    if (!CopyOutNv12Planes(target, planes[0], planes[1], luma, pitch, rowBytes, height)) throw std::runtime_error("Videodec2: invalid argument pointer");
+    if (!CopyOutGuestRows(target, pitch, planes[0], pitch, rowBytes, height) ||
+        !CopyOutGuestRows(target + luma, pitch, planes[1], pitch, chromaRowBytes, chromaRows)) throw std::runtime_error("Videodec2: invalid argument pointer");
     return true;
 }
 
