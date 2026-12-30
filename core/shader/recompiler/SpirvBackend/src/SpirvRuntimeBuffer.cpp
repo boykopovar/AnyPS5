@@ -1192,7 +1192,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
             const auto u64 = TypeScalarU64(state);
             addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
-        inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
+        inBounds = Select(state, boolean, active[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
     inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, genericAlignment(state, packed, bits)));
     const auto vector = TypeU32Vector(state, 4u);
