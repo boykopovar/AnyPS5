@@ -4,6 +4,8 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <stdexcept>
 #include <source_location>
 #include <type_traits>
 #include <unordered_set>
@@ -336,6 +339,22 @@ void TestNativeKey() {
     Require(RSA_sign_nid_postfix(Sha256Type, hash.data(), hash.size(), expected.data(), &expectedLength, parent) == 1);
     Require(RSA_sign_nid_disambig1_nid_postfix(Sha256Type, hash.data(), hash.size(), actual.data(), &actualLength, rsa) == 1);
     Require(actualLength == KeyBytes && actualLength == expectedLength && actual == expected);
+    GuardedBuffer lengthPages;
+    auto* const lengthEdge = lengthPages.At<unsigned int>(1);
+    Require(RSA_sign_nid_disambig1_nid_postfix(Sha256Type, hash.data(), hash.size(), actual.data(), lengthEdge, rsa) == 1 && *lengthEdge == KeyBytes);
+    *lengthEdge = 7;
+    lengthPages.ReadOnly();
+    const auto signThrows = [&]<typename TException>(TException*, unsigned int* length) {
+        try {
+            RSA_sign_nid_disambig1_nid_postfix(Sha256Type, hash.data(), hash.size(), actual.data(), length, rsa);
+        } catch (const TException&) {
+            return true;
+        }
+        return false;
+    };
+    Require(signThrows(static_cast<std::invalid_argument*>(nullptr), lengthEdge) && *lengthEdge == 7);
+    Require(signThrows(static_cast<std::invalid_argument*>(nullptr), reinterpret_cast<unsigned int*>(std::uintptr_t{0x10})));
+    Require(signThrows(static_cast<GuestFaultError*>(nullptr), nullptr));
     Require(RSA_verify_nid_disambig1_nid_postfix(Sha256Type, hash.data(), hash.size(), actual.data(), actualLength, rsa) == 1);
     actual[KeyBytes - 1] ^= 1;
     Require(RSA_verify_nid_disambig1_nid_postfix(Sha256Type, hash.data(), hash.size(), actual.data(), actualLength, rsa) == 0);
