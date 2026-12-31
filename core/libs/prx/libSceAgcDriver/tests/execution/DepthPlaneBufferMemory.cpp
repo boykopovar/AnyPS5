@@ -387,7 +387,9 @@ void AccessSharedPlane(AgcDriver::VulkanDevice& device, const Surface& any, std:
     if (!array) Require(holds(stored(sliceXor), 2u), "texels stored through " + name + " replaced the last draw in the memory");
 }
 
-void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool bound) {
+enum class BeforeStore { Unbound, Tested, Drawn };
+
+void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, BeforeStore before) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
     constexpr std::size_t depthBytes = 4u * Block;
@@ -408,7 +410,7 @@ void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHa
     const auto base = stencil ? target.stencil : target.depth;
     const auto* equation = AgcDriver::Graphics::FindTextureSwizzleEquation(any.swizzle, stencil ? 1u : 4u);
     Require(equation != nullptr, "a depth plane has no swizzle equation");
-    const auto name = std::string(stencil ? "stencil" : "depth") + " plane of slice " + std::to_string(slice) + (bound ? " drawn before" : " drawn for the first time") + " after a store through a plain texture";
+    const auto name = std::string(stencil ? "stencil" : "depth") + " plane of slice " + std::to_string(slice) + (before == BeforeStore::Drawn ? " drawn before" : before == BeforeStore::Tested ? " only tested before" : " drawn for the first time") + " after a store through a plain texture";
     const auto draw = [&](std::uint8_t value, VkCompareOp compare) {
         const bool writes = compare != VK_COMPARE_OP_EQUAL;
         DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil && writes, .depthCompare = compare, .stencilTest = stencil};
@@ -417,7 +419,8 @@ void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHa
         return Draw(device, shaders, target, options, extent, pixels);
     };
     const auto run = [&](std::span<const std::uint32_t> code, std::uint64_t texture) { return RunRow(device, code, texture, extent.width, extent.height, any.swizzle, stencil ? 5u : 22u, 0u); };
-    if (bound) {
+    if (before == BeforeStore::Tested) static_cast<void>(draw(3u, VK_COMPARE_OP_EQUAL));
+    if (before == BeforeStore::Drawn) {
         Require(draw(3u, VK_COMPARE_OP_ALWAYS) == whole, "the first draw did not cover the " + name);
         fill();
         const auto raised = static_cast<std::uint64_t>(std::ranges::count(planeValues, std::uint8_t{1}));
@@ -939,8 +942,9 @@ int main(int argc, char** argv) {
             }
             for (const bool stencil : {false, true}) {
                 for (const bool array : {false, true}) AccessSharedPlane(*device, depth, slice, stencil, array);
-                for (const bool bound : {false, true}) DrawAfterPlainStore(*device, shaders, depth, slice, stencil, bound);
+                for (const auto before : {BeforeStore::Unbound, BeforeStore::Drawn}) DrawAfterPlainStore(*device, shaders, depth, slice, stencil, before);
             }
+            DrawAfterPlainStore(*device, shaders, depth, slice, true, BeforeStore::Tested);
         }
 
         for (const bool stencil : {false, true}) DrawBeforeRewatch(*device, shaders, depth, stencil);

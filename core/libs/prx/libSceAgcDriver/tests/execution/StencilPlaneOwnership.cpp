@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -240,6 +241,92 @@ void CheckHandoffBytes(Fixture& fixture, std::uint8_t value, bool published) {
     Require(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block).empty(), "a discarded or clean stencil plane was published again");
 }
 
+void CopyIntoPlane(Fixture& fixture, std::uint8_t value) {
+    std::memset(reinterpret_cast<void*>(fixture.Stencil(2u)), value, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto outcome = fixture.device.CopyBuffer(fixture.Stencil(), fixture.Stencil(2u), Block, 0, std::numeric_limits<std::size_t>::max(), 0, 0, 0, [](std::span<const std::byte>, std::uint64_t) {});
+    if (outcome.path != 2) return;
+    std::memset(reinterpret_cast<void*>(fixture.Stencil()), value, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
+void TakenFromOtherSwizzle(Fixture& fixture, std::string_view mode) {
+    constexpr std::uint8_t Clear = 90u;
+    constexpr std::uint8_t Stored = 33u;
+    constexpr std::size_t Page = 4096u;
+    const auto has = [&](std::string_view part) { return mode.find(part) != std::string_view::npos; };
+    const auto store = [&](std::uint8_t value, std::size_t bytes) {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), value, bytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    store(5u, Block);
+    auto other = fixture.Surface(1u);
+    other.swizzle = 0u;
+    other.clearStencil = Clear;
+    const auto taker = [&] {
+        auto surface = fixture.Surface(0u);
+        surface.clearStencil = Clear;
+        return surface;
+    }();
+    std::uint8_t newest = Clear;
+    if (has("_clear")) {
+        other.htile = fixture.Stencil(3u);
+        other.htileStencil = true;
+        std::memset(reinterpret_cast<void*>(other.htile), 0xff, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        static_cast<void>(fixture.Draw(other, Fixture::Options(Clear, false)));
+        std::memset(reinterpret_cast<void*>(other.htile), 0, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::NoteDepthMetadataFill(other.htile, Block, 0u);
+        if (!has("_pending_clear")) Require(fixture.Draw(other, Fixture::Options(Clear, false)) == Texels, "the surface with another swizzle does not hold its HTILE clear");
+    } else if (has("_drawn")) {
+        newest = 91u;
+        static_cast<void>(fixture.Draw(other, Fixture::Options(newest, true)));
+    } else {
+        Require(fixture.Draw(other, Fixture::Options(Clear, false)) == Texels, "a new surface with another swizzle does not start from its clear value");
+    }
+    const std::size_t compared = has("_page") ? Page : Block;
+    if (has("_cpu") || has("_page")) {
+        newest = Stored;
+        store(newest, compared);
+    }
+    if (has("_copy")) {
+        newest = Stored;
+        CopyIntoPlane(fixture, newest);
+    }
+    if (has("_redrawn")) {
+        newest = 92u;
+        static_cast<void>(fixture.Draw(other, Fixture::Options(newest, true)));
+    }
+    if (has("_leaves_watch") && !has("_through")) AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    if (has("_through")) {
+        auto between = fixture.Surface(2u);
+        between.swizzle = 0u;
+        between.clearStencil = Clear;
+        static_cast<void>(fixture.Draw(between, Fixture::Options(newest, false)));
+        if (has("_leaves_watch")) AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    }
+    if (has("_late_store")) {
+        newest = Stored;
+        store(newest, Block);
+    }
+    const auto tested = fixture.Draw(taker, Fixture::Options(newest, false));
+    Require(tested == compared, std::to_string(tested) + " of " + std::to_string(compared) + " samples see the newest stencil in a plane taken from a surface with another swizzle");
+    const bool untouched = mode.ends_with("_untouched");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
+    fixture.device.WaitIdle();
+    std::vector<std::byte> bytes(Block);
+    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
+    if (has("_page")) {
+        const auto reloaded = std::ranges::count(std::span(bytes).subspan(Page), std::byte{5});
+        const auto seen = fixture.Draw(taker, Fixture::Options(5u, false));
+        Require(seen == Block - Page && reloaded == static_cast<std::ptrdiff_t>(Block - Page), std::to_string(seen) + " samples and " + std::to_string(reloaded) + " of " + std::to_string(Block - Page) + " bytes beside a page that the CPU stored hold what memory held, as the plane is loaded as a whole");
+    }
+    const auto held = std::ranges::count(std::span(bytes).first(compared), static_cast<std::byte>(untouched ? 5u : newest));
+    Require(held == static_cast<std::ptrdiff_t>(compared), std::to_string(held) + " of " + std::to_string(compared) + " guest stencil bytes hold " + (untouched ? "what the CPU stored under two surfaces that only tested" : newest == Stored ? "what the CPU stored over the results of a surface with another swizzle" : "what a surface with another swizzle handed over"));
+    Require(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block).empty(), "the stencil taken from a surface with another swizzle was stored twice");
+}
+
 void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the unwatched handoff fixture must not use write watch");
     const bool reused = mode == "unwatched_cpu_reused";
@@ -270,6 +357,14 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
 }
 
 void LeavesWatch(Fixture& fixture, std::string_view mode) {
+    if (mode == "leaves_watch_copy_clean") {
+        static_cast<void>(fixture.Draw(fixture.Surface(0u), Fixture::Options(0u, false)));
+        CopyIntoPlane(fixture, 33u);
+        AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+        const auto tested = fixture.Draw(fixture.Surface(0u), Fixture::Options(33u, false));
+        Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples of a stencil plane that nobody drew see a GPU copy into it that was queued when the plane left the write watch");
+        return;
+    }
     const auto store = [&] {
         std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
         AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -454,6 +549,12 @@ int main(int argc, char** argv) {
             else CpuStore(fixture, mode == "cpu_fresh");
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
             UnwatchedHandoff(fixture, mode);
+        } else if (mode.find("taken_from_other_swizzle") != std::string_view::npos) {
+            if (mode.find("_leaves_watch") != std::string_view::npos && !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) {
+                std::puts("skipped, guest write watch unavailable");
+                return VulkanTestSkipped;
+            }
+            TakenFromOtherSwizzle(fixture, mode);
         } else if (mode == "clear") PendingClear(fixture);
         else if (mode == "independent") {
             Independent(fixture);

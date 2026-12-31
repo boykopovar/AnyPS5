@@ -149,8 +149,11 @@ void CheckCpuWriteAfterReadOnlyBind(AgcDriver::VulkanDevice& device, const Depth
     Require(passed == PlaneTexels, std::to_string(passed) + " texels see a guest write after a read-only bind of a stencil plane that " + (leavesWatch ? "left the write watch" : "was never watched"));
 }
 
-void CheckCompressedStencilNotReadRaw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+enum class WatchOfCompressed { Never, LeftBetween, LeftAfterWrite };
+
+void CheckCompressedStencilNotReadRaw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, WatchOfCompressed watch) {
     constexpr std::uint8_t Clear = 0x44u;
+    constexpr std::uint8_t Written = 0x55u;
     constexpr std::uint32_t Compressed = 0xfffffdffu;
     const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent);
     Require(htileBytes <= Block, "the metadata does not fit its allocation");
@@ -161,11 +164,18 @@ void CheckCompressedStencilNotReadRaw(AgcDriver::VulkanDevice& device, const Dep
     Fill(stencil, 0x77u);
     const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
     const Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, reinterpret_cast<std::uintptr_t>(htile), true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, Clear, swizzle};
-    AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
-    for (const char* bind : {"first", "second"}) {
-        const auto passed = Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, Clear)}, PlaneExtent, Colors);
-        Require(passed == PlaneTexels, std::string("the ") + bind + " bind of a compressed stencil plane that nobody wrote keeps " + std::to_string(passed) + " texels at its clear value");
-    }
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (watch == WatchOfCompressed::Never) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    else if (!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes)) return;
+    const auto passing = [&](std::uint8_t value) { return Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, value)}, PlaneExtent, Colors); };
+    const std::string plane = watch == WatchOfCompressed::Never ? "a compressed stencil plane that was never watched" : "a compressed stencil plane that leaves the write watch";
+    const auto first = passing(Clear);
+    Require(first == PlaneTexels, "the first bind of " + plane + " keeps " + std::to_string(first) + " texels at its clear value");
+    if (watch == WatchOfCompressed::LeftAfterWrite) Fill(stencil, Written);
+    if (watch != WatchOfCompressed::Never) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    const bool written = watch == WatchOfCompressed::LeftAfterWrite;
+    const auto second = passing(written ? Written : Clear);
+    Require(second == PlaneTexels, "the second bind of " + plane + (written ? " after a guest write sees " : " unwritten keeps ") + std::to_string(second) + " texels at " + (written ? "the written value" : "its clear value"));
 }
 
 enum class HtileWords { NotedFill, NamedByTexture, ReusedMemory };
@@ -879,7 +889,7 @@ int main(int argc, char** argv) {
         CheckUndrawnStencilKept(*device, shaders, swizzle);
         CheckClearOfNewStencil(*device, shaders, swizzle);
         for (const bool leavesWatch : {false, true}) CheckCpuWriteAfterReadOnlyBind(*device, shaders, swizzle, leavesWatch);
-        CheckCompressedStencilNotReadRaw(*device, shaders, swizzle);
+        for (const auto watch : {WatchOfCompressed::Never, WatchOfCompressed::LeftBetween, WatchOfCompressed::LeftAfterWrite}) CheckCompressedStencilNotReadRaw(*device, shaders, swizzle, watch);
         CheckConsumedStencilClear(*device, shaders, swizzle, true, HtileWords::NotedFill);
         CheckConsumedStencilClear(*device, shaders, swizzle, false, HtileWords::NotedFill);
         CheckConsumedStencilClear(*device, shaders, swizzle, true, HtileWords::NamedByTexture);
