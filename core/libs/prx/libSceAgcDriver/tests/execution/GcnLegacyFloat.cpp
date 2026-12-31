@@ -307,7 +307,7 @@ void Append(const Case& test, std::size_t& cursor) {
     }
 }
 
-void BuildProgram() {
+std::size_t BuildProgram(std::size_t doubleCases) {
     std::size_t cursor = 0;
     for (std::size_t index = 0; index < Cases.size(); ++index) {
         Code[cursor++] = 0x7e0002ffu;
@@ -320,7 +320,7 @@ void BuildProgram() {
         Code[cursor++] = 0xe0700000u | static_cast<std::uint32_t>(index * 4u);
         Code[cursor++] = 0x80000000u | (2u << 8u);
     }
-    for (std::size_t index = 0; index < DoubleCases.size(); ++index) {
+    for (std::size_t index = 0; index < doubleCases; ++index) {
         const auto& test = DoubleCases[index];
         Code[cursor++] = 0x7e0002ffu;
         Code[cursor++] = static_cast<std::uint32_t>(test.source);
@@ -334,6 +334,7 @@ void BuildProgram() {
         }
     }
     Code[cursor++] = 0xbf810000u;
+    return cursor;
 }
 
 class LowBlock {
@@ -379,22 +380,24 @@ int main() {
             std::puts("skipped, the guest arena block lies above the 44-bit GCN V# address range");
             return VulkanTestSkipped;
         }
-        BuildProgram();
-        const auto words = static_cast<std::uint32_t>(Cases.size() + DoubleCases.size() * 2u);
+        const std::size_t doubleCases = TargetHasCapability(device->Target(), spv::CapabilityFloat64) ? DoubleCases.size() : 0u;
+        if (doubleCases == 0u) std::puts("the f64 cases do not run, the device has no shaderFloat64");
+        const std::span<const std::uint32_t> code(Code.data(), BuildProgram(doubleCases));
+        const auto words = static_cast<std::uint32_t>(Cases.size() + doubleCases * 2u);
         std::fill_n(block.Data(), words, 0xdeadbeefu);
         const auto address = reinterpret_cast<std::uintptr_t>(block.Data());
         const std::array<std::uint32_t, 4> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), words * 4u, 0xfacu | (4u << 12u) | (4u << 15u)};
-        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span(Code))}}};
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
         const ShaderRecompiler::ShaderComputeStageInfo compute{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
         ShaderRecompiler::RecompileRequest request{
-            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Code.data()), Code, 0, {}},
+            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
             {64u, 0, userData, compute, std::nullopt, std::nullopt, memory},
             device->Target(),
             {0, 0, 0, 128}
         };
         request.useCache = false;
         const auto result = ShaderRecompiler::Recompile(request);
-        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
+        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device->WaitIdle();
         std::vector<std::uint32_t> stored(words);
         AgcDriver::GuestMemory::Read(address, std::as_writable_bytes(std::span(stored)), 4);
@@ -406,7 +409,7 @@ int main() {
             ++failures;
             std::cerr << "case " << index << " op " << Hex(test.op) << " of " << Hex(test.a) << ", " << Hex(test.b) << ": " << Hex(stored[index]) << ", expected " << Hex(test.expected) << '\n';
         }
-        for (std::size_t index = 0; index < DoubleCases.size(); ++index) {
+        for (std::size_t index = 0; index < doubleCases; ++index) {
             const auto& test = DoubleCases[index];
             const auto low = stored[Cases.size() + index * 2u];
             const auto high = stored[Cases.size() + index * 2u + 1u];
