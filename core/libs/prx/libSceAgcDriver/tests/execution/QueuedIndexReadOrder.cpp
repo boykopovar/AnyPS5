@@ -489,8 +489,20 @@ void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
 }
 
 enum class DrawnPlane { Depth32, Depth16, Stencil };
+enum class PacketPlace { NextSubmission, DrawSubmission, BehindQueuedDraw };
 
-std::string PacketStoreLoss(DrawnPlane kind, const char* packet, bool together, const std::function<std::vector<std::uint32_t>(std::uint64_t)>& store, std::size_t stored) {
+void RequireDrawHeld(std::uint64_t stored, const char* packet) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (AgcDriver::DriverDetail::DrawPipeline::QueuedItems() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool held = AgcDriver::DriverDetail::DrawPipeline::QueuedItems() >= 2;
+    const bool early = *reinterpret_cast<const volatile std::uint32_t*>(static_cast<std::uintptr_t>(stored)) == StoredWord;
+    GateOpen = true;
+    Require(held && !GateExpired.load(), std::string("queued index read: no draw was held back in front of ") + packet);
+    Require(!early, std::string("queued index read: ") + packet + " stored before the draw in front of it");
+}
+
+std::string PacketStoreLoss(DrawnPlane kind, const char* packet, PacketPlace place, const std::function<std::vector<std::uint32_t>(std::uint64_t)>& store, std::size_t stored) {
     auto* const memory = kind == DrawnPlane::Stencil ? StencilPlane : DepthPlane;
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
     std::memset(memory, Sentinel, Block);
@@ -505,13 +517,18 @@ std::string PacketStoreLoss(DrawnPlane kind, const char* packet, bool together, 
     }
     auto words = Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, registers);
     const auto packets = store(address + 4096u);
-    if (together) {
-        words.insert(words.end(), packets.begin(), packets.end());
-        Submit(words, packet);
-    } else {
+    if (place == PacketPlace::NextSubmission) {
         Submit(words, packet);
         AgcDriverWaitIdle_nid_postfix();
         Submit(packets, packet);
+    } else {
+        const bool behind = place == PacketPlace::BehindQueuedDraw;
+        words.insert(words.end(), packets.begin(), packets.end());
+        GateOpen = !behind;
+        if (behind) GateUntilQueued();
+        Submit(words, packet);
+        if (behind) RequireDrawHeld(address + 4096u, packet);
+        GateOpen = true;
     }
     Submit(CopyFrom(memory, Block), packet);
     WaitForCommits();
@@ -525,7 +542,7 @@ std::string PacketStoreLoss(DrawnPlane kind, const char* packet, bool together, 
     const auto kept = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), StoredWord));
     if (kept == stored && drawn <= covered && drawn + stored >= covered) return {};
     const char* const name = kind == DrawnPlane::Depth32 ? "32-bit depth" : kind == DrawnPlane::Depth16 ? "16-bit depth" : "stencil";
-    return std::string("\n  ") + packet + (together ? " in the draw's submission, " : " in the next submission, ") + name + ": " + std::to_string(kept) + " of " + std::to_string(stored) + " stored words, " + std::to_string(drawn) + " of " + std::to_string(covered) + " drawn words";
+    return std::string("\n  ") + packet + (place == PacketPlace::NextSubmission ? " in the next submission, " : place == PacketPlace::DrawSubmission ? " in the draw's submission, " : " behind a queued draw, ") + name + ": " + std::to_string(kept) + " of " + std::to_string(stored) + " stored words, " + std::to_string(drawn) + " of " + std::to_string(covered) + " drawn words";
 }
 
 void StorePacketsIntoDrawnPlanes() {
@@ -543,12 +560,12 @@ void StorePacketsIntoDrawnPlanes() {
     const auto copyData = [&](std::uint64_t to) { return std::vector<std::uint32_t>{0xc0044000u, 0x00100505u, StoredWord, 0u, low(to), high(to)}; };
     std::string lost;
     for (const auto kind : {DrawnPlane::Depth32, DrawnPlane::Depth16, DrawnPlane::Stencil}) {
-        for (const bool together : {false, true}) {
-            lost += PacketStoreLoss(kind, "WRITE_DATA of 1 word", together, writeOne, 1);
-            lost += PacketStoreLoss(kind, "WRITE_DATA of 64 words", together, writeMany, 64);
-            lost += PacketStoreLoss(kind, "RELEASE_MEM", together, release, 1);
-            lost += PacketStoreLoss(kind, "COND_WRITE", together, conditional, 1);
-            lost += PacketStoreLoss(kind, "COPY_DATA", together, copyData, 1);
+        for (const auto place : {PacketPlace::NextSubmission, PacketPlace::DrawSubmission, PacketPlace::BehindQueuedDraw}) {
+            lost += PacketStoreLoss(kind, "WRITE_DATA of 1 word", place, writeOne, 1);
+            lost += PacketStoreLoss(kind, "WRITE_DATA of 64 words", place, writeMany, 64);
+            lost += PacketStoreLoss(kind, "RELEASE_MEM", place, release, 1);
+            lost += PacketStoreLoss(kind, "COND_WRITE", place, conditional, 1);
+            lost += PacketStoreLoss(kind, "COPY_DATA", place, copyData, 1);
         }
     }
     Require(lost.empty(), "queued index read: packet stores into a drawn plane left" + lost);
