@@ -36,7 +36,9 @@ void PageFiles::Close() {
     filesByAddress.clear();
     for (const auto& file : closed) file->transfer = nullptr;
     for (const auto& file : closed) file->isDone = true;
-    for (const auto& file : closed) FileQueue::Shared().Remove(std::exchange(file->ticket, 0));
+    std::vector<FileQueue::Ticket> tickets;
+    for (const auto& file : closed) tickets.push_back(std::exchange(file->ticket, 0));
+    FileQueue::Shared().Remove(tickets);
 }
 
 std::size_t PageFiles::HeldBy() const {

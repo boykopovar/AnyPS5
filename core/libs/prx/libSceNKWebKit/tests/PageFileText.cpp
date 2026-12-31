@@ -266,6 +266,27 @@ void TestQueue() {
     Expect(std::to_string(check.queue.OpenConnections()), "0", "the empty queue");
 }
 
+void TestStepsOfQueue() {
+    constexpr std::size_t kFiles = 4000, kStepsPerFile = 3;
+    const int page = 0, other = 0;
+    for (const bool canWait : {false, true}) {
+        for (const bool isClosed : {false, true}) {
+            QueueCheck check;
+            std::vector<FileQueue::Ticket> tickets;
+            for (std::size_t index = 0; index < kFiles; ++index) tickets.push_back(check.Add("a", &page, "h", canWait));
+            check.ExpectStarted(canWait ? "aa" : "aaaaaa", "many files of one server");
+            for (const char name : "bcdefg"sv) check.Add(std::string(1, name), &other, "h", false);
+            check.ExpectStarted(canWait ? "bcde" : "", "the files of another page");
+            if (isClosed) check.queue.Remove(tickets);
+            else for (const auto ticket : tickets) check.queue.Remove(ticket);
+            if (isClosed) check.ExpectStarted(canWait ? "fg" : "bcdefg", "the files that stay after a close");
+            Expect(std::to_string(check.queue.OpenConnections()), "6", "the connections after the files");
+            const auto steps = check.queue.Steps();
+            Expect(steps <= kStepsPerFile * (kFiles + 6) ? "few" : std::to_string(steps), "few", "the steps for many files");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -278,5 +299,6 @@ int main() {
         TestDataAddresses();
     }
     TestQueue();
+    TestStepsOfQueue();
     return 0;
 }

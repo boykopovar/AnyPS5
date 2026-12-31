@@ -26,7 +26,6 @@
 
 #include "prx/libSceNKWebKit/src/FileQueue.hpp"
 
-#include <algorithm>
 #include <utility>
 
 namespace NKWebKit {
@@ -45,56 +44,84 @@ FileQueue& FileQueue::Shared() {
 }
 
 FileQueue::Ticket FileQueue::Add(File file) {
-    const bool waits = file.canWait && activeFilesOf(file) >= kActiveFilesBesideWhichOthersWait;
     const auto ticket = ++lastTicket;
-    entries.push_back({ticket, std::move(file), waits ? State::WaitsForOthers : State::WaitsForConnection});
+    const auto group = groups.try_emplace({file.owner, std::move(file.host)}).first;
+    const auto server = servers.try_emplace(std::move(file.connection)).first;
+    entries.emplace(ticket, Entry{std::move(file.start), State::WaitsForOthers, group, server});
+    group->second.waiting.insert(ticket);
+    ++server->second.files;
+    if (!file.canWait || group->second.activeFiles < kActiveFilesBesideWhichOthersWait) waitForConnection(ticket);
     openConnections();
     return ticket;
 }
 
-void FileQueue::Remove(Ticket ticket) {
-    const auto entry = std::ranges::find(entries, ticket, &Entry::ticket);
-    if (entry == entries.end()) return;
-    const File removed = std::move(entry->file);
-    entries.erase(entry);
-    admitNext(removed);
+void FileQueue::Remove(std::span<const Ticket> tickets) {
+    for (const auto ticket : tickets) remove(ticket);
     openConnections();
 }
 
 void FileQueue::Release(Owner owner) {
-    for (auto& entry : entries) {
-        if (entry.file.owner == owner && entry.state == State::WaitsForOthers) entry.state = State::WaitsForConnection;
+    for (auto group = groups.lower_bound({owner, {}}); group != groups.end() && group->first.first == owner; ++group) {
+        while (!group->second.waiting.empty()) waitForConnection(*group->second.waiting.begin());
     }
     openConnections();
 }
 
-std::size_t FileQueue::OpenConnections() const {
-    return static_cast<std::size_t>(std::ranges::count(entries, State::Open, &Entry::state));
+FileQueue::Entry& FileQueue::entryOf(Ticket ticket) {
+    ++steps;
+    return entries.at(ticket);
 }
 
-std::size_t FileQueue::activeFilesOf(const File& file) const {
-    return static_cast<std::size_t>(std::ranges::count_if(entries,
-        [&](const Entry& entry) { return entry.state != State::WaitsForOthers && entry.file.owner == file.owner && entry.file.host == file.host; }));
+void FileQueue::waitForConnection(Ticket ticket) {
+    auto& entry = entryOf(ticket);
+    auto& group = entry.group->second;
+    auto& server = entry.server->second;
+    group.waiting.erase(ticket);
+    ++group.activeFiles;
+    server.waiting.insert(ticket);
+    entry.state = State::WaitsForConnection;
+    updateNext(server);
 }
 
-std::size_t FileQueue::connectionsTo(const std::string& connection) const {
-    return static_cast<std::size_t>(std::ranges::count_if(entries, [&](const Entry& entry) { return entry.state == State::Open && entry.file.connection == connection; }));
+void FileQueue::admitNext(Group& group) {
+    if (group.activeFiles < kActiveFilesBesideWhichOthersWait && !group.waiting.empty()) waitForConnection(*group.waiting.begin());
 }
 
-void FileQueue::admitNext(const File& removed) {
-    if (activeFilesOf(removed) >= kActiveFilesBesideWhichOthersWait) return;
-    const auto next = std::ranges::find_if(entries,
-        [&](const Entry& entry) { return entry.state == State::WaitsForOthers && entry.file.owner == removed.owner && entry.file.host == removed.host; });
-    if (next != entries.end()) next->state = State::WaitsForConnection;
+void FileQueue::remove(Ticket ticket) {
+    if (!entries.contains(ticket)) return;
+    const auto [start, state, group, server] = std::move(entryOf(ticket));
+    entries.erase(ticket);
+    if (state == State::WaitsForOthers) group->second.waiting.erase(ticket);
+    else --group->second.activeFiles;
+    if (state == State::Open) {
+        --server->second.openConnections;
+        --openCount;
+    }
+    server->second.waiting.erase(ticket);
+    updateNext(server->second);
+    admitNext(group->second);
+    if (!--server->second.files) servers.erase(server);
+    if (!group->second.activeFiles && group->second.waiting.empty()) groups.erase(group);
+}
+
+void FileQueue::updateNext(Server& server) {
+    nextFiles.erase(server.next);
+    const bool hasRoom = server.openConnections < kMaximumConnectionsPerHost && !server.waiting.empty();
+    server.next = hasRoom ? *server.waiting.begin() : 0;
+    if (hasRoom) nextFiles.insert(server.next);
 }
 
 void FileQueue::openConnections() {
-    while (OpenConnections() < kMaximumConnections) {
-        const auto next = std::ranges::find_if(entries,
-            [&](const Entry& entry) { return entry.state == State::WaitsForConnection && connectionsTo(entry.file.connection) < kMaximumConnectionsPerHost; });
-        if (next == entries.end()) return;
-        next->state = State::Open;
-        const auto start = std::exchange(next->file.start, nullptr);
+    while (openCount < kMaximumConnections && !nextFiles.empty()) {
+        const auto ticket = *nextFiles.begin();
+        auto& entry = entryOf(ticket);
+        auto& server = entry.server->second;
+        server.waiting.erase(ticket);
+        ++server.openConnections;
+        ++openCount;
+        entry.state = State::Open;
+        updateNext(server);
+        const auto start = std::exchange(entry.start, nullptr);
         start();
     }
 }
