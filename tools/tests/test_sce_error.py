@@ -54,6 +54,109 @@ class SceErrorParserTests(unittest.TestCase):
         self.assertFalse(sce_error.is_error_identifier("SignBitMask"))
 
 
+class SceErrorQueryTests(unittest.TestCase):
+    definitions = (
+        sce_error.ErrorDefinition(0x81230041, "BadCafe1", "ToyNorth", "north.h", 7),
+        sce_error.ErrorDefinition(0x81230041, "kErrorRetry", "ToySouth", "south.h", 3),
+        sce_error.ErrorDefinition(0x81240001, "kErrorBusy", "ToyWest", "west.h", 5),
+    )
+
+    def run_lookup(self, *args):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(output):
+            with patch.object(sce_error, "scan_definitions", return_value=self.definitions):
+                self.assertEqual(sce_error.main(["--root", root, *args]), 0)
+        return output.getvalue()
+
+    def test_interleaved_queries(self):
+        for first, option, second in (
+            ("BadCafe1", ("--exact-name",), "kErrorBusy"),
+            ("0x81230041", ("--json",), "-2128412607"),
+            ("kErrorRetry", ("--library", "ToySouth"), "kErrorBusy"),
+            ("kErrorBusy", ("--facility", "-2128412607"), "kErrorRetry"),
+        ):
+            with self.subTest(option=option):
+                expected = self.run_lookup(*option, first, second)
+                self.assertEqual(self.run_lookup(first, second, *option), expected)
+                self.assertEqual(self.run_lookup(first, *option, second), expected)
+
+    def test_end_of_options(self):
+        literals = ["--exact-name", "--", "--unknown"]
+        for prefix in ([], ["kErrorBusy"]):
+            with self.subTest(prefix=prefix):
+                results = json.loads(self.run_lookup(*prefix, "--json", "--", *literals))
+                self.assertEqual([row["query"] for row in results], prefix + literals)
+
+    def test_rejected_options_between_queries(self):
+        from contextlib import redirect_stderr
+
+        for option, rejected in (("--unknown", "--unknown"), ("--facilities", "kErrorBusy"), ("--conflicts", "kErrorBusy")):
+            with self.subTest(option=option):
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    self.run_lookup("kErrorRetry", option, "kErrorBusy")
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(rejected, errors.getvalue())
+
+    def test_explicit_positive_decimal_queries(self):
+        results = json.loads(self.run_lookup("--json", "0x81230041", "-2128412607", "2166554689",
+                                             "+2166554689", " +" + "0" * 5000 + "2166554689 "))
+        self.assertEqual(results[0]["decoded"]["signed"], -2128412607)
+        self.assertEqual(results[0]["decoded"]["unsigned"], 2166554689)
+        for result in results[1:]:
+            self.assertEqual(result, results[0])
+        self.assertEqual(sce_error.parse_error_code("+81230041"), 81230041)
+        self.assertEqual(sce_error.parse_error_code("81230041"), 0x81230041)
+
+    def test_out_of_range_decimals_retain_numeric_diagnostics(self):
+        from contextlib import redirect_stderr
+
+        for query in (" 4294967296 ", " -2147483649 ", "+4294967296", "+" + "9" * 5000):
+            with self.subTest(query=query[:16]):
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    self.run_lookup(query)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("decimal error code must fit", errors.getvalue())
+
+    def test_exact_name_disambiguates_hex_identifiers(self):
+        args = ("--exact-name", "--json", "BadCafe1", "badcafe1", "0x81230041", "-2128412607")
+        match, wrong_case, explicit, signed = json.loads(self.run_lookup(*args))
+        self.assertEqual(match["kind"], "name")
+        self.assertEqual([item["code"] for item in match["matches"]], ["0x81230041"])
+        self.assertEqual(wrong_case["kind"], "name")
+        self.assertEqual(wrong_case["matches"], [])
+        self.assertEqual(explicit["kind"], "code")
+        self.assertEqual(explicit, signed)
+        self.assertEqual(json.loads(self.run_lookup("--json", "BadCafe1"))[0]["decoded"]["code"], "0xBADCAFE1")
+        self.assertIn("0 matches", self.run_lookup("BadCafe1", "--exact-name", "--library", "ToyWest"))
+
+    def test_signed_decimal_facility_filters(self):
+        expected = json.loads(self.run_lookup("--json", "--facility", "123"))
+        self.assertEqual([row["library"] for row in expected], ["ToyNorth", "ToySouth"])
+        for query in ("0x8123", "81230041", "0x81230041", "-2128412607", "2166554689", "+2166554689"):
+            with self.subTest(query=query):
+                self.assertEqual(sce_error.parse_facility(query), 0x123)
+                self.assertEqual(json.loads(self.run_lookup("--json", "--facility", query)), expected)
+        for query in ("-1", "+123", "2415919104", "4294967296"):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                sce_error.parse_facility(query)
+
+    def test_single_facility_summary(self):
+        summary = self.run_lookup("--facilities", "--facility", "123")
+        self.assertIn("Found 1 SCE error facility:", summary)
+        self.assertIn("1 code (2 definitions)  ToyNorth, ToySouth", summary)
+        self.assertIn("Found 2 error definitions:", self.run_lookup("--facility", "123"))
+        self.assertIn("ToyNorth, ToySouth (1 unique code).", self.run_lookup("0x81230042"))
+        self.assertIn("Found 2 SCE error facilities:", self.run_lookup("--facilities"))
+        extra = sce_error.ErrorDefinition(0x81230043, "kErrorWait", "ToyNorth", "north.h", 8)
+        rows = sce_error.build_facilities([*self.definitions, extra])
+        listing = sce_error.render_facilities(rows)
+        self.assertIn("2 codes (3 definitions)  ToyNorth, ToySouth", listing)
+        self.assertRegex(listing, r"1 code +ToyWest")
+        self.assertEqual(len({line.index("Toy") for line in listing.splitlines()[1:]}), 1)
+
+
 class SceErrorScanAndCliTests(unittest.TestCase):
     def setUp(self):
         self.tempdir = tempfile.TemporaryDirectory()

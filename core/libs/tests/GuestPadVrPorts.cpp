@@ -1,6 +1,8 @@
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -24,6 +27,8 @@ constexpr int kUnknownUser = static_cast<int>(0x809b0081u);
 constexpr int kUser = 0x10000000;
 constexpr std::uint32_t kVillageAttribute3 = 0x08460440u;
 constexpr std::uint32_t kMirageAttribute3 = 0x00400000u;
+constexpr std::size_t kCombinedStateSize = 0x80;
+constexpr int kCallerErrno = 71;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -38,6 +43,19 @@ void EnterTitle(std::uint32_t attribute3, std::string_view name) {
     std::ofstream(root / "app0" / "sce_sys" / "param.json")
         << R"({"titleId":"PPSA99001","localizedParameters":{"en-US":{"titleName":"VR ports"}},"attribute3":)" << attribute3 << "}";
     std::filesystem::current_path(root);
+}
+
+void RequireCombinedStateThrows(int left, int right) {
+    std::array<std::uint8_t, kCombinedStateSize> state{};
+    state.fill(0x5a);
+    bool named = false;
+    try {
+        scePadVrControllerReadCombinedState(left, right, reinterpret_cast<PadVrControllerCombinedState*>(state.data()));
+    } catch (const std::runtime_error& error) {
+        named = std::string_view(error.what()).find("scePadVrControllerReadCombinedState") != std::string_view::npos;
+    }
+    Require(named);
+    for (std::uint8_t byte : state) Require(byte == 0x5a);
 }
 
 void ClosedGate() {
@@ -59,6 +77,10 @@ void OpenGate() {
     Require(scePadGetHandle(kUser, 3, 0) == kNotInitialized);
     PadVrControllerData earlyState;
     Require(scePadVrControllerReadState(PAD_VR_HANDLE, &earlyState) == kNotInitialized);
+    errno = kCallerErrno;
+    Require(scePadVrControllerReadCombinedState(PAD_VR_HANDLE, PAD_VR_HANDLE + 1, nullptr) == kInvalidArg);
+    Require(errno == kCallerErrno);
+    RequireCombinedStateThrows(PAD_VR_HANDLE, PAD_VR_HANDLE + 1);
     Require(scePadClose_nid_postfix(PAD_VR_HANDLE) == kNotInitialized);
     Require(scePadInit_nid_postfix() == PAD_OK);
     for (const int type : {3, 4}) {
@@ -82,6 +104,12 @@ void OpenGate() {
     std::memset(&state, 0x5a, sizeof(state));
     Require(scePadVrControllerReadState(left, &state) == PAD_OK);
     Require(state.connected == 0 && state.connectedCount == 0 && state.stick[0] == 0x80 && state.stick[1] == 0x80);
+    errno = kCallerErrno;
+    Require(scePadVrControllerReadCombinedState(left, right, nullptr) == kInvalidArg);
+    Require(errno == kCallerErrno);
+    RequireCombinedStateThrows(left, right);
+    RequireCombinedStateThrows(right, left);
+    RequireCombinedStateThrows(left, left);
     PadVrControllerDeviceInformation info;
     std::memset(&info, 0x5a, sizeof(info));
     Require(scePadVrControllerGetDeviceInformation(right, &info) == PAD_OK);
@@ -92,6 +120,7 @@ void OpenGate() {
     Require(scePadGetHandle(kUser, 3, 0) == kNoHandle);
     Require(scePadGetHandle(kUser, 4, 0) == right);
     Require(scePadVrControllerReadState(left, &state) == kInvalidHandle);
+    RequireCombinedStateThrows(left, right);
     Require(scePadClose_nid_postfix(left) == kInvalidHandle);
     Require(scePadOpen_nid_postfix(kUser, 3, 0, nullptr) == left);
     Require(scePadGetHandle(kUser, PAD_PORT_TYPE_STANDARD, 0) == standard);

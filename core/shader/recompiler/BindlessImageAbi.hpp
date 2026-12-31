@@ -4,11 +4,14 @@
 #include "DeviceImageTableAbi.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <compare>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -115,7 +118,7 @@ class TableUses {
 public:
     TableUses() = default;
     TableUses(std::initializer_list<TableUse> uses) : TableUses(std::vector<TableUse>(uses)) {}
-    explicit TableUses(std::vector<TableUse> uses) : values(std::make_shared<const std::vector<TableUse>>(std::move(uses))) {}
+    explicit TableUses(std::vector<TableUse> uses) : values(share(std::move(uses))) {}
 
     const std::vector<TableUse>& Values() const {
         static const std::vector<TableUse> empty;
@@ -133,7 +136,41 @@ public:
     }
 
 private:
-    std::shared_ptr<const std::vector<TableUse>> values;
+    using List = std::vector<TableUse>;
+
+    static std::shared_ptr<const List> share(List uses) {
+        struct Registry {
+            std::mutex mutex;
+            std::unordered_multimap<std::uint64_t, std::weak_ptr<const List>> lists;
+            std::size_t sweepAt = 1024;
+        };
+        static auto& registry = *new Registry;
+        std::uint64_t hash = uses.size();
+        const auto mix = [&](std::uint64_t value) { hash = std::rotl(hash ^ value, 27) * 0x9e3779b97f4a7c15ull; };
+        for (const auto& use : uses) {
+            mix(use.interfaceId);
+            mix(use.samplerClass);
+            for (const auto word : use.sampler) mix(word);
+        }
+        std::vector<std::shared_ptr<const List>> rejected;
+        std::lock_guard lock(registry.mutex);
+        const auto [first, last] = registry.lists.equal_range(hash);
+        for (auto entry = first; entry != last; ++entry) {
+            auto held = entry->second.lock();
+            if (held != nullptr && *held == uses) return held;
+            if (held != nullptr) rejected.push_back(std::move(held));
+        }
+        if (registry.lists.size() >= registry.sweepAt) {
+            std::erase_if(registry.lists, [](const auto& entry) { return entry.second.expired(); });
+            registry.sweepAt = std::max<std::size_t>(1024, registry.lists.size() * 2u);
+        }
+        uses.shrink_to_fit();
+        auto created = std::make_shared<const List>(std::move(uses));
+        registry.lists.emplace(hash, created);
+        return created;
+    }
+
+    std::shared_ptr<const List> values;
 };
 
 struct TableRegistration {

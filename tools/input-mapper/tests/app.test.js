@@ -43,6 +43,7 @@ class MockElement extends EventTarget {
         this.focused = true;
         document.activeElement = this;
     }
+    scrollIntoView() {}
     click() { this.dispatchEvent(new Event('click')); }
     remove() {
         if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this);
@@ -124,7 +125,7 @@ async function setup(t, name, storage) {
             querySelector: selector => root.querySelector(selector),
             querySelectorAll: selector => selector.startsWith('[data-i18n') ? [] : root.querySelectorAll(selector)
         },
-        window: Object.assign(new EventTarget(), {scrollTo() {}}),
+        window: Object.assign(new EventTarget(), {scrollTo() {}, requestAnimationFrame: queueMicrotask}),
         navigator: {clipboard: {}},
         location: {hash: ''},
         history: {pushState() {}},
@@ -169,6 +170,34 @@ function viewLink(view) {
 
 function viewClick(properties = {}) {
     return Object.assign(new Event('click', {cancelable: true}), {button: 0}, properties);
+}
+
+for (const direction of ['ltr', 'rtl']) {
+    test('category buttons leave browser shortcuts alone in ' + direction, async t => {
+        const app = await setup(t, 'category-shortcuts-' + direction);
+        document.documentElement.dir = direction;
+        const categories = app.get('categories').children;
+        const search = app.get('search');
+        search.value = 'Cross';
+        search.dispatchEvent(new Event('input'));
+        categories[1].focus();
+        const press = (key, modifiers) => {
+            const event = Object.assign(new Event('keydown', {cancelable: true}), {key}, modifiers);
+            document.activeElement.dispatchEvent(event);
+            return event.defaultPrevented;
+        };
+
+        assert.equal(press('ArrowLeft', {altKey: true}), false);
+        assert.equal(press('ArrowRight', {altKey: true}), false);
+        assert.equal(press('ArrowLeft', {metaKey: true}), false);
+        assert.equal(press('End', {ctrlKey: true}), false);
+        assert.equal(search.value, 'Cross');
+        assert.ok(document.activeElement === categories[1]);
+
+        assert.equal(press('ArrowRight'), true);
+        assert.equal(search.value, '');
+        assert.ok(document.activeElement === categories[direction === 'rtl' ? 0 : 2]);
+    });
 }
 
 test('view links handle an ordinary primary click in the current tab', async t => {
@@ -823,8 +852,14 @@ test('a late clipboard failure leaves focus on a newer import report', async t =
     assert.equal(app.get('status').textContent, status);
 });
 
+test('the import limit includes a file of exactly 1 MiB', async t => {
+    const app = await setup(t, 'import-size-limit');
+    await app.importFile('limit.ini', 'Cross = KEY:F\n'.padEnd(1024 * 1024));
+    assert.equal(app.get('status').textContent, 'Imported limit.ini.');
+});
+
 for (const [failure, detail, size, read] of [
-    ['size', 'INI file must be smaller than 1 MiB.', 1024 * 1024 + 1, () => assert.fail('Unexpected file read')],
+    ['size', 'INI files can be up to 1 MiB.', 1024 * 1024 + 1, () => assert.fail('Unexpected file read')],
     ['read', 'The file could not be read.', 1, () => { throw new Error('The file could not be read.'); }],
     ['encoding', 'The file must be valid UTF-8 text.', 1, () => Uint8Array.of(0xff).buffer]
 ]) {
@@ -868,6 +903,86 @@ for (const [failure, detail, size, read] of [
             assert.equal(preview.value, 'Cross = KEY:F\n');
         });
     }
+}
+
+for (const [event, view, editor, staysOpen] of [
+    ['hashchange', 'help', 'binding picker', false],
+    ['popstate', 'configuration', 'binding picker', false],
+    ['hashchange', 'controls', 'binding picker', true],
+    ['popstate', 'help', 'language picker', true],
+    ['hashchange', 'configuration', 'key capture', false],
+    ['popstate', 'help', 'key capture', false],
+    ['popstate', 'controls', 'key capture', true]
+]) {
+    test(`${event} to ${view} with ${editor} open`, async t => {
+        const app = await setup(t, `view-${view}-${editor}`);
+        const mappings = app.get('mappings');
+        mappings.querySelector('[data-action="Cross"] .add-binding').click();
+        const cross = mappings.querySelector('[data-action="Cross"]');
+        changeValue(cross.querySelectorAll('select')[1], 'K');
+        const capture = editor === 'key capture';
+        const dialog = app.get(capture ? 'capture-dialog' : 'picker-dialog');
+        const field = app.get(capture ? 'cancel-capture' : 'picker-search');
+        if (capture) {
+            cross.querySelectorAll('button').find(button => button.textContent === 'Capture').click();
+        } else {
+            const trigger = editor === 'language picker' ? app.get('settings') : cross.querySelectorAll('.dropdown-trigger')[1];
+            trigger.setAttribute('aria-expanded', 'true');
+            dialog.open = true;
+            dialog.close = () => { dialog.open = false; };
+        }
+        assert.equal(dialog.open, true);
+        field.focus();
+
+        location.hash = '#' + view;
+        window.dispatchEvent(new Event(event));
+
+        assert.equal(viewLink(view).getAttribute('aria-current'), 'page');
+        assert.equal(dialog.open, staysOpen);
+        assert.equal(document.activeElement, staysOpen ? field : app.get('content'));
+        assert.equal(app.get('preview').value, 'Cross = KEY:K\n');
+        if (capture) {
+            const key = Object.assign(new Event('keydown', {cancelable: true}), {code: 'KeyJ'});
+            assert.equal(window.dispatchEvent(key), !staysOpen);
+            assert.equal(app.get('preview').value, staysOpen ? 'Cross = KEY:J\n' : 'Cross = KEY:K\n');
+        }
+    });
+}
+
+for (const [event, view, state] of [
+    ['hashchange', 'help', 'lost focus'],
+    ['popstate', 'configuration', 'lost focus'],
+    ['hashchange', 'configuration', 'focused option'],
+    ['popstate', 'help', 'closed picker']
+]) {
+    test(`language search after ${event} to ${view} with ${state}`, async t => {
+        const app = await setup(t, `language-search-${view}-${state}`);
+        const picker = app.get('picker-dialog');
+        const search = app.get('picker-search');
+        app.get('settings').setAttribute('aria-expanded', 'true');
+        picker.open = true;
+        search.value = 'e';
+        search.focus();
+
+        location.hash = '#' + view;
+        window.dispatchEvent(new Event(event));
+        let expected = search;
+        if (state === 'focused option') {
+            expected = document.createElement('button');
+            app.get('picker-options').append(expected);
+            expected.focus();
+        } else {
+            document.body.focus();
+            if (state === 'closed picker') {
+                picker.open = false;
+                expected = document.body;
+            }
+        }
+        await setImmediate();
+
+        assert.ok(document.activeElement === expected);
+        assert.equal(search.value, 'e');
+    });
 }
 
 test('skip to content focuses the current view without navigating away from it', async t => {

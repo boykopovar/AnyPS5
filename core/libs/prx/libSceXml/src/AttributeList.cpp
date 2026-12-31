@@ -10,9 +10,16 @@
 
 namespace XmlDom {
 
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function);
+bool AppendGuestBuffer(std::string& destination, XmlString source);
+
 namespace {
 
 constexpr std::size_t BlockSize = 72;
+constexpr const char* AddAttributeFunction = "_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_";
+constexpr const char* GetAttributeFunction = "_ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE";
+constexpr const char* SetNameFunction = "_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE";
+constexpr const char* SetValueFunction = "_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE";
 
 void* LoadHandleImpl(const XmlHandle* self, const char* function) {
     XmlHandle local{};
@@ -61,17 +68,11 @@ void SetEmpty(XmlString* result, const char* function) {
 }
 
 std::string ReadGuest(const XmlString* string, const char* function) {
-    XmlString local{};
-    const int savedErrno = errno;
-    const bool copiedHeader = GuestCopyIn_nid_no_patch(&local, string, sizeof(local));
-    errno = savedErrno;
-    if (!copiedHeader) throw std::logic_error(std::string(function) + ": reading an unreadable string");
+    const XmlString local = ReadGuestStringDescriptor(string, function);
     if (local.size == 0) return {};
-    std::string text(local.size, '\0');
     if (local.buffer == nullptr) throw std::invalid_argument(std::string(function) + ": a null string buffer with a non-zero size");
-    if (!GuestCopyIn_nid_no_patch(text.data(), local.buffer, local.size)) {
-        throw std::logic_error(std::string(function) + ": reading a string where it is not readable faults in 13.42");
-    }
+    std::string text;
+    if (!AppendGuestBuffer(text, local)) GuestFault_nid_no_patch(function);
     return text;
 }
 
@@ -175,7 +176,7 @@ int ContainerAddAttribute(XmlHandle* self, const XmlString* name, const XmlStrin
     if (impl == nullptr) throw std::logic_error("sce::Xml: addAttribute on a container that was not initialized was not measured");
     if (name == nullptr || value == nullptr) throw std::invalid_argument("sce::Xml: addAttribute with a null string");
     AttributeContainer* state = StateOf(impl, "sce::Xml: addAttribute");
-    state->attributes.push_back(Attribute{ReadGuest(name, "sce::Xml: addAttribute"), ReadGuest(value, "sce::Xml: addAttribute")});
+    state->attributes.push_back(Attribute{ReadGuest(name, AddAttributeFunction), ReadGuest(value, AddAttributeFunction)});
     return 0;
 }
 
@@ -203,7 +204,7 @@ XmlString* ContainerGetAttributeByName(XmlString* result, const XmlHandle* self,
         SetEmpty(result, "sce::Xml: getAttribute");
         return result;
     }
-    const std::string wanted = ReadGuest(name, "sce::Xml: getAttribute");
+    const std::string wanted = ReadGuest(name, GetAttributeFunction);
     for (const Attribute& attribute : StateOf(impl, "sce::Xml: getAttribute")->attributes) {
         if (attribute.name == wanted) {
             SetString(result, attribute.value, "sce::Xml: getAttribute");
@@ -236,7 +237,7 @@ int ContainerSetName(XmlHandle* self, const XmlString* name) {
     void* impl = LoadHandleImpl(self, "sce::Xml: setName");
     if (impl == nullptr) throw std::logic_error("sce::Xml: setName on an object that was not initialized was not measured");
     if (name == nullptr) throw std::invalid_argument("sce::Xml: setName with a null string");
-    StateOf(impl, "sce::Xml: setName")->name = ReadGuest(name, "sce::Xml: setName");
+    StateOf(impl, "sce::Xml: setName")->name = ReadGuest(name, SetNameFunction);
     return 0;
 }
 
@@ -245,7 +246,7 @@ int ContainerSetValue(XmlHandle* self, const XmlString* value) {
     void* impl = LoadHandleImpl(self, "sce::Xml: setValue");
     if (impl == nullptr) throw std::logic_error("sce::Xml: setValue on an object that was not initialized was not measured");
     if (value == nullptr) throw std::invalid_argument("sce::Xml: setValue with a null string");
-    StateOf(impl, "sce::Xml: setValue")->value = ReadGuest(value, "sce::Xml: setValue");
+    StateOf(impl, "sce::Xml: setValue")->value = ReadGuest(value, SetValueFunction);
     return 0;
 }
 

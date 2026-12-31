@@ -300,14 +300,8 @@ void RequireNotInitialized() {
 
 void RequireLoginOnce() {
     const auto calls = NotImplementedCalls_nid_no_patch();
-    bool threw = false;
-    try {
-        sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10));
-    } catch (const std::runtime_error& error) {
-        threw = std::strcmp(error.what(), "sceUserServiceGetEvent not implemented") == 0;
-    }
-    Require(threw);
-    Require(NotImplementedCalls_nid_no_patch() == calls + 1);
+    Require(Faults([] { sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10)); }));
+    Require(NotImplementedCalls_nid_no_patch() == calls);
     SceUserServiceEvent event{};
     errno = EDOM;
     Require(sceUserServiceGetEvent(&event) == USER_SERVICE_OK);
@@ -332,18 +326,41 @@ void TestEventVshForwarder() {
     Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID);
     UserServiceSetUserConnected_nid_postfix(3, true);
     const auto calls = NotImplementedCalls_nid_no_patch();
-    bool threw = false;
-    try {
-        sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(0x10));
-    } catch (const std::runtime_error& error) {
-        threw = std::strcmp(error.what(), "sceUserServiceGetEvent not implemented") == 0;
-    }
-    Require(threw);
-    Require(NotImplementedCalls_nid_no_patch() == calls + 1);
+    Require(Faults([] { sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(0x10)); }));
+    Require(NotImplementedCalls_nid_no_patch() == calls);
     Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_OK);
     Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID + 3);
     Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_ERROR_NO_EVENT);
     UserServiceSetUserConnected_nid_postfix(3, false);
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
+}
+
+void TestEventOutputFault() {
+    SceUserServiceEvent event{};
+    Require(sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10)) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    UserServiceSetUserConnected_nid_postfix(0, true);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+    const auto calls = NotImplementedCalls_nid_no_patch();
+    errno = 71;
+    Require(Faults([] { sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10)); }));
+    Require(errno == 71);
+    Require(NotImplementedCalls_nid_no_patch() == calls);
+    Require(sceUserServiceGetEvent(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([] { sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(0x10)); }));
+    Require(errno == 71);
+    Require(NotImplementedCalls_nid_no_patch() == calls);
+    Require(sceUserServiceGetEvent(&event) == USER_SERVICE_OK);
+    Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID);
+    Require(sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10)) == USER_SERVICE_ERROR_NO_EVENT);
+    Require(sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(0x10)) == USER_SERVICE_ERROR_NO_EVENT);
+    UserServiceSetUserConnected_nid_postfix(1, true);
+    Require(Faults([] { sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(0x10)); }));
+    Require(sceUserServiceGetEvent(&event) == USER_SERVICE_OK);
+    Require(event.event_type == 0 && event.user_id == USER_SERVICE_INITIAL_USER_ID + 1);
+    UserServiceSetUserConnected_nid_postfix(1, false);
+    Require(Faults([] { sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(0x10)); }));
+    Require(sceUserServiceGetEventVsh(&event) == USER_SERVICE_OK);
+    Require(event.event_type == 1 && event.user_id == USER_SERVICE_INITIAL_USER_ID + 1);
     Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 }
 
@@ -536,4 +553,5 @@ int main() {
     TestThreadPriority();
     TestUnwritablePointers();
     TestEventVshForwarder();
+    TestEventOutputFault();
 }
