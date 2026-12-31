@@ -74,13 +74,13 @@ struct Fixture {
         Require(Draw(Surface(index, stencil), Options(value, true)) == Texels, "source stencil draw did not cover the plane");
     }
 
-    void CheckStencil(std::uint8_t value, unsigned stencil = 0u) {
+    void CheckStencil(std::uint8_t value, unsigned stencil = 0u, bool published = true) {
         const auto address = Stencil(stencil);
         const auto ranges = AgcDriver::Graphics::FlushDepthPlanes(address, Block);
         device.WaitIdle();
         std::vector<std::byte> bytes(Block);
         AgcDriver::GuestMemory::ReadCommitted(address, bytes);
-        Require(ranges.size() == 1u, "a superseded stencil replica was also published");
+        Require(ranges.size() == (published ? 1u : 0u), published ? "a superseded stencil replica was also published" : "a stencil plane that memory already holds was published again");
         Require(std::ranges::all_of(bytes, [&](std::byte byte) { return byte == static_cast<std::byte>(value); }), "guest stencil bytes do not hold the current owner's value");
         Require(AgcDriver::Graphics::FlushDepthPlanes(address, Block).empty(), "a clean stencil plane was published twice");
     }
@@ -165,7 +165,9 @@ void CopyFailure(Fixture& fixture) {
         fixture.device.WaitIdle();
         fixture.CheckStencil(203u);
         Require(fixture.Draw(destination, Fixture::Options(203u, false)) == Texels, "stencil inheritance did not recover after its copy failed");
-        fixture.CheckStencil(203u);
+        fixture.Write(0u, 91u);
+        Require(fixture.Draw(destination, Fixture::Options(91u, false)) == Texels, "stencil drawn after the failed copy was not inherited");
+        fixture.CheckStencil(91u);
         fixture.CheckDepth(0u);
         fixture.CheckDepth(1u);
         fixture.device.WaitIdle();
@@ -221,7 +223,9 @@ void CpuStore(Fixture& fixture, bool fresh) {
     const auto destination = fixture.Surface(fresh ? 2u : 0u);
     Require(fixture.Draw(destination, Fixture::Options(5u, false)) == Texels, "the new stencil owner did not consume the CPU store");
     Require(fixture.Draw(destination, Fixture::Options(203u, false)) == 0u, "the old GPU stencil value survived the CPU store");
-    fixture.CheckStencil(5u);
+    fixture.CheckStencil(5u, 0u, false);
+    fixture.Write(fresh ? 2u : 0u, 91u);
+    fixture.CheckStencil(91u);
     fixture.CheckDepth(0u);
     fixture.CheckDepth(1u);
 }
@@ -259,7 +263,7 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
     }
     if (gpuAfter) fixture.Write(2u, 91u);
-    CheckHandoffBytes(fixture, reused ? 203u : gpuAfter ? 91u : 5u, !after);
+    CheckHandoffBytes(fixture, reused ? 203u : gpuAfter ? 91u : 5u, reused || gpuAfter);
     fixture.CheckDepth(0u);
     fixture.CheckDepth(1u);
     if (gpuAfter) fixture.CheckDepth(2u);

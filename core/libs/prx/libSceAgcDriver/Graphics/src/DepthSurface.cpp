@@ -2680,7 +2680,10 @@ public:
         unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         const auto previousGeneration = stencilGeneration;
         stencilGeneration = generation;
-        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return false;
+        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
+            if (!watched && stencilBaseline.size() != bytes) TakeStencilBaseline();
+            return false;
+        }
         auto previousBaseline = std::move(stencilBaseline);
         const bool previousStale = stencilStale;
         try {
@@ -2733,6 +2736,7 @@ public:
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
         }
+        if (!compared && !stencilStale && stencilGeneration != 0u && GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) return true;
         return (compared && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline)) || GuestMemory::CpuStoredSince(begin, bytes, stencilGeneration);
     }
 
@@ -6790,7 +6794,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     }
     if ((depthWritten || cleared) && !mirrorable(target)) surface->depthUnstored = true;
     if ((depthWritten || cleared) && mirrorable(target)) markDrawn(*surface);
-    if (stencilWritten || ((created || stencilRebound) && !surface->stencilStale)) surface->MarkStencilStale(stencilWritten);
+    if (stencilWritten || (stencilCleared && !surface->stencilStale)) surface->MarkStencilStale(stencilWritten);
     if (stencilWritten && target.stencilAddress != 0u && !surface->StencilMirrorable()) surface->stencilUnstored = true;
 }
 
