@@ -376,6 +376,10 @@ void TestFailuresOfNamedAddresses() {
     run(AddressWithName("empty"), "fail CurlErrorDomain 52 'Server returned nothing (no headers, no data)' empty", "empty");
     server->Serve("part", {PartOf("<title>Part</title>", false)});
     run(AddressWithName("part"), "broken CurlErrorDomain 18 'Transferred a partial file' part", AddressWithName("part"));
+    if (Program() == ProgramSdk::Sdk800 || Program() == ProgramSdk::Sdk900) {
+        server->Serve("ftp", {RedirectTo("ftp://127.0.0.1/a")});
+        run(AddressWithName("ftp"), "fail WebKitInternal 0 'FTP URLs are disabled' " + AddressWithName("ftp"), AddressWithName("ftp"));
+    }
 }
 
 void TestMethods() {
