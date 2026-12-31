@@ -164,6 +164,7 @@
 #include "prx/libSceNKWebKit/src/ColorAbi.hpp"
 #include "prx/libSceNKWebKit/src/FilterOperationAbi.hpp"
 #include "prx/libSceNKWebKit/src/GuestValue.hpp"
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 #include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
@@ -243,6 +244,98 @@ int BlendInt(int from, int to, const BlendingContext& context) {
 
 IntPoint BlendPoint(const IntPoint& from, const IntPoint& to, const BlendingContext& context) {
     return {BlendInt(from.m_x, to.m_x, context), BlendInt(from.m_y, to.m_y, context)};
+}
+
+int BlendInt610(int from, int to, double progress) {
+    const double difference = static_cast<int>(static_cast<unsigned>(to) - static_cast<unsigned>(from));
+    const double blended = static_cast<double>(from) + difference * progress;
+    if (!std::isfinite(blended) || blended <= -2147483648.5 || blended >= 2147483647.5)
+        return std::numeric_limits<int>::min();
+    return static_cast<int>(std::lround(blended));
+}
+
+IntPoint BlendPoint610(const IntPoint& from, const IntPoint& to, double progress) {
+    return {BlendInt610(from.m_x, to.m_x, progress), BlendInt610(from.m_y, to.m_y, progress)};
+}
+
+std::uint8_t ComponentByte610(float value) {
+    if (std::isnan(value)) return 0;
+    const float scaled = value * 255.0f;
+    if (scaled <= 0.0f) return 0;
+    if (scaled >= 255.0f) return 255;
+    return static_cast<std::uint8_t>(std::lround(scaled));
+}
+
+constexpr std::uint16_t FastMultiplyBy255(std::uint16_t value) {
+    return static_cast<std::uint16_t>((value << 8) - value);
+}
+
+constexpr std::uint16_t FastDivideBy255(std::uint16_t value) {
+    const std::uint16_t approximation = value >> 8;
+    const std::uint16_t remainder = static_cast<std::uint16_t>(value - (approximation * 255) + 1);
+    return static_cast<std::uint16_t>(approximation + (remainder >> 8));
+}
+
+WebCore::SRGBA<std::uint8_t> PremultipliedCeiling610(WebCore::SRGBA<std::uint8_t> color) {
+    if (!color.alpha) return {0, 0, 0, 0};
+    if (color.alpha == 255) return color;
+    const auto scale = [alpha = static_cast<std::uint16_t>(color.alpha)](std::uint8_t component) {
+        return static_cast<std::uint8_t>(std::clamp<int>(FastDivideBy255(static_cast<std::uint16_t>(component * alpha + 254)), 0, 255));
+    };
+    return {scale(color.red), scale(color.green), scale(color.blue), color.alpha};
+}
+
+WebCore::SRGBA<std::uint8_t> Unpremultiplied610(WebCore::SRGBA<std::uint8_t> color) {
+    if (!color.alpha || color.alpha == 255) return color;
+    const auto scale = [alpha = static_cast<std::uint16_t>(color.alpha)](std::uint8_t component) {
+        return static_cast<std::uint8_t>(std::clamp<int>((FastMultiplyBy255(component) + alpha - 1) / alpha, 0, 255));
+    };
+    return {scale(color.red), scale(color.green), scale(color.blue), color.alpha};
+}
+
+WebCore::SRGBA<float> APS5_VABI SameSRGB610(const WebCore::SRGBA<float>& color) {
+    return color;
+}
+
+bool IsValidColor610(const WebCore::Color& color) {
+    return WebCore::IsOutOfLine(color) || (color.m_colorAndFlags & 2);
+}
+
+WebCore::SRGBA<std::uint8_t> ToSRGBA8_610(const WebCore::Color& color, const char* function) {
+    if (!WebCore::IsOutOfLine(color)) return WebCore::InlineComponents(color);
+    const WebCore::StoredColor610 stored = WebCore::ReadStored(color, function);
+    const WebCore::SRGBA<float> srgb = WebCore::CallOnColor610(
+        stored.colorSpace, std::to_array(stored.components), SameSRGB610, _ZN7WebCore7toSRGBAERKNS_11LinearSRGBAIfEE, _ZN7WebCore7toSRGBAERKNS_9DisplayP3IfEE);
+    return {ComponentByte610(srgb.red), ComponentByte610(srgb.green), ComponentByte610(srgb.blue), ComponentByte610(srgb.alpha)};
+}
+
+WebCore::Color BlendColor610(const WebCore::Color& from, const WebCore::Color& to, double progress, const char* function) {
+    if (progress == 1 && !IsValidColor610(to)) return WebCore::InvalidColor();
+    const auto premultipliedFrom = PremultipliedCeiling610(ToSRGBA8_610(from, function));
+    const auto premultipliedTo = PremultipliedCeiling610(ToSRGBA8_610(to, function));
+    const auto blendChannel = [progress](std::uint8_t start, std::uint8_t end) {
+        return static_cast<std::uint8_t>(std::clamp(BlendInt610(start, end, progress), 0, 255));
+    };
+    const WebCore::SRGBA<std::uint8_t> blended{
+        blendChannel(premultipliedFrom.red, premultipliedTo.red),
+        blendChannel(premultipliedFrom.green, premultipliedTo.green),
+        blendChannel(premultipliedFrom.blue, premultipliedTo.blue),
+        blendChannel(premultipliedFrom.alpha, premultipliedTo.alpha),
+    };
+    return WebCore::InlineColor(Unpremultiplied610(blended));
+}
+
+bool SameColor610(const WebCore::Color& first, const WebCore::Color& second, const char* function) {
+    if (!WebCore::IsOutOfLine(first) && !WebCore::IsOutOfLine(second)) return first.m_colorAndFlags == second.m_colorAndFlags;
+    if (!WebCore::IsOutOfLine(first) || !WebCore::IsOutOfLine(second)) return false;
+    const WebCore::StoredColor610 a = WebCore::ReadStored(first, function);
+    const WebCore::StoredColor610 b = WebCore::ReadStored(second, function);
+    return a.colorSpace == b.colorSpace && std::equal(std::begin(a.components), std::end(a.components), std::begin(b.components));
+}
+
+FilterRef RetainGuestFilter(WebCore::FilterOperation* self, const char* function) {
+    NKWebKit::RequireWritableGuest(&self->m_refCount, sizeof(std::uint32_t), function);
+    return reinterpret_cast<Filter*>(self)->Self();
 }
 
 ColorValue ToSRGBA(const Color& color) {
@@ -411,6 +504,12 @@ public:
         const Length source = from ? from->StdDeviation() : Length(target.LengthType());
         return FilterRef(new BlurFilter(NKWebKit::Lengths::BlendNonNegativeLength(source, target, context)));
     }
+    FilterRef BlendUnclamped(const BlurFilter* from, const BlendingContext& context, bool blendToPassthrough) const {
+        const Length target = StdDeviation();
+        if (blendToPassthrough) return FilterRef(new BlurFilter(NKWebKit::Lengths::BlendLength(target, Length(target.LengthType()), context)));
+        const Length source = from ? from->StdDeviation() : Length(target.LengthType());
+        return FilterRef(new BlurFilter(NKWebKit::Lengths::BlendLength(source, target, context)));
+    }
     bool IsIdentity() const { return NKWebKit::Lengths::FloatValueForLength(StdDeviation(), 0) <= 0; }
     Outsets GetOutsets() const {
         const int outset = BlurOutset(NKWebKit::Lengths::FloatValueForLength(StdDeviation(), 0));
@@ -481,6 +580,107 @@ private:
     int m_stdDeviation;
     Color m_color;
 };
+
+struct RawDropShadow610 {
+    Filter m_header;
+    IntPoint m_location;
+    int m_stdDeviation;
+    WebCore::Color m_color;
+};
+
+static_assert(offsetof(RawDropShadow610, m_location) == 16);
+static_assert(offsetof(RawDropShadow610, m_stdDeviation) == 24);
+static_assert(offsetof(RawDropShadow610, m_color) == 32);
+static_assert(sizeof(RawDropShadow610) == sizeof(WebCore::DropShadowFilterOperation));
+
+const void* DropShadow610Table();
+FilterRef BlendDropShadow610(WebCore::FilterOperation* self, const WebCore::FilterOperation* from, double progress, bool blendToPassthrough, const char* function);
+
+class DropShadowFilter610 final : public Filter {
+public:
+    DropShadowFilter610(const IntPoint& location, int stdDeviation, const WebCore::Color& color, const char* function)
+        : Filter(DropShadow610Table(), FilterOperationType::DropShadow), m_location(location), m_stdDeviation(stdDeviation), m_color(color) {
+        if (WebCore::IsOutOfLine(m_color)) {
+            if (!WebCore::IsReleasable(m_color)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+            std::atomic_ref(WebCore::Stored(m_color)->refCount).fetch_add(1);
+        }
+    }
+    ~DropShadowFilter610() noexcept(false) {
+        if (WebCore::IsOutOfLine(m_color) && !WebCore::IsReleasable(m_color))
+            NotImplementedAt_nid_no_patch("WebCore::DropShadowFilterOperation::~DropShadowFilterOperation()", __FILE__, __LINE__);
+        WebCore::Deref(m_color);
+    }
+
+    FilterRef Clone(const char* function) const { return FilterRef(new DropShadowFilter610(m_location, m_stdDeviation, m_color, function)); }
+    bool IsEqual(const Filter& other, const char* function) const {
+        if (!IsSameType(*LoadedGuest<Filter>(&other, function))) return false;
+        LoadedGuest<RawDropShadow610> rhs(&other, function);
+        return m_location.m_x == rhs->m_location.m_x && m_location.m_y == rhs->m_location.m_y
+            && m_stdDeviation == rhs->m_stdDeviation && SameColor610(m_color, rhs->m_color, function);
+    }
+
+private:
+    IntPoint m_location;
+    int m_stdDeviation;
+    WebCore::Color m_color;
+};
+
+static_assert(sizeof(DropShadowFilter610) == sizeof(WebCore::DropShadowFilterOperation));
+
+FilterRef BlendDropShadow610(WebCore::FilterOperation* self, const WebCore::FilterOperation* from, double progress, bool blendToPassthrough, const char* function) {
+    LoadedGuest<RawDropShadow610> selfFilter(self, function);
+    if (from) {
+        LoadedGuest<Filter> fromHeader(from, function);
+        if (!selfFilter->m_header.IsSameType(*fromHeader)) return RetainGuestFilter(self, function);
+        if (!blendToPassthrough) {
+            LoadedGuest<RawDropShadow610> fromFilter(from, function);
+            return FilterRef(new DropShadowFilter610(
+                BlendPoint610(fromFilter->m_location, selfFilter->m_location, progress),
+                BlendInt610(fromFilter->m_stdDeviation, selfFilter->m_stdDeviation, progress),
+                BlendColor610(fromFilter->m_color, selfFilter->m_color, progress, function),
+                function));
+        }
+    }
+    const WebCore::Color transparent = WebCore::InlineColor({0, 0, 0, 0});
+    if (blendToPassthrough) {
+        return FilterRef(new DropShadowFilter610(
+            BlendPoint610(selfFilter->m_location, IntPoint{}, progress),
+            BlendInt610(selfFilter->m_stdDeviation, 0, progress),
+            BlendColor610(selfFilter->m_color, transparent, progress, function),
+            function));
+    }
+    return FilterRef(new DropShadowFilter610(
+        BlendPoint610(IntPoint{}, selfFilter->m_location, progress),
+        BlendInt610(0, selfFilter->m_stdDeviation, progress),
+        BlendColor610(transparent, selfFilter->m_color, progress, function),
+        function));
+}
+
+struct DropShadow610Slots {
+    static constexpr const char* CloneName = "WebCore::FilterOperation::clone() const";
+    static constexpr const char* IsEqualName = "WebCore::FilterOperation::operator== const";
+    static constexpr const char* BlendName = "WebCore::FilterOperation::blend";
+
+    static void APS5_VABI Destroy(DropShadowFilter610* self) { self->~DropShadowFilter610(); }
+    static void APS5_VABI DestroyAndFree(DropShadowFilter610* self) { delete self; }
+    static Filter** APS5_VABI Clone(Filter** result, const DropShadowFilter610* self) { return Return(result, self->Clone(CloneName), CloneName); }
+    static bool APS5_VABI IsEqual(const DropShadowFilter610* self, const Filter& other) { return self->IsEqual(other, IsEqualName); }
+    static Filter** APS5_VABI Blend(Filter** result, DropShadowFilter610* self, const Filter* from, double progress, bool blendToPassthrough) {
+        return Return(result, BlendDropShadow610(reinterpret_cast<WebCore::FilterOperation*>(self), reinterpret_cast<const WebCore::FilterOperation*>(from), progress, blendToPassthrough, BlendName), BlendName);
+    }
+    static bool APS5_VABI TransformColor(const DropShadowFilter610*, ColorValue&) { return false; }
+    static bool APS5_VABI InverseTransformColor(const DropShadowFilter610*, ColorValue&) { return false; }
+    static bool APS5_VABI AffectsOpacity(const DropShadowFilter610*) { return true; }
+    static bool APS5_VABI MovesPixels(const DropShadowFilter610*) { return true; }
+    static bool APS5_VABI ShouldBeRestrictedBySecurityOrigin(const DropShadowFilter610*) { return false; }
+};
+
+const void* DropShadow610Table() {
+    using S = DropShadow610Slots;
+    static const auto table = MakeOperationTable(&S::Destroy, &S::DestroyAndFree, &S::Clone, &S::IsEqual, &S::Blend,
+        &S::TransformColor, &S::InverseTransformColor, &S::AffectsOpacity, &S::MovesPixels, &S::ShouldBeRestrictedBySecurityOrigin);
+    return FirstSlot(table);
+}
 
 template<typename TFilter>
 std::size_t FilterSize() {
@@ -672,6 +872,19 @@ bool APS5_VABI _ZNK7WebCore19BlurFilterOperationeqERKNS_15FilterOperationE(const
     return IsEqual(*LoadFilter<BlurFilter>(self, __func__), &other, __func__);
 }
 
+WebCore::FilterOperation** APS5_VABI _ZN7WebCore19BlurFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::FilterOperation** result, WebCore::FilterOperation* self, const WebCore::FilterOperation* from, double progress, bool blendToPassthrough) {
+    LoadedGuest<BlurFilter> selfFilter(self, __func__);
+    if (from) {
+        LoadedGuest<Filter> fromHeader(from, __func__);
+        if (!selfFilter->IsSameType(*fromHeader)) return Return(result, RetainGuestFilter(self, __func__), __func__);
+        if (!blendToPassthrough) {
+            LoadedGuest<BlurFilter> fromFilter(from, __func__);
+            return Return(result, selfFilter->BlendUnclamped(&*fromFilter, {progress}, false), __func__);
+        }
+    }
+    return Return(result, selfFilter->BlendUnclamped(nullptr, {progress}, blendToPassthrough), __func__);
+}
+
 WebCore::FilterOperation** APS5_VABI _ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation** result, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color) {
     NKWebKit::RequireWebKitAfter610(__func__);
     return Return(result, FilterRef(new DropShadowFilter(LoadGuest(&location, __func__), stdDeviation, *LoadedGuest<Color>(&color, __func__))), __func__);
@@ -711,6 +924,11 @@ WebCore::FilterOperation** APS5_VABI _ZNK7WebCore25DropShadowFilterOperation5clo
 bool APS5_VABI _ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other) {
     NKWebKit::RequireWebKitAfter610(__func__);
     return IsEqual(*LoadFilter<DropShadowFilter>(self, __func__), &other, __func__);
+}
+
+WebCore::FilterOperation** APS5_VABI _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::FilterOperation** result, WebCore::FilterOperation* self, const WebCore::FilterOperation* from, double progress, bool blendToPassthrough) {
+    NKWebKit::RequireWebKit610(__func__);
+    return Return(result, BlendDropShadow610(self, from, progress, blendToPassthrough, __func__), __func__);
 }
 
 WebCore::DefaultFilterOperation** APS5_VABI _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(WebCore::DefaultFilterOperation** result, std::uint32_t representedType) {

@@ -26,6 +26,7 @@ void APS5_VABI _ZN7WebCore19BlurFilterOperationD1Ev(WebCore::FilterOperation* se
 void APS5_VABI _ZN7WebCore19BlurFilterOperationD2Ev(WebCore::FilterOperation* self);
 WebCore::FilterOperation** APS5_VABI _ZNK7WebCore19BlurFilterOperation5cloneEv(WebCore::FilterOperation** result, const WebCore::FilterOperation* self);
 bool APS5_VABI _ZNK7WebCore19BlurFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other);
+WebCore::FilterOperation** APS5_VABI _ZN7WebCore19BlurFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::FilterOperation** result, WebCore::FilterOperation* self, const WebCore::FilterOperation* from, double progress, bool blendToPassthrough);
 WebCore::FilterOperation** APS5_VABI _ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation** result, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color);
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationC1ERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation* self, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color);
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationC2ERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation* self, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color);
@@ -34,5 +35,6 @@ void APS5_VABI _ZN7WebCore25DropShadowFilterOperationD1Ev(WebCore::FilterOperati
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationD2Ev(WebCore::FilterOperation* self);
 WebCore::FilterOperation** APS5_VABI _ZNK7WebCore25DropShadowFilterOperation5cloneEv(WebCore::FilterOperation** result, const WebCore::FilterOperation* self);
 bool APS5_VABI _ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other);
+WebCore::FilterOperation** APS5_VABI _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::FilterOperation** result, WebCore::FilterOperation* self, const WebCore::FilterOperation* from, double progress, bool blendToPassthrough);
 
 }
