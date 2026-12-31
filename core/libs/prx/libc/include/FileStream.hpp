@@ -815,6 +815,7 @@ public:
         }
         if (!::__fwriting(native)) return true;
         const bool switched = ::_IO_switch_to_get_mode(native) == 0;
+        ClearPositioned();
         SyncUnlockedStatus();
         return switched;
 #elif defined(__APPLE__)
@@ -858,9 +859,8 @@ public:
 #ifdef __GLIBC__
             auto* native = GetHandle();
             if (!::__fwriting(native)) {
-                const bool keepReadPosition = PositionedSinceReadUnlocked(native);
-                ClearPositioned();
-                if (!keepReadPosition) {
+                if (!PositionedSinceReadUnlocked(native)) {
+                    ClearPositioned();
                     if ((native->_flags & 0x100) != 0 || native->_IO_save_base != nullptr) {
                         ::_IO_free_backup_area(native);
                         ClearPushback();
@@ -869,6 +869,8 @@ public:
                 }
                 native->_flags &= ~_IO_EOF_SEEN;
                 RefreshUnlockedStatus();
+            } else {
+                ClearPositioned();
             }
 #endif
             return true;
