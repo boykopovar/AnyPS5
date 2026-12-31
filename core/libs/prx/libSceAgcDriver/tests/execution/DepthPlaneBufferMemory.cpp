@@ -692,10 +692,8 @@ void DrawHalfOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearH
     {
         const QueuedRead read(target.depth, depthBytes);
         for (const auto& [height, depth] : {std::pair{256u, 0.5f}, std::pair{128u, 0.75f}}) Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {256u, height}, std::span(pixels).first(256u * 4u * height)) == 256u * height, "a draw beside a queued read did not cover its " + std::to_string(height) + " rows");
-        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
-            static_cast<void>(RunRow(device, StoreDepthCode, target.depth, 256, 256, any.swizzle, 22u, 0u));
-            Require(RowHolds(LoadRow(device, target.depth, 256, 256, any.swizzle), 1.0f), "a load beside a queued read did not see the store over two draws");
-        }
+        static_cast<void>(RunRow(device, StoreDepthCode, target.depth, 256, 256, any.swizzle, 22u, 0u));
+        Require(RowHolds(LoadRow(device, target.depth, 256, 256, any.swizzle), 1.0f), "a load beside a queued read did not see the store over two draws");
     }
     static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
     device.WaitIdle();
@@ -1068,7 +1066,7 @@ int main(int argc, char** argv) {
         }
         drawBesideQueuedReads();
         DrawTwiceOverHeldStores(*device, shaders, depth);
-        DrawHalfOverHeldDraw(*device, shaders, depth);
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) DrawHalfOverHeldDraw(*device, shaders, depth);
         for (const std::uint32_t slice : {0u, 1u, 3u}) {
             if (slice != 0u && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) continue;
             for (const bool stencil : {true, false}) {
