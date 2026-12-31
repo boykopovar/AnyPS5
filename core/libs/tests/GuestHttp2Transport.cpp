@@ -3123,8 +3123,7 @@ void IgnoredSslOptions(int ssl) {
     Client client(ssl);
     Require(sceHttp2SslEnableOption(client.tmpl, 0x2182u) == 0, "accept unmodelled SSL options");
     client.Create(server.Url());
-    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "handshake with unmodelled SSL options");
-    Response(client, 200);
+    Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "unmodelled SSL options throw at the TLS connection");
     server.Join();
 }
 

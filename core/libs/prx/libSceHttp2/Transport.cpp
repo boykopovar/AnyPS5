@@ -793,10 +793,11 @@ struct Request::State {
         }
         if (result < 0) return result;
         if (!url.secure) return 0;
+        Require((settings.verifyFlags & ~0x3du) == 0, "sceHttp2: SSL verification options outside 0x3d are not modelled");
         ssl = sceSslCreateConnection(sslContext, socket, url.host.c_str());
         Require(ssl > 0, "sceHttp2: SSL context or connection unavailable");
         Require(SslTrustSystemRoots_nid_no_patch(ssl) == 0, "sceHttp2: system CA list unavailable");
-        Require(sceSslDisableVerifyOption(ssl, 0x3d) == 0 && sceSslEnableVerifyOption(ssl, settings.verifyFlags & 0x3du) == 0,
+        Require(sceSslDisableVerifyOption(ssl, 0x3d) == 0 && sceSslEnableVerifyOption(ssl, settings.verifyFlags) == 0,
             "sceHttp2: SSL verification options rejected");
         Require(sceSslSetAlpn(ssl, version == 3 ? "h2,http/1.1" : "http/1.1") == 0, "sceHttp2: ALPN setup failed");
         if (settings.sslCallback) Require(sceSslSetVerifyCallback(ssl, Verify_nid_no_patch, this) == 0, "sceHttp2: SSL callback setup failed");

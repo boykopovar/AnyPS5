@@ -431,7 +431,7 @@ int main(int argc, char** argv) {
             Require(sceHttp2SslDisableOption(id, flags) == 0);
         }
         Require(sceHttp2SslEnableOption(id, 0x21bfu) == 0);
-        Require(sceHttp2SslDisableOption(id, 0x20bfu) == 0);
+        Require(sceHttp2SslDisableOption(id, 0x20bfu) == static_cast<int>(0x817B5224u));
     }
     Require(sceHttp2SslEnableOption(context, 0x3d) == 0);
     Require(sceHttp2SslDisableOption(context, 0x20) == 0);
