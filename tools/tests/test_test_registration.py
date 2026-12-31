@@ -753,6 +753,45 @@ class ScriptRegistrationTests(unittest.TestCase):
                 self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow,
                                             "tools/test_a.py": "", "tools/test_b.py": ""}), [])
 
+    def test_workflow_execution_wrappers_register_only_their_command(self):
+        script = "tools/tests/test_a.py"
+        for prefix in ("env -u PYTHONPATH", "env --unset=PYTHONPATH -i MODE=ci",
+                       "/usr/bin/env --unset PYTHONPATH --", "timeout 60",
+                       "timeout -k 5 -s TERM 60", "/usr/bin/timeout --signal=TERM --kill-after=5 1m",
+                       "timeout 60 env -u PYTHONPATH", "time -p"):
+            with self.subTest(prefix=prefix):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {prefix} python3 {script}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+        for prefix in ("echo", "env -u PYTHONPATH echo", "timeout 60 echo", "env --unknown"):
+            with self.subTest(prefix=prefix):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {prefix} python3 {script}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
+
+    def test_workflow_else_branch_registers_a_python_command(self):
+        script = "tools/tests/test_a.py"
+        workflow = f"jobs:\n  t:\n    steps:\n      - run: if false; then :; else python3 {script}; fi\n"
+        self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+
+    def test_workflow_pytest_node_ids_register_their_script(self):
+        script = "tools/tests/test_a.py"
+        for selector in ("ATests", "ATests::test_a"):
+            with self.subTest(selector=selector):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest ./{script}::{selector}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+
+    def test_workflow_runner_flags_and_option_operands_are_separate(self):
+        script = "tools/tests/test_a.py"
+        operand = "tools/tests/test_operand.py"
+        for runner, options in (("unittest", "-f -b --durations 5"),
+                                ("unittest", "-vf"), ("pytest", "-xsv"),
+                                ("pytest", "-x -s"), ("pytest", f"--ignore {operand}"),
+                                ("pytest", f"--ignore={operand}"), ("pytest", f"-c {operand}")):
+            for arguments in (f"{options} {script}", f"{script} {options}"):
+                with self.subTest(runner=runner, arguments=arguments):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m {runner} {arguments}\n"
+                    self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow,
+                                                script: "", operand: ""}), [operand])
+
     def test_workflow_script_inside_a_longer_name_does_not_run(self):
         self.assertEqual(self.unrun({
             ".github/workflows/build.yml": "jobs:\n  t:\n    steps:\n      - run: python3 tools/check_test_registration.py build\n"
@@ -1304,6 +1343,55 @@ class ScriptClassSelectionTests(unittest.TestCase):
         self.assertEqual(self.unselected({
             ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: python3 \"./tools/tests/test_a.py\" ATests && echo BTests\n",
             "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["BTests"]})
+
+    def test_workflow_redirections_preserve_class_selectors(self):
+        script = "tools/tests/test_a.py"
+        for arguments, missing in (("2>&1 ATests", ["BTests"]), ("ATests 2>&1 BTests", []),
+                                   ("&> BTests ATests", ["BTests"]), ("> BTests ATests", ["BTests"]),
+                                   ("ATests 2>>BTests", ["BTests"]), ("< BTests ATests", ["BTests"])):
+            with self.subTest(arguments=arguments):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 {script} {arguments}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: missing} if missing else {})
+
+    def test_workflow_wrappers_and_else_keep_class_selection(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"env -u PYTHONPATH python3 {script} ATests", f"timeout 60 python3 {script} ATests",
+                        f"if false; then :; else python3 {script} ATests; fi"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {command}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: ["BTests"]})
+
+    def test_workflow_pytest_node_ids_keep_class_and_method_selection(self):
+        script = "tools/tests/test_a.py"
+        cases = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
+        for arguments, missing in ((f"{script}::ATests", ["BTests"]),
+                                   (f"{script}::ATests::test_a", ["ATests", "BTests"]),
+                                   (f"{script}::ATests {script}::BTests", []),
+                                   (f"{script}::ATests::test_a {script}::ATests::test_another {script}::BTests", [])):
+            with self.subTest(arguments=arguments):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {arguments}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
+                                 {script: missing} if missing else {})
+
+    def test_workflow_unittest_filters_do_not_select_the_whole_script(self):
+        script = "tools/tests/test_a.py"
+        for options, missing in (("-k ATests", ["BTests"]), ("-kATests", ["BTests"]),
+                                 ("-k '*ATests*'", ["BTests"]), ("-k ATests.test_a", ["BTests"]),
+                                 ("-k missing", ["ATests", "BTests"]), ("-k ATests -k BTests", [])):
+            for arguments in (f"{script} {options}", f"{options} {script}"):
+                with self.subTest(arguments=arguments):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m unittest {arguments}\n"
+                    self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                     {script: missing} if missing else {})
+
+    def test_workflow_unittest_method_filter_does_not_select_the_whole_class(self):
+        script = "tools/tests/test_a.py"
+        cases = self.CASES.replace("    def test_a(self):", "    def test_other(self):\n        pass\n    def test_a(self):")
+        workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m unittest {script} -k ATests.test_a\n"
+        self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
+                         {script: ["ATests", "BTests"]})
 
     def test_workflow_mentions_do_not_mask_unselected_classes(self):
         script = "tools/tests/test_a.py"

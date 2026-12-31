@@ -2,6 +2,7 @@ from collections import defaultdict
 import argparse
 import ast
 import errno
+import fnmatch
 import io
 import itertools
 import json
@@ -30,7 +31,11 @@ _YAML_SEQUENCE = re.compile(r"-\s+")
 _YAML_KEY = re.compile(r"(['\"]?)([A-Za-z_][\w.-]*)\1\s*:(?:\s+(.*)|$)")
 _YAML_INDENT = re.compile(r"[1-9]")
 _HASH_COMMENT = re.compile(r"\s#")
-_SHELL_BOUNDARY = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?P<separator>[;&|()]+)|(?P<comment>(?<!\S)#)''')
+_SHELL_WORD = r'''(?:\\.|"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()<>"'\\])+'''
+_SHELL_BOUNDARY = re.compile(
+    r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|'''
+    rf"(?P<redirection>(?:(?:(?<![\w./-])\d+)?(?:>>?|<)[&|]?|&>>?)\s*{_SHELL_WORD})"
+    r"|(?P<separator>[;&|()]+)|(?P<comment>(?<!\S)#)")
 _TEST_SCRIPT_NAME = re.compile(r"^test_\w+\.py$")
 
 KNOWN_UNRUN = set()
@@ -624,14 +629,19 @@ def _join_run_continuations(run_lines):
 
 def workflow_commands(line):
     start = 0
+    parts = []
     for match in _SHELL_BOUNDARY.finditer(line):
         if match.lastgroup is None:
             continue
-        yield line[start:match.start()]
+        parts.append(line[start:match.start()])
+        start = match.end()
+        if match.lastgroup == "redirection":
+            continue
+        yield " ".join(parts)
+        parts.clear()
         if match.lastgroup == "comment":
             return
-        start = match.end()
-    yield line[start:]
+    yield " ".join([*parts, line[start:]])
 
 
 def workflow_script_invocations(line):
@@ -642,20 +652,76 @@ def workflow_script_invocations(line):
             arguments = iter(shlex.split(command))
         except ValueError:
             continue
-        executable = next((arg for arg in arguments if not _ENV_ASSIGN.match(arg)
-                           and arg not in {"env", "/usr/bin/env", "exec", "time", "if", "then", "do", "!"}), "")
+        executable = next(arguments, "")
+        while executable:
+            wrapper = _PATH_SPLIT.split(executable)[-1]
+            if _ENV_ASSIGN.match(executable) or executable in {"exec", "if", "then", "else", "do", "!"}:
+                executable = next(arguments, "")
+            elif wrapper in {"env", "time", "timeout"}:
+                option = next(arguments, "")
+                while option.startswith("-"):
+                    flag, equals, _ = option.partition("=")
+                    if option == "--":
+                        option = next(arguments, "")
+                        break
+                    if wrapper == "env" and flag in {"-u", "--unset", "-C", "--chdir"}:
+                        if not equals:
+                            next(arguments, None)
+                    elif wrapper == "timeout" and flag in {"-k", "--kill-after", "-s", "--signal"}:
+                        if not equals:
+                            next(arguments, None)
+                    elif not (wrapper == "env" and option in {"-i", "--ignore-environment"}
+                              or wrapper == "time" and option == "-p"
+                              or wrapper == "timeout" and option in {"--foreground", "--preserve-status", "-v", "--verbose"}):
+                        option = ""
+                        break
+                    option = next(arguments, "")
+                executable = next(arguments, "") if wrapper == "timeout" and option else option
+            else:
+                break
         if not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", _PATH_SPLIT.split(executable)[-1]):
             continue
         for argument in arguments:
             if argument in {"-X", "-W", "--check-hash-based-pycs"}:
                 next(arguments, None)
                 continue
-            if argument == "-m" and next(arguments, None) in {"unittest", "pytest"}:
-                for path in arguments:
-                    if SCRIPT.fullmatch(path):
-                        yield [path.removeprefix("./")]
-                    elif path not in {"-q", "-v", "-vv", "--quiet", "--verbose", "--"}:
+            if argument == "-m":
+                runner = next(arguments, None)
+                if runner not in {"unittest", "pytest"}:
+                    break
+                flags = ({"-f", "--failfast", "-c", "--catch", "-b", "--buffer", "--locals"} if runner == "unittest"
+                         else {"-x", "--exitfirst", "-s", "--disable-warnings"})
+                operands = ({"--durations"} if runner == "unittest"
+                            else {"--ignore", "--ignore-glob", "-c", "--rootdir", "--maxfail", "--tb", "--capture",
+                                  "--color", "-o", "--override-ini"})
+                paths = []
+                filters = []
+                positional = False
+                for token in arguments:
+                    option, equals, value = token.partition("=")
+                    if not positional and token == "--":
+                        positional = True
+                        continue
+                    if not positional and runner == "unittest" and token.startswith("-k"):
+                        value = token[2:] or next(arguments, "")
+                        if not value:
+                            break
+                        filters.extend(["-k", value])
+                        continue
+                    if not positional and (token in flags | {"--quiet", "--verbose"}
+                                           or re.fullmatch(r"-[qvfcb]+" if runner == "unittest" else r"-[qvxs]+", token)):
+                        continue
+                    if not positional and option in operands:
+                        if not equals and next(arguments, None) is None:
+                            break
+                        continue
+                    path, *selectors = token.split("::") if runner == "pytest" else [token]
+                    if not SCRIPT.fullmatch(path):
                         break
+                    paths.append([path.removeprefix("./"), *([".".join(selectors)] if selectors else [])])
+                else:
+                    for path in paths:
+                        yield [*path, *filters]
                 break
             if re.fullmatch(r"-[bBdEiIOPqRsSuvx]+|-[WX].+|--", argument):
                 continue
@@ -874,17 +940,34 @@ def _unselected_classes_from(root, files, invocations):
         candidates = by_base.get(base)
         if not candidates:
             continue
-        runs = [names for path, found in candidates if name == path or name.endswith("/" + path) for names in found]
+        runs = [(path, names) for path, found in candidates if name == path or name.endswith("/" + path) for names in found]
         if not runs:
-            continue
-        if any(not any(argument.partition(".")[0].isidentifier() for argument in names) for names in runs):
             continue
         classes = unittest_classes(source_path(root_path, name))
         selected = set()
-        for names in runs:
-            if not any(argument.partition(".")[0] in classes for argument in names):
+        for path, names in runs:
+            arguments = iter(names)
+            selectors = []
+            filters = []
+            for argument in arguments:
+                if argument == "-k":
+                    pattern = next(arguments, "")
+                    filters.append(pattern if "*" in pattern else f"*{pattern}*")
+                else:
+                    selectors.append(argument)
+            scoped = any(argument.partition(".")[0] in classes for argument in selectors)
+            if filters:
+                module = path.removesuffix(".py").replace("/", ".")
+                for cls, methods in classes.items():
+                    for method in methods or ():
+                        selector = f"{cls}.{method}"
+                        if (not scoped or cls in selectors or selector in selectors) and any(
+                                fnmatch.fnmatchcase(f"{module}.{selector}", pattern) for pattern in filters):
+                            selected.add(selector)
+            elif not scoped:
                 selected.update(classes)
-            selected.update(names)
+            else:
+                selected.update(selectors)
         if missing := [cls for cls, methods in classes.items() if cls not in selected
                        and not (methods and all(f"{cls}.{method}" in selected for method in methods))]:
             unselected[name] = missing
