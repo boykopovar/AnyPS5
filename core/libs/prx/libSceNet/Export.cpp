@@ -3211,6 +3211,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             return fail(native_error());
     } else if (optname == NET_SO_SCE_CONNECTTIMEO) {
         if (value < 0) return fail(NET_EINVAL);
+        value = value > 2147483647 - 999 ? 2147483647 : (value + 999) / 1000 * 1000;
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
