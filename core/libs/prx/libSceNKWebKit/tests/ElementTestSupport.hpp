@@ -72,14 +72,15 @@ inline Ref<Element> CreateSvg(Document& document, std::string_view name) {
     return Dom::CreateElement(document, Markup::Name(String(), WtfAbi::AtomFrom(name), Markup::NamespaceURI(Markup::Namespace::SVG)));
 }
 
-inline void SetAttribute(Element& element, NodeName name, const String& value) {
+inline void SetFirstAttribute(Element& element, NodeName name, const String& value) {
+    Require(Dom::AttributesOf(element).empty());
     const Dom::NewAttribute attributes[] = {{Markup::NameForNode(name), value.impl ? WtfAbi::AtomFrom(Dom::UnitsOf(value.impl)) : String()}};
     Dom::ParserSetAttributes(element, attributes);
 }
 
 inline Ref<Element> CreateWith(Document& document, ElementName name, NodeName attribute, const String& value) {
     const auto element = Create(document, name);
-    SetAttribute(*element, attribute, value);
+    SetFirstAttribute(*element, attribute, value);
     return element;
 }
 

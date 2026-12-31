@@ -46,6 +46,7 @@ function(ensure_agc_glslang)
     set(ENABLE_GLSLANG_BINARIES ON)
     set(ENABLE_SPIRV ON)
     set(ENABLE_SPVREMAPPER OFF)
+    set(ENABLE_HLSL OFF)
     set(ENABLE_OPT OFF)
 
     add_subdirectory(
@@ -1512,6 +1513,7 @@ if(BUILD_TESTING)
     set_property(TEST agc_driver_fill_completion_labels_inline APPEND PROPERTY ENVIRONMENT "APS5_LABEL_RUNS_INLINE=1")
     set_property(TEST agc_driver_fill_completion_labels_chain APPEND PROPERTY ENVIRONMENT "APS5_FILL_CHAIN=1")
     set_property(TEST agc_driver_fill_completion_labels_late APPEND PROPERTY ENVIRONMENT "APS5_LABEL_TRUST_LATE=1")
+    set_tests_properties(agc_driver_cpu_label_publish PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_driver_fill_completion_labels_cpu_overlap agc_driver_fill_completion_labels_cpu_disjoint agc_driver_fill_completion_labels_submitted agc_driver_fill_completion_labels_inline agc_driver_fill_completion_labels_chain agc_driver_fill_completion_labels_late PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

@@ -555,9 +555,17 @@ bool DecodeDerTlv(std::span<const unsigned char>& input, unsigned char expectedT
     return true;
 }
 
-bool DecodeDerInteger(std::span<const unsigned char>& input, std::vector<unsigned char>& bytes, bool& negative) {
+bool DecodeDerInteger(std::span<const unsigned char>& input, std::vector<unsigned char>& bytes, bool& negative,
+    bool signedContent) {
     std::span<const unsigned char> content;
-    if (!DecodeDerTlv(input, 0x02, content) || content.empty()) return false;
+    if (!DecodeDerTlv(input, 0x02, content)) return false;
+    if (!signedContent) {
+        const auto first = std::find_if(content.begin(), content.end(), [](unsigned char byte) { return byte != 0; });
+        bytes.assign(first, content.end());
+        negative = false;
+        return true;
+    }
+    if (content.empty()) return false;
     if (content.size() > 1) {
         if (content[0] == 0x00 && (content[1] & 0x80) == 0) return false;
         if (content[0] == 0xff && (content[1] & 0x80) != 0) return false;
@@ -584,11 +592,11 @@ bool DecodeDerInteger(std::span<const unsigned char>& input, std::vector<unsigne
 }
 
 bool DecodeDerTwoIntegers(std::span<const unsigned char> der, std::vector<unsigned char>& first, bool& firstNeg,
-    std::vector<unsigned char>& second, bool& secondNeg) {
+    std::vector<unsigned char>& second, bool& secondNeg, bool signedContent) {
     std::span<const unsigned char> seq;
     if (!DecodeDerTlv(der, 0x30, seq) || !der.empty()) return false;
-    if (!DecodeDerInteger(seq, first, firstNeg)) return false;
-    if (!DecodeDerInteger(seq, second, secondNeg)) return false;
+    if (!DecodeDerInteger(seq, first, firstNeg, signedContent)) return false;
+    if (!DecodeDerInteger(seq, second, secondNeg, signedContent)) return false;
     return seq.empty();
 }
 
@@ -608,7 +616,7 @@ bool PrintSignatureDump(LibreSsl::Bio* bio, const Asn1String* guestSignature) {
     return WriteBytes(bio, "\n");
 }
 
-bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestSig) {
+bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestSig, bool libressl4) {
     if (!guestAlg) throw std::invalid_argument("X509_print_ex: null signature algorithm");
     const X509Algor algor = CopyIn(static_cast<const X509Algor*>(guestAlg), __func__);
     if (!WriteBytes(bio, "    Signature Algorithm: ")) return false;
@@ -633,7 +641,7 @@ bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestS
         std::vector<unsigned char> sBytes;
         bool rNeg = false;
         bool sNeg = false;
-        if (DecodeDerTwoIntegers(der, rBytes, rNeg, sBytes, sNeg)) {
+        if (DecodeDerTwoIntegers(der, rBytes, rNeg, sBytes, sNeg, libressl4)) {
             if (!WriteBytes(bio, "\n")) return false;
             if (!WriteAsn1Bn(bio, "r:   ", rBytes, rNeg, 9)) return false;
             return WriteAsn1Bn(bio, "s:   ", sBytes, sNeg, 9);
@@ -757,7 +765,7 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey, bool libressl4) {
         std::vector<unsigned char> eBytes;
         bool nNeg = false;
         bool eNeg = false;
-        if (!DecodeDerTwoIntegers(rawKey, nBytes, nNeg, eBytes, eNeg))
+        if (!DecodeDerTwoIntegers(rawKey, nBytes, nNeg, eBytes, eNeg, libressl4))
             return WriteBytes(bio, "            Unable to load Public Key\n");
         const int modBits = BitLengthOfBigEndian(nBytes);
         if (!WriteIndent(bio, 16)) return false;
@@ -898,7 +906,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!PrintSerial(bio, info.serialNumber, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSigName)) {
-        if (!PrintSignature(bio, cert.signatureAlgorithm, nullptr)) return 0;
+        if (!PrintSignature(bio, cert.signatureAlgorithm, nullptr, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoIssuer)) {
         if (!PrintNameSection(bio, info.issuer, "        Issuer:", mlch, nameIndent, nameFlags)) return 0;
@@ -916,7 +924,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!PrintExtensions(bio, info.extensions, certFlags, writeObject, libressl4)) return 0;
     }
     if (!(certFlags & X509FlagNoSigDump)) {
-        if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature)) return 0;
+        if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature, libressl4)) return 0;
     }
     static_cast<void>(X509FlagNoAux);
     return 1;

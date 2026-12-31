@@ -4052,6 +4052,12 @@ bool ResourceMaterializer::IgnoresImageAtomics(const ImageResource& image, const
     return (words[0] | words[1] | (words[2] & 0x7fffffffu) | words[3]) != 0u;
 }
 
+bool ResourceMaterializer::IgnoresImageReads(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (image.resourceClass != ImageResourceClass::Sampled || image.table != NoTable || GcnGuestShaders() || static_cast<std::uint32_t>(rawImageType(descriptor)) != 0u) return false;
+    const auto& words = descriptor.dwords;
+    return (words[0] | words[1] | (words[2] & 0x7fffffffu) | words[3]) != 0u;
+}
+
 const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource& image) {
     if (image.table != NoTable) return "samples an image selected at run time";
     if (image.constantSwizzle) return nullptr;

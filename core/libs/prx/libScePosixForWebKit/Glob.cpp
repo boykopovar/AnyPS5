@@ -24,11 +24,12 @@ constexpr int GlobNocheck = 0x0010;
 constexpr int GlobNosort = 0x0020;
 constexpr int GlobNomagic = 0x0200;
 constexpr int GlobMagchar = 0x0100;
+constexpr int GlobQuote = 0x0400;
 constexpr int GlobNoescape = 0x2000;
 constexpr int GlobNospace = -1;
 constexpr int GlobAborted = -2;
 constexpr int GlobNomatch = -3;
-constexpr int GlobSupported = GlobAppend | GlobDooffs | GlobErr | GlobMark | GlobNocheck | GlobNosort | GlobNomagic | GlobNoescape;
+constexpr int GlobSupported = GlobAppend | GlobDooffs | GlobErr | GlobMark | GlobNocheck | GlobNosort | GlobNomagic | GlobQuote | GlobNoescape;
 
 constexpr int FnmNoescapeFlag = 0x01;
 constexpr int GuestEnoent = 2;
