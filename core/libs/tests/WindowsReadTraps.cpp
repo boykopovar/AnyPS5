@@ -582,9 +582,90 @@ void CheckSharedBypassCollect() {
     CloseHandle(section);
 }
 
+void CheckSharedUnmapLock() {
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveHeld), "cannot set the read trap resolver");
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(2 * Block), nullptr);
+    Require(section != nullptr, "cannot create shared section");
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    Require(base != nullptr, "cannot reserve guest memory");
+    GuestArena::GuestArenaMap_nid_postfix(base, 2 * Block, section, 0, PAGE_READWRITE);
+    std::memset(base, 0x11, 2 * Block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(base, 2 * Block, true, true, false);
+    }
+    Require(GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(base), Page), "cannot trap first subpage of nonresident shared mapping");
+    std::atomic<bool> held{false};
+    std::atomic<bool> mutating{false};
+    std::atomic<bool> leased{false};
+    std::atomic<bool> finished{false};
+    std::thread device([&] {
+        AcquireSRWLockExclusive(&holderLock);
+        held.store(true, std::memory_order_release);
+        while (!mutating.load(std::memory_order_acquire)) std::this_thread::yield();
+        static_cast<void>(GuestAllocations::GuestAllocationsAcquire_nid_postfix());
+        leased.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&holderLock);
+    });
+    std::thread watchdog([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!finished.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "a partial unmap of a nonresident shared view waited for the resolver's lock inside the allocations lock\n");
+                std::fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), 1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    {
+        GuestAllocations::Mutation mutation;
+        mutating.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        mutation.Unmap(base + Block, Block, [&](const void* piece, std::size_t bytes, const void*, bool) {
+            GuestArena::GuestArenaReset_nid_postfix(const_cast<void*>(piece), bytes);
+        });
+    }
+    finished.store(true, std::memory_order_release);
+    device.join();
+    watchdog.join();
+    Require(leased.load() && resolved.load() == 1, "partial unmap did not resolve the outside trap before acquiring the lock");
+    Require(base[0] == Stored, "partial unmap did not leave the resolved bytes in the surviving subpage");
+    GuestArena::GuestArenaReset_nid_postfix(base, Block);
+    GuestArena::GuestArenaRelease_nid_postfix(base, 2 * Block);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
+}
+
+void CheckSharedAliasImport() {
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(2 * Block), nullptr);
+    Require(section != nullptr, "cannot create shared section");
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    Require(base != nullptr, "cannot reserve guest memory");
+    GuestArena::GuestArenaMap_nid_postfix(base, 2 * Block, section, 0, PAGE_READWRITE);
+    std::memset(base, 0x11, 2 * Block);
+    const auto addr = reinterpret_cast<std::uintptr_t>(base);
+    Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap first subpage of nonresident shared mapping");
+    bool boundsRefused = false;
+    void* alias = GuestArena::GuestArenaMapAliasForImport_nid_no_patch(addr + Block, Block, &boundsRefused);
+    Require(alias != nullptr && !boundsRefused, "cannot map alias for the second window of the shared view");
+    Require(resolved.load() == 0, "aliasing the second window resolved the trap on the first page");
+    Require(Protection(base) == PAGE_NOACCESS, "aliasing the second window dropped the trap on the first page");
+    GuestArena::GuestArenaUnmapAlias_nid_postfix(alias);
+    std::uint8_t seen = 0;
+    std::thread reader([&] { seen = static_cast<volatile std::uint8_t*>(base)[0]; });
+    reader.join();
+    Require(seen == Stored && resolved.load() == 1, "the first page trap did not resolve after the second window alias");
+    GuestArena::GuestArenaReset_nid_postfix(base, 2 * Block);
+    GuestArena::GuestArenaRelease_nid_postfix(base, 2 * Block);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
+}
+
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, multigranule, sharedpartialreset, sharedalias or sharedbypasscollect");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, multigranule, sharedpartialreset, sharedalias, sharedbypasscollect, sharedunmaplock or sharedaliasimport");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
@@ -592,6 +673,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "unmaplock") {
             CheckUnmapLock();
+            return 0;
+        }
+        if (mode == "sharedunmaplock") {
+            CheckSharedUnmapLock();
             return 0;
         }
         if (mode == "threads") {
@@ -625,6 +710,7 @@ int main(int argc, char** argv) {
         else if (mode == "sharedpartialreset") CheckSharedPartialReset();
         else if (mode == "sharedalias") CheckSharedAlias();
         else if (mode == "sharedbypasscollect") CheckSharedBypassCollect();
+        else if (mode == "sharedaliasimport") CheckSharedAliasImport();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {

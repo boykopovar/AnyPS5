@@ -592,7 +592,7 @@ public:
             const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
             if (opened == 0) continue;
             const auto protectMask = static_cast<std::uint8_t>(opened & ~view.readTrapped);
-            if (protectMask != 0) protectSubpages(it->first, protectMask, view.protection, "open shared memory to a host write", view.viewBytes);
+            if (protectMask != 0) protectSubpages(it->first, protectMask, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
             view.armed &= static_cast<std::uint8_t>(~opened);
         }
         const auto access = ownedHostAccess.emplace(address, end);

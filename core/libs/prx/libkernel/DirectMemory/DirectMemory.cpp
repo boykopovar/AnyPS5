@@ -1183,7 +1183,7 @@ void AddResidentSpan(GuestAllocations::Spans& spans, std::uintptr_t address, std
 #ifdef _WIN32
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;
-    if (GuestArena::GuestArenaResidentSpan_nid_postfix(address, len, &start, &end)) spans.emplace_back(start, end - start);
+    if (GuestArena::GuestArenaTrapFenceSpan_nid_no_patch(address, len, &start, &end)) spans.emplace_back(start, end - start);
 #else
     static_cast<void>(spans);
     static_cast<void>(address);
@@ -1212,7 +1212,10 @@ GuestAllocations::Spans PhysicalViews(std::uint64_t phys, std::size_t len) {
 
 void AddAliasSpans(GuestAllocations::Spans& spans, std::uint64_t phys, std::size_t len) {
 #ifdef _WIN32
-    for (const auto& [address, bytes] : PhysicalViews(phys, len)) AddResidentSpan(spans, address, bytes);
+    for (const auto& [address, bytes] : PhysicalViews(phys, len)) {
+        spans.emplace_back(address, bytes);
+        AddResidentSpan(spans, address, bytes);
+    }
 #else
     static_cast<void>(spans);
     static_cast<void>(phys);

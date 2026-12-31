@@ -115,6 +115,7 @@ void GuestArenaKeepTracking_nid_no_patch(std::uintptr_t address, std::size_t byt
 bool GuestArenaMappedOnce_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaUnmapAlias_nid_postfix(void* alias);
 bool GuestArenaResidentSpan_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end);
+bool GuestArenaTrapFenceSpan_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end);
 void GuestArenaCompareWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaSetArmResident_nid_no_patch(bool on);
 void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes);
