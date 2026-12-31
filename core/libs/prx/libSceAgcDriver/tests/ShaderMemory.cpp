@@ -10143,6 +10143,43 @@ void verifyBindlessSharedPageAccess() {
     require(sampler.codes.size() == shared.samplers.size() && allUnmapped(sampler), "bindless shared page access: a sampler table outside the covered subrange reused the image table's page access");
 }
 
+void verifyBindlessUseSharing() {
+    using namespace ShaderRecompiler;
+    using Uses = BindlessImageAbi::TableUses;
+    const Uses first({{1u, 2u, {3u, 4u, 5u, 6u}}, {7u, 0u, {}}});
+    const Uses same({{1u, 2u, {3u, 4u, 5u, 6u}}, {7u, 0u, {}}});
+    const Uses other({{1u, 2u, {3u, 4u, 5u, 9u}}, {7u, 0u, {}}});
+    require(same.data() == first.data(), "bindless uses: equal lists were stored twice");
+    require(other.data() != first.data() && other != first, "bindless uses: different lists were shared");
+    ShaderInfo info;
+    ResourceSnapshot snapshot;
+    snapshot.tables.tables.resize(2u);
+    for (std::uint32_t table = 0; table < 2u; ++table) {
+        auto& image = info.images.emplace_back();
+        image.table = table;
+        image.resourceClass = ImageResourceClass::Sampled;
+        image.tableOperation = TableOperation::Supported;
+        image.read = true;
+        image.dimension = RdnaImageDimension::Dim2D;
+        image.numericClass = IrTextureNumericClass::Uint;
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        info.sampledPairs.push_back({table, table});
+        snapshot.samplers.push_back({{table, 2u, 3u, 4u}, 4u, 0xfu});
+        auto& column = snapshot.tables.tables[table];
+        column.base = 0x100000u;
+        column.dwords = 8u;
+        column.stride = 32u;
+        column.size = 128u;
+        column.words = SharedValues<DescriptorValue>({DescriptorValue{{}, 8u, 0xffu}});
+        column.codes = SharedValues<std::uint32_t>({0u, ImageTableAbi::PoisonFlag, 0u, ImageTableAbi::PoisonFlag});
+    }
+    info.samplers.resize(2u);
+    const auto tables = ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot);
+    require(tables.size() == 2u && tables[0].uses.size() == 2u && tables[0].uses.data() == tables[1].uses.data(), "bindless uses: overlapping tables did not share their combined list");
+    const auto repeated = ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot);
+    require(repeated == tables && repeated[0].uses.data() == tables[0].uses.data(), "bindless uses: a repeated request stored its lists again");
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -19377,6 +19414,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessSharedPageAccess();
+            verifyBindlessUseSharing();
             verifyBindlessHeapLowering();
             verifyBindlessGcnHeapLowering();
             verifyMeshRuntimeImageAddress();
@@ -19539,6 +19577,7 @@ int main(int argc, char** argv) {
         verifyPointerHopRuntimeHeap();
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
+        verifyBindlessUseSharing();
         verifyBindlessHeapLowering();
         verifyBindlessGcnHeapLowering();
         verifyMeshRuntimeImageAddress();
