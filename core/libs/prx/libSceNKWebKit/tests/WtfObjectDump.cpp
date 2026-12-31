@@ -13,6 +13,7 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -182,6 +183,65 @@ void TestFixedWidth() {
     Require(empty.impl && !empty.impl->length, "numbers from 1e60 have no fixed form");
 }
 
+void TestNumberFormatting() {
+    constexpr unsigned keepTrailingZeros = 0U;
+    constexpr unsigned truncateTrailingZeros = 1U;
+    const double dInf = std::numeric_limits<double>::infinity();
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+
+    Require(Text(_ZN3WTF6String6numberEd(0.0)) == "0", "double zero");
+    Require(Text(_ZN3WTF6String6numberEd(-0.0)) == "0", "double negative zero");
+    Require(Text(_ZN3WTF6String6numberEd(1.5)) == "1.5", "double fraction");
+    Require(Text(_ZN3WTF6String6numberEd(-42.25)) == "-42.25", "double negative");
+    Require(Text(_ZN3WTF6String6numberEd(1e-7)) == "1e-7", "double exponential low");
+    Require(Text(_ZN3WTF6String6numberEd(1e21)) == "1e+21", "double exponential high");
+    Require(Text(_ZN3WTF6String6numberEd(dInf)) == "Infinity", "double infinity");
+    Require(Text(_ZN3WTF6String6numberEd(-dInf)) == "-Infinity", "double negative infinity");
+    Require(Text(_ZN3WTF6String6numberEd(dNan)) == "NaN", "double nan");
+
+    Require(Text(_ZN3WTF6String6numberEf(0.0f)) == "0", "float zero");
+    Require(Text(_ZN3WTF6String6numberEf(-0.0f)) == "0", "float negative zero");
+    Require(Text(_ZN3WTF6String6numberEf(0.1f)) == "0.1", "float shortest representation");
+    Require(Text(_ZN3WTF6String6numberEf(-3.5f)) == "-3.5", "float negative");
+    Require(Text(_ZN3WTF6String6numberEf(fInf)) == "Infinity", "float infinity");
+    Require(Text(_ZN3WTF6String6numberEf(-fInf)) == "-Infinity", "float negative infinity");
+    Require(Text(_ZN3WTF6String6numberEf(fNan)) == "NaN", "float nan");
+
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(12.0, 4, keepTrailingZeros)) == "12.00", "double keep trailing zeros");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(12.0, 4, truncateTrailingZeros)) == "12", "double truncate trailing zeros");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(0.0, 3, keepTrailingZeros)) == "0.00", "double zero keep trailing zeros");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(-0.0, 3, truncateTrailingZeros)) == "0", "double negative zero truncate");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(1234.5, 2, truncateTrailingZeros)) == "1.2e+3", "double precision exponential");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(dInf, 4, keepTrailingZeros)) == "Infinity", "double precision infinity");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(dNan, 4, keepTrailingZeros)) == "NaN", "double precision nan");
+    const String zeroPrec = _ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(1.0, 0, keepTrailingZeros);
+    Require(zeroPrec.impl && !zeroPrec.impl->length, "precision 0 returns empty");
+    const String overPrec = _ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(1.0, 121, keepTrailingZeros);
+    Require(overPrec.impl && !overPrec.impl->length, "precision > 120 returns empty");
+
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE(12.0f, 4, keepTrailingZeros)) == "12.00", "float keep trailing zeros");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE(12.0f, 4, truncateTrailingZeros)) == "12", "float truncate trailing zeros");
+    Require(Text(_ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE(fNan, 3, truncateTrailingZeros)) == "NaN", "float precision nan");
+
+    bool rejectedDouble = false;
+    try {
+        static_cast<void>(_ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(1.0, 2, 2U));
+    } catch (const std::runtime_error&) {
+        rejectedDouble = true;
+    }
+    Require(rejectedDouble, "invalid double policy throws");
+
+    bool rejectedFloat = false;
+    try {
+        static_cast<void>(_ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE(1.0f, 2, 2U));
+    } catch (const std::runtime_error&) {
+        rejectedFloat = true;
+    }
+    Require(rejectedFloat, "invalid float policy throws");
+}
+
 }
 
 int main() {
@@ -193,6 +253,7 @@ int main() {
         TestMetaAllocatorHandleDump();
         TestMediaTime();
         TestFixedWidth();
+        TestNumberFormatting();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -56,7 +56,7 @@ void AllocateBufferUpConvert(StringBuilder& builder, unsigned requiredCapacity);
 std::string NumberToString(float number);
 std::string NumberToString(double number);
 std::string NumberToFixedWidthString(double number, unsigned decimalPlaces);
-std::string NumberToFixedPrecisionString(double number, unsigned significantFigures);
+std::string NumberToFixedPrecisionString(double number, unsigned significantFigures, bool truncateTrailingZeros = true);
 std::size_t StreamSize(const TextStream& stream);
 int& Indent(TextStream& stream);
 bool IsMultiLine(const TextStream& stream);
