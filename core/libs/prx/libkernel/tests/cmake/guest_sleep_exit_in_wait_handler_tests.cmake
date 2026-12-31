@@ -1,0 +1,8 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_sleep_exit_in_wait_handler_tests ${LIBS_INCLUDE_DIR}/tests/GuestSleepExitInWaitHandler.cpp)
+    target_include_directories(guest_sleep_exit_in_wait_handler_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_sleep_exit_in_wait_handler_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_sleep_exit_in_wait_handler_tests)
+    add_test(NAME guest_sleep_exit_in_wait_handler COMMAND guest_sleep_exit_in_wait_handler_tests)
+    set_tests_properties(guest_sleep_exit_in_wait_handler PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "APS5_COARSE_TIMED_WAITS=unset:;APS5_NO_SLEEP_WAKE=unset:")
+endif()

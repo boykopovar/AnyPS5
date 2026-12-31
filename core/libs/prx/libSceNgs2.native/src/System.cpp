@@ -180,14 +180,14 @@ Ngs2System* Ngs2FindSystem(Ngs2Handle handle) {
     return found == systems.end() || (*found)->destroying ? nullptr : *found;
 }
 
-std::vector<Ngs2Rack*>& Ngs2DetachedRacks() {
-    static auto* const racks = new std::vector<Ngs2Rack*>();
+std::vector<Ngs2DetachedRack>& Ngs2DetachedRacks() {
+    static auto* const racks = new std::vector<Ngs2DetachedRack>();
     return *racks;
 }
 
 Ngs2Rack* Ngs2FindRack(Ngs2Handle handle) {
-    for (auto* rack : Ngs2DetachedRacks())
-        if (!rack->destroying && reinterpret_cast<Ngs2Handle>(rack) == handle) return rack;
+    for (const auto& detached : Ngs2DetachedRacks())
+        if (reinterpret_cast<Ngs2Handle>(detached.rack) == handle) return detached.rack;
     for (auto* system : Systems()) {
         if (system->destroying) continue;
         for (auto* rack : system->racks) {
@@ -198,11 +198,9 @@ Ngs2Rack* Ngs2FindRack(Ngs2Handle handle) {
 }
 
 Ngs2Voice* Ngs2FindVoice(Ngs2Handle handle) {
-    for (auto* rack : Ngs2DetachedRacks()) {
-        if (rack->destroying) continue;
-        for (auto& voice : rack->voices)
+    for (const auto& detached : Ngs2DetachedRacks())
+        for (auto& voice : detached.voices)
             if (reinterpret_cast<Ngs2Handle>(&voice) == handle) return &voice;
-    }
     for (auto* system : Systems()) {
         if (system->destroying) continue;
         for (auto* rack : system->racks) {
@@ -232,6 +230,12 @@ void* Ngs2Place(const Ngs2ContextBufferInfo* bufferInfo, std::size_t size, std::
     if (reinterpret_cast<std::uintptr_t>(bufferInfo->host_buffer) % alignment != 0) {
         throw std::invalid_argument("NGS2: the context buffer is not aligned to " + std::to_string(alignment) + " bytes");
     }
+    const auto first = reinterpret_cast<std::uintptr_t>(bufferInfo->host_buffer);
+    const Ngs2Lock lock;
+    std::erase_if(Ngs2DetachedRacks(), [&](const Ngs2DetachedRack& detached) {
+        const auto rack = reinterpret_cast<std::uintptr_t>(detached.rack);
+        return rack < first + size && first < rack + sizeof(Ngs2Rack);
+    });
     return bufferInfo->host_buffer;
 }
 
@@ -466,7 +470,7 @@ int APS5_VABI sceNgs2SystemDestroy(uintptr_t system_handle, Ngs2ContextBufferInf
             }
         }
         rack->system = nullptr;
-        detached.push_back(rack);
+        detached.push_back({rack, rack->voices});
     }
     system->racks.clear();
     Ngs2NotifyWaiters();
