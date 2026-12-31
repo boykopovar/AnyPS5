@@ -185,6 +185,8 @@ void TestRedirectsToOneServer() {
     WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
     RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "0");
     RequireText(std::to_string(count("to/")), "6");
+    scene.RunUntil({"\nbroken"});
+    scene.Take();
     for (const auto& target : targets) server->Serve(target, {SheetOf("p{}")});
     requests.clear();
     RequirePart(scene.RunURL("moved.html"), "\nfinish");

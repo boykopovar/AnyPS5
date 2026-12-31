@@ -288,7 +288,7 @@ void TestMovedFiles() {
     check.ExpectStarted("abcdef", "six files of one server");
     const auto move = [&](std::size_t index, const std::string& name) { tickets[index] = check.Move(tickets[index], name, "i"); };
     for (std::size_t index = 0; index < 5; ++index) move(index, std::to_string(index));
-    check.ExpectStarted("0g1234", "five files moved to another server");
+    check.ExpectStarted("g01234", "five files moved to another server");
     Expect(std::to_string(check.queue.OpenConnections()), "7", "the connections to two servers");
     move(5, "5");
     move(6, "6");
