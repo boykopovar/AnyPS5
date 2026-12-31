@@ -1731,7 +1731,7 @@ void PageLoader::didFailLoad(const Load& load, const LoadError& reason) {
     frame->loadState = kFrameFinished;
 
     pageLoadState.CommitChanges();
-    const auto failure = Make<Error>(reason.domain, reason.code, reason.description, load->requestURL);
+    const auto failure = Make<Error>(reason.domain, reason.code, reason.description, reason.address.value_or(load->requestURL));
     FirstError error;
     error.Keep([&] {
         if (loaderClient) {

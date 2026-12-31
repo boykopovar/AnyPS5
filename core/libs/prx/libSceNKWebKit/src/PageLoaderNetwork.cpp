@@ -289,7 +289,7 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
         load->transfer = nullptr;
         if (++load->redirects > kMaximumRedirects)
             return networkFinishTransfer(load, LoadError{u"", 0, u"Load cannot follow more than 20 redirections", false, load->requestURL});
-        const auto location = ParseURL(EncodeUtf8(Latin1Text(response.Header("location"))), ParseURL(load->requestURL).url);
+        const auto location = ParseURL(EncodeUtf8(Latin1Text(response.Header("location"))), ParseURL(load->request.address).url);
         const auto target = TargetOf(*load, location);
         const auto first = ParseURL(load->url).url;
         load->signIn.Redirect(networkSession().Logins(), location.url, _ZN3WTF27protocolHostAndPortAreEqualERKNS_3URLES2_(&first, &location.url));
@@ -325,6 +325,7 @@ void PageLoader::networkFinishTransfer(const Load& load, std::optional<LoadError
     load->transfer = nullptr;
     const bool asksClient = !loaderClient && (navigationClient.canAuthenticateAgainstProtectionSpace || navigationClient.didReceiveAuthenticationChallenge);
     if (error && error->IsRefusedCertificate() && asksClient) Stop("a refused certificate that the navigation client answers");
+    if (error && !error->address) error->address = load->request.address;
     postToWebPage([load, reason = std::move(error)](PageLoader& loader) { loader.webPageFinishTransfer(load, reason); });
 }
 
