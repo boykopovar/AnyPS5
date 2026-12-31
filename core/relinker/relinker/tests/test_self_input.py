@@ -18,9 +18,11 @@ def wrap(image, magic=unwrap_self.SELF_MAGIC):
     struct.pack_into("<I", data, 0, magic)
     data[0x180:0x180 + 64 + count * 56] = image[:64 + count * 56]
     record = 0x40
-    for index in range(count):
-        kind, _, offset, _, _, size = struct.unpack_from("<IIQQQQ", image, 64 + index * 56)
-        if kind == 1 and size:
+    headers = [struct.unpack_from("<IIQQQQ", image, 64 + index * 56) for index in range(count)]
+    loads = [(offset, offset + size) for kind, _, offset, _, _, size in headers if kind == 1]
+    for index, (kind, _, offset, _, _, size) in enumerate(headers):
+        loaded = any(begin <= offset and offset + size <= end for begin, end in loads)
+        if size and (kind == 1 or (kind != 0 and not loaded)):
             struct.pack_into("<QQQQ", data, record, 0x800 | (index << 20), len(data), size, size)
             record += 32
             data.extend(image[offset:offset + size])

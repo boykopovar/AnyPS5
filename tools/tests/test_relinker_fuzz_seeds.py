@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,13 @@ class RelinkerFuzzSeedsTests(unittest.TestCase):
                 self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
                                  {f"module-{selector}": bytes([selector]) + b"A" * 64 for selector in expected})
 
+    @staticmethod
+    def segment_contents(image):
+        table, = struct.unpack_from("<Q", image, 32)
+        count, = struct.unpack_from("<H", image, 56)
+        headers = [struct.unpack_from("<IIQQQQ", image, table + index * 56) for index in range(count)]
+        return [(kind, address, image[offset:offset + size]) for kind, _, offset, address, _, size in headers if kind]
+
     def test_self_reader_seeds_unwrap_to_their_image(self):
         images = dict(relinker_fuzz_seeds.images(relinker_fuzz_seeds.BUILDERS + relinker_fuzz_seeds.MODULE_BUILDERS))
         with tempfile.TemporaryDirectory() as directory:
@@ -138,12 +146,13 @@ class RelinkerFuzzSeedsTests(unittest.TestCase):
             code, _, stderr = self.run_main(output, "--fuzzer", "self-reader")
             self.assertEqual((code, stderr), (0, ""))
             self.assertEqual(len(list(output.iterdir())), len(images) * 2)
-            for magic in (unwrap_self.SELF_MAGIC, unwrap_self.SELF_MAGIC_KERNEL):
-                seed = output / f"test_guest_module_args-args_module-{magic:08x}"
-                self.assertEqual(seed.read_bytes()[:4], magic.to_bytes(4, "little"))
-                unwrap_self.unwrap(seed, root / "module")
-                image = images["test_guest_module_args-args_module"]
-                self.assertEqual((root / "module").read_bytes()[:64], image[:64])
+            for name, image in images.items():
+                for magic in (unwrap_self.SELF_MAGIC, unwrap_self.SELF_MAGIC_KERNEL):
+                    with self.subTest(name=name, magic=magic):
+                        seed = output / f"{name}-{magic:08x}"
+                        self.assertEqual(seed.read_bytes()[:4], magic.to_bytes(4, "little"))
+                        unwrap_self.unwrap(seed, root / "module")
+                        self.assertEqual(self.segment_contents((root / "module").read_bytes()), self.segment_contents(image))
 
     def test_self_reader_seeds_refuse_configurations(self):
         with tempfile.TemporaryDirectory() as directory:
