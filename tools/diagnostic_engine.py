@@ -657,6 +657,7 @@ def comparison_context(item):
 
 def compare_captures(before, after):
     results = []
+    limitations = ["Matching fields cannot verify scene, cache or physical host", "Absence is not proof of resolution"]
     for kind in sorted({x["kind"] for x in before["artifacts"]} & {x["kind"] for x in after["artifacts"]}):
         pairs = [[x for x in result["artifacts"] if x["kind"] == kind] for result in (before, after)]
         if any(len(group) != 1 for group in pairs):
@@ -669,7 +670,9 @@ def compare_captures(before, after):
             changes = native["configuration_differences"].copy()
             row["native"] = native
         else:
-            keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
+            keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit", "dirty"}
+            if kind != "report" and a.get("dirty") != b.get("dirty"):
+                limitations.append("Source tree state differs, the commit alone does not identify the build")
             changes = {key: [a.get(key), b.get(key)] for key in sorted(keys) if a.get(key) != b.get(key)}
             if kind == "summary":
                 specs = [v["window"].get("spec") if isinstance(v.get("window"), dict) else None for v in (a, b)]
@@ -699,8 +702,7 @@ def compare_captures(before, after):
         results.append(row)
     if not results:
         raise ValueError("captures have no common artifact type")
-    return {"comparisons": results, "limitations": ["Matching fields cannot verify scene, cache or physical host",
-            "Absence is not proof of resolution"], "errors": before["errors"] + after["errors"],
+    return {"comparisons": results, "limitations": limitations, "errors": before["errors"] + after["errors"],
             "status": "complete" if before["status"] == after["status"] == "complete" else "incomplete"}
 
 

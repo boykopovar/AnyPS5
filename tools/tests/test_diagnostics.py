@@ -421,6 +421,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["comparability"], "incomparable")
         self.assertEqual(result["configuration_differences"]["window.spec"], ["summary_every 30", "frames 600:3"])
 
+    def test_compare_interval_build_state(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        env = dict(SUMMARY["env"], APS5_TRACE_SUMMARY_EVERY="30")
+        note = "Source tree state differs, the commit alone does not identify the build"
+        before.write_text(json.dumps(interval_line(0, 30, 20, 5, env=env)), encoding="utf8")
+        for dirty, expected in ((True, True), (None, True), (False, False)):
+            after.write_text(json.dumps(interval_line(30, 60, 22, 6, env=env, commit="def", dirty=dirty)), encoding="utf8")
+            result = self.cli("compare", before, after)
+            self.assertEqual(result["comparisons"][0]["configuration_differences"], {})
+            self.assertEqual(result["comparisons"][0]["comparability"], "unverified")
+            self.assertEqual(note in result["limitations"], expected)
+
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")
