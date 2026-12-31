@@ -8,6 +8,7 @@
 #include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <cassert>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -58,11 +60,22 @@ void TraceTruncatedQuery(const char* function, std::atomic<std::uint64_t>& trunc
     std::fprintf(stderr, "[memory] %s: info_size 0x%llx is below the 0x%zx-byte result; copied the first 0x%llx bytes (truncation %llu)\n", function, static_cast<unsigned long long>(requested), full, static_cast<unsigned long long>(requested), static_cast<unsigned long long>(truncation));
 }
 
+std::optional<std::uint64_t> FlexibleMemorySetting() {
+    const auto path = ResolveArchivedPath_nid_no_patch("/app0/sce_sys/param.json");
+    if (std::filesystem::exists(path)) return parseParamJson(path).flexibleMemorySizeBytes;
+    if (!AppArchiveOnly_nid_no_patch(path)) return std::nullopt;
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory) throw std::runtime_error("failed to open param.json");
+    std::string text(node.Size, '\0');
+    if (AppArchiveRead_nid_no_patch(node.Handle, 0, text.data(), node.Size) != node.Size)
+        throw std::runtime_error("failed to read param.json from app0.zar");
+    return parseParamJsonText(text).flexibleMemorySizeBytes;
+}
+
 size_t _configuredFlexibleSize() {
     static const size_t size = [] {
         constexpr std::uint64_t defaultSize = 448ULL * 1024 * 1024;
-        const auto path = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
-        const auto bytes = std::filesystem::exists(path) ? parseParamJson(path).flexibleMemorySizeBytes.value_or(defaultSize) : defaultSize;
+        const auto bytes = FlexibleMemorySetting().value_or(defaultSize);
         if (bytes > std::numeric_limits<size_t>::max())
             throw std::runtime_error("param.json kernel.flexibleMemorySize exceeds host size range");
         std::fprintf(stderr, "[memory] configured flexible memory: 0x%llx bytes (%llu MiB)\n", static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20));
