@@ -50,7 +50,8 @@ void RequireCallbackPointers(const void* arguments, std::int32_t reason, const v
 
 void ClearError(std::int32_t* error) {
     if (!error) APS5_INVALID_ARG_EX;
-    *error = 0;
+    const std::int32_t zero = 0;
+    if (!GuestCopyOut_nid_no_patch(error, &zero, sizeof(zero))) GuestFault_nid_no_patch("libSceIcu: unwritable UErrorCode");
 }
 
 bool IsDefaultIgnorable(std::int32_t codePoint) {
@@ -68,7 +69,10 @@ bool IsDefaultIgnorable(std::int32_t codePoint) {
 }
 
 bool ContextSkips(const void* context, std::int32_t reason) {
-    return !context || (*static_cast<const char*>(context) == 'i' && reason == 0);
+    if (!context) return true;
+    char ch = 0;
+    if (!GuestCopyIn_nid_no_patch(&ch, context, sizeof(ch))) GuestFault_nid_no_patch("libSceIcu: unreadable callback context");
+    return ch == 'i' && reason == 0;
 }
 
 struct ConverterCallBack {
