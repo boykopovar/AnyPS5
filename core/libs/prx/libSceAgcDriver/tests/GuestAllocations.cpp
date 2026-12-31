@@ -356,7 +356,8 @@ void RunGuestPinWaiterTests() {
         }
         return true;
     };
-    for (const int releasedAt : {2, 256}) Require(removed(longRound, releasedAt), "a wait failed after one round of the driver that outlasted its limit");
+    for (const int releasedAt : {2, 512}) Require(removed(longRound, releasedAt), "a wait failed after one round of the driver that outlasted its limit");
+    Require(!removed(longRound, 0) && pinnedWait.rounds == 512, "a wait past its limit did not fail after the driver's 512th round");
     Require(removed(shortRound, 1024), "a wait failed before its limit because the driver answered often");
     Require(removed(longRound, 2), "a wait counted the rounds of an earlier wait of its mutation");
     const auto started = std::chrono::steady_clock::now();
