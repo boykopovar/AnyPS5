@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -291,6 +292,20 @@ inline std::string LineOf(const std::string& request, const std::string& name) {
     if (start == std::string::npos) return "-";
     const auto value = start + name.size() + 4;
     return request.substr(value, request.find("\r\n", value) - value);
+}
+
+inline std::string Base64Of(std::string_view text) {
+    constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string encoded;
+    std::uint32_t bits = 0;
+    int count = 0;
+    for (const unsigned char byte : text) {
+        bits = bits << 8 | byte;
+        for (count += 8; count >= 6; count -= 6) encoded += letters[bits >> (count - 6) & 63];
+    }
+    if (count) encoded += letters[bits << (6 - count) & 63];
+    encoded.resize((encoded.size() + 3) / 4 * 4, '=');
+    return encoded;
 }
 
 inline std::string AddressWithName(const std::string& path) { return "http://name:word@" + server->root.substr(7) + path; }

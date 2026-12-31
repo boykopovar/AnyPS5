@@ -295,20 +295,6 @@ void TestCookieForAnotherHost() {
     Require(scene.CookiesFor(farRoot + "foreign") == "-" && scene.CookiesFor(farRoot + "a.html") == "far=1");
 }
 
-std::string Base64Of(std::string_view text) {
-    constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string encoded;
-    std::uint32_t bits = 0;
-    int count = 0;
-    for (const unsigned char byte : text) {
-        bits = bits << 8 | byte;
-        for (count += 8; count >= 6; count -= 6) encoded += letters[bits >> (count - 6) & 63];
-    }
-    if (count) encoded += letters[bits << (6 - count) & 63];
-    encoded.resize((encoded.size() + 3) / 4 * 4, '=');
-    return encoded;
-}
-
 void SetProxy(const Owned& dataStore, const char* address, const char* ignoredHosts) {
     const Owned addressRef(address ? WKURLCreateWithUTF8CString(address) : nullptr), hostsRef(ignoredHosts ? WKStringCreateWithUTF8CString(ignoredHosts) : nullptr);
     WKWebsiteDataStoreEnableCustomNetworkProxySettings(dataStore.Get(), addressRef.Get(), hostsRef.Get());

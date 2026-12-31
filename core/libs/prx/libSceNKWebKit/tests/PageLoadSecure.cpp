@@ -328,31 +328,6 @@ void TestSecureCookies() {
     Require(requests.size() == 2 && LineOf(requests[0], "Cookie") == "two=2; one=secret" && LineOf(requests[1], "Cookie") == "one=1; two=2");
 }
 
-void TestSignIn() {
-    for (const std::string status : {"401 Unauthorized", "407 Proxy Authentication Required"}) {
-        server->Serve("private", {PageOf("<title>Private</title>", "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"x\"\r\n", status)});
-        server->Serve("toprivate", {RedirectTo(AddressWithName("private"))});
-        server->Serve("back", {RedirectTo("/private")});
-        {
-            NetworkScene scene;
-            RequirePart(scene.RunURL("private"), ShownAs("private", "0.50"));
-            Require(TitleOf(scene) == "Private");
-        }
-        for (const auto& address : {AddressWithName("private"), std::string("toprivate"), AddressWithName("back")}) {
-            NetworkScene scene;
-            RequireText(scene.StopReason(address), "NKWebKit page load: a sign-in with the name in the address not implemented");
-        }
-        for (const bool asksFirst : {false, true}) {
-            NetworkScene scene;
-            ListenToChallenges(scene, asksFirst);
-            RequireText(scene.StopReason("private"), "NKWebKit page load: a sign-in that the navigation client answers not implemented");
-        }
-    }
-    NetworkScene scene;
-    ListenToChallenges(scene, false);
-    Require(scene.RunURL("a.html").ends_with("\nfinish | a.html - a.html - 1.00"));
-}
-
 void TestProxy() {
     const Environment all("all_proxy", server->root), plain("http_proxy", server->root), none("no_proxy", "");
     server->TakeRequests();
@@ -366,5 +341,5 @@ void TestProxy() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestProxy});
 }
