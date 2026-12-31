@@ -6072,6 +6072,41 @@ static void CheckDirectMemoryWriteWatchSeesWritesThroughAliases() {
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
 }
 
+static void CheckDirectMemoryWriteWatchKeepsWritesOfRemovedMappings() {
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        std::puts("write watch unavailable: writes before an unmap not tested");
+        return;
+    }
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t small = 4096;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 3, 0, 0, &phys) == 0);
+    enum class Removal { Unmap, UnmapHalf, MapDirectOver, MapFlexibleOver };
+    for (const auto removal : {Removal::Unmap, Removal::UnmapHalf, Removal::MapDirectOver, Removal::MapFlexibleOver}) {
+        std::array<void*, 3> views{};
+        for (auto& view : views) Require(sceKernelMapDirectMemory(&view, page * 2, 3, 0, phys, 0) == 0);
+        const auto [first, second, third] = views;
+        static_cast<void>(CollectPages(first, 0, page * 2));
+        Require(CollectPages(first, 0, page * 2).empty());
+        static_cast<volatile unsigned char*>(second)[small + 8] = 1;
+        static_cast<volatile unsigned char*>(second)[page + small * 2 + 8] = 2;
+        auto expected = PagesOf({{first, small}, {first, page + small * 2}, {third, small}, {third, page + small * 2}});
+        if (removal != Removal::Unmap) expected.merge(PagesOf({{second, page + small * 2}}));
+        void* over = second;
+        if (removal == Removal::MapDirectOver) Require(sceKernelMapDirectMemory(&over, page, 3, 0x10, phys + page * 2, 0) == 0 && over == second);
+        else if (removal == Removal::MapFlexibleOver) Require(sceKernelMapFlexibleMemory(&over, page, 3, 0x10) == 0 && over == second);
+        else Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), removal == Removal::Unmap ? page * 2 : page) == 0);
+        Require(CollectPages(first, 0, page * 2) == expected);
+        Require(CollectPages(first, 0, page * 2).empty() && CollectPages(third, 0, page * 2).empty());
+        if (removal == Removal::MapDirectOver || removal == Removal::MapFlexibleOver) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), page) == 0);
+        if (removal != Removal::Unmap) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second) + page, page) == 0);
+        Require(CollectPages(first, 0, page * 2).empty());
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 2) == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(third), page * 2) == 0);
+    }
+    Require(sceKernelReleaseDirectMemory(phys, page * 3) == 0);
+}
+
 static void CheckDirectMemoryWriteWatchDropsAliasOnRemap() {
     if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
         std::puts("write watch unavailable: direct memory alias remap not tested");
@@ -7409,6 +7444,7 @@ int main(int argc, char** argv) {
     CheckDirectMemoryWriteWatch();
     CheckDirectMemoryWriteWatchFollowsRemovedMappings();
     CheckDirectMemoryWriteWatchSeesWritesThroughAliases();
+    CheckDirectMemoryWriteWatchKeepsWritesOfRemovedMappings();
     CheckDirectMemoryWriteWatchDropsAliasOnRemap();
     CheckMappingCostFollowsTheMappingCount();
     CheckDirectMemoryBackingNeedsNoFilesystem();
