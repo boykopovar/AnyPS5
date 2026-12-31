@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -108,6 +109,9 @@ std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 #ifndef _WIN32
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);
 #endif
+inline bool ExceedsTransferLimit(std::uint64_t bytes) {
+    return bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+}
 int TruncateOpenedFile(int descriptor);
 int TruncateLockedOpen(int descriptor);
 }

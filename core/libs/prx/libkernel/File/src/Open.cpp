@@ -716,7 +716,7 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
 
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
     QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(d));
-    return File::RunKernelFileCall([&] { return KernelRead(d, buf, nbytes); });
+    return File::RunKernelFileCall([&] { return File::ExceedsTransferLimit(nbytes) ? SceErrorFromErrno(EINVAL) : KernelRead(d, buf, nbytes); });
 }
 
 static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
@@ -738,7 +738,7 @@ static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
 }
 
 std::int64_t APS5_VABI sceKernelWrite(int d, const void* buf, std::size_t nbytes) {
-    return File::RunKernelFileCall([&] { return KernelWrite(d, buf, nbytes); });
+    return File::RunKernelFileCall([&] { return File::ExceedsTransferLimit(nbytes) ? SceErrorFromErrno(EINVAL) : KernelWrite(d, buf, nbytes); });
 }
 
 static bool SeekOverflows(int d, std::int64_t offset, int whence) {
