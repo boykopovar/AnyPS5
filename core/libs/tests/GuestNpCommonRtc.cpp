@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -35,6 +37,17 @@ template <typename Function> static bool RaisesGuestFault(Function function) {
         function();
     } catch (const GuestFaultError&) {
         return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+template <typename Function> static bool RaisesNotImplemented(Function function, const char* name) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()) == std::string(name) + " not implemented";
     } catch (...) {
         return false;
     }
@@ -265,6 +278,33 @@ int main() {
     CHECK(!_ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(&later, &start, 3000000, reinterpret_cast<std::int64_t*>(0x10)));
     CHECK(!_ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(&later, &start, 2500001, reinterpret_cast<std::uint32_t*>(0x10)));
     CHECK(!_ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(&later, &start, 4, reinterpret_cast<std::int64_t*>(0x10)) && errno == 71);
+    const auto* const unreadableTime = reinterpret_cast<const NpTime*>(std::uintptr_t{0x10});
+    errno = 71;
+    remaining = -1;
+    remainingShort = 7;
+    for (const NpTime* self : {static_cast<const NpTime*>(nullptr), unreadableTime}) {
+        CHECK(RaisesNotImplemented([&] {
+            _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(self, &start, 3000000, &remaining);
+        }, "sce::np::Time::IsTimedoutSinceMicroSeconds") && remaining == -1);
+        CHECK(RaisesNotImplemented([&] {
+            _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(self, &start, 2500001, &remainingShort);
+        }, "sce::np::Time::IsTimedoutSinceMicroSeconds") && remainingShort == 7);
+        CHECK(RaisesNotImplemented([&] {
+            _ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(self, &start, 4, &remaining);
+        }, "sce::np::Time::IsTimedoutSinceSeconds") && remaining == -1);
+    }
+    for (const NpTime* since : {static_cast<const NpTime*>(nullptr), unreadableTime}) {
+        CHECK(RaisesNotImplemented([&] {
+            _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(&later, since, 3000000, &remaining);
+        }, "sce::np::Time::IsTimedoutSinceMicroSeconds") && remaining == -1);
+        CHECK(RaisesNotImplemented([&] {
+            _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(&later, since, 2500001, &remainingShort);
+        }, "sce::np::Time::IsTimedoutSinceMicroSeconds") && remainingShort == 7);
+        CHECK(RaisesNotImplemented([&] {
+            _ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(&later, since, 4, &remaining);
+        }, "sce::np::Time::IsTimedoutSinceSeconds") && remaining == -1);
+    }
+    CHECK(errno == 71);
 
     std::memset(text, 'x', sizeof(text));
     CHECK(_ZNK3sce2np4Time13FormatRFC3339EPcmi(&epoch, text, sizeof(text) - 1, 0) == bufferTooSmall && text[0] == 'x');
