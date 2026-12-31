@@ -28,7 +28,9 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/HistoryItemExports.hpp"
+#include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -283,6 +285,18 @@ void Construct(HistoryItem* self, const String* urlString, const String* title, 
         RollbackRetains(retained);
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
+}
+
+NKWebKit::WebCoreAbi::BackForwardItemIdentifier NextIdentifier() {
+    return {NKWebKit::WtfAbi::GenerateObjectIdentifier(), _ZN7WebCore7Process10identifierEv()};
+}
+
+void ConstructGenerated(HistoryItem* self, const String* urlString, const String* title, const String* alternateTitle, const char* function) {
+    if (!self) throw std::invalid_argument("null WebCore::HistoryItem");
+    if (!urlString) throw std::invalid_argument("null WTF::String");
+    if (!title) throw std::invalid_argument("null WTF::String");
+    if (!alternateTitle) throw std::invalid_argument("null WTF::String");
+    Construct(self, urlString, title, alternateTitle, NextIdentifier(), function);
 }
 
 void AssignDocumentState(HistoryItem* self, const HistoryItemVectorStorage* state, const char* function) {
@@ -629,6 +643,34 @@ HistoryItem* APS5_VABI _ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6Str
         if (_ZN3WTF5equalEPKNS_10StringImplES2_(childTargetImpl, keyImpl)) return child;
     }
     return nullptr;
+}
+
+void APS5_VABI _ZN7WebCore11HistoryItemC1Ev(HistoryItem* self) {
+    const String empty;
+    ConstructGenerated(self, &empty, &empty, &empty, __func__);
+}
+
+void APS5_VABI _ZN7WebCore11HistoryItemC2Ev(HistoryItem* self) {
+    const String empty;
+    ConstructGenerated(self, &empty, &empty, &empty, __func__);
+}
+
+void APS5_VABI _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_(HistoryItem* self, const String* urlString, const String* title) {
+    const String empty;
+    ConstructGenerated(self, urlString, title, &empty, __func__);
+}
+
+void APS5_VABI _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_(HistoryItem* self, const String* urlString, const String* title) {
+    const String empty;
+    ConstructGenerated(self, urlString, title, &empty, __func__);
+}
+
+void APS5_VABI _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_(HistoryItem* self, const String* urlString, const String* title, const String* alternateTitle) {
+    ConstructGenerated(self, urlString, title, alternateTitle, __func__);
+}
+
+void APS5_VABI _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_(HistoryItem* self, const String* urlString, const String* title, const String* alternateTitle) {
+    ConstructGenerated(self, urlString, title, alternateTitle, __func__);
 }
 
 void APS5_VABI _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_NS_25BackForwardItemIdentifierE(HistoryItem* self, const String* urlString, const String* title, const String* alternateTitle, NKWebKit::WebCoreAbi::BackForwardItemIdentifier identifier) {

@@ -795,6 +795,10 @@ static void TestGuestPointers() {
     NKWebKit::WebCoreAbi::BackForwardItemIdentifier identifier{1, 2};
     Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_NS_25BackForwardItemIdentifierE(readOnlyItem, &empty, &empty, &empty, identifier); }, "_ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_NS_25BackForwardItemIdentifierE"));
     Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_NS_25BackForwardItemIdentifierE(&item, guardString, &empty, &empty, identifier); }, "_ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_NS_25BackForwardItemIdentifierE"));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItemC1Ev(readOnlyItem); }, "_ZN7WebCore11HistoryItemC1Ev"));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItemC2Ev(readOnlyItem); }, "_ZN7WebCore11HistoryItemC2Ev"));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_(&item, guardString, &empty); }, "_ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_"));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_(&item, &empty, &empty, guardString); }, "_ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_"));
 
     item.children = {pages.Guard(), 1, 1};
     Require(ThrowsNotImplemented([&] { static_cast<void>(_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE(&item, &empty)); }, "_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE"));
@@ -839,6 +843,59 @@ static void TestGuestPointers() {
     Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItem11setFormDataEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(&item, readOnlyVoidRef); }, "_ZN7WebCore11HistoryItem11setFormDataEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE"));
 }
 
+void TestGeneratedConstructors() {
+    auto url = Make("https://example.test/");
+    auto title = Make("Title");
+    auto alt = Make("Alt");
+    url.refCount = title.refCount = alt.refCount = 4;
+    String urlString(&url);
+    String titleString(&title);
+    String altString(&alt);
+
+    HistoryItem empty1;
+    HistoryItem empty2;
+    _ZN7WebCore11HistoryItemC1Ev(&empty1);
+    _ZN7WebCore11HistoryItemC2Ev(&empty2);
+    Require(empty1.refCount == 1 && empty2.refCount == 1);
+    Require(!empty1.urlString.impl && !empty1.originalURLString.impl && !empty1.title.impl && !empty1.displayTitle.impl);
+    Require(empty1.shouldRestoreScrollPosition && empty2.shouldRestoreScrollPosition);
+    Require(empty1.identifier.objectIdentifier != 0 && empty2.identifier.objectIdentifier != 0);
+    Require(empty1.identifier.objectIdentifier != empty2.identifier.objectIdentifier);
+    Require(empty1.identifier.processIdentifier == empty2.identifier.processIdentifier);
+    Require(empty1.documentSequenceNumber == empty1.itemSequenceNumber + 1);
+    Require(empty2.itemSequenceNumber == empty1.documentSequenceNumber + 1);
+
+    HistoryItem two1;
+    HistoryItem two2;
+    _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_(&two1, &urlString, &titleString);
+    _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_(&two2, &urlString, &titleString);
+    Require(two1.urlString.impl == &url && two1.originalURLString.impl == &url && two1.title.impl == &title && !two1.displayTitle.impl);
+    Require(two2.urlString.impl == &url && two2.originalURLString.impl == &url && two2.title.impl == &title && !two2.displayTitle.impl);
+    Require(url.refCount == 12 && title.refCount == 8);
+    Require(two1.identifier.objectIdentifier != two2.identifier.objectIdentifier);
+    Require(two1.identifier.processIdentifier == empty1.identifier.processIdentifier);
+
+    HistoryItem three1;
+    HistoryItem three2;
+    _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_(&three1, &urlString, &titleString, &altString);
+    _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_S4_(&three2, &urlString, &titleString, &altString);
+    Require(three1.urlString.impl == &url && three1.originalURLString.impl == &url && three1.title.impl == &title && three1.displayTitle.impl == &alt);
+    Require(three2.urlString.impl == &url && three2.originalURLString.impl == &url && three2.title.impl == &title && three2.displayTitle.impl == &alt);
+    Require(url.refCount == 20 && title.refCount == 12 && alt.refCount == 8);
+    Require(three1.identifier.objectIdentifier != three2.identifier.objectIdentifier);
+    Require(three1.identifier.processIdentifier == empty1.identifier.processIdentifier);
+
+    bool threw = false;
+    try { _ZN7WebCore11HistoryItemC1Ev(nullptr); } catch (const std::invalid_argument&) { threw = true; }
+    Require(threw);
+    threw = false;
+    try { _ZN7WebCore11HistoryItemC2ERKN3WTF6StringES4_(&empty1, nullptr, &titleString); } catch (const std::invalid_argument&) { threw = true; }
+    Require(threw);
+    threw = false;
+    try { _ZN7WebCore11HistoryItemC1ERKN3WTF6StringES4_S4_(&empty1, &urlString, &titleString, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+    Require(threw);
+}
+
 int main() {
     TestStrings();
     TestAtoms();
@@ -849,6 +906,7 @@ int main() {
     TestChangedHook();
     TestTarget();
     TestConstructors();
+    TestGeneratedConstructors();
     TestStateObjectAndFormData();
     TestSetDocumentState();
     TestAddChildItem();
