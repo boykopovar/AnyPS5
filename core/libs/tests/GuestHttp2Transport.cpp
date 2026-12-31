@@ -3121,7 +3121,7 @@ void AfterFailedSend(const Client& client, int expected) {
 void IgnoredSslOptions(int ssl) {
     Server server(Mode::Normal);
     Client client(ssl);
-    Require(sceHttp2SslEnableOption(client.tmpl, 0x2182u) == 0, "accept unmodelled SSL options");
+    Require(sceHttp2SslEnableOption(client.tmpl, 0x2u) == 0, "accept unmodelled SSL options");
     client.Create(server.Url());
     Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "unmodelled SSL options throw at the TLS connection");
     server.Join();
