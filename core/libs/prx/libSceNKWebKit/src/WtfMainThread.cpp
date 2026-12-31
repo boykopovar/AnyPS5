@@ -10,13 +10,43 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace {
 
 using NKWebKit::WtfAbi::VoidCallableWrapper;
 using NKWebKit::WtfAbi::VoidFunction;
 
 std::atomic<bool> s_mainThreadInitialized{false};
+
+#ifdef _WIN32
+DWORD MainThreadSlot() {
+    static const DWORD slot = TlsAlloc();
+    return slot;
+}
+
+void MarkMainThread() {
+    if (MainThreadSlot() == TLS_OUT_OF_INDEXES || !TlsSetValue(MainThreadSlot(), &s_mainThreadInitialized)) {
+        throw std::runtime_error("WTF::initializeMainThread: the main thread could not be recorded");
+    }
+}
+
+bool IsMarkedMainThread() {
+    return TlsGetValue(MainThreadSlot()) != nullptr;
+}
+#else
 std::thread::id s_mainThreadId;
+
+void MarkMainThread() {
+    s_mainThreadId = std::this_thread::get_id();
+}
+
+bool IsMarkedMainThread() {
+    return std::this_thread::get_id() == s_mainThreadId;
+}
+#endif
 
 struct MainTask {
     VoidCallableWrapper* callableWrapper = nullptr;
@@ -94,7 +124,7 @@ extern "C" {
 void APS5_VABI _ZN3WTF20initializeMainThreadEv() {
     [[maybe_unused]] static const bool initialized = [] {
         NKWebKit::WtfAbi::InitializeMainRunLoop();
-        s_mainThreadId = std::this_thread::get_id();
+        MarkMainThread();
         s_mainThreadInitialized.store(true, std::memory_order_release);
         return true;
     }();
@@ -104,7 +134,7 @@ bool APS5_VABI _ZN3WTF12isMainThreadEv() {
     if (!s_mainThreadInitialized.load(std::memory_order_acquire)) {
         return false;
     }
-    return std::this_thread::get_id() == s_mainThreadId;
+    return IsMarkedMainThread();
 }
 
 bool APS5_VABI _ZN3WTF13isMainRunLoopEv() {
