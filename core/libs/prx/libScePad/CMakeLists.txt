@@ -5,7 +5,7 @@ add_library(libScePad SHARED EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/src/HostVolumeState.cpp
 )
 target_include_directories(libScePad PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(libScePad PRIVATE libkernel_sys)
+target_link_libraries(libScePad PRIVATE libkernel_sys libSceAgcDriver)
 set_target_properties(libScePad PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(libScePad)
 
@@ -329,6 +329,11 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pad_vr_ports_closed guest_pad_vr_ports_open PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
+
+    add_test_executable(pad_vr_controller_state_tests ${LIBS_INCLUDE_DIR}/tests/PadVrControllerState.cpp)
+    target_include_directories(pad_vr_controller_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_windows_unwind(pad_vr_controller_state_tests)
+    add_test(NAME pad_vr_controller_state COMMAND pad_vr_controller_state_tests)
 
     add_test_executable(guest_pad_vr_controller_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadVrController.cpp)
     target_include_directories(guest_pad_vr_controller_tests PRIVATE ${LIBS_INCLUDE_DIR})

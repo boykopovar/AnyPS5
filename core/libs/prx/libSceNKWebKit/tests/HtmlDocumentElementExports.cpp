@@ -1,75 +1,11 @@
-#include "prx/libc/include/general/VabiMacros.hpp"
-#include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
-#include "prx/libSceNKWebKit/src/DomDocument.hpp"
-#include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
-#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
-#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ElementTestSupport.hpp"
 
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <exception>
-#include <source_location>
-#include <stdexcept>
-#include <string>
-#include <string_view>
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
 
 namespace {
 
 using namespace NKWebKit;
-using namespace NKWebKit::WebCoreAbi;
-using Dom::ElementName;
-using Dom::Ref;
-using Markup::NodeName;
-using WtfAbi::AtomString;
-using WtfAbi::String;
-using WtfAbi::StringImpl;
-
-void Require(bool condition, std::source_location location = std::source_location::current()) {
-    if (condition) return;
-    std::fprintf(stderr, "Document element check failed at line %u\n", static_cast<unsigned>(location.line()));
-    std::abort();
-}
-
-template <typename TException, typename TFunction>
-void RequireThrows(TFunction function, std::source_location location = std::source_location::current()) {
-    try {
-        function();
-    } catch (const TException&) {
-        return;
-    }
-    Require(false, location);
-}
-
-bool Is(const String& string, std::string_view text) {
-    return WtfAbi::EqualsLiteral(string.impl, text);
-}
-
-Ref<Document> Parse(std::u16string_view text, const Dom::ParserEnvironment& environment = {true, false}, std::u16string_view address = u"http://host/dir/page.html") {
-    const WtfAbi::URL none{};
-    const String addressText = WtfAbi::MakeString(address);
-    OwnedUrl url;
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &none, &addressText, nullptr);
-    return Html::ParseDocument(text, environment, url);
-}
-
-Dom::ParserEnvironment PageWithEncoding(std::u16string_view encoding) {
-    return {true, false, {}, Dom::LoadedPage{WtfAbi::MakeString(u"text/html"), WtfAbi::MakeString(encoding), {}}};
-}
-
-Element* ById(const Document& document, std::string_view id) {
-    const AtomString atom{WtfAbi::AtomFrom(id)};
-    Element* element = _ZNK7WebCore9TreeScope14getElementByIdERKN3WTF10AtomStringE(&document.scope, &atom);
-    Require(element != nullptr);
-    return element;
-}
-
-Ref<Element> CreateWith(Document& document, ElementName element, NodeName attribute, const String& value) {
-    const auto created = Dom::CreateElement(document, Markup::NameForNode(element));
-    const Dom::NewAttribute attributes[] = {{Markup::NameForNode(attribute), value}};
-    Dom::ParserSetAttributes(*created, attributes);
-    return created;
-}
+using namespace NKWebKit::ElementTests;
 
 void TestAnchorAddresses() {
     struct Case {
@@ -232,10 +168,10 @@ void TestTitleText() {
     Require(Dom::UnitsOf(_ZNK7WebCore16HTMLTitleElement4textEv(ById(*document, "a")).impl) == u" a&<b>\u4e2d ");
     Require(Is(_ZNK7WebCore16HTMLTitleElement4textEv(ById(*document, "empty")), ""));
 
-    const auto title = Dom::CreateElement(*document, Markup::NameForNode(ElementName::HTML_title));
-    const auto inner = Dom::CreateElement(*document, Markup::NameForNode(ElementName::HTML_b));
+    const auto title = Create(*document, ElementName::HTML_title);
+    const auto inner = Create(*document, ElementName::HTML_b);
     Dom::ParserAppendChild(*inner, *Dom::CreateTextNode(*document, WtfAbi::MakeString(u"inner")));
-    const auto nested = Dom::CreateElement(*document, Markup::NameForNode(ElementName::HTML_title));
+    const auto nested = Create(*document, ElementName::HTML_title);
     Dom::ParserAppendChild(*nested, *inner);
     Require(Is(_ZNK7WebCore16HTMLTitleElement4textEv(nested.Get()), ""));
     Dom::ParserRemoveChild(*nested, *inner);
@@ -247,38 +183,19 @@ void TestTitleText() {
     Require(Is(_ZNK7WebCore16HTMLTitleElement4textEv(title.Get()), "one two"));
 }
 
-template <typename TException>
-void RequireAllStop(const Element* element) {
-    RequireThrows<TException>([&] { _ZNK7WebCore17HTMLAnchorElement4hrefEv(element); });
-    RequireThrows<TException>([&] { _ZNK7WebCore17HTMLAnchorElement6originEv(element); });
-    RequireThrows<TException>([&] { _ZN7WebCore17HTMLAnchorElement4textEv(element); });
-    RequireThrows<TException>([&] { _ZNK7WebCore15HTMLBaseElement4hrefEv(element); });
-    RequireThrows<TException>([&] { _ZNK7WebCore15HTMLLinkElement3relEv(element); });
-    RequireThrows<TException>([&] { _ZNK7WebCore15HTMLLinkElement11crossOriginEv(element); });
-    RequireThrows<TException>([&] { _ZNK7WebCore17HTMLScriptElement11crossOriginEv(element); });
-    RequireThrows<TException>([&] { _ZNK7WebCore16HTMLTitleElement4textEv(element); });
-}
-
 void TestStops() {
-    RequireAllStop<std::invalid_argument>(nullptr);
-    RequireAllStop<std::invalid_argument>(reinterpret_cast<const Element*>(std::uintptr_t{8}));
     const auto document = Parse(u"<a id=a href=x>text</a>");
-    const Element* anchor = ById(*document, "a");
-    for (const std::uint32_t version : {1u, 0x05ffffffu, 0x09000000u}) {
-        ProgramSdkVersion::Set(version);
-        RequireAllStop<std::runtime_error>(anchor);
-    }
-    for (const std::uint32_t version : {0u, 0x08ffffffu, 0x06000000u}) {
-        ProgramSdkVersion::Set(version);
-        Require(Is(_ZN7WebCore17HTMLAnchorElement4textEv(anchor), "text"));
-    }
+    RequireStops(ById(*document, "a"),
+        _ZNK7WebCore17HTMLAnchorElement4hrefEv, _ZNK7WebCore17HTMLAnchorElement6originEv,
+        _ZN7WebCore17HTMLAnchorElement4textEv, _ZNK7WebCore15HTMLBaseElement4hrefEv,
+        _ZNK7WebCore15HTMLLinkElement3relEv, _ZNK7WebCore15HTMLLinkElement11crossOriginEv,
+        _ZNK7WebCore17HTMLScriptElement11crossOriginEv, _ZNK7WebCore16HTMLTitleElement4textEv);
 }
 
 }
 
 int main() {
-    try {
-        ProgramSdkVersion::Set(0x06000000u);
+    return RunTests([] {
         TestAnchorAddresses();
         TestAnchorText();
         TestBaseAddress();
@@ -287,10 +204,5 @@ int main() {
         TestRelation();
         TestTitleText();
         TestStops();
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "unexpected exception: %s\n", error.what());
-        return 1;
-    }
-    std::puts("document element tests passed");
-    return 0;
+    });
 }

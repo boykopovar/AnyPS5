@@ -37,7 +37,10 @@ namespace {
     X(xrGetVulkanGraphicsDeviceKHR) X(xrCreateSession) X(xrDestroySession) X(xrCreateReferenceSpace) X(xrDestroySpace) \
     X(xrEnumerateSwapchainFormats) X(xrCreateSwapchain) X(xrDestroySwapchain) X(xrEnumerateSwapchainImages) \
     X(xrAcquireSwapchainImage) X(xrWaitSwapchainImage) X(xrReleaseSwapchainImage) X(xrPollEvent) X(xrBeginSession) \
-    X(xrEndSession) X(xrWaitFrame) X(xrBeginFrame) X(xrEndFrame) X(xrLocateViews) X(xrRequestExitSession)
+    X(xrEndSession) X(xrWaitFrame) X(xrBeginFrame) X(xrEndFrame) X(xrLocateViews) X(xrRequestExitSession) \
+    X(xrStringToPath) X(xrCreateActionSet) X(xrDestroyActionSet) X(xrCreateAction) X(xrSuggestInteractionProfileBindings) \
+    X(xrAttachSessionActionSets) X(xrSyncActions) X(xrGetActionStateBoolean) X(xrGetActionStateFloat) \
+    X(xrGetActionStateVector2f) X(xrCreateActionSpace) X(xrLocateSpace) X(xrApplyHapticFeedback)
 
 constexpr XrViewConfigurationType kViewConfiguration = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
 constexpr std::uint32_t kEyes = 2;
@@ -62,9 +65,24 @@ struct Runtime {
     std::vector<std::string> deviceExtensions;
 
     XrSession session = XR_NULL_HANDLE;
+    XrSpace localSpace = XR_NULL_HANDLE;
     XrSpace space = XR_NULL_HANDLE;
     XrSpace viewSpace = XR_NULL_HANDLE;
     std::array<Eye, kEyes> eyes;
+    XrActionSet actionSet = XR_NULL_HANDLE;
+    std::array<XrPath, 2> hands{};
+    XrAction gripPose = XR_NULL_HANDLE;
+    XrAction aimPose = XR_NULL_HANDLE;
+    XrAction trigger = XR_NULL_HANDLE;
+    XrAction squeeze = XR_NULL_HANDLE;
+    XrAction stick = XR_NULL_HANDLE;
+    XrAction stickClick = XR_NULL_HANDLE;
+    XrAction primary = XR_NULL_HANDLE;
+    XrAction secondary = XR_NULL_HANDLE;
+    XrAction menu = XR_NULL_HANDLE;
+    XrAction haptic = XR_NULL_HANDLE;
+    std::array<XrSpace, 2> gripSpaces{};
+    std::array<XrSpace, 2> aimSpaces{};
     std::int64_t swapchainFormat = 0;
     std::jthread loop;
     std::atomic<bool> ended{false};
@@ -157,12 +175,22 @@ void StopSession(Runtime& rt) {
         if (eye.swapchain != XR_NULL_HANDLE) rt.xrDestroySwapchain(eye.swapchain);
         eye = Eye{};
     }
+    for (auto* spaces : {&rt.gripSpaces, &rt.aimSpaces}) {
+        for (auto& space : *spaces) {
+            if (space != XR_NULL_HANDLE) rt.xrDestroySpace(space);
+            space = XR_NULL_HANDLE;
+        }
+    }
     if (rt.viewSpace != XR_NULL_HANDLE) rt.xrDestroySpace(rt.viewSpace);
-    if (rt.space != XR_NULL_HANDLE) rt.xrDestroySpace(rt.space);
+    if (rt.space != XR_NULL_HANDLE && rt.space != rt.localSpace) rt.xrDestroySpace(rt.space);
+    if (rt.localSpace != XR_NULL_HANDLE) rt.xrDestroySpace(rt.localSpace);
     rt.viewSpace = XR_NULL_HANDLE;
     rt.space = XR_NULL_HANDLE;
+    rt.localSpace = XR_NULL_HANDLE;
     if (rt.session != XR_NULL_HANDLE) rt.xrDestroySession(rt.session);
     rt.session = XR_NULL_HANDLE;
+    if (rt.actionSet != XR_NULL_HANDLE) rt.xrDestroyActionSet(rt.actionSet);
+    rt.actionSet = XR_NULL_HANDLE;
     if (rt.pool != VK_NULL_HANDLE) reinterpret_cast<PFN_vkDestroyCommandPool>(rt.deviceProc(rt.device, "vkDestroyCommandPool"))(rt.device, rt.pool, nullptr);
     rt.pool = VK_NULL_HANDLE;
     rt.commands = VK_NULL_HANDLE;
@@ -315,17 +343,38 @@ bool Release(Runtime& rt, Eye& target) {
     return Check(rt.xrReleaseSwapchainImage(target.swapchain, &release), "xrReleaseSwapchainImage");
 }
 
-bool RenderFrame(Runtime& rt, const XrFrameState& frame) {
-    std::array<XrView, kEyes> views{XrView{XR_TYPE_VIEW}, XrView{XR_TYPE_VIEW}};
+constexpr XrViewStateFlags ValidViews = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+
+bool LocateHead(Runtime& rt, XrTime time, std::array<XrView, kEyes>& views, bool& valid) {
     XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
     locate.viewConfigurationType = kViewConfiguration;
-    locate.displayTime = frame.predictedDisplayTime;
+    locate.displayTime = time;
     locate.space = rt.space;
     XrViewState viewState{XR_TYPE_VIEW_STATE};
     std::uint32_t located = 0;
     if (!Check(rt.xrLocateViews(rt.session, &locate, &viewState, kEyes, &located, views.data()), "xrLocateViews") || located != kEyes) return false;
-    constexpr XrViewStateFlags valid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
-    if ((viewState.viewStateFlags & valid) != valid) return EndFrame(rt, frame, nullptr);
+    valid = (viewState.viewStateFlags & ValidViews) == ValidViews;
+    if (!valid) {
+        Hmd::SetHeadPoses(nullptr);
+        return true;
+    }
+    Hmd::HeadPoses poses{};
+    for (std::uint32_t eye = 0; eye < kEyes; ++eye) {
+        const auto& pose = views[eye].pose;
+        poses.eyes[eye] = {{pose.position.x, pose.position.y, pose.position.z}, {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w}};
+    }
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    constexpr XrSpaceLocationFlags validHead = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(rt.xrLocateSpace(rt.viewSpace, rt.space, time, &head)) || (head.locationFlags & validHead) != validHead) {
+        Hmd::SetHeadPoses(nullptr);
+        return true;
+    }
+    poses.head = {{head.pose.position.x, head.pose.position.y, head.pose.position.z}, {head.pose.orientation.x, head.pose.orientation.y, head.pose.orientation.z, head.pose.orientation.w}};
+    Hmd::SetHeadPoses(&poses);
+    return true;
+}
+
+bool RenderFrame(Runtime& rt, const XrFrameState& frame, const std::array<XrView, kEyes>& views) {
     std::array<XrCompositionLayerProjectionView, kEyes> projection{};
     std::array<VkImage, kEyes> images{};
     for (std::uint32_t eye = 0; eye < kEyes; ++eye) {
@@ -374,11 +423,13 @@ bool RenderFrame(Runtime& rt, const XrFrameState& frame) {
     layer.space = rt.space;
     if (drawn) {
         std::array<XrView, kEyes> headViews{XrView{XR_TYPE_VIEW}, XrView{XR_TYPE_VIEW}};
-        XrViewLocateInfo headLocate = locate;
+        XrViewLocateInfo headLocate{XR_TYPE_VIEW_LOCATE_INFO};
+        headLocate.viewConfigurationType = kViewConfiguration;
+        headLocate.displayTime = frame.predictedDisplayTime;
         headLocate.space = rt.viewSpace;
         XrViewState headState{XR_TYPE_VIEW_STATE};
         std::uint32_t headLocated = 0;
-        if (XR_SUCCEEDED(rt.xrLocateViews(rt.session, &headLocate, &headState, kEyes, &headLocated, headViews.data())) && headLocated == kEyes && (headState.viewStateFlags & valid) == valid) {
+        if (XR_SUCCEEDED(rt.xrLocateViews(rt.session, &headLocate, &headState, kEyes, &headLocated, headViews.data())) && headLocated == kEyes && (headState.viewStateFlags & ValidViews) == ValidViews) {
             layer.space = rt.viewSpace;
             for (std::uint32_t eye = 0; eye < kEyes; ++eye) projection[eye].pose = headViews[eye].pose;
         }
@@ -391,6 +442,169 @@ bool RenderFrame(Runtime& rt, const XrFrameState& frame) {
 void SetSessionActive(bool active) {
     sessionActive = active;
     Hmd::SetSession(active);
+}
+
+XrPath Path(Runtime& rt, const char* text) {
+    XrPath path = XR_NULL_PATH;
+    rt.xrStringToPath(rt.instance, text, &path);
+    return path;
+}
+
+bool CreateAction(Runtime& rt, XrAction& action, const char* name, const char* localized, XrActionType type) {
+    XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+    std::snprintf(info.actionName, sizeof(info.actionName), "%s", name);
+    std::snprintf(info.localizedActionName, sizeof(info.localizedActionName), "%s", localized);
+    info.actionType = type;
+    info.countSubactionPaths = static_cast<std::uint32_t>(rt.hands.size());
+    info.subactionPaths = rt.hands.data();
+    return Check(rt.xrCreateAction(rt.actionSet, &info, &action), "xrCreateAction");
+}
+
+bool CreateInput(Runtime& rt) {
+    XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::snprintf(setInfo.actionSetName, sizeof(setInfo.actionSetName), "vr_controllers");
+    std::snprintf(setInfo.localizedActionSetName, sizeof(setInfo.localizedActionSetName), "VR controllers");
+    if (!Check(rt.xrCreateActionSet(rt.instance, &setInfo, &rt.actionSet), "xrCreateActionSet")) return false;
+    rt.hands = {Path(rt, "/user/hand/left"), Path(rt, "/user/hand/right")};
+    if (!CreateAction(rt, rt.gripPose, "grip_pose", "Controller pose", XR_ACTION_TYPE_POSE_INPUT) || !CreateAction(rt, rt.aimPose, "aim_pose", "Pointer pose", XR_ACTION_TYPE_POSE_INPUT)
+        || !CreateAction(rt, rt.trigger, "trigger", "Trigger (L2/R2)", XR_ACTION_TYPE_FLOAT_INPUT) || !CreateAction(rt, rt.squeeze, "grip", "Grip (L1/R1)", XR_ACTION_TYPE_FLOAT_INPUT)
+        || !CreateAction(rt, rt.stick, "stick", "Stick", XR_ACTION_TYPE_VECTOR2F_INPUT) || !CreateAction(rt, rt.stickClick, "stick_click", "Stick click (L3/R3)", XR_ACTION_TYPE_BOOLEAN_INPUT)
+        || !CreateAction(rt, rt.primary, "primary", "Square / Cross", XR_ACTION_TYPE_BOOLEAN_INPUT) || !CreateAction(rt, rt.secondary, "secondary", "Triangle / Circle", XR_ACTION_TYPE_BOOLEAN_INPUT)
+        || !CreateAction(rt, rt.menu, "menu", "Create / Options", XR_ACTION_TYPE_BOOLEAN_INPUT) || !CreateAction(rt, rt.haptic, "haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT)) {
+        return false;
+    }
+    const auto suggest = [&](const char* profile, std::initializer_list<std::pair<XrAction, const char*>> bindings) {
+        std::vector<XrActionSuggestedBinding> suggested;
+        for (const auto& [action, path] : bindings) suggested.push_back({action, Path(rt, path)});
+        XrInteractionProfileSuggestedBinding info{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        info.interactionProfile = Path(rt, profile);
+        info.countSuggestedBindings = static_cast<std::uint32_t>(suggested.size());
+        info.suggestedBindings = suggested.data();
+        return Check(rt.xrSuggestInteractionProfileBindings(rt.instance, &info), profile);
+    };
+    const bool touch = suggest("/interaction_profiles/oculus/touch_controller", {
+        {rt.gripPose, "/user/hand/left/input/grip/pose"}, {rt.gripPose, "/user/hand/right/input/grip/pose"},
+        {rt.aimPose, "/user/hand/left/input/aim/pose"}, {rt.aimPose, "/user/hand/right/input/aim/pose"},
+        {rt.trigger, "/user/hand/left/input/trigger/value"}, {rt.trigger, "/user/hand/right/input/trigger/value"},
+        {rt.squeeze, "/user/hand/left/input/squeeze/value"}, {rt.squeeze, "/user/hand/right/input/squeeze/value"},
+        {rt.stick, "/user/hand/left/input/thumbstick"}, {rt.stick, "/user/hand/right/input/thumbstick"},
+        {rt.stickClick, "/user/hand/left/input/thumbstick/click"}, {rt.stickClick, "/user/hand/right/input/thumbstick/click"},
+        {rt.primary, "/user/hand/left/input/x/click"}, {rt.primary, "/user/hand/right/input/a/click"},
+        {rt.secondary, "/user/hand/left/input/y/click"}, {rt.secondary, "/user/hand/right/input/b/click"},
+        {rt.menu, "/user/hand/left/input/menu/click"},
+        {rt.haptic, "/user/hand/left/output/haptic"}, {rt.haptic, "/user/hand/right/output/haptic"}});
+    const bool index = suggest("/interaction_profiles/valve/index_controller", {
+        {rt.gripPose, "/user/hand/left/input/grip/pose"}, {rt.gripPose, "/user/hand/right/input/grip/pose"},
+        {rt.aimPose, "/user/hand/left/input/aim/pose"}, {rt.aimPose, "/user/hand/right/input/aim/pose"},
+        {rt.trigger, "/user/hand/left/input/trigger/value"}, {rt.trigger, "/user/hand/right/input/trigger/value"},
+        {rt.squeeze, "/user/hand/left/input/squeeze/value"}, {rt.squeeze, "/user/hand/right/input/squeeze/value"},
+        {rt.stick, "/user/hand/left/input/thumbstick"}, {rt.stick, "/user/hand/right/input/thumbstick"},
+        {rt.stickClick, "/user/hand/left/input/thumbstick/click"}, {rt.stickClick, "/user/hand/right/input/thumbstick/click"},
+        {rt.primary, "/user/hand/left/input/a/click"}, {rt.primary, "/user/hand/right/input/a/click"},
+        {rt.secondary, "/user/hand/left/input/b/click"}, {rt.secondary, "/user/hand/right/input/b/click"},
+        {rt.haptic, "/user/hand/left/output/haptic"}, {rt.haptic, "/user/hand/right/output/haptic"}});
+    if (!touch && !index) return false;
+    for (std::size_t hand = 0; hand < rt.hands.size(); ++hand) {
+        XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        spaceInfo.subactionPath = rt.hands[hand];
+        spaceInfo.poseInActionSpace.orientation.w = 1.0f;
+        spaceInfo.action = rt.gripPose;
+        if (!Check(rt.xrCreateActionSpace(rt.session, &spaceInfo, &rt.gripSpaces[hand]), "xrCreateActionSpace grip")) return false;
+        spaceInfo.action = rt.aimPose;
+        if (!Check(rt.xrCreateActionSpace(rt.session, &spaceInfo, &rt.aimSpaces[hand]), "xrCreateActionSpace aim")) return false;
+    }
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attach.countActionSets = 1;
+    attach.actionSets = &rt.actionSet;
+    return Check(rt.xrAttachSessionActionSets(rt.session, &attach), "xrAttachSessionActionSets");
+}
+
+void StorePose(const XrPosef& pose, float* out) {
+    out[0] = pose.position.x;
+    out[1] = pose.position.y;
+    out[2] = pose.position.z;
+    out[3] = pose.orientation.x;
+    out[4] = pose.orientation.y;
+    out[5] = pose.orientation.z;
+    out[6] = pose.orientation.w;
+}
+
+void ReadInput(Runtime& rt, XrTime time) {
+    if (rt.actionSet == XR_NULL_HANDLE) return;
+    const XrActiveActionSet active{rt.actionSet, XR_NULL_PATH};
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+    sync.countActiveActionSets = 1;
+    sync.activeActionSets = &active;
+    if (rt.xrSyncActions(rt.session, &sync) != XR_SUCCESS) {
+        Hmd::ReleaseControllers();
+        return;
+    }
+    const bool headTracked = Hmd::HeadTracked();
+    const XrSpace base = headTracked ? rt.space : rt.viewSpace;
+    for (std::uint32_t hand = 0; hand < rt.hands.size(); ++hand) {
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        get.subactionPath = rt.hands[hand];
+        const auto pressed = [&](XrAction action) {
+            get.action = action;
+            XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+            return XR_SUCCEEDED(rt.xrGetActionStateBoolean(rt.session, &get, &state)) && state.isActive && state.currentState;
+        };
+        const auto value = [&](XrAction action) {
+            get.action = action;
+            XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+            return XR_SUCCEEDED(rt.xrGetActionStateFloat(rt.session, &get, &state)) && state.isActive ? state.currentState : 0.0f;
+        };
+        AgcDriverHmdController controller{};
+        controller.buttons = (pressed(rt.primary) ? Hmd::ControllerPrimary : 0u) | (pressed(rt.secondary) ? Hmd::ControllerSecondary : 0u)
+            | (pressed(rt.stickClick) ? Hmd::ControllerStickClick : 0u) | (pressed(rt.menu) ? Hmd::ControllerMenu : 0u);
+        controller.trigger = value(rt.trigger);
+        controller.squeeze = value(rt.squeeze);
+        get.action = rt.stick;
+        XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
+        if (XR_SUCCEEDED(rt.xrGetActionStateVector2f(rt.session, &get, &stick)) && stick.isActive) {
+            controller.stick[0] = stick.currentState.x;
+            controller.stick[1] = stick.currentState.y;
+        }
+        XrSpaceLocation grip{XR_TYPE_SPACE_LOCATION};
+        XrSpaceLocation aim{XR_TYPE_SPACE_LOCATION};
+        constexpr XrSpaceLocationFlags valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        if (XR_SUCCEEDED(rt.xrLocateSpace(rt.gripSpaces[hand], base, time, &grip)) && (grip.locationFlags & valid) == valid
+            && XR_SUCCEEDED(rt.xrLocateSpace(rt.aimSpaces[hand], base, time, &aim)) && (aim.locationFlags & valid) == valid) {
+            controller.tracked = 1;
+            StorePose(grip.pose, controller.grip);
+            StorePose(aim.pose, controller.aim);
+        }
+        Hmd::SetController(hand, controller, headTracked);
+        if (const float amplitude = Hmd::TakeHaptic(hand); amplitude >= 0.0f) {
+            XrHapticVibration vibration{XR_TYPE_HAPTIC_VIBRATION};
+            vibration.amplitude = amplitude;
+            vibration.duration = amplitude > 0.0f ? 100'000'000 : XR_MIN_HAPTIC_DURATION;
+            vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
+            XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO};
+            info.action = rt.haptic;
+            info.subactionPath = rt.hands[hand];
+            rt.xrApplyHapticFeedback(rt.session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+        }
+    }
+}
+
+bool Recenter(Runtime& rt, XrTime time) {
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    constexpr XrSpaceLocationFlags valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(rt.xrLocateSpace(rt.viewSpace, rt.localSpace, time, &head)) || (head.locationFlags & valid) != valid) return false;
+    const auto& q = head.pose.orientation;
+    const float forwardX = -2.0f * (q.x * q.z + q.w * q.y);
+    const float forwardZ = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+    const float yaw = std::atan2(-forwardX, -forwardZ);
+    XrReferenceSpaceCreateInfo info{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    info.poseInReferenceSpace.orientation = {0.0f, std::sin(0.5f * yaw), 0.0f, std::cos(0.5f * yaw)};
+    info.poseInReferenceSpace.position = head.pose.position;
+    XrSpace recentered = XR_NULL_HANDLE;
+    if (!Check(rt.xrCreateReferenceSpace(rt.session, &info, &recentered), "xrCreateReferenceSpace recenter")) return false;
+    if (rt.space != rt.localSpace) rt.xrDestroySpace(rt.space);
+    rt.space = recentered;
+    return true;
 }
 
 void FrameLoop(std::stop_token stop, Runtime* rt) {
@@ -444,7 +658,12 @@ void FrameLoop(std::stop_token stop, Runtime* rt) {
             std::lock_guard queueLock(Graphics::HeadsetQueueMutex());
             if (!Check(rt->xrBeginFrame(rt->session, &beginInfo), "xrBeginFrame")) return;
         }
-        if (!(frame.shouldRender && visible ? RenderFrame(*rt, frame) : EndFrame(*rt, frame, nullptr))) return;
+        if (Hmd::TakeRecenter() && !Recenter(*rt, frame.predictedDisplayTime)) Hmd::RequestRecenter();
+        ReadInput(*rt, frame.predictedDisplayTime);
+        std::array<XrView, kEyes> views{XrView{XR_TYPE_VIEW}, XrView{XR_TYPE_VIEW}};
+        bool located = false;
+        if (!LocateHead(*rt, frame.predictedDisplayTime, views, located)) return;
+        if (!(located && frame.shouldRender && visible ? RenderFrame(*rt, frame, views) : EndFrame(*rt, frame, nullptr))) return;
         if (++frames == 1) APS5_LOG_OUT("[openxr] first frame submitted, period %lld ns", static_cast<long long>(frame.predictedDisplayPeriod));
     }
 }
@@ -594,10 +813,12 @@ bool StartSession(const SessionVulkan& vk) {
     spaceInfo.poseInReferenceSpace.orientation.w = 1.0f;
     XrReferenceSpaceCreateInfo viewInfo = spaceInfo;
     viewInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-    if (!Check(rt.xrCreateReferenceSpace(rt.session, &spaceInfo, &rt.space), "xrCreateReferenceSpace") || !Check(rt.xrCreateReferenceSpace(rt.session, &viewInfo, &rt.viewSpace), "xrCreateReferenceSpace view") || !CreateSwapchains(rt)) {
+    if (!Check(rt.xrCreateReferenceSpace(rt.session, &spaceInfo, &rt.localSpace), "xrCreateReferenceSpace") || !Check(rt.xrCreateReferenceSpace(rt.session, &viewInfo, &rt.viewSpace), "xrCreateReferenceSpace view") || !CreateSwapchains(rt)) {
         StopSession(rt);
         return false;
     }
+    rt.space = rt.localSpace;
+    if (!CreateInput(rt)) APS5_LOG_OUT("[openxr] controller input is unavailable", 0);
     rt.ended = false;
     SetSessionActive(true);
     rt.loop = Libc::StartHostJThread(&FrameLoop, &rt);
