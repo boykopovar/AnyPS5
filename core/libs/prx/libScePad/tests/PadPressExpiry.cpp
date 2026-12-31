@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <numbers>
+#include <string_view>
 
 namespace {
 constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
@@ -261,13 +262,51 @@ void CheckPhysicalCapacity(int capacity) {
             std::fprintf(stderr, "capacity %d: timestamps went backwards at %d\n", capacity, i);
         }
     }
-    if (samples[count - 1].timestamp != origin + 460000 || samples[count - 1].buttons != Cross) {
+    const auto expectedButtons = capacity == 1 ? (triangle | Cross) : Cross;
+    if (samples[count - 1].timestamp != origin + 460000 || samples[count - 1].buttons != expectedButtons) {
         ++failures;
         std::fprintf(stderr, "capacity %d: final sample mismatch\n", capacity);
     }
     if (capacity == 2 && (samples[0].timestamp != origin + 150000 || samples[0].buttons != triangle)) {
         ++failures;
         std::fprintf(stderr, "capacity 2: first sample mismatch\n");
+    }
+}
+
+void CheckCommandTimestamps() {
+    constexpr auto path = "pad-cmd-times.commands";
+    auto* file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fclose(file);
+    const auto origin = nowUs;
+    Expect("command start", 0);
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 1 1\n210 50 %u\n", Cross);
+    std::fclose(file);
+    const auto started = origin + 100000;
+    nowUs = started;
+    Expect("command armed", 0);
+    nowUs = started + 300000;
+    Pad::ReadState();
+    nowUs = started + 310000;
+    PadData samples[8]{};
+    const int count = Pad::Read(samples, 8);
+    if (count != 3 || samples[0].timestamp != started + 210000 || samples[0].buttons != Cross ||
+        samples[1].timestamp != started + 260000 || samples[1].buttons != 0 ||
+        samples[2].timestamp != started + 310000 || samples[2].buttons != 0) {
+        ++failures;
+        std::fprintf(stderr, "command timestamps shifted after ReadState: count %d", count);
+        for (int i = 0; i < count; ++i) {
+            std::fprintf(stderr, " [%d: t=%llu b=%x]", i, static_cast<unsigned long long>(samples[i].timestamp - started), samples[i].buttons);
+        }
+        std::fprintf(stderr, "\n");
     }
 }
 
@@ -530,11 +569,17 @@ extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
 extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept { return false; }
 extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long long) noexcept {}
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
     Pad::Initialize();
+    if (argc == 2 && std::string_view(argv[1]) == "commands") {
+        CheckCommandTimestamps();
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 4) { CheckPhysicalTimeline(); return failures == 0 ? 0 : 1; }
-    if (argc == 5) { CheckPhysicalCapacity(2); return failures == 0 ? 0 : 1; }
-    if (argc == 6) { CheckPhysicalCapacity(1); return failures == 0 ? 0 : 1; }
+    if (argc == 5) {
+        CheckPhysicalCapacity(std::string_view(argv[4]) == "cap1" ? 1 : 2);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 || argc == 3) {
         if (argc == 3) CheckMixedDialog();
         else CheckScriptDialog();

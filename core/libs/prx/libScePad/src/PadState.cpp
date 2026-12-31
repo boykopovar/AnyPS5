@@ -403,6 +403,7 @@ Pad::InputScript* Script() {
 
 Pad::InputScript::Frame scriptFrame;
 std::uint64_t scriptSampleAt = 0;
+std::uint64_t forwardedAt = 0;
 
 void MergeScriptFrame(Pad::InputCommandFile::Input& injected, std::uint32_t buttons = ~0u) {
     injected.buttons |= scriptFrame.buttons & buttons;
@@ -554,7 +555,6 @@ void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state
     auto input = change;
     const auto check = scriptFrame.buttons & captured & ~injectedHeldThroughCapture & ~input.buttons;
     auto mask = ~0u;
-    static std::uint64_t forwardedAt = 0;
     auto sampleAt = std::max(at, forwardedAt);
     if (check && at < scriptSampleAt) {
         const auto held = Script()->HeldUntil(at, scriptSampleAt, check,
@@ -629,10 +629,12 @@ void Pad::ReadState(int port, PadData& data) {
     slot.lastReadAt = now;
     if (port == 0 && !withdrawn) {
         if (!InjectedCommands().Empty()) {
+            const auto delivered = forwardedAt;
             for (const auto& change : InjectedCommands().PendingTransitions(now)) {
                 PadData pending;
                 FillBufferedSample(pending, slot, slot.state, change.first, change.second, port, pendingCapture, false);
             }
+            forwardedAt = delivered;
         }
         ApplyRecording(data, now);
     }

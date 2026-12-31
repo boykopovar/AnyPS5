@@ -462,4 +462,8 @@ if(BUILD_TESTING)
     add_test(NAME pad_physical_cap1 COMMAND pad_press_expiry_tests script mixed physical cap1)
     set_tests_properties(pad_physical_cap1 PROPERTIES TIMEOUT 20 ENVIRONMENT
         "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_command_timestamps COMMAND pad_press_expiry_tests commands)
+    set_tests_properties(pad_command_timestamps PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=;APS5_PAD_INPUT_FILE=pad-cmd-times.commands;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 endif()
