@@ -1093,7 +1093,7 @@ std::pair<std::uintptr_t, std::uintptr_t> WithResidentRuns(std::uintptr_t begin,
     auto end = begin + bytes;
     std::uintptr_t start = 0;
     std::uintptr_t stop = 0;
-    if (WindowsMappings::Get().ResidentSpan(begin, bytes, &start, &stop)) {
+    if (WindowsMappings::Get().TrapFenceSpan(begin, bytes, &start, &stop)) {
         begin = std::min(begin, start);
         end = std::max(end, stop);
     }
@@ -1129,7 +1129,7 @@ private:
 class SectionTrapFence {
 public:
     SectionTrapFence(void* section, std::uint64_t offset, std::size_t bytes) {
-        const auto runs = WindowsMappings::Get().ResidentRunsOfSection(section, offset, bytes);
+        const auto runs = WindowsMappings::Get().SectionTrapRuns(section, offset, bytes);
         _runs.reserve(runs.size());
         try {
             for (const auto& run : runs) {

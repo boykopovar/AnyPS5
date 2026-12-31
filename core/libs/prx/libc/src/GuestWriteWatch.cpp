@@ -2880,13 +2880,8 @@ public:
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
-        if (!GuestArena::WindowsMappings::Get().BeginReadTrap(first, last)) return false;
         _trapping.store(true, std::memory_order_release);
-        if (!protect(first, last, PAGE_NOACCESS)) {
-            GuestArena::WindowsMappings::Get().EndReadTrap(first, last, true);
-            ++_generation;
-            return false;
-        }
+        if (!GuestArena::WindowsMappings::Get().BeginReadTrap(first, last)) return false;
         _traps.push_back(std::move(trap));
         return true;
     }
@@ -3193,11 +3188,10 @@ private:
             const auto stop = std::find(run, trap.open.end(), 0);
             const auto first = trap.first + static_cast<std::uintptr_t>(run - trap.open.begin()) * PageBytes;
             const auto last = trap.first + static_cast<std::uintptr_t>(stop - trap.open.begin()) * PageBytes;
-            if (protect(first, last, PAGE_NOACCESS)) {
+            if (GuestArena::WindowsMappings::Get().RearmReadTrap(first, last)) {
                 std::fill(run, stop, std::uint8_t{0});
                 changed = true;
             } else {
-                protect(first, last, PAGE_READWRITE);
                 all = false;
             }
             run = stop;
