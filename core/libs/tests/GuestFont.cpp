@@ -551,8 +551,8 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
     }
 
-    const auto checkArabic = [&](const std::uint32_t* input, const std::uint32_t* expected,
-                                 const unsigned* logical, std::uint32_t length, int form) {
+    const auto checkVisual = [&](const std::uint32_t* input, const std::uint32_t* expected,
+                                 const unsigned* logical, std::uint32_t length, int form, bool firstRtl = true) {
         ParsedCodes codesIn{input, length, 0, font};
         FontTextSource src{};
         FontString str = nullptr;
@@ -574,7 +574,8 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
             Require(text[i].characterCode == input[i] && text[i].textOrder == input + i);
         }
         int level = 0;
-        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && (level & 1));
+        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && ((level & 1) != 0) == firstRtl);
+        if (input == latinCodes) Require(render == text);
         Require(!sceFontWritingRefersRenderStep(&writing));
         Require(sceFontWritingInit(&writing, str, text) == SCE_FONT_OK);
         Require(sceFontWritingRefersRenderStep(&writing));
@@ -601,30 +602,71 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         }
         Require(sceFontDestroyString(&str) == SCE_FONT_OK);
     };
+    const unsigned forwardThree[]{0, 1, 2};
+    checkVisual(latinCodes, latinCodes, forwardThree, 3, 0x10, false);
+    const std::uint32_t hebrewVisual[]{0x05DC, 0x05E9};
+    const unsigned reverseTwo[]{1, 0};
+    checkVisual(hebrewCodes, hebrewVisual, reverseTwo, 2, 0x10);
+    const std::uint32_t hebrewLines[]{0x05E9, 0x05DC, '\n', 0x05D0, 0x05D1};
+    const std::uint32_t hebrewLinesVisual[]{0x05DC, 0x05E9, '\n', 0x05D1, 0x05D0};
+    const unsigned lineOrder[]{1, 0, 2, 4, 3};
+    checkVisual(hebrewLines, hebrewLinesVisual, lineOrder, 5, 0x10);
+    const std::uint32_t marked[]{0x05E9, 0x05B0, 0x05DC};
+    const std::uint32_t markedVisual[]{0x05DC, 0x05E9, 0x05B0};
+    const unsigned markedOrder[]{2, 0, 1};
+    checkVisual(marked, markedVisual, markedOrder, 3, 0x10);
+    const std::uint32_t marks[]{0x05E9, 0x05B0, 0x05C1, 0x05DC, 0x05B7};
+    const std::uint32_t marksVisual[]{0x05DC, 0x05B7, 0x05E9, 0x05B0, 0x05C1};
+    const unsigned marksOrder[]{3, 4, 0, 1, 2};
+    checkVisual(marks, marksVisual, marksOrder, 5, 0x10);
+    const std::uint32_t latinMark[]{'A', 0x0301, 0x05E9, 0x05DC};
+    const std::uint32_t latinMarkVisual[]{'A', 0x0301, 0x05DC, 0x05E9};
+    const unsigned latinMarkOrder[]{0, 1, 3, 2};
+    checkVisual(latinMark, latinMarkVisual, latinMarkOrder, 4, 0x10, false);
+    const std::uint32_t lrmRun[]{'A', 0x200E, 0x05E9, 0x05B0, 0x05DC};
+    const std::uint32_t lrmRunVisual[]{'A', 0x200E, 0x05DC, 0x05E9, 0x05B0};
+    const unsigned lrmOrder[]{0, 1, 4, 2, 3};
+    checkVisual(lrmRun, lrmRunVisual, lrmOrder, 5, 0x10, false);
+    const std::uint32_t hebrewDigits[]{0x05E9, 0x05DC, ' ', '1', '2'};
+    const std::uint32_t hebrewDigitsVisual[]{'1', '2', ' ', 0x05DC, 0x05E9};
+    const unsigned hebrewDigitsOrder[]{3, 4, 2, 1, 0};
+    checkVisual(hebrewDigits, hebrewDigitsVisual, hebrewDigitsOrder, 5, 0x10);
+    const std::uint32_t mixed[]{'A', 0x05E9, 0x05DC};
+    const std::uint32_t mixedVisual[]{'A', 0x05DC, 0x05E9};
+    const unsigned mixedOrder[]{0, 2, 1};
+    checkVisual(mixed, mixedVisual, mixedOrder, 3, 0x10, false);
+    const std::uint32_t hebrewBrackets[]{0x05E9, '(', 0x05DC, ')'};
+    const std::uint32_t hebrewBracketsVisual[]{'(', 0x05DC, ')', 0x05E9};
+    const unsigned reverseFour[]{3, 2, 1, 0};
+    checkVisual(hebrewBrackets, hebrewBracketsVisual, reverseFour, 4, 0x10);
+    const std::uint32_t adlam[]{0x1E900, 0x1E901, 0x1F680};
+    const std::uint32_t adlamVisual[]{0x1F680, 0x1E901, 0x1E900};
+    const unsigned reverseThree[]{2, 1, 0};
+    checkVisual(adlam, adlamVisual, reverseThree, 3, 0x10);
     const std::uint32_t boost[]{0x62A, 0x639, 0x632, 0x64A, 0x632};
     const std::uint32_t boostVisual[]{0xFEB0, 0xFEF3, 0xFEB0, 0xFECC, 0xFE97};
     const unsigned reverseFive[]{4, 3, 2, 1, 0};
-    checkArabic(boost, boostVisual, reverseFive, 5, 0x12);
+    checkVisual(boost, boostVisual, reverseFive, 5, 0x12);
     const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
     const std::uint32_t scanVisual[]{'1', '2', ' ', 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned scanOrder[]{4, 5, 3, 2, 1, 0};
-    checkArabic(scan, scanVisual, scanOrder, 6, 0x11);
+    checkVisual(scan, scanVisual, scanOrder, 6, 0x11);
     const std::uint32_t icon[]{0x641, 0x62D, 0x635, 0x1F680};
     const std::uint32_t iconVisual[]{0x1F680, 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned iconOrder[]{3, 2, 1, 0};
-    checkArabic(icon, iconVisual, iconOrder, 4, 0x11);
+    checkVisual(icon, iconVisual, iconOrder, 4, 0x11);
     const std::uint32_t leadingIcon[]{0x1F680, 0x641, 0x62D, 0x635};
     const std::uint32_t leadingIconVisual[]{0xFEBA, 0xFEA4, 0xFED3, 0x1F680};
-    checkArabic(leadingIcon, leadingIconVisual, iconOrder, 4, 0x10);
+    checkVisual(leadingIcon, leadingIconVisual, iconOrder, 4, 0x10);
     const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
     const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
-    checkArabic(enter, enterVisual, iconOrder, 4, 0x11);
+    checkVisual(enter, enterVisual, iconOrder, 4, 0x11);
     const std::uint32_t finalLigature[]{0x62F, ' ', 0x644, 0x627};
     const std::uint32_t finalVisual[]{0, 0xFEFB, ' ', 0x62F};
-    checkArabic(finalLigature, finalVisual, iconOrder, 4, 0x11);
+    checkVisual(finalLigature, finalVisual, iconOrder, 4, 0x11);
     const std::uint32_t brackets[]{0x62F, '(', 0x62F, ')'};
     const std::uint32_t bracketVisual[]{'(', 0x62F, ')', 0x62F};
-    checkArabic(brackets, bracketVisual, iconOrder, 4, 0x11);
+    checkVisual(brackets, bracketVisual, iconOrder, 4, 0x11);
 
     const std::vector<std::uint32_t> longRtl(3000, 0x62F);
     for (bool warm : {false, true}) {

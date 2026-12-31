@@ -129,6 +129,7 @@ struct HtileFillNote {
     std::size_t copyBytes = 0u;
     std::uint64_t copiesBefore = 0u;
     std::uint64_t spanId = 0u;
+    std::uint64_t surfaceNote = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);

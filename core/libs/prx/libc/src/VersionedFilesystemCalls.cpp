@@ -35,6 +35,7 @@ constexpr std::int64_t MicrosecondsPerSecond = 1000000;
 constexpr std::int64_t NanosecondsPerMicrosecond = 1000;
 
 std::atomic<const FilesystemForwards_nid_no_patch*> registeredForwards{nullptr};
+std::atomic<const FilesystemLinkForwards_nid_no_patch*> registeredLinkForwards{nullptr};
 
 const FilesystemForwards_nid_no_patch& Kernel(const char* function) {
     const auto* forwards = registeredForwards.load(std::memory_order_acquire);
@@ -106,6 +107,14 @@ void RegisterFilesystemForwards_nid_no_patch(const FilesystemForwards_nid_no_pat
 
 const FilesystemForwards_nid_no_patch* RegisteredFilesystemForwards_nid_no_patch() {
     return registeredForwards.load(std::memory_order_acquire);
+}
+
+void RegisterFilesystemLinkForwards_nid_no_patch(const FilesystemLinkForwards_nid_no_patch* forwards) {
+    registeredLinkForwards.store(forwards, std::memory_order_release);
+}
+
+const FilesystemLinkForwards_nid_no_patch* RegisteredFilesystemLinkForwards_nid_no_patch() {
+    return registeredLinkForwards.load(std::memory_order_acquire);
 }
 
 int APS5_VABI _ZNSt8__sce_v210filesystem6_LstatEPKcPNS0_5permsEPi_nid_postfix(const char* path, int* perms, int* error) {
