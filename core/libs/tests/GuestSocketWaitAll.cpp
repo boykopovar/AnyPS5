@@ -252,6 +252,7 @@ static void PeerResets() {
 
 #ifndef _WIN32
 static void UrgentDataArrives(Call call, const std::string& step) {
+    ++steps;
     const int listener = socket_nid_postfix(Inet, Stream, 0);
     std::array<std::uint8_t, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
     std::uint32_t size = address.size();
