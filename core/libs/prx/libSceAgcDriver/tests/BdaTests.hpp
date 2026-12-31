@@ -31,6 +31,7 @@ void RunAddressCopyCapMirrorTests(const AgcDriver::Graphics::Context& context, c
 void RunUnwatchedMirrorImportTests(const AgcDriver::Graphics::Context& context, const BdaTestAccess& access, int frames);
 void RunGuestAllocationTests();
 void RunGuestLeaseWaitTests();
+void RunGuestPinWaiterTests();
 void RunUnmappedGapTests();
 void RunVanishedPageReadTests();
 void RunPageBlockTests();
