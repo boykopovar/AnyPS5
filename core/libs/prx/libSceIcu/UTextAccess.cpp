@@ -18,6 +18,7 @@
 #include "prx/libSceIcu/TerminateBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/utf16.h"
+#include <cerrno>
 #include <string>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,8 @@
 #include <new>
 
 #undef utext_close
+
+UText* SetupUText(UText* text, std::int32_t extraSpace, std::int32_t* status, const char* caller);
 
 static_assert(sizeof(UText) == 144);
 static_assert(offsetof(UText, magic) == 0);
@@ -68,8 +71,36 @@ struct ExtendedText {
     std::max_align_t extension;
 };
 
-bool Failed(const std::int32_t* status) {
-    return status == nullptr || *status > 0;
+std::int32_t LoadStatus(const std::int32_t* status, const char* caller) {
+    std::int32_t incoming = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&incoming, status, sizeof(incoming));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+    return incoming;
+}
+
+bool Failed(const std::int32_t* status, const char* caller) {
+    return status == nullptr || LoadStatus(status, caller) > 0;
+}
+
+void StoreStatus(std::int32_t* status, std::int32_t value, const char* caller) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+}
+
+UText* OpenUChars(UText* text, const char16_t* source, std::int64_t length, std::int32_t* status, const char* caller);
+
+std::int32_t TerminateUChars(char16_t* destination, std::int32_t capacity, std::int32_t length, std::int32_t* status,
+                             const char* caller) {
+    if (status == nullptr) return u_terminateUChars_nid_postfix(destination, capacity, length, nullptr);
+    const std::int32_t incoming = LoadStatus(status, caller);
+    std::int32_t local = incoming;
+    const std::int32_t result = u_terminateUChars_nid_postfix(destination, capacity, length, &local);
+    if (local != incoming) StoreStatus(status, local, caller);
+    return result;
 }
 
 bool Valid(const UText* text) {
@@ -106,11 +137,11 @@ void AdjustPointer(UText* destination, const void** pointer, const UText* source
     }
 }
 
-UText* ShallowClone(UText* destination, const UText* source, std::int32_t* status) {
-    if (Failed(status)) return nullptr;
+UText* ShallowClone(UText* destination, const UText* source, std::int32_t* status, const char* caller) {
+    if (Failed(status, caller)) return nullptr;
     const std::int32_t extraSize = source->extraSize;
-    destination = utext_setup_nid_postfix(destination, extraSize, status);
-    if (Failed(status)) return destination;
+    destination = SetupUText(destination, extraSize, status, caller);
+    if (Failed(status, caller)) return destination;
     void* destinationExtra = destination->pExtra;
     const std::int32_t flags = destination->flags;
     std::int32_t copySize = source->sizeOfStruct;
@@ -202,9 +233,9 @@ std::int8_t APS5_VABI IteratorAccess(UText* text, std::int64_t index, std::int8_
 
 std::int32_t APS5_VABI IteratorExtract(UText* text, std::int64_t start, std::int64_t limit, char16_t* out,
                                       std::int32_t capacity, std::int32_t* status) {
-    if (Failed(status)) return 0;
+    if (Failed(status, "utext_extract_nid_postfix")) return 0;
     if (capacity < 0 || (!out && capacity) || start > limit) {
-        *status = Icu::IllegalArgument;
+        StoreStatus(status, Icu::IllegalArgument, "utext_extract_nid_postfix");
         return 0;
     }
     using Seek = std::int32_t (APS5_VABI*)(void*, std::int32_t);
@@ -227,7 +258,7 @@ std::int32_t APS5_VABI IteratorExtract(UText* text, std::int64_t start, std::int
         pos += size;
         if (size > capacity - needed) {
             needed += size;
-            *status = Icu::BufferOverflow;
+            StoreStatus(status, Icu::BufferOverflow, "utext_extract_nid_postfix");
             continue;
         }
         char16_t units[2];
@@ -241,27 +272,27 @@ std::int32_t APS5_VABI IteratorExtract(UText* text, std::int64_t start, std::int
     if (!prefixUnits.empty() && !GuestCopyOut_nid_no_patch(out, prefixUnits.data(), prefixUnits.size() * sizeof(*out))) {
         APS5_INVALID_ARG_EX;
     }
-    u_terminateUChars_nid_postfix(out, capacity, needed, status);
+    TerminateUChars(out, capacity, needed, status, "utext_extract_nid_postfix");
     return needed;
 }
 
 UText* APS5_VABI IteratorClone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
-    if (Failed(status)) return nullptr;
+    if (Failed(status, "utext_clone_nid_postfix")) return nullptr;
     if (deep) {
-        *status = Icu::UnsupportedError;
+        StoreStatus(status, Icu::UnsupportedError, "utext_clone_nid_postfix");
         return nullptr;
     }
     if (destination) {
         if (!GuestWritable_nid_no_patch(destination, sizeof(*destination))) APS5_INVALID_ARG_EX;
         if (destination->magic != Magic || destination->sizeOfStruct < static_cast<std::int32_t>(sizeof(UText))) {
-            *status = Icu::IllegalArgument;
+            StoreStatus(status, Icu::IllegalArgument, "utext_clone_nid_postfix");
             return destination;
         }
     }
     using Clone = void* (APS5_VABI*)(const void*);
     auto* copy = IteratorMember<Clone>(ReadIterator(source->context), 8)(source->context);
     if (!copy) {
-        *status = MemoryAllocationError;
+        StoreStatus(status, MemoryAllocationError, "utext_clone_nid_postfix");
         return nullptr;
     }
     UText* result = nullptr;
@@ -273,12 +304,12 @@ UText* APS5_VABI IteratorClone(UText* destination, const UText* source, std::int
         staged.extraSize = sizeof(chunks);
         staged.pExtra = reinterpret_cast<UText*>(chunks);
         utext_openCharacterIterator_nid_postfix(&staged, copy, status);
-        if (!Failed(status)) {
+        if (!Failed(status, "utext_clone_nid_postfix")) {
             const auto index = destination == source ? 0 : utext_getNativeIndex_nid_postfix(source);
             utext_setNativeIndex_nid_postfix(&staged, index);
             staged.r = copy;
-            result = ShallowClone(destination, &staged, status);
-            if (!Failed(status)) return result;
+            result = ShallowClone(destination, &staged, status, "utext_clone_nid_postfix");
+            if (!Failed(status, "utext_clone_nid_postfix")) return result;
         }
     } catch (...) {
         ReleaseIterator(copy);
@@ -345,9 +376,9 @@ std::int8_t APS5_VABI StringAccess(UText* text, std::int64_t index, std::int8_t 
 
 std::int32_t APS5_VABI StringExtract(UText* text, std::int64_t start, std::int64_t limit, char16_t* destination,
     std::int32_t destinationCapacity, std::int32_t* status) {
-    if (Failed(status)) return 0;
+    if (Failed(status, "utext_extract_nid_postfix")) return 0;
     if (destinationCapacity < 0 || (destination == nullptr && destinationCapacity > 0) || start > limit) {
-        *status = Icu::IllegalArgument;
+        StoreStatus(status, Icu::IllegalArgument, "utext_extract_nid_postfix");
         return 0;
     }
     // A start at or past the end copies nothing but still terminates the buffer.
@@ -375,33 +406,32 @@ std::int32_t APS5_VABI StringExtract(UText* text, std::int64_t start, std::int64
         ++index;
     }
     text->chunkOffset = index;
-    u_terminateUChars_nid_postfix(destination, destinationCapacity, written, status);
+    TerminateUChars(destination, destinationCapacity, written, status, "utext_extract_nid_postfix");
     return written;
 }
 
 UText* APS5_VABI StringClone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
-    if (Failed(status)) return nullptr;
+    if (Failed(status, "utext_clone_nid_postfix")) return nullptr;
     if (deep != 0) {
         const auto* string = static_cast<const char16_t*>(source->context);
         const std::int64_t length = StringAvailable(const_cast<UText*>(source));
         auto* copy = static_cast<char16_t*>(uprv_malloc_nid_postfix(
             static_cast<std::size_t>(length + 1) * sizeof(char16_t)));
         if (copy == nullptr) {
-            *status = MemoryAllocationError;
+            StoreStatus(status, MemoryAllocationError, "utext_clone_nid_postfix");
             return nullptr;
         }
         std::memcpy(copy, string, static_cast<std::size_t>(length) * sizeof(char16_t));
         copy[length] = 0;
-        destination = utext_openUChars_nid_postfix(destination, copy, length, status);
-        if (Failed(status)) {
-            ReleaseText(copy);
-            return destination;
-        }
+        std::unique_ptr<void, decltype(&ReleaseText)> owned(copy, ReleaseText);
+        destination = OpenUChars(destination, copy, length, status, "utext_clone_nid_postfix");
+        if (Failed(status, "utext_clone_nid_postfix")) return destination;
+        owned.release();
         destination->providerProperties |= ProviderOwnsText;
         utext_setNativeIndex_nid_postfix(destination, utext_getNativeIndex_nid_postfix(source));
         return destination;
     }
-    destination = ShallowClone(destination, source, status);
+    destination = ShallowClone(destination, source, status, "utext_clone_nid_postfix");
     return destination;
 }
 
@@ -444,8 +474,10 @@ std::int8_t APS5_VABI Utf8Access(UText* text, std::int64_t index, std::int8_t fo
 
 std::int32_t APS5_VABI Utf8Extract(UText* text, std::int64_t start, std::int64_t limit, char16_t* output,
                                    std::int32_t capacity, std::int32_t* status) {
-    if (Failed(status)) return 0;
-    const auto length = Icu::Utf8Text::Extract(text->privP, text->chunkOffset, start, limit, output, capacity, *status);
+    if (Failed(status, "utext_extract_nid_postfix")) return 0;
+    std::int32_t local = LoadStatus(status, "utext_extract_nid_postfix");
+    const auto length = Icu::Utf8Text::Extract(text->privP, text->chunkOffset, start, limit, output, capacity, local);
+    if (local != LoadStatus(status, "utext_extract_nid_postfix")) StoreStatus(status, local, "utext_extract_nid_postfix");
     CopyUtf8Chunk(text);
     return length;
 }
@@ -458,10 +490,10 @@ std::int32_t APS5_VABI Utf8ChunkOffset(const UText* text, std::int64_t index) {
     return Icu::Utf8Text::ChunkOffset(text->privP, index);
 }
 
-UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage);
+UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage, const char* caller);
 
 UText* APS5_VABI Utf8Clone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
-    if (Failed(status)) return nullptr;
+    if (Failed(status, "utext_clone_nid_postfix")) return nullptr;
     const auto index = utext_getNativeIndex_nid_postfix(source);
     auto length = source->b;
     const auto* bytes = static_cast<const char*>(source->context);
@@ -472,13 +504,13 @@ UText* APS5_VABI Utf8Clone(UText* destination, const UText* source, std::int8_t 
         copy.length = static_cast<std::size_t>(length);
         auto* buffer = static_cast<char*>(uprv_malloc_nid_postfix(copy.length + 1));
         if (!buffer) {
-            *status = MemoryAllocationError;
+            StoreStatus(status, MemoryAllocationError, "utext_clone_nid_postfix");
             return nullptr;
         }
         try {
             copy.bytes.reset(buffer, ReleaseText);
         } catch (const std::bad_alloc&) {
-            *status = MemoryAllocationError;
+            StoreStatus(status, MemoryAllocationError, "utext_clone_nid_postfix");
             return nullptr;
         }
         std::memcpy(buffer, bytes, copy.length);
@@ -486,8 +518,8 @@ UText* APS5_VABI Utf8Clone(UText* destination, const UText* source, std::int8_t 
         bytes = buffer;
         storage = &copy;
     }
-    auto* result = OpenUtf8(destination, bytes, length, status, storage);
-    if (result && !Failed(status) && index != 0) utext_setNativeIndex_nid_postfix(result, index);
+    auto* result = OpenUtf8(destination, bytes, length, status, storage, "utext_clone_nid_postfix");
+    if (result && !Failed(status, "utext_clone_nid_postfix") && index != 0) utext_setNativeIndex_nid_postfix(result, index);
     return result;
 }
 
@@ -496,14 +528,14 @@ const UTextFuncs Utf8Functions = {
     nullptr, nullptr, Utf8ByteIndex, Utf8ChunkOffset, Utf8Close, nullptr, nullptr, nullptr
 };
 
-UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage) {
+UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage, const char* caller) {
     if (!source && length == 0) source = "";
     if (!storage && Valid(text) && (text->flags & Open) && text->pFuncs == &Utf8Functions && text->p) {
         const auto* owner = static_cast<const Utf8Storage*>(text->p);
         const auto offset = reinterpret_cast<std::uintptr_t>(source) - reinterpret_cast<std::uintptr_t>(owner->bytes.get());
         if (offset <= owner->length) {
             if (length > static_cast<std::int64_t>(owner->length + 1 - offset)) {
-                *status = Icu::IllegalArgument;
+                StoreStatus(status, Icu::IllegalArgument, caller);
                 return nullptr;
             }
             storage = owner;
@@ -513,15 +545,17 @@ UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32
     if (storage) {
         keep.reset(new (std::nothrow) Utf8Storage(*storage));
         if (!keep) {
-            *status = MemoryAllocationError;
+            StoreStatus(status, MemoryAllocationError, caller);
             return nullptr;
         }
     }
+    std::int32_t local = LoadStatus(status, caller);
     std::unique_ptr<void, decltype(&Icu::Utf8Text::Close)> handle(
-        Icu::Utf8Text::Open(source, length, *status), Icu::Utf8Text::Close);
-    if (!handle || Failed(status)) return nullptr;
-    text = utext_setup_nid_postfix(text, 0, status);
-    if (!text || Failed(status)) return text;
+        Icu::Utf8Text::Open(source, length, local), Icu::Utf8Text::Close);
+    if (local != LoadStatus(status, caller)) StoreStatus(status, local, caller);
+    if (!handle || Failed(status, caller)) return nullptr;
+    text = SetupUText(text, 0, status, caller);
+    if (!text || Failed(status, caller)) return text;
     text->context = source;
     text->privP = handle.release();
     text->pFuncs = &Utf8Functions;
@@ -557,16 +591,38 @@ void Access(UText* text, std::int64_t index, std::int8_t forward, std::int8_t* r
     *result = text->pFuncs->access(text, index, forward);
 }
 
+UText* OpenUChars(UText* text, const char16_t* source, std::int64_t length, std::int32_t* status, const char* caller) {
+    if (Failed(status, caller)) return nullptr;
+    if (source == nullptr && length == 0) source = EmptyText;
+    if (source == nullptr || length < -1 || length > INT32_MAX) {
+        StoreStatus(status, Icu::IllegalArgument, caller);
+        return nullptr;
+    }
+    text = SetupUText(text, 0, status, caller);
+    if (!Failed(status, caller)) {
+        text->pFuncs = &StringFunctions;
+        text->context = source;
+        text->providerProperties = ProviderStableChunks;
+        if (length == -1) text->providerProperties |= ProviderLengthIsExpensive;
+        text->a = length;
+        text->chunkContents = source;
+        text->chunkNativeStart = 0;
+        text->chunkNativeLimit = length >= 0 ? length : 0;
+        text->chunkLength = static_cast<std::int32_t>(text->chunkNativeLimit);
+        text->chunkOffset = 0;
+        text->nativeIndexingLimit = text->chunkLength;
+    }
+    return text;
+}
+
 }
 
 UText* Icu::ShallowCloneText_nid_no_patch(UText* destination, const UText* source, std::int32_t* status) {
-    return ShallowClone(destination, source, status);
+    return ShallowClone(destination, source, status, "utext_clone_nid_postfix");
 }
 
-extern "C" {
-
-UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, std::int32_t* status) {
-    if (Failed(status)) return text;
+UText* SetupUText(UText* text, std::int32_t extraSpace, std::int32_t* status, const char* caller) {
+    if (Failed(status, caller)) return text;
     if (text == nullptr) {
         std::int32_t spaceRequired = static_cast<std::int32_t>(sizeof(UText));
         if (extraSpace > 0) {
@@ -575,7 +631,7 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
         }
         text = AllocateText(static_cast<std::size_t>(spaceRequired));
         if (text == nullptr) {
-            *status = MemoryAllocationError;
+            StoreStatus(status, MemoryAllocationError, caller);
             return nullptr;
         }
         std::memset(text, 0, static_cast<std::size_t>(spaceRequired));
@@ -588,14 +644,14 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
         }
     } else {
         if (text->magic != Magic) {
-            *status = Icu::IllegalArgument;
+            StoreStatus(status, Icu::IllegalArgument, caller);
             return text;
         }
         UText* replacement = nullptr;
         if (extraSpace > text->extraSize) {
             replacement = static_cast<UText*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(extraSpace)));
             if (!replacement) {
-                *status = MemoryAllocationError;
+                StoreStatus(status, MemoryAllocationError, caller);
                 return text;
             }
         }
@@ -615,7 +671,7 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
             text->flags |= ExtraHeapAllocated;
         }
     }
-    if (!Failed(status)) {
+    if (!Failed(status, caller)) {
         text->flags |= Open;
         text->context = nullptr;
         text->chunkContents = nullptr;
@@ -642,35 +698,21 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
     return text;
 }
 
+extern "C" {
+
+UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, std::int32_t* status) {
+    return SetupUText(text, extraSpace, status, __func__);
+}
+
 UText* APS5_VABI utext_openUTF8_nid_postfix(UText* text, const char* source, std::int64_t length,
                                             std::int32_t* status) {
-    if (Failed(status)) return nullptr;
-    return OpenUtf8(text, source, length, status, nullptr);
+    if (Failed(status, __func__)) return nullptr;
+    return OpenUtf8(text, source, length, status, nullptr, __func__);
 }
 
 UText* APS5_VABI utext_openUChars_nid_postfix(UText* text, const char16_t* source, std::int64_t length,
     std::int32_t* status) {
-    if (Failed(status)) return nullptr;
-    if (source == nullptr && length == 0) source = EmptyText;
-    if (source == nullptr || length < -1 || length > INT32_MAX) {
-        *status = Icu::IllegalArgument;
-        return nullptr;
-    }
-    text = utext_setup_nid_postfix(text, 0, status);
-    if (!Failed(status)) {
-        text->pFuncs = &StringFunctions;
-        text->context = source;
-        text->providerProperties = ProviderStableChunks;
-        if (length == -1) text->providerProperties |= ProviderLengthIsExpensive;
-        text->a = length;
-        text->chunkContents = source;
-        text->chunkNativeStart = 0;
-        text->chunkNativeLimit = length >= 0 ? length : 0;
-        text->chunkLength = static_cast<std::int32_t>(text->chunkNativeLimit);
-        text->chunkOffset = 0;
-        text->nativeIndexingLimit = text->chunkLength;
-    }
-    return text;
+    return OpenUChars(text, source, length, status, __func__);
 }
 
 UText* APS5_VABI utext_openCharacterIterator_nid_postfix(UText* text, void* iterator, std::int32_t* status) {
@@ -693,8 +735,8 @@ UText* APS5_VABI utext_openCharacterIterator_nid_postfix(UText* text, void* iter
         return nullptr;
     }
     if (text && !GuestWritable_nid_no_patch(text, sizeof(*text))) APS5_INVALID_ARG_EX;
-    text = utext_setup_nid_postfix(text, 2 * IteratorChunk * sizeof(char16_t), status);
-    if (Failed(status)) return text;
+    text = SetupUText(text, 2 * IteratorChunk * sizeof(char16_t), status, __func__);
+    if (Failed(status, __func__)) return text;
     text->pFuncs = &IteratorFunctions;
     text->context = iterator;
     text->a = prefix.end;
@@ -709,11 +751,11 @@ UText* APS5_VABI utext_openCharacterIterator_nid_postfix(UText* text, void* iter
 
 UText* APS5_VABI utext_clone_nid_postfix(UText* destination, const UText* source, std::int8_t deep,
     std::int8_t readOnly, std::int32_t* status) {
-    if (Failed(status) || !Valid(source) || source->pFuncs == nullptr) return destination;
+    if (Failed(status, __func__) || !Valid(source) || source->pFuncs == nullptr) return destination;
     UText* result = source->pFuncs->clone(destination, source, deep, status);
-    if (Failed(status)) return result;
+    if (Failed(status, __func__)) return result;
     if (result == nullptr) {
-        *status = MemoryAllocationError;
+        StoreStatus(status, MemoryAllocationError, __func__);
         return result;
     }
     if (readOnly != 0) result->providerProperties &= ~ProviderWritable;
@@ -968,7 +1010,7 @@ std::int32_t APS5_VABI utext_char32At_nid_postfix(UText* text, std::int64_t nati
 
 std::int32_t APS5_VABI utext_extract_nid_postfix(UText* text, std::int64_t start, std::int64_t limit,
     char16_t* destination, std::int32_t destinationCapacity, std::int32_t* status) {
-    if (Failed(status) || !Valid(text) || text->pFuncs == nullptr || text->pFuncs->extract == nullptr) {
+    if (Failed(status, __func__) || !Valid(text) || text->pFuncs == nullptr || text->pFuncs->extract == nullptr) {
         return 0;
     }
     return text->pFuncs->extract(text, start, limit, destination, destinationCapacity, status);
@@ -976,13 +1018,13 @@ std::int32_t APS5_VABI utext_extract_nid_postfix(UText* text, std::int64_t start
 
 std::int32_t APS5_VABI utext_replace_nid_postfix(UText* text, std::int64_t nativeStart, std::int64_t nativeLimit,
     const char16_t* replacement, std::int32_t replacementLength, std::int32_t* status) {
-    if (Failed(status) || !Valid(text) || text->pFuncs == nullptr) return 0;
+    if (Failed(status, __func__) || !Valid(text) || text->pFuncs == nullptr) return 0;
     if ((text->providerProperties & ProviderWritable) == 0) {
-        *status = NoWritePermission;
+        StoreStatus(status, NoWritePermission, __func__);
         return 0;
     }
     if (text->pFuncs->replace == nullptr) {
-        *status = NoWritePermission;
+        StoreStatus(status, NoWritePermission, __func__);
         return 0;
     }
     return text->pFuncs->replace(text, nativeStart, nativeLimit, replacement, replacementLength, status);
@@ -990,13 +1032,13 @@ std::int32_t APS5_VABI utext_replace_nid_postfix(UText* text, std::int64_t nativ
 
 void APS5_VABI utext_copy_nid_postfix(UText* text, std::int64_t nativeStart, std::int64_t nativeLimit,
     std::int64_t destinationIndex, std::int8_t move, std::int32_t* status) {
-    if (Failed(status) || !Valid(text) || text->pFuncs == nullptr) return;
+    if (Failed(status, __func__) || !Valid(text) || text->pFuncs == nullptr) return;
     if ((text->providerProperties & ProviderWritable) == 0) {
-        *status = NoWritePermission;
+        StoreStatus(status, NoWritePermission, __func__);
         return;
     }
     if (text->pFuncs->copy == nullptr) {
-        *status = NoWritePermission;
+        StoreStatus(status, NoWritePermission, __func__);
         return;
     }
     text->pFuncs->copy(text, nativeStart, nativeLimit, destinationIndex, move, status);

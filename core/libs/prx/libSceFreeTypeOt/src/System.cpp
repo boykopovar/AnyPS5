@@ -6,6 +6,7 @@
 
 #include "prx/libSceFreeTypeOt/include/System.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
@@ -68,13 +69,32 @@ std::string ReadText(const char* source, const char* caller) {
     }
 }
 
+template <typename Source>
 void APS5_VABI StreamClose(GuestStreamRec* stream) {
     GuestStreamRec record = ReadStream(stream, __func__);
-    delete static_cast<std::ifstream*>(record.descriptor);
+    delete static_cast<Source*>(record.descriptor);
     record.descriptor = nullptr;
     record.size = 0;
     record.base = nullptr;
     CopyOut(stream, &record, sizeof(record), __func__);
+}
+
+std::uint64_t APS5_VABI ArchiveIo(GuestStreamRec* stream, std::uint64_t offset, std::uint8_t* buffer, std::uint64_t count) {
+    const GuestStreamRec record = ReadStream(stream, __func__);
+    if (!count) return offset > record.size;
+    const auto& node = *static_cast<const AppArchiveNode*>(record.descriptor);
+    if (offset >= node.Size) return 0;
+    const auto request = std::min(count, node.Size - offset);
+    std::array<std::uint8_t, Chunk> chunk;
+    std::uint64_t total = 0;
+    while (total < request) {
+        const auto wanted = std::min<std::uint64_t>(Chunk, request - total);
+        const auto got = AppArchiveRead_nid_no_patch(node.Handle, offset + total, chunk.data(), wanted);
+        CopyOut(buffer + total, chunk.data(), static_cast<std::size_t>(got), __func__);
+        total += got;
+        if (got < wanted) break;
+    }
+    return total;
 }
 
 std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, std::uint8_t* buffer, std::uint64_t count) {
@@ -102,7 +122,7 @@ std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, s
 }
 
 bool FreeType::OtIsFileStream(const GuestStreamRec& stream) {
-    return stream.read == StreamIo;
+    return stream.read == StreamIo || stream.read == ArchiveIo;
 }
 
 extern "C" {
@@ -120,7 +140,23 @@ int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* fil
     CopyOut(stream, &record, sizeof(record), __func__);
     const std::string path = ReadText(filepathname, __func__);
     std::filesystem::path hostPath;
-    if (ResolvePathError_nid_no_patch(path.c_str(), hostPath) != 0) return CannotOpenResource;
+    if (ResolvePathError_nid_no_patch(path.c_str(), hostPath, false, true) != 0) return CannotOpenResource;
+    if (AppArchiveOnly_nid_no_patch(hostPath)) {
+        auto node = std::make_unique<AppArchiveNode>();
+        if (!AppArchiveLookup_nid_no_patch(hostPath, node.get())) return CannotOpenResource;
+        if (node->Directory) NotImplemented_nid_no_patch(__func__);
+        record.size = node->Size;
+        if (!record.size) {
+            CopyOut(stream, &record, sizeof(record), __func__);
+            return CannotOpenStream;
+        }
+        record.descriptor = node.get();
+        record.read = ArchiveIo;
+        record.close = StreamClose<AppArchiveNode>;
+        CopyOut(stream, &record, sizeof(record), __func__);
+        node.release();
+        return 0;
+    }
     std::error_code error;
     const auto nativePath = NativeVerbatimPath_nid_no_patch(hostPath, error);
     if (error) return CannotOpenResource;
@@ -140,7 +176,7 @@ int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* fil
     file->seekg(0, std::ios::beg);
     record.descriptor = file.get();
     record.read = StreamIo;
-    record.close = StreamClose;
+    record.close = StreamClose<std::ifstream>;
     CopyOut(stream, &record, sizeof(record), __func__);
     file.release();
     return 0;

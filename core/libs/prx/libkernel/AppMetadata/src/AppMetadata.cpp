@@ -213,6 +213,11 @@ bool HasAppParamJson_nid_no_patch() {
     return fileExists(ResolvePath_nid_no_patch(AppMetadataParamJsonGuestPath));
 }
 
+bool HasAppMetadata_nid_no_patch() {
+    return fileExists(ResolvePath_nid_no_patch(AppMetadataParamJsonGuestPath)) ||
+           fileExists(ResolvePath_nid_no_patch(AppMetadataParamSfoGuestPath));
+}
+
 AppContentVersion GetAppContentVersion_nid_no_patch() {
     ensureTitleLoaded();
     AppContentVersion result{};

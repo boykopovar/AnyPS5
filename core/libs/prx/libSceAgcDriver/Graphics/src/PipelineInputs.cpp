@@ -28,46 +28,6 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
-struct TargetFlag {
-    const char* name;
-    bool ShaderRecompiler::SpirvTarget::*member;
-    bool offWhenAbsent = false;
-};
-
-constexpr std::array<TargetFlag, 18> targetFlags{{
-    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
-    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
-    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
-    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
-    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
-    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
-    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
-    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
-    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
-    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
-    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
-    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
-    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
-    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
-    {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
-    {"nullDescriptor", &ShaderRecompiler::SpirvTarget::nullDescriptor},
-    {"runtimeBufferDescriptors", &ShaderRecompiler::SpirvTarget::runtimeBufferDescriptors},
-    {"allowBdaLookupUnroll", &ShaderRecompiler::SpirvTarget::allowBdaLookupUnroll},
-}};
-
-constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
-    {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
-    {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
-    {"laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle},
-    {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
-}};
-
-constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
-constexpr const char* BindlessImagesName = "bindlessImages";
-constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
-constexpr const char* ConvertedSamplesName = "convertedSamples";
-constexpr const char* LayerRowSamplesName = "layerRowSamples";
-
 constexpr const char* ShutdownIncomplete = "incomplete: the input store's writer did not finish its work";
 
 std::filesystem::path incompletePath(const std::filesystem::path& store) {
@@ -139,6 +99,46 @@ std::string markReason(const IncompleteMark& mark) {
     const auto unresolved = mark.unknownGeneration ? ", unresolved store generation" : "";
     return std::string(ShutdownIncomplete) + " (" + mark.detail + unresolved + ")";
 }
+
+struct TargetFlag {
+    const char* name;
+    bool ShaderRecompiler::SpirvTarget::*member;
+    bool offWhenAbsent = false;
+};
+
+constexpr std::array<TargetFlag, 18> targetFlags{{
+    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
+    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
+    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
+    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
+    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
+    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
+    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
+    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
+    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
+    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
+    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
+    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
+    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
+    {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
+    {"nullDescriptor", &ShaderRecompiler::SpirvTarget::nullDescriptor},
+    {"runtimeBufferDescriptors", &ShaderRecompiler::SpirvTarget::runtimeBufferDescriptors},
+    {"allowBdaLookupUnroll", &ShaderRecompiler::SpirvTarget::allowBdaLookupUnroll},
+}};
+
+constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
+    {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
+    {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle},
+    {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
+}};
+
+constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
+constexpr const char* BindlessImagesName = "bindlessImages";
+constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
+constexpr const char* ConvertedSamplesName = "convertedSamples";
+constexpr const char* LayerRowSamplesName = "layerRowSamples";
 
 struct FileHeader {
     std::uint32_t magic;
