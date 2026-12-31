@@ -390,7 +390,7 @@ static bool AllDone(const std::array<Reader, Readers>& readers) {
 static void ResetWhileOthersReceive() {
     int lost = 0;
     int rounds = 0;
-    for (const auto end = Clock::now() + ResetTime; rounds < ResetRounds && Clock::now() < end; ++rounds) {
+    for (const auto end = Clock::now() + ResetTime; rounds == 0 || (rounds < ResetRounds && Clock::now() < end); ++rounds) {
         Pair pair;
         Connect(pair, Inet);
         std::array<Reader, ResetReaders> readers;

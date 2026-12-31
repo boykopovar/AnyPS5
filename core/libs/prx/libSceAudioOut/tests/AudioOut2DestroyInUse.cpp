@@ -157,7 +157,7 @@ void CallsWhileContextsComeAndGo() {
         }),
     };
     const auto end = std::chrono::steady_clock::now() + churnTime;
-    for (int round = 0; round < churnRounds && std::chrono::steady_clock::now() < end; ++round) {
+    for (int round = 0; round == 0 || (round < churnRounds && std::chrono::steady_clock::now() < end); ++round) {
         const auto handle = CreateContext();
         current.store(handle);
         std::this_thread::yield();

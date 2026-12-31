@@ -79,7 +79,7 @@ void TestAddDuringDelete(KernelEqueue queue, int handle) {
     });
     int split = 0;
     const auto end = std::chrono::steady_clock::now() + Time;
-    for (int round = 0; round < Rounds && std::chrono::steady_clock::now() < end; ++round) {
+    for (int round = 0; round == 0 || (round < Rounds && std::chrono::steady_clock::now() < end); ++round) {
         Require(sceVideoOutAddFlipEvent(queue, handle, nullptr) == 0, "a flip event was not added");
         step.arrive_and_wait();
         const int deleted = sceVideoOutDeleteFlipEvent(queue, handle);
