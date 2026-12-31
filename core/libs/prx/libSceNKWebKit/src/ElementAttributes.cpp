@@ -127,6 +127,16 @@ void SynchronizeSvgAttributes(const Element& element) {
         NotImplemented_nid_no_patch("WebCore::SVGElement::synchronizeAttribute");
 }
 
+const Attribute* FindLanguageAttribute(const Element& element) {
+    const Attribute* language = nullptr;
+    for (const Attribute& attribute : AttributesOf(element)) {
+        if (!WtfAbi::EqualsLiteral(attribute.name->m_localName, "lang")) continue;
+        if (Markup::FindNamespace(attribute.name->m_namespace) == Markup::Namespace::XML) return &attribute;
+        if (!attribute.name->m_namespace) language = &attribute;
+    }
+    return language;
+}
+
 }
 
 void SynchronizeAllAttributes(const Element& element) {
@@ -165,6 +175,13 @@ const WtfAbi::AtomString& ValueOf(const Element& element, NodeName attributeName
 
 bool HasAttribute(const Element& element, NodeName attributeName) {
     return FindAttribute(element, *Markup::NameForNode(attributeName).Get()) != nullptr;
+}
+
+String LanguageOf(const Element& element) {
+    for (const Element* ancestor = &element; ancestor; ancestor = ParentElement(*ancestor)) {
+        if (const Attribute* language = FindLanguageAttribute(*ancestor)) return ValueOf(language).string;
+    }
+    return WtfAbi::AtomFrom(DocumentOf(element).contentLanguage);
 }
 
 String CrossOriginOf(const Element& element) {

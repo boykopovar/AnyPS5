@@ -5,8 +5,11 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,10 +64,28 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
     page.loader->AskWebPageForText([context, callback] { AnswerEmptyString(context, callback, false); }, function);
 }
 
+std::optional<std::u16string> PlainAsciiOf(const NKWebKit::DocumentLoad& document) {
+    const auto& decoded = document.content.decoded;
+    if (!decoded.usesDefaultEncoding || document.source.isMarkup) return std::nullopt;
+    return NKWebKit::DecodePlainAscii(std::span(document.source.bytes).first(document.content.readLength), decoded.encoding);
+}
+
+std::u16string WithLineFeeds(const std::u16string& text) {
+    std::u16string result;
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (text[index] == u'\n' && index && text[index - 1] == u'\r') continue;
+        result.push_back(text[index] == u'\r' ? u'\n' : text[index]);
+    }
+    return result;
+}
+
 std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, const char* function) {
     const auto& [load, provisionalLoad, emptyDocument, hasUserStyle, hasLostData] = document;
     if (!load && !provisionalLoad) return {};
     if (provisionalLoad ? provisionalLoad->readsAddress : hasLostData) return {};
+    if (!provisionalLoad) {
+        if (auto text = PlainAsciiOf(*load)) return std::move(*text);
+    }
     const auto& decoded = load ? load->content.decoded : emptyDocument;
     NKWebKit::RequireEncoding(decoded, load ? load->settings : NKWebKit::DocumentSettings(), function);
     if (provisionalLoad) return *NKWebKit::Decode(provisionalLoad->source.bytes, decoded.decodedAs);
@@ -74,6 +95,7 @@ std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, con
 std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, bool hasUserStyle, const char* function) {
     if (!document) return {};
     NKWebKit::PageLoader::RequireTextDocument(*document, hasUserStyle, function);
+    if (const auto text = PlainAsciiOf(*document)) return WithLineFeeds(*text);
     NKWebKit::RequireEncoding(document->content.decoded, document->settings, function);
     return NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*NKWebKit::Dom::DocumentElementOf(*document->content.document), false).impl);
 }

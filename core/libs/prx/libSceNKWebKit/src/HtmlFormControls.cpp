@@ -145,15 +145,6 @@ const Node* LegendOf(const Element& fieldset) {
     return child;
 }
 
-bool IsDisabledByFieldset(const Element& control) {
-    const Element* previous = nullptr;
-    for (const Element* ancestor = ParentElement(control); ancestor; previous = std::exchange(ancestor, ParentElement(*ancestor))) {
-        if (HasElementName(*ancestor, ElementName::HTML_fieldset) && AttributeValue(*ancestor, NodeName::disabledAttr))
-            return !previous || previous != LegendOf(*ancestor);
-    }
-    return false;
-}
-
 }
 
 InputType InputTypeOf(const Element& input) {
@@ -166,8 +157,31 @@ bool IsHiddenInput(const Element& element) {
     return HasElementName(element, ElementName::HTML_input) && InputTypeOf(element) == InputType::Hidden;
 }
 
+bool IsSubmitButton(const Element& element) {
+    if (HasElementName(element, ElementName::HTML_input)) return InputTypeOf(element) == InputType::Submit || InputTypeOf(element) == InputType::Image;
+    const StringImpl* type = AttributeValue(element, NodeName::typeAttr);
+    return HasElementName(element, ElementName::HTML_button) && !WtfAbi::EqualsLettersIgnoringAsciiCase(type, "reset") && !WtfAbi::EqualsLettersIgnoringAsciiCase(type, "button");
+}
+
+bool IsDisabledByFieldset(const Element& control) {
+    const Element* previous = nullptr;
+    for (const Element* ancestor = ParentElement(control); ancestor; previous = std::exchange(ancestor, ParentElement(*ancestor))) {
+        if (HasElementName(*ancestor, ElementName::HTML_fieldset) && AttributeValue(*ancestor, NodeName::disabledAttr))
+            return !previous || previous != LegendOf(*ancestor);
+    }
+    return false;
+}
+
 bool IsDisabledOrReadOnly(const Element& control) {
     return AttributeValue(control, NodeName::disabledAttr) || AttributeValue(control, NodeName::readonlyAttr) || IsDisabledByFieldset(control);
+}
+
+bool WillValidate(const Element& control) {
+    if (IsDisabledOrReadOnly(control)) return false;
+    if (!HasElementName(control, ElementName::HTML_input))
+        return IsSubmitButton(control) || HasElementName(control, ElementName::HTML_select) || HasElementName(control, ElementName::HTML_textarea);
+    const InputType type = InputTypeOf(control);
+    return type != InputType::Button && type != InputType::Hidden && type != InputType::Image && type != InputType::Reset;
 }
 
 }
