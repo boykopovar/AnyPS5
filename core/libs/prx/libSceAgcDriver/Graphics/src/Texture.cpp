@@ -11100,11 +11100,13 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         leave(written);
         return left;
     };
+    std::span<std::byte> current;
     const auto writtenSinceWalk = [&](std::uint64_t first, std::uint64_t last) {
         if (!byPage) return GuestRanges{};
         constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
-        const auto from = besideCpuWrites ? first : (first + page - 1) / page * page;
-        const auto to = besideCpuWrites ? last : std::max(from, last / page * page);
+        const bool wholePages = !current.empty() || !besideCpuWrites;
+        const auto from = wholePages ? (first + page - 1) / page * page : first;
+        const auto to = wholePages ? std::max(from, last / page * page) : last;
         GuestRanges written;
         GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
         return storedPages(written, walked);
@@ -11239,6 +11241,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     batch.SubmitAndWait();
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback done");
     if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::RoundTrip)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    current = host.Bytes();
     if (!storesLeft()) return;
     std::uint64_t storedBytes = 0;
     for (const auto& [from, to] : stores) storedBytes += to - from;
@@ -11256,7 +11259,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     }
     // Store only the kept ranges' blocks that changed, so concurrent CPU writes to untouched texels
     // survive; `original` follows for the stored layers (the others' guest bytes are unchanged).
-    const auto current = host.Bytes();
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!merged[layer]) continue;
         for (const auto& [from, to] : keep) {
