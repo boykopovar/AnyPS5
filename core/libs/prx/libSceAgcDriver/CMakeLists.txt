@@ -531,6 +531,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MemoryTypes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BdaFeatures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubgroupClock.cpp
@@ -939,7 +940,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
-            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
+            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"
+            OR agcExecutionTestName STREQUAL "MemoryTypes"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -1057,7 +1059,7 @@ endfunction()
 
 if(BUILD_TESTING)
     foreach(agcTest IN LISTS agcExecutionTests)
-        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
+        if(agcTest STREQUAL "agc_driver_buffer_descriptor_differential_tests" OR agcTest STREQUAL "agc_driver_formatted_store_dst_sel_tests" OR agcTest STREQUAL "agc_driver_runtime_buffer_spans_tests" OR agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
             continue()
         endif()
         agc_add_default_test(${agcTest})

@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Recompiler.hpp"
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -97,8 +98,10 @@ struct PipelineJournalReplayProgress {
 [[nodiscard]] PipelineJournalReplayProgress PipelineJournalReplayed();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
-[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
+using SetPipelineInputGeneration = std::function<void(std::uint64_t)>;
+[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes);
 void FlushPipelineJournal();
+void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout = std::chrono::seconds(60));
 struct JournalPipelineRecipes {
     std::uint64_t sourceVersion = 0;
     std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
@@ -128,6 +131,7 @@ public:
     virtual void Cancel() = 0;
     virtual void Wait() = 0;
     [[nodiscard]] virtual bool Done() const = 0;
+    [[nodiscard]] virtual bool WaitedForJournalLock() const = 0;
 };
 
 enum class ComputePipelineReplayStatus { Built, Present, Building, Empty, MemoryRefused, Cancelled, Skipped };

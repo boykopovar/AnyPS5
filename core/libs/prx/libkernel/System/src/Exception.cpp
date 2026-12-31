@@ -323,10 +323,20 @@ struct QueuedDelivery {
     std::atomic<bool> posted{false};
     std::atomic<bool> closed{false};
     std::atomic<int> references{1};
+    QueuedDelivery* next = nullptr;
+    CONTEXT context{};
 };
 
+constinit std::atomic<QueuedDelivery*> retiredDeliveries{nullptr};
+
 void ReleaseQueued(QueuedDelivery* queued) {
-    if (queued != nullptr && queued->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete queued;
+    if (queued == nullptr || queued->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    queued->next = retiredDeliveries.load(std::memory_order_relaxed);
+    while (!retiredDeliveries.compare_exchange_weak(queued->next, queued, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
+void FreeRetiredDeliveries() {
+    for (auto* queued = retiredDeliveries.exchange(nullptr, std::memory_order_acquire); queued != nullptr;) delete std::exchange(queued, queued->next);
 }
 
 void SettleQueued(QueuedDelivery* queued) {
@@ -738,11 +748,11 @@ QueuedDelivery* ClaimOwnReturn(ReturnBreak& entry, DWORD self) {
     return nullptr;
 }
 
-[[noreturn]] void ReturnBreakEntry(Delivery* stored) {
-    CONTEXT context = stored->context;
-    const auto handler = stored->handler;
-    const int signum = stored->signum;
-    delete stored;
+[[noreturn]] void ReturnBreakEntry(QueuedDelivery* queued) {
+    CONTEXT context = queued->context;
+    const auto handler = queued->handler;
+    const int signum = queued->signum;
+    ReleaseQueued(queued);
     DeliverRaise(handler, signum, context);
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
@@ -776,12 +786,14 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
-        auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
-        stored->context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-        stored->context.Dr0 = stored->context.Dr1 = stored->context.Dr2 = stored->context.Dr3 = stored->context.Dr6 = stored->context.Dr7 = 0;
+        auto& stored = queued->context;
+        std::memcpy(&stored, context, sizeof(CONTEXT));
+        stored.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        stored.Dr0 = stored.Dr1 = stored.Dr2 = stored.Dr3 = stored.Dr6 = stored.Dr7 = 0;
         context->Rsp = ((context->Rsp - RedZone - 64) & ~static_cast<DWORD64>(15)) - 8;
         context->Rip = reinterpret_cast<DWORD64>(&ReturnBreakEntry);
-        context->Rcx = reinterpret_cast<DWORD64>(stored);
+        context->Rcx = reinterpret_cast<DWORD64>(queued);
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     ReleaseQueued(queued);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -864,6 +876,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
+    FreeRetiredDeliveries();
     if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread, GetThreadId(native)};
     UnwindGuard::Set(nullptr);
     if (const DWORD64 image = UnclassifiedFaultImage().exchange(0, std::memory_order_acq_rel); image != 0) static_cast<void>(ClassifyImage(image));
