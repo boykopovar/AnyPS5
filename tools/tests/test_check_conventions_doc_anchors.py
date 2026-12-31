@@ -81,6 +81,14 @@ class HeadingAnchorTests(unittest.TestCase):
         text = "````markdown\n```\n# Not a heading\n```\n````\n\n## Real\n"
         self.assertEqual(feature("heading_anchors")(text), {"real"})
 
+    def test_headings_inside_standalone_html_comments_do_not_consume_duplicate_numbers(self):
+        text = "<!--\n## Hidden\n-->\n\n## Hidden\n"
+        self.assertEqual(feature("heading_anchors")(text), {"hidden"})
+
+    def test_comment_delimiters_inside_fenced_examples_do_not_hide_later_headings(self):
+        text = "````markdown\n<!--\n## Example\n````\n\n## Visible\n"
+        self.assertEqual(feature("heading_anchors")(text), {"visible"})
+
     def test_setext_headings_become_fragments(self):
         text = "Setup\n-----\n\nTitle\n=====\n"
         self.assertEqual(feature("heading_anchors")(text), {"setup", "title"})
@@ -179,6 +187,17 @@ class DocAnchorCommandTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("doc-anchor", result.stdout + result.stderr)
         self.assertIn("docs/guide.md#setup", result.stdout + result.stderr)
+
+    def test_commenting_out_a_heading_reports_the_lost_anchor_for_unchanged_docs(self):
+        base = {"README.md": "[hidden](docs/guide.md#hidden)\n", "docs/guide.md": "# Guide\n\n## Hidden\n"}
+        head = {"docs/guide.md": "# Guide\n\n<!--\n## Hidden\n-->\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("doc-anchor", result.stdout + result.stderr)
+        self.assertIn("docs/guide.md#hidden", result.stdout + result.stderr)
 
     def test_a_removed_heading_that_nothing_links_to_passes(self):
         base = {"README.md": "Readme\n", "docs/guide.md": "# Guide\n\n## Setup\n"}

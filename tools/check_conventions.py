@@ -991,6 +991,8 @@ def links(path, text):
 
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+HTML_COMMENT_OPEN = re.compile(r"^ {0,3}<!--[ \t]*$")
+HTML_COMMENT_CLOSE = re.compile(r"^ {0,3}-->[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 
 
@@ -999,6 +1001,7 @@ def heading_anchors(text):
     turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
     underline inside code blocks are not headings."""
     code = code_lines(text)
+    comments = html_comment_lines(text, code)
     lines = text.split("\n")
     seen, anchors = {}, set()
 
@@ -1016,7 +1019,7 @@ def heading_anchors(text):
     paragraph = []
     for number, line in enumerate(lines, 1):
         stripped = line.removesuffix("\r")
-        if number in code or not stripped.strip():
+        if number in code or number in comments or not stripped.strip():
             paragraph = []
             continue
         match = HEADING.match(stripped)
@@ -1035,6 +1038,21 @@ def heading_anchors(text):
         else:
             paragraph = []
     return anchors
+
+
+def html_comment_lines(text, code):
+    hidden = set()
+    inside = False
+    for number, line in enumerate(text.split("\n"), 1):
+        stripped = line.removesuffix("\r")
+        if inside:
+            hidden.add(number)
+            if HTML_COMMENT_CLOSE.fullmatch(stripped):
+                inside = False
+        elif number not in code and HTML_COMMENT_OPEN.fullmatch(stripped):
+            hidden.add(number)
+            inside = True
+    return hidden
 
 
 def fragment_links(path, text):
