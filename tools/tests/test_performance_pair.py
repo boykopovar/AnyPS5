@@ -336,6 +336,9 @@ class Arguments(unittest.TestCase):
         window = ("--trace-frames", "3:2")
         self.assertIn("--rounds must be at least 2", self.rejected("--pull", "7", *window, "--rounds", "1"))
         self.assertIn("need --pull or --candidate", self.rejected("--builds", "a", "b", *window, "--baseline", "main"))
+        for option in ("--seconds", "--warmup-seconds"):
+            self.assertIn(f"argument {option}: ", self.rejected("--pull", "7", *window, option, "0"))
+        self.assertIn("--retries must not be negative", self.rejected("--pull", "7", *window, "--retries", "-1"))
         self.assertIn("is not a title ID", self.rejected("--pull", "7", *window, title="../x"))
         self.assertIn("window must be", self.rejected("--pull", "7", "--trace-frames", "3"))
 
