@@ -115,14 +115,14 @@ bool WritableTree::FlatNodeOwnerTable::Erase(const DomNode* key) noexcept {
     DomNode* node = slots[index].get();
     if (node->type == InvalidNodeTypeValue) return false;
     node->type = InvalidNodeTypeValue;
-    node->name.clear();
-    node->value.clear();
+    std::string().swap(node->name);
+    std::string().swap(node->value);
     node->entityType = 0;
     node->hasEntityText = false;
-    node->entityText.clear();
+    std::string().swap(node->entityText);
     node->parent = nullptr;
-    node->children.clear();
-    node->attributes.clear();
+    std::vector<DomNode*>().swap(node->children);
+    std::vector<DomNode*>().swap(node->attributes);
     return true;
 }
 

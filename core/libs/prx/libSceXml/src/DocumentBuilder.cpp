@@ -128,7 +128,13 @@ int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer) {
         delete owned;
         throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: writing to an unwritable builder block");
     }
-    StoreHandleImpl(self, owned->blocks[0], "sce::Xml::Dom::DocumentBuilder::initialize");
+    try {
+        StoreHandleImpl(self, owned->blocks[0], "sce::Xml::Dom::DocumentBuilder::initialize");
+    } catch (...) {
+        for (std::size_t release : ReleaseOrder) Release(owned, release);
+        delete owned;
+        throw;
+    }
     return owned->initializeFailed ? ErrorNoMemory : 0;
 }
 
@@ -161,6 +167,7 @@ int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
     if (state->initializeFailed) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: parsing after a failed 13.42 initialize is not measured");
     if (state->failed) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: the builder stopped at an unmeasured case; terminate it first");
     if (state->inProgress) {
+        if (!AppendGuestBuffer(state->input, input)) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: reading an unreadable buffer");
         if (state->stalledInsideTag) {
             state->failed = true;
             throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: 13.42 resumes a stall inside a tag differently by chunk");
@@ -171,9 +178,7 @@ int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
         }
     } else {
         state->input.clear();
-    }
-    if (!AppendGuestBuffer(state->input, input)) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: reading an unreadable buffer");
-    if (!state->inProgress) {
+        if (!AppendGuestBuffer(state->input, input)) throw std::logic_error("sce::Xml::Dom::DocumentBuilder::parse: reading an unreadable buffer");
         state->documentOptions = state->options;
         state->stalledInsideTag = false;
         if (state->generation) state->generation->alive = false;

@@ -9,6 +9,16 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 void Require(bool value, const char* what) {
@@ -88,6 +98,43 @@ int Parse(XmlHandle* builder, const char* text, bool last) {
 int Initialize(XmlHandle* builder, const XmlHandle* initializer) {
     return _ZN3sce3Xml3Dom15DocumentBuilder10initializeEPKNS0_11InitializerE(builder, initializer);
 }
+
+class ReadOnlyHandlePage {
+public:
+    ReadOnlyHandlePage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = static_cast<XmlHandle*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "read-only handle page allocation");
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0, "read-only handle page protection");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "read-only handle page size");
+        size = static_cast<std::size_t>(page);
+        void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "read-only handle page mapping");
+        base = static_cast<XmlHandle*>(mapping);
+        Require(mprotect(base, size, PROT_READ) == 0, "read-only handle page protection");
+#endif
+    }
+
+    ~ReadOnlyHandlePage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    XmlHandle* handle() const { return base; }
+
+private:
+    XmlHandle* base = nullptr;
+    std::size_t size = 0;
+};
 
 int Terminate(XmlHandle* builder) {
     return _ZN3sce3Xml3Dom15DocumentBuilder9terminateEv(builder);
@@ -254,6 +301,20 @@ void TestThrowingAllocator() {
     Require(Terminate(&builder) == 0, "terminate after retry");
 }
 
+void TestUnwritableHandle() {
+    Fixture f;
+    ReadOnlyHandlePage page;
+    f.Mark();
+    bool threw = false;
+    try {
+        Initialize(page.handle(), &f.initializer);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    Require(threw && page.handle()->impl == nullptr, "an unwritable builder handle is refused");
+    Require(f.allocator.log == std::string(InitializeLog) + TerminateLog, "the refused handle write releases every block");
+}
+
 }
 
 int main() {
@@ -262,6 +323,7 @@ int main() {
     TestSkipIgnorableWhiteSpaceDefault();
     TestAllocationFailures();
     TestThrowingAllocator();
+    TestUnwritableHandle();
     std::puts("guest_xml_document_builder: all checks passed");
     return 0;
 }

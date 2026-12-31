@@ -337,6 +337,14 @@ void TestParseInputs() {
     Require(rejected(&wrapped), "a wrapping input range is refused");
     const XmlString last{page.End("/>", 2), 2};
     Require(parse(&last, true) == 0, "failed input reads leave the split tag intact");
+    const XmlString open{"<a>", 3};
+    Require(parse(&open, false) == 0x00850001, "start a split document");
+    _ZN3sce3Xml3Dom15DocumentBuilder16setResolveEntityEb(&f.builder, true);
+    const XmlString unreadable{page.data + page.size, 1};
+    Require(rejected(&unreadable), "an unreadable continuation with changed options throws");
+    _ZN3sce3Xml3Dom15DocumentBuilder16setResolveEntityEb(&f.builder, false);
+    const XmlString close{"</a>", 4};
+    Require(parse(&close, true) == 0, "restored options retry the continuation");
 }
 
 void TestAttributeNameAtPageEnd() {
