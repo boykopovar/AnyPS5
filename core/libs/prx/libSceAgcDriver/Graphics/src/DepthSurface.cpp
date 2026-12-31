@@ -2363,7 +2363,7 @@ public:
         const bool whole = std::find(stored.begin(), stored.end(), false) == stored.end();
         const bool drawnSince = mark != depthMark && (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u;
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit] && ((sameUnits ? stored[unit] : whole) || drawnSince || LeaveUnitToGuest(unit, owner))) unitGeneration[unit] = generation;
+            if (units[unit] && ((sameUnits ? stored[unit] : whole) || drawnSince || LeaveUnitToGuest(unit, owner))) unitGeneration[unit] = std::max(unitGeneration[unit], generation);
         }
     }
 
@@ -2710,6 +2710,7 @@ public:
     }
 
     void NoteStencilStored(std::uint64_t generation, bool leftToGuest = false, std::uint64_t mark = 0) {
+        if (generation < stencilGeneration) return;
         if (!leftToGuest) unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         else if (stencilMark == mark) unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
         stencilGeneration = generation;
@@ -5949,8 +5950,8 @@ void storeStaleStencil(DepthSurface& surface) {
     const auto mirror = surface.StoreStencilPlane(stencilResource(surface.target));
     forgetStaleRange(staleStencilRange(surface));
     if (!storeMirror(*mirror, begin, end, "stencil plane store")) return;
-    GuestMemory::CollectWrites(begin, bytes);
-    surface.NoteStencilStored(GuestMemory::TrackerGeneration(), stencilLeftToGuest(surface, *mirror, begin, bytes), surface.stencilMark);
+    const auto generation = GuestMemory::TrackerGeneration();
+    surface.NoteStencilStored(generation, stencilLeftToGuest(surface, *mirror, begin, bytes), surface.stencilMark);
 }
 
 void retireDepth(DepthSurface& surface) {
@@ -6868,7 +6869,6 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
         std::size_t unit;
         std::uint64_t from;
         std::size_t bytes;
-        std::uint64_t since;
     };
     std::vector<Kept> kept;
     {
@@ -6884,7 +6884,7 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
                 if (!units[unit] || surface->unitDrawn[unit] <= recorded || surface->unitGeneration[unit] == 0) continue;
                 const auto from = plane + unit * surface->unitBytes;
                 const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(surface->unitBytes, planeBytes - unit * surface->unitBytes));
-                if (GuestMemory::UnchangedSince(from, length, surface->unitGeneration[unit])) kept.push_back({surface.get(), unit, from, length, surface->unitGeneration[unit]});
+                if (GuestMemory::UnchangedSince(from, length, surface->unitGeneration[unit])) kept.push_back({surface.get(), unit, from, length});
             }
         }
     }
@@ -6895,8 +6895,9 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
     for (const auto& entry : kept) {
         if (std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface.get() == entry.surface; })) continue;
         auto& surface = *entry.surface;
-        if (entry.unit >= surface.staleUnits.size() || entry.unit >= surface.unitGeneration.size() || !surface.staleUnits[entry.unit] || surface.unitGeneration[entry.unit] != entry.since) continue;
-        if (GuestMemory::UnchangedSinceCollected(entry.from, entry.bytes, entry.since)) surface.unitGeneration[entry.unit] = std::max(entry.since, generation);
+        if (entry.unit >= surface.staleUnits.size() || entry.unit >= surface.unitGeneration.size() || !surface.staleUnits[entry.unit]) continue;
+        auto& since = surface.unitGeneration[entry.unit];
+        if (GuestMemory::UnchangedSinceCollected(entry.from, entry.bytes, since)) since = std::max(since, generation);
     }
     return generation;
 }
@@ -7000,6 +7001,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         std::uint64_t end;
         std::uint64_t mark;
         bool flushed;
+        std::uint64_t generation = 0;
     };
     std::vector<Stored> stored;
     struct StoredStencil {
@@ -7008,7 +7010,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         std::uint64_t begin;
         std::uint64_t end;
         std::uint64_t mark;
-        bool flushed;
     };
     std::vector<StoredStencil> storedStencils;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
@@ -7029,7 +7030,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     } else {
                         auto mirror = surface->StoreStencilPlane(stencilResource(surface->target));
                         ranges.emplace_back(stencilBegin, stencilEnd - stencilBegin);
-                        storedStencils.push_back({surface.get(), std::move(mirror), stencilBegin, stencilEnd, surface->stencilMark, false});
+                        storedStencils.push_back({surface.get(), std::move(mirror), stencilBegin, stencilEnd, surface->stencilMark});
                         if (drawn(surface.get())) drawnPlaneStored.store(true, std::memory_order_release);
                     }
                 }
@@ -7091,19 +7092,32 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         publishStaleHull(planes);
         pruneUnmappedPlanes(marked);
     }
-    for (auto& entry : stored) entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", publish);
-    for (auto& entry : storedStencils) entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "stencil plane store", publish);
-    const auto generation = GuestMemory::TrackerGeneration();
+    const auto besideInBlock = [](const Stored& a, const Stored& b) { return a.end <= b.begin ? (a.end - 1u) / 65536u == b.begin / 65536u : b.end <= a.begin && (b.end - 1u) / 65536u == a.begin / 65536u; };
+    for (std::size_t at = 0; at < stored.size(); ++at) {
+        auto& entry = stored[at];
+        std::vector<Stored*> beside;
+        for (auto& other : std::span(stored).first(at)) {
+            if (other.flushed && besideInBlock(other, entry) && GuestMemory::UnchangedSince(other.begin, static_cast<std::size_t>(other.end - other.begin), other.generation)) beside.push_back(&other);
+        }
+        entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", publish);
+        entry.generation = GuestMemory::TrackerGeneration();
+        for (auto* other : beside) {
+            if (GuestMemory::UnchangedSinceCollected(other->begin, static_cast<std::size_t>(other->end - other->begin), other->generation)) other->generation = entry.generation;
+        }
+    }
+    for (const auto& entry : storedStencils) {
+        if (!storeMirror(*entry.mirror, entry.begin, entry.end, "stencil plane store", publish)) continue;
+        const auto generation = GuestMemory::TrackerGeneration();
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        std::lock_guard lock(surfacesMutex());
+        if (std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
+        entry.surface->NoteStencilStored(generation, stencilLeftToGuest(*entry.surface, *entry.mirror, entry.begin, static_cast<std::size_t>(entry.end - entry.begin)), entry.mark);
+    }
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
-    for (const auto& entry : storedStencils) {
-        if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
-        GuestMemory::CollectWrites(entry.begin, static_cast<std::size_t>(entry.end - entry.begin));
-        entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration(), stencilLeftToGuest(*entry.surface, *entry.mirror, entry.begin, static_cast<std::size_t>(entry.end - entry.begin)), entry.mark);
-    }
     for (auto& entry : stored) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
-        entry.surface->NoteStored(*entry.mirror, entry.units, generation, entry.mark, ownsDepthPlane(*entry.surface));
+        entry.surface->NoteStored(*entry.mirror, entry.units, entry.generation, entry.mark, ownsDepthPlane(*entry.surface));
         entry.surface->NoteMemory();
     }
     return ranges;

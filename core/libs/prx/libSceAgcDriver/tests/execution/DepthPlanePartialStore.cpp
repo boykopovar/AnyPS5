@@ -269,6 +269,7 @@ struct LeftPlane {
                 Require(Holds(LateGuestDepth) == UnitTexels, "a depth store did not keep a guest write made before it");
                 DrawsNewer();
                 FillUnit(plane, UnwatchedUnit, LastGuestDepth);
+                AgcDriver::GuestMemory::CollectWritesUncached(base, PlaneBytes);
             };
         }, [this] { Flushes(UnwatchedUnit, Units - UnwatchedUnit + LeftStencilBytes / Block); });
         AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -511,6 +512,17 @@ constexpr LeftCase LeftCases[]{
     }, true},
     {"guest write behind a newer draw after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindNewerDraw(); }, true},
     {"guest write behind a newer draw through another surface after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindNewerDraw(LeftStencilBytes); }, true},
+    {"guest write after the store", [](LeftPlane& plane) {
+        StoreGap::Around(plane.surface.stencil, [&] {
+            FillUnit(plane.plane, UnwatchedUnit, LateGuestDepth);
+            AgcDriver::GuestMemory::CollectWritesUncached(plane.base, PlaneBytes);
+        }, [&] { plane.Flushes(0, Units + LeftStencilBytes / Block); });
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto shown = plane.ShowsBeyond(0.6f);
+        Require(shown == UnitTexels, "a draw sees " + std::to_string(shown) + " texels of a guest write behind the store");
+        plane.Flushes();
+        Require(plane.Holds(LateGuestDepth) == UnitTexels && plane.Holds(DrawnDepth) == LeftTexels - UnitTexels, "a depth store took a guest write behind the store before");
+    }, true},
     {"newer draw after two stores", [](LeftPlane& plane) {
         plane.StoresAround(plane.surface.stencil, [&] {
             FillUnit(plane.plane, LeftUnit, 0.25f);

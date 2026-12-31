@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -63,6 +64,7 @@ std::atomic<std::uint64_t> hookEnd{0};
 std::atomic<std::uint8_t> hookValue{0};
 std::atomic<std::uint64_t> refreshesUnchanged{0};
 std::atomic<int> storeHookPoint{-1};
+std::atomic<int> storesBeforeGuest{0};
 std::atomic<int> storeRoundTrips{0};
 std::atomic<bool> lateReadBlocked{false};
 std::atomic<bool> lateReadDone{false};
@@ -117,7 +119,7 @@ void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool store
     const auto begin = hookBegin.load(std::memory_order_relaxed);
     const auto end = hookEnd.load(std::memory_order_relaxed);
     auto point = stored ? 1 : 0;
-    if (begin < address || begin >= address + bytes || !storeHookPoint.compare_exchange_strong(point, -1, std::memory_order_relaxed)) return;
+    if (begin < address || begin >= address + bytes || (stored && storesBeforeGuest.fetch_sub(1, std::memory_order_relaxed) > 0) || !storeHookPoint.compare_exchange_strong(point, -1, std::memory_order_relaxed)) return;
     hookCalls.fetch_add(1, std::memory_order_relaxed);
     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
@@ -532,6 +534,22 @@ void FillGuest(GuestSurface& surface, std::uint64_t offset, std::span<const std:
     AgcDriver::GuestMemory::BumpCollectEpoch();
 }
 
+std::vector<std::byte> WriteEveryTexel(const AgcDriver::Graphics::Context& context, StorageTexture& image, std::size_t bytes, float value) {
+    using AgcDriver::Graphics::RecordMemoryBarrier;
+    constexpr VkAccessFlags AnyAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    AgcDriver::Graphics::CommandBatch batch(context);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue color{{value, 0.0f, 0.0f, 1.0f}};
+    RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, AnyAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(batch.Handle(), image.Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+    RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, AnyAccess);
+    batch.SubmitAndWait();
+    image.MarkDirty();
+    std::vector<std::byte> texels(bytes);
+    for (std::size_t at = 0; at < bytes; at += sizeof(value)) std::memcpy(texels.data() + at, &value, sizeof(value));
+    return texels;
+}
+
 struct PendingPair {
     const char* name;
     std::uint64_t innerOffset;
@@ -546,6 +564,7 @@ struct PendingPair {
     bool guestWroteBefore = false;
     std::uint64_t guestAt = 0x2000;
     bool guestWritesInCopy = false;
+    bool guestInOlderStore = false;
 };
 
 void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device, const PendingPair& pair, bool together) {
@@ -561,8 +580,8 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     const AgcDriver::Graphics::ColorTargetLayout innerLayout(pair.innerExtent, innerHeight, pair.innerMode == TextureTileMode::kStandard64KB ? AgcDriver::Graphics::ColorTileMode::Standard64KB : AgcDriver::Graphics::ColorTileMode::Standard4KB);
     for (std::uint32_t texel = 0; texel < pair.innerExtent * innerHeight; ++texel) std::fill_n(inside.begin() + static_cast<std::ptrdiff_t>(pair.innerOffset + innerLayout.Offset(texel % pair.innerExtent, texel / pair.innerExtent)), 4, true);
     const auto innerTexelBytes = static_cast<std::size_t>(std::ranges::count(inside, true));
-    const auto outerTexels = Texels(SurfaceBytes, 1);
-    const auto innerTexels = Texels(innerBytes, 2);
+    auto outerTexels = Texels(SurfaceBytes, 1);
+    auto innerTexels = Texels(innerBytes, 2);
     FillGuest(surface, 0, outerTexels);
     const auto outer = StorageTexture::Create(context, *context.detiler, outerResource, 0);
     device.WaitIdle();
@@ -577,7 +596,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         FillGuest(surface, 0, Texels(SurfaceBytes, 3));
     }
     const auto writeOuter = [&] {
-        if (pair.outerSaved) outer->MarkDirty();
+        if (pair.outerSaved) outerTexels = WriteEveryTexel(context, *outer, SurfaceBytes, 2.0f);
         else outer->MarkWholeWritten();
     };
     if (pair.innerSaved) {
@@ -587,7 +606,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     if (pair.innerNewer) writeOuter();
     const auto guestOffset = pair.innerOffset + pair.guestAt;
     if (pair.guestWroteBefore) FillGuest(surface, guestOffset, std::vector<std::byte>(0x1000, std::byte{GuestPattern}));
-    if (pair.innerSaved) inner->MarkDirty();
+    if (pair.innerSaved) innerTexels = WriteEveryTexel(context, *inner, innerBytes, 4.0f);
     else inner->MarkWholeWritten();
     if (!pair.innerNewer) writeOuter();
     Require(StorageTexture::FindPending(outerResource.baseAddress, SurfaceBytes) == outer && StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == inner, "overlapping pending images: the two images are not pending side by side");
@@ -596,6 +615,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         hookBegin.store(surface.Address() + guestOffset, std::memory_order_relaxed);
         hookEnd.store(surface.Address() + guestOffset + 0x1000, std::memory_order_relaxed);
         storeHookPoint.store(pair.guestWritesInCopy ? 2 : 1, std::memory_order_relaxed);
+        storesBeforeGuest.store(pair.outerSaved && !pair.innerNewer && !pair.guestInOlderStore ? 1 : 0, std::memory_order_relaxed);
         AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesDuringStore);
     }
     const auto dropped = DroppedResults();
@@ -630,6 +650,20 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         for (std::size_t at = 0; at < SurfaceBytes; ++at) missing += inside[at] && stored[at] != expected[at] ? 1u : 0u;
         std::printf("overlapping pending images, %s, %s: %zu bytes of the newer image are missing beside the guest's page\n", pair.name, together ? "one flush of both" : "one of the two stored", missing);
         Require(missing == 0, "overlapping pending images: a guest write during the older image's GPU copy cost the newer one results in other pages");
+        return;
+    }
+    if (pair.guestInOlderStore) {
+        std::array<std::size_t, 3> held{};
+        std::size_t foreign = 0;
+        for (std::size_t at = 0; at < SurfaceBytes; ++at) {
+            const bool guest = at >= guestOffset && at < guestOffset + 0x1000;
+            if (stored[at] == outerTexels[at]) ++held[0];
+            else if (guest && stored[at] == std::byte{GuestPattern}) ++held[1];
+            else if (inside[at] && stored[at] == innerTexels[at - pair.innerOffset]) ++held[2];
+            else ++foreign;
+        }
+        std::printf("overlapping pending images, %s, %s: %zu bytes hold the newer image, %zu the guest's write, %zu the older image, %zu neither\n", pair.name, together ? "one flush of both" : "one of the two stored", held[0], held[1], held[2], foreign);
+        Require(foreign == 0, "overlapping pending images: a guest write during the older image's store brought back bytes from before both images");
         return;
     }
     std::array<std::size_t, 2> wrong{};
@@ -984,6 +1018,36 @@ void StoreDrawnRectangleOutsideWatch(GuestSurface& surface, const AgcDriver::Gra
     Require(!reused, "overlapping pending images: the drawn image counted a guest write beside its rectangle as already in it");
 }
 
+void ClearLayerBesideOlderImage(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
+    constexpr float olderValue = 2.0f;
+    constexpr float clearedValue = 4.0f;
+    FillGuest(surface, 0, Texels(SurfaceBytes, 15));
+    auto layers = StorageSurface(surface.Address(), Width);
+    layers.dimension = TextureDimension::k2DArray;
+    layers.depthOrLastArray = 1;
+    const auto layered = StorageTexture::Create(context, *context.detiler, layers, 0);
+    const auto older = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address() + UnitBytes, Width), 0);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    static_cast<void>(WriteEveryTexel(context, *older, UnitBytes, olderValue));
+    layered->MarkDirty();
+    {
+        AgcDriver::Graphics::Recorder recorder(context);
+        recorder.Activate();
+        std::array<std::uint32_t, 4> pattern{};
+        for (auto& word : pattern) std::memcpy(&word, &clearedValue, sizeof(word));
+        const char* refusal = nullptr;
+        Require(layered->FillClear(pattern, 0, refusal), refusal != nullptr ? refusal : "a clear of one layer beside an older image was refused");
+        recorder.Sync();
+    }
+    StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
+    std::vector<float> stored(SurfaceBytes / sizeof(float));
+    AgcDriver::GuestMemory::Read(surface.Address(), std::as_writable_bytes(std::span(stored)));
+    const auto cleared = std::ranges::count(std::span<const float>(stored).first(UnitBytes / sizeof(float)), clearedValue);
+    const auto kept = std::ranges::count(std::span<const float>(stored).subspan(UnitBytes / sizeof(float)), olderValue);
+    std::printf("overlapping pending images, a clear of one layer beside an older image: %td cleared texels and %td of the older image's, of %zu each\n", cleared, kept, UnitBytes / sizeof(float));
+    Require(std::cmp_equal(cleared, UnitBytes / sizeof(float)) && std::cmp_equal(kept, UnitBytes / sizeof(float)), "overlapping pending images: a clear of one layer cost an older image its results under another layer");
+}
+
 int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     const auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
@@ -1024,6 +1088,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"an older image that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, false, false, false, false, 8},
         PendingPair{"an older image over a whole unit with a guest write behind the stored bytes", UnitBytes, Width, whole, false, false, false, true},
         PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
+        PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the older one's bytes", UnitBytes, Width, whole, false, true, false, true, 0, false, false, true},
     };
     if (!imported) {
         for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}, QueuedRead{"stored ahead of it by a drawn rectangle", false, false, false, false, false, Width + 8u}, QueuedRead{"stored while it ends between two blocks", false, false, true, true, true}}) {
@@ -1052,6 +1117,8 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
             }
         }
         StoreDrawnRectangle(surface, device->graphicsContext());
+        device->WaitIdle();
+        ClearLayerBesideOlderImage(surface, device->graphicsContext());
         device->WaitIdle();
     }
     StoreBesideNeighbor(surface, *device);
