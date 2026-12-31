@@ -356,8 +356,16 @@ static void CheckFileAndMessageCalls(bool net) {
     Require(sendmsg_nid_postfix(stream.client, &sent, 0) == 3 && recvmsg_nid_postfix(stream.accepted, &message, 0) == 3);
     Require(received[0] == 'e' && std::memcmp(received + 4, "fg", 2) == 0 && message.flags == 0);
     Require(read_nid_postfix(stream.accepted, received, 0) == 0);
+    FileStat status{};
+    Require(_fstat_nid_postfix(stream.accepted, &status) == 0 && status.st_mode == 0140666 && status.st_size == 0 && status.st_blksize != 0);
+    Require(Failed(lseek_nid_postfix(stream.accepted, 0, 1), 29) && Failed(ftruncate_nid_postfix(stream.accepted, 0), 22));
+    Require(Failed(fsync_nid_postfix(stream.accepted), 22) && Failed(fdatasync_nid_postfix(stream.accepted), 22));
+    Require(Failed(fchmod_nid_postfix(stream.accepted, 0600), 22) && Failed(futimes_nid_postfix(stream.accepted, nullptr), 22));
+    Require(Failed(flock_nid_postfix(stream.accepted, 1), 45));
     Require(Failed(recvmsg_nid_postfix(stream.accepted, &message, 0x80), 35));
     Require(shutdown_nid_postfix(stream.client, 1) == 0 && read_nid_postfix(stream.accepted, received, 1) == 0);
+    Require(_fstat_nid_postfix(stream.accepted, &status) == 0 && status.st_mode == 0140222);
+    Require(_fstat_nid_postfix(stream.client, &status) == 0 && status.st_mode == 0140444);
     Require(Close(net, stream.accepted) == 0 && Close(net, stream.client) == 0 && Close(net, stream.listener) == 0);
     Require(Failed(read_nid_postfix(stream.client, received, 1), 9) && Failed(write_nid_postfix(stream.client, "x", 1), 9));
 

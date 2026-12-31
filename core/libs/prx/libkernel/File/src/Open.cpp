@@ -754,7 +754,7 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
 }
 
 static std::int64_t LseekDescriptorError(int d) {
-    if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+    if (GuestSockets::Transfers(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
     if (File::IsArchivedFile(d)) return 0;
 #ifdef _WIN32
     if (File::DirectoryDescriptorPath(d)) return 0;
@@ -770,7 +770,7 @@ static std::int64_t LseekDescriptorError(int d) {
 
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
     return File::RunKernelFileCall([&]() -> std::int64_t {
-        if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+        if (GuestSockets::Transfers(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
             if (const std::int64_t error = LseekDescriptorError(d)) return error;
             if (whence != File::SeekData && whence != File::SeekHole) return SCE_KERNEL_ERROR_EINVAL;

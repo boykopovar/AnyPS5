@@ -1949,7 +1949,44 @@ int UnnamedAddress(void* address, std::uint32_t* length) {
 }
 }
 
+static int StatForwarded(int descriptor, FileStat* status) {
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    if (!KernelFindSocketNative_nid_no_patch(descriptor, &owner, &native)) return 9;
+    const unsigned shut = static_cast<const KernelSocketPoll::NativeOwner*>(owner.get())->shutdownFlags.load();
+    int available = 0;
+    if ((shut & KernelSocketPoll::ReceiveShut) == 0 && ioctl_nid_postfix(descriptor, 0x4004667f, &available) != 0) available = 0;
+    int sendBuffer = 0;
+    std::uint32_t size = sizeof(sendBuffer);
+    if (getsockopt_nid_postfix(descriptor, 0xffff, 0x1001, &sendBuffer, &size) != 0) sendBuffer = 0;
+    bool peerClosed = false;
+    if ((shut & KernelSocketPoll::ReceiveShut) == 0 && available == 0) {
+#ifdef _WIN32
+        WSAPOLLFD entry{static_cast<NativeSocket>(native), POLLRDNORM, 0};
+        peerClosed = WSAPoll(&entry, 1, 0) > 0 && (entry.revents & POLLHUP) != 0;
+#elif defined(__APPLE__)
+        pollfd entry{static_cast<NativeSocket>(native), POLLIN, 0};
+        char byte;
+        int type = 0;
+        std::uint32_t typeSize = sizeof(type);
+        peerClosed = getsockopt_nid_postfix(descriptor, 0xffff, 0x1008, &type, &typeSize) == 0 && type == 1 && ::poll(&entry, 1, 0) > 0 &&
+            (entry.revents & POLLIN) != 0 && ::recv(entry.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+#else
+        pollfd entry{static_cast<NativeSocket>(native), POLLIN | POLLRDHUP, 0};
+        peerClosed = ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLRDHUP) != 0;
+#endif
+    }
+    *status = FileStat{};
+    status->st_mode = 0140000;
+    if (((shut & KernelSocketPoll::ReceiveShut) == 0 && !peerClosed) || available > 0) status->st_mode |= 0444;
+    if ((shut & KernelSocketPoll::SendShut) == 0) status->st_mode |= 0222;
+    status->st_size = available;
+    status->st_blksize = static_cast<std::uint32_t>(sendBuffer);
+    return 0;
+}
+
 int GuestSockets::Stat(int descriptor, FileStat* status) {
+    if (ForwardsFor(descriptor).forwards != nullptr) return StatForwarded(descriptor, status);
     std::shared_ptr<Socket> socket;
     std::uint32_t inode = 0;
     {
