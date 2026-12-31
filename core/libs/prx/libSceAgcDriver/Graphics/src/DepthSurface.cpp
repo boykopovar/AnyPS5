@@ -2109,10 +2109,10 @@ public:
         if (stencilStale && !clearing) return;
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
-        const bool waiting = stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && StorageTexture::AnyPendingInside(target.stencilAddress, bytes, stencilMirror.storage.get());
-        if (storage == nullptr || (!waiting && storage == stencilMirror.storage) || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes) && (!waiting || ExistingHostImportFor(context, target.stencilAddress, bytes) != nullptr)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || (!waiting && readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT))) return;
+        const bool waiting = storage != nullptr && StorageTexture::AnyPendingInside(target.stencilAddress, bytes, storage.get()) && ExistingHostImportFor(context, target.stencilAddress, bytes) == nullptr && !StencilWrittenSinceBaseline(target.stencilAddress, bytes);
+        if (storage == nullptr || (!waiting && storage == stencilMirror.storage) || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && !waiting && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || (!waiting && readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT))) return;
         Syncing guard{syncing};
-        if (!StorageTexture::FlushPending(target.stencilAddress, bytes, clearing ? stencilMirror.storage.get() : nullptr, "stencil plane sync", PublishScope::None)) return;
+        if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
         if (!clearing) {
             unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
             return;
