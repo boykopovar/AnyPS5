@@ -73,7 +73,6 @@ struct WaitStateLock {
         mutex.unlock();
 #ifndef _WIN32
         deferral.reset();
-        TimedWait::DeliverDeferred();
 #endif
     }
 };
@@ -182,8 +181,14 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
     auto* current = cleanupContext.owner.get();
     WaitStateLock stateLock{current->_mutex};
     std::unique_lock lock(stateLock);
-    if (current->_destroyed)
+    if (current->_destroyed) {
+        lock.unlock();
+        cleanupContext.owner.reset();
+#ifndef _WIN32
+        TimedWait::DeliverDeferred();
+#endif
         return invalidSem();
+    }
     ++current->_waiters;
     cleanupContext.waiterRegistered = true;
     CleanupHandler cleanup{};
@@ -193,10 +198,20 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
         ThreadCancel::WaitUntil(current->_cv, lock, std::nullopt, [&] { return current->_count > 0 || current->_destroyed; });
         if (current->_destroyed) {
             finishSemaphoreWait(current, cleanupContext, cleanupMark);
+            lock.unlock();
+            cleanupContext.owner.reset();
+#ifndef _WIN32
+            TimedWait::DeliverDeferred();
+#endif
             return invalidSem();
         }
         --current->_count;
         finishSemaphoreWait(current, cleanupContext, cleanupMark);
+        lock.unlock();
+        cleanupContext.owner.reset();
+#ifndef _WIN32
+        TimedWait::DeliverDeferred();
+#endif
         return 0;
     } catch (...) {
         if (cleanupContext.waiterRegistered) {
