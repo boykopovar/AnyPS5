@@ -848,6 +848,8 @@ GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
 PUBLIC = re.compile(
     rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
     rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+FINDING_LISTS = {"comparisons": ("new", "no_longer_observed"),
+                 "transitions": ("first_observed", "persistent", "seen_again", "unconfirmed", "no_longer_observed")}
 
 
 def sanitize_finding(value):
@@ -857,13 +859,18 @@ def sanitize_finding(value):
     return sanitize(value)
 
 
-def sanitize_comparison(row, labels):
+def sanitize_row(row, names, labels):
     result = sanitize(row, report=False, labels=labels)
     if isinstance(row, dict):
-        for key in ("new", "no_longer_observed"):
+        for key in names:
             entries = row.get(key)
             if isinstance(entries, list) and all(isinstance(entry, str) for entry in entries):
                 result[key] = [sanitize_finding(entry) for entry in entries]
+            missing = row.get(key + "_missing")
+            if isinstance(missing, list):
+                for entry, clean in zip(missing, result[key + "_missing"]):
+                    if isinstance(entry, dict) and isinstance(entry.get("label"), str):
+                        clean["label"] = sanitize_finding(entry["label"])
     return result
 
 
@@ -891,8 +898,8 @@ def sanitize(value, *, report=True, labels=None):
                 label += "-"
             if label != key:
                 labels[id(result), key] = label
-            if report and key == "comparisons" and isinstance(child, list):
-                result[label] = [sanitize_comparison(row, labels) for row in child]
+            if report and key in FINDING_LISTS and isinstance(child, list):
+                result[label] = [sanitize_row(row, FINDING_LISTS[key], labels) for row in child]
             elif key in ("artifact", "baseline", "candidate") and isinstance(child, str):
                 result[label] = sanitize_text(child)
             else:

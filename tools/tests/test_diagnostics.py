@@ -626,6 +626,34 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(compared("stop/" + "a" * 1000000), "stop/" + "a" * 1000000)
         self.assertEqual(engine.sanitize("written by alice.b+c@example.com today"), "written by [redacted]")
 
+    def test_sanitized_history_and_comparison_keep_finding_labels(self):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        functions = ("libSceNpTrophy!sceNpTrophyCreateContext", "libSceUserService!sceUserServiceGetEvent")
+        paths = []
+        for number, names in enumerate((functions, functions[1:], functions)):
+            data["run"]["id"] = f"{number:032x}"
+            data["missing"]["functions"] = [dict(zip(("library", "name"), name.split("!")), calls=1) for name in names]
+            paths.append(self.folder / f"{number}.json")
+            paths[-1].write_text(json.dumps(data), encoding="utf8")
+        data["truncated"]["functions"] = 1
+        data["run"]["id"] = f"{3:032x}"
+        data["missing"]["functions"] = []
+        partial = self.folder / "partial.json"
+        partial.write_text(json.dumps(data), encoding="utf8")
+        plain, clean = (self.cli("history", *paths, partial, *flags, code=7)["transitions"]
+                        for flags in ((), ("--sanitize",)))
+        self.assertEqual(clean, plain)
+        self.assertEqual(clean[1]["seen_again"], ["missing/" + functions[0]])
+        self.assertIn("missing/" + functions[1], clean[2]["unconfirmed"])
+        for files in (paths[:2], paths[1::-1], (FIXTURES / "stop-none.json", paths[1])):
+            plain, clean = (self.cli("compare", *files, *flags)["comparisons"][0] for flags in ((), ("--sanitize",)))
+            for key in ("new", "new_missing", "no_longer_observed", "no_longer_observed_missing"):
+                self.assertEqual(clean[key], plain[key])
+        private = {"label": "missing/password=private", "name": "password=private"}
+        safe = engine.sanitize({"transitions": [{"persistent": ["stop//home/private"]}],
+                                "comparisons": [{"new": [], "new_missing": [private]}]})
+        self.assertNotIn("private", json.dumps(safe))
+
     def test_summary_findings_keep_most_called_functions(self):
         data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
         data["missing"]["functions"] = [
