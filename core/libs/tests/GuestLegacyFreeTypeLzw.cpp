@@ -29,6 +29,11 @@ void* APS5_VABI Allocate(FreeType::GuestMemoryRec* memory, std::int64_t size) {
     return std::malloc(static_cast<std::size_t>(size));
 }
 
+void* APS5_VABI AllocateOnce(FreeType::GuestMemoryRec* memory, std::int64_t size) {
+    Require(!memory->user);
+    return memory->user = std::malloc(static_cast<std::size_t>(size));
+}
+
 void APS5_VABI Release(FreeType::GuestMemoryRec* memory, void* block) {
     ++static_cast<Counter*>(memory->user)->frees;
     std::free(block);
@@ -131,6 +136,31 @@ int main() {
     zeroed.memory = &aliasMemory;
     Require(std::memcmp(&aliased, &zeroed, sizeof(zeroed)) == 0);
     Require(aliasCounter.allocations == 1 && aliasCounter.frees == 1);
+
+    Counter overlapCounter;
+    FreeType::GuestMemoryRec overlapMemory{&overlapCounter, Allocate, Release, Reallocate};
+    std::array<LegacyFreeType::GuestStreamRec, 2> records{};
+    auto* overlapSource = records.data();
+    overlapSource->base = compressed.data();
+    overlapSource->size = compressed.size();
+    overlapSource->memory = &overlapMemory;
+    auto* overlapOutput = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(reinterpret_cast<unsigned char*>(records.data()) + 8);
+    auto overlapRejected = [&] {
+        try {
+            FT_Stream_OpenLZW_nid_postfix(overlapOutput, overlapSource);
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "not implemented") != nullptr;
+        }
+        return false;
+    };
+    Require(overlapRejected() && overlapCounter.allocations > 0);
+    Require(overlapCounter.allocations == overlapCounter.frees);
+
+    FreeType::GuestMemoryRec overlapNoFree{nullptr, AllocateOnce, nullptr, Reallocate};
+    overlapSource->pos = 0;
+    overlapSource->memory = &overlapNoFree;
+    Require(overlapRejected() && overlapNoFree.user);
+    std::free(overlapNoFree.user);
 
     Counter noReallocCounter;
     FreeType::GuestMemoryRec noRealloc{&noReallocCounter, Allocate, Release, nullptr};

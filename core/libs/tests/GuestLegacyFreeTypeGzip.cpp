@@ -539,7 +539,7 @@ void CheckOverlappingRecords() {
     auto small = Gzip;
     *source = MemorySource(small.data(), small.size(), &memory);
     Require(Unimplemented([&] { FT_Stream_OpenGzip_nid_postfix(output, source); }));
-    ReleaseLeaks(counter);
+    Require(counter.allocations > 0 && counter.allocations == counter.frees && counter.live.empty());
 }
 
 void CheckUncompressMemoryRecords() {
