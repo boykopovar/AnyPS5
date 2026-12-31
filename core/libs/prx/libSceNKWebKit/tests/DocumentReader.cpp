@@ -12,6 +12,7 @@
 #include <exception>
 #include <initializer_list>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -229,6 +230,44 @@ void TestEncodingOverPieces() {
     Require(EncodeUtf8(marked.reader.KnownEncoding().name) == "UTF-8" && !marked.reader.KnownEncoding().isDefault);
 }
 
+void TestUnfinishedBytes() {
+    const auto read = [](std::string_view text, std::u16string_view encoding, std::initializer_list<std::size_t> cuts) {
+        DocumentDecoder decoder(std::u16string(encoding), {}, false);
+        const std::vector<std::uint8_t> bytes(text.begin(), text.end());
+        std::vector<std::u16string> pieces;
+        for (const auto cut : cuts) pieces.push_back(decoder.Read(std::span(bytes).first(cut), false));
+        pieces.push_back(decoder.Read(bytes, true));
+        return pieces;
+    };
+    const auto joined = [&](std::string_view text, std::u16string_view encoding, std::u16string_view expected) {
+        for (std::size_t first = 0; first <= text.size(); ++first) {
+            for (std::size_t second = first; second <= text.size(); ++second) {
+                std::u16string whole;
+                for (const auto& piece : read(text, encoding, {first, second})) whole += piece;
+                Require(whole == expected);
+            }
+        }
+    };
+    using Pieces = std::vector<std::u16string>;
+    const bool isOldest = ProgramWebKitVersion() == WebKitVersion::V610;
+    joined("\xe2\x61\xc2\xa2", u"utf-8", u"\ufffda\u00a2");
+    joined("\xe2\x61", u"utf-8", isOldest ? u"\ufffd" : u"\ufffda");
+    joined("\xf0\x90\x61", u"utf-8", isOldest ? u"\ufffd" : u"\ufffda");
+    joined("\xe2\x82\x61", u"utf-8", u"\ufffda");
+    joined("\xf0\xc2\xa2", u"utf-8", isOldest ? u"\ufffd" : u"\ufffd\u00a2");
+    joined("a\xc2", u"utf-8", u"a\ufffd");
+    joined("a\xa2z", u"utf-8", u"a\ufffdz");
+    joined("\xf0\x9f\x98\x80\xe2\x82\xac", u"utf-8", u"\U0001f600\u20ac");
+    joined("a\0\x3d\xd8\0\xde"sv, u"utf-16le", u"a\U0001f600");
+    joined("a\0\x3d\xd8z"sv, u"utf-16le", isOldest ? u"a\xd83d" : u"a\ufffd");
+    joined("\0a\xd8\x3dz"sv, u"utf-16be", isOldest ? u"a\xd83d" : u"a\ufffd");
+    Require(read("\xe2\x61\xc2\xa2", u"utf-8", {2, 3}) == (isOldest ? Pieces{u"", u"\ufffda", u"\u00a2"} : Pieces{u"\ufffda", u"", u"\u00a2"}));
+    Require(read("\xf0\xc2\xa2\xe2\x82\xac", u"utf-8", {}) == Pieces{u"\ufffd\u00a2\u20ac"});
+    Require(read("\xf0\xc2\xa2\xe2\x82\xac", u"utf-8", {1}) == Pieces{u"", u"\ufffd\u00a2\u0082\ufffd"});
+    Require(read("a\xc2\xef\xbb\xbfz", u"utf-8", {2}) == Pieces{u"a", u"z"});
+    Require(read("a\xc2\xef\xbb\xbfz", u"utf-8", {}) == Pieces{u"a\ufffd\ufeffz"});
+}
+
 void TestNeedsOverPieces() {
     const auto stop = [](std::initializer_list<std::string_view> pieces) -> std::string {
         Page page("utf-8");
@@ -344,6 +383,7 @@ int main() {
             TestInsecureContent();
             TestStops();
             TestEncodingOverPieces();
+            TestUnfinishedBytes();
             TestNeedsOverPieces();
             TestUncheckedElements();
             TestPlacedElements();
