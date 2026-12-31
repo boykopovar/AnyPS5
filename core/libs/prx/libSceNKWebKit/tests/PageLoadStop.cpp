@@ -404,7 +404,7 @@ void TestPlainTextWithoutItsEncoding() {
     }
 }
 
-const NKWebKit::Dom::Document& DocumentOf(const NetworkScene& scene) { return NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document(); }
+NKWebKit::Dom::Document& DocumentOf(const NetworkScene& scene) { return NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document(); }
 
 const NKWebKit::Dom::Element* ElementOf(const NetworkScene& scene, const char16_t* id) {
     const auto name = NKWebKit::WtfAbi::MakeString(id);
@@ -432,6 +432,34 @@ void TestTreeWhileArriving() {
     Require(document == &DocumentOf(scene) && first == ElementOf(scene, u"first") && ElementOf(scene, u"second"));
     Require(!document->bParsing && document->readyState == NKWebKit::WebCoreAbi::ReadyStateComplete);
     RequireText(NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*first, false).impl)), "one more");
+}
+
+void TestParsingAfterABreak() {
+    const std::string text = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\n\r\n<p>x";
+    server->Serve("cut", {{text}});
+    server->Serve("open", {{text, true}});
+    NetworkScene scene;
+    RequirePart(scene.RunURL("cut"), "\nbroken CurlErrorDomain 18 ");
+    const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> cut(&DocumentOf(scene));
+    Require(cut->bParsing && cut->readyState == NKWebKit::WebCoreAbi::ReadyStateLoading);
+    scene.LoadURL("open");
+    scene.RunUntil({"\ncommit"});
+    Require(!cut->bParsing && DocumentOf(scene).bParsing);
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+    Require(!DocumentOf(scene).bParsing && DocumentOf(scene).readyState == NKWebKit::WebCoreAbi::ReadyStateLoading);
+}
+
+void TestTextWithoutACharacter() {
+    server->Serve("character", {{"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 100\r\n\r\n\xe2", true}});
+    NetworkScene scene;
+    scene.LoadURL("character");
+    scene.RunUntil({"\ncommit"});
+    Require(!NKWebKit::Dom::DocumentElementOf(DocumentOf(scene)));
+    std::string contents = "none";
+    WKPageGetContentsAsString(scene.page, &contents, [](const void* string, const void*, void* context) APS5_VABI { *static_cast<std::string*>(context) = TextOf(Owned(WKRetain(string))); });
+    RunUntilIdle();
+    RequireText(contents, "");
 }
 
 void TestTitleThatIsRemoved() {
@@ -473,5 +501,5 @@ void TestSettingsWhileArriving() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding, &TestTreeWhileArriving, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
 }
