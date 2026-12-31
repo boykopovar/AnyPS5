@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -157,6 +158,10 @@ struct Directory {
 
 namespace ShaderRecompiler {
 
+bool DebugProbeActive() {
+    return false;
+}
+
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext*) {
     ++entered;
     if (mode.starts_with("clock-")) {
@@ -178,6 +183,24 @@ std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& reques
     if (mode == "failure" || mode == "failure-only") throw std::runtime_error("compiler sentinel");
     return {};
 }
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+bool DriverOwnedProgram(std::uint64_t) {
+    return false;
+}
+
+}
+
+namespace AgcDriver::Graphics {
+
+bool ShaderRequestJournalEnabled() {
+    return false;
+}
+
+void RecordShaderRequest(const ShaderRecompiler::RecompileRequest&) {}
 
 }
 
