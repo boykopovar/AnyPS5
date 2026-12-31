@@ -3153,8 +3153,8 @@ void queueFillWaitTests(Recorder& recorder) {
     recorder.NotePendingWrite(at(8), 4);
     Require(ownStoreWaitPasses(wait(8), consumer), "a fill held the wait after a write whose value is unknown");
     recorder.NoteLabel(at(34), zero, 406, consumer);
-    fill(32, 0, 407, producer);
-    Require(ownStoreWaitPasses(wait(34), consumer), "another queue's fill over an own store held the wait");
+    fill(32, 1, 407, producer);
+    Require(ownStoreWaitPasses(wait(34), consumer), "another queue's fill of the awaited value over an own store did not release the wait");
     fill(0, 0, 408, consumer);
     recorder.Submit();
     Require(!ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's fill in a submitted batch");

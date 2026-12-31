@@ -32,7 +32,7 @@ public:
     }
 
     void TakeWithin(std::uint32_t queue, std::uint64_t begin, std::uint64_t end) {
-        const auto first = queueDword(queue, begin);
+        const auto first = queueDword(queue, begin & ~std::uint64_t{3});
         const auto last = queueDword(queue, end);
         for (auto& [key, entry] : entries) {
             if (key >= first && key < last) take(key, entry);

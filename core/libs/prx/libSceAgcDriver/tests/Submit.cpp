@@ -525,7 +525,7 @@ void testLabelTakesWithin() {
         takes->Pass(0x20u, dword, 7);
         takes->Pass(0x21u, dword, 8);
     }
-    takes->TakeWithin(0x20u, first + 4, first + 12);
+    takes->TakeWithin(0x20u, first + 5, first + 10);
     for (std::uint64_t dword = first; dword < first + 16; dword += 4) {
         const bool inside = dword == first + 4 || dword == first + 8;
         check(takes->Taken(0x20u, dword) == (inside ? 7u : 0u), inside ? "a large store did not take a label its queue had passed" : "a large store took a label outside its range");
