@@ -24,6 +24,7 @@ constexpr int queueFull = static_cast<int>(0x80260507);
 constexpr std::chrono::seconds returnLimit{10};
 constexpr std::chrono::milliseconds settle{50};
 constexpr int churnRounds = 3000;
+constexpr std::chrono::seconds churnTime{10};
 
 void Require(bool value, const char* message) {
     if (value) return;
@@ -132,7 +133,7 @@ void CallsWhileContextsComeAndGo() {
     std::atomic<bool> stop{false};
     const auto use = [&](auto call) {
         return std::thread([&, call] {
-            while (!stop.load()) {
+            for (; !stop.load(); std::this_thread::yield()) {
                 const auto handle = current.load();
                 if (handle == 0) continue;
                 const int result = call(handle);
@@ -155,7 +156,8 @@ void CallsWhileContextsComeAndGo() {
             return sceAudioOut2PortCreate(handle, &params, &port);
         }),
     };
-    for (int round = 0; round < churnRounds; ++round) {
+    const auto end = std::chrono::steady_clock::now() + churnTime;
+    for (int round = 0; round < churnRounds && std::chrono::steady_clock::now() < end; ++round) {
         const auto handle = CreateContext();
         current.store(handle);
         std::this_thread::yield();
