@@ -162,6 +162,10 @@ InputType InputTypeOf(const Element& input) {
     return found == std::end(NamedInputTypes) ? InputType::Text : found->type;
 }
 
+bool IsHiddenInput(const Element& element) {
+    return HasElementName(element, ElementName::HTML_input) && InputTypeOf(element) == InputType::Hidden;
+}
+
 bool IsDisabledOrReadOnly(const Element& control) {
     return AttributeValue(control, NodeName::disabledAttr) || AttributeValue(control, NodeName::readonlyAttr) || IsDisabledByFieldset(control);
 }

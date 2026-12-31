@@ -127,7 +127,9 @@ struct Fixture {
         texel.componentCount = 4u;
         const auto index = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
         program.Resources().memoryInfo.push_back(texel);
-        auto& sample = At(block, IrOpcode::ImageRead, IrType::U32x4, {&image, &address, &builder.ConstantBool(true)});
+        auto& zero = builder.Constant(0u);
+        auto& previous = At(block, IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, &zero, &zero, &zero});
+        auto& sample = At(block, IrOpcode::ImageRead, IrType::U32x4, {&image, &address, &previous, &builder.ConstantBool(true)});
         sample.SetFlags(MemoryFlags{index, 0u});
         At(block, IrOpcode::ReferenceU32, IrType::Void, {&At(block, IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &builder.Constant(0u)})});
     }

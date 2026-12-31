@@ -10,6 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -228,18 +229,27 @@ void TestDocumentLists() {
     Require(_ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(&document, root, &missing, &list) == 0 && _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&list) == 0, "a name that matches nothing");
     Require(_ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(&document, root, nullptr, &list) == 0 && _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&list) == 0, "a null name");
     const XmlString unreadableName{reinterpret_cast<const char*>(0x10), std::size_t{1} << 40};
+    const auto missingCalls = NotImplementedCalls_nid_no_patch();
     bool refusedName = false;
+    errno = 71;
     try {
         _ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(&document, root, &unreadableName, &list);
-    } catch (const std::logic_error&) {
-        refusedName = true;
+    } catch (const GuestFaultError& error) {
+        refusedName = std::string_view(error.what()).starts_with("_ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE ");
     }
-    Require(refusedName, "an unreadable name with a huge size is refused without sizing a buffer from it");
+    Require(refusedName && errno == 71 && NotImplementedCalls_nid_no_patch() == missingCalls, "a huge unreadable name faults at the export");
 
     const XmlString wholeDocument{"b", 1};
     XmlNodeId docRoot{};
     _ZNK3sce3Xml3Dom8Document10getDocRootEv(&docRoot, &document);
     Require(_ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(&document, docRoot, &wholeDocument, &list) == 0 && _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&list) == 1, "searching from the document node");
+    bool refusedDescriptor = false;
+    try {
+        _ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE(&document, docRoot, reinterpret_cast<const XmlString*>(0x10), &list);
+    } catch (const std::logic_error&) {
+        refusedDescriptor = true;
+    }
+    Require(refusedDescriptor && _ZNK3sce3Xml3Dom8NodeList9getLengthEv(&list) == 1, "an unreadable descriptor leaves the list intact");
 
     XmlHandle emptyDocument{reinterpret_cast<void*>(0x5555)};
     _ZN3sce3Xml3Dom8DocumentC1Ev(&emptyDocument);

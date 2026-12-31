@@ -1335,10 +1335,17 @@ void CheckCommitBackup() {
     noEvent("commit mode 0");
 
     write("second");
-    for (const std::uint32_t mode : {2u, 3u, 4u, 0x10000u, 0x80000001u}) {
+    Check(sceSaveDataCommit(reinterpret_cast<const SaveDataCommitParam*>(0x10)) == SaveDataErrorParameter, "commit with an unreadable parameter is PARAMETER");
+    Check(live(0) == "first" && live(1) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "an unreadable parameter publishes nothing");
+    noEvent("an unreadable parameter");
+    for (const std::uint32_t mode : {2u, 3u, 4u, 0x10000u, 0x80000000u, 0x80000001u}) {
+        write("refused " + std::to_string(mode));
         Check(CommitThrows(prepare.resource, mode, &result), "commit throws on unknown mode " + std::to_string(mode));
+        Check(live(0) == "first" && live(1) == "first", "commit mode " + std::to_string(mode) + " publishes nothing");
+        Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "commit mode " + std::to_string(mode) + " makes no backup");
+        noEvent("commit mode " + std::to_string(mode));
     }
-    Check(live(0) == "first" && live(1) == "first", "a refused commit mode publishes nothing");
+    write("second");
     FailStep("transaction.place", 1);
     Check(!CommitThrows(prepare.resource, 1, &result) && result == SaveDataErrorInternal, "commit mode 1 reports a failed publication");
     ClearFailingStep();
@@ -1367,6 +1374,7 @@ void CheckCommitBackup() {
 
     const std::int32_t unused = sceSaveDataCreateTransactionResource(0);
     Check(!CommitThrows(unused, 1, &result) && result == 0, "commit mode 1 without a prepared save succeeds");
+    Check(CommitThrows(unused, 2, &result), "commit mode 2 without a prepared save throws");
     noEvent("commit mode 1 without a prepared save");
     for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "the backed up save unmounts");
     Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0 && sceSaveDataDeleteTransactionResource(unused) == 0, "the commit backup resources release");

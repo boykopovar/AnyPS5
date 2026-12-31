@@ -46,6 +46,7 @@ function(ensure_agc_glslang)
     set(ENABLE_GLSLANG_BINARIES ON)
     set(ENABLE_SPIRV ON)
     set(ENABLE_SPVREMAPPER OFF)
+    set(ENABLE_HLSL OFF)
     set(ENABLE_OPT OFF)
 
     add_subdirectory(
@@ -585,6 +586,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineLibrary.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderRequestJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
@@ -1448,6 +1450,28 @@ target_link_libraries(agc_journal_compute_bench PRIVATE libSceAgcDriver libc $<$
 set_target_properties(agc_journal_compute_bench PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_journal_compute_bench)
 
+add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
+target_include_directories(agc_shader_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_shader_precompile PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_shader_precompile PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_shader_precompile PRIVATE -municode)
+    add_custom_command(TARGET agc_shader_precompile POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${replayCompilerDirectory}/libgcc_s_seh-1.dll"
+            "${replayCompilerDirectory}/libstdc++-6.dll"
+            "${replayCompilerDirectory}/libwinpthread-1.dll"
+            "$<TARGET_FILE_DIR:agc_shader_precompile>"
+            VERBATIM
+    )
+endif()
+configure_windows_unwind(agc_shader_precompile)
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}
@@ -1489,6 +1513,7 @@ if(BUILD_TESTING)
     set_property(TEST agc_driver_fill_completion_labels_inline APPEND PROPERTY ENVIRONMENT "APS5_LABEL_RUNS_INLINE=1")
     set_property(TEST agc_driver_fill_completion_labels_chain APPEND PROPERTY ENVIRONMENT "APS5_FILL_CHAIN=1")
     set_property(TEST agc_driver_fill_completion_labels_late APPEND PROPERTY ENVIRONMENT "APS5_LABEL_TRUST_LATE=1")
+    set_tests_properties(agc_driver_cpu_label_publish PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_driver_fill_completion_labels_cpu_overlap agc_driver_fill_completion_labels_cpu_disjoint agc_driver_fill_completion_labels_submitted agc_driver_fill_completion_labels_inline agc_driver_fill_completion_labels_chain agc_driver_fill_completion_labels_late PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

@@ -487,6 +487,26 @@ void CheckEcCertificate() {
     Require(printed.find("ASN1 OID: secp224k1\n") != std::string::npos);
 }
 
+void CheckUnsignedRsaPublicKey() {
+    CertificateFixture fixture;
+    const unsigned char rsaDer[] = {0x30, 0x09, 0x02, 0x02, 0x80, 0x01, 0x02, 0x03, 0xff, 0x00, 0x01};
+    std::memcpy(fixture.pubKeyData, rsaDer, sizeof(rsaDer));
+    fixture.pubKeyBits.length = sizeof(rsaDer);
+    CaptureBio bio;
+    printed.clear();
+    const std::uint64_t pubOnly = X509FlagNoHeader | X509FlagNoVersion | X509FlagNoSerial |
+        X509FlagNoSigName | X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject |
+        X509FlagNoExtensions | X509FlagNoSigDump | X509FlagNoAux;
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(printed ==
+        "        Subject Public Key Info:\n"
+        "            Public Key Algorithm: rsaEncryption\n"
+        "                Public-Key: (16 bit)\n"
+        "                Modulus: 32769 (0x8001)\n"
+        "                Exponent: 16711681 (0xff0001)\n",
+        "RSA public key integers are read unsigned");
+}
+
 void CheckDsaSignature() {
     CertificateFixture fixture;
     std::memcpy(fixture.sigAlgOid, OidDsaWithSha1, sizeof(OidDsaWithSha1));
@@ -508,9 +528,18 @@ void CheckDsaSignature() {
     const std::string expectedDsa =
         "    Signature Algorithm: dsaWithSHA1\n"
         "         r:    4660 (0x1234)\n"
-        "         s:    (Negative)\n"
-        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n";
+        "         s:   \n"
+        "             00:80:01:02:03:04:05:06:07:08:09:0a:0b\n";
     Require(printed == expectedDsa, "DSA DER signature r/s literal mismatch");
+
+    printed.clear();
+    Require(LibreSslX509PrintEx_nid_no_patch(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly, nullptr, true) == 1);
+    Require(printed ==
+        "    Signature Algorithm: dsaWithSHA1\n"
+        "         r:    4660 (0x1234)\n"
+        "         s:    (Negative)\n"
+        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n",
+        "4.0.0 reads DSA signature integers signed");
 
     const unsigned char badDsaSig[] = {0x01, 0x02, 0x03};
     std::memcpy(fixture.signatureBytes, badDsaSig, sizeof(badDsaSig));
@@ -531,8 +560,8 @@ void CheckDsaSignature() {
     const std::string expectedDsa256 =
         "    Signature Algorithm: dsa_with_SHA256\n"
         "         r:    4660 (0x1234)\n"
-        "         s:    (Negative)\n"
-        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n";
+        "         s:   \n"
+        "             00:80:01:02:03:04:05:06:07:08:09:0a:0b\n";
     Require(printed == expectedDsa256, "DSA-SHA256 DER signature r/s literal mismatch");
 }
 
@@ -1020,6 +1049,7 @@ int main() {
     RegisterGuestHeap();
     CheckFullRsaAndAttachedPkey();
     CheckEcCertificate();
+    CheckUnsignedRsaPublicKey();
     CheckDsaSignature();
     CheckRsaPssSignature();
     CheckFlagsAndNameFormats();

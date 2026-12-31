@@ -28,6 +28,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <random>
 #include <span>
@@ -174,12 +175,19 @@ public:
 
     std::uint32_t FirstPixel(std::uint32_t index) const {
         const auto name = std::string("frame_") + (index < 10 ? "00" : index < 100 ? "0" : "") + std::to_string(index) + ".bmp";
-        std::ifstream file(directory / name, std::ios::binary);
-        Require(file.good(), "present lock wait: the present did not dump " + name);
-        file.seekg(54);
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        std::vector<char> bmp;
+        for (;;) {
+            std::ifstream file(directory / name, std::ios::binary);
+            bmp.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+            std::uint32_t bytes = 0;
+            if (bmp.size() >= 58u) std::memcpy(&bytes, bmp.data() + 2, sizeof(bytes));
+            if (bytes != 0 && bmp.size() == bytes) break;
+            Require(Clock::now() < deadline, "present lock wait: the present did not write a whole " + name);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         std::uint32_t pixel = 0;
-        file.read(reinterpret_cast<char*>(&pixel), sizeof(pixel));
-        Require(file.gcount() == sizeof(pixel), "present lock wait: " + name + " holds no pixel");
+        std::memcpy(&pixel, bmp.data() + 54, sizeof(pixel));
         return pixel;
     }
 
@@ -325,10 +333,13 @@ int Measure(const AgcDriver::PresentationWindow& window) {
     std::uint32_t iterations = 1000003u;
     double spin = 0;
     for (std::uint32_t attempt = 0; attempt < 8; ++attempt) {
-        const auto start = Clock::now();
-        SubmitSpin(block, iterations);
-        WaitDone(block);
-        spin = Ms(Clock::now() - start);
+        spin = 1e9;
+        for (std::uint32_t run = 0; run < 3 && spin >= 300; ++run) {
+            const auto start = Clock::now();
+            SubmitSpin(block, iterations);
+            WaitDone(block);
+            spin = std::min(spin, Ms(Clock::now() - start));
+        }
         if (spin >= 300) break;
         iterations *= 2u;
     }
