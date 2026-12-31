@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/tests/DumpedText.hpp"
 #include "prx/libSceNKWebKit/tests/FreedMemory.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
@@ -175,6 +176,84 @@ static void TestBlendMembers(std::uint32_t sdkVersion, TProgress progress, float
     Require(BlendLength(from, to, {0.1}) == blended && !(BlendLength(from, to, {0.2}) == blended));
 }
 
+static void TestCalculatedConstructorsAndNonNan() {
+    for (const std::uint32_t sdkVersion : {0x05000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        const bool isLegacy = sdkVersion < 0x06000000u;
+        const std::size_t typeOffset = isLegacy ? 5 : 4;
+        const std::size_t quirkOffset = isLegacy ? 4 : 5;
+        for (const auto construct : {&_ZN7WebCore6LengthC1EON3WTF3RefINS_16CalculationValueENS1_13DumbPtrTraitsIS3_EEEE,
+                 &_ZN7WebCore6LengthC2EON3WTF3RefINS_16CalculationValueENS1_13DumbPtrTraitsIS3_EEEE}) {
+            const int liveBefore = g_live;
+            CalculationValue* raw = Create(-0.5f, ValueRange::All).release();
+            WebCore::Length length{};
+            std::memset(&length, 0xAA, sizeof(length));
+            construct(&length, &raw);
+            Require(!raw && g_live == liveBefore + 1);
+            const auto* const bytes = reinterpret_cast<const std::uint8_t*>(&length);
+            Require(bytes[typeOffset] == static_cast<std::uint8_t>(WebCore::LengthType::Calculated));
+            Require(bytes[quirkOffset] == 0 && bytes[6] == 0);
+            Require(_ZNK7WebCore6Length21nonNanCalculatedValueEi(&length, 10) == -5.0f);
+            Require(_ZNK7WebCore6Length21nonNanCalculatedValueEi(&length, std::numeric_limits<int>::max()) == -static_cast<float>(std::numeric_limits<int>::max()) * 0.5f);
+            _ZNK7WebCore6Length3refEv(&length.m_calculationValueHandle);
+            _ZNK7WebCore6Length5derefEv(&length.m_calculationValueHandle);
+            Require(g_live == liveBefore + 1);
+            _ZNK7WebCore6Length5derefEv(&length.m_calculationValueHandle);
+            Require(g_live == liveBefore);
+            Require(Throws([&] { _ZNK7WebCore6Length21nonNanCalculatedValueEi(&length, 10); }));
+
+            CalculationValue* clamped = Create(-2.0f, ValueRange::NonNegative).release();
+            WebCore::Length clampedLength{};
+            construct(&clampedLength, &clamped);
+            Require(!clamped && _ZNK7WebCore6Length21nonNanCalculatedValueEi(&clampedLength, 5) == 0.0f);
+            _ZNK7WebCore6Length5derefEv(&clampedLength.m_calculationValueHandle);
+
+            CalculationValue* nanValue = Create(std::numeric_limits<float>::quiet_NaN(), ValueRange::All).release();
+            WebCore::Length nanLength{};
+            construct(&nanLength, &nanValue);
+            Require(!nanValue && _ZNK7WebCore6Length21nonNanCalculatedValueEi(&nanLength, 5) == 0.0f);
+            _ZNK7WebCore6Length5derefEv(&nanLength.m_calculationValueHandle);
+
+            CalculationValue* infValue = Create(std::numeric_limits<float>::infinity(), ValueRange::All).release();
+            WebCore::Length infLength{};
+            construct(&infLength, &infValue);
+            Require(!infValue && _ZNK7WebCore6Length21nonNanCalculatedValueEi(&infLength, 1) == std::numeric_limits<float>::infinity());
+            Require(_ZNK7WebCore6Length21nonNanCalculatedValueEi(&infLength, -1) == -std::numeric_limits<float>::infinity());
+            _ZNK7WebCore6Length5derefEv(&infLength.m_calculationValueHandle);
+
+            CalculationValue* nullValue = nullptr;
+            WebCore::Length untouched(12, WebCore::LengthType::Fixed);
+            Require(Throws([&] { construct(&untouched, &nullValue); }));
+            Require(untouched.m_type == WebCore::LengthType::Fixed && untouched.m_intValue == 12);
+
+            CalculationValue* aliased = Create(2.0f, ValueRange::All).release();
+            auto* const aliasedSlot = reinterpret_cast<WebCore::Length*>(&aliased);
+            construct(aliasedSlot, &aliased);
+            Require(_ZNK7WebCore6Length21nonNanCalculatedValueEi(aliasedSlot, 3) == 6.0f);
+            _ZNK7WebCore6Length5derefEv(&aliasedSlot->m_calculationValueHandle);
+
+            CalculationValue* kept = Create(1.0f, ValueRange::All).release();
+            for (const std::uintptr_t address : {std::uintptr_t{0}, std::uintptr_t{0x10}}) {
+                auto* const badSelf = reinterpret_cast<WebCore::Length*>(address);
+                auto* const badValue = reinterpret_cast<CalculationValue**>(address);
+                Require(IsRefused([&] { construct(badSelf, &kept); }));
+                Require(kept != nullptr);
+                Require(IsRefused([&] { construct(&untouched, badValue); }));
+                Require(IsRefused([&] { _ZNK7WebCore6Length21nonNanCalculatedValueEi(badSelf, 1); }));
+            }
+            kept->Deref();
+            Require(g_live == liveBefore);
+
+            const WebCore::Length nonCalc = WebCore::ToProgramLength(WebCore::Length(10, WebCore::LengthType::Fixed));
+            Require(Throws([&] { _ZNK7WebCore6Length21nonNanCalculatedValueEi(&nonCalc, 10); }));
+            WebCore::Length wrongOffset{};
+            reinterpret_cast<std::uint8_t*>(&wrongOffset)[quirkOffset] = static_cast<std::uint8_t>(WebCore::LengthType::Calculated);
+            Require(Throws([&] { _ZNK7WebCore6Length21nonNanCalculatedValueEi(&wrongOffset, 10); }));
+        }
+    }
+    ProgramSdkVersion::Set(0x08000000);
+}
+
 int main() {
     ProgramSdkVersion::Set(0x08000000);
     TestBlend();
@@ -183,6 +262,7 @@ int main() {
     TestBlendMembers(0x08000000, 0.1f, 9.299999f);
     TestBlendMembers(0x09000000, 0.1, 9.3f);
     TestBlendBefore6();
+    TestCalculatedConstructorsAndNonNan();
     const WebCore::Length length = MakeCalculated(-0.5f, ValueRange::All);
     Require(length.m_type == WebCore::LengthType::Calculated && !length.m_isFloat && !length.m_hasQuirk);
     Require(ValueOf(length, 7) == -3.5f);

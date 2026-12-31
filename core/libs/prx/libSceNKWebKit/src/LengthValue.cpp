@@ -108,6 +108,7 @@
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/GuestValue.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 
@@ -405,6 +406,22 @@ void WriteNumber(TextStream& stream, double value) {
 
 using NKWebKit::Lengths::CalculationValue;
 
+namespace {
+
+void ConstructCalculatedLength(WebCore::Length* self, CalculationValue** value, const char* caller) {
+    CalculationValue* const raw = NKWebKit::LoadGuest(value, caller);
+    if (!raw) GuestFault_nid_no_patch(caller);
+    NKWebKit::RequireWritableGuest(value, sizeof(*value), caller);
+    NKWebKit::RequireWritableGuest(self, sizeof(*self), caller);
+    WebCore::Length length{};
+    length.m_type = WebCore::LengthType::Calculated;
+    length.m_calculationValueHandle = NKWebKit::Lengths::AddCalculation(*raw);
+    NKWebKit::StoreGuest(value, static_cast<CalculationValue*>(nullptr), caller);
+    NKWebKit::StoreGuest(self, WebCore::ToProgramLength(length), caller);
+}
+
+}  // namespace
+
 extern "C" {
 
 CalculationValue** APS5_VABI _ZN7WebCore16CalculationValue6createESt10unique_ptrINS_18CalcExpressionNodeESt14default_deleteIS2_EENS_10ValueRangeE(CalculationValue** result, std::unique_ptr<NKWebKit::Lengths::CalcExpressionNode>& expression, NKWebKit::Lengths::ValueRange range) {
@@ -417,12 +434,27 @@ CalculationValue** APS5_VABI _ZN7WebCore16CalculationValue6createESt10unique_ptr
     return result;
 }
 
+void APS5_VABI _ZN7WebCore6LengthC1EON3WTF3RefINS_16CalculationValueENS1_13DumbPtrTraitsIS3_EEEE(WebCore::Length* self, CalculationValue** value) {
+    ConstructCalculatedLength(self, value, __func__);
+}
+
+void APS5_VABI _ZN7WebCore6LengthC2EON3WTF3RefINS_16CalculationValueENS1_13DumbPtrTraitsIS3_EEEE(WebCore::Length* self, CalculationValue** value) {
+    ConstructCalculatedLength(self, value, __func__);
+}
+
 void APS5_VABI _ZNK7WebCore6Length3refEv(const unsigned* self) {
     NKWebKit::Lengths::RefCalculation(NKWebKit::LoadGuest(self, __func__), __func__);
 }
 
 void APS5_VABI _ZNK7WebCore6Length5derefEv(const unsigned* self) {
     NKWebKit::Lengths::DerefCalculation(NKWebKit::LoadGuest(self, __func__), __func__);
+}
+
+float APS5_VABI _ZNK7WebCore6Length21nonNanCalculatedValueEi(const WebCore::Length* self, int maxValue) {
+    const WebCore::Length length = WebCore::FromProgramLength(NKWebKit::LoadGuest(self, __func__));
+    if (length.m_type != WebCore::LengthType::Calculated) GuestFault_nid_no_patch(__func__);
+    const float result = NKWebKit::Lengths::GetCalculation(length.m_calculationValueHandle, __func__).Evaluate(static_cast<float>(maxValue));
+    return std::isnan(result) ? 0.0f : result;
 }
 
 }
