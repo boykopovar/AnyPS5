@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -554,10 +553,10 @@ void unwindRangeInsideInstruction() {
     rejects([&] { converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1205)), options); }, "Instruction truncated after prefixes");
     converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1200)), options);
     const auto bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x120f}, {0x1209, 0x120f}});
-    std::set<Domain::VirtualAddress> roots;
+    std::vector<Domain::VirtualAddress> roots;
     CodeInstructionCollector().Collect(bytes, ElfReader(bytes).ReadProgramHeaders(), {}, &roots);
-    require(!roots.contains(0x1205), "an unwind entry inside an instruction was kept");
-    require(roots.contains(0x1209), "a valid unwind entry was lost to a dropped enclosing range");
+    require(!std::binary_search(roots.begin(), roots.end(), 0x1205), "an unwind entry inside an instruction was kept");
+    require(std::binary_search(roots.begin(), roots.end(), 0x1209), "a valid unwind entry was lost to a dropped enclosing range");
 }
 
 void framedLeafPatches() {

@@ -7,7 +7,7 @@ WORKFLOWS = REPOSITORY / ".github/workflows"
 STEP = re.compile(r"^      -\s+", re.M)
 USES = re.compile(r"""uses["']?\s*:\s*["']?([^\s"'@,}]+)""")
 CONDITION = re.compile(r"""(?:\A|^        )["']?if["']?[ \t]*:[ \t]*(.*?)\n(?=        [\w"'#]|\Z)""", re.M | re.S)
-EVENT = "(github.event_name == 'push' || github.event_name == 'pull_request')"
+EVENT = "github.event_name == 'push'"
 GRAPH = "${{ !cancelled() && github.event_name == 'push' && hashFiles('test-graph.json') != '' }}"
 SAVES = [
     f"runner.os == 'Windows' && steps.toolchain.outputs.cache-hit != 'true' && {EVENT}",
@@ -62,7 +62,7 @@ class BuildCacheSaveTests(unittest.TestCase):
     def test_build_uses_only_the_actions_checked_here(self):
         self.assertEqual(set(USES.findall(self.text)), ACTIONS)
 
-    def test_a_cache_is_saved_only_by_push_and_pull_request_runs(self):
+    def test_a_cache_is_saved_only_by_push_runs(self):
         saves = [step for step in self.steps if "actions/cache/save" in step]
         self.assertEqual([CONDITION.findall(step) for step in saves], [[condition] for condition in SAVES])
         self.assertEqual(self.text.count("actions/cache/save"), len(SAVES))

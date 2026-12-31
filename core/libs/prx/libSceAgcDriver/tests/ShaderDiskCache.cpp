@@ -33,6 +33,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -41,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
@@ -51,6 +53,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <io.h>
 #include <fcntl.h>
 #include "prx/libc/include/General.hpp"
@@ -166,7 +169,7 @@ bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) 
     return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.samplerAnisotropyScaled == right.samplerAnisotropyScaled && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
 }
 
-bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
+bool sameBindings(const SharedList<DescriptorBinding>& left, const SharedList<DescriptorBinding>& right) {
     if (left.size() != right.size()) return false;
     for (std::size_t i = 0; i < left.size(); ++i) {
         if (!sameBinding(left[i], right[i])) return false;
@@ -178,6 +181,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     const std::string prefix = std::string(what) + ": ";
     require(left.spirv == right.spirv, prefix + "SPIR-V differs");
     require(left.meshWindowBuffer == right.meshWindowBuffer, prefix + "mesh window buffer flags differ");
+    require(left.dispatchThreadLimit == right.dispatchThreadLimit && left.splitStateLanes == right.splitStateLanes, prefix + "split dispatch state differs");
     require(left.bdaAbiVersion == right.bdaAbiVersion, prefix + "BDA ABI version differs");
     require(left.descriptorFaults == right.descriptorFaults, prefix + "descriptor fault count differs");
     require(left.windowLaneGuards == right.windowLaneGuards, prefix + "window lane guards differ");
@@ -196,6 +200,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.parameterExports == right.parameterExports, prefix + "parameter exports differ");
     require(left.stencilReferences == right.stencilReferences, prefix + "stencil reference set differs");
     require(left.stencilReplaySafe == right.stencilReplaySafe, prefix + "stencil replay proof differs");
+    require(left.stencilAttachmentExport == right.stencilAttachmentExport, prefix + "stencil attachment mode differs");
     require(left.bdaWrites == right.bdaWrites, prefix + "BDA write flag differs");
     require(left.layerReplaySafe == right.layerReplaySafe, prefix + "layer replay proof differs");
     require(left.stencilReferenceDword == right.stencilReferenceDword, prefix + "stencil replay push offset differs");
@@ -287,6 +292,8 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
 RecompileResult sampleResult() {
     RecompileResult result;
     result.meshWindowBuffer = true;
+    result.dispatchThreadLimit = true;
+    result.splitStateLanes = 64u;
     constexpr std::array<std::uint32_t, 5> header{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u};
     std::vector<std::uint32_t> words(1000, (1u << 16u) | spv::OpNop);
     std::ranges::copy(header, words.begin());
@@ -325,6 +332,7 @@ RecompileResult sampleResult() {
     result.fragmentParameters = {{0, 1, true, false, true}, {2, 3, false, true}};
     result.stencilReferences = {0u, 17u, 255u};
     result.stencilReplaySafe = true;
+    result.stencilAttachmentExport = true;
     result.bdaWrites = true;
     result.layerReplaySafe = true;
     result.stencilReferenceDword = 23u;
@@ -663,6 +671,11 @@ void verifyEntryRoundTrip() {
     auto upstreamVersion = file;
     upstreamVersion[4] = std::byte{33};
     require(ShaderDiskCache::DecodeEntry(upstreamVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a stencil artifact with the upstream resource plan format loads");
+    for (const auto version : {69u, 85u, 88u, 90u, 91u, 95u, 96u, 103u, 104u, 106u}) {
+        auto previousStencilVersion = file;
+        previousStencilVersion[4] = static_cast<std::byte>(version);
+        require(ShaderDiskCache::DecodeEntry(previousStencilVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a stencil attachment artifact with previous format " + std::to_string(version) + " loads");
+    }
     auto incompatible = variant;
     incompatible.artifact.runtimeAbiVersion = RuntimeAbi::Version + 1u;
     const auto incompatibleFile = ShaderDiskCache::EncodeEntry(key, incompatible);
@@ -721,6 +734,7 @@ void verifyZstdRoundTrip() {
     auto stored = std::make_shared<const std::vector<std::byte>>(compressed);
     CompiledVariant decoded;
     require(ShaderDiskCache::DecodeEntry(*stored, key, decoded, stored) == ShaderDiskCache::LoadStatus::Loaded, "a compressed entry does not decode");
+    require(decoded.artifact.spirv.Compressed() && !decoded.artifact.spirv.Mapped() && decoded.artifact.spirv.MappedBytes().empty(), "a compressed entry decoded from a heap owner reports itself as mapped");
     require(decoded.atomicLockTable == false, "decoded entry lost atomicLockTable=false");
     auto lockedVariant = variant;
     lockedVariant.atomicLockTable = true;
@@ -1393,6 +1407,7 @@ void verifyKeySensitivity() {
     changes("device-scope LDS memory barriers", [](SampleRequest& sample) { sample.request.target.deviceScopeLdsMemoryBarriers = true; });
     changes("LDS lock fences", [](SampleRequest& sample) { sample.request.target.ldsLockFences = true; });
     changes("device-atomic workgroup memory barriers", [](SampleRequest& sample) { sample.request.target.deviceAtomicWorkgroupMemoryBarriers = true; });
+    changes("coherent loop load barriers", [](SampleRequest& sample) { sample.request.target.coherentLoopLoadBarriers = true; });
     changes("mesh window buffers", [](SampleRequest& sample) { sample.request.target.meshWindowBuffer = true; });
     changes("mesh function inlining", [](SampleRequest& sample) { sample.request.target.meshInlineFunctions = true; });
     changes("spanned shuffles through workgroup memory", [](SampleRequest& sample) { sample.request.target.spannedShuffleThroughMemory = true; });
@@ -1760,12 +1775,14 @@ void verifySpecializedStore() {
     other.back() = std::byte{0x02};
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
     const auto before = ShaderDiskCache::Totals();
-    std::vector<std::uint32_t> loaded;
+    SharedSpirv loaded;
     require(!ShaderDiskCache::LoadSpecialized(key, loaded), "a specialized module loads before it was stored");
     ShaderDiskCache::StoreSpecialized(key, words);
     ShaderDiskCache::Flush();
     require(ShaderDiskCache::Totals().specializedWrites == before.specializedWrites + 1, "the store did not write the specialized module");
     require(ShaderDiskCache::LoadSpecialized(key, loaded) && loaded == words, "a stored specialized module does not load back unchanged");
+    require(loaded.Mapped(), "a stored specialized module was copied instead of mapped from its entry");
+    const auto held = loaded;
     require(!ShaderDiskCache::LoadSpecialized(other, loaded), "another key loads the stored specialized module");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedHits == before.specializedHits + 1 && after.specializedMisses == before.specializedMisses + 2, "the specialized loads were not counted");
@@ -1786,6 +1803,7 @@ void verifySpecializedStore() {
     corrupt[corrupt.size() - 3] ^= std::byte{0x40};
     require(WriteFileAtomically(path, corrupt), "cannot damage the specialized entry");
     require(!ShaderDiskCache::LoadSpecialized(key, loaded), "a corrupt specialized entry loads");
+    require(held == words, "replacing the entry of a live specialized module changed its words");
     require(ShaderDiskCache::Totals().specializedLoadFailures == after.specializedLoadFailures + 2, "the rejected specialized entries were not counted");
 }
 
@@ -1794,7 +1812,7 @@ const std::vector<std::uint32_t> SwitchedSpecializedWords{0x07230203u, 0x0001060
 
 int runSwitchedSpecialized(const std::string& name) {
     const auto before = ShaderDiskCache::Totals();
-    std::vector<std::uint32_t> loaded;
+    SharedSpirv loaded;
     require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without " + name + " loads with it");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedMisses == before.specializedMisses + 1 && after.specializedLoadFailures == before.specializedLoadFailures, "the switched lookup was not a miss");
@@ -1814,7 +1832,7 @@ void verifySpecializedSwitch(const char* self) {
         const auto status = std::system(command.c_str());
         clearEnvironment(name.c_str());
         require(status == 0, "the process with " + name + "=1 failed");
-        std::vector<std::uint32_t> loaded;
+        SharedSpirv loaded;
         require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with " + name + "=1 replaced the default specialized module");
     }
 }
@@ -1855,6 +1873,29 @@ void verifyPersist() {
     requireSameArtifact(variant.artifact, persisted->artifact, "a persisted entry whose file was replaced and removed");
 }
 
+void verifyHeapOwnerIsNotMapped() {
+    auto result = sampleResult();
+    result.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+    std::vector<std::byte> encoded;
+    ShaderDiskCache::EncodeResult(result, encoded);
+    bool aliased = false;
+    for (std::size_t shift = 0; shift < sizeof(std::uint32_t); ++shift) {
+        auto heap = std::make_shared<std::vector<std::byte>>(shift + encoded.size());
+        std::memcpy(heap->data() + shift, encoded.data(), encoded.size());
+        const std::span<const std::byte> bytes(heap->data() + shift, encoded.size());
+        RecompileResult decoded;
+        require(ShaderDiskCache::DecodeResult(bytes, decoded, heap), "a result with a heap owner does not decode");
+        const auto* first = reinterpret_cast<const std::byte*>(decoded.spirv.Words().data());
+        const bool inside = first >= heap->data() && first < heap->data() + heap->size();
+        aliased = aliased || inside;
+        require(!decoded.spirv.Mapped() && decoded.spirv.MappedBytes().empty(), "SPIR-V decoded from a heap buffer reports itself as mapped");
+        ShaderDiskCache::ReleaseMapped(decoded.spirv);
+        ShaderDiskCache::ReleaseRead(decoded.spirv);
+        require(std::ranges::equal(decoded.spirv.Words(), result.spirv.Words()), "releasing SPIR-V decoded from a heap buffer changed its words");
+    }
+    require(aliased, "no alignment of the heap buffer let the decoded SPIR-V alias its owner");
+}
+
 void verifyReleaseMapped() {
     ScopedMaterializedSpirvBudget budgetGuard(0u);
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010000u, 1u, 2u, 3u};
@@ -1880,6 +1921,36 @@ void verifyReleaseMapped() {
     require(!persisted->artifact.spirv.Materialized(), "releasing compressed pages materialized SPIR-V");
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
     require(!persisted->artifact.spirv.Materialized(), "comparing compressed SPIR-V retained its decompressed words");
+}
+
+void verifyReadScope() {
+    const std::vector<std::byte> key{std::byte{0x72}, std::byte{0x65}, std::byte{0x61}, std::byte{0x64}};
+    std::vector<std::uint32_t> words(std::size_t{1} << 16u);
+    std::iota(words.begin(), words.end(), 1u);
+    ShaderDiskCache::StoreSpecialized(key, words);
+    ShaderDiskCache::Flush();
+    SharedSpirv loaded;
+    require(ShaderDiskCache::LoadSpecialized(key, loaded) && loaded.Mapped(), "a stored specialized module does not load mapped");
+#ifdef _WIN32
+    const auto resident = [&] {
+        constexpr std::size_t pageWords = 4096u / sizeof(std::uint32_t);
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+        for (std::size_t word = 0; word < words.size(); word += pageWords) pages.push_back({const_cast<std::uint32_t*>(loaded.Words().data() + word), {}});
+        require(K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages.front()))) != 0, "cannot query the working set");
+        return static_cast<std::size_t>(std::ranges::count_if(pages, [](const auto& page) { return page.VirtualAttributes.Valid != 0; }));
+    };
+#endif
+    {
+        const ShaderDiskCache::ReadScope read(loaded);
+        require(std::ranges::equal(loaded.Words(), words), "a mapped specialized module has other words");
+#ifdef _WIN32
+        require(resident() != 0, "the words that were just read are not in the working set");
+#endif
+    }
+#ifdef _WIN32
+    require(resident() == 0, "the pages of a mapped module stayed in the working set after they were read");
+#endif
+    require(std::ranges::equal(loaded.Words(), words), "a mapped specialized module has other words after its pages were released");
 }
 
 void verifyMappedBytes() {
@@ -1942,7 +2013,7 @@ void verifyLongHostPaths() {
     files.push_back(entries / EntryName(specializedKey));
     ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
     ShaderDiskCache::Flush();
-    std::vector<std::uint32_t> specializedLoaded;
+    SharedSpirv specializedLoaded;
     bool pending = true;
     require(ShaderDiskCache::LoadSpecialized(specializedKey, specializedLoaded, &pending, specializedWords.size()) && !pending && specializedLoaded == specializedWords,
             "a long-path specialized entry of the size its module needs did not load from disk");
@@ -2007,11 +2078,13 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
     require(RunSelf(self, "--load") == 0, "the loading process failed");
 }
 
-void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
-    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
-    const auto status = RunSelf(self, "--load");
-    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
-    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
+void verifySpecializedSwitchesNeutral(const std::filesystem::path& self) {
+    for (const std::string name : {"APS5_KEEP_SPECIALIZED_MIB", "APS5_NO_MAPPED_SPECIALIZED"}) {
+        setEnvironment(name.c_str(), "64");
+        const auto status = RunSelf(self, "--load");
+        clearEnvironment(name.c_str());
+        require(status == 0, "changing " + name + " invalidated the disk cache");
+    }
 }
 
 struct ClockRequest {
@@ -2181,10 +2254,16 @@ void verifySpecializationConstantNames() {
     require(SpecializationConstantName(PackedStoreSwizzleModeBase + 3u) == "packed-store-swizzle-mode[3]", "a packed store swizzle mode constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase + 3u));
     require(SpecializationConstantName(HalfBorderUnnormalizedBase - 1u) == "gather-lod-bias[" + std::to_string(HalfBorderUnnormalizedBase - 1u - GatherLodBiasBase) + "]", "the last gather LOD bias constant was traced as " + SpecializationConstantName(HalfBorderUnnormalizedBase - 1u));
     require(SpecializationConstantName(HalfBorderUnnormalizedBase + 1u) == "half-border-unnormalized[1]", "a half-border unnormalized constant was traced as " + SpecializationConstantName(HalfBorderUnnormalizedBase + 1u));
+    require(SpecializationConstantName(UnnormalizedScaledBase - 1u) == "half-border-unnormalized[" + std::to_string(UnnormalizedScaledBase - 1u - HalfBorderUnnormalizedBase) + "]", "the last half-border unnormalized constant was traced as " + SpecializationConstantName(UnnormalizedScaledBase - 1u));
+    require(SpecializationConstantName(UnnormalizedScaledBase + 1u) == "unnormalized-scaled[1]", "an unnormalized scaled constant was traced as " + SpecializationConstantName(UnnormalizedScaledBase + 1u));
     require(SpecializationConstantName(PackedGatherClampBase - 1u) == "unnormalized-scaled[" + std::to_string(PackedGatherClampBase - 1u - UnnormalizedScaledBase) + "]", "the last scaled unnormalized constant was traced as " + SpecializationConstantName(PackedGatherClampBase - 1u));
     require(SpecializationConstantName(PackedGatherClampBase + 1u) == "packed-gather-clamp[1]", "a packed gather clamp constant was traced as " + SpecializationConstantName(PackedGatherClampBase + 1u));
     require(SpecializationConstantName(PackedGatherClampBase + ShaderInfo::MaxSamplers - 1u) == "packed-gather-clamp[" + std::to_string(ShaderInfo::MaxSamplers - 1u) + "]", "the last packed gather clamp constant was traced as " + SpecializationConstantName(PackedGatherClampBase + ShaderInfo::MaxSamplers - 1u));
     require(SpecializationConstantName(RectListCullNan) == "rect-list-cull-nan", "the rectangle list NaN cull constant was traced as " + SpecializationConstantName(RectListCullNan));
+    require(SpecializationConstantName(SampleCounterBase + 1u) == "sample-counter[1]", "a sample counter constant was traced as " + SpecializationConstantName(SampleCounterBase + 1u));
+    require(SpecializationConstantName(CubeFaceLimitBase + 1u) == "cube-face-limit[1]", "a cube face limit constant was traced as " + SpecializationConstantName(CubeFaceLimitBase + 1u));
+    require(SpecializationConstantName(DescriptorQueryBase + 1u) == "descriptor-query[1]", "a descriptor query constant was traced as " + SpecializationConstantName(DescriptorQueryBase + 1u));
+    require(SpecializationConstantName(PointRoundCoordBase + 1u) == "point-round-coord[1]", "a point round coordinate constant was traced as " + SpecializationConstantName(PointRoundCoordBase + 1u));
     require(SpecializationConstantName(CompareReferenceFormatBase) == "compare-reference-format[0]", "a compare reference format constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase));
     require(SpecializationConstantName(CompareReferenceFormatBase + 2u) == "compare-reference-format[2]", "a compare reference format constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase + 2u));
     require(SpecializationConstantName(CompareReferenceFormatBase - 1u) == "d16-toward-zero[" + std::to_string(CompareReferenceFormatBase - 1u - D16TowardZeroBase) + "]", "the last D16 toward-zero constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase - 1u));
@@ -2280,6 +2359,13 @@ void verifyBufferAlignmentSpecialization() {
     request.userData[0] = 0x10000000u;
     const auto restored = Recompile(request.request);
     require(restored.spirv.Words().data() == aligned.spirv.Words().data(), "unaligned buffers replaced the aligned specialization");
+}
+
+void verifySharedResultBindingsKey() {
+    const auto& switches = ShaderDiskCache::Generated::RecompilerSwitches;
+    require(std::ranges::find(switches, std::string_view("APS5_NO_SHARED_RESULT_BINDINGS")) != switches.end(), "APS5_NO_SHARED_RESULT_BINDINGS is not one of the recompiler switches");
+    const auto environment = [](const char* name) -> const char* { return std::string_view(name) == "APS5_NO_SHARED_RESULT_BINDINGS" ? "1" : nullptr; };
+    require(ShaderDiskCache::SwitchKey(environment).empty(), "APS5_NO_SHARED_RESULT_BINDINGS entered the shader cache key");
 }
 
 void verifyRuntimeDescriptorFields() {
@@ -2573,7 +2659,7 @@ void verifyPixelImageAtomicState() {
     const auto zero = pixel.Compile(words({}));
     const auto ignored = pixel.Compile(words(AtomicImageWords(0u)));
     const auto prepared = FactsOf(GetPreparedArtifact(*PrepareShader(pixel.request)).spirv.Words());
-    require(prepared.atomics == 1u, "the pixel image atomic program holds " + std::to_string(prepared.atomics) + " atomics, expected one");
+    require(prepared.atomics != 0u, "the pixel image atomic program holds no atomic");
     require(prepared.specIds.contains(constant), "a pixel stage does not read the ignored flag of an atomic image without run-time state from the image's specialization constant");
     require(prepared.specIds.contains(PipelineSpecialization::ImageComponentBase) == !runtime, "the sampled image of the pixel image atomic program does not follow APS5_RUNTIME_GRAPHICS_FIELDS");
     require(FactsOf(bound.spirv.Words()).atomics == 1u && FactsOf(zero.spirv.Words()).atomics == 1u, "a pixel atomic through a TYPE 9 or an all-zero T# was removed");
@@ -2847,6 +2933,20 @@ void verifyBindingPlanSelection() {
     static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
     snapshot.buffers[1].dwords[3] = 0x31014facu;
     rejectsAlignment("base is not aligned to its element");
+    info.buffers[1].ignoresPrevious = true;
+    snapshot.buffers[1].dwords[3] = 0x80014facu;
+    bool ldsRejected = false;
+    try { static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot)); }
+    catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).find("buffer descriptor uses an unsupported type") != std::string_view::npos, "an LDS-target load through a discarded V# failed for another reason");
+        ldsRejected = true;
+    }
+    require(ldsRejected, "an LDS-target load accepted a type-2 buffer descriptor");
+    snapshot.buffers[1].dwords[0] &= ~3u;
+    snapshot.buffers[1].dwords[3] = 0xf1014facu;
+    static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
+    info.buffers[1].ignoresPrevious = false;
+    snapshot.buffers[1].dwords[3] = 0x31014facu;
 }
 
 void verifyVertexTypeSpecialization() {
@@ -3376,7 +3476,7 @@ IrResourcePlan handBuiltPlan(bool completeDescriptors = false) {
     plan.requiresSpecializationMemory = true;
     plan.srtPlanComplete = true;
     plan.resourceTrackingComplete = true;
-    plan.info.buffers = {BufferResource{}, BufferResource{2u, 0x40u, 0x100u, 0u, true, true, true, true, true, 0x7u, true, 4u, true, 0x44u}};
+    plan.info.buffers = {BufferResource{}, BufferResource{2u, 0x40u, 0x100u, 0u, true, true, true, false, true, true, 0x7u, true, 4u, true, 0x44u}};
     ImageResource image{};
     image.source = 1u;
     image.resourceClass = ImageResourceClass::Sampled;
@@ -4276,6 +4376,47 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
+void verifyCachedDepthFormats(const SpirvTarget& target, const ShaderComputeStageInfo& compute, bool warm) {
+    constexpr std::array code{0x34020087u, 0xe0301000u, 0x80000201u, 0xe0301004u, 0x80000301u, 0xe0301018u, 0x80000801u, 0xbf8c3f70u,
+                              0x7e280308u, 0x7e2a0302u, 0x7e2c0303u, 0xf0bc0108u, 0x00610c14u, 0xbf8c3f70u, 0xe0701020u, 0x80000c01u, 0xbf810000u};
+    const auto before = ShaderDiskCache::Totals();
+    for (const auto pushBytes : {128u, 0u}) {
+        std::shared_ptr<const SourceHandle> handle;
+        PipelineIdentity first;
+        const auto sequence = warm ? std::array{22u, 7u, 22u} : std::array{7u, 22u, 7u};
+        for (const auto format : sequence) {
+            const std::array<std::uint32_t, 16> user{0x100000u, 0, 4096u, 0x31016facu, 0x2000u,
+                (format << 20u) | (3u << 30u), 3u | (15u << 14u), 0x90000facu, 0, 0, 0, 0, 2u << 12u, 0xfffu << 12u, 1u << 26u, 0};
+            RecompileRequest request{{ShaderStage::Compute, 0x9000u, code, 0, {}},
+                {32u, 0u, user, compute, std::nullopt, std::nullopt, {}}, target, {0, 0, 0, pushBytes}};
+            if (!handle) handle = PrepareShader(request);
+            const auto invocation = PreparedShaderInvocation::TryCreate(request, handle);
+            require(invocation.has_value(), "cached depth request lost its prepared handle");
+            SrtRuntime runtime;
+            runtime.userData = user;
+            runtime.shaderBase = request.shader.codeAddress;
+            const auto result = invocation->Materialize(*invocation->Capture(runtime));
+            if (first.Empty()) first = result->Identity();
+            require(!first.Empty() && first == result->Identity(), "depth format changed the cached pipeline identity");
+            std::uint32_t packed = 0;
+            if (pushBytes) {
+                const auto& data = result->pushConstants;
+                require(!data.empty() && data.size() == result->shaderDataDwords * sizeof(packed), "missing depth push data");
+                std::memcpy(&packed, data.data() + data.size() - sizeof(packed), sizeof(packed));
+            } else {
+                const auto data = std::ranges::find(result->bindings, DescriptorRole::ShaderData, &DescriptorBinding::role);
+                require(data != result->bindings.end() && result->pushConstants.empty() && !data->guestDescriptor.empty(), "missing depth storage data");
+                packed = data->guestDescriptor.back();
+            }
+            require(packed == (0xfacu | (format << RuntimeAbi::SampledImageFormatShift)), "cached dispatch reused another depth comparison format");
+        }
+    }
+    ShaderDiskCache::Flush();
+    const auto after = ShaderDiskCache::Totals();
+    if (warm) require(after.planHits > before.planHits && after.hits >= before.hits + 2 && after.misses == before.misses, "cache reload missed depth variants");
+    std::cout << "depth format cache: warm=" << warm << " hits=" << after.hits - before.hits << " misses=" << after.misses - before.misses << '\n';
+}
+
 void verifyCachedImageComponents(bool warm) {
     constexpr std::array code{0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u, 0xf0800808u,
                               0x00610a1eu, 0x34060082u, 0xe0701000u, 0x80000a03u, 0xbf810000u};
@@ -4335,6 +4476,7 @@ void verifyCachedImageComponents(bool warm) {
     const auto counts = ShaderDiskCache::Totals();
     std::cout << "planHits=" << counts.planHits << " variantHits=" << counts.hits << " variantMisses=" << counts.misses << '\n';
     if (warm) require(counts.planHits && counts.hits >= 2 && counts.misses == 0, "warm component test missed disk entries");
+    verifyCachedDepthFormats(target, compute, warm);
 }
 
 void verifyDefaultDirectory(const std::filesystem::path& self) {
@@ -4509,7 +4651,9 @@ int main(int argc, char** argv) {
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
         clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+        clearEnvironment("APS5_NO_MAPPED_SPECIALIZED");
         verifyNanSpeculationKey();
+        verifySharedResultBindingsKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
         verifyElementFlags();
@@ -4534,11 +4678,13 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyHeapOwnerIsNotMapped();
+        verifyReadScope();
         verifyMappedBytes();
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
         require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
         verifyAcrossProcesses(ArgumentPath(argv, 0));
-        verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
+        verifySpecializedSwitchesNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();

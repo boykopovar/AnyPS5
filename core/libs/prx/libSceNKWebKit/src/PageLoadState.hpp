@@ -71,11 +71,15 @@ public:
 
     void SetPendingAPIRequest(PendingAPIRequest request);
     void ClearPendingAPIRequest();
-    void DidStartProvisionalLoad(const std::string& url);
+    void SetUnreachableURL(std::optional<std::string> unreachableURL);
+    void DidStartProvisionalLoad(const std::string& url, std::optional<std::string> unreachableURL);
     void DidFailProvisionalLoad();
     void DidCommitLoad(Retained<CertificateInfo> certificateInfo);
     void DidFinishLoad();
+    void DidDisplayInsecureContent();
     void SetTitle(std::optional<std::u16string> title);
+    void SetCanGoBack(bool canGoBack);
+    void SetCanGoForward(bool canGoForward);
     void DidStartProgress();
     void DidFinishProgress();
     void SetNetworkRequestsInProgress(bool networkRequestsInProgress);
@@ -87,7 +91,11 @@ private:
         PendingAPIRequest pendingAPIRequest;
         std::optional<std::string> provisionalURL;
         std::optional<std::string> url;
+        bool hasInsecureContent = false;
+        std::optional<std::string> unreachableURL;
         std::optional<std::u16string> title;
+        bool canGoBack = false;
+        bool canGoForward = false;
         double estimatedProgress = 0.0;
         bool networkRequestsInProgress = false;
         Retained<CertificateInfo> certificateInfo;
@@ -106,6 +114,7 @@ private:
     WKPageStateClientV0 client{};
     Data committed;
     Data uncommitted;
+    std::optional<std::string> lastUnreachableURL;
     bool mayHaveUncommittedChanges = false;
     unsigned outstandingTransactionCount = 0;
 };

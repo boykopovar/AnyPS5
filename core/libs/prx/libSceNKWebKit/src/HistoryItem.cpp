@@ -45,6 +45,7 @@
 namespace {
 
 using NKWebKit::WebCoreAbi::CachedPage;
+using NKWebKit::WebCoreAbi::GenerateSequenceNumber;
 using NKWebKit::WebCoreAbi::HistoryItem;
 using NKWebKit::WebCoreAbi::HistoryItemVectorStorage;
 using NKWebKit::WebCoreAbi::historyItemChangedHook;
@@ -53,10 +54,11 @@ using NKWebKit::WtfAbi::StringImpl;
 using WebCore::IntPoint;
 
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr unsigned kStringImplBufferOwned = 3u;
-constexpr unsigned kStringImplTerminatingFlagsMask = 48u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
 
 struct PlannedStringState {
@@ -164,8 +166,9 @@ void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedStri
         return;
     }
     const unsigned flags = planned[index].hashAndFlags;
-    if ((flags & kStringImplTerminatingFlagsMask) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
+    if ((flags & kStringImplFlagSymbol) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if ((flags & kStringImplFlagAtom) != 0u) ValidateReadableStringImpl(impl, function);
     planned[index].destroyed = true;
     if ((flags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
@@ -241,13 +244,6 @@ void HistoryItemChangedNoOp(HistoryItem*) {
 
 std::once_flag sequenceNumberOnce;
 std::int64_t sequenceNumberNext = 0;
-
-std::int64_t GenerateSequenceNumber() {
-    std::call_once(sequenceNumberOnce, [] {
-        sequenceNumberNext = static_cast<std::int64_t>(_ZN3WTF8WallTime3nowEv().m_value * 1000.0 * 1000.0);
-    });
-    return ++sequenceNumberNext;
-}
 
 void Construct(HistoryItem* self, const String* urlString, const String* title, const String* alternateTitle, const NKWebKit::WebCoreAbi::BackForwardItemIdentifier& identifier, const char* function) {
     if (!self) throw std::invalid_argument("null WebCore::HistoryItem");
@@ -457,6 +453,13 @@ void WriteScalarField(HistoryItem* self, std::size_t fieldOffset, const T& value
 namespace NKWebKit::WebCoreAbi {
 
 HistoryItemChangedHook historyItemChangedHook = &HistoryItemChangedNoOp;
+
+std::int64_t GenerateSequenceNumber() {
+    std::call_once(sequenceNumberOnce, [] {
+        sequenceNumberNext = static_cast<std::int64_t>(_ZN3WTF8WallTime3nowEv().m_value * 1000.0 * 1000.0);
+    });
+    return ++sequenceNumberNext;
+}
 
 }
 

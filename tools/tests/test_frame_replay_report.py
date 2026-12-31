@@ -191,6 +191,78 @@ class WarmPassSummaryTests(unittest.TestCase):
             self.assertIn("native replay result has no passes", errors.getvalue())
 
 
+def comparison_trial(arm, iteration, **metrics):
+    host = {"system": {"os": "Test OS", "cpu": "Test CPU"}, "gpu": {"device": "Test GPU", "driver": "Test Driver"}}
+    return {"arm": arm, "iteration": iteration, "phase": "trial", "returncode": 0, "timed_out": False, "log_limit": False,
+            "assessment": {"native": metrics, "host": host, "issues": [], "unknowns": []}}
+
+
+def comparison_report(*runs, markdown=False):
+    return report.replay_comparison_report(
+        {"format": "aps5-frame-replay-comparison/1", "complete": True, "runs": list(runs)}, markdown=markdown)
+
+
+class ReplayComparisonReportTests(unittest.TestCase):
+    def test_balanced_changes_have_zero_median(self):
+        result = comparison_report(comparison_trial("baseline", 1, fps=30), comparison_trial("candidate", 1, fps=33),
+                                   comparison_trial("baseline", 2, fps=30), comparison_trial("candidate", 2, fps=27))
+        self.assertEqual(result["paired_observations"]["fps"],
+                         {"n": 2, "median_change_pct": 0, "min_change_pct": -10, "max_change_pct": 10})
+
+    def test_median_uses_the_recorded_decimal_values(self):
+        result = comparison_report(comparison_trial("baseline", 1, replay_s=0.1), comparison_trial("baseline", 2, replay_s=0.2))
+        self.assertEqual(result["observations"]["baseline"]["metrics"]["replay_s"]["median"], 0.15)
+
+    def test_percentage_near_equal_measurements(self):
+        result = comparison_report(comparison_trial("baseline", 1, replay_s=1000.001),
+                                   comparison_trial("candidate", 1, replay_s=1000.002))
+        timing = result["pairs"][0]["metrics"]["replay_s"]
+        self.assertEqual(timing["change"], 0.001)
+        self.assertEqual(timing["change_pct"], 100 / 1000001)
+
+    def test_nearby_measurements_keep_their_range(self):
+        text = comparison_report(comparison_trial("baseline", 1, replay_s=1000.001),
+                                 comparison_trial("baseline", 2, replay_s=1000.002), markdown=True)
+        self.assertIn("1000.0015 [1000.001, 1000.002]", text)
+
+    def test_nonzero_candidate_does_not_show_a_complete_drop(self):
+        text = comparison_report(comparison_trial("baseline", 1, fps=4000),
+                                 comparison_trial("candidate", 1, fps=1),
+                                 comparison_trial("baseline", 2, fps=1e15),
+                                 comparison_trial("candidate", 2, fps=0.001), markdown=True)
+        self.assertIn("| -99.975% |", text)
+        self.assertIn("| ≈-100% |", text)
+
+    def test_partial_metrics_show_their_sample_size(self):
+        ready = {"p50": 0, "each": [0, 0]}
+        first = comparison_trial("baseline", 1, replay_s=0.1, frame_ms=ready)
+        second = comparison_trial("baseline", 2, replay_s=0.2, frame_ms={"each": []})
+        text = comparison_report(first, second, markdown=True)
+        self.assertIn("| baseline | 2 / 2 | 0.15 [0.1, 0.2] | unavailable | 0 [0, 0] (n=1) |", text)
+        both = comparison_report(first, comparison_trial("baseline", 2, replay_s=0.2, frame_ms=ready), markdown=True)
+        self.assertNotIn("(n=1)", both)
+
+    def test_run_outcomes_identify_the_affected_iterations(self):
+        timeout = {**comparison_trial("candidate", 8), "returncode": None, "timed_out": True}
+        limited = {**comparison_trial("candidate", 3), "returncode": 0, "log_limit": True}
+        missing = {**comparison_trial("baseline", 3), "returncode": None}
+        text = comparison_report(timeout, limited, missing, markdown=True)
+        self.assertIn("| Run | Arm | Phase | Iteration | Exit | Evidence issues |", text)
+        self.assertIn("| 1 | candidate | trial | 8 | unavailable (timeout) |", text)
+        self.assertIn("| 2 | candidate | trial | 3 | 0 (log limit) |", text)
+        self.assertIn("| 3 | baseline | trial | 3 | unavailable |", text)
+
+    def test_diagnostics_keep_literal_markdown_characters(self):
+        run = comparison_trial("baseline", 1)
+        run["assessment"]["issues"] = [r"Run \| *missing* _frames_"]
+        run["assessment"]["unknowns"] = ["[trial](7) ~~slow~~", "2. Missing frame", "# Trial"]
+        text = comparison_report(run, markdown=True)
+        self.assertIn(r"| Run \\\| \*missing\* \_frames\_ |", text)
+        self.assertIn(r"- \[trial\](7) \~\~slow\~\~ (runs: baseline trial 1)", text)
+        self.assertIn(r"- 2\. Missing frame (runs: baseline trial 1)", text)
+        self.assertIn(r"- \# Trial (runs: baseline trial 1)", text)
+
+
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):
         assessment = report.parse_replay_result(json.dumps(NATIVE), HOST)
@@ -530,7 +602,7 @@ class FrameReplayReportTests(unittest.TestCase):
                 alias = root / "alias"
                 if os.name == "nt":
                     command = ["cmd", "/c", "mklink", "/J", str(alias), str(root / "sub")]
-                    completed = subprocess.run(command, capture_output=True, text=True)
+                    completed = subprocess.run(command, capture_output=True, encoding="oem", errors="replace")
                     self.assertEqual(completed.returncode, 0, completed.stderr)
                 else:
                     alias.symlink_to(root / "sub", target_is_directory=True)

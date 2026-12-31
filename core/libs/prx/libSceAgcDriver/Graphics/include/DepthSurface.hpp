@@ -38,6 +38,9 @@ std::uint64_t NextRecordOrder();
 std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std::uint64_t recorded, const std::function<std::uint64_t()>& stamp);
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
 bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
+bool StencilUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes);
+void SetStencilUnwatchHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool checked));
 std::uint64_t StalePlanesSerial();
 struct DepthResultsQuery {
     std::uint64_t begin = 0;
@@ -94,7 +97,7 @@ struct RetiredDepth {
 };
 RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::size_t ResidentDepthOwnersOver(std::uint64_t address, std::size_t bytes, bool gpuOnly);
-void RequireNoNativeDepthFeedback_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled);
+bool SamplesNativeDepthTarget_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled);
 void ClearDepthSurfaces(VkDevice device);
 void RetireDepthSurfaces(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 struct WrittenStorageExtent {
@@ -124,6 +127,7 @@ struct HtileFillNote {
     std::size_t copyBytes = 0u;
     std::uint64_t copiesBefore = 0u;
     std::uint64_t spanId = 0u;
+    std::uint64_t surfaceNote = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);
@@ -213,6 +217,7 @@ void NoteMemoryValueFill(const MemoryValueFill& fill);
 bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resource, const Texture* texture);
 void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32_t pattern);
 std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, std::uint32_t pattern);
+bool NativeStencilPlaneOver(std::uint64_t address, std::size_t bytes);
 void NoteDepthRenderControl(const DepthRenderControl& draw);
 bool DepthRenderControlDrains(const DepthRenderControl& draw);
 VkImageAspectFlags HtileFillClears(std::uint32_t pattern, bool stencilInHtile);
@@ -225,6 +230,7 @@ std::optional<VkExtent2D> ActiveDepthExtent(VkDevice device, std::uint64_t addre
 std::shared_ptr<Texture> DepthSurfaceFirstSample(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components);
 std::size_t DepthPlaneCopyCount();
 VkDeviceSize DepthPlaneCopyBytes();
+bool DepthPlaneCopyCanBeSparse(const Context& context, VkExtent2D extent, VkFormat format, std::uint32_t layers);
 VkDeviceSize DepthPlaneCopyBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported = nullptr, bool integratedGpu = false);
 VkDeviceSize DepthPlaneCopyBudget(const Context& context);
 VkFormat HostDepthFormat(const Context& context, VkFormat format);
