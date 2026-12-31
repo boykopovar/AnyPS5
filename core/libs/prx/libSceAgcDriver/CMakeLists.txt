@@ -46,6 +46,7 @@ function(ensure_agc_glslang)
     set(ENABLE_GLSLANG_BINARIES ON)
     set(ENABLE_SPIRV ON)
     set(ENABLE_SPVREMAPPER OFF)
+    set(ENABLE_HLSL OFF)
     set(ENABLE_OPT OFF)
 
     add_subdirectory(

@@ -13,6 +13,7 @@
 #include "ImageTableAbi.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
+#include <iterator>
 #include <span>
 #include <initializer_list>
 #include <algorithm>
@@ -4739,14 +4740,25 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto activeBool = Binary(state, spv::OpINotEqual, boolean, active, ConstantU32(state, 0u));
     const auto observedBool = Binary(state, spv::OpINotEqual, boolean, observed, ConstantU32(state, 0u));
     const auto faultBool = both(activeBool, observedBool);
+    const bool mergeFaults = state.sharesReadSites;
+    const auto emitOneFault = [&](const TableWord& word, std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> checks, std::uint32_t guard) {
+        auto failed = ConstantBool(state, false);
+        auto code = ConstantU32(state, 0u);
+        for (auto check = std::rbegin(checks); check != std::rend(checks); ++check) {
+            failed = Binary(state, spv::OpLogicalOr, boolean, check->first, failed);
+            code = Select(state, u32, check->first, check->second, code);
+        }
+        EmitTableFault(ctx, inst, word, code, both(guard, failed));
+    };
     TableAccessResult result;
     result.valid = ConstantBool(state, true);
     auto live = ConstantBool(state, true);
     state.tableAccess = {};
     if (base.table != NoTable) {
         const auto word = EmitTableWord(ctx, inst, base.source, base.table, 0u);
-        EmitTableFault(ctx, inst, word, word.code, both(both(exec, faultBool), word.poisoned));
-        if (base.tableOperation == TableOperation::Unsupported || state.program.Info().runtimeImageModes.at(memory.resource).empty()) {
+        const bool unsupported = base.tableOperation == TableOperation::Unsupported || state.program.Info().runtimeImageModes.at(memory.resource).empty();
+        if (!mergeFaults || unsupported) EmitTableFault(ctx, inst, word, word.code, both(both(exec, faultBool), word.poisoned));
+        if (unsupported) {
             if (inst.Type() != IrType::Void) ctx.Define(inst, ZeroResult(ctx, inst));
             result.unsupported = true;
             return result;
@@ -4757,15 +4769,16 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         const auto dword3 = TableMapAt(state, record, ImageTableAbi::ImageRecordDword3);
         const auto element = TableMapAt(state, record, ImageTableAbi::ImageRecordElement);
         const auto rejected = both(selected, flagged(flags));
-        EmitTableFault(ctx, inst, word, flags, both(both(exec, faultBool), rejected));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, flags, both(both(exec, faultBool), rejected));
         const auto inBounds = Binary(state, spv::OpULessThan, boolean, element, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderElementCount)));
         const auto outside = both(both(selected, negate(rejected)), negate(inBounds));
-        EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, faultBool), outside));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, faultBool), outside));
         const auto checked = both(both(selected, negate(rejected)), inBounds);
         const auto faults = LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderElementFaults));
         const auto driverFault = LoadTableMap(state, Select(state, u32, checked, Binary(state, spv::OpIAdd, u32, faults, element), ConstantU32(state, 0u)));
         const auto driverRejected = both(checked, flagged(driverFault));
-        EmitTableFault(ctx, inst, word, driverFault, both(both(exec, faultBool), driverRejected));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, driverFault, both(both(exec, faultBool), driverRejected));
+        else emitOneFault(word, {{word.poisoned, word.code}, {rejected, flags}, {outside, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison)}, {driverRejected, driverFault}}, both(exec, faultBool));
         result.valid = both(checked, negate(driverRejected));
         result.flags = flags;
         live = selected;
@@ -4784,23 +4797,24 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (tableSampler) {
         const auto& sampler = state.program.Info().samplers.at(memory.sampler);
         const auto word = EmitTableWord(ctx, inst, sampler.source, sampler.table, 1u);
-        EmitTableFault(ctx, inst, word, word.code, both(both(exec, both(live, observedBool)), word.poisoned));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, word.code, both(both(exec, both(live, observedBool)), word.poisoned));
         const auto selected = negate(word.poisoned);
         const auto record = Select(state, u32, selected, word.code, ConstantU32(state, 0u));
         const auto flags = TableMapAt(state, record, ImageTableAbi::SamplerRecordFlags);
         const auto element = TableMapAt(state, record, ImageTableAbi::SamplerRecordElement);
         const auto rejected = both(selected, flagged(flags));
-        EmitTableFault(ctx, inst, word, flags, both(both(exec, both(live, observedBool)), rejected));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, flags, both(both(exec, both(live, observedBool)), rejected));
         const auto hasIntegerBorder = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, flags, ConstantU32(state, ImageTableAbi::SamplerHasIntegerBorderFlag)), ConstantU32(state, 0u));
         const auto entryElements = Select(state, u32, hasIntegerBorder, ConstantU32(state, ImageTableAbi::SamplerBorderEntryElements), ConstantU32(state, ImageTableAbi::SamplerEntryElements));
         const auto end = Binary(state, spv::OpIAdd, u32, element, entryElements);
         const auto inBounds = Binary(state, spv::OpULessThanEqual, boolean, end, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerCount)));
         const auto outside = both(both(selected, negate(rejected)), negate(inBounds));
-        EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, both(live, observedBool)), outside));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, both(live, observedBool)), outside));
         const auto checked = both(both(selected, negate(rejected)), inBounds);
         const auto driverFault = LoadTableMap(state, Select(state, u32, checked, Binary(state, spv::OpIAdd, u32, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerFaults)), element), ConstantU32(state, 0u)));
         const auto driverRejected = both(checked, flagged(driverFault));
-        EmitTableFault(ctx, inst, word, driverFault, both(both(exec, both(live, observedBool)), driverRejected));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, driverFault, both(both(exec, both(live, observedBool)), driverRejected));
+        else emitOneFault(word, {{word.poisoned, word.code}, {rejected, flags}, {outside, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison)}, {driverRejected, driverFault}}, both(exec, both(live, observedBool)));
         result.valid = both(result.valid, both(checked, negate(driverRejected)));
         state.tableAccess.samplerElement = element;
         state.tableAccess.samplerHasIntegerBorder = hasIntegerBorder;

@@ -382,8 +382,13 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
     if (key == "host") Require(value[0] != '\0' && std::string_view(value).find_first_of(" \t") == std::string_view::npos,
         "sceHttp2AddRequestHeader: invalid host header value");
     Require(key != "connection" && key != "proxy-connection" && key != "keep-alive" && key != "upgrade" &&
-        key != "transfer-encoding" && key != "content-length" &&
+        key != "transfer-encoding" &&
         (key != "te" || std::string_view(value) == "trailers"), "sceHttp2AddRequestHeader: unsupported HTTP/2 control header");
+    if (key == "content-length") {
+        settings.contentLength = Number(value);
+        settings.noContentLength = false;
+        return 0;
+    }
     auto updated = settings.headers;
     if (mode == 0) std::erase_if(updated, [&](const auto& header) { return header.first == key; });
     updated.emplace_back(std::move(key), value);

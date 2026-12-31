@@ -31,6 +31,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/src/HtmlScript.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -1141,7 +1142,7 @@ void TreeBuilder::processFormEndTagInBody(Token& token) {
         tree.GenerateImpliedEndTags();
         tree.OpenElements().Remove(*form);
     }
-    processAnyOtherEndTagInBody(token);
+    if (ProgramWebKitVersion() != WebKitVersion::V616) processAnyOtherEndTagInBody(token);
 }
 
 void TreeBuilder::processEndTagInBody(Token& token) {

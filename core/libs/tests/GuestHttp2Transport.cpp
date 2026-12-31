@@ -1854,6 +1854,29 @@ void StreamedUpload(int ssl) {
     Require(Throws([&] { sceHttp2SendRequest(excess.request, "efgh", 4); }), "bytes past the declared length");
 }
 
+void ContentLengthHeader(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    const std::string upload = "request body";
+    for (const auto& [mode, version] : cases) {
+        for (const std::uint32_t headerMode : {0u, 1u}) {
+            for (const bool withoutLength : {false, true}) {
+                std::fprintf(stderr, "content length header version %d mode %u without length %d\n", version, headerMode, withoutLength ? 1 : 0);
+                Server server(mode);
+                Client client(ssl, 1, 0, version);
+                client.Create(server.Url(), "POST", 0);
+                if (withoutLength) Require(sceHttp2SetRequestNoContentLength(client.request) == 0, "request without a length");
+                Require(sceHttp2AddRequestHeader(client.request, "Content-Length", std::to_string(upload.size()).c_str(), headerMode) == 0, "content length header");
+                Require(sceHttp2SendRequest(client.request, upload.data(), upload.size()) == 0, "content length header send");
+                Response(client, 200);
+                server.Join();
+                Require(server.Upload() == upload, "content length header body");
+                Require(server.Headers().count("content-length") == 1 && server.Headers().find("content-length")->second == std::to_string(upload.size()), "single content length field");
+                Require(server.Headers().count("transfer-encoding") == 0, "content length header framing");
+            }
+        }
+    }
+}
+
 void Http1Transport(int ssl) {
     const std::pair<Mode, int> cases[] = {{Mode::Http10, 1}, {Mode::Http11, 2}, {Mode::Http11Chunked, 2}, {Mode::Http11Close, 2}, {Mode::Http1Plain, 2}, {Mode::Http1Plain, 3}};
     for (const auto& [mode, version] : cases) {
@@ -4421,6 +4444,7 @@ int main(int argc, char** argv) {
         GzipByDefault(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1") {
         StreamedUpload(ssl);
+        ContentLengthHeader(ssl);
         Http1GzipPolicy(ssl);
         Http1Transport(ssl);
         Version3Fallback(ssl);

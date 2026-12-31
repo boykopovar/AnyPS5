@@ -26,6 +26,7 @@ public:
     StringValue GetString(std::u16string_view key) const;
     void Set(std::u16string_view key, Value value);
     void SetExperimentalFeature(std::u16string_view key, bool value);
+    static bool WasKeygenElementEnabled();
     void SetInternalDebugFeature(std::u16string_view key, bool value);
     void EnableAllExperimentalFeatures();
     void ResetAllInternalDebugFeatures();

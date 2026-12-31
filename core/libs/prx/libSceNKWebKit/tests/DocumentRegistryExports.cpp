@@ -112,7 +112,7 @@ void APS5_VABI StopMainLoop(WtfAbi::VoidCallableWrapper*) {
 constexpr WtfAbi::VoidCallableWrapperVtable StopTaskVtable{IgnoreStopTask, IgnoreStopTask, StopMainLoop};
 
 void RunPostedTasks() {
-    WtfAbi::VoidCallableWrapper stop{&StopTaskVtable};
+    static WtfAbi::VoidCallableWrapper stop{&StopTaskVtable};
     WtfAbi::VoidFunction function{&stop};
     _ZN3WTF16callOnMainThreadEONS_8FunctionIFvvEEE(&function);
     WKRunLoopRunMain();

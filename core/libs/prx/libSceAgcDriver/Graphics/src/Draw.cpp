@@ -1709,6 +1709,30 @@ std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters
     return *writers;
 }
 
+static std::atomic<std::size_t> CopiedWriterCount{0};
+
+void AddCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, std::shared_ptr<ShaderResources> writer) {
+    writers.push_back(std::move(writer));
+    CopiedWriterCount.fetch_add(1, std::memory_order_release);
+}
+
+void DropCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer) {
+    CopiedWriterCount.fetch_sub(std::erase(writers, writer), std::memory_order_release);
+}
+
+void FinishCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer) {
+    struct Uncount {
+        std::size_t listed;
+        ~Uncount() { CopiedWriterCount.fetch_sub(listed, std::memory_order_release); }
+    } uncount{std::erase(writers, writer)};
+    writer->WriteBackBuffers();
+}
+
+void DropCopiedWriters(std::vector<std::shared_ptr<ShaderResources>>& writers) {
+    CopiedWriterCount.fetch_sub(writers.size(), std::memory_order_release);
+    writers.clear();
+}
+
 const char* IndirectDrawPathName(IndirectDrawPath path) {
     return IndirectDrawPathNames[static_cast<std::size_t>(path)];
 }
@@ -1774,8 +1798,12 @@ std::uint64_t IndirectRecordCheckCountForTest() { return IndirectRecordChecks.lo
 
 bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     IndirectRecordChecks.fetch_add(1, std::memory_order_relaxed);
+    if (StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     const auto anyRange = [ranges](const auto& matches) { return std::ranges::any_of(ranges, [&](const auto& range) { return matches(range.first, static_cast<std::size_t>(range.second - range.first)); }); };
-    if (anyRange(Recorder::SnapshotWriteOverlaps) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
+    const auto recordedStore = [&](std::uint64_t address, std::size_t bytes) { return context.recorder->QueuedStoreMayOverlap(address, bytes) || context.recorder->PendingLabelIn(address, bytes); };
+    const bool listed = AnyPublishInProgress() || LeaseWritesMayBePending() || CopiedWriterCount.load(std::memory_order_acquire) != 0 || (context.recorder != nullptr && anyRange(recordedStore));
+    if (anyRange(Recorder::SnapshotWriteOverlaps)) return true;
+    if (!listed) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (LeaseWritesPending()) return true;
@@ -3761,11 +3789,10 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         // registration (a throw there leaves nothing behind).
         auto writers = DrawCopiedWriters();
         recorder.OnComplete([resources, writers] {
-            writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
-            resources->WriteBackBuffers();
+            FinishCopiedWriter(*writers, resources);
         });
-        recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
-        writers->push_back(resources);
+        recorder.OnDiscard([resources, writers] { DropCopiedWriter(*writers, resources); });
+        AddCopiedWriter(*writers, resources);
         GuestMemory::BreakProofs(GuestMemory::StoreSite::CopiedWriters);
     } else if (completion) {
         if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });

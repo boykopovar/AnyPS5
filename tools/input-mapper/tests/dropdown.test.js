@@ -7,21 +7,28 @@ const element = () => Object.assign(new EventTarget(), {
     attributes: new Map(),
     style: {setProperty() {}, removeProperty() {}},
     value: '',
-    focused: false,
     isConnected: true,
     append(...children) { this.children.push(...children); },
     replaceChildren() { this.children = []; },
     setAttribute(name, value) { this.attributes.set(name, value); },
-    focus() { this.focused = true; },
+    focus() {
+        if (document.activeElement === this) return;
+        document.activeElement = this;
+        this.dispatchEvent(new Event('focus'));
+    },
     scrollIntoView() {}
 });
 const dialog = Object.assign(element(), {
     open: false,
     showModal() { this.open = true; },
-    close() { this.open = false; }
+    close() {
+        this.open = false;
+        document.activeElement = document.body;
+    }
 });
 const nodes = new Map([['picker-dialog', dialog]]);
 globalThis.document = {
+    body: element(),
     getElementById(id) {
         if (!nodes.has(id)) nodes.set(id, element());
         return nodes.get(id);
@@ -77,6 +84,23 @@ test('choosing the selected type preserves the binding until the type changes', 
     assert.equal(changes, 1);
 });
 
+test('Tab returns to the option focused without selecting it', () => {
+    const control = createDropdown({label: 'Cross key', choices: ['J', 'K', 'L'], value: 'K', text: {}});
+    control.trigger.dispatchEvent(new Event('click'));
+    const options = document.getElementById('picker-options').children;
+    options[0].focus();
+    assert.equal(control.select.value, 'K');
+    assert.equal(options[1].attributes.get('aria-selected'), 'true');
+
+    document.getElementById('picker-search').focus();
+    const stops = options.filter(option => option.tabIndex === 0);
+    assert.deepEqual(stops.map(option => option.textContent), ['J']);
+    stops[0].focus();
+    stops[0].dispatchEvent(new Event('click'));
+    dialog.dispatchEvent(new Event('close'));
+    assert.equal(control.select.value, 'J');
+});
+
 test('the picker lets an IME handle keys during composition', () => {
     const japanese = '日本語';
     const control = createDropdown({label: 'Language', choices: [japanese, 'English'], value: 'English', text: {}});
@@ -117,7 +141,7 @@ test('a delayed close event leaves the reopened picker active', () => {
 
     assert.equal(first.trigger.attributes.get('aria-expanded'), 'false');
     assert.equal(second.trigger.attributes.get('aria-expanded'), 'true');
-    assert.equal(second.trigger.focused, false);
+    assert.equal(document.activeElement, document.getElementById('picker-search'));
     const pickerOptions = document.getElementById('picker-options');
     pickerOptions.children[1].dispatchEvent(new Event('click'));
     dialog.dispatchEvent(new Event('close'));
@@ -125,5 +149,28 @@ test('a delayed close event leaves the reopened picker active', () => {
     assert.equal(first.select.value, 'J');
     assert.equal(second.select.value, 'J');
     assert.equal(second.trigger.attributes.get('aria-expanded'), 'false');
-    assert.equal(second.trigger.focused, true);
+    assert.equal(document.activeElement, second.trigger);
+});
+
+test('a delayed close preserves keyboard focus moved to another control', () => {
+    const binding = createDropdown({label: 'Cross key', choices: ['J', 'K'], value: 'J', text: {}});
+    const type = createDropdown({label: 'Cross type', choices: ['KEY', 'MOUSE'], value: 'KEY', text: {}});
+    const pressArrowDown = () => {
+        const event = Object.assign(new Event('keydown', {cancelable: true}), {key: 'ArrowDown'});
+        document.activeElement.dispatchEvent(event);
+    };
+
+    binding.focus();
+    pressArrowDown();
+    choose(binding, 'K');
+    type.focus();
+    dialog.dispatchEvent(new Event('close'));
+
+    assert.equal(binding.trigger.attributes.get('aria-expanded'), 'false');
+    assert.equal(document.activeElement, type.trigger);
+    pressArrowDown();
+    assert.equal(type.trigger.attributes.get('aria-expanded'), 'true');
+    dialog.close();
+    dialog.dispatchEvent(new Event('close'));
+    assert.equal(document.activeElement, type.trigger);
 });

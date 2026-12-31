@@ -1098,5 +1098,111 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
             start.assert_called_once_with("summary", str(self.trace))
 
 
+@unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
+class DiagnosticsTableTests(unittest.TestCase):
+    def setUp(self):
+        import diagnostics_gui as gui
+        root = gui.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with mock.patch.object(gui.Window, "start"):
+            self.window = gui.Window(root)
+        root.update_idletasks()
+
+    def test_gui_sort_full_values(self):
+        window = self.window
+        window.report = {"findings": [dict(subject=name, evidence={"detail": "x" * 500 + name})
+                                      for name in ("Bravo", "Alpha")]}
+        window.populate()
+        tree = window.table
+        first, second = tree.get_children()
+        self.assertEqual(tree.set(first, "evidence"), tree.set(second, "evidence"))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (second, first))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (first, second))
+
+    def test_gui_filter_text(self):
+        window = self.window
+        window.tools = [dict(name="Inspector", description=r'Samples\Résumé "One"', status="available")]
+        window.report = {"findings": [dict(id="hidden", subject="paint", evidence={"calls": 42})]}
+        for query, tree in ((r"samples\résumé", window.extra), ('Résumé "one"', window.extra),
+                            ("'calls': 42", window.table), ("hidden", window.table)):
+            with self.subTest(query=query):
+                window.filter.set(query)
+                self.assertEqual(len(tree.get_children()), 1)
+        window.filter.set("unmatched")
+        self.assertFalse(window.table.get_children() or window.extra.get_children())
+
+    def test_gui_filter_keeps_sort(self):
+        window = self.window
+        names = ["item B", "item C", "item A", "other"]
+        window.report = {"findings": [dict(subject=name) for name in names]}
+        window.tools = [dict(name=name, status="available") for name in names]
+        window.populate()
+        window.sort(window.table, "subject")
+        window.sort(window.extra, "name")
+        window.sort(window.extra, "name")
+        for query in ("item", ""):
+            window.filter.set(query)
+            expected = sorted(name for name in names if query in name)
+            self.assertEqual([window.table.set(k, "subject") for k in window.table.get_children()], expected)
+            self.assertEqual([window.extra.set(k, "name") for k in window.extra.get_children()], expected[::-1])
+
+    def test_gui_filter_keeps_selection(self):
+        window = self.window
+        rows = [dict(subject=name, id=i) for i, name in enumerate(("paint", "resize", "paint"))]
+        window.report = {"findings": rows}
+        window.populate()
+        window.tabs.select(1)
+        tree = window.table
+        _, hidden, chosen = tree.get_children()
+        tree.selection_set(hidden, chosen)
+        tree.focus(chosen)
+        window.filter.set("paint")
+        self.assertEqual(window.selection(), [rows[2]])
+        self.assertIs(tree.data[tree.focus()], rows[2])
+        window.filter.set("")
+        self.assertEqual(window.selection(), [rows[2]])
+        window.report = {"findings": [row.copy() for row in rows]}
+        window.populate()
+        self.assertEqual(window.selection(), [])
+        self.assertFalse(tree.focus())
+
+    def test_gui_row_details(self):
+        window = self.window
+        window.tools = [dict(name=name, status="available") for name in ("first", "second")]
+        window.populate()
+        tree = window.extra
+        first, second = tree.get_children()
+        for i, region in enumerate(("heading", "nothing", "cell"), 1):
+            with self.subTest(region=region), mock.patch.object(tree, "identify_region", return_value=region), \
+                    mock.patch.object(tree, "identify_row", return_value=second if region == "cell" else ""):
+                window.tabs.select(3)
+                tree.selection_set(first)
+                for stamp in (i * 1000, i * 1000 + 100):
+                    tree.event_generate("<ButtonPress-1>", x=5, y=5, time=stamp)
+                    tree.event_generate("<ButtonRelease-1>", x=5, y=5, time=stamp + 20)
+                self.assertEqual(window.tabs.index("current"), 2 if region == "cell" else 3)
+                if region == "cell":
+                    self.assertEqual(json.loads(window.details.get("1.0", "end")), [window.tools[1]])
+
+    def test_gui_reports_shortened_details(self):
+        window = self.window
+        row = dict(name="sample", status="output", value="")
+        padding = 250000 - len(json.dumps([row], indent=2))
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                row["value"] = "é" * (padding + extra)
+                window.tools = [row]
+                window.populate()
+                window.tabs.select(3)
+                window.extra.selection_set(window.extra.get_children())
+                window.show_selection()
+                full = json.dumps([row], indent=2, ensure_ascii=False)
+                notice = "Showing the first 250,000 of 250,001 characters.\n\n" if extra else ""
+                self.assertEqual(window.details.get("1.0", "end-1c"), notice + full[:250000])
+
+
 if __name__ == "__main__":
     unittest.main()
