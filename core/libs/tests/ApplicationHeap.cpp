@@ -551,7 +551,10 @@ int main(int argc, char** argv) {
 
     require(frees == 4);
     require(ApplicationHeapRealign_nid_no_patch(storage.data(), 48, 32) == storage.data() && lastSize == 48 && lastAlignment == 32);
-    reject([] { ApplicationHeapRealign_nid_no_patch(storage.data(), 16, 4096); });
+    reject([] {
+        const auto address = reinterpret_cast<std::uintptr_t>(storage.data());
+        ApplicationHeapRealign_nid_no_patch(storage.data(), 16, (address & (~address + 1)) << 1);
+    });
     pointer = ApplicationHeapAlign_nid_no_patch(64, 37);
     _ZdlPvSt11align_val_t_nid_postfix(pointer, 64);
 
