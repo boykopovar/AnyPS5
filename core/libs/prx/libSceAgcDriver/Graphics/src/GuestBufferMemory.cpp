@@ -4775,7 +4775,7 @@ void syncRange(std::uint64_t address, std::uint64_t bytes) {
 }
 
 void prepareRange(std::uint64_t address, std::uint64_t bytes) {
-    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes)), "image mirror range became inaccessible");
+    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false, GuestMemory::Protection::Logical), "image mirror range became inaccessible");
     syncRange(address, bytes);
 }
 
@@ -4802,7 +4802,7 @@ void syncHeapRange(std::uint64_t address, std::uint64_t bytes, std::span<ImageMi
 }
 
 void prepareHeapRange(std::uint64_t address, std::uint64_t bytes, std::span<ImageMirror* const> mirrors) {
-    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes)), "image mirror range became inaccessible");
+    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false, GuestMemory::Protection::Logical), "image mirror range became inaccessible");
     syncHeapRange(address, bytes, mirrors);
 }
 
@@ -4981,7 +4981,7 @@ Pieces piecesWithin(const Pieces& pieces, const Pieces& spans) {
 }
 
 Pieces committedPieces(std::uint64_t base, std::uint64_t reserved, const Pieces& spans) {
-    auto pieces = GuestMemory::DescribeCommitted(base, static_cast<std::size_t>(reserved)).ranges;
+    auto pieces = GuestMemory::DescribeCommitted(base, static_cast<std::size_t>(reserved), false, GuestMemory::Protection::Logical).ranges;
     return spans.empty() ? pieces : piecesWithin(pieces, spans);
 }
 
@@ -5161,7 +5161,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         if (refreshSparseMirror(*mirror, blocks)) return mirror;
     }
     Pieces pieces;
-    if (!spans.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap)) {
+    if (!spans.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap, GuestMemory::Protection::Logical)) {
         if (!heap || !sparseMirrorsEnabled()) return nullptr;
         pieces = committedPieces(selected.address, selected.bytes, spans);
         if (pieces.empty()) return nullptr;
@@ -6997,18 +6997,14 @@ bool HostImportOverlaps(const Context& context, std::uint64_t address, std::size
 }
 
 bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes) {
-#ifdef _WIN32
-    static_cast<void>(context);
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
-#else
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+#ifdef _WIN32
+    if (settlesPrivateImports(context, state)) return false;
+#endif
     const auto* import = state.device == context.device ? peekImport(state, address, address + bytes) : nullptr;
     return import != nullptr && import->unwatched;
-#endif
 }
 
 GuestBufferMemory::GuestBufferMemory(const Context& context) : context(context) {}
@@ -11820,7 +11816,7 @@ Pieces outside(const Pieces& runs, const Pieces& covered) {
 }
 
 void storeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, ChangedStore store, Pieces* stored = nullptr) {
-    const auto writable = GuestMemory::DescribeCommitted(address, current.size(), true);
+    const auto writable = GuestMemory::DescribeCommitted(address, current.size(), true, GuestMemory::Protection::Logical);
     if (writable.whole) {
         writeChanged(address, current, original, store, stored);
         return;
@@ -11851,7 +11847,7 @@ void storeSparse(ImageMirror& mirror, std::uint64_t address, std::span<const std
         if (from >= to || std::memcmp(current.data() + at, original.data() + at, static_cast<std::size_t>(to - from)) == 0) return;
         for (auto index = from / block - mirror.base / block; index <= (to - 1) / block - mirror.base / block; ++index) mirror.generations[static_cast<std::size_t>(index)] = 0;
     };
-    auto pieces = GuestMemory::DescribeCommitted(address, current.size(), true).ranges;
+    auto pieces = GuestMemory::DescribeCommitted(address, current.size(), true, GuestMemory::Protection::Logical).ranges;
     if (!mirror.spans.empty()) pieces = piecesWithin(pieces, mirror.spans);
     auto cursor = address;
     for (const auto& [first, last] : pieces) {
