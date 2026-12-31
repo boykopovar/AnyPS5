@@ -150,8 +150,22 @@ void TestMethodInTheQuestionAboutTheResponse() {
     }
 }
 
+void TestMethodInTheHistory() {
+    for (const int status : {302, 307}) {
+        server->Serve("send", {MovedTo("/a.html", status)});
+        FormScene scene("send", PostOf());
+        scene.EndProcess();
+        scene.ListenToHistory();
+        RequirePart(scene.Go(-1), "\nnavigated a.html from send by POST |");
+        const Owned state(WKPageCopySessionState(scene.page, nullptr, nullptr));
+        WKPageRestoreFromSessionState(scene.page, state.Get());
+        RunUntilIdle();
+        RequirePart(scene.Take(), "\nnavigated a.html from a.html by POST |");
+    }
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFormAfterAPageAtTheSameAddress, &TestFurtherRedirects, &TestReferrerPoliciesOfRedirects, &TestPolicyOfAnEarlierRedirect, &TestSitesOfRequests, &TestRedirectedForms, &TestMethodInTheQuestionAboutTheResponse});
+    RunNetworkTests({&TestFormAfterAPageAtTheSameAddress, &TestFurtherRedirects, &TestReferrerPoliciesOfRedirects, &TestPolicyOfAnEarlierRedirect, &TestSitesOfRequests, &TestRedirectedForms, &TestMethodInTheQuestionAboutTheResponse, &TestMethodInTheHistory});
 }

@@ -273,7 +273,7 @@ inline void APS5_VABI Navigated(const void*, const void* page, const void* data,
     auto& scene = SceneOf(clientInfo);
     Require(page == scene.page && frame == WKPageGetMainFrame(page));
     const Owned request(WKNavigationDataCopyOriginalRequest(data));
-    scene.Add("navigated " + AddressOf(Owned(WKNavigationDataCopyNavigationDestinationURL(data))) + " from " + AddressOf(Owned(WKURLRequestCopyURL(request.Get()))));
+    scene.Add("navigated " + AddressOf(Owned(WKNavigationDataCopyNavigationDestinationURL(data))) + " from " + AddressOf(Owned(WKURLRequestCopyURL(request.Get()))) + (request.Get() ? OtherMethodOf(request.Get()) : ""));
 }
 
 inline void APS5_VABI HistoryTitled(const void*, const void*, const void* title, const void* url, const void*, const void* clientInfo) {

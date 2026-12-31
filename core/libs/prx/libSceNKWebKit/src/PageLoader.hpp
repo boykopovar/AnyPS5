@@ -429,7 +429,7 @@ private:
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(LoadResult result);
     void requireNoWebPageDiagnostics() const;
-    void didNavigateWithNavigationData(const std::string& destination, const std::string& original);
+    void didNavigateWithNavigationData(const std::string& destination, const std::string& original, const RequestForm& originalForm);
     void didPopStateWithinPage(const Load& shown);
     void didPerformServerRedirect(const Load& load);
     void didUpdateHistoryTitle(const Load& load);

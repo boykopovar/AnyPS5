@@ -1583,9 +1583,11 @@ void PageLoader::receivedResponsePolicyDecision(const PolicyQuestion& question, 
     postToWebPage([load = question.load, use](PageLoader& loader) { loader.webPageReceivedResponsePolicyDecision(load, use); });
 }
 
+static std::string MethodOf(const RequestForm& form) { return form.IsPost() ? "POST" : "GET"; }
+
 static Retained<URLRequest> RequestFor(const std::string& address, const std::string& firstParty, const RequestForm& form) {
     auto request = Make<URLRequest>(Make<URL>(address));
-    if (form.IsPost()) request->httpMethod = "POST";
+    request->httpMethod = MethodOf(form);
     request->firstPartyForCookies = Make<URL>(firstParty);
     return request;
 }
@@ -1878,11 +1880,11 @@ void PageLoader::requireNoWebPageDiagnostics() const {
         NotImplemented_nid_no_patch("WKPageDiagnosticLoggingClient: messages of the web process");
 }
 
-void PageLoader::didNavigateWithNavigationData(const std::string& destination, const std::string& original) {
+void PageLoader::didNavigateWithNavigationData(const std::string& destination, const std::string& original, const RequestForm& originalForm) {
     auto& pool = PoolOf(page);
     const auto client = pool.historyClient;
     if (!client.didNavigateWithNavigationData) return;
-    const auto data = Make<NavigationData>(nullptr, destination, original);
+    const auto data = Make<NavigationData>(nullptr, destination, original, MethodOf(originalForm));
     const auto frame = page.mainFrame;
     client.didNavigateWithNavigationData(&pool, &page, data.Get(), frame.Get(), client.base.clientInfo);
 }
@@ -2024,7 +2026,7 @@ void PageLoader::webPageShowCopy(const Load& load) {
         NotImplemented_nid_no_patch("NKWebKit page load: a copy of the item that is shown with another address");
     webPageSaveScaleOfItem();
     currentItem = load->targetItem;
-    post([address](PageLoader& loader) { loader.didNavigateWithNavigationData(address, address); });
+    post([address, shown](PageLoader& loader) { loader.didNavigateWithNavigationData(address, address, shown->firstForm); });
     post([load](PageLoader&) { load->fields.form.SaveIn(load->targetItem->state.mainFrame); });
     post([shown](PageLoader& loader) { loader.didPopStateWithinPage(shown); });
     if (currentItem->pageScaleFactor) webPageSetPageScaleFactor(*currentItem->pageScaleFactor);
@@ -2204,7 +2206,7 @@ void PageLoader::webPageCommitDocument(const Load& load) {
         });
     }
     if (load->AddsItem() || (load->type == LoadType::BackForward && isFirstPage && !load->url.empty())) {
-        post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load->requestURL, load->url); });
+        post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load->requestURL, load->url, load->firstForm); });
         if (load->readsAddress && load->url != load->requestURL) post([load](PageLoader& loader) { loader.didPerformServerRedirect(load); });
     }
     if (load->type != LoadType::Standard && currentItem) {
