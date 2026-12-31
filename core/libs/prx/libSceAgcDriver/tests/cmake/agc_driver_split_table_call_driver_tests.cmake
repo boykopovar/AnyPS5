@@ -13,6 +13,13 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_driver_split_table_call_two_queues PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_split_table_call_driver_short_parts COMMAND agc_driver_split_table_call_driver_tests --cpu-rounds --short-parts)
+    set_tests_properties(agc_driver_split_table_call_driver_short_parts PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_split_table_call_driver_short_parts PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_split_table_call_driver_typed_gpu_rounds COMMAND agc_driver_split_table_call_driver_tests --typed-loads)
     add_test(NAME agc_driver_split_table_call_driver_typed_cpu_rounds COMMAND agc_driver_split_table_call_driver_tests --cpu-rounds --typed-loads)
     set_tests_properties(agc_driver_split_table_call_driver_typed_gpu_rounds agc_driver_split_table_call_driver_typed_cpu_rounds PROPERTIES
