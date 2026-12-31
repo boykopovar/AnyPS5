@@ -447,6 +447,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.hostSubgroupSize, state.laneCount, state.spannedWave);
+    if (state.requirements.orderedWriteExchange && OrderedWriteExchangeActive(state)) {
+        state.requirements.subgroupBallot = true;
+        state.requirements.subgroupShuffle = true;
+        state.requirements.subgroupLocalInvocationId = true;
+    }
     state.waveStoreBarriers = state.spannedWave && (state.splitWaves > 1u || spannedThreads == 64u) && WaitsForWaveStores(program);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
