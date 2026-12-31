@@ -5,11 +5,9 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,9 +63,9 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
 }
 
 std::optional<std::u16string> PlainAsciiOf(const NKWebKit::DocumentLoad& document) {
-    const auto& decoded = document.content.decoded;
-    if (!decoded.usesDefaultEncoding || document.source.isMarkup) return std::nullopt;
-    return NKWebKit::DecodePlainAscii(std::span(document.source.bytes).first(document.content.readLength), decoded.encoding);
+    const auto& encoding = document.content->KnownEncoding();
+    if (!encoding.isDefault || document.source.isMarkup) return std::nullopt;
+    return NKWebKit::DecodePlainAscii(document.source.bytes, encoding.name);
 }
 
 std::u16string WithLineFeeds(const std::u16string& text) {
@@ -80,24 +78,24 @@ std::u16string WithLineFeeds(const std::u16string& text) {
 }
 
 std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, const char* function) {
-    const auto& [load, provisionalLoad, emptyDocument, hasUserStyle, hasLostData] = document;
+    const auto& [load, provisionalLoad, emptyEncoding, hasUserStyle, hasLostData] = document;
     if (!load && !provisionalLoad) return {};
     if (provisionalLoad ? provisionalLoad->readsAddress : hasLostData) return {};
     if (!provisionalLoad) {
         if (auto text = PlainAsciiOf(*load)) return std::move(*text);
     }
-    const auto& decoded = load ? load->content.decoded : emptyDocument;
-    NKWebKit::RequireEncoding(decoded, load ? load->settings : NKWebKit::DocumentSettings(), function);
-    if (provisionalLoad) return *NKWebKit::Decode(provisionalLoad->source.bytes, decoded.decodedAs);
-    return decoded.hasByteOrderMark ? u"\ufeff" + *decoded.text : *decoded.text;
+    const auto& encoding = load ? load->content->KnownEncoding() : emptyEncoding;
+    NKWebKit::RequireEncoding(encoding, load ? load->settings : NKWebKit::DocumentSettings(), function);
+    return *NKWebKit::Decode((provisionalLoad ? provisionalLoad : load)->source.bytes, encoding.decodedAs);
 }
 
 std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, bool hasUserStyle, const char* function) {
     if (!document) return {};
     NKWebKit::PageLoader::RequireTextDocument(*document, hasUserStyle, function);
     if (const auto text = PlainAsciiOf(*document)) return WithLineFeeds(*text);
-    NKWebKit::RequireEncoding(document->content.decoded, document->settings, function);
-    return NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*NKWebKit::Dom::DocumentElementOf(*document->content.document), false).impl);
+    NKWebKit::RequireEncoding(document->content->KnownEncoding(), document->settings, function);
+    const auto* root = NKWebKit::Dom::DocumentElementOf(document->content->Document());
+    return root ? NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*root, false).impl) : std::u16string();
 }
 
 }  // namespace

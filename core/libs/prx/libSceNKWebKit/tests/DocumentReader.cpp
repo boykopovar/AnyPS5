@@ -1,0 +1,216 @@
+#include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
+#include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <initializer_list>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace std::literals;
+using namespace HtmlTreeTest;
+using namespace NKWebKit;
+
+struct Page {
+    explicit Page(std::string_view encoding = {}, bool isMarkup = true)
+        : reader({{}, std::u16string(encoding.begin(), encoding.end()), {}, isMarkup, isMarkup ? u"text/html" : u"text/plain"}, {}, nullptr, "Document reader tests") {}
+
+    Page& Add(std::string_view text, bool isComplete = false) {
+        bytes.insert(bytes.end(), text.begin(), text.end());
+        for (const auto& title : reader.Read(bytes, isComplete).titles) titles += title ? "'" + EncodeUtf8(*title) + "' " : "- ";
+        return *this;
+    }
+    Page& End(std::string_view text = {}) { return Add(text, true); }
+
+    std::string Tree() const { return DescribeDocument(reader.Document()); }
+    std::string TakeTitles() { return std::exchange(titles, {}); }
+
+    std::vector<std::uint8_t> bytes;
+    DocumentReader reader;
+    std::string titles;
+};
+
+std::string Wide(std::u16string_view text, bool bigEndian) {
+    std::string bytes;
+    for (const char16_t unit : text) {
+        const char low = static_cast<char>(unit & 0xff), high = static_cast<char>(unit >> 8);
+        bytes += bigEndian ? high : low;
+        bytes += bigEndian ? low : high;
+    }
+    return bytes;
+}
+
+struct Text {
+    std::string bytes;
+    std::string_view encoding = {};
+    bool isMarkup = true;
+};
+
+std::vector<Text> Texts() {
+    const std::u16string wide = u"<title>\u20ac \U0001f600</title><p id=a>x\U0001f600y&notin;z<p>\r\n\u00e9";
+    return {
+        {"<!doctype html><html lang=en><head><title>A &amp; b</title><style>p { color: red }</style></head><body class=x><p id=a>one<b>two<p>three</b>four<!-- five --></body></html>\n"},
+        {"\xef\xbb\xbf<title>\xe2\x82\xac</title><p>x\xf0\x9f\x98\x80\xc3\xa9y\xe2\x82"},
+        {"<title>\xe2\x82\xac</title><p>\xf0\x9f\x98\x80\xff\xe2\x28\xa1\xf0\x90\x80z\xed\xa0\x80", "utf-8"},
+        {"<title>caf\xe9</title><p>\x80\x81 na\xefve", "windows-1252"},
+        {"<title>caf\xc3\xa9</title><meta charset=utf-8><p>\xc3\xa9<table><tr><td>\xe2\x82\xac<b>x</table>"},
+        {"<html><head><meta http-equiv=content-type content='text/html; charset=utf-8'><title>\xc3\xa9</title></head><body>x"},
+        {"<?xml version='1.0' encoding='utf-8'?><title>\xc3\xa9</title>x"},
+        {"\xff\xfe" + Wide(wide, false)},
+        {"\xfe\xff" + Wide(wide, true)},
+        {Wide(wide, false) + "\x3d", "utf-16le"},
+        {Wide(wide + u"\xd83d", true), "utf-16be"},
+        {"<div><title>a</title></div>\r\n\r<frameset></frameset>", "utf-8"},
+        {"<textarea>\r\n\nx</textarea><pre>\n\ny</pre><svg><title>no</title><![CDATA[a]]b]]></svg><template><p>t</template>", "utf-8"},
+        {"one\r\ntwo\r <b>\xc3\xa9\xe2\x82\xac", "utf-8", false},
+        {"\n\r\none", "windows-1252", false},
+        {"", "utf-8"},
+        {"", "utf-8", false},
+        {"\n", {}},
+    };
+}
+
+void TestPieces() {
+    std::mt19937 random(7);
+    for (const auto& text : Texts()) {
+        const std::string_view bytes = text.bytes;
+        Page whole(text.encoding, text.isMarkup);
+        whole.End(bytes);
+        const auto tree = whole.Tree();
+        const auto require = [&](const std::vector<std::size_t>& cuts) {
+            Page page(text.encoding, text.isMarkup);
+            const auto* const document = &page.reader.Document();
+            const Dom::Element* root = nullptr;
+            std::size_t start = 0;
+            for (const auto cut : cuts) {
+                page.Add(bytes.substr(start, cut - start));
+                start = cut;
+                const auto* const shown = Dom::DocumentElementOf(*document);
+                Require(!root || root == shown);
+                root = shown;
+            }
+            page.End(bytes.substr(start));
+            Require(page.Tree() == tree && &page.reader.Document() == document && (!root || Dom::DocumentElementOf(*document) == root));
+            Require(!page.reader.IsReading());
+        };
+        for (std::size_t cut = 0; cut <= bytes.size(); ++cut) require({cut});
+        std::vector<std::size_t> each;
+        for (std::size_t cut = 0; cut <= bytes.size(); ++cut) each.push_back(cut);
+        require(each);
+        for (int round = 0; round < 100; ++round) {
+            std::vector<std::size_t> cuts;
+            for (const auto cut : each)
+                if (random() % 8 == 0) cuts.push_back(cut);
+            require(cuts);
+        }
+    }
+}
+
+void TestTreeWhileReading() {
+    Page page("utf-8");
+    Require(!Dom::DocumentElementOf(page.reader.Document()) && page.reader.IsReading());
+    Require(page.Add("<p id=a>tw").Tree() == "quirks html(head body(p[id=a]('tw')))");
+    Require(page.Add("o\xe2\x82").Tree() == "quirks html(head body(p[id=a]('two')))");
+    Require(page.Add("\xac&am").Tree() == "quirks html(head body(p[id=a]('two\\u20ac')))");
+    Require(page.Add("p;<b").Tree() == "quirks html(head body(p[id=a]('two\\u20ac&')))");
+    const auto& document = page.reader.Document();
+    Require(document.bParsing && document.readyState == WebCoreAbi::ReadyStateLoading);
+    page.reader.Break();
+    Require(document.bParsing && !page.reader.IsReading());
+    page.reader.Stop();
+    Require(!document.bParsing && document.readyState == WebCoreAbi::ReadyStateLoading && page.Tree() == "quirks html(head body(p[id=a]('two\\u20ac&')))");
+
+    Page held;
+    Require(held.Add("<title>T</title><p>\xc3\xa9").Tree() == "noquirks " && held.TakeTitles().empty());
+    Require(held.Add("<meta charset=utf-8>").Tree() == "quirks html(head(title('T')) body(p('\\u00e9' meta[charset=utf-8])))");
+    Require(held.TakeTitles() == "'T' ");
+    held.End();
+    Require(!held.reader.Document().bParsing && held.reader.Document().readyState == WebCoreAbi::ReadyStateComplete);
+
+    Require(Page("utf-8", false).End().Tree() == "quirks html(head body)");
+
+    Page marked("utf-8");
+    marked.Add("\xef\xbb").End("\xbf<p>x");
+    Require(marked.Tree() == "quirks html(head body('\\ufeff' p('x')))");
+    Require(Page("utf-8").End("\xef\xbb\xbf<p>x").Tree() == "quirks html(head body(p('x')))");
+}
+
+void TestTitles() {
+    const auto titles = [](std::initializer_list<std::string_view> pieces) {
+        Page page("utf-8");
+        for (const auto piece : pieces) page.Add(piece);
+        return page.End().TakeTitles();
+    };
+    Require(titles({"<title>He", "llo</title>x", "y"}) == "'He' 'Hello' ");
+    Require(titles({"<table><tr><td><title>a</title>", "</td></tr><title>b</title></table>"}) == "'a' - 'b' ");
+    Require(titles({"<table><tr><td><title>a</title></td></tr><title>b</title></table>"}) == "'a' - 'b' ");
+    Require(titles({"<table><tr><td><title>a</title>", "</td></tr><title></title></table>"}) == "'a' - ");
+    Require(titles({"<title>a</title><title>b</title><svg><title>c</title></svg>"}) == "'a' ");
+    Require(titles({"<div><title>a</title></div><frameset></frameset>"}) == "'a' - ");
+    Require(titles({"<title>a</title>", "<frameset></frameset>"}) == "'a' ");
+    Require(titles({"<title>  ", " x ", " y</title>"}) == "'' 'x' 'x y' ");
+    Require(titles({"<title></title>x"}).empty());
+    Require(titles({"<title>T\xc3"}) == "'T' 'T\xef\xbf\xbd' ");
+}
+
+void TestInsecureContent() {
+    const DocumentSource source{{}, u"utf-8", ParseURL("https://a.test/").url, true, u"text/html"};
+    DocumentReader reader(source, {}, nullptr, "Document reader tests");
+    std::vector<std::uint8_t> bytes;
+    const auto read = [&](std::string_view text) {
+        bytes.insert(bytes.end(), text.begin(), text.end());
+        return reader.Read(bytes, false).insecureContent;
+    };
+    Require(read("<p>x") == Dom::InsecureContent::None);
+    Require(read("<form action=http://b.test/></form>") == Dom::InsecureContent::ShownBeforeTitle);
+    Require(read("<p>y") == Dom::InsecureContent::None);
+}
+
+void TestStops() {
+    const auto stop = [](std::string_view text, std::string_view encoding = "utf-8") -> std::string {
+        Page page(encoding);
+        try {
+            page.Add(text);
+        } catch (const std::runtime_error& error) {
+            return error.what();
+        }
+        return "";
+    };
+    Require(stop("<img src").empty());
+    Require(stop("<img src=x>") == "Document reader tests: a document with the element img not implemented");
+    Require(stop("<style>@import 'x';").empty());
+    Require(stop("<style>@import 'x';</style>") == "Document reader tests: a document with the style text @import not implemented");
+    Require(stop("x", "shift_jis") == "Document reader tests: the encoding \"shift_jis\" not implemented");
+    Require(stop("<p><img src=x></p><frameset></frameset>") == "Document reader tests: a document with the element img not implemented");
+}
+
+}  // namespace
+
+int main() {
+    try {
+        for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+            ProgramSdkVersion::Set(version);
+            TestPieces();
+            TestTreeWhileReading();
+            TestTitles();
+            TestInsecureContent();
+            TestStops();
+        }
+        ProgramSdkVersion::Set(0);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "unexpected exception: %s\n", error.what());
+        return 1;
+    }
+    return 0;
+}

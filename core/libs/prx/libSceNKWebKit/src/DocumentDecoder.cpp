@@ -397,18 +397,30 @@ std::optional<std::u16string> FindMetaEncoding(std::u16string_view text) {
     return std::nullopt;
 }
 
-DecodedDocument DecodeWith(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
-    return {std::move(name), false, false, Decode(bytes, encoding), encoding};
+bool StartsWith(std::span<const std::uint8_t> bytes, std::string_view mark) {
+    return bytes.size() >= mark.size() && std::equal(mark.begin(), mark.end(), bytes.begin(), [](char expected, std::uint8_t byte) { return static_cast<std::uint8_t>(expected) == byte; });
 }
 
-DecodedDocument DecodeAfterMark(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
-    return {std::move(name), false, true, Decode(bytes, encoding), encoding};
+std::size_t UnfinishedLengthOfUtf8(std::span<const std::uint8_t> bytes) {
+    for (std::size_t length = std::min<std::size_t>(3, bytes.size()); length; --length)
+        if (Utf8SequenceLength(bytes[bytes.size() - length]) > length) return length;
+    return 0;
 }
 
-DecodedDocument DecodeDeclared(std::span<const std::uint8_t> bytes, std::u16string name) {
-    const auto encoding = EncodingOf(name);
-    const bool isUtf16 = encoding == Encoding::Utf16LittleEndian || encoding == Encoding::Utf16BigEndian;
-    return DecodeWith(bytes, std::move(name), isUtf16 ? Encoding::Utf8 : encoding);
+std::size_t UnfinishedLengthOfUtf16(std::span<const std::uint8_t> bytes, bool bigEndian) {
+    const std::size_t odd = bytes.size() % 2;
+    if (ProgramWebKitVersion() == WebKitVersion::V610 || bytes.size() < 2) return odd;
+    const auto high = bytes[bytes.size() - odd - (bigEndian ? 2 : 1)];
+    return (high & 0xfc) == 0xd8 ? odd + 2 : odd;
+}
+
+std::size_t UnfinishedLength(std::span<const std::uint8_t> bytes, Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Utf8: return UnfinishedLengthOfUtf8(bytes);
+    case Encoding::Utf16LittleEndian: return UnfinishedLengthOfUtf16(bytes, false);
+    case Encoding::Utf16BigEndian: return UnfinishedLengthOfUtf16(bytes, true);
+    default: return 0;
+    }
 }
 
 }  // namespace
@@ -444,6 +456,64 @@ std::u16string_view KnownNameOf(Encoding encoding) {
     return {};
 }
 
+DocumentDecoder::DocumentDecoder(std::u16string name, std::u16string defaultEncoding, bool isMarkup)
+    : isMarkup(isMarkup) {
+    if (!name.empty()) {
+        const auto known = EncodingOf(name);
+        encoding = {std::move(name), known, false, known != Encoding::Unknown};
+        return;
+    }
+    const auto known = defaultEncoding.empty() ? Encoding::Windows1252 : EncodingOf(defaultEncoding);
+    encoding = {std::move(defaultEncoding), known, true, known == Encoding::Windows1252 || known == Encoding::Utf8};
+}
+
+std::u16string DocumentDecoder::Read(std::span<const std::uint8_t> bytes, bool isComplete) {
+    if (!hasDecided) {
+        hasDecided = decide(bytes, isComplete);
+        if (!hasDecided) return {};
+        readLength = encoding.markLength;
+    }
+    if (!encoding.isSupported) return {};
+    auto unread = bytes.subspan(readLength);
+    if (!isComplete) unread = unread.first(unread.size() - UnfinishedLength(unread, encoding.decodedAs));
+    readLength += unread.size();
+    return *Decode(unread, encoding.decodedAs);
+}
+
+bool DocumentDecoder::decide(std::span<const std::uint8_t> bytes, bool isComplete) {
+    useMark(bytes);
+    if (encoding.markLength || !encoding.isDefault || !isMarkup) return isComplete || !bytes.empty();
+    return useDeclared(bytes, isComplete);
+}
+
+void DocumentDecoder::useMark(std::span<const std::uint8_t> bytes) {
+    if (StartsWith(bytes, "\xef\xbb\xbf")) encoding = {u"UTF-8", Encoding::Utf8, false, true, 3};
+    else if (StartsWith(bytes, "\xff\xfe")) encoding = {u"UTF-16LE", Encoding::Utf16LittleEndian, false, true, 2};
+    else if (StartsWith(bytes, "\xfe\xff")) encoding = {u"UTF-16BE", Encoding::Utf16BigEndian, false, true, 2};
+}
+
+bool DocumentDecoder::useDeclared(std::span<const std::uint8_t> bytes, bool isComplete) {
+    if (bytes.size() < kShortestDeclaration) return isComplete;
+    if (StartsWith(bytes, "<\0?\0x\0"sv)) {
+        encoding = {u"UTF-16LE", Encoding::Utf16LittleEndian};
+        return true;
+    }
+    if (StartsWith(bytes, "\0<\0?\0x"sv)) {
+        encoding = {u"UTF-16BE", Encoding::Utf16BigEndian};
+        return true;
+    }
+    const auto text = DecodeWindows1252(bytes);
+    const auto found = FindMetaEncoding(text);
+    if (!found && !isComplete) return false;
+    auto declared = found.value_or(u"");
+    if (declared.empty()) declared = ReadXmlEncoding(text);
+    if (declared.empty()) return true;
+    const auto known = EncodingOf(declared);
+    const bool isUtf16 = known == Encoding::Utf16LittleEndian || known == Encoding::Utf16BigEndian;
+    encoding = {std::move(declared), isUtf16 ? Encoding::Utf8 : known, false, known != Encoding::Unknown};
+    return true;
+}
+
 std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> bytes, std::u16string_view encoding) {
     const auto known = EncodingOf(encoding);
     const bool isReplaced = std::ranges::find(kReplacedEncodings, Lowered(encoding)) != std::end(kReplacedEncodings);
@@ -451,36 +521,6 @@ std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> byt
     const auto isPlain = [](std::uint8_t byte) { return (byte >= 0x20 && byte < 0x7f) || byte == '\t' || byte == '\n' || byte == '\f' || byte == '\r'; };
     if (!std::ranges::all_of(bytes, isPlain)) return std::nullopt;
     return std::u16string(bytes.begin(), bytes.end());
-}
-
-DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup) {
-    const auto startsWith = [&](std::string_view mark) {
-        return bytes.size() >= mark.size() && std::equal(mark.begin(), mark.end(), bytes.begin(), [](char expected, std::uint8_t byte) { return static_cast<std::uint8_t>(expected) == byte; });
-    };
-    if (startsWith("\xef\xbb\xbf")) return DecodeAfterMark(bytes.subspan(3), u"UTF-8", Encoding::Utf8);
-    if (startsWith("\xff\xfe")) return DecodeAfterMark(bytes.subspan(2), u"UTF-16LE", Encoding::Utf16LittleEndian);
-    if (startsWith("\xfe\xff")) return DecodeAfterMark(bytes.subspan(2), u"UTF-16BE", Encoding::Utf16BigEndian);
-    if (!encoding.empty()) return DecodeWith(bytes, encoding, EncodingOf(encoding));
-
-    bool isReadAtEnd = isMarkup;
-    if (isMarkup && bytes.size() >= kShortestDeclaration) {
-        if (startsWith("<\0?\0x\0"sv)) return DecodeWith(bytes, u"UTF-16LE", Encoding::Utf16LittleEndian);
-        if (startsWith("\0<\0?\0x"sv)) return DecodeWith(bytes, u"UTF-16BE", Encoding::Utf16BigEndian);
-        const auto text = DecodeWindows1252(bytes);
-        const auto found = FindMetaEncoding(text);
-        isReadAtEnd = !found;
-        auto declared = found.value_or(u"");
-        if (declared.empty()) declared = ReadXmlEncoding(text);
-        if (!declared.empty()) {
-            auto document = DecodeDeclared(bytes, std::move(declared));
-            document.isReadAtEnd = isReadAtEnd;
-            return document;
-        }
-    }
-
-    const auto known = defaultEncoding.empty() ? Encoding::Windows1252 : EncodingOf(defaultEncoding);
-    const bool isSupported = known == Encoding::Windows1252 || known == Encoding::Utf8;
-    return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt, known, isReadAtEnd};
 }
 
 const void* QueryEncodingOf(std::u16string_view knownEncoding) {

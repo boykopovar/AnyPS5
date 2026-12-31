@@ -335,7 +335,9 @@ struct EncodingCase {
 
 Dom::Ref<Document> ReadPage(std::string_view bytes, std::u16string_view encoding, std::u16string_view mimeType) {
     const DocumentSource source{{bytes.begin(), bytes.end()}, std::u16string(encoding), {}, mimeType != u"text/plain", std::u16string(mimeType)};
-    return ReadDocument(source, {}, nullptr, "Document state tests").document;
+    DocumentReader reader(source, {}, nullptr, "Document state tests");
+    reader.Read(source.bytes, true);
+    return Dom::Ref<Document>(&reader.Document());
 }
 
 void TestEncodingOfAPage() {

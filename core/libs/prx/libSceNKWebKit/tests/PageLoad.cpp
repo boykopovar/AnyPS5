@@ -949,6 +949,12 @@ void TestTitles() {
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'" + std::string(1000, 'x') + "'");
 }
 
+template <typename TLoad>
+std::string StoppedWhileShown(TLoad&& load) {
+    const auto stop = Stopped(load);
+    return stop == "no error" ? Stopped(&RunUntilIdle) : "a stop of the call: " + stop;
+}
+
 void TestDocumentsThatStop() {
     constexpr std::pair<const char*, const char*> documents[] = {
         {"<title>a</title><script>document.title='b'</script>", "the element script"},
@@ -1055,13 +1061,12 @@ void TestDocumentsThatStop() {
         {"<p><link rel=stylesheet href=x><frameset></frameset>", "the element link"},
         {"<b><p><audio src=x></audio></b> <frameset></frameset>", "the element audio"},
         {"<p><svg><image href=x /></svg><frameset></frameset>", "the element image"},
-        {"<p><title>a</title></p> <frameset></frameset>", "a title that a frameset removes"},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
-        ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with " + std::string(reason) + " not implemented", __LINE__);
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(html); }), "NKWebKit page load: a document with " + std::string(reason) + " not implemented", __LINE__);
         scene.Turn();
-        RequireEvents(scene, "");
+        RequireEvents(scene, std::string(kLoadCall) + " wSec dSec\nstart\n. wNet dNet");
     }
     Scene scene("a frameset that replaces a body");
     scene.Load("<title>x</title><div><p><b> </b><title>y</title><meta name=a content=b><link rel=icon href=x><style>p { color: red }</style><video></video></div><frameset></frameset>");
@@ -1153,7 +1158,7 @@ void TestNeedsThatDifferByVersion() {
             Scene scene(document.html);
             const auto load = [&] { scene.Load((std::string(document.html) + "<title>yes</title>").c_str()); };
             if (version == document.version) {
-                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with " + std::string(document.reason) + " not implemented", __LINE__);
+                ExpectEvents(StoppedWhileShown(load), "NKWebKit page load: a document with " + std::string(document.reason) + " not implemented", __LINE__);
                 continue;
             }
             load();
@@ -1165,7 +1170,7 @@ void TestNeedsThatDifferByVersion() {
     for (const std::string host : {"article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"}) {
         Scene scene(host.c_str());
         const auto html = "<" + host + "><template shadowrootmode=open></template>";
-        ExpectEvents(Stopped([&] { scene.Load(html.c_str()); }), "WKPageLoadHTMLString: a document with the attribute shadowrootmode not implemented", __LINE__);
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(html.c_str()); }), "NKWebKit page load: a document with the attribute shadowrootmode not implemented", __LINE__);
     }
     for (const std::string parent : {"a", "address", "b", "button", "figure", "form", "li", "td", "template", "ul"}) {
         Scene scene(parent.c_str());
@@ -1180,7 +1185,7 @@ void TestFormControlsOutsideWebKit613() {
         const ProgramOf program(version);
         for (const auto* html : {"<form><input></form>", "<form><button></button></form>", "<form><textarea></textarea></form>", "<select></select><form></form>"}) {
             Scene scene(html);
-            ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with the element form not implemented", __LINE__);
+            ExpectEvents(StoppedWhileShown([&] { scene.Load(html); }), "NKWebKit page load: a document with the element form not implemented", __LINE__);
         }
     }
 }
@@ -1249,7 +1254,7 @@ void TestInsecureFormActions() {
             Scene scene(form.html);
             const auto load = [&] { scene.Load((std::string(form.html) + "<title>yes</title>").c_str(), form.address); };
             if (form.security == Uncertain) {
-                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented", __LINE__);
+                ExpectEvents(StoppedWhileShown(load), "NKWebKit page load: a document with a form action that may be insecure not implemented", __LINE__);
                 continue;
             }
             load();
@@ -1273,7 +1278,7 @@ void TestPreferencesDecideWhatStops() {
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'off'");
         WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), true);
-        ExpectEvents(Stopped([&] { scene.Load(scripts); }), "WKPageLoadHTMLString: a document with the element script not implemented", __LINE__);
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(scripts); }), "NKWebKit page load: a document with the element script not implemented", __LINE__);
     }
     {
         Scene scene("scripts switched on before the commit");
@@ -1295,7 +1300,7 @@ void TestPreferencesDecideWhatStops() {
     scene.Turn();
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
     WKPreferencesSetHTTPEquivEnabled(preferencesOf(scene), true);
-    ExpectEvents(Stopped([&] { scene.Load(refresh); }), "WKPageLoadHTMLString: a document with the http-equiv refresh not implemented", __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { scene.Load(refresh); }), "NKWebKit page load: a document with the http-equiv refresh not implemented", __LINE__);
 }
 
 void LoadBytes(const Scene& scene, std::string_view bytes, const char* type, const char* encoding) {
@@ -1372,10 +1377,10 @@ void TestData() {
         RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     Scene scene("data that stops");
-    Require(Stopped([&] { LoadBytes(scene, "<p>", "text/html", "shift_jis"); }) == "WKPageLoadData: the encoding \"shift_jis\" not implemented");
+    Require(StoppedWhileShown([&] { LoadBytes(scene, "<p>", "text/html", "shift_jis"); }) == "NKWebKit page load: the encoding \"shift_jis\" not implemented");
     Require(Stopped([&] { LoadBytes(scene, "x", "image/png", nullptr); }) == "WKPageLoadData: the MIME type \"image/png\" not implemented");
     Require(Faults([&] { WKPageLoadData(scene.page, nullptr, Text("text/html").Get(), nullptr, nullptr); }));
-    RequireEvents(scene, "");
+    RequireEvents(scene, std::string(kLoadCall) + " wSec dSec\nstart\n. wNet dNet");
 }
 
 void TestDeclaredEncodings() {
@@ -1410,7 +1415,7 @@ void TestDeclaredEncodings() {
         Scene scene(html.c_str());
         const auto load = [&] { LoadBytes(scene, html, "text/html", nullptr); };
         if (encoding) {
-            ExpectEvents(Stopped(load), "WKPageLoadData: the encoding \"" + std::string(encoding) + "\" not implemented", __LINE__);
+            ExpectEvents(StoppedWhileShown(load), "NKWebKit page load: the encoding \"" + std::string(encoding) + "\" not implemented", __LINE__);
         } else {
             load();
             scene.Turn();
@@ -1772,7 +1777,7 @@ void TestTryClose() {
     scene.Turn();
     RequireEvents(scene, "");
     Require(PageText(scene.page).find("comm 'H/a'") != std::string::npos);
-    Require(Stopped([&] { scene.Load("<body onunload='stay()'>"); }).starts_with("WKPageLoadHTMLString: a document with"));
+    Require(StoppedWhileShown([&] { scene.Load("<body onunload='stay()'>"); }).starts_with("NKWebKit page load: a document with"));
     WKPageClose(scene.page);
     Require(WKPageTryClose(scene.page));
 }
@@ -2100,7 +2105,7 @@ void TestLoadsOfAClosedPage() {
         scene.ListenToNavigation(waitsForTheClient);
         scene.hooks[Start] = [](Scene& at) { WKPageClose(at.page); };
         scene.Load("<title>x</title>");
-        Require(countDocuments() == before + 1);
+        Require(countDocuments() == before);
         scene.Turn();
         Require(WKPageIsClosed(scene.page) != waitsForTheClient);
         WKPageClose(scene.page);
@@ -2163,21 +2168,21 @@ void TestDocumentsAProgramCanFind() {
         const auto load = [&](const std::function<void()>& beforeCommit = [] {}) {
             const auto before = AllDocuments();
             LoadBytes(scene, "hello", "text/plain", nullptr);
-            auto after = AllDocuments();
-            std::erase_if(after, [&](const auto* document) { return std::find(before.begin(), before.end(), document) != before.end(); });
-            Require(after.size() == 1);
-            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading(after.front());
             beforeCommit();
+            Require(AllDocuments() == before);
+            NKWebKit::Dom::Ref<NKWebKit::Dom::Document> shown;
+            scene.hooks[Finish] = [&](Scene& at) { shown = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(&NKWebKit::PageLoader::Of(at.page, "a shown document").ShownDocument()->content->Document()); };
             scene.Turn();
-            return loading;
+            scene.hooks.erase(Finish);
+            return shown;
         };
         const auto first = load();
         Require(typeOf(first) == "text/plain");
         const auto second = load();
         Require(typeOf(first) == "text/html" && typeOf(second) == "text/plain");
         const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
-        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/html");
-        Require(typeOf(load([&] { WKPageStopLoading(scene.page); })) == "text/html");
+        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/plain" && typeOf(second) == "text/html");
+        Require(!load([&] { WKPageStopLoading(scene.page); }));
         WKPreferencesSetWebSecurityEnabled(preferences, true);
         const auto third = load();
         Require(typeOf(third) == "text/plain");
@@ -2189,95 +2194,28 @@ void TestDocumentsAProgramCanFind() {
             WKPageTerminate(scene.page);
             Require(plain() == 0);
         };
-        Require(typeOf(load()) == "text/html");
+        Require(!load());
         last = load();
         Require(typeOf(last) == "text/plain");
     }
     RunUntilIdle();
     Require(typeOf(last) == "text/html");
 
-    const Scene::Hook drops[] = {
-        [](Scene& scene) { WKPageStopLoading(scene.page); },
-        [](Scene& scene) { LoadBytes(scene, "other", "text/plain", nullptr); },
-        [](Scene& scene) { WKPageTerminate(scene.page); },
-        [](Scene& scene) { WKPageClose(scene.page); },
-        [](Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); },
-    };
     for (const bool isFirstLoad : {true, false}) {
-        for (const auto& drop : drops) {
-            Scene scene("the content type of a document that waits for a policy answer");
-            if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
-            scene.Turn();
-            const auto before = AllDocuments();
-            scene.ListenToNavigation(true);
-            const void* listener = nullptr;
-            scene.hooks[Policy] = [&](Scene& at) { listener = WKRetain(at.listener); };
-            LoadBytes(scene, "hello", "text/plain", nullptr);
-            scene.Turn();
-            const Owned kept(listener);
-            auto waiting = AllDocuments();
-            std::erase_if(waiting, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
-            Require(waiting.size() == 1 && kept.Get());
-            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> document(waiting.front());
-            Require(typeOf(document) == "text/plain");
-            drop(scene);
-            scene.Turn();
-            Require(typeOf(document) == "text/html");
-        }
-    }
-
-    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading;
-    int moments = 0;
-    const auto load = [&](Scene& scene, const char* text) {
-        const auto before = AllDocuments();
-        LoadBytes(scene, text, "text/plain", nullptr);
-        auto after = AllDocuments();
-        std::erase_if(after, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
-        Require(after.size() == 1);
-        loading = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(after.front());
+        Scene scene("the documents of a page that waits for a policy answer");
+        if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
         scene.Turn();
-    };
-    const Scene::Hook isGivenUp = [&](Scene&) {
-        Require(typeOf(loading) == "text/html");
-        ++moments;
-    };
-    for (const Event event : {Policy, Start}) {
-        Scene scene("the content type of a document while its load ends with the process");
-        scene.ListenToNavigation(event == Policy);
-        scene.hooks[event] = [&](Scene& at) {
-            Require(typeOf(loading) == "text/plain");
-            WKPageTerminate(at.page);
-            isGivenUp(at);
-        };
-        load(scene, "ended");
-    }
-    Require(moments == 2);
-    {
-        Scene scene("the content type of a document while its load fails");
+        const auto before = AllDocuments();
         scene.ListenToNavigation(true);
-        scene.hooks[Policy] = [](Scene& at) {
-            WKFramePolicyListenerUse(at.listener);
-            WKPageStopLoading(at.page);
-        };
-        scene.hooks[Fail] = isGivenUp;
-        load(scene, "stopped");
-        Require(moments == 3);
+        scene.hooks[Start] = [&](Scene&) { Require(AllDocuments() == before); };
+        LoadBytes(scene, "hello", "text/plain", nullptr);
+        scene.Turn();
+        Require(scene.listener && AllDocuments() == before);
+        WKFramePolicyListenerUse(scene.listener);
+        scene.Turn();
+        const auto after = AllDocuments();
+        Require(after.size() == 2 && after != before);
     }
-    {
-        Scene scene("the content type of a document while the program decides about the next one");
-        scene.ListenToNavigation(true);
-        load(scene, "waits for an answer");
-        Require(typeOf(loading) == "text/plain");
-        const auto waiting = loading;
-        scene.hooks[Policy] = [&](Scene& at) {
-            Require(typeOf(waiting) == "text/html");
-            ++moments;
-            WKFramePolicyListenerUse(at.listener);
-        };
-        load(scene, "the next one");
-        Require(moments == 4 && typeOf(loading) == "text/plain");
-    }
-    loading = {};
     RunUntilIdle();
 
     const auto encodingOf = [&](const char* defaultEncoding) {
@@ -2387,8 +2325,9 @@ void TestInsecureContentOfAPage() {
         for (const std::u16string action : {u"http://1.2.3.4.5/", u"http://a.xn--a/", u"http://a.test/"}) {
             Scene scene("hosts that the parser may refuse");
             scene.Load(("<form action=" + std::string(action.begin(), action.end()) + "></form>").c_str());
+            const std::string events = EventsOfParsing(scene);
             const bool isValid = NKWebKit::Dom::IsValid(NKWebKit::Dom::CompleteUrl(*AllDocuments().front(), NKWebKit::WtfAbi::MakeString(action), false));
-            ExpectEvents(EventsOfParsing(scene), isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
+            ExpectEvents(events, isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
         }
     }
 }
@@ -6553,27 +6492,25 @@ void TestStopsOfAnotherThread() {
     };
     for (const auto& call : calls) {
         Scene scene("stop of another thread");
-        const auto expected = Stopped([&] { call(scene); });
-        Require(expected != "no error" && expected != "another error");
-        RequireEvents(scene, "");
-        OnAnotherThread([&] { call(scene); });
-        RequireEvents(scene, kLoadCall);
-        Require(Stopped([&] { scene.Turn(); }) == expected);
+        const auto expected = StoppedWhileShown([&] { call(scene); });
+        Require(expected.starts_with("NKWebKit page load: "));
+        Scene other("stop of a load of another thread");
+        OnAnotherThread([&] { call(other); });
+        RequireEvents(other, kLoadCall);
+        Require(Stopped([&] { other.Turn(); }) == expected);
         scene.Load("<title>x</title>");
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
     }
-    Scene scene("load behind a stop of another thread");
-    const auto expected = Stopped([&] { calls[0](scene); });
+    Scene scene("a load that is replaced before a document that stops is read");
     scene.stateHooks[LoadingChanged] = [](Scene& at) { at.Load("<title>x</title>"); };
     OnAnotherThread([&] { calls[0](scene); });
-    Require(Stopped([&] { scene.Turn(); }) == expected);
     scene.Turn();
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
 }
 
 std::string_view AddressOfDocument(const Scene& scene) {
-    const auto* address = NKWebKit::PageLoader::Of(scene.page, "a shown document").ShownDocument()->content.document->url.impl;
+    const auto* address = NKWebKit::PageLoader::Of(scene.page, "a shown document").ShownDocument()->content->Document().url.impl;
     return {static_cast<const char*>(address->data), address->length};
 }
 
@@ -6592,12 +6529,13 @@ void TestDocumentsLeftByAnotherThread() {
                 if (isWaitingForPolicy) scene.ListenToNavigation(true);
                 OnAnotherThread([&] { scene.Load("<title>x</title>"); });
                 scene.Turn();
-                Require(CountDocuments() == count + 1 && (isWaitingForPolicy || AddressOfDocument(scene) == "https://example.test/a"));
+                const unsigned shown = isWaitingForPolicy ? count : count + 1;
+                Require(CountDocuments() == shown && (isWaitingForPolicy || AddressOfDocument(scene) == "https://example.test/a"));
                 OnAnotherThread([&] {
                     if (scene.listener) WKRelease(std::exchange(scene.listener, nullptr));
                     call(scene);
                 });
-                Require(CountDocuments() == count + 1);
+                Require(CountDocuments() == shown);
                 const auto* loader = scene.view ? &NKWebKit::PageLoader::Of(scene.page, name) : nullptr;
                 Require(isWaitingForPolicy || !loader || loader->ShownDocument());
                 scene.Turn();
@@ -6689,7 +6627,7 @@ void TestStateClientOfAnotherThread() {
         Require(client.StopsDuring([&] { scene.Load("<title>x</title>", nullptr); }) == stops);
         RunUntilIdle();
         Require(!client.isOvertaken && !client.openChanges && client.starts > 0);
-        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == (stops ? "''" : "'x'"));
     }
     {
         Scene scene("policy answer of another thread");
@@ -7027,7 +6965,7 @@ void TestManyLoadsOfAnotherThread() {
 
 void TestSchemesOfTheProcessThatALoadStarts() {
     constexpr const char* form = "<form action=blob:https://a.test/1></form><title>yes</title>";
-    constexpr const char* stop = "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented";
+    constexpr const char* stop = "NKWebKit page load: a document with a form action that may be insecure not implemented";
     const ProgramOf program(0x08600000);
     Scene running("a process older than the secure scheme");
     running.Load("<title>x</title>");
@@ -7050,11 +6988,11 @@ void TestSchemesOfTheProcessThatALoadStarts() {
 
     Scene registering("a context that calls blob secure");
     WKContextRegisterURLSchemeAsSecure(WKPageGetContext(registering.page), Text("blob").Get());
-    ExpectEvents(Stopped([&] { running.Load(form); }), stop, __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { running.Load(form); }), stop, __LINE__);
     Scene related("a page that joins the older process", false, running.page);
-    ExpectEvents(Stopped([&] { related.Load(form); }), stop, __LINE__);
-    ExpectEvents(Stopped([&] { WKPageLoadHTMLString(WKViewGetPage(second.Get()), Text(form).Get(), Address("https://example.test/a").Get()); }), stop, __LINE__);
-    ExpectEvents(Stopped([&] { waiting.Load(form); }), stop, __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { related.Load(form); }), stop, __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { WKPageLoadHTMLString(WKViewGetPage(second.Get()), Text(form).Get(), Address("https://example.test/a").Get()); }), stop, __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { waiting.Load(form); }), stop, __LINE__);
     Scene starting("a page whose process starts after the registration");
     starting.Load(form);
     ExpectEvents(EventsOfParsing(starting), "\n. wNet dNet", __LINE__);

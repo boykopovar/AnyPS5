@@ -131,6 +131,7 @@ Document& RequireDocument(Document& document);
 const Document& RequireDocument(const Document& document);
 const ParserEnvironment& ParserEnvironmentOf(const Document& document);
 const LoadedPage* LoadedPageOf(const Document& document);
+void SetPageEncoding(Document& document, std::u16string_view name);
 void LeavePage(Document& document);
 void DisableScripting(Document& document);
 UnsupportedState& UnsupportedStateOf(Document& document);

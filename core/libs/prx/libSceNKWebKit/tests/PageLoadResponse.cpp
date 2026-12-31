@@ -96,7 +96,7 @@ void TestLanguage() {
         server->Serve("language", {PageOf(html, "Content-Type: text/html\r\n" + headers)});
         NetworkScene scene;
         scene.RunURL("language");
-        const auto& document = *NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+        const auto& document = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document();
         const auto language = _ZNK7WebCore7Element24computeInheritedLanguageEv(NKWebKit::Dom::BodyOf(document));
         return language.string.impl ? NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(language.string.impl)) : std::string("none");
     };
@@ -138,7 +138,7 @@ void TestLastModified() {
     const auto documentOf = [&scene](const std::string& headers, const std::string& type = "text/html") {
         server->Serve("dated", {PageOf("x", "Content-Type: " + type + "\r\n" + headers)});
         scene.RunURL("dated");
-        return NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+        return NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(&NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document());
     };
     const auto document = documentOf(gmt);
     RequireText(ModifiedOf(*document), TimeText(784'111'777));
@@ -149,7 +149,7 @@ void TestLastModified() {
     RequireText(ModifiedOf(*documentOf("Last-Modified: Thu, 01 Jan 1970 00:00:00 GMT\r\n")), TimeText(0));
     for (const auto* value : {"", "yesterday", "Sun, 06 Nov 1994 25:49:37 GMT"}) Require(IsModifiedNow(*documentOf("Last-Modified: " + std::string(value) + "\r\n")));
     scene.Run("file:///page/a.html");
-    Require(IsModifiedNow(*NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document));
+    Require(IsModifiedNow(NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document()));
 }
 
 void TestCookies() {

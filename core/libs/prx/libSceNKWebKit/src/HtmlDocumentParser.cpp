@@ -38,6 +38,7 @@ DocumentParser::DocumentParser(Dom::Document& document)
     : document(&document), treeBuilder(document, tokenizer) {}
 
 void DocumentParser::BeginPlainText() {
+    if (std::exchange(hasBegunPlainText, true)) return;
     const Dom::NewAttribute style{Markup::NameForNode(Markup::NodeName::styleAttr), WtfAbi::AtomFrom(u"word-wrap: break-word; white-space: pre-wrap;")};
     treeBuilder.ConstructTree(Token(TokenType::StartTag, TagName::pre, {style}));
     treeBuilder.KeepLeadingNewline();
@@ -59,8 +60,15 @@ void DocumentParser::pumpTokenizer() {
     while (RawToken* rawToken = tokenizer.NextToken(input)) {
         Token token(std::move(*rawToken));
         rawToken->Clear();
+        const bool removesBody = token.Type() == TokenType::StartTag && token.Tag() == TagName::frameset;
         treeBuilder.ConstructTree(std::move(token));
+        if (titleMayHaveChanged && (removesBody || isInTitle())) titleMayHaveChanged();
     }
+}
+
+bool DocumentParser::isInTitle() {
+    const Dom::Element* element = treeBuilder.OpenTextElement();
+    return element && Dom::HasElementName(*element, Dom::ElementName::HTML_title);
 }
 
 Dom::Ref<Dom::Document> ParseDocument(std::u16string_view text, bool isScriptingEnabled) {
@@ -75,15 +83,11 @@ Dom::Ref<Dom::Document> ParseDocument(std::u16string_view text, const Dom::Parse
     return document;
 }
 
-Dom::Ref<Dom::Document> ParseTextDocument(std::u16string_view text, const Dom::ParserEnvironment& environment, const WtfAbi::URL& url) {
+Dom::Ref<Dom::Document> CreateTextDocument(const Dom::ParserEnvironment& environment, const WtfAbi::URL& url) {
     Dom::Ref<Dom::Document> document = Dom::CreateDocument(true, environment, url);
     document->documentClasses |= WebCoreAbi::DocumentClassText;
     Dom::SetCompatibilityMode(*document, Dom::CompatibilityMode::Quirks);
     document->compatibilityModeLocked = true;
-    DocumentParser parser(*document);
-    if (!text.empty()) parser.BeginPlainText();
-    parser.Append(text);
-    parser.Finish();
     return document;
 }
 

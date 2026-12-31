@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -10,19 +11,36 @@ namespace NKWebKit {
 
 enum class Encoding { Unknown, Windows1252, Utf8, Utf16LittleEndian, Utf16BigEndian };
 
-struct DecodedDocument {
-    std::u16string encoding;
-    bool usesDefaultEncoding = false;
-    bool hasByteOrderMark = false;
-    std::optional<std::u16string> text;
+struct DocumentEncoding {
+    std::u16string name;
     Encoding decodedAs = Encoding::Unknown;
-    bool isReadAtEnd = false;
+    bool isDefault = false;
+    bool isSupported = true;
+    std::size_t markLength = 0;
 };
 
+class DocumentDecoder {
+public:
+    DocumentDecoder(std::u16string encoding, std::u16string defaultEncoding, bool isMarkup);
+
+    std::u16string Read(std::span<const std::uint8_t> bytes, bool isComplete);
+    const DocumentEncoding& KnownEncoding() const { return encoding; }
+    bool HasDecided() const { return hasDecided; }
+
+private:
+    bool decide(std::span<const std::uint8_t> bytes, bool isComplete);
+    void useMark(std::span<const std::uint8_t> bytes);
+    bool useDeclared(std::span<const std::uint8_t> bytes, bool isComplete);
+
+    DocumentEncoding encoding;
+    bool isMarkup;
+    bool hasDecided = false;
+    std::size_t readLength = 0;
+};
+
+std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> bytes, std::u16string_view encoding);
 std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding);
 std::string Encode(std::u16string_view text, std::u16string_view knownEncoding);
-std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> bytes, std::u16string_view encoding);
-DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup);
 std::u16string_view KnownNameOf(Encoding encoding);
 const void* QueryEncodingOf(std::u16string_view knownEncoding);
 
