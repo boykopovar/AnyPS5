@@ -957,11 +957,25 @@ private:
         resamplerRate = 0;
     }
 
+    bool canSeekFromAudio(int index) const {
+        const auto* sound = format->streams[index];
+        const std::string_view demuxer = format->iformat->name;
+        if (demuxer != "mov,mp4,m4a,3gp,3g2,mj2" && (demuxer != "matroska,webm" || sound->codecpar->codec_id == AV_CODEC_ID_AAC)) return false;
+        const int picture = video.stream.load();
+        if (picture < 0) return true;
+        const auto* image = format->streams[picture];
+        return sound->start_time != AV_NOPTS_VALUE && image->start_time != AV_NOPTS_VALUE &&
+               av_compare_ts(sound->start_time, sound->time_base, image->start_time, image->time_base) <= 0;
+    }
+
     int seek(std::uint64_t milliseconds) {
         const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
         const auto origin = SourceStart(*format);
-        const auto target = av_sat_add64(origin, position);
-        const auto result = avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0);
+        int reference = position == 0 ? audio.stream.load() : -1;
+        if (reference >= 0 && !canSeekFromAudio(reference)) reference = -1;
+        auto target = reference >= 0 ? av_sat_sub64(origin, AV_TIME_BASE) : av_sat_add64(origin, position);
+        if (reference >= 0) target = av_rescale_q(target, AVRational{1, AV_TIME_BASE}, format->streams[reference]->time_base);
+        const auto result = avformat_seek_file(format, reference, std::numeric_limits<std::int64_t>::min(), target, target, 0);
         if (result >= 0) return result;
         return avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
     }
@@ -1025,7 +1039,13 @@ private:
     void dropLateAudio() {
         if (audio.stream < 0) return;
         const auto now = presentationClock.Now();
-        while (!audio.frames.empty() && !cancelledLoop(audio.frames.front().epoch) && (audio.frames.front().epoch < clockEpoch || static_cast<double>(audio.frames.front().info.timestamp) <= now)) recycleFront(audio);
+        const auto current = std::max(minEpoch, clockEpoch);
+        while (!audio.frames.empty()) {
+            const auto& frame = audio.frames.front();
+            if (cancelledLoop(frame.epoch) || (video.stream >= 0 && frame.epoch > current)) break;
+            if (frame.epoch >= current && static_cast<double>(frame.info.timestamp) > now) break;
+            recycleFront(audio);
+        }
     }
 
     bool demuxerSaturated() const {

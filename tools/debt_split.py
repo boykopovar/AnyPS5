@@ -7,13 +7,92 @@ import posixpath
 import re
 import subprocess
 import sys
+from itertools import groupby
 from pathlib import Path
 
-from check_conventions import DEBT as INDEX, debt_name
+from check_conventions import (
+    BLOCK_START, DEBT as INDEX, FENCE, LIST_ITEM, debt_name, indented_code_lines, link_syntax,
+)
 
 DEBT_DIR = "docs/dev/debt"
-HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
+HEADING = re.compile(r"^(#{1,6}) [ \t]*(.+?)(?:[ \t]+#+)?[ \t]*$")
+THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}[ \t]*")
 LINK = re.compile(r"\]\((?:<((?:[^<>\n\\]|\\.)*)>|([^)\s<][^)\s]*))(\s+(?:\"(?:[^\"\n\\]|\\.)*\"|'(?:[^'\n\\]|\\.)*'|\((?:[^)\n\\]|\\.)*\))\s*)?\)")
+
+
+def paragraph_line(line, *, nested=False):
+    content = line.lstrip()
+    if nested:
+        while not THEMATIC_BREAK.fullmatch(content):
+            marker = LIST_ITEM.match(content) or re.match(r">[ \t]?", content)
+            if not marker:
+                break
+            if marker.re is LIST_ITEM and len(marker[3]) > 4:
+                return False
+            content = content[marker.end():].lstrip()
+    if content.startswith("#"):
+        return not re.match(r"#{1,6}(?:[ \t]|$)", content)
+    if content.startswith("<"):
+        return not re.match(r"<(?:[!?]|/?[A-Za-z][A-Za-z0-9-]*(?:[ \t]|/?>|$))", content)
+    return (bool(content) and not (content.startswith("|") and "|" in content[1:])
+            and not BLOCK_START.match(content) and not THEMATIC_BREAK.fullmatch(content))
+
+
+def entry_content(item):
+    if item.end() == len(item.string) or len(item[3]) > 4:
+        return item.end(2) + 1
+    return item.end()
+
+
+def list_blocks(lines):
+    literal = {}
+    lazy = set()
+    columns = [0]
+    closing = None
+    paragraph = False
+    for number, line in enumerate(lines, 1):
+        expanded = line.expandtabs(4)
+        if closing and (not line.strip() or expanded.startswith(" " * columns[-1])):
+            literal[number] = start
+            if closing.fullmatch(expanded[columns[-1]:]):
+                closing = None
+            continue
+        closing = None
+        if not line.strip():
+            paragraph = False
+            continue
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if indent < columns[-1] and paragraph and paragraph_line(expanded):
+            lazy.add(number)
+            continue
+        while indent < columns[-1]:
+            columns.pop()
+            paragraph = False
+        content = expanded[columns[-1]:]
+        item = LIST_ITEM.match(content)
+        if paragraph and item:
+            ordered = item[2][0].isdigit()
+            if item.end() == len(content) or (ordered and int(item[2][:-1]) != 1):
+                continue
+        while item and not THEMATIC_BREAK.fullmatch(content):
+            width = entry_content(item)
+            columns.append(columns[-1] + width)
+            content = content[width:]
+            paragraph = False
+            item = LIST_ITEM.match(content)
+        if content.startswith("    "):
+            if not paragraph:
+                literal[number] = number
+            continue
+        match = FENCE.match(content)
+        if match and (match[1][0] == "~" or "`" not in content[match.end():]):
+            start = number
+            literal[number] = start
+            closing = re.compile(r" {0,3}" + match[1][0] + "{" + str(len(match[1])) + r",}[ \t]*")
+            paragraph = False
+        else:
+            paragraph = paragraph_line(content, nested=True)
+    return literal, lazy
 
 
 def parse(text):
@@ -22,35 +101,59 @@ def parse(text):
     current = None
     block = None
     blanks = []
-    for line in text.splitlines():
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.removesuffix("\n").split("\n")
+    literal, lazy = list_blocks(lines)
+    indented = indented_code_lines(text)
+    for number, line in enumerate(lines, 1):
+        if literal.get(number, number) != number:
+            items[-1][2].append(line)
+            continue
         heading = HEADING.match(line)
         if heading:
             section = heading[2] if len(heading[1]) == 3 else section
             current = block = None
             items.append(["heading", section, [line]])
-        elif line.startswith("- "):
+        elif line.startswith(("- ", "-\t")) and not THEMATIC_BREAK.fullmatch(line):
             current = ["entry", section, [line]]
+            expanded = line.expandtabs(4)
+            indent = " " * entry_content(LIST_ITEM.match(expanded))
             block = None
             items.append(current)
             blanks = []
-        elif current and (line.startswith(" ") or line.startswith("\t")):
+        elif not line.strip():
+            blanks.append(line)
+        elif current and (line.expandtabs(4).startswith(indent) or number in lazy):
             current[2] += blanks + [line]
             blanks = []
-        elif line.strip():
+        else:
             current = None
+            if block is not None and blanks:
+                previous = number - len(blanks) - 1
+                if previous in indented and number in indented:
+                    block[2].extend(blanks)
+                else:
+                    block = None
+            blanks = []
             if block is None:
                 block = ["text", section, []]
                 items.append(block)
             block[2].append(line)
-        else:
-            block = None
-            blanks.append(line)
     return [(kind, section, "\n".join(lines)) for kind, section, lines in items]
 
 
-def key(kind, text):
-    return debt_name(text) if kind == "entry" else None
+def markdown_blocks(text):
+    lines = text.splitlines(keepends=True)
+    content = [line.rstrip("\r\n") for line in lines]
+    literal, _ = list_blocks(content)
+    for code, group in groupby(enumerate(lines, 1), lambda item: item[0] in literal or not item[1].strip()):
+        yield code, "".join(line for _, line in group)
 
+
+def key(kind, text):
+    if kind != "entry":
+        return None
+    return debt_name("\n".join(link_syntax(block) for code, block in markdown_blocks(text) if not code))
 
 
 def relink_unfenced(text, source, destination):
@@ -103,45 +206,10 @@ def relink_unfenced(text, source, destination):
     result.append(LINK.sub(replace, text[position:]))
     return "".join(result)
 
+
 def relink(text, source, destination):
-    result = []
-    outside = []
-    fence_char = None
-    fence_length = 0
-
-    def flush_outside():
-        if outside:
-            result.append(relink_unfenced(
-                "".join(outside), source, destination
-            ))
-            outside.clear()
-
-    for line in text.splitlines(keepends=True):
-        marker = re.match(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
-        if marker and marker.group(1).startswith("`") and "`" in marker.group(2):
-            marker = None
-
-
-        if fence_char is None:
-            if marker:
-                flush_outside()
-                fence_char = marker.group(1)[0]
-                fence_length = len(marker.group(1))
-                result.append(line)
-            else:
-                outside.append(line)
-        else:
-            result.append(line)
-            if re.match(
-                r"^ {0,3}" + re.escape(fence_char) +
-                "{" + str(fence_length) + r",}[ \t]*$",
-                line.rstrip("\r\n"),
-            ):
-                fence_char = None
-                fence_length = 0
-
-    flush_outside()
-    return "".join(result)
+    return "".join(block if code else relink_unfenced(block, source, destination)
+                   for code, block in markdown_blocks(text))
 
 
 def debt_file(name):
@@ -217,7 +285,7 @@ def write_debt(root, name, sections, order, preamble=()):
 
 
 def sections_of(text):
-    return [section for kind, section, _ in parse(text) if kind == "heading" and section]
+    return [section for kind, section, line in parse(text) if kind == "heading" and line.startswith("### ")]
 
 
 def split(text):

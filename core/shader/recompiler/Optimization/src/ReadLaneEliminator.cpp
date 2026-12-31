@@ -459,6 +459,8 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
     return &phi;
 }
 
+constexpr std::size_t MaxVisitedValues = 65536u;
+
 struct LaneValues {
     std::vector<IrValue*> writes;
     std::vector<IrValue*> values;
@@ -474,42 +476,41 @@ struct LaneValues {
 // enter through a phi without any lane write (the spill slot's initial contents) are never read back.
 // A stored value computed from the read itself (a spilled loop counter) is not a fixed value.
 // A scalar phi whose operands are all `read` itself or members of `candidates` adds nothing new.
-void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSize, bool throughPhi, LaneValues& out) {
-    if (out.failed) return;
-    value = value->Resolve();
-    if (!markVisited(out.visited, value->Id())) return;
-    ++out.visitedCount;
-    if (out.visitedCount > 4096u) {
-        out.failed = true;
-        return;
-    }
-    switch (value->Opcode()) {
-    case IrOpcode::WriteLane: {
-        IrValue* selector = value->Argument(1)->Resolve();
-        if (!isImmediateU32(*selector)) {
+void collectLaneValues(IrValue* source, std::uint32_t lane, std::uint32_t waveSize, LaneValues& out) {
+    struct Step {
+        IrValue* value;
+        bool throughPhi;
+    };
+    std::vector<Step> pending{{source, false}};
+    while (!pending.empty() && !out.failed) {
+        const auto [entry, throughPhi] = pending.back();
+        pending.pop_back();
+        IrValue* value = entry->Resolve();
+        if (!markVisited(out.visited, value->Id())) continue;
+        ++out.visitedCount;
+        if (out.visitedCount > MaxVisitedValues) {
             out.failed = true;
-            return;
+            continue;
         }
-        if (selector->ImmediateU32() % waveSize == lane) {
-            IrValue* stored = value->Argument(0)->Resolve();
-            out.writes.push_back(value);
-            if (markVisited(out.inValues, stored->Id())) out.values.push_back(stored);
-            return;
+        if (value->Opcode() == IrOpcode::WriteLane) {
+            IrValue* selector = value->Argument(1)->Resolve();
+            if (!isImmediateU32(*selector)) {
+                out.failed = true;
+            } else if (selector->ImmediateU32() % waveSize == lane) {
+                IrValue* stored = value->Argument(0)->Resolve();
+                out.writes.push_back(value);
+                if (markVisited(out.inValues, stored->Id())) out.values.push_back(stored);
+            } else {
+                pending.push_back({value->Argument(2), throughPhi});
+            }
+        } else if (value->Opcode() == IrOpcode::SelectU32) {
+            pending.push_back({value->Argument(2), throughPhi});
+            pending.push_back({value->Argument(1), throughPhi});
+        } else if (value->IsPhi()) {
+            for (std::size_t index = value->ArgumentCount(); index-- > 0;) pending.push_back({value->Argument(index), true});
+        } else if (!throughPhi) {
+            out.failed = true;
         }
-        collectLaneValues(value->Argument(2), lane, waveSize, throughPhi, out);
-        return;
-    }
-    case IrOpcode::SelectU32:
-        collectLaneValues(value->Argument(1), lane, waveSize, throughPhi, out);
-        collectLaneValues(value->Argument(2), lane, waveSize, throughPhi, out);
-        return;
-    default:
-        if (value->IsPhi()) {
-            for (std::size_t index = 0; index < value->ArgumentCount(); index++) collectLaneValues(value->Argument(index), lane, waveSize, true, out);
-            return;
-        }
-        if (!throughPhi) out.failed = true;
-        return;
     }
 }
 
@@ -523,7 +524,7 @@ bool dependsOn(IrValue* value, IrValue* target) {
         if (current == target) return true;
         if (!markVisited(visited, current->Id())) continue;
         ++visitedCount;
-        if (visitedCount > 65536u) continue;
+        if (visitedCount > MaxVisitedValues) continue;
         for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
     }
     return false;
@@ -911,7 +912,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
             }
             if (!chain.value->IsPhi() || !isPossibleToEliminate(chain.value, lane, waveSize)) {
                 LaneValues values;
-                collectLaneValues(inst->Argument(0), lane, waveSize, false, values);
+                collectLaneValues(inst->Argument(0), lane, waveSize, values);
                 if (values.failed || values.values.empty()) continue;
                 IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues));
                 if (unique == nullptr || dependsOn(unique, inst)) continue;

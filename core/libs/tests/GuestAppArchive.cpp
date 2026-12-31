@@ -39,6 +39,28 @@ bool GuardRefuses(const char* guestPath) {
     return false;
 }
 
+void WorkingDirectory(const std::filesystem::path& root) {
+    char cwd[128]{};
+    const auto at = [&](const char* path) {
+        return getcwd_nid_postfix(cwd, sizeof(cwd)) == cwd && std::strcmp(cwd, path) == 0;
+    };
+    Require(chdir_nid_postfix("/app0/Data/Sub/") == 0 && at("/app0/Data/Sub"), "chdir did not enter the archived directory");
+    Require(std::filesystem::current_path() == root && !std::filesystem::exists(root / "app0/Data"), "chdir changed the host directory tree");
+    Require(getcwd_nid_postfix(cwd, 3) == nullptr && errno == 34, "short getcwd buffer did not report ERANGE");
+    FileStream* stream = fopen_nid_postfix("Deep.txt", "rb");
+    Require(stream != nullptr, "relative fopen in the archive failed");
+    char bytes[4]{};
+    Require(fread_nid_postfix(bytes, 1, sizeof(bytes), stream) == sizeof(bytes) && std::memcmp(bytes, "deep", 4) == 0, "relative fopen read the wrong data");
+    Require(fclose_nid_postfix(stream) == 0, "relative stream did not close");
+    Require(chdir_nid_postfix("Deep.txt") == -1 && errno == 20 && at("/app0/Data/Sub"), "chdir accepted an archived file or changed cwd");
+    Require(chdir_nid_postfix("Deep.txt/child") == -1 && errno == 20 && at("/app0/Data/Sub"), "archived file prefix did not report ENOTDIR");
+    Require(chdir_nid_postfix("Missing") == -1 && errno == 2 && at("/app0/Data/Sub"), "missing directory changed cwd");
+    Require(chdir_nid_postfix("../Unused") == 0 && at("/app0/Data/Unused"), "chdir did not reach an empty archived sibling");
+    Require(chdir_nid_postfix("..") == 0 && at("/app0/Data"), "chdir did not reach the archived parent");
+    Require(chdir_nid_postfix("../sce_sys") == 0 && at("/app0/sce_sys"), "chdir did not return to a loose directory");
+    Require(chdir_nid_postfix("/") == 0 && at("/"), "chdir did not restore the guest root");
+}
+
 bool RealPathGives(const char* path, const char* expected, int error) {
     char resolved[1024] = {};
     errno = 0;
@@ -92,6 +114,7 @@ void Present(const std::filesystem::path& root) {
     Require(ResolvePath_nid_no_patch("/app0/Data/Missing.bin") == root / "app0" / "Data" / "Missing.bin", "a path missing everywhere was refused");
     Require(Lookup("/app0/sce_sys", node) == false && ResolvePath_nid_no_patch("/app0/sce_sys") == root / "app0" / "sce_sys", "a directory only on disk was not left to the disk");
 
+    WorkingDirectory(root);
     const auto expected = AppArchiveFixture::Pattern(BigSize);
     FileStream* stream = fopen_nid_postfix("/app0/data/big.bin", "rb");
     Require(stream != nullptr, "fopen did not open an archive-only file");
@@ -126,6 +149,28 @@ void Present(const std::filesystem::path& root) {
     Require(fopen_nid_postfix("/app0/Data/New.txt", "r+") == nullptr && errno == 2, "fopen for update of a missing file in an archived directory did not report ENOENT");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Readme.TXT/New.txt", "w") == nullptr && errno == 20, "fopen creating a file under an archived file did not report ENOTDIR");
+    stream = fopen_nid_postfix("/app0/eboot.bin", "r");
+    Require(stream != nullptr && freopen_nid_postfix("/app0/data/BIG.BIN", "rb", stream) == stream, "freopen did not open an archive-only file");
+    Require(AppArchiveMaterializedDescriptor_nid_no_patch(fileno_nid_postfix(stream), &materialized) && materialized.Size == BigSize, "freopen did not record its descriptor as an archived file");
+    std::fill(streamed.begin(), streamed.end(), 0);
+    Require(fread_nid_postfix(streamed.data(), 1, streamed.size(), stream) == BigSize && std::equal(expected.begin(), expected.end(), streamed.begin()), "freopen did not read the archived bytes");
+    Require(fseek_nid_postfix(stream, 65536, 0) == 0 && fread_nid_postfix(streamed.data(), 1, 4, stream) == 4 && std::equal(streamed.begin(), streamed.begin() + 4, expected.begin() + 65536), "freopen read wrong bytes after a seek");
+    Require(freopen_nid_postfix("/app0/Data/Sub/Deep.txt", "r", stream) == stream && fread_nid_postfix(streamed.data(), 1, 16, stream) == 4, "freopen did not move between archived files");
+    Require(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream && fread_nid_postfix(streamed.data(), 1, 16, stream) == 3 && std::memcmp(streamed.data(), "elf", 3) == 0, "freopen did not leave the archive for a loose file");
+    Require(!AppArchiveMaterializedDescriptor_nid_no_patch(fileno_nid_postfix(stream), nullptr), "freopen left a loose file recorded as an archived one");
+    Require(fclose_nid_postfix(stream) == 0, "fclose of a reopened stream failed");
+    struct RefusedReopen {
+        const char* path;
+        const char* mode;
+        int error;
+    };
+    for (const auto& [path, mode, expectedError] : {RefusedReopen{"/app0/Readme.TXT", "r+", 30}, RefusedReopen{"/app0/Readme.TXT", "w", 30},
+             RefusedReopen{"/app0/Readme.TXT", "wx", 17}, RefusedReopen{"/app0/Data/New.txt", "w", 30}, RefusedReopen{"/app0/Data/New.txt", "r", 2},
+             RefusedReopen{"/app0/Readme.TXT/New.txt", "w", 20}}) {
+        stream = fopen_nid_postfix("/app0/eboot.bin", "r");
+        errno = 0;
+        Require(stream != nullptr && freopen_nid_postfix(path, mode, stream) == nullptr && errno == expectedError, "freopen under app0.zar did not report the error fopen reports");
+    }
     Require(access_nid_postfix("/app0/Data/Big.bin", 0) == 0 && access_nid_postfix("/app0/Data/Big.bin", 4) == 0, "access did not find an archived file");
     Require(access_nid_postfix("/app0/Data", 5) == 0, "access did not search an archived directory");
     errno = 0;
