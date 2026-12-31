@@ -4384,7 +4384,7 @@ void APS5_VABI WebSocketError(std::int32_t request, std::int32_t error, void* ar
     observation.thread = std::this_thread::get_id();
     if (observation.deletes) observation.deleted = sceHttp2DeleteRequest(request);
     observation.entered = true;
-    if (observation.holds) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    while (observation.holds) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     observation.left = true;
 }
 
@@ -4528,6 +4528,32 @@ void WebSocketUnsupported(int ssl) {
     refuse(1);
 }
 
+template<class TPredicate>
+void Eventually(TPredicate predicate, const char* message) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!predicate()) {
+        Require(std::chrono::steady_clock::now() < deadline, message);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+template<class TDelete, class TRelease>
+void DeleteDuringCallback(int removed, TDelete remove, const std::atomic<bool>& left, TRelease release) {
+    std::atomic<bool> finished{false};
+    std::thread deletion([&] {
+        Require(remove() == 0 && left, "no error callback runs after a delete");
+        finished = true;
+    });
+    Eventually([&] {
+        int enabled = 0;
+        return sceHttp2GetAuthEnabled(removed, &enabled) == static_cast<int>(0x817b1100);
+    }, "a handle is removed before its error callbacks end");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(!finished, "a delete waits for a held error callback");
+    release();
+    deletion.join();
+}
+
 struct OverlappingReports {
     std::atomic<int> entered{0};
     std::atomic<bool> released{false};
@@ -4541,7 +4567,6 @@ void APS5_VABI OverlappingError(std::int32_t, std::int32_t, void* argument) {
         return;
     }
     while (!reports.released) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     reports.left = true;
 }
 
@@ -4558,18 +4583,13 @@ void WebSocketOverlappingCallbacks(int ssl) {
     };
     const int first = create(), second = create();
     Require(sceHttp2SendRequestAsync(first, nullptr, 0, nullptr, nullptr) == 0, "first overlapping submission");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!reports.entered) {
-        Require(std::chrono::steady_clock::now() < deadline, "overlapping callback deadline");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    Eventually([&] { return reports.entered == 1; }, "overlapping callback deadline");
     Require(sceHttp2SendRequestAsync(first, nullptr, 0, nullptr, nullptr) == static_cast<int>(0x817b1021), "submission during its own error callback");
     Require(sceHttp2SendRequestAsync(second, nullptr, 0, nullptr, nullptr) == 0, "second overlapping submission");
     Http2AsyncResult result{};
     std::uint32_t timeout = 10000000;
     Require(sceHttp2WaitAsync(first, &result, &timeout, nullptr) == 0, "first overlapping completion");
-    reports.released = true;
-    Require(sceHttp2DeleteTemplate(client.tmpl) == 0 && reports.left, "a template delete waits for every error callback");
+    DeleteDuringCallback(client.tmpl, [&] { return sceHttp2DeleteTemplate(client.tmpl); }, reports.left, [&] { reports.released = true; });
 }
 
 void WebSocketDeletedDuringCallback(int ssl) {
@@ -4579,13 +4599,11 @@ void WebSocketDeletedDuringCallback(int ssl) {
         client.observation.holds = true;
         client.observation.deletes = kind > 2;
         Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "held callback submission");
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!client.observation.entered) {
-            Require(std::chrono::steady_clock::now() < deadline, "held callback deadline");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        Require((kind == 0 ? sceHttp2DeleteRequest(client.request) : kind % 2 ? sceHttp2DeleteTemplate(client.tmpl) : sceHttp2Term(std::exchange(client.context, 0))) == 0, "delete during an error callback");
-        Require(client.observation.left && client.observation.Count() == 1, "no error callback runs after a delete");
+        Eventually([&] { return client.observation.entered.load(); }, "held callback deadline");
+        DeleteDuringCallback(kind == 0 ? client.request : client.tmpl, [&] {
+            return kind == 0 ? sceHttp2DeleteRequest(client.request) : kind % 2 ? sceHttp2DeleteTemplate(client.tmpl) : sceHttp2Term(std::exchange(client.context, 0));
+        }, client.observation.left, [&] { client.observation.holds = false; });
+        Require(client.observation.Count() == 1, "one error callback");
     }
 }
 
