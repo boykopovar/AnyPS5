@@ -13,7 +13,7 @@ void TestCutOff() {
         "\nbroken CurlErrorDomain 18 'Transferred a partial file' cut | cut - cut - 1.00");
     Require(TitleOf(scene) == "Cut" && SourceOf(scene) == "<title>Cut</title>x");
     RequireText(AnswersOf(scene), "source '' data '' ");
-    const auto& document = *NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+    const auto& document = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document();
     Require(NKWebKit::Dom::FirstElementChild(*NKWebKit::Dom::HeadOf(document)) && NKWebKit::Dom::BodyOf(document)->firstChild);
     scene.onAction = [](Scene&, const void* listener) { WKFramePolicyListenerIgnore(listener); };
     scene.LoadURL("b.html");
@@ -221,17 +221,17 @@ void TestTitleInParts() {
     struct Case {
         std::string first;
         std::string rest;
-        bool isToldAtOnce;
+        const char* atCommit;
         const char* encoding = "utf-8";
     };
     const std::vector<Case> cases{
-        {"<!-- </title --><title>Ha", "lf</title><p>x", false},
-        {"<style></title></style><title>Ha", "lf</title><p>x", false},
-        {"<title>Half</title", "><p>x", false},
-        {"<title>Half</title>", "<p>x", true},
-        {"<title>Half</title><title>Ot", "her</title><p>x", true},
-        {wide("<title>Half</title>"), wide("<p>x"), true, "utf-16le"},
-        {wide("<title>Ha"), wide("lf</title><p>x"), false, "utf-16le"},
+        {"<!-- </title --><title>Ha", "lf</title><p>x", "Ha"},
+        {"<style></title></style><title>Ha", "lf</title><p>x", "Ha"},
+        {"<title>Half</title", "><p>x", "Half"},
+        {"<title>Half</title>", "<p>x", "Half"},
+        {"<title>Half</title><title>Ot", "her</title><p>x", "Half"},
+        {wide("<title>Half</title>"), wide("<p>x"), "Half", "utf-16le"},
+        {wide("<title>Ha"), wide("lf</title><p>x"), "Ha", "utf-16le"},
     };
     std::deque<NetworkScene> scenes;
     for (const auto& test : cases) {
@@ -244,18 +244,22 @@ void TestTitleInParts() {
     }
     for (std::size_t index = 0; index < cases.size(); ++index) {
         scenes[index].RunUntil({"\ncommit"});
-        RequireText(TitleOf(scenes[index]), cases[index].isToldAtOnce ? "Half" : "");
+        RequireText(TitleOf(scenes[index]), cases[index].atCommit);
     }
     const auto isLoading = [](const NetworkScene& scene) { return scene.events.find("\nfinish") == std::string::npos; };
     for (int tries = 0; tries < 100 && std::ranges::any_of(scenes, isLoading); ++tries) {
         server->SendRest();
         RunUntilIdle();
     }
-    for (auto& scene : scenes) {
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        auto& scene = scenes[index];
         scene.RunUntil({"\nfinish"});
         const auto events = scene.Take();
-        RequirePart(events, "\ntitle Half of part");
-        Require(events.find("\ntitle ") == events.rfind("\ntitle "));
+        const auto first = events.find("\ntitle " + std::string(cases[index].atCommit) + " of part");
+        Require(first != std::string::npos && first == events.find("\ntitle "));
+        const auto last = events.rfind("\ntitle ");
+        Require(last == events.rfind("\ntitle Half of part") && (last == first) == (cases[index].atCommit == std::string_view("Half")));
+        Require(events.find("\ntitle ", first + 1) == (last == first ? std::string::npos : last));
         RequireText(TitleOf(scene), "Half");
     }
 }
@@ -347,8 +351,7 @@ void TestHeldText() {
         RequireText(SourceOf(scene), text);
         RequireText(AnswersOf(scene), "source '' data '' ");
         const auto* shown = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument();
-        Require(shown->content.document && !shown->content.title);
-        Require(!NKWebKit::Dom::FirstElementChild(*NKWebKit::Dom::HeadOf(*shown->content.document)) && !NKWebKit::Dom::BodyOf(*shown->content.document)->firstChild);
+        Require(!shown->title && !NKWebKit::Dom::DocumentElementOf(shown->content->Document()));
         RequireText(StateOf(scene).substr(0, 8), "\nstate |");
     };
     {
@@ -374,8 +377,74 @@ void TestHeldText() {
     requireNoText(scene);
 }
 
+const NKWebKit::Dom::Document& DocumentOf(const NetworkScene& scene) { return NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document(); }
+
+const NKWebKit::Dom::Element* ElementOf(const NetworkScene& scene, const char16_t* id) {
+    const auto name = NKWebKit::WtfAbi::MakeString(id);
+    const auto atom = NKWebKit::WtfAbi::LookUpAtom(NKWebKit::WtfAbi::ViewOf(name.impl));
+    return atom.impl ? NKWebKit::Dom::ElementById(DocumentOf(scene).scope, *atom.impl) : nullptr;
+}
+
+void ServeInParts(const char* path, const std::string& first, const std::string& rest) {
+    const auto text = PageOf(first + rest, "Content-Type: text/html; charset=utf-8\r\n").text;
+    server->Serve(path, {{text.substr(0, text.size() - rest.size()), false, rest}});
+}
+
+void TestTreeWhileArriving() {
+    ServeInParts("tree", "<title>T</title><p id=first>one", " more<p id=second>two");
+    NetworkScene scene;
+    scene.LoadURL("tree");
+    scene.RunUntil({"\ncommit"});
+    const auto* document = &DocumentOf(scene);
+    const auto* first = ElementOf(scene, u"first");
+    Require(first && !ElementOf(scene, u"second") && document->bParsing && document->readyState == NKWebKit::WebCoreAbi::ReadyStateLoading);
+    RequireText(NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*first, false).impl)), "one");
+    Require(scene.events.find("\nparsed") == std::string::npos);
+    server->SendRest();
+    scene.RunUntil({"\nfinish"});
+    Require(document == &DocumentOf(scene) && first == ElementOf(scene, u"first") && ElementOf(scene, u"second"));
+    Require(!document->bParsing && document->readyState == NKWebKit::WebCoreAbi::ReadyStateComplete);
+    RequireText(NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*first, false).impl)), "one more");
+}
+
+void TestTitleThatIsRemoved() {
+    ServeInParts("removed", "<div><title>a</title>", "<frameset></frameset>");
+    NetworkScene scene;
+    scene.ListenToHistory();
+    scene.LoadURL("removed");
+    scene.RunUntil({"\ntitle a of removed"});
+    RunUntilIdle();
+    RequireText(TitleOf(scene), "a");
+    server->SendRest();
+    scene.RunUntil({"\nfinish"});
+    RunUntilIdle();
+    RequirePart(scene.Take(), "\ntitle  of removed");
+    RequireText(TitleOf(scene), "");
+}
+
+void TestSettingsWhileArriving() {
+    for (const bool isEnabledAtTheStart : {false, true}) {
+        ServeInParts("settings", "<p>x", "<noscript><p id=inside></noscript><script>x()</script>");
+        NetworkScene scene;
+        const void* const preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        WKPreferencesSetJavaScriptEnabled(preferences, isEnabledAtTheStart);
+        scene.LoadURL("settings");
+        scene.RunUntil({"\ncommit"});
+        WKPreferencesSetJavaScriptEnabled(preferences, !isEnabledAtTheStart);
+        RunUntilIdle();
+        server->SendRest();
+        if (isEnabledAtTheStart) {
+            RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the element script not implemented");
+            Require(!ElementOf(scene, u"inside"));
+        } else {
+            scene.RunUntil({"\nfinish"});
+            Require(ElementOf(scene, u"inside"));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestTreeWhileArriving, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
 }

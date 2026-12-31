@@ -928,6 +928,10 @@ const LoadedPage* LoadedPageOf(const Document& document) {
     return page ? &*page : nullptr;
 }
 
+void SetPageEncoding(Document& document, std::u16string_view name) {
+    static_cast<DocumentStorage&>(RequireDocument(document)).environment.page->encoding = WtfAbi::MakeString(name);
+}
+
 void LeavePage(Document& document) {
     LoadedPage& page = *static_cast<DocumentStorage&>(RequireDocument(document)).environment.page;
     page.mimeType = String();

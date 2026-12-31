@@ -17,8 +17,8 @@ const void* PreferencesOf(const Scene& scene) { return WKPageGroupGetPreferences
 
 Document& DocumentOf(const Scene& scene) {
     const auto* shown = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument();
-    Require(shown && shown->content.document);
-    return *shown->content.document;
+    Require(shown && shown->content);
+    return shown->content->Document();
 }
 
 Settings* SettingsOf(const Scene& scene) {
@@ -201,7 +201,8 @@ void TestPagesWithAPolicy() {
         RequireText(TitleOf(scene), "Policy");
         RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
         const Owned alternate(WKStringCreateWithUTF8CString(body.c_str())), shown(WKPageCopyActiveURL(scene.page));
-        RequireText(Stopped([&] { WKPageLoadAlternateHTMLString(scene.page, alternate.Get(), shown.Get(), shown.Get()); }), "WKPageLoadAlternateHTMLString: a document with the element script not implemented");
+        WKPageLoadAlternateHTMLString(scene.page, alternate.Get(), shown.Get(), shown.Get());
+        RequireText(Stopped(&RunUntilIdle), script);
     }
     {
         NetworkScene scene;

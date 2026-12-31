@@ -67,7 +67,7 @@ private:
 
 void RunUntilIdle() {
     static int turns;
-    turns = 20;
+    turns = 40;
     struct Step {
         static void APS5_VABI Run(void* context) {
             if (--turns) WKRunLoopCallOnMainThread(&Run, context);
@@ -140,7 +140,7 @@ struct Scene {
     Dom::Document& ShownDocument() const {
         const auto* document = static_cast<const Page*>(page)->loader->ShownDocument();
         Require(document);
-        return *document->content.document;
+        return document->content->Document();
     }
 
     Settings& ShownSettings() const {
@@ -169,10 +169,10 @@ void TestEveryDocumentOfAPageSharesOneObject() {
     Scene scene;
     WKPageSetBackgroundExtendsBeyondPage(scene.page, true);
     scene.Load();
-    Settings* const settings = &SettingsOfTheOnlyPage();
-    Require(_ZNK7WebCore8Settings15isScriptEnabledEv(settings));
+    Require(DocumentsOfProgram().empty());
     RunUntilIdle();
-    Require(&SettingsOfTheOnlyPage() == settings && settings->refCount == 3);
+    Settings* const settings = &SettingsOfTheOnlyPage();
+    Require(_ZNK7WebCore8Settings15isScriptEnabledEv(settings) && settings->refCount == 3);
 
     std::uint8_t flags[sizeof(kPageFlags)];
     std::memcpy(flags, reinterpret_cast<const std::uint8_t*>(&settings->values) + kFlagsOffset, sizeof(flags));
@@ -210,6 +210,7 @@ void TestPreferencesBeforeTheFirstLoad() {
     Scene scene;
     WKPreferencesSetWebSecurityEnabled(scene.preferences.Get(), false);
     scene.Load();
+    RunUntilIdle();
     Require(!_ZNK7WebCore8Settings18webSecurityEnabledEv(&SettingsOfTheOnlyPage()));
 }
 
@@ -364,6 +365,7 @@ void TestLoadAfterARefusedOne() {
     bool isRefused = false;
     try {
         scene.LoadText("text", "unknown", "text/html");
+        RunUntilIdle();
     } catch (const std::exception&) {
         isRefused = true;
     }
@@ -596,14 +598,13 @@ void RequireLiveSettings(const Scene& scene) {
 
 void RequireLater(const Scene& scene) {
     const auto* shown = static_cast<const Page*>(scene.page)->loader->ShownDocument();
-    Require(shown && shown->content.title == u"later");
+    Require(shown && shown->title == u"later");
 }
 
-struct DocumentsAtEveryDecision {
-    std::size_t decisions = 0;
-    std::vector<const Settings*> settings;
+struct Decisions {
+    std::size_t count = 0;
 
-    explicit DocumentsAtEveryDecision(const Scene& scene) {
+    explicit Decisions(const Scene& scene) {
         WKPageNavigationClientV3 client{};
         client.base = {3, this};
         client.decidePolicyForNavigationAction = &Decide;
@@ -611,9 +612,7 @@ struct DocumentsAtEveryDecision {
     }
 
     static void APS5_VABI Decide(const void*, const void*, const void* listener, const void*, const void* clientInfo) {
-        auto& self = *static_cast<DocumentsAtEveryDecision*>(const_cast<void*>(clientInfo));
-        ++self.decisions;
-        self.settings.push_back(CommonSettings());
+        ++static_cast<Decisions*>(const_cast<void*>(clientInfo))->count;
         WKFramePolicyListenerUse(listener);
     }
 };
@@ -622,20 +621,19 @@ void TestLoadsOfTwoThreads() {
     const bool hasSettings = ProgramWebKitVersion() == WebKitVersion::V613;
     for (const bool changesBetween : {false, true}) {
         Scene scene;
-        DocumentsAtEveryDecision seen(scene);
+        Decisions decisions(scene);
         WKPageSetUseFixedLayout(scene.page, true);
         OnAnotherThread([&] {
             scene.Load();
             if (changesBetween) WKPreferencesSetJavaScriptEnabled(scene.preferences.Get(), false);
         });
         scene.Load(kLaterHtml);
-        const auto* settings = CommonSettings();
-        Require((settings != nullptr) == hasSettings);
-        if (hasSettings) Require(settings->values.scriptEnabled && settings->values.fixedElementsLayoutRelativeToFrame);
+        Require(!Dom::AllDocumentsMap().KeyCount());
         RunUntilIdle();
         RequireLater(scene);
-        Require(seen.decisions == 2 && std::ranges::all_of(seen.settings, [&](const auto* object) { return object == settings; }));
-        Require(scene.ShownDocument().settings == settings && (!hasSettings || settings->values.scriptEnabled == !changesBetween));
+        const auto* settings = CommonSettings();
+        Require(decisions.count == 2 && (settings != nullptr) == hasSettings);
+        Require(!hasSettings || (settings->values.scriptEnabled == !changesBetween && settings->values.fixedElementsLayoutRelativeToFrame));
         RequireLiveSettings(scene);
     }
 }
@@ -685,7 +683,6 @@ void TestPagesOfOneProcess() {
     std::unique_ptr<Scene> second;
     OnAnotherThread([&] { second = std::make_unique<Scene>(nullptr, first.page); });
     second->Load(kLaterHtml);
-    if (ProgramWebKitVersion() == WebKitVersion::V613) Require(std::ranges::all_of(DocumentsOfProgram(), [](const auto* document) { return document->settings != nullptr; }));
     RunUntilIdle();
     RequireLater(*second);
     RequireLiveSettings(first);
@@ -741,11 +738,11 @@ void TestChangeInsideALaunch() {
     WKPageSetPageStateClient(related.page, &client.base);
     scene.Load(kLaterHtml);
     WKPageSetPageStateClient(related.page, nullptr);
-    const auto* settings = CommonSettings();
-    Require(static_cast<const Page*>(scene.page)->useFixedLayout && (!settings || settings->values.fixedElementsLayoutRelativeToFrame));
+    Require(static_cast<const Page*>(scene.page)->useFixedLayout && !Dom::AllDocumentsMap().KeyCount());
     RunUntilIdle();
     RequireLater(scene);
-    Require(scene.ShownDocument().settings == settings);
+    const auto* settings = scene.ShownDocument().settings;
+    Require(!settings || settings->values.fixedElementsLayoutRelativeToFrame);
     RequireLiveSettings(scene);
 }
 
