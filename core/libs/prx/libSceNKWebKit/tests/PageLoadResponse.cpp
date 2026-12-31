@@ -242,7 +242,9 @@ void TestSecurityPolicies() {
             if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
             std::this_thread::sleep_for(1ms);
         }
-        return scene.events.find("\nfinish") == std::string::npos ? "no finish: " + scene.events : TitleOf(scene);
+        if (scene.events.find("\nfinish") == std::string::npos) return "no finish: " + scene.events;
+        if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
+        return TitleOf(scene);
     };
     const auto bypass = [](const Scene& scene, const std::string& scheme) {
         WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(scene.context.Get(), Owned(WKStringCreateWithUTF8CString(scheme.c_str())).Get());
