@@ -61,8 +61,36 @@ void* APS5_VABI CondWaiter(void* opaque) {
     waiter.result.store(scePthreadCondWait(waiter.cond, waiter.mutex));
     if (waiter.recursive) Check(scePthreadMutexUnlock(waiter.mutex) == 0, "recursive unlock");
     Check(scePthreadMutexUnlock(waiter.mutex) == 0, "unlock");
+    Check(scePthreadMutexUnlock(waiter.mutex) != 0, "extra unlock");
     waiter.done.store(true);
     return nullptr;
+}
+
+struct MutexProbe {
+    PthreadMutex* mutex = nullptr;
+    bool recursive = false;
+    std::atomic<bool> done{false};
+};
+
+void* APS5_VABI ProbeMutex(void* opaque) {
+    auto& probe = *static_cast<MutexProbe*>(opaque);
+    Check(scePthreadMutexLock(probe.mutex) == 0, "other thread lock");
+    if (probe.recursive) Check(scePthreadMutexLock(probe.mutex) == 0, "other thread recursive lock");
+    if (probe.recursive) Check(scePthreadMutexUnlock(probe.mutex) == 0, "other thread recursive unlock");
+    Check(scePthreadMutexUnlock(probe.mutex) == 0, "other thread unlock");
+    Check(scePthreadMutexUnlock(probe.mutex) != 0, "other thread extra unlock");
+    probe.done.store(true);
+    return nullptr;
+}
+
+void CheckMutexUsableByOtherThread(PthreadMutex* mutex, bool recursive) {
+    MutexProbe probe;
+    probe.mutex = mutex;
+    probe.recursive = recursive;
+    Pthread thread = nullptr;
+    Check(scePthreadCreate(&thread, nullptr, ProbeMutex, &probe, "cond_mutex_probe") == 0, "create probe");
+    Await(probe.done, "other thread could not acquire and release mutex");
+    Check(scePthreadJoin(thread, nullptr) == 0, "join probe");
 }
 
 void EnterAndExitFromHandler(Waiter& waiter) {
@@ -104,6 +132,24 @@ void RunCase(bool recursive) {
     EnterAndExitFromHandler(exiting);
 
     Check(CondOperations::WaiterCount(&cond) == 0, "stale waiter entry remained after handler exit");
+    CheckMutexUsableByOtherThread(&mutex, recursive);
+
+    Waiter live;
+    live.cond = &cond;
+    live.mutex = &mutex;
+    live.recursive = recursive;
+    Check(scePthreadCreate(&live.thread, nullptr, CondWaiter, &live, "cond_live_after_exit") == 0, "create live after exit");
+    Await(live.waiting, "live waiter after exit did not start waiting");
+    Check(scePthreadMutexLock(&mutex) == 0, "live waiter after exit did not release mutex");
+    Check(scePthreadMutexUnlock(&mutex) == 0, "unlock after checking live waiter");
+    std::this_thread::sleep_for(Settle);
+    Check(CondOperations::WaiterCount(&cond) == 1, "live waiter after exit was not registered");
+    Check(scePthreadCondSignal(&cond) == 0, "signal failed for live waiter after exit");
+    Await(live.done, "live waiter after exit did not wake");
+    Check(live.result.load() == 0, "live waiter after exit returned unexpected error");
+    Check(scePthreadJoin(live.thread, nullptr) == 0, "join live waiter after exit");
+    Check(CondOperations::WaiterCount(&cond) == 0, "live waiter entry remained after wake");
+    CheckMutexUsableByOtherThread(&mutex, recursive);
     Check(scePthreadMutexDestroy(&mutex) == 0, "mutex destroy");
     Check(scePthreadCondDestroy(&cond) == 0, "cond destroy");
 }
