@@ -756,6 +756,17 @@ class ProgressHistoryTests(unittest.TestCase):
         self.assertEqual((medium.count('class="x"'), medium.count("<circle")), (14, 0))
         self.assertEqual((long.count('class="x"'), long.count("<circle")), (14, 0))
 
+    def test_implemented_legend_fits_in_dejavu_sans(self):
+        counts = {"done": 42557, "total": 42557, "percent": 100.0}
+        point = {"date": "2026-01-01", "libraries": counts, "shaders": counts}
+        svg = ET.fromstring(progress_history.chart([point]))
+        width = float(svg.get("viewBox").split()[2])
+        legends = [t for t in svg.findall("{*}text") if "Implemented 42,557 (100%)" in "".join(t.itertext())]
+        self.assertEqual(len(legends), 2)
+        dejavu_sans_bold_width = 207
+        for legend in legends:
+            self.assertGreaterEqual(width - float(legend.get("x")), dejavu_sans_bold_width)
+
     def test_each_panel_shows_its_declared_total(self):
         point = {"date": "2026-01-01", "libraries": {"done": 3292, "total": 3706, "percent": 88.83},
                  "shaders": {"done": 1166, "total": 1166, "percent": 100.0}}
