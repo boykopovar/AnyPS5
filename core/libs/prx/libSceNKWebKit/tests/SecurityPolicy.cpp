@@ -255,14 +255,16 @@ void TestGenerateReferrerHeader() {
     }
     Require(nullRejected, __LINE__);
 
-    bool invalidPolicyRejected = false;
-    try {
-        static_cast<void>(_ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
-            static_cast<RP>(9), &sameOriginHttps, &httpsRef));
-    } catch (const std::runtime_error&) {
-        invalidPolicyRejected = true;
+    for (const String* candidate : {&httpsRef, &emptyRef, &fileRef}) {
+        bool invalidPolicyRejected = false;
+        try {
+            static_cast<void>(_ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
+                static_cast<RP>(9), &sameOriginHttps, candidate));
+        } catch (const std::runtime_error&) {
+            invalidPolicyRejected = true;
+        }
+        Require(invalidPolicyRejected, __LINE__);
     }
-    Require(invalidPolicyRejected, __LINE__);
 
     const String releasedSame(sameOriginHttps.impl);
     const String releasedCrossHttps(crossOriginHttps.impl);

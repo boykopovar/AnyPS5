@@ -385,6 +385,8 @@ bool APS5_VABI _ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1
 String APS5_VABI _ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
     ReferrerPolicy referrerPolicy, const NKWebKit::WtfAbi::URL* url, const String* referrer) {
     if (!referrer) throw std::invalid_argument("null WTF::String reference");
+    if (static_cast<std::uint8_t>(referrerPolicy) > static_cast<std::uint8_t>(ReferrerPolicy::UnsafeUrl))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const std::u16string prefix = ProtocolPrefix(referrer);
     const bool referrerIsSecureURL = ProtocolIs(prefix, "https");
     const bool referrerIsWebURL = referrerIsSecureURL || ProtocolIs(prefix, "http");
