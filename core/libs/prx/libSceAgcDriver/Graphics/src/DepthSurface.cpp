@@ -2109,7 +2109,7 @@ public:
         if (stencilStale && !clearing) return;
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
-        const bool waiting = storage != nullptr && StorageTexture::AnyPendingInside(target.stencilAddress, bytes, storage.get()) && ExistingHostImportFor(context, target.stencilAddress, bytes) == nullptr && !StencilWrittenSinceBaseline(target.stencilAddress, bytes);
+        const bool waiting = storage != nullptr && StorageTexture::AnyPendingInside(target.stencilAddress, bytes, storage.get()) && !storage->StoresThroughImport() && !StencilWrittenSinceBaseline(target.stencilAddress, bytes);
         if (storage == nullptr || (!waiting && storage == stencilMirror.storage) || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && !waiting && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || (!waiting && readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT))) return;
         Syncing guard{syncing};
         if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
@@ -6709,7 +6709,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
-            if (!other->MirrorPending() || ExistingHostImportFor(context, other->target.address, static_cast<std::size_t>(other->MirrorBytes())) != nullptr) other->DropMirror();
+            if (!other->MirrorPending() || other->MirrorStorage()->StoresThroughImport()) other->DropMirror();
         }
     }
     if ((depthWritten || cleared) && !mirrorable(target)) surface->depthUnstored = true;

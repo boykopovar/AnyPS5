@@ -5138,6 +5138,10 @@ StorageTexture::PaddingSeeds StorageTexture::paddingSeeds(std::span<const Import
     return merged;
 }
 
+bool StorageTexture::StoresThroughImport() const {
+    return HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr || (descriptor.tileMode != TextureTileMode::kLinear && !importSegments().empty());
+}
+
 std::vector<StorageTexture::ImportSegment> StorageTexture::importSegments() const {
     const auto begin = descriptor.baseAddress;
     const auto end = begin + guestBytes;
@@ -6231,7 +6235,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     const auto recorded = NextRecordOrder();
     if (first < layerRecorded.size()) {
         const auto units = std::min<std::size_t>(count, layerRecorded.size() - first);
-        std::fill_n(layerRecorded.begin() + first, units, recorded);
+        for (std::size_t unit = 0; unit < units; ++unit) std::atomic_ref(layerRecorded[first + unit]).store(recorded, std::memory_order_relaxed);
         std::fill_n(layerStored.begin() + first, units, false);
     }
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
@@ -7008,9 +7012,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
         const auto last = end > top - block ? end : (end + block - 1) / block * block;
         return active.PendingLeaseSerial(first, static_cast<std::size_t>(last - first)) == 0;
     };
-    const auto hasBacking = [](const std::shared_ptr<StorageTexture>& texture) {
-        return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr || (texture->descriptor.tileMode != TextureTileMode::kLinear && !texture->importSegments().empty());
-    };
+    const auto hasBacking = [](const std::shared_ptr<StorageTexture>& texture) { return texture->StoresThroughImport(); };
     const bool orderedSkip = GpuOrderedFlush() && orderedRecorder != nullptr && !Recorder::InCompletion() && !flush.empty() && std::all_of(flush.begin(), flush.end(), [orderedRecorder, &hasBacking](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device() && hasBacking(texture); }) && publishesNothing(*orderedRecorder);
     if (trace) {
         const char* why = orderedSkip ? "skipped" : !GpuOrderedFlush() ? "ordered flush off" : orderedRecorder == nullptr ? "no recorder" : Recorder::InCompletion() ? "in completion" : flush.empty() ? "nothing to flush" : !std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); }) ? "other device" : !std::all_of(flush.begin(), flush.end(), hasBacking) ? "no host import" : scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty() ? "live shadowed ranges" : "pending lease writer";
@@ -7971,7 +7973,13 @@ std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t addres
     std::lock_guard lock(pending.mutex);
     StorageTexture* exact = nullptr;
     StorageTexture* containing = nullptr;
-    const auto recorded = [](const StorageTexture& texture) { return texture.layerRecorded.empty() ? 0u : std::ranges::max(texture.layerRecorded); };
+    const auto recorded = [](StorageTexture& texture) {
+        std::uint64_t latest = 0;
+        for (std::uint32_t unit = 0; unit < texture.layerRecorded.size(); ++unit) {
+            if (texture.layerPending[unit]) latest = std::max(latest, std::atomic_ref(texture.layerRecorded[unit]).load(std::memory_order_relaxed));
+        }
+        return latest;
+    };
     for (auto* texture : pending.textures) {
         if (texture->descriptor.baseAddress != address || texture->guestBytes < bytes) continue;
         if (!texture->pendingOverlapsRange(address, static_cast<std::size_t>(bytes))) continue;
