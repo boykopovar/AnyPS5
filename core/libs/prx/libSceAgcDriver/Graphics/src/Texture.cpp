@@ -4839,6 +4839,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     const auto cpuLayers = uploadedKeys == DccKeys::Uncompressed && layers != nullptr ? cpuUploadLayers(*layers) : std::vector<bool>{};
     const bool selectedCpu = !cpuLayers.empty();
     std::uint64_t uploadedBytes = guestBytes;
+    for (const auto& [begin, end] : unitRuns(selectedCpu ? *layers : std::vector<bool>(trackedLayers, true))) GuestMemory::FlushGpuWrites(descriptor.baseAddress + begin, static_cast<std::size_t>(end - begin));
+    now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (selectedCpu) {
         captureGuestBytes(layers);
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
