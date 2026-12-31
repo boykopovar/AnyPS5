@@ -652,6 +652,10 @@ int main(int argc, char** argv) {
         }
         return finish(coverage);
     } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("does not support min/max filtering") != std::string_view::npos) {
+            std::puts("skipped, the device does not support min/max filtering for the texture format the test samples");
+            return VulkanTestSkipped;
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }
