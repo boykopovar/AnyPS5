@@ -11,8 +11,31 @@
 
 namespace {
 
-void ClobberErrno(std::uintptr_t, std::size_t) {
+constexpr std::size_t ClearContextBatchBodyBytes = 56;
+std::uint32_t g_clearContextSidebandBytes = 0;
+std::uintptr_t g_clearContextStatusAddress = 0;
+bool g_captureClearContextBatch = false;
+bool g_clearContextStatusWritten = false;
+
+void ObserveClearContextBatch(std::uintptr_t address, std::size_t bytes) {
+    if (!g_captureClearContextBatch) return;
+    if (bytes == ClearContextBatchBodyBytes && g_clearContextSidebandBytes == 0 && address != 0) {
+        std::uint32_t words[14]{};
+        std::memcpy(words, reinterpret_cast<const void*>(address), sizeof(words));
+        if ((words[0] & 0x1Fu) == 6u && (words[4] & 0x1Fu) == 2u && (words[8] & 0x1Fu) == 3u &&
+            words[9] == 0x2001u && (words[10] & 0x1Fu) == 0x12u) {
+            g_clearContextSidebandBytes = words[11];
+            std::memcpy(&g_clearContextStatusAddress, reinterpret_cast<const void*>(address + 48), sizeof(g_clearContextStatusAddress));
+        }
+    }
+    if (bytes == 8 && g_clearContextStatusAddress != 0 && address == g_clearContextStatusAddress) {
+        g_clearContextStatusWritten = true;
+    }
+}
+
+void ClobberErrno(std::uintptr_t address, std::size_t bytes) {
     errno = 99;
+    ObserveClearContextBatch(address, bytes);
 }
 
 constexpr int32_t ErrorEncoderState = static_cast<int32_t>(0x80A90001u);
@@ -169,7 +192,11 @@ void CheckContextCalls() {
 }
 
 void CheckClearContextAndTerminate() {
+    g_captureClearContextBatch = true;
     Require(sceM4aacEncClearContext(0) == 0, "ClearContext: zero handle");
+    g_captureClearContextBatch = false;
+    Require(g_clearContextSidebandBytes == 8, "ClearContext: 8-byte sideband result");
+    Require(g_clearContextStatusWritten, "ClearContext: sideband result written");
     Require(sceM4aacEncClearContext(-1) == 0, "ClearContext: negative handle");
     Require(sceM4aacEncClearContext(0x4001) == 0, "ClearContext: handle");
     std::uint32_t ajmContext = 0;

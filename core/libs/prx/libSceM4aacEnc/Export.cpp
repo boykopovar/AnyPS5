@@ -157,7 +157,7 @@ int32_t APS5_VABI sceM4aacEncClearContext(int32_t m4aacEncHandle) {
     AjmBatchError error{};
     std::uint32_t batch = 0;
     sceAjmiBatchJobControlBufferRa_nid_no_patch(job.data(), static_cast<std::uint32_t>(m4aacEncHandle), ClearContextJobFlags,
-        nullptr, 0, status.data(), status.size(), __builtin_return_address(0));
+        nullptr, 0, status.data(), sizeof(status), __builtin_return_address(0));
     const int32_t started = sceAjmiBatchStartBuffer(g_context, job.data(), static_cast<std::uint32_t>(job.size()),
         ClearContextPriority, &error, &batch);
     if (started == AjmiErrorRetry) return ErrorAjmUnavailable;
