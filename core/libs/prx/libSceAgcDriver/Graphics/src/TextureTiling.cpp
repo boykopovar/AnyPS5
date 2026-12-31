@@ -376,6 +376,52 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> CoveredMipBytes(TextureTile
     return covered;
 }
 
+bool HasTiledPieces(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry) {
+    return descriptor.tileMode != TextureTileMode::kLinear && !geometry.thick && !geometry.levelMajor && std::none_of(geometry.mips.begin(), geometry.mips.end(), [](const TileMipLayout& mip) { return mip.gcnSplitStride != 0; });
+}
+
+std::vector<TiledPiece> TiledPieces(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint32_t firstLevel, std::uint32_t lastLevel) {
+    Require(HasTiledPieces(descriptor, geometry), "a surface without thin tile blocks has no tiled pieces");
+    std::vector<TiledPiece> pieces;
+    const auto elementBytes = BytesPerElement(descriptor.format);
+    const auto levels = std::min<std::uint64_t>(std::uint64_t{lastLevel} + 1u, geometry.mips.size());
+    for (std::uint32_t layer = 0; layer < geometry.layers; ++layer) {
+        for (auto level = firstLevel; level < levels; ++level) {
+            const auto& mip = geometry.mips[level];
+            const auto begin = geometry.GuestOffset(layer, mip);
+            const auto end = begin + mip.tiledSize;
+            auto range = std::partition_point(ranges.begin(), ranges.end(), [&](const auto& candidate) { return candidate.second <= begin; });
+            if (range == ranges.end() || range->first >= end) continue;
+            if (mip.tail) {
+                pieces.push_back({layer, level, begin, end, 0, mip.width, 0, mip.height});
+                continue;
+            }
+            const auto block = ThinBlockLayout(MipTileMode(descriptor.tileMode, mip), elementBytes);
+            std::uint64_t next = 0;
+            for (; range != ranges.end() && range->first < end; ++range) {
+                auto at = std::max(next, (std::max(range->first, begin) - begin) / block[0]);
+                const auto stop = (std::min(range->second, end) - begin + block[0] - 1u) / block[0];
+                while (at < stop) {
+                    const auto row = at / mip.blocksPerRow;
+                    const auto column = at % mip.blocksPerRow;
+                    const auto rows = column == 0 ? std::max<std::uint64_t>((stop - at) / mip.blocksPerRow, 1u) : 1u;
+                    const auto until = std::min(stop, (row + rows) * mip.blocksPerRow);
+                    const auto lastColumn = until - (row + rows - 1u) * mip.blocksPerRow;
+                    TiledPiece piece{layer, level, begin + at * block[0], std::min(end, begin + until * block[0]), 0, 0, 0, 0};
+                    piece.columnBegin = static_cast<std::uint32_t>(std::min<std::uint64_t>(mip.width, column * block[1]));
+                    piece.columnEnd = static_cast<std::uint32_t>(std::min<std::uint64_t>(mip.width, lastColumn * block[1]));
+                    piece.rowBegin = static_cast<std::uint32_t>(std::min<std::uint64_t>(mip.height, row * block[2]));
+                    piece.rowEnd = static_cast<std::uint32_t>(std::min<std::uint64_t>(mip.height, (row + rows) * block[2]));
+                    if (piece.columnBegin < piece.columnEnd && piece.rowBegin < piece.rowEnd) pieces.push_back(piece);
+                    at = until;
+                }
+                next = std::max(next, stop);
+            }
+        }
+    }
+    return pieces;
+}
+
 std::vector<std::uint64_t> PartlyCoveredBlockElements(TextureTileMode tileMode, std::uint32_t bytesPerElement, const TileMipLayout& mip, std::uint32_t slice, std::uint32_t pipeBankXor) {
     std::vector<std::uint64_t> elements;
     if (tileMode == TextureTileMode::kLinear || IsGcnTiled(tileMode) || mip.tail) return elements;

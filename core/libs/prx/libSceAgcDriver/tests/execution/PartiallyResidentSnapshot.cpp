@@ -364,7 +364,9 @@ void LargeTracked(const Context& context, ReservedSurface& surface, std::size_t 
         auto texture = CachedSampledTexture(context, words);
         Require(texture != nullptr && !texture->ViewsStorageImage(), "the large " + layout + " surface was not sampled through a snapshot " + when);
         const auto reads = surfaceReads.load();
-        if (uploaded && (reads == 0 || texture == previous)) throw std::runtime_error("sampling the large " + layout + " surface " + when + " kept the texture uploaded before it");
+        const auto held = TextureCacheUsage();
+        Require(held.snapshotEntries == 0 && held.digestEntries == 0, "the sampled cache kept bytes of the large " + layout + " surface to compare " + when);
+        if (uploaded && reads == 0) throw std::runtime_error("sampling the large " + layout + " surface " + when + " kept the texture uploaded before it");
         if (!uploaded && (reads != 0 || texture != previous)) throw std::runtime_error("sampling the large " + layout + " surface " + when + " uploaded it again although the write tracker saw no write (" + std::to_string(reads) + " reads)");
         previous = texture;
     };
