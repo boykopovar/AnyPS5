@@ -3161,38 +3161,41 @@ bool testReadTrappedAlias(const std::filesystem::path& directory, bool both) {
 #if defined(__linux__) || defined(__APPLE__)
     if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return false;
 #endif
-    DirectViews views;
-    views.Map();
-    const auto first = std::min(address(views.first), address(views.second));
-    const auto second = std::max(address(views.first), address(views.second));
-    *reinterpret_cast<std::byte*>(first) = std::byte{0x42};
-    check(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { AgcDriver::GuestMemory::FlushGpuWrites(begin, end - begin); }), "the write watch has no read trap resolver");
-    bool peerReadable = !both;
-    struct ResetHooks {
-        std::uint64_t first;
-        std::uint64_t second;
-        ~ResetHooks() {
-            AgcDriver::FrameRecorder::SetAliasReadableForTest({});
-            AgcDriver::GuestMemory::SetFlushHook(nullptr);
-            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(first, DirectViews::Bytes);
+    const auto [first, second] = [&] {
+        DirectViews views;
+        views.Map();
+        const auto first = std::min(address(views.first), address(views.second));
+        const auto second = std::max(address(views.first), address(views.second));
+        *reinterpret_cast<std::byte*>(first) = std::byte{0x42};
+        check(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { AgcDriver::GuestMemory::FlushGpuWrites(begin, end - begin); }), "the write watch has no read trap resolver");
+        bool peerReadable = !both;
+        struct ResetHooks {
+            std::uint64_t first;
+            std::uint64_t second;
+            ~ResetHooks() {
+                AgcDriver::FrameRecorder::SetAliasReadableForTest({});
+                AgcDriver::GuestMemory::SetFlushHook(nullptr);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(first, DirectViews::Bytes);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
+            }
+        } reset{first, second};
+        AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t, std::size_t) {});
+        GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(first, DirectViews::Bytes);
+        if (both) GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(second, DirectViews::Bytes);
+        AgcDriver::FrameRecorder::SetAliasReadableForTest([&](std::uint64_t address, std::uint64_t) {
+            return address >= second && address < second + DirectViews::Bytes && peerReadable;
+        });
+        auto* const recorder = AgcDriver::FrameRecorder::Active();
+        check(recorder != nullptr, "frame recorder is disabled");
+        recorder->FrameBoundary();
+        if (both) {
             GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
+            peerReadable = true;
+            *reinterpret_cast<std::byte*>(second) = std::byte{0x65};
         }
-    } reset{first, second};
-    AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t, std::size_t) {});
-    GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(first, DirectViews::Bytes);
-    if (both) GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(second, DirectViews::Bytes);
-    AgcDriver::FrameRecorder::SetAliasReadableForTest([&](std::uint64_t address, std::uint64_t) {
-        return address >= second && address < second + DirectViews::Bytes && peerReadable;
-    });
-    auto* const recorder = AgcDriver::FrameRecorder::Active();
-    check(recorder != nullptr, "frame recorder is disabled");
-    recorder->FrameBoundary();
-    if (both) {
-        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
-        peerReadable = true;
-        *reinterpret_cast<std::byte*>(second) = std::byte{0x65};
-    }
-    recorder->FrameBoundary();
+        recorder->FrameBoundary();
+        return std::pair{first, second};
+    }();
     const FrameCaptureReader reader(directory);
     for (const auto view : {first, second}) {
         const auto snapshot = [&](std::uint64_t address) -> std::optional<std::byte> {
@@ -3208,7 +3211,12 @@ bool testReadTrappedAlias(const std::filesystem::path& directory, bool both) {
     const auto unread = unreadContents(reader, {});
     check(unread.unread == (both ? DirectViews::Bytes : 0), "the capture did not mark the shared view's unread state");
     if (both) {
-        const auto plan = planReset(reader, {});
+        const auto skipped = restoreMemory(reader);
+        for (const auto view : {first, second}) {
+            check(*reinterpret_cast<const std::byte*>(view) == std::byte{0x65},
+                "initial replay did not restore the first later bytes through both alias views");
+        }
+        const auto plan = planReset(reader, skipped);
         Staged staged;
         std::vector<std::byte> desired;
         for (const auto view : {first, second}) {

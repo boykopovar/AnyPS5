@@ -250,7 +250,7 @@ bool recordedGpuWrites(const std::string& header) {
 void validateRangeOverlaps(const FrameCaptureReader& reader) {
     std::vector<const FrameMemoryChunk*> ranges;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range) ranges.push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Range && !chunk.IsAliasUnread()) ranges.push_back(&chunk);
     }
     std::sort(ranges.begin(), ranges.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
     for (std::size_t index = 1; index < ranges.size(); ++index) {
