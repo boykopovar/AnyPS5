@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -23,6 +25,8 @@ constexpr std::uint32_t Inputs = 4;
 constexpr std::uint32_t Results = 32;
 constexpr std::uint32_t Operations = 15;
 constexpr std::uint32_t SharedBytes = 65536u;
+constexpr std::uint32_t SliceBytes = 0x800u;
+constexpr std::uint32_t SlotBytes = 0x80u;
 constexpr std::uint32_t AddressOffsetMode = 0x8000u;
 constexpr std::uint32_t FirstSeedRegister = 42u;
 constexpr std::uint32_t FirstResultRegister = 10u;
@@ -74,8 +78,8 @@ constexpr std::array<std::uint32_t, CodeWords> BuildCode(std::uint32_t offset) {
 
 alignas(256) constexpr auto NearSourceCode = BuildCode(2u);
 alignas(256) constexpr auto FarSourceCode = BuildCode(10u);
-alignas(256) constexpr auto SourceInsideTargetCode = BuildCode(1u);
-alignas(256) constexpr auto SourceBetweenSeedsCode = BuildCode(3u);
+alignas(256) constexpr auto HalfSourceCode = BuildCode(1u);
+alignas(256) constexpr auto BackwardSourceCode = BuildCode(0x7fffu);
 alignas(256) constexpr auto AddressOffsetCode = BuildCode(AddressOffsetMode);
 alignas(256) constexpr auto AddressOffsetIgnoredBitsCode = BuildCode(0xffffu);
 
@@ -91,12 +95,13 @@ std::uint64_t SeedValue(std::uint32_t lane, std::uint32_t index) {
     return (static_cast<std::uint64_t>(Seeds[index].high) << 32u) | (Input[lane * Inputs + 3u] + index + 1u);
 }
 
-std::uint64_t SourceValue(std::uint32_t lane, std::uint32_t distance) {
-    if (distance == 0u) return Join(&Input[lane * Inputs]);
+std::uint64_t SourceValue(std::uint32_t lane, std::uint32_t slot, std::uint32_t source) {
+    if (source >= SharedBytes) return 0u;
+    if (source == slot) return Join(&Input[lane * Inputs]);
     for (std::uint32_t index = 0; index < Seeds.size(); ++index) {
-        if (Seeds[index].distance == distance) return SeedValue(lane, index);
+        if (source == slot + Seeds[index].distance) return SeedValue(lane, index);
     }
-    return 0u;
+    throw std::runtime_error("lds src2 64: a case reads LDS the test never wrote, at " + Hex(source));
 }
 
 void Fill(std::span<const std::uint32_t> addressBits) {
@@ -143,14 +148,22 @@ std::array<std::uint64_t, Operations> ExpectedResults(std::uint64_t a, std::uint
     };
 }
 
-template<typename Skips, typename Distance>
-void Check(const std::string& pass, Skips skips, Distance distance) {
+void Check(const std::string& pass, std::uint32_t offset) {
+    const bool fromAddress = (offset & 0x8000u) != 0u;
     for (std::uint32_t lane = 0; lane < Threads; ++lane) {
         const std::uint32_t bits = Input[lane * Inputs + 2u];
         const std::uint64_t a = Join(&Input[lane * Inputs]);
-        const auto expected = ExpectedResults(a, SourceValue(lane, distance(bits)));
         for (std::uint32_t op = 0; op < Operations; ++op) {
-            const std::uint64_t want = skips(bits) ? a : expected[op];
+            const std::uint32_t slot = lane * SliceBytes + op * SlotBytes;
+            const std::uint32_t address = slot + bits;
+            const std::uint32_t base = fromAddress ? (address & 0x1ffffu) : address;
+            const std::uint32_t delta = fromAddress ? static_cast<std::uint32_t>(static_cast<std::int32_t>(address) >> 17) * 4u : static_cast<std::uint32_t>(static_cast<std::int32_t>(offset << 17u) >> 15);
+            const std::uint32_t target = base & ~7u;
+            std::uint64_t want = a;
+            if (target < SharedBytes) {
+                Require(target == slot, "lds src2 64 " + pass + ": address bits " + Hex(bits) + " leave the slot");
+                want = ExpectedResults(a, SourceValue(lane, slot, (base + delta) & ~7u))[op];
+            }
             const std::uint64_t actual = Join(&Output[lane * Results + op * 2u]);
             Require(actual == want, "lds src2 64 " + pass + ": lane " + std::to_string(lane) + " address bits " + Hex(bits) + " " + Names[op] + " is " + Hex64(actual) + ", expected " + Hex64(want));
         }
@@ -158,36 +171,37 @@ void Check(const std::string& pass, Skips skips, Distance distance) {
 }
 
 void CheckPlainOffset(AgcDriver::VulkanDevice& device) {
-    constexpr std::uint32_t ReadsZero = 0xffffffffu;
     struct Pass {
         const char* name;
         std::span<const std::uint32_t> code;
-        std::uint32_t distance;
+        std::uint32_t offset;
+        std::span<const std::uint32_t> addressBits;
     };
+    constexpr std::array<std::uint32_t, 6> anyBits{0u, 4u, 1u, 7u, 3u, 5u};
+    constexpr std::array<std::uint32_t, 4> highBits{4u, 7u, 5u, 6u};
     const std::array<Pass, 4> passes{{
-        {"B = A + 8", NearSourceCode, 0x08u},
-        {"B = A + 40", FarSourceCode, 0x28u},
-        {"B = A + 4", SourceInsideTargetCode, ReadsZero},
-        {"B = A + 12", SourceBetweenSeedsCode, ReadsZero},
+        {"B = A + 8", NearSourceCode, 2u, anyBits},
+        {"B = A + 40", FarSourceCode, 10u, anyBits},
+        {"B = A + 4", HalfSourceCode, 1u, anyBits},
+        {"B = A - 4", BackwardSourceCode, 0x7fffu, highBits},
     }};
-    constexpr std::array<std::uint32_t, 5> addressBits{0u, 4u, 0u, 1u, 7u};
     for (const auto& pass : passes) {
-        Fill(addressBits);
+        Fill(pass.addressBits);
         Run(device, pass.code);
-        Check(pass.name, [](std::uint32_t bits) { return (bits & 7u) != 0u; }, [&](std::uint32_t) { return pass.distance; });
+        Check(pass.name, pass.offset);
     }
 }
 
 void CheckAddressOffset(AgcDriver::VulkanDevice& device) {
-    constexpr std::array<std::uint32_t, 21> addressBits{
-        0x00000000u, 0x00010000u, 0x00020000u, 0x00030000u, 0x00040000u, 0x00080000u, 0x000c0000u,
-        0x00100000u, 0x00180000u, 0x00200000u, 0x00380000u, 0x00050000u, 0x00110000u, 0x00120000u,
-        0x80000000u, 0xfff00000u, 0x00100004u, 0x00000004u, 0x00100001u, 0x00300000u, 0x00040006u,
+    constexpr std::array<std::uint32_t, 18> addressBits{
+        0x00000000u, 0x00000004u, 0x00000007u, 0x00010000u, 0x00010004u, 0x00030000u,
+        0x00020000u, 0x00020004u, 0x00040000u, 0x00040006u, 0x00140000u, 0x00240003u,
+        0x00340007u, 0xfffe0004u, 0xfffe0007u, 0x80000000u, 0x80040000u, 0x7ffe0004u,
     };
-    for (const auto& [name, code] : {std::pair{"offset 0x8000", std::span<const std::uint32_t>(AddressOffsetCode)}, std::pair{"offset 0xffff", std::span<const std::uint32_t>(AddressOffsetIgnoredBitsCode)}}) {
+    for (const auto& [name, code, offset] : {std::tuple{"offset 0x8000", std::span<const std::uint32_t>(AddressOffsetCode), AddressOffsetMode}, std::tuple{"offset 0xffff", std::span<const std::uint32_t>(AddressOffsetIgnoredBitsCode), 0xffffu}}) {
         Fill(addressBits);
         Run(device, code);
-        Check(name, [](std::uint32_t bits) { return (bits & 0x30007u) != 0u; }, [](std::uint32_t bits) { return bits > 0xffffu ? (bits >> 20u) * 32u + 8u : 0u; });
+        Check(name, offset);
     }
 }
 

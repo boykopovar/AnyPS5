@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -284,42 +285,44 @@ void TestDsSrc2AddressOffsetDecodeAndTranslate() {
         program.SetEntryBlock(block);
         TranslationContext context(program, block, 256);
         context.TranslateInstruction(inst);
-        bool foundMaskLow = false;
-        bool foundValidMask = false;
-        bool foundHighMask = false;
-        bool foundCmp = false;
-        bool foundSelect = false;
+        const std::uint32_t alignment = ~(dwords * 4u - 1u);
+        const auto immediate = [](const IrValue* value, std::uint32_t argument) {
+            const IrValue* resolved = value->Argument(argument)->Resolve();
+            return resolved->HasImmediate() ? std::optional<std::uint32_t>(resolved->ImmediateU32()) : std::nullopt;
+        };
+        const auto alignedSum = [&](const IrValue* value, bool sum) {
+            if (value->Opcode() != IrOpcode::BitwiseAnd32 || immediate(value, 1u) != alignment) return false;
+            return (value->Argument(0u)->Resolve()->Opcode() == IrOpcode::IAdd32) == sum;
+        };
+        bool foundBase = false;
+        bool foundShift = false;
         bool foundLoad = false;
         bool foundTarget = false;
         for (const auto* val : block.Instructions()) {
-            if (val->Opcode() == IrOpcode::BitwiseAnd32 && val->Argument(1u)->Resolve()->HasImmediate()) {
-                const auto imm = val->Argument(1u)->Resolve()->ImmediateU32();
-                if (imm == 0xffffu) foundMaskLow = true;
-                if (imm == ((addressMode ? 0x30000u : 0u) | (dwords * 4u - 1u))) foundValidMask = true;
-                if (imm == 0xfff00000u) foundHighMask = true;
-            }
-            if (val->Opcode() == IrOpcode::UGreaterThan32) foundCmp = true;
-            if (val->Opcode() == IrOpcode::SelectU32) foundSelect = true;
+            if (val->Opcode() == IrOpcode::BitwiseAnd32 && immediate(val, 1u) == 0x1ffffu) foundBase = true;
+            if (val->Opcode() == IrOpcode::ShiftRightArithmetic32 && immediate(val, 1u) == 17u) foundShift = true;
             if (val->Opcode() == (dwords == 2u ? IrOpcode::LoadSharedU32x2 : IrOpcode::LoadSharedU32)) {
                 foundLoad = true;
+                const IrValue* sourceAddress = val->Argument(0u)->Resolve();
+                EXPECT_EQ(alignedSum(sourceAddress, true), true);
+                if (!addressMode) EXPECT_EQ(immediate(sourceAddress->Argument(0u)->Resolve(), 1u), std::optional<std::uint32_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(offset << 17u) >> 15)));
                 const auto& mem = program.Resources().memoryInfo.at(val->Flags<MemoryFlags>().index);
-                EXPECT_EQ(mem.offset, addressMode ? 0u : (offset & 0x7fffu) * 4u);
+                EXPECT_EQ(mem.offset, 0u);
                 EXPECT_EQ(mem.secondaryOffset, 0u);
             }
             if (val->Opcode() == expectedOp) {
                 foundTarget = true;
+                EXPECT_EQ(alignedSum(val->Argument(0u)->Resolve(), false), true);
+                EXPECT_EQ(val->Argument(val->ArgumentCount() - 1u)->Resolve()->Opcode(), IrOpcode::GetExec);
                 const auto& mem = program.Resources().memoryInfo.at(val->Flags<MemoryFlags>().index);
                 EXPECT_EQ(mem.offset, 0u);
                 EXPECT_EQ(mem.secondaryOffset, 0u);
             }
         }
-        EXPECT_EQ(foundValidMask, true);
         EXPECT_EQ(foundLoad, true);
         EXPECT_EQ(foundTarget, true);
-        EXPECT_EQ(foundMaskLow, addressMode);
-        EXPECT_EQ(foundHighMask, addressMode);
-        EXPECT_EQ(foundCmp, addressMode);
-        EXPECT_EQ(foundSelect, addressMode);
+        EXPECT_EQ(foundBase, addressMode);
+        EXPECT_EQ(foundShift, addressMode);
     };
     checkTranslate(0x80u, 0x8000u, IrOpcode::SharedAtomicIAdd32, true);
     checkTranslate(0x8du, 0xffffu, IrOpcode::WriteSharedU32, true);
@@ -666,18 +669,21 @@ void TestGfx1013OnlyFormsTranslate() {
         program.SetEntryBlock(block);
         TranslationContext context(program, block, 256);
         context.TranslateInstruction(odd);
+        const IrValue* load = nullptr;
         const IrValue* atomic = nullptr;
-        bool readsShared = false;
         for (const auto* value : block.Instructions()) {
-            if (value->Opcode() == IrOpcode::LoadSharedU32x2) readsShared = true;
+            if (value->Opcode() == IrOpcode::LoadSharedU32x2) load = value;
             if (value->Opcode() == IrOpcode::SharedAtomicIAdd64) atomic = value;
         }
-        EXPECT_EQ(readsShared, false);
+        EXPECT_EQ(load != nullptr, true);
         EXPECT_EQ(atomic != nullptr, true);
-        const IrValue* source = atomic->Argument(1)->Resolve();
-        EXPECT_EQ(source->Opcode(), IrOpcode::CompositeConstructU64);
-        EXPECT_EQ(source->Argument(0)->Resolve()->ImmediateU32(), 0u);
-        EXPECT_EQ(source->Argument(1)->Resolve()->ImmediateU32(), 0u);
+        for (const IrValue* address : {load->Argument(0)->Resolve(), atomic->Argument(0)->Resolve()}) {
+            EXPECT_EQ(address->Opcode(), IrOpcode::BitwiseAnd32);
+            EXPECT_EQ(address->Argument(1)->Resolve()->ImmediateU32(), 0xfffffff8u);
+        }
+        const IrValue* sum = load->Argument(0)->Resolve()->Argument(0)->Resolve();
+        EXPECT_EQ(sum->Opcode(), IrOpcode::IAdd32);
+        EXPECT_EQ(sum->Argument(1)->Resolve()->ImmediateU32(), 4u);
     }
 }
 

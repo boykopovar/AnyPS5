@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -304,12 +305,12 @@ void CheckAddressOffsetAllOpsPass(AgcDriver::VulkanDevice& device, std::span<con
         "ds_write_src2_b32", "ds_min_src2_f32", "ds_max_src2_f32", "ds_add_src2_f32",
     };
     constexpr std::array<std::uint32_t, 16> highs{
-        0x0000u, 0x0001u, 0x0002u, 0x0003u, 0x0004u, 0x0008u, 0x000cu, 0x0010u,
-        0x0018u, 0x0020u, 0x0038u, 0x0005u, 0x0011u, 0x0012u, 0x8000u, 0xfff0u,
+        0x0000u, 0x0001u, 0x0004u, 0x0003u, 0x0014u, 0x0005u, 0x0024u, 0x0015u,
+        0x0034u, 0x0011u, 0x7ffeu, 0x8000u, 0x8008u, 0x7fffu, 0xffffu, 0x0035u,
     };
     constexpr std::array<std::uint32_t, 3> floatInits{0x3fc00000u, 0xc0200000u, 0x80000000u};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const std::uint32_t high = misalign ? ((tid % 4u) == 0u ? 0u : (tid % 4u) == 1u ? 4u : 0x10u) : highs[tid % highs.size()];
+        const std::uint32_t high = misalign ? ((tid % 4u) == 0u ? 0u : (tid % 4u) == 1u ? 4u : 0x14u) : highs[tid % highs.size()];
         const std::uint32_t lowMisalign = misalign ? ((tid % 3u) + 1u) : 0u;
         const std::uint32_t initA = (tid % 4u == 0u) ? (tid % 7u) : (10u + tid * 3u);
         const std::uint32_t seedB = 100u + tid * 7u;
@@ -322,38 +323,34 @@ void CheckAddressOffsetAllOpsPass(AgcDriver::VulkanDevice& device, std::span<con
     const auto result = Compile(device, code, std::nullopt, 65536u);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+    constexpr std::array<std::uint32_t, 4> seedFloats{0xc0200000u, 0x40a00000u, 0x41200000u, 0xc1200000u};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const std::uint32_t initA = Input[tid * Inputs];
         const std::uint32_t seedB = Input[tid * Inputs + 1];
         const std::uint32_t packed = Input[tid * Inputs + 2];
         const std::uint32_t floatA = Input[tid * Inputs + 3];
-        const std::uint32_t high = packed >> 16u;
-        const std::uint32_t lowMisalign = packed & 3u;
-        const bool skipped = lowMisalign != 0u || (high & 3u) != 0u;
-        std::uint32_t bVal = initA;
-        std::uint32_t floatB = floatA;
-        if (!skipped && high != 0u) {
-            const std::uint32_t delta = ((high >> 4u) << 5u) | 8u;
-            const std::uint32_t lastSlotB = tid * SliceBytes + (Operations - 1u) * SlotBytes + delta;
-            if (delta == 8u && lastSlotB < 65536u) {
-                bVal = seedB + 1u;
-                floatB = 0xc0200000u;
-            } else if (delta == 0x28u && lastSlotB < 65536u) {
-                bVal = seedB + 2u;
-                floatB = 0x40a00000u;
-            } else if (delta == 0x48u && lastSlotB < 65536u) {
-                bVal = seedB + 3u;
-                floatB = 0x41200000u;
-            } else if (delta == 0x68u && lastSlotB < 65536u) {
-                bVal = seedB + 4u;
-                floatB = 0xc1200000u;
-            } else {
-                bVal = 0u;
-                floatB = 0u;
-            }
-        }
         for (std::uint32_t op = 0; op < Operations; ++op) {
-            const std::uint32_t want = skipped ? (op >= 13u ? floatA : initA) : ExpectedOpResult(op, initA, bVal, floatA, floatB);
+            const std::uint32_t slot = tid * SliceBytes + op * SlotBytes;
+            const std::uint32_t address = slot + packed;
+            const std::uint32_t base = address & 0x1ffffu;
+            const std::uint32_t target = base & ~3u;
+            const std::uint32_t source = (base + static_cast<std::uint32_t>(static_cast<std::int32_t>(address) >> 17) * 4u) & ~3u;
+            std::uint32_t want = op >= 13u ? floatA : initA;
+            if (target < 65536u) {
+                Require(target == slot, "lds src2 address offset " + label + ": lane " + std::to_string(tid) + " leaves its slot");
+                std::uint32_t bVal = 0u;
+                std::uint32_t floatB = 0u;
+                if (source == slot) {
+                    bVal = initA;
+                    floatB = floatA;
+                } else if (source < 65536u) {
+                    const std::uint32_t seed = (source - slot - 8u) / 0x20u;
+                    Require(source > slot && (source - slot - 8u) % 0x20u == 0u && seed < seedFloats.size(), "lds src2 address offset " + label + ": lane " + std::to_string(tid) + " reads LDS the test never wrote");
+                    bVal = seedB + seed + 1u;
+                    floatB = seedFloats[seed];
+                }
+                want = ExpectedOpResult(op, initA, bVal, floatA, floatB);
+            }
             const std::uint32_t actual = Output[tid * Results + op];
             Require(actual == want, "lds src2 address offset " + label + ": lane " + std::to_string(tid) + " " + names[op] + " is " + Hex(actual) + ", expected " + Hex(want));
         }
@@ -372,22 +369,22 @@ void CheckAddressOffsetEdges(AgcDriver::VulkanDevice& device) {
         const char* name;
     };
     constexpr std::array<EdgeCase, 16> cases{{
-        {0x00000000u, 0x3fc00000u, 0x0000u, 0x3fc00000u, 65536u, false, false, "zero high A=0"},
-        {0x20008000u, 0xbfc00000u, 0xc008u, 0x40200000u, 65536u, false, false, "bit29 B=0xc008"},
-        {0x40001000u, 0xbfc00000u, 0x9008u, 0x40200000u, 65536u, false, false, "bit30 B=0x9008"},
-        {0x7ff00010u, 0xbfc00000u, 0xfff8u, 0x40200000u, 65536u, false, false, "top 0xfff8"},
-        {0x7ff40010u, 0xbfc00000u, 0xfff8u, 0x40200000u, 65536u, false, false, "bit18 ignored at top"},
-        {0x0004fff4u, 0x3fc00000u, 0xfffcu, 0x40200000u, 65536u, false, false, "last dword B=0xfffc"},
-        {0x0004fff8u, 0x3fc00000u, 0xfffcu, 0x40200000u, 65536u, false, true, "B=0x10000 oob"},
-        {0x0010ffd8u, 0xbfc00000u, 0xfffcu, 0x40200000u, 65536u, false, true, "B=0x10000 +0x28 oob"},
-        {0x7ff00018u, 0x3fc00000u, 0xfffcu, 0x40200000u, 65536u, false, true, "B=0x10000 bit20..30 oob"},
-        {0x00018000u, 0x3fc00000u, 0x8008u, 0x40200000u, 65536u, true, false, "skip bit16"},
-        {0x00028000u, 0x3fc00000u, 0x8008u, 0x40200000u, 65536u, true, false, "skip bit17"},
-        {0x00810000u, 0x3fc00000u, 0x0108u, 0x40200000u, 65536u, true, false, "skip bit23+bit16"},
-        {0x00820000u, 0x3fc00000u, 0x0108u, 0x40200000u, 65536u, true, false, "skip bit23+bit17"},
-        {0x00108002u, 0x3fc00000u, 0x8028u, 0x40200000u, 65536u, true, false, "skip misaligned A'"},
-        {0x07800ff8u, 0x3fc00000u, 0x1f00u, 0x40200000u, 4096u, false, true, "small LDS 4096 oob"},
-        {0x07800ff8u, 0x3fc00000u, 0x1f00u, 0x40200000u, 8192u, false, false, "LDS 8192 in bounds"},
+        {0x00000000u, 0x3fc00000u, 0x0000u, 0x3fc00000u, 65536u, false, false, "zero B = A"},
+        {0x00048000u, 0xbfc00000u, 0x8008u, 0x40200000u, 65536u, false, false, "A[31:17] = 2 B = A + 8"},
+        {0x00028000u, 0x3fc00000u, 0x8004u, 0x40200000u, 65536u, false, false, "bit17 B = A + 4"},
+        {0x20008000u, 0xbfc00000u, 0xc000u, 0x40200000u, 65536u, false, false, "bit29 B = A + 0x4000"},
+        {0x40001000u, 0xbfc00000u, 0x9000u, 0x40200000u, 65536u, false, false, "bit30 B = A + 0x8000"},
+        {0xfffe8010u, 0x3fc00000u, 0x800cu, 0x40200000u, 65536u, false, false, "A[31:17] = -1 B = A - 4"},
+        {0x00820000u, 0x3fc00000u, 0x0104u, 0x40200000u, 65536u, false, false, "bit23+bit17 B = 0x104"},
+        {0x00048003u, 0xbfc00000u, 0x8008u, 0x40200000u, 65536u, false, false, "misaligned A rounds down"},
+        {0x7ffe0000u, 0xbfc00000u, 0xfffcu, 0x40200000u, 65536u, false, false, "last dword B = 0xfffc"},
+        {0x7ffe0004u, 0x3fc00000u, 0xfffcu, 0x40200000u, 65536u, false, true, "B = 0x10000 oob"},
+        {0x80008000u, 0x3fc00000u, 0x4000u, 0x40200000u, 65536u, false, true, "A[31:17] = -0x4000 oob"},
+        {0x00018000u, 0x3fc00000u, 0x8008u, 0x40200000u, 65536u, true, false, "bit16 A past LDS"},
+        {0x00038000u, 0x3fc00000u, 0x8008u, 0x40200000u, 65536u, true, false, "bit16+bit17 A past LDS"},
+        {0x00810000u, 0x3fc00000u, 0x0108u, 0x40200000u, 65536u, true, false, "bit23+bit16 A past LDS"},
+        {0x07800ff8u, 0x3fc00000u, 0x1ef8u, 0x40200000u, 4096u, false, true, "small LDS 4096 oob"},
+        {0x07800ff8u, 0x3fc00000u, 0x1ef8u, 0x40200000u, 8192u, false, false, "LDS 8192 in bounds"},
     }};
     const auto compiled64 = Compile(device, AddressEdgeCode, std::nullopt, 65536u);
     const auto compiled4 = Compile(device, AddressEdgeCode, std::nullopt, 4096u);
@@ -424,7 +421,7 @@ void CheckPlainMisalignedAndBounds(AgcDriver::VulkanDevice& device) {
     struct PlainCase {
         std::uint32_t address;
         std::uint32_t sharedBytes;
-        bool skipped;
+        bool misaligned;
         const char* name;
     };
     constexpr std::array<PlainCase, 5> cases{{
@@ -445,9 +442,12 @@ void CheckPlainMisalignedAndBounds(AgcDriver::VulkanDevice& device) {
         Output.fill(0xdeadbeefu);
         device.Dispatch(entry.sharedBytes == 4096u ? compiled4 : compiled10, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(PlainMisalignedCode.data()));
         device.WaitIdle();
-        if (entry.skipped) {
-            for (std::uint32_t idx = 0; idx < 6u; ++idx) {
-                Require(Output[idx] == Input[1], std::string("lds src2 plain ") + entry.name + " col " + std::to_string(idx) + " modified " + Hex(Output[idx]));
+        if (entry.misaligned) {
+            const std::uint32_t a = Input[1];
+            const std::uint32_t b = Input[2];
+            const std::array<std::uint32_t, 5> expected{a + b, b, ExpectedFloatMinMax(a, b, false, true), ExpectedFloatMinMax(a, b, true, true), ExpectedFloatAdd(a, b, true, true)};
+            for (std::uint32_t idx = 0; idx < expected.size(); ++idx) {
+                Require(Output[idx] == expected[idx], std::string("lds src2 plain ") + entry.name + " col " + std::to_string(idx) + " is " + Hex(Output[idx]) + ", expected " + Hex(expected[idx]));
             }
         } else if (entry.address == 0u) {
             Require(Output[1] == Input[2], std::string("lds src2 plain ") + entry.name + " write offset+4 is " + Hex(Output[1]));
