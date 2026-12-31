@@ -209,6 +209,23 @@ class LabelTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
 
+    def test_closer_recognizes_required_console_checks(self):
+        cases = {
+            "Closes when: compared on a PS5.": "console",
+            "Closes when: verified on a PS5.": "console",
+            "Closes when: compared with a retail PS5.": "console",
+            "Closes when: the layout is checked against a PS5.": "console",
+            "Closes when: the exports are compared with the console.": "console",
+            "verified on a PS5. Closes when: the host path is tested.": "code",
+            "compared with a retail PS5.": "code",
+            "Closes when: checked on Linux against the saved console output.": "code",
+            "Closes when: the signature is unknown and the layout is checked on a PS5.": "firmware",
+            "Closes when: tested on other GPUs and verified on a console.": "gpu",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(debt_report.closer(text), expected)
+
     def test_closer_reads_past_periods_inside_a_sentence(self):
         cases = {
             "measured with the [hardware oracle](../HW_ORACLE.md) on RDNA2, not on the console's gfx1013": "console",

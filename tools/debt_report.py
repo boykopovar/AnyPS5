@@ -48,6 +48,7 @@ OPEN_QUESTION = re.compile(r"\b(?:(?:is|are|was|were|stays?|remains?)(?: \w+)? (
                            r"|(?:is|are|was|were|has|have) not(?: been)? (?:known|verified|checked|tested|measured|swept|covered|compared|established)"
                            r"|(?:is|are) not(?=[.;,])|(?:an unknown|unverified) (?:layout|signature|meaning)|argument unknown|may differ)\b", re.I)
 _CHECKED = r"(?:compared|run|checked|verified|confirmed|validated|tested|exercised|known|established)"
+CHECKED_ON_CONSOLE = re.compile(rf"\b{_CHECKED}\s+(?:on|against|with)\s+(?:(?:a|the)\s+)?(?:retail\s+)?{ON_CONSOLE}", re.I)
 NOT_CHECKED = (rf"(?:not|never|nor)(?: (?:yet|been|independently|separately|directly))* {_CHECKED}\b{CLAUSE}{ON_CONSOLE}"
                rf"|(?:unchecked|unverified|untested|unconfirmed) (?:on|against|with) (?:a |the |any )?{ON_CONSOLE}"
                rf"|(?:PS5|console)\b{CLAUSE}\b(?:is|are|remains?|has|have)(?: \w+)? (?:unverified|unchecked|unknown|unconfirmed|untested|not (?:been )?{_CHECKED})\b"
@@ -192,8 +193,13 @@ def closer(text):
     for label, pattern in CLOSERS:
         parts = HOST_CONTRAST.split(scope) if label == "console" else (scope,)
         for part in parts:
-            if pattern.search(part) or label == "console" and MEASURED_ON_CONSOLE.search(part) and (has_closes or OPEN_QUESTION.search(part)):
+            if pattern.search(part):
                 return label
+            if label == "console":
+                if has_closes and CHECKED_ON_CONSOLE.search(part):
+                    return label
+                if MEASURED_ON_CONSOLE.search(part) and (has_closes or OPEN_QUESTION.search(part)):
+                    return label
     if has_closes:
         return "title" if TITLE_CLOSE.search(scope) else "code"
     return "title" if (not scope.isascii() or "title" in scope.lower()) and TITLE_GAP.search(scope) else "code"
