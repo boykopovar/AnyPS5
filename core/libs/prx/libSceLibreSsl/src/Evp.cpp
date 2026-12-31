@@ -406,9 +406,9 @@ int DigestInit(EvpMdContext& context, const EvpMd* type, void* engine, const cha
     return InvokeOnGuestContext(context, guestContext, function, [&](EvpMdContext* target) { return context.digest->init(target); });
 }
 
-int DigestUpdate(EvpMdContext& context, const void* data, std::size_t length, const char* function, EvpMdContext* guestContext = nullptr) {
+int DigestUpdate(EvpMdContext& context, const void* data, std::size_t length, const char* function) {
     if (!context.update) throw std::invalid_argument(std::string(function) + ": context without an update function");
-    return InvokeOnGuestContext(context, guestContext, function, [&](EvpMdContext* target) { return context.update(target, data, length); });
+    return context.update(&context, data, length);
 }
 
 int DigestFinal(EvpMdContext& context, unsigned char* digest, std::uint32_t* size, const char* function, bool* cleanupAttempted = nullptr, EvpMdContext* guestContext = nullptr) {
@@ -663,9 +663,11 @@ int APS5_VABI EVP_DigestInit_ex_nid_postfix(EvpMdContext* context, const EvpMd* 
 }
 
 int APS5_VABI EVP_DigestUpdate_nid_postfix(EvpMdContext* context, const void* data, std::size_t length) {
-    return WithGuestContext(context, __func__, [&](EvpMdContext& local, const char* function) {
-        return DigestUpdate(local, data, length, function, context);
-    });
+    if (!context) GuestFault_nid_no_patch(__func__);
+    EvpMdContext local {};
+    CopyGuestInFaulting(context, local, __func__);
+    if (!local.update) throw std::invalid_argument(std::string(__func__) + ": context without an update function");
+    return local.update(context, data, length);
 }
 
 int APS5_VABI EVP_DigestFinal_ex_nid_postfix(EvpMdContext* context, unsigned char* digest, std::uint32_t* size) {
