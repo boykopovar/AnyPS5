@@ -60,7 +60,7 @@ std::optional<std::size_t> RequestBodyReader::readPart(const RequestBody::Part& 
         return count;
     }
     if (!file) file.emplace(_ZN3WTF6String8fromUTF8EPKhm(reinterpret_cast<const unsigned char*>(part.filePath->data()), part.filePath->size()));
-    const auto count = file->IsOpen() ? file->Read(buffer, size) : std::nullopt;
+    const auto count = file->IsOpen() && !file->IsDevice() ? file->Read(buffer, size) : std::nullopt;
     if (!count || *count == 0) {
         file.reset();
         ++position;

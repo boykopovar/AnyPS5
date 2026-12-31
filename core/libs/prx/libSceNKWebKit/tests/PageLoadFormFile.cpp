@@ -3,6 +3,10 @@
 #include <filesystem>
 #include <limits>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace {
 
 using namespace PageLoadServer;
@@ -111,7 +115,13 @@ void TestFilesOutsideTheGuestFolders() {
 }
 
 void TestDevicesInForms() {
-    for (const std::string path : {"/dev/urandom", "/page/../dev/null"}) {
+    std::vector<std::string> paths{"/dev/urandom", "/page/../dev/null"};
+#ifndef _WIN32
+    const Folder folder;
+    Require(::mkfifo((folder.root / "pipe").c_str(), 0600) == 0);
+    paths.emplace_back("/page/pipe");
+#endif
+    for (const auto& path : paths) {
         FormScene scene("a.html", PostWith({DataOf("x"), FileAt(path)}));
         WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
         RequirePart(Stopped([] { RunUntilIdle(); }), "a form with the device " + path);

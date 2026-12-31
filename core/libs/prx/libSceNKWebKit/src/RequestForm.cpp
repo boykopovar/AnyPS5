@@ -95,6 +95,7 @@
 #include "prx/libSceNKWebKit/src/FormData.hpp"
 #include "prx/libSceNKWebKit/src/GuestFile.hpp"
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
+#include "prx/libSceNKWebKit/src/LocalFile.hpp"
 #include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
@@ -167,8 +168,9 @@ WtfAbi::String FileToSend(const SessionText& path) {
     const auto text = StringOf(CharactersOf(path));
     const auto name = text.impl ? Text(WtfAbi::ViewOf(text.impl)) : std::string();
     const std::string guestPath = name.c_str();
-    if (IsGuestDevice(guestPath)) NotImplemented_nid_no_patch(("NKWebKit page load: a form with the device " + guestPath).c_str());
-    return StaysInGuestFolder(guestPath) ? text : WtfAbi::String();
+    const bool isDevice = IsGuestDevice(guestPath), isInside = !isDevice && StaysInGuestFolder(guestPath);
+    if (isDevice || (isInside && IsDeviceFile(text))) NotImplemented_nid_no_patch(("NKWebKit page load: a form with the device " + guestPath).c_str());
+    return isInside ? text : WtfAbi::String();
 }
 
 SessionForm WithJoinedData(const SessionForm& saved) {

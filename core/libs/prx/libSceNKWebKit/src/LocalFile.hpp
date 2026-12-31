@@ -32,6 +32,7 @@ private:
     int handle;
 };
 
+bool IsDeviceFile(const WtfAbi::String& path);
 bool IsLocalFile(const WtfAbi::URL& url);
 std::optional<std::string> PathOfLocalFile(const WtfAbi::URL& url);
 std::string MimeTypeOfLocalFile(const WtfAbi::URL& url);
