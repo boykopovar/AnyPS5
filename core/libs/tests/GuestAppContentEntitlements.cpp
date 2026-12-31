@@ -530,6 +530,16 @@ int main(int argc, char** argv) {
     Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", reinterpret_cast<AppContentMountPoint*>(std::uintptr_t{0x10})) == ErrorParameter);
     Require(errno == EBUSY);
 
+    std::uint32_t playable = 9;
+    Require(sceAppContentGetPlayableStatus(0, &label1, &playable) == 0);
+    Require(playable == 1);
+    playable = 9;
+    Require(sceAppContentGetPlayableStatus(0, &unlisted, &playable) == ErrorNotFound);
+    Require(playable == 9);
+    errno = EBUSY;
+    Require(sceAppContentGetPlayableStatus(0, &label1, reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
     std::uint64_t progress[2]{};
     Require(sceAppContentGetAddcontDownloadProgress(0, &label1, progress) == 0);
     Require(progress[0] == 1 && progress[1] == 1);

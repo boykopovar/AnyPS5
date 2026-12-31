@@ -281,7 +281,13 @@ int APS5_VABI sceAppContentGetPlayableStatus(uint32_t serviceLabel, const NpUnif
     if (!playableStatus) return SCE_APP_CONTENT_ERROR_PARAMETER;
     const auto label = CopyEntitlementLabel(entitlementLabel);
     if (!label || !validEntitlementLabel(*label, 0x03500000)) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    std::lock_guard lock(addcontMutex);
+    if (!FindAddon(label->data)) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    const std::uint32_t playable = 1;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(playableStatus, &playable, sizeof(playable));
+    errno = savedErrno;
+    return copied ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 
 
