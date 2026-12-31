@@ -217,40 +217,34 @@ bool IsSecondUtf8Byte(std::uint8_t first, std::uint8_t second) {
     return second >= lowest && second <= highest;
 }
 
-std::u16string DecodeUtf8(std::span<const std::uint8_t> bytes) {
-    const bool isUnfinishedEndOneError = ProgramWebKitVersion() == WebKitVersion::V610;
-    std::u16string text;
-    text.reserve(bytes.size());
-    for (std::size_t index = 0; index < bytes.size();) {
-        const auto first = bytes[index];
-        if (first < 0x80) {
-            text.push_back(first);
-            ++index;
-            continue;
-        }
-        const auto length = Utf8SequenceLength(first);
-        if (isUnfinishedEndOneError && length > bytes.size() - index) {
-            text.push_back(kReplacement);
-            break;
-        }
-        std::uint32_t character = first & (0x7fu >> length);
-        std::size_t valid = 1;
-        for (; valid < length && index + valid < bytes.size(); ++valid) {
-            const auto next = bytes[index + valid];
-            if (valid == 1 ? !IsSecondUtf8Byte(first, next) : (next & 0xc0) != 0x80) break;
-            character = character << 6 | (next & 0x3f);
-        }
-        index += valid;
-        if (valid != length) {
-            text.push_back(kReplacement);
-        } else if (character < 0x10000) {
-            text.push_back(static_cast<char16_t>(character));
-        } else {
-            text.push_back(static_cast<char16_t>(0xd7c0 + (character >> 10)));
-            text.push_back(static_cast<char16_t>(0xdc00 | (character & 0x3ff)));
-        }
+struct Utf8Sequence {
+    std::uint32_t character = kReplacement;
+    std::size_t length = 1;
+    bool isValid = false;
+};
+
+Utf8Sequence FirstUtf8Sequence(std::span<const std::uint8_t> bytes) {
+    const auto first = bytes.front();
+    if (first < 0x80) return {first, 1, true};
+    const auto length = Utf8SequenceLength(first);
+    std::uint32_t character = first & (0x7fu >> length);
+    std::size_t valid = 1;
+    for (; valid < length && valid < bytes.size(); ++valid) {
+        const auto next = bytes[valid];
+        if (valid == 1 ? !IsSecondUtf8Byte(first, next) : (next & 0xc0) != 0x80) break;
+        character = character << 6 | (next & 0x3f);
     }
-    return text;
+    if (valid != length) return {kReplacement, valid};
+    return {character, length, true};
+}
+
+void AppendCharacter(std::u16string& text, std::uint32_t character) {
+    if (character < 0x10000) {
+        text.push_back(static_cast<char16_t>(character));
+        return;
+    }
+    text.push_back(static_cast<char16_t>(0xd7c0 + (character >> 10)));
+    text.push_back(static_cast<char16_t>(0xdc00 | (character & 0x3ff)));
 }
 
 std::optional<std::uint8_t> Windows1252ByteOf(std::uint32_t character) {
@@ -378,12 +372,6 @@ bool StartsWith(std::span<const std::uint8_t> bytes, std::string_view mark) {
     return bytes.size() >= mark.size() && std::equal(mark.begin(), mark.end(), bytes.begin(), [](char expected, std::uint8_t byte) { return static_cast<std::uint8_t>(expected) == byte; });
 }
 
-std::size_t UnfinishedLengthOfUtf8(std::span<const std::uint8_t> bytes) {
-    for (std::size_t length = std::min<std::size_t>(3, bytes.size()); length; --length)
-        if (Utf8SequenceLength(bytes[bytes.size() - length]) > length) return length;
-    return 0;
-}
-
 std::size_t UnfinishedLengthOfUtf16(std::span<const std::uint8_t> bytes, bool bigEndian) {
     const std::size_t odd = bytes.size() % 2;
     if (ProgramWebKitVersion() == WebKitVersion::V610 || bytes.size() < 2) return odd;
@@ -393,7 +381,6 @@ std::size_t UnfinishedLengthOfUtf16(std::span<const std::uint8_t> bytes, bool bi
 
 std::size_t UnfinishedLength(std::span<const std::uint8_t> bytes, Encoding encoding) {
     switch (encoding) {
-    case Encoding::Utf8: return UnfinishedLengthOfUtf8(bytes);
     case Encoding::Utf16LittleEndian: return UnfinishedLengthOfUtf16(bytes, false);
     case Encoding::Utf16BigEndian: return UnfinishedLengthOfUtf16(bytes, true);
     default: return 0;
@@ -411,10 +398,47 @@ std::u16string EncodingInRule(std::span<const std::uint8_t> bytes) {
 
 }  // namespace
 
+std::u16string Utf8Reader::Read(std::span<const std::uint8_t> bytes, bool isComplete) {
+    const bool isUnfinishedOneError = ProgramWebKitVersion() == WebKitVersion::V610;
+    std::u16string text;
+    text.reserve(heldLength + bytes.size());
+    const auto hold = [&](std::size_t length) {
+        std::ranges::copy(bytes.first(length), held.begin() + heldLength);
+        heldLength += length;
+        bytes = bytes.subspan(length);
+    };
+    do {
+        while (heldLength) {
+            const auto needed = Utf8SequenceLength(held.front());
+            if (needed > heldLength) hold(std::min(needed - heldLength, bytes.size()));
+            const bool isShort = needed > heldLength;
+            const auto sequence = FirstUtf8Sequence(std::span(held).first(heldLength));
+            if (isShort && !isComplete && (isUnfinishedOneError || sequence.length == heldLength)) return text;
+            AppendCharacter(text, sequence.character);
+            heldLength -= isShort && isUnfinishedOneError ? heldLength : sequence.length;
+            if (!sequence.isValid || sequence.length == 1) std::shift_left(held.begin(), held.end(), sequence.length);
+        }
+        while (!bytes.empty()) {
+            const auto end = std::ranges::find_if(bytes, [](std::uint8_t byte) { return byte >= 0x80; });
+            text.append(bytes.begin(), end);
+            bytes = {end, bytes.end()};
+            if (bytes.empty()) break;
+            if (Utf8SequenceLength(bytes.front()) > bytes.size()) {
+                hold(bytes.size());
+                break;
+            }
+            const auto sequence = FirstUtf8Sequence(bytes);
+            AppendCharacter(text, sequence.character);
+            bytes = bytes.subspan(sequence.length);
+        }
+    } while (heldLength);
+    return text;
+}
+
 std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding) {
     switch (encoding) {
     case Encoding::Windows1252: return DecodeWindows1252(bytes);
-    case Encoding::Utf8: return DecodeUtf8(bytes);
+    case Encoding::Utf8: return Utf8Reader().Read(bytes, true);
     case Encoding::Utf16LittleEndian: return DecodeUtf16(bytes, false);
     case Encoding::Utf16BigEndian: return DecodeUtf16(bytes, true);
     case Encoding::Unknown: break;
@@ -494,6 +518,10 @@ std::u16string DocumentDecoder::Read(std::span<const std::uint8_t> bytes, bool i
     hasDecided = hasDecided || isComplete;
     if (!hasDecided || !encoding.isSupported) return {};
     auto unread = bytes.subspan(readLength);
+    if (encoding.decodedAs == Encoding::Utf8) {
+        readLength = bytes.size();
+        return utf8.Read(unread, isComplete);
+    }
     if (!isComplete) unread = unread.first(unread.size() - UnfinishedLength(unread, encoding.decodedAs));
     readLength += unread.size();
     return *Decode(unread, encoding.decodedAs);
@@ -505,6 +533,7 @@ void DocumentDecoder::useMark(std::span<const std::uint8_t> bytes) {
     const auto useMarked = [&](std::u16string name, Encoding known, std::size_t markLength) {
         encoding = {std::move(name), known};
         readLength = start + markLength;
+        utf8 = {};
         hasCheckedMark = true;
     };
     if (StartsWith(searched, "\xef\xbb\xbf")) useMarked(u"UTF-8", Encoding::Utf8, 3);

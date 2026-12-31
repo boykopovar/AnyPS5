@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,15 @@ struct DocumentEncoding {
     Encoding decodedAs = Encoding::Unknown;
     bool isDefault = false;
     bool isSupported = true;
+};
+
+class Utf8Reader {
+public:
+    std::u16string Read(std::span<const std::uint8_t> bytes, bool isComplete);
+
+private:
+    std::array<std::uint8_t, 4> held{};
+    std::size_t heldLength = 0;
 };
 
 class DocumentDecoder {
@@ -41,6 +51,7 @@ private:
     bool hasDecided = false;
     std::size_t seenLength = 0;
     std::size_t readLength = 0;
+    Utf8Reader utf8;
     std::unique_ptr<MetaSearch> metaSearch;
 };
 
