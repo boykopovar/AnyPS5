@@ -1,5 +1,8 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <bitset>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -206,6 +209,55 @@ void TestNameSet() {
     ExpectThrow<std::invalid_argument>([] { uprv_getCharNameCharacters_nid_postfix(nullptr); }, "uprv_getCharNameCharacters null");
 }
 
+template <typename TCall>
+void ExpectFault(TCall call, const char* what) {
+    errno = 71;
+    ExpectThrow<GuestFaultError>(call, what);
+    Expect(errno == 71, "a fault preserves errno");
+}
+
+void TestInaccessibleMemory() {
+    auto* const unmappedStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    auto* const unmappedText = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    char buffer[32];
+    std::int32_t error = Success;
+    Visit visit{{}, {}, 100};
+    ExpectFault([&] { u_charName_nid_postfix(u'A', UnicodeName, buffer, sizeof(buffer), unmappedStatus); }, "u_charName unmapped status");
+    ExpectFault([&] { u_charName_nid_postfix(u'A', UnicodeName, unmappedText, 32, &error); }, "u_charName unmapped buffer");
+    ExpectFault([&] { u_charFromName_nid_postfix(UnicodeName, "GRINNING FACE", unmappedStatus); }, "u_charFromName unmapped status");
+    ExpectFault([&] { u_charFromName_nid_postfix(UnicodeName, unmappedText, &error); }, "u_charFromName unmapped name");
+    ExpectFault([&] { u_enumCharNames_nid_postfix(0x40, 0x43, Collect, &visit, ExtendedName, unmappedStatus); }, "u_enumCharNames unmapped status");
+    ExpectFault([&] { uprv_getCharNameCharacters_nid_postfix(reinterpret_cast<const Icu::SetAdder*>(std::uintptr_t{0x10})); }, "uprv_getCharNameCharacters unmapped adder");
+    Expect(error == Success && visit.characters.empty(), "a fault leaves the status and visits nothing");
+    ExpectInt(u_charFromName_nid_postfix(-1, unmappedText, &error), 0xFFFF, "u_charFromName bad choice with an unmapped name");
+    ExpectInt(error, IllegalArgument, "u_charFromName bad choice with an unmapped name status");
+    ExpectInt(u_charFromName_nid_postfix(UnicodeName, unmappedText, &error), 0xFFFF, "u_charFromName failed input with an unmapped name");
+    ExpectInt(u_charName_nid_postfix(u'A', UnicodeName, unmappedText, 32, &error), 0, "u_charName failed input with an unmapped buffer");
+
+    GuardedBuffer pages;
+    char* const edge = pages.At<char>(23);
+    error = Success;
+    ExpectInt(u_charName_nid_postfix(u'A', UnicodeName, edge, 512, &error), 22, "u_charName before a guard page");
+    Expect(error == Success && std::strcmp(edge, "LATIN CAPITAL LETTER A") == 0, "u_charName contents before a guard page");
+    ExpectInt(u_charFromName_nid_postfix(UnicodeName, edge, &error), u'A', "u_charFromName before a guard page");
+    ExpectFault([&] { u_charName_nid_postfix(u'A', UnicodeName, edge + 1, 512, &error); }, "u_charName into a guard page");
+    edge[22] = 'A';
+    ExpectFault([&] { u_charFromName_nid_postfix(UnicodeName, edge, &error); }, "u_charFromName unterminated before a guard page");
+
+    GuardedBuffer longName;
+    char* const endless = longName.At<char>(120);
+    std::memset(endless, 'A', 120);
+    ExpectInt(u_charFromName_nid_postfix(UnicodeName, endless, &error), 0xFFFF, "u_charFromName reads at most 120 characters");
+    ExpectInt(error, IllegalCharFound, "u_charFromName too long status");
+
+    GuardedBuffer readOnly;
+    auto* const fixedStatus = readOnly.At<std::int32_t>(1);
+    *fixedStatus = Success;
+    readOnly.ReadOnly();
+    ExpectInt(u_charFromName_nid_postfix(UnicodeName, "GRINNING FACE", fixedStatus), 0x1F600, "an unchanged status is not written");
+    ExpectFault([&] { u_charFromName_nid_postfix(UnicodeName, "NO SUCH CHARACTER", fixedStatus); }, "a changed status in a read-only page");
+}
+
 }
 
 int main() {
@@ -213,5 +265,6 @@ int main() {
     TestFromName();
     TestEnumeration();
     TestNameSet();
+    TestInaccessibleMemory();
     std::puts("ICU character name tests passed");
 }
