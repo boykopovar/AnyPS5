@@ -1,6 +1,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <algorithm>
 #include <array>
@@ -17,8 +18,6 @@
 #define NOMINMAX
 #include <windows.h>
 #endif
-
-extern "C" std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes);
 
 namespace {
 
