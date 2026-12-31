@@ -385,6 +385,18 @@ std::uint32_t Ngs2CustomGainIndex(const Ngs2Voice& voice, std::uint32_t id) {
     return index;
 }
 
+std::uint32_t Ngs2CustomChannelMixerIndex(const Ngs2Voice& voice, std::uint32_t id) {
+    auto index = id & 0xffu;
+    if (PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+        index--;
+    }
+    if (index >= voice.customChannelMixer.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    return index;
+}
+
 static void RefreshHasSamples(Ngs2Voice& voice) {
     voice.hasSamples = std::any_of(voice.samples.begin(), voice.samples.end(), [](float sample) { return sample != 0.0f; });
     for (const auto& buffer : voice.customBuffers) {
@@ -845,15 +857,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER) {
-        auto index = param.id & 0xff;
-        if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
-            if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-            index--;
-        }
-        if (index >= voice.customChannelMixer.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER) {
-            throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-        }
-        auto& mixer = voice.customChannelMixer[index];
+        auto& mixer = voice.customChannelMixer[Ngs2CustomChannelMixerIndex(voice, param.id)];
         std::array<float, SCE_NGS2_CUSTOM_SUBMIXER_MAX_CHANNELS * SCE_NGS2_CUSTOM_SUBMIXER_MAX_CHANNELS> level{};
         const auto payload = param.size > sizeof(Ngs2VoiceParamHeader) ? static_cast<std::size_t>(param.size) - sizeof(Ngs2VoiceParamHeader) : std::size_t{0};
         std::memcpy(level.data(), reinterpret_cast<const std::uint8_t*>(&param) + sizeof(Ngs2VoiceParamHeader), std::min(payload, level.size() * sizeof(float)));
