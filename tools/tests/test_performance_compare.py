@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -180,6 +181,17 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(phases["falling"], {"baseline": 8.25, "candidate": 0, "change": -8.25, "change_pct": -100})
         self.assertEqual(phases["steady"]["change"], 0)
         self.assertNotIn("other", phases)
+
+    def test_rank_changes_compare_phase_totals_at_the_same_precision(self):
+        self.baseline.update(presents=1000, top_phases_ms_per_frame={"falling": 0.001},
+                             phase_totals_ms={"falling": 0.600, "rising": 0.400})
+        self.candidate.update(presents=500, top_phases_ms_per_frame={"rising": 0.000},
+                              phase_totals_ms={"falling": 0.100, "rising": 0.200})
+        phases = performance_compare.compare(self.baseline, self.candidate)["top_phases_ms_per_frame"]
+        self.assertEqual(phases["rising"], {"baseline": 0.0004, "candidate": 0.0004, "change": 0, "change_pct": 0})
+        self.assertEqual(phases["falling"]["baseline"], 0.0006)
+        self.assertEqual(phases["falling"]["candidate"], 0.0002)
+        self.assertAlmostEqual(phases["falling"]["change_pct"], -200 / 3)
 
     def test_exact_trace_selection_does_not_pick_the_last_session(self):
         self.write(self.before, self.baseline, self.candidate)
@@ -1033,6 +1045,22 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             prefixed_log = Path(directory) / "prefixed.log"
             prefixed_log.write_text("stderr: [FrameTiming] frame=1 flip_interval_ms=16.500\n", encoding="utf-8")
             self.assertEqual(performance_compare.load_frame_intervals(prefixed_log), [16.5])
+
+    def test_frame_timing_interval_tokens_must_be_complete_and_unique(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def load(text):
+                path = Path(directory) / "frame-timing.log"
+                path.write_text(text, encoding="utf-8")
+                return performance_compare.load_frame_intervals(path)
+
+            self.assertEqual(load("[FrameTiming] frame=1 output=1\n"
+                                  "[FrameTiming] frame=2 flip_interval_ms=16.5\n"), [16.5])
+            for token in ("120e", "120ms", "n/a", "0", "-4", "1e400"):
+                with self.subTest(token=token), self.assertRaisesRegex(ValueError, rf":2: invalid flip_interval_ms '{re.escape(token)}'"):
+                    load("[FrameTiming] frame=1 output=1\n"
+                         f"[FrameTiming] frame=2 flip_interval_ms={token} gpu_busy_ms=4.0\n")
+            with self.assertRaisesRegex(ValueError, ":1: more than one flip_interval_ms field"):
+                load("[FrameTiming] frame=1 flip_interval_ms=16.5 flip_interval_ms=16.5\n")
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

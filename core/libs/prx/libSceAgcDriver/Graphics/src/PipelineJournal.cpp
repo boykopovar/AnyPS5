@@ -834,24 +834,16 @@ public:
             inputWork = true;
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) {
-                ++failedInputJobs;
-                failedInputWithoutGeneration = true;
-                if (lastInputGeneration) {
-                    try {
-                        failedInputGenerations.insert(*lastInputGeneration);
-                    } catch (const std::bad_alloc&) {
-                    }
-                }
+                loseInput();
                 return false;
             }
-            auto use = inputUse.lock();
+            auto use = sharedUse();
             if (!use) {
-                use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
-                if (!use) return false;
-                inputUse = use;
+                loseInput();
+                return false;
             }
             Pending pending;
-            pending.inputUse = std::move(use);
+            pending.use = std::move(use);
             pending.input = std::move(work);
             pending.inputBytes = bytes;
             queue.push_back(std::move(pending));
@@ -880,16 +872,12 @@ public:
         if (pendingInputJobs == 0 && failedInputJobs == 0) idle.wait_until(lock, deadline, idleWriter);
         const auto inputJobs = pendingInputJobs + failedInputJobs;
         const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - pendingInputJobs;
-        auto use = inputUse.lock();
+        auto use = writerUse.lock();
         lock.unlock();
         if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
         if (inputJobs == 0) return;
         try {
             if (!use) use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
-            if (!use) {
-                std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; cannot claim the cache to save the shutdown marker\n", inputJobs);
-                return;
-            }
             std::packaged_task<std::size_t()> publish([this, inputs = PipelineInputsPath(), use = std::move(use)]() -> std::size_t {
                 std::size_t jobs = 0;
                 bool unresolvedGeneration = false;
@@ -958,7 +946,7 @@ private:
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
         std::function<void(const SetPipelineInputGeneration&)> input;
-        std::shared_ptr<PipelineJournalUse> inputUse;
+        std::shared_ptr<PipelineJournalUse> use;
         std::size_t inputBytes = 0;
     };
 
@@ -1130,9 +1118,29 @@ private:
         return indexLocked();
     }
 
+    std::shared_ptr<PipelineJournalUse> sharedUse() {
+        auto use = writerUse.lock();
+        if (!use) {
+            use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+            writerUse = use;
+        }
+        return use;
+    }
+
+    void loseInput() {
+        ++failedInputJobs;
+        failedInputWithoutGeneration = true;
+        if (!lastInputGeneration) return;
+        try {
+            failedInputGenerations.insert(*lastInputGeneration);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+
     void enqueue(Pending pending) {
         {
             std::lock_guard lock(mutex);
+            pending.use = sharedUse();
             queue.push_back(std::move(pending));
         }
         wake.notify_one();
@@ -1191,7 +1199,7 @@ private:
                 }
                 activeInputGeneration.reset();
                 pending.input = {};
-                pending.inputUse.reset();
+                pending.use.reset();
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1443,7 +1451,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
-    std::weak_ptr<PipelineJournalUse> inputUse;
+    std::weak_ptr<PipelineJournalUse> writerUse;
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;

@@ -283,10 +283,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
-    if (heap) {
-        auto drawnPixel = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
-        drawnPixel->bindlessHeap = true;
-        pixelResult = std::move(drawnPixel);
+    if (pixelResult->bindlessHeap != heap) {
+        auto adjusted = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        adjusted->bindlessHeap = heap;
+        pixelResult = std::move(adjusted);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
     if (copiedStage) {
@@ -1400,6 +1400,21 @@ void ComputeInputIdentityTests() {
     Require(full && refused, "a full input writer queue accepted another job");
     Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
     Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
+    const auto markedJobs = [&] {
+        std::ifstream saved(marker);
+        std::size_t jobs = 0;
+        Require(static_cast<bool>(saved >> jobs), "the shutdown marker names no job count");
+        return jobs;
+    };
+    const auto refusedJobs = markedJobs();
+    {
+        using Use = Inputs::PipelineJournalUse;
+        const auto warmer = Use::TryAcquire(journalPath.parent_path(), Use::Mode::Exclusive);
+        Require(warmer != nullptr, "the idle input writer retained its shared cache claim");
+        Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u), "an input write was accepted without the shared cache claim");
+        Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+        Require(!check().readable && markedJobs() == refusedJobs + 1u, "an input write refused for its cache claim was omitted from shutdown loss");
+    }
     Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
 
     std::promise<void> releaseMismatched;
@@ -1582,6 +1597,7 @@ int CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
         driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
+    AgcDriver::Graphics::FlushPipelineJournal();
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
     std::promise<void> releaseInput;
     const auto release = releaseInput.get_future().share();
@@ -1593,9 +1609,19 @@ int CompileOnlyReplayTests() {
     }, 1), "the journal rejected a test input");
     const bool running = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     const bool refusedWhileWriting = Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr;
-    releaseInput.set_value();
+    auto closing = OpenVulkanTestDevice();
+    std::promise<void> closed;
+    auto closedInTime = std::async(std::launch::async, [&releaseInput, done = closed.get_future()] {
+        const bool inTime = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        releaseInput.set_value();
+        return inTime;
+    });
+    closing.reset();
+    closed.set_value();
+    const bool boundedTeardown = closedInTime.get();
     AgcDriver::Graphics::FlushPipelineJournal();
     Require(running && refusedWhileWriting, "an exclusive cache claim overlapped an accepted input write");
+    Require(boundedTeardown, "closing a device waited for a stalled input write");
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "an idle input writer retained the cache-use lock");
     for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
     if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");

@@ -1408,6 +1408,26 @@ void TestExtendedExports() {
     Check(sceAvPlayerStartEx(player, &startInfo) == 0, "extended restart failed");
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after extended restart");
     Check(frame.timestamp <= 67, "zero-position start did not restart playback");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    for (const bool pause : {false, true}) {
+        events.Clear();
+        Check(sceAvPlayerJumpToTime(player, 333) == 0, "playing jump failed");
+        Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "playing jump completion missing");
+        static std::atomic<bool> queued;
+        queued = false;
+        AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch([](std::uint64_t, std::uint64_t) { queued = true; });
+        const bool ready = WaitFor([] { return queued.load(); });
+        AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch(nullptr);
+        Check(ready, "video did not fill its buffers after the jump");
+        if (pause) {
+            AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 400.0);
+            Check(sceAvPlayerPause(player) == 0, "pause after playing jump failed");
+        }
+        Check(sceAvPlayerCurrentTime(player) == (pause ? 400 : 333), "playing jump missed the target");
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "missing video after playing jump");
+        Check(frame.timestamp == (pause ? 400 : 300), "wrong picture after playing jump");
+        Check(sceAvPlayerCurrentTime(player) == (pause ? 400 : 333), "reading video rewound the playing clock");
+    }
     Check(sceAvPlayerClose(player) == 0, "close failed");
     Check(sceAvPlayerAddSourceEx(nullptr, 0, nullptr) == InvalidParams, "null player add source rejected");
     Check(sceAvPlayerDisableStream(nullptr, 0) == InvalidParams, "null player disable stream rejected");
