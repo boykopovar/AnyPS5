@@ -795,6 +795,61 @@ void CheckClearWithoutDepthWrite(AgcDriver::VulkanDevice& device, const DepthFas
     Require(cleared >= texels, std::to_string(cleared) + " of " + std::to_string(texels) + " texels in memory hold the clear that a draw without depth writes took from " + name);
 }
 
+enum class StencilWriter { OtherLayout, OtherFormat, ColorTarget };
+
+void OverwriteStencilUnderDepth(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, StencilWriter writer) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::size_t whole = static_cast<std::size_t>(extent.width) * extent.height;
+    constexpr std::size_t unit = Block / sizeof(float);
+    constexpr std::array Names{"a store with the layout of slice 0", "a store of another format", "a color target"};
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    const auto& [slice, sliceXor] = SliceXors.front();
+    const bool sliced = writer == StencilWriter::OtherLayout;
+    auto* depth = static_cast<float*>(AllocateWatched(whole * sizeof(float)));
+    auto* stencil = static_cast<std::uint8_t*>(AllocateWatched(whole));
+    std::fill_n(depth, whole, 0.75f);
+    std::fill_n(stencil, whole, std::uint8_t{3});
+    Htile.fill(0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{reinterpret_cast<std::uintptr_t>(depth), reinterpret_cast<std::uintptr_t>(stencil), reinterpret_cast<std::uintptr_t>(Htile.data()), false, VK_FORMAT_D32_SFLOAT_S8_UINT, sliced ? slice : 0u, 0, any.swizzle};
+    const auto name = std::string(" after ") + Names[static_cast<std::size_t>(writer)] + " replaced only the stencil plane";
+    const auto draw = [&](float value, bool writes) {
+        const auto passed = Draw(device, shaders, target, {.depthWrite = writes, .depthCompare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, .minDepth = value, .maxDepth = value}, extent, pixels);
+        Require(passed == whole, std::to_string(passed) + " of " + std::to_string(whole) + " samples " + (writes ? "are drawn at depth " : "hold depth ") + std::to_string(value) + (writes ? "" : name));
+    };
+    const auto fetch = [&](const void* plane) { Draw(device, Compile(device, plane), any, {.depthTest = false}); };
+    const auto replaceStencil = [&] {
+        if (writer == StencilWriter::ColorTarget) DrawBlendKeepingMemory(device, shaders, target.stencil);
+        else if (writer == StencilWriter::OtherFormat) RunRow(device, StoreStencilCode, target.stencil, 64u, 64u, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kR64KBX), 75u, 0u);
+        else RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u);
+    };
+    for (const float value : {0.25f, 0.5f}) {
+        draw(value, true);
+        const auto before = AgcDriver::Graphics::DepthPlaneStoreCounts().units;
+        replaceStencil();
+        Require(RowHolds(LoadRow(device, target.depth | (sliced ? sliceXor : 0u), extent.width, extent.height, any.swizzle), value), "a texture over the depth plane does not read the last draw" + name);
+        fetch(depth);
+        const auto held = Holding({depth, whole}, value);
+        Require(held == whole, std::to_string(held) + " of " + std::to_string(whole) + " texels in memory hold the last draw into the depth plane" + name);
+        const auto stored = AgcDriver::Graphics::DepthPlaneStoreCounts().units - before;
+        Require(stored == whole / unit, std::to_string(stored) + " units of a depth plane of " + std::to_string(whole / unit) + " were stored" + name);
+        draw(value, false);
+    }
+    draw(0.25f, true);
+    fetch(depth);
+    fetch(stencil);
+    AgcDriver::Graphics::NoteDepthMetadataFill(target.htile, HtileBytes, 0u);
+    replaceStencil();
+    draw(1.0f, false);
+    fetch(depth);
+    const auto cleared = Holding({depth, unit}, 1.0f);
+    Require(cleared == unit, std::to_string(cleared) + " of " + std::to_string(unit) + " texels in memory hold the HTILE clear of a depth plane that was stored in part before it," + name);
+    draw(0.25f, true);
+    const auto before = AgcDriver::Graphics::DepthPlaneStoreCounts().units;
+    AgcDriver::Graphics::RetireDepthSurfaces(AgcDriver::VulkanDeviceTestAccess::ContextOf(device).device, target.depth, whole * sizeof(float));
+    Require(AgcDriver::Graphics::DepthPlaneStoreCounts().units == before, "a write that replaces the whole depth plane stored the draw before it");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -835,6 +890,7 @@ int main(int argc, char** argv) {
         Draw(*device, reader, depth, {.depthTest = false});
         Require(Holding(plane, 0.5f) == static_cast<std::size_t>(Width) * Height, "a vertex fetch from the depth plane did not see the depth 0.5 a draw wrote into it");
         for (const auto place : {OldVertices::InDepth, OldVertices::InStencil, OldVertices::InRecipeDepth}) CheckVerticesLeftPlane(*device, depth, place);
+        for (const auto writer : {StencilWriter::OtherLayout, StencilWriter::OtherFormat, StencilWriter::ColorTarget}) OverwriteStencilUnderDepth(*device, shaders, depth, writer);
 
         for (const auto& [slice, sliceXor] : SliceXors) {
             auto* layer = static_cast<float*>(AllocateWatched(Block));
