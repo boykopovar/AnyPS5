@@ -4533,7 +4533,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
                 RecordSampleOrder(context, passRecording, reorderPass, reordered, false, kept);
                 for (auto& object : kept) recorder->Keep(std::move(object));
             }
-            if (depthLocations) {
+            if (depthLocations && recorder->PassDepthWritten()) {
                 RecordDepthSampleLocations(context, passCommands, *depthLocations);
                 Recorder::CountBarriers(Recorder::CommandClass::Draw, 3);
                 recorder->Keep(depthLocations->keep);
@@ -4541,6 +4541,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         };
     }
     recorder->LeaveRenderPassOpen(passKey, drawTiming, fenced, passAccess, std::move(storeProxies), parallelThis);
+    if (record.depthLocations && record.depthLocations->written) recorder->NotePassDepthWritten();
     timer.phase(PhaseRecord);
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get(), shaders);
     timer.phase(PhaseKeep);
@@ -4652,6 +4653,7 @@ std::optional<DepthSampleLocations> passDepthLocations(const Context& context, c
     auto locations = DepthSurfaceSampleLocations(context, *state.depth);
     locations.grid = pipeline.HostSampleLocationGrid();
     locations.locations = SampleLocations(state);
+    locations.written = rendersDepthTarget(state);
     return locations;
 }
 
@@ -6566,7 +6568,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (prepared.anchor && prepared.anchor->collapse) RecordDepthAnchorCollapse(context, recording, *prepared.anchor, reorderKept);
     if (prepared.maskedDepth) RecordMaskedDepthRestore(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent, prepared.maskedDepth->quadPixelMask, savedDepth, reorderKept);
     RecordSampleOrder(context, recording, reorderPass, reordered, false, reorderKept);
-    if (depthLocations) {
+    if (depthLocations && depthLocations->written) {
         RecordDepthSampleLocations(context, commands, *depthLocations);
         countBarrier(3);
         reorderKept.push_back(depthLocations->keep);
