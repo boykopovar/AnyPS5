@@ -282,21 +282,25 @@ void TestPlacedElements() {
 
 void TestUncheckedElements() {
     UncheckedElements unchecked;
-    const auto note = [&](Dom::Element& element) { unchecked.elements.emplace_back(&element); };
+    const auto note = [&](Dom::Element& element) { unchecked.Add(element); };
     const auto document = Dom::CreateDocument(true, {true, false, "Document reader tests", {}, nullptr, {}, note}, {});
     Html::DocumentParser parser(*document);
     const auto check = [&](std::u16string_view text, std::size_t placed, std::size_t left) {
         parser.Append(text);
         Require(unchecked.elements.size() == placed);
         CheckDocument(*document, unchecked, {}, "Document reader tests");
-        Require(unchecked.elements.size() == left);
+        Require(unchecked.elements.empty() && unchecked.openStyles.size() == left);
     };
     check(u"<p>a<b>b", 5, 0);
     check(u"c", 0, 0);
     check(u"</b><i>d", 1, 0);
     check(u"<style>p{", 1, 1);
-    check(u"}", 1, 1);
-    check(u"</style>", 1, 0);
+    check(u"}", 0, 1);
+    check(u"</style>", 0, 0);
+    check(u"<body><body><html><html>", 0, 0);
+    check(u"<body a><body b><body a b>", 1, 0);
+    check(u"<html a><body c><html b><body c><html a>", 2, 0);
+    check(u"</i><div><b><div>x</b>", 4, 0);
     unchecked = {};
 }
 

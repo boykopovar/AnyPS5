@@ -320,13 +320,11 @@ void ConstructionSite::InsertHtmlElementBeforeHtml(Token token) {
 }
 
 void ConstructionSite::MergeHtmlAttributes(const Token& token) {
-    Dom::MergeAttributes(openElements.HtmlElement(), token.Attributes());
-    tellPlaced(openElements.HtmlElement());
+    if (Dom::MergeAttributes(openElements.HtmlElement(), token.Attributes())) tellPlaced(openElements.HtmlElement());
 }
 
 void ConstructionSite::MergeBodyAttributes(const Token& token) {
-    Dom::MergeAttributes(openElements.BodyElement(), token.Attributes());
-    tellPlaced(openElements.BodyElement());
+    if (Dom::MergeAttributes(openElements.BodyElement(), token.Attributes())) tellPlaced(openElements.BodyElement());
 }
 
 void ConstructionSite::InsertHead(Token token) {

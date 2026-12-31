@@ -102,12 +102,9 @@ public:
     DocumentCheck(UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller) : unchecked(unchecked), settings(settings), caller(caller) {}
 
     void Check(const Dom::Document& document) {
-        for (const auto& element : std::exchange(unchecked.elements, {})) {
-            if (!Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsConnected)) continue;
-            if (isUnfinishedStyle(*element)) unchecked.elements.push_back(element);
-            checkAttributes(*element);
-            checkElement(*element);
-        }
+        for (const auto& style : std::exchange(unchecked.openStyles, {})) check(style, false);
+        unchecked.waiting = {};
+        for (const auto& element : std::exchange(unchecked.elements, {})) check(element, true);
         if (Dom::UnsupportedStateOf(document).hasUncertainFormAction) stop(u"a form action that may be insecure");
         if (unchecked.hasForm && unchecked.hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
     }
@@ -127,6 +124,13 @@ private:
 
     static bool has(const Element& element, NodeName attribute) {
         return !Trimmed(valueOf(element, attribute)).empty();
+    }
+
+    void check(const Dom::Ref<Element>& element, bool isNew) {
+        if (!Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsConnected)) return;
+        if (isUnfinishedStyle(*element)) unchecked.openStyles.push_back(element);
+        if (isNew) checkAttributes(*element);
+        checkElement(*element);
     }
 
     void checkAttributes(const Element& element) const {
@@ -352,6 +356,10 @@ private:
 
 void CheckStyle(std::u16string_view style, const std::string& caller) {
     CheckStyleText(style, caller, LoadsFragmentAsImage() || Lowered(style).find(u"@font-face") != kNotFound);
+}
+
+void UncheckedElements::Add(Element& element) {
+    if (waiting.insert(&element).second) elements.emplace_back(&element);
 }
 
 void CheckDocument(const Dom::Document& document, UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller) {

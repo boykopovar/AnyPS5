@@ -74,7 +74,7 @@ Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const Doc
         if (const auto elements = known.lock()) CheckDocument(document, *elements, settings, caller);
     };
     const auto didPlaceElement = [known](Dom::Element& element) {
-        if (const auto elements = known.lock()) elements->elements.emplace_back(&element);
+        if (const auto elements = known.lock()) elements->Add(element);
     };
     return Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, willRemoveBody, didPlaceElement}, source.url);
 }
