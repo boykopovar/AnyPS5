@@ -82,15 +82,19 @@ Asn1Method ReadAsn1Method(const void* method, const char* function) {
     return copy;
 }
 
-void FreeKey(Pkey& pkey) {
+void FreeKey(Pkey& pkey, Pkey* guestPkey = nullptr) {
     if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an ENGINE");
     if (pkey.ameth == &RsaMethod || (pkey.type == PkeyRsa && !pkey.ameth)) {
         auto* rsa = static_cast<LibreSslRsa*>(pkey.key);
         pkey.key = nullptr;
+        if (guestPkey && !GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(guestPkey) + offsetof(Pkey, key), &pkey.key, sizeof(pkey.key)))
+            GuestFault_nid_no_patch("EVP_PKEY_set1_RSA_nid_postfix");
         if (rsa) RSA_free_nid_postfix(rsa);
     } else if (IsLocalEcKey(pkey)) {
         auto* ec = static_cast<EcKey*>(pkey.key);
         pkey.key = nullptr;
+        if (guestPkey && !GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(guestPkey) + offsetof(Pkey, key), &pkey.key, sizeof(pkey.key)))
+            GuestFault_nid_no_patch("EVP_PKEY_set1_RSA_nid_postfix");
         if (ec) EC_KEY_free_nid_postfix(ec);
     } else if (pkey.ameth) {
         NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an unknown algorithm method");
@@ -142,15 +146,20 @@ int APS5_VABI EVP_PKEY_set1_RSA_nid_postfix(void* value, LibreSslRsa* key) {
             throw std::invalid_argument(std::string(__func__) + ": the key holds the only reference to this RSA object");
     }
     if (!GuestWritable_nid_no_patch(value, sizeof(pkey))) GuestFault_nid_no_patch(__func__);
-    if (pkey.key) FreeKey(pkey);
+    if (pkey.key) FreeKey(pkey, static_cast<Pkey*>(value));
+    auto* const base = static_cast<std::byte*>(value);
     if (pkey.saveType != PkeyRsa || !pkey.ameth) {
         if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_set1_RSA of a key with an ENGINE");
         pkey.ameth = &RsaMethod;
         pkey.type = PkeyRsa;
         pkey.saveType = PkeyRsa;
+        if (!GuestCopyOut_nid_no_patch(base + offsetof(Pkey, ameth), &pkey.ameth, sizeof(pkey.ameth))
+            || !GuestCopyOut_nid_no_patch(base + offsetof(Pkey, type), &pkey.type, sizeof(pkey.type))
+            || !GuestCopyOut_nid_no_patch(base + offsetof(Pkey, saveType), &pkey.saveType, sizeof(pkey.saveType)))
+            GuestFault_nid_no_patch(__func__);
     }
     pkey.key = key;
-    if (!GuestCopyOut_nid_no_patch(value, &pkey, sizeof(pkey))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(base + offsetof(Pkey, key), &pkey.key, sizeof(pkey.key))) GuestFault_nid_no_patch(__func__);
     if (!key) return 0;
     std::atomic_ref<int>(key->references).fetch_add(1);
     return 1;
