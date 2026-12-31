@@ -335,6 +335,7 @@ private:
         bool endsWithCommit;
     };
 
+    UrlSchemes schemesOfProcess() const;
     DocumentSettings documentSettings() const;
     void startSettings();
     void changeSettings(LaunchSettings::Change change);

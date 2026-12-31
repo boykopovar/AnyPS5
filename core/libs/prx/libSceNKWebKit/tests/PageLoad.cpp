@@ -1201,6 +1201,8 @@ void TestInsecureFormActions() {
         {"<form action=http://a.test/></form>", "http://example.test/a", Secure},
         {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", "http://example.test/a", Secure},
         {"<form action=http://a.test/></form>", "file:///a", Secure},
+        {"<form action=http://a.test/></form>", "x", Secure},
+        {"<form action=http://a.test/></form>", "https://a b/", Secure},
         {"<form action=http://a.test/></form>", nullptr, Secure},
         {"<form action=https://a.test/></form><form action=x><input></form><form action=//a.test/></form>", https, Secure},
         {"<form action=about:blank></form><form action=data:,x></form><form action=wss://a.test/></form>", https, Secure},
@@ -2347,6 +2349,13 @@ void TestInsecureContentOfAPage() {
         WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("late").Get());
         waiting.Load("<form action=late:x></form>", "https://example.test/2");
         ExpectEvents(EventsOfParsing(waiting), "\n. wSec dSec wNet dNet", __LINE__);
+    }
+    for (const std::uint32_t version : {0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        Scene scene("a secure scheme that the program writes in capitals");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Capital").Get());
+        scene.Load("<form action=capital:x></form>");
+        ExpectEvents(EventsOfParsing(scene), version == 0x08600000 ? "\n. wNet dNet" : "\n. wSec dSec wNet dNet", __LINE__);
     }
     {
         const ProgramOf program(0x08600000);
@@ -6936,6 +6945,33 @@ void TestManyLoadsOfAnotherThread() {
 #endif
 }
 
+void TestSchemesOfTheProcessThatALoadStarts() {
+    constexpr const char* form = "<form action=blob:https://a.test/1></form><title>yes</title>";
+    constexpr const char* stop = "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented";
+    const ProgramOf program(0x08600000);
+    Scene running("a process older than the secure scheme");
+    running.Load("<title>x</title>");
+    running.Turn();
+    const Owned configuration(WKPageConfigurationCreate());
+    const Owned context(WKContextCreate());
+    WKContextSetUsesSingleWebProcess(context.Get(), true);
+    WKPageConfigurationSetContext(configuration.Get(), context.Get());
+    const Owned first(WKViewCreate(configuration.Get())), second(WKViewCreate(configuration.Get()));
+    WKPageLoadPlainTextString(WKViewGetPage(first.Get()), Text("x").Get());
+    RunUntilIdle();
+
+    Scene registering("a context that calls blob secure");
+    WKContextRegisterURLSchemeAsSecure(WKPageGetContext(registering.page), Text("blob").Get());
+    ExpectEvents(Stopped([&] { running.Load(form); }), stop, __LINE__);
+    Scene related("a page that joins the older process", false, running.page);
+    ExpectEvents(Stopped([&] { related.Load(form); }), stop, __LINE__);
+    ExpectEvents(Stopped([&] { WKPageLoadHTMLString(WKViewGetPage(second.Get()), Text(form).Get(), Address("https://example.test/a").Get()); }), stop, __LINE__);
+    Scene starting("a page whose process starts after the registration");
+    starting.Load(form);
+    ExpectEvents(EventsOfParsing(starting), "\n. wNet dNet", __LINE__);
+    Require(Quoted(Owned(WKPageCopyTitle(starting.page))) == "'yes'");
+}
+
 }  // namespace
 
 void TestPresentationOfAProcessThatIsGone() {
@@ -7135,4 +7171,5 @@ int main() {
     TestPresentationOfAProcessThatIsGone();
     TestLoadsOfTwoThreads();
     TestManyLoadsOfAnotherThread();
+    TestSchemesOfTheProcessThatALoadStarts();
 }
