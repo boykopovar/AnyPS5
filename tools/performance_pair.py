@@ -82,23 +82,25 @@ def checkout(repo, root, commit):
         raise ValueError(f"{source} is not at {commit[:12]}; remove it with git worktree remove")
     if git(source, "config", "--type=bool", "--default=false", "--get", "core.sparseCheckout") == "true":
         git(source, "sparse-checkout", "disable")
+    print(f"fetching the submodules of {source}", flush=True)
     git(source, "submodule", "update", "--init", "--recursive")
     if git(source, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError(f"{source} has local changes; remove it with git worktree remove")
     return source
 
 
-def build(source, cmake_args):
-    directory = source / "build"
-    for command in (["cmake", "-S", str(source), "-B", str(directory), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-                     "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++", f"-DPython3_EXECUTABLE={Path(sys.executable).as_posix()}",
-                     "-DBUILD_TESTING=OFF", *cmake_args],
-                    ["cmake", "--build", str(directory), "--parallel"],
-                    ["cmake", "--build", str(directory), "--target", "libs", "--parallel"]):
+def build(sources, cmake_args):
+    builds = {side: source / "build" for side, source in sources.items()}
+    configure = [["cmake", "-S", str(source), "-B", str(builds[side]), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                  "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++", f"-DPython3_EXECUTABLE={Path(sys.executable).as_posix()}",
+                  "-DBUILD_TESTING=OFF", *cmake_args] for side, source in sources.items()]
+    compile_both = [["cmake", "--build", str(directory), *target, "--parallel"]
+                    for directory in builds.values() for target in ((), ("--target", "libs"))]
+    for command in configure + compile_both:
         print("+", subprocess.list2cmdline(command), flush=True)
         if subprocess.run(command).returncode:
-            raise RuntimeError(f"build failed in {directory}")
-    return directory
+            raise RuntimeError(f"failed: {subprocess.list2cmdline(command)}")
+    return builds
 
 
 def capture_order(rounds):
@@ -137,9 +139,9 @@ def preflight(args, out):
     found = title_run.discover(args.games, [args.title])
     if args.title not in found:
         raise ValueError(f"no extracted package of {args.title} under {', '.join(map(str, args.games))}")
-    package = found[args.title]["package"].resolve()
-    if package == out or package in out.parents or out in package.parents:
-        raise ValueError(f"--out {out} and the package {package} must not contain each other")
+    for games in args.games:
+        if games.resolve() in (out, *out.parents):
+            raise ValueError(f"--out {out} is inside --games {games}, where the copies of the title would be found again; use another --out")
     seconds = args.seconds or entry.get("seconds", 60)
     if args.trace_seconds and start + length > seconds:
         raise ValueError(f"the window ends after {start + length} s but the title is closed after {seconds} s; raise --seconds")
@@ -310,7 +312,7 @@ def main(argv=None):
         else:
             repo = TOOLS.parent
             commits = dict(zip(SIDES, resolve_commits(repo, args.remote, args.pull, args.candidate, args.baseline)))
-            builds = {side: build(checkout(repo, out, commits[side]), args.cmake_arg) for side in SIDES}
+            builds = build({side: checkout(repo, out, commits[side]) for side in SIDES}, args.cmake_arg)
         results = Path(tempfile.mkdtemp(prefix="result-", dir=out))
         if args.saves:
             args.titles, args.content = results / "titles.json", args.saves

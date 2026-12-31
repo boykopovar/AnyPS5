@@ -250,11 +250,22 @@ class Build(unittest.TestCase):
     def test_cmake_arguments_follow_the_defaults(self):
         with (mock.patch.object(performance_pair.subprocess, "run", return_value=mock.Mock(returncode=0)) as called,
               contextlib.redirect_stdout(io.StringIO())):
-            performance_pair.build(Path("source"), ["-DCMAKE_CXX_COMPILER=clang++"])
-        configure = called.call_args_list[0].args[0]
-        self.assertEqual(configure[-1], "-DCMAKE_CXX_COMPILER=clang++")
-        self.assertIn("-DCMAKE_CXX_COMPILER=g++", configure)
-        self.assertEqual(called.call_args_list[2].args[0][-3:], ["--target", "libs", "--parallel"])
+            builds = performance_pair.build({"main": Path("one"), "change": Path("two")}, ["-DCMAKE_CXX_COMPILER=clang++"])
+        self.assertEqual(builds, {"main": Path("one/build"), "change": Path("two/build")})
+        commands = [call.args[0] for call in called.call_args_list]
+        self.assertEqual([command[2] for command in commands[:2]], ["one", "two"])
+        for configure in commands[:2]:
+            self.assertEqual(configure[-1], "-DCMAKE_CXX_COMPILER=clang++")
+            self.assertIn("-DCMAKE_CXX_COMPILER=g++", configure)
+        one, two = str(Path("one/build")), str(Path("two/build"))
+        self.assertEqual([command[2:-1] for command in commands[2:]],
+                         [[one], [one, "--target", "libs"], [two], [two, "--target", "libs"]])
+
+    def test_failed_configuration_stops_before_compiling(self):
+        with (mock.patch.object(performance_pair.subprocess, "run", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=1)]) as called,
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "failed: cmake -S two")):
+            performance_pair.build({"main": Path("one"), "change": Path("two")}, [])
+        self.assertEqual(called.call_count, 2)
 
 
 class Preflight(unittest.TestCase):
@@ -284,7 +295,7 @@ class Preflight(unittest.TestCase):
 
     def test_valid_request_reaches_the_build(self):
         self.assertIn("started the build", self.refused())
-        self.assertIn("started the build", self.refused(window=("--trace-seconds", "30:10"), out="other"))
+        self.assertIn("started the build", self.refused(window=("--trace-seconds", "30:10"), out="."))
 
     def test_mistakes_are_named_before_the_build(self):
         (self.root / "titles.json").write_text(json.dumps({"PPSA00001": {"files": {"_sd/slot": {"content": "slot"}}}}))
@@ -294,7 +305,8 @@ class Preflight(unittest.TestCase):
                 ("--scene needs", {"scene": " "}),
                 ("not found on PATH: ninja", {"found": lambda name: None if name == "ninja" else name}),
                 ("window ends after 70 s but the title is closed after 60 s", {"window": ("--trace-seconds", "60:10")}),
-                ("must not contain each other", {"out": "games/PPSA00001/out"})):
+                ("is inside --games", {"out": "games"}),
+                ("is inside --games", {"out": "games/pair"})):
             with self.subTest(message):
                 self.assertIn(message, self.refused(**options))
         for message, extra in (("does not hold: slot", ("--titles", str(self.root / "titles.json"))),
