@@ -2477,6 +2477,13 @@ void TestAmmPrt() {
     }
     Require(At(prt) == 0x90 && At(prt + page) == 0x91 && At(prt + 2 * page) == 0x92 && At(prt + 3 * page) == 0x88);
 
+    Recorder again;
+    Require(sceAmprAmmCommandBufferUnmapToPrt(&again.buffer, prt, page) == 0);
+    Require(sceAmprAmmCommandBufferAllocatePaForPrt(&again.buffer, prt + page, 2 * page, 0, cpuGpuReadWrite) == 0);
+    SubmitAmm(again);
+    Require(Protection(prt + page) == 0x33 && Protection(prt + 2 * page) == 0x33);
+    Require(At(prt + page) == 0x91 && At(prt + 2 * page) == 0x92);
+
     Recorder gpuPage;
     Require(sceAmprAmmCommandBufferUnmapToPrt(&gpuPage.buffer, prt, page) == 0);
     Require(sceAmprAmmCommandBufferAllocatePaForPrt(&gpuPage.buffer, prt, page, 0, cpuGpuReadWrite) == 0);
@@ -2658,6 +2665,48 @@ void TestAmmSubmitAfterGrowth() {
     Require(sceAmprAmmCommandBufferUnmap(&exact.buffer, target, 2 * page) == 0);
     Require(sceAmprAmmSubmitCommandBuffer(exact.memory.data(), exact.Offset(), 0) == 0);
     ReleaseRecorderBuffer(exact);
+}
+
+void TestLaterReadWinsInAliasedMemory() {
+    constexpr std::uint64_t bytes = 512 * page;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    std::int64_t pool = -1;
+    Require(sceAmprAmmGiveDirectMemory(0, static_cast<std::int64_t>(sceKernelGetDirectMemorySize()), bytes, page, 1, &pool) == 0);
+
+    const auto target = start + 0x1000000;
+    const auto alias = multimapStart + 0x1000000;
+    Recorder maps;
+    Require(sceAmprAmmCommandBufferMap(&maps.buffer, target, bytes, 0, cpuReadWrite) == 0);
+    Require(sceAmprAmmCommandBufferMultiMap(&maps.buffer, alias, target, bytes, cpuReadWrite) == 0);
+    SubmitAmm(maps);
+
+    const char* path = "ampr_aliased_reads.bin";
+    {
+        std::vector<char> contents(bytes);
+        for (std::size_t offset = 0; offset < bytes; ++offset) contents[offset] = static_cast<char>(FileByte(offset));
+        std::ofstream(path, std::ios::binary).write(contents.data(), static_cast<std::streamsize>(bytes));
+    }
+    std::uint32_t fileId = 0;
+    std::uint32_t failed = 0;
+    Require(sceKernelAprResolveFilepathsToIds(&path, 1, &fileId, &failed) == 0);
+    for (const auto [earlier, later] : {std::pair{target, alias}, std::pair{alias, target}}) {
+#ifdef _WIN32
+        const HANDLE uncached = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+        Require(uncached != INVALID_HANDLE_VALUE);
+        CloseHandle(uncached);
+#endif
+        Recorder reads;
+        Require(sceAmprAprCommandBufferReadFile(&reads.buffer, &reads.gatherState, &reads.scatterState, fileId, reinterpret_cast<void*>(earlier), bytes, 0) == 0);
+        Require(sceAmprAprCommandBufferReadFile(&reads.buffer, &reads.gatherState, &reads.scatterState, fileId, reinterpret_cast<void*>(later + bytes - page), page, 0) == 0);
+        SubmitWithin10Seconds(reads);
+        const auto* const memory = reinterpret_cast<const std::uint8_t*>(earlier);
+        Require(MatchesFile(memory, 0, bytes - page) && MatchesFile(memory + bytes - page, 0, page));
+    }
+    std::remove(path);
 }
 
 void TestExpandedBufferLifecycle() {
@@ -3073,6 +3122,7 @@ int main() try {
         TestAmmPrtAllocationFailureKeepsZeros();
         TestKernelWriteCommands();
         TestAmmSubmitAfterGrowth();
+        TestLaterReadWinsInAliasedMemory();
     } else {
         std::fprintf(stderr, "skipped AMM window checks: host reservation failed (OS error %d)\n", reserveError);
         std::uint64_t ignored = 0;
