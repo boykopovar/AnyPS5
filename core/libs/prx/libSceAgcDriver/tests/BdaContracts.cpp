@@ -651,7 +651,7 @@ void RunBdaContractTests() {
     };
     for (const bool bytePointers : {true, false}) {
         SetBdaTestBytePointers(bytePointers);
-        const std::array<std::pair<std::vector<std::uint32_t>, bool>, 4> shaders{{{MakeBdaTestShader(0x1001, 8), false}, {MakeBdaTestShader(0x1001, 16), false}, {MakeBdaStoreTestShader(0x1001, 7, 8, false), true}, {MakeBdaWriteTestShader(0x1001, 7, 32, true), true}}};
+        const std::array<std::pair<std::vector<std::uint32_t>, bool>, 5> shaders{{{MakeBdaTestShader(0x1001, 8), false}, {MakeBdaTestShader(0x1001, 16), false}, {MakeBdaStoreTestShader(0x1001, 7, 8, false), true}, {MakeBdaWriteTestShader(0x1001, 7, 32, true), true}, {MakeBdaAnchoredWriteTestShader(1u, false), true}}};
         for (const auto& [shader, stores] : shaders) {
             AgcDriver::Graphics::Require(declaresBytes(shader) == bytePointers, bytePointers ? "a BDA byte access did not use 8-bit pointers on a target with StorageBuffer8BitAccess" : "a BDA byte access declared 8-bit storage on a target without StorageBuffer8BitAccess");
             AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(shader) == stores, "a BDA byte access was misread by the address store scan");
