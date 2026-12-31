@@ -97,6 +97,12 @@ NKWebKit::SessionText ProvisionalAddress(const NKWebKit::Page& page) {
     return hasText(url) ? NKWebKit::ParseSessionAddress(NKWebKit::SessionTextOfAddress(url->text)) : NKWebKit::SessionText();
 }
 
+std::optional<NKWebKit::SessionHistory> HistoryOf(const void* sessionStateRef, const char* function) {
+    const auto* object = NKWebKit::ToObject(sessionStateRef, function);
+    if (object->Type() == NKWebKit::ObjectType::Data) return NKWebKit::ReadSessionState(static_cast<const NKWebKit::Data&>(*object));
+    return NKWebKit::Cast<NKWebKit::SessionState>(sessionStateRef, function)->history;
+}
+
 }  // namespace
 
 extern "C" {
@@ -116,13 +122,14 @@ const void* APS5_VABI WKPageCopySessionState(const void* pageRef, void* context,
     return NKWebKit::ToRef(NKWebKit::EncodeSessionState(history));
 }
 
+void APS5_VABI WKPageRestoreFromSessionState(const void* pageRef, const void* sessionStateRef) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    if (auto history = HistoryOf(sessionStateRef, __func__)) loader.RestoreSession(std::move(*history), __func__);
+}
+
 void APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation(const void* pageRef, const void* sessionStateRef) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    const auto* object = NKWebKit::ToObject(sessionStateRef, __func__);
-    auto history = object->Type() == NKWebKit::ObjectType::Data
-        ? NKWebKit::ReadSessionState(static_cast<const NKWebKit::Data&>(*object))
-        : NKWebKit::Cast<NKWebKit::SessionState>(sessionStateRef, __func__)->history;
-    if (history) loader.RestoreBackForwardList(std::move(*history));
+    if (auto history = HistoryOf(sessionStateRef, __func__)) loader.RestoreBackForwardList(std::move(*history));
 }
 
 }

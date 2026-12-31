@@ -18,6 +18,7 @@ struct HttpResponse {
     std::vector<std::string> headers;
 
     std::string Header(std::string_view name) const;
+    std::string JoinedHeader(std::string_view name) const;
     bool IsRedirect() const;
     bool HasEmptyLocation() const;
     bool IsAttachment() const;

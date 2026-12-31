@@ -304,6 +304,7 @@ void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringR
 void APS5_VABI WKPageLoadHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadPlainTextString(const void* pageRef, const void* plainTextStringRef);
 void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const void* plainTextStringRef, const void* userDataRef);
+void APS5_VABI WKPageRestoreFromSessionState(const void* pageRef, const void* sessionStateRef);
 void APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation(const void* pageRef, const void* sessionStateRef);
 void APS5_VABI WKPageSetPageDiagnosticLoggingClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client);

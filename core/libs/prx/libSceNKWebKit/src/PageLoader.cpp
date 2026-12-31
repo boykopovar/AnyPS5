@@ -294,6 +294,7 @@ constexpr const char* kRootDirectory = "file:///";
 constexpr std::uint32_t kTerminationRequestedByClient = 2;
 constexpr std::uint32_t kNavigationTypeBackForward = 2;
 constexpr std::uint32_t kNavigationTypeReload = 3;
+constexpr std::uint32_t kNavigationTypeFormResubmitted = 4;
 constexpr std::uint32_t kNavigationTypeOther = 5;
 constexpr std::int32_t kNoMouseButton = -2;
 constexpr std::size_t kMaximumLoggedDelta = 10;
@@ -425,6 +426,8 @@ std::shared_ptr<DocumentLoad> LoadOfItem(const Retained<BackForwardListItem>& it
     load->type = LoadType::BackForward;
     load->targetItem = item;
     load->externalAddresses = static_cast<ExternalAddresses>(item->state.externalURLsPolicy);
+    load->fields.form = FormOfItem(item->state.mainFrame);
+    load->looksForCachedAnswer = load->fields.form.IsPost();
     load->navigation = std::move(navigation);
     return load;
 }
@@ -1027,6 +1030,16 @@ void PageLoader::RestoreBackForwardList(SessionHistory history) {
     updateCanGoBackAndForward();
 }
 
+void PageLoader::RestoreSession(SessionHistory history, const char* function) {
+    const auto protectedPage = Retained<Page>::Share(&page);
+    const auto provisionalURL = history.provisionalURL;
+    const bool hasList = history.currentIndex.has_value();
+    RestoreBackForwardList(std::move(history));
+    if (!std::holds_alternative<std::monostate>(provisionalURL)) return LoadURL(EncodeUtf8(CharactersOf(provisionalURL)), ExternalAddresses::OnlyOtherSchemes, function);
+    if (!hasList) return;
+    if (const auto item = static_cast<const BackForwardList&>(*page.backForwardList).ItemFromCurrent(0)) GoToItem(item, function);
+}
+
 void PageLoader::updateCanGoBackAndForward() {
     const PageLoadState::Transaction transaction(pageLoadState);
     const auto& list = static_cast<const BackForwardList&>(*page.backForwardList);
@@ -1564,14 +1577,16 @@ void PageLoader::receivedResponsePolicyDecision(const PolicyQuestion& question, 
 void PageLoader::askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const {
     const auto client = *policyClient;
     const auto frame = page.mainFrame;
-    const auto requestOf = [](const std::string& address, const std::string& firstParty) {
+    const auto requestOf = [](const std::string& address, const std::string& firstParty, const RequestForm& form) {
         auto request = Make<URLRequest>(Make<URL>(address));
+        if (form.IsPost()) request->httpMethod = "POST";
         request->firstPartyForCookies = Make<URL>(firstParty);
         return request;
     };
-    const auto request = requestOf(load->CurrentURL(), load->fields.firstPartyURL);
-    const auto originalRequest = load->isFirstPageOfProcess ? requestOf(load->CurrentURL(), load->fields.firstPartyURL) : requestOf(load->originalURL, load->originalFirstPartyURL);
-    const auto type = IsReload(load->type)                            ? kNavigationTypeReload
+    const auto request = requestOf(load->CurrentURL(), load->fields.firstPartyURL, load->fields.form);
+    const auto originalRequest = load->isFirstPageOfProcess ? requestOf(load->CurrentURL(), load->fields.firstPartyURL, load->fields.form) : requestOf(load->originalURL, load->originalFirstPartyURL, load->firstForm);
+    const auto type = load->sendsFormAgain || (IsReload(load->type) && load->firstForm.IsPost()) ? kNavigationTypeFormResubmitted
+                    : IsReload(load->type)                            ? kNavigationTypeReload
                     : load->targetItem && !load->isFirstPageOfProcess ? kNavigationTypeBackForward
                                                                       : kNavigationTypeOther;
     if (client.decidePolicyForNavigationAction_deprecatedForUseWithV0)
@@ -1903,8 +1918,10 @@ void PageLoader::webPageAskPolicy(const Load& load) {
     if (load->fields.firstPartyURL.empty()) load->fields.firstPartyURL = load->CurrentURL();
     load->isFirstPageOfProcess = !link->document;
     load->isBlobOfShownDocument = link->document && IsBlobOf(ParseURL(load->url), ParseURL(link->document->url));
-    load->originalURL = load->targetItem ? load->targetItem->OriginalAddress().value_or(std::string()) : load->url;
+    load->originalURL = load->targetItem && !load->fields.form.IsPost() ? load->targetItem->OriginalAddress().value_or(std::string()) : load->url;
     load->originalFirstPartyURL = load->fields.firstPartyURL;
+    load->firstForm = load->fields.form;
+    if (ProgramWebKitVersion() == WebKitVersion::V616) load->site = SiteOfRequest(load->firstForm.referrer.has_value(), link->document ? link->document->requestURL : std::string(), ParseURL(load->url));
     askedLoadType = load->type;
     if (policyLoad && !provisionalLoad && !arrivingLoad) webPageLoadType = LoadType::Standard;
     Drop(policyLoad);
@@ -1938,8 +1955,18 @@ void PageLoader::webPageReload(const Retained<Navigation>& navigation, const Ret
     load->externalAddresses = shown->externalAddresses;
     load->pageSettings = shown->pageSettings;
     load->fields = shown->fields;
+    load->fields.form.isOriginLast = false;
     if (!load->fields.reloadHeaders.empty()) load->fields.keptHeaders = std::exchange(load->fields.reloadHeaders, {});
     webPageAskPolicy(load);
+}
+
+void PageLoader::webPageSendFormAgain(const Load& load) {
+    webPageEndProvisionalLoad(CancelledError(), true);
+    const auto again = LoadOfItem(load->targetItem, nullptr);
+    again->pageSettings = load->pageSettings;
+    again->looksForCachedAnswer = false;
+    again->sendsFormAgain = true;
+    webPageLoadItem(again);
 }
 
 void PageLoader::webPageGoToItem(const Load& load) {
@@ -1970,7 +1997,6 @@ void PageLoader::webPageMoveList(const Retained<BackForwardListItem>& item, Mess
 void PageLoader::webPageLoadItem(const Load& load) {
     if (load->targetItem->processWithCachedPage.lock() == process)
         NotImplemented_nid_no_patch("NKWebKit page load: an item whose page the back-forward cache may hold");
-    if (load->targetItem->state.mainFrame.form) NotImplemented_nid_no_patch("NKWebKit page load: an item with form data");
     provisionalItem = load->targetItem;
     webPageAskPolicy(load);
 }
@@ -2148,10 +2174,12 @@ void PageLoader::webPageCommitDocument(const Load& load) {
         if (load->type != LoadType::BackForward) currentItem->processWithCachedPage.reset();
         if (load->SavesScaleOfItem()) webPageSaveScaleOfItem();
         if (!load->IsAlternate()) post([item = currentItem, load](PageLoader&) {
-            if (item->Address() == load->requestURL) return;
-            const auto policy = item->state.externalURLsPolicy;
-            StartItem(item->state, *load);
-            item->unsentPolicy = std::exchange(item->state.externalURLsPolicy, policy);
+            if (item->Address() != load->requestURL) {
+                const auto policy = item->state.externalURLsPolicy;
+                StartItem(item->state, *load);
+                item->unsentPolicy = std::exchange(item->state.externalURLsPolicy, policy);
+            }
+            load->fields.form.SaveIn(item->state.mainFrame);
         });
     }
     if (load->usesNetwork && !load->readsAddress && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });

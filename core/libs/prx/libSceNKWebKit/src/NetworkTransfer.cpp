@@ -77,6 +77,8 @@ enum Option : std::int32_t {
     kLowSpeedLimit = 19,
     kLowSpeedTime = 20,
     kNoProgress = 43,
+    kPost = 47,
+    kPostFieldSize = 60,
     kVerifyPeer = 64,
     kConnectTimeout = 78,
     kHttpGet = 80,
@@ -87,6 +89,7 @@ enum Option : std::int32_t {
     kWriteData = 10001,
     kUrl = 10002,
     kProxy = 10004,
+    kPostFields = 10015,
     kHttpHeader = 10023,
     kHeaderData = 10029,
     kProgressData = 10057,
@@ -222,7 +225,13 @@ std::int32_t Transfer::perform() {
     SetOption(handle, kUrl, request.address.c_str());
     SetOption(handle, kHttpHeader, headers.empty() ? nullptr : headers.data());
     if (!connectTo.empty()) SetOption(handle, kConnectTo, connectTo.data());
-    SetOption(handle, kHttpGet, std::int64_t{1});
+    if (request.body) {
+        SetOption(handle, kPost, std::int64_t{1});
+        SetOption(handle, kPostFieldSize, static_cast<std::int64_t>(request.body->bytes.size()));
+        SetOption(handle, kPostFields, request.body->bytes.empty() ? "" : reinterpret_cast<const char*>(request.body->bytes.data()));
+    } else {
+        SetOption(handle, kHttpGet, std::int64_t{1});
+    }
     SetOption(handle, kNoSignal, std::int64_t{1});
     SetOption(handle, kProtocols, kHttpAndHttps);
     SetOption(handle, kProxy, "");
