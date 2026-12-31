@@ -249,9 +249,9 @@ def write_report(out, captures, scene, order, repeated=()):
     if not pr_labels.has_numbers(text):
         raise ValueError("the report does not satisfy the performance-number check of tools/pr_labels.py")
     report = out / "report.md"
-    report.write_text(text, encoding="utf-8", newline="\n")
+    report.write_bytes(text.encode("utf-8"))
     summaries = out / "summaries.txt"
-    summaries.write_text("".join(run["line"] + "\n" for side in SIDES for run in captures[side]), encoding="utf-8", newline="\n")
+    summaries.write_bytes("".join(run["line"] + "\n" for side in SIDES for run in captures[side]).encode("utf-8"))
     digests = []
     for side in SIDES:
         for number, run in enumerate(captures[side], 1):
@@ -260,7 +260,7 @@ def write_report(out, captures, scene, order, repeated=()):
             if done.returncode:
                 raise RuntimeError(f"trace_digest.py failed for {run['trace']}: {done.stderr.strip()}")
             digest = out / f"digest-{side}-{number}.md"
-            digest.write_text(done.stdout, encoding="utf-8", newline="\n")
+            digest.write_bytes(done.stdout.encode("utf-8"))
             digests.append(digest)
     return report, summaries, digests
 
