@@ -1736,7 +1736,8 @@ public:
     }
 
     bool SampledElsewhere() const {
-        return std::any_of(textures.begin(), textures.end(), [](const auto& entry) { return entry.second.use_count() > 1; });
+        const auto sampled = [](const auto& entry) { return entry.second.use_count() > 1; };
+        return std::any_of(textures.begin(), textures.end(), sampled) || std::any_of(stencilCopy.textures.begin(), stencilCopy.textures.end(), sampled);
     }
 
     void NoteHostWrite() {
