@@ -196,7 +196,7 @@ void TestDisabledControls() {
     Require(isEditableIn(CreateWith(*other, ElementName::HTML_fieldset, NodeName::disabledAttr, String())));
     Require(!isEditableIn(CreateWith(*other, ElementName::HTML_fieldset, NodeName::disabledAttr, WtfAbi::MakeString(u""))));
     const auto foreign = CreateSvg(*other, "fieldset");
-    SetAttribute(*foreign, NodeName::disabledAttr, WtfAbi::MakeString(u""));
+    SetFirstAttribute(*foreign, NodeName::disabledAttr, WtfAbi::MakeString(u""));
     Require(isEditableIn(foreign));
 
     const auto disabled = CreateWith(*other, ElementName::HTML_fieldset, NodeName::disabledAttr, WtfAbi::MakeString(u""));

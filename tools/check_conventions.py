@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import functools
 import html
 import io
 import itertools
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
@@ -991,20 +993,103 @@ def links(path, text):
 
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+MARKDOWN_LINK = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\](?!\())*)\]\([^)]*\)")
+HEADING_LITERAL = re.compile(r"(?<=\]\()(?P<destination>[ \t]*(?:<[^<>\r\n]*>|(?:\\.|[^\s()\\]|\([^()]*\))+)"
+                             r"""(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?)(?=[ \t]*\))"""
+                             r"|\\(?P<escaped>[!-/:-@\[-`{-~])|(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)|(?P<unpaired>`+)"
+                             r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
+                             r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
+                             r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
+                             r"|(?P<marker>[\ue000\ue001])|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
+
+
+@functools.lru_cache(maxsize=1)
+def label_ends(text):
+    depth, ends = 0, set()
+    for match in re.finditer(r"\\.|[\[\]]", text):
+        if match[0] == "[":
+            depth += 1
+        elif match[0] == "]" and depth:
+            depth -= 1
+            ends.add(match.start())
+    return ends
+
+
+def drop_emphasis(text):
+    def edge(ch):
+        return ch.isspace() or unicodedata.category(ch)[0] in "PS" or ch in "\ue000\ue001"
+
+    openers, dropped, rejected = [], set(), {}
+    for run in re.finditer(r"_+|\*+", text):
+        start, end = run.span()
+        marker, size = text[start], end - start
+        before, after = text[start - 1:start] or " ", text[end:end + 1] or " "
+        opens = not after.isspace() and (edge(before) or marker == "*" and not edge(after))
+        closes = not before.isspace() and (edge(after) or marker == "*" and not edge(before))
+        both = opens and closes
+        key = marker, both, size % 3
+        floor = rejected.get(key, 0)
+        index = len(openers) - 1
+        while closes and start < end and index >= 0:
+            left, right, length, opener_both = openers[index]
+            if left < floor:
+                break
+            if text[left] != marker or ((both or opener_both) and (length + size) % 3 == 0 and length % 3):
+                index -= 1
+                continue
+            width = min(right - left, end - start)
+            dropped.update(range(right - width, right), range(start, start + width))
+            start += width
+            del openers[index:]
+            if right - width > left:
+                openers.append((left, right - width, length, opener_both))
+            index -= 1
+        if closes and start < end:
+            rejected[key] = run.start()
+        if opens and start < end:
+            openers.append((start, end, size, both))
+    return "".join(ch for position, ch in enumerate(text) if position not in dropped)
+
+
+def heading_text(title):
+    literals = []
+
+    def protect(value):
+        literals.append(value)
+        return f"\ue000{len(literals) - 1}\ue001"
+
+    def literal(match):
+        if match["unpaired"]:
+            return match[0]
+        if match["destination"] is not None and match.start() - 2 not in label_ends(match.string):
+            return HEADING_LITERAL.sub(literal, match[0])
+        code = match["code"]
+        if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
+            code = code[1:-1]
+        entity = match["entity"]
+        if entity:
+            entity = html.unescape(entity) if entity.startswith("&#") else html.entities.html5.get(entity[1:], entity)
+        return protect(match["escaped"] or code or match["destination"] or match["autolink"] or match["marker"] or entity or "")
+
+    def render_heading_text(text):
+        return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], drop_emphasis(text))
+
+    title = MARKDOWN_LINK.sub(lambda match: protect(render_heading_text(match[1])), HEADING_LITERAL.sub(literal, title.strip(" \t")))
+    return render_heading_text(title)
 
 
 def heading_anchors(text):
-    """The fragments GitHub gives the headings of a Markdown document: link text only, lowercase, punctuation dropped, spaces
-    turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
+    """The fragments GitHub gives the headings of a Markdown document: text without its markup, lowercase, punctuation dropped,
+    spaces turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
     underline inside code blocks are not headings."""
     code = code_lines(text)
     lines = text.split("\n")
     seen, anchors = {}, set()
 
     def record(title):
-        title = MARKDOWN_LINK.sub(r"\1", title).lower()
-        base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
+        title = heading_text(title).lower()
+        base = "".join("-" if ch == " " else ch for ch in title
+                       if ch.isalnum() or ch in "-_ " or unicodedata.category(ch).startswith("M"))
         count = seen.get(base, 0)
         anchor = f"{base}-{count}" if count else base
         while anchor in anchors:

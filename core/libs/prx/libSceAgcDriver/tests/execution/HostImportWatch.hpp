@@ -23,6 +23,12 @@ inline bool HostImportStoresKeepWriteWatch(const AgcDriver::Graphics::Context& c
         std::puts("skipped, host imports are unavailable: the device does not import host pointers");
         return false;
     }
+#ifdef _WIN32
+    if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr) {
+        std::puts("skipped, the device has no queue to settle host imports on: the write watch probe needs one on Windows");
+        return false;
+    }
+#endif
     const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
     AgcDriver::Graphics::Require(probe.failure == nullptr, std::string("the host import write watch probe failed at ") + (probe.failure != nullptr ? probe.failure : ""));
     if (probe.writtenAfterSubmit == 0 && probe.writtenAfterFill == 0) return true;

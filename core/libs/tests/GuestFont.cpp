@@ -6,6 +6,7 @@
 #ifndef _WIN32
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #endif
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/FontFixture.hpp"
 #include <array>
 #include <cerrno>
@@ -998,7 +999,20 @@ static void CheckOutlineBuffer() {
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool archive = argc == 2 && std::strcmp(argv[1], "--archive") == 0;
+    if (archive) {
+        const auto font = KerningFont();
+        AppArchiveFixture::WriteArchive("app0.zar", {
+            {"fonts/packed.ttf", {font.begin(), font.end()}},
+            {"fonts/loose.ttf", {'x'}},
+            {"fonts/empty.ttf", {}},
+        });
+        std::filesystem::create_directories("app0/fonts");
+        std::ofstream file("app0/fonts/loose.ttf", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
+        Require(static_cast<bool>(file));
+    }
     constexpr std::uint32_t SystemFontSet = 0x18070043u;
     const std::filesystem::path fontRoot = std::filesystem::temp_directory_path() / ("anyps5_guest_font-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(fontRoot);
@@ -1246,6 +1260,24 @@ int main() {
     FontHandle fileHandle = nullptr;
     Require(sceFontOpenFontFile(library, reinterpret_cast<const char*>(fileFontText.c_str()), 1, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle != nullptr);
     Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+    if (archive) {
+        FontHandleOpaque supplied{};
+        for (const auto mode : {1u, 2u, 3u}) {
+            fileHandle = mode == 2 ? &supplied : nullptr;
+            Require(sceFontOpenFontFile(library, "/app0/fonts/packed.ttf", mode, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle);
+            if (mode == 2) Require(fileHandle == &supplied);
+            std::uint32_t count = 0;
+            std::uint32_t code = 0;
+            Require(sceFontGetFontGlyphsCount(fileHandle, &count) == SCE_FONT_OK && count == 3);
+            Require(sceFontGetCharGlyphCode(fileHandle, 'A', &code) == SCE_FONT_OK && code == 0x80000001u);
+            Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+        }
+        fileHandle = nullptr;
+        Require(sceFontOpenFontFile(library, "/app0/fonts/loose.ttf", 1, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle);
+        Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+        fileHandle = &supplied;
+        Require(sceFontOpenFontFile(library, "/app0/fonts/empty.ttf", 1, nullptr, &fileHandle) == SCE_FONT_ERROR_FS_OPEN_FAILED && !fileHandle);
+    }
     RemovePathAlias_nid_no_patch("/font-test");
     Require(sceFontOpenFontMemory(library, fontData.data(), static_cast<std::uint32_t>(fontData.size()), nullptr, &font) == SCE_FONT_OK && font != nullptr);
     Require(sceFontGetLibrary(font, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);

@@ -18875,16 +18875,17 @@ void verifyRuntimeImageSwitchDeduplication() {
         }
         program.Info().images.push_back(image);
         program.Info().runtimeImageModes.push_back(modes);
+        auto& texel = program.CreateValue(IrOpcode::CompositeConstructU32x4, IrType::U32x4);
+        for (std::uint32_t i = 0u; i < 4u; ++i) texel.AddArgument(&zero);
+        block.AppendInstruction(&texel);
         if (read) {
             auto& op = program.CreateValue(IrOpcode::ImageRead, IrType::U32x4);
             op.AddArgument(&handle);
             op.AddArgument(&address);
+            op.AddArgument(&texel);
             op.AddArgument(&enabled);
             block.AppendInstruction(&op);
         } else {
-            auto& texel = program.CreateValue(IrOpcode::CompositeConstructU32x4, IrType::U32x4);
-            for (std::uint32_t i = 0u; i < 4u; ++i) texel.AddArgument(&zero);
-            block.AppendInstruction(&texel);
             auto& op = program.CreateValue(IrOpcode::ImageWrite, IrType::Void);
             op.AddArgument(&handle);
             op.AddArgument(&address);

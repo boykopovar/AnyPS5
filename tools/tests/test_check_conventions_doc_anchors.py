@@ -63,6 +63,96 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_closing_hashes_are_dropped_from_crlf_lines(self):
         self.assertEqual(feature("heading_anchors")("## Foo ##\r\n\r\n## Bar\r\n"), {"foo", "bar"})
 
+    def test_combining_marks_stay_in_the_fragment(self):
+        text = "# \u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd\n\n## Cafe\u0301 menu\n"
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"\u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd", "cafe\u0301-menu"})
+
+    def test_underscore_emphasis_is_markup_and_other_underscores_are_text(self):
+        text = ("## _italics_ in names\n\n## __Setup__ (_draft_)\n\n## snake_case `_private_` \\_literal\\_\n\n"
+                "## [_ZN3FooE_]\n\n## [_ZN3Bar, _ZN3BazE_]\n\n## [_Guide_](guide.md)s\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"italics-in-names", "setup-draft", "snake_case-_private_-_literal_", "zn3fooe",
+                          "_zn3bar-zn3baze", "guides"})
+
+    def test_crossing_emphasis(self):
+        text = ("## *foo _bar* baz_\n\n## **foo __bar** baz__\n\n## *foo _bar_* baz_\n\n"
+                "## _foo *bar_ baz*\n\n## a*b _c*d e_\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"foo-_bar-baz_", "foo-__bar-baz__", "foo-bar-baz_", "foo-bar-baz", "ab-_cd-e_"})
+
+    def test_rejected_emphasis_openers(self):
+        text = "## " + "_a!__!" * 4000 + "_\n"
+        self.assertEqual(feature("heading_anchors")(text), {"_a" * 3998 + "a_a"})
+
+    def test_link_title_backticks(self):
+        text = ('## [Guide](guide.md "a ` character") and `code`\n\n'
+                "## [Guide](docs/`path) and `code`\n\n"
+                "## [Guide](`path) and `code`\n\n"
+                "## [Guide]( x(y).md (a ` title)) and `code`\n\n"
+                '## [Guide](<x (a)> "a ) ` title") and `_code_`\n\n'
+                "## [`array[0]`](a 'a ` title') and `x`\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"guide-and-code", "guide-and-code-1", "guide-and-code-2", "guide-and-code-3",
+                          "guide-and-_code_", "array0-and-x"})
+
+    def test_a_destination_without_a_link_label_keeps_its_markup_rules(self):
+        self.assertEqual(feature("heading_anchors")("## a](_x_)\n\n## [b] c](_y_)\n"), {"ax", "b-cy"})
+
+    def test_nested_brackets_in_a_link_label(self):
+        text = "## [a [b] c](u)\n\n## [d [e] f](_u_) g\n\n## [h [i](j) k](l)\n"
+        self.assertEqual(feature("heading_anchors")(text), {"a-b-c", "d-e-f-g", "h-i-kl"})
+
+    def test_an_unclosed_label_after_many_links(self):
+        self.assertEqual(feature("heading_anchors")("## [" + "[a](b)" * 4000 + "[[](u)\n"), {"a" * 4000})
+
+    def test_a_non_ascii_attribute_name_is_not_a_tag(self):
+        text = '## x <a \u00e9="1"> y\n\n## z <a data-e="\u00e9"> y\n'
+        self.assertEqual(feature("heading_anchors")(text), {"x-a-\u00e91-y", "z--y"})
+
+    def test_a_code_span_after_an_escaped_backtick(self):
+        self.assertEqual(feature("heading_anchors")("## \\``_foo_`\n"), {"_foo_"})
+
+    def test_spaces_left_inside_the_rendered_heading_are_kept(self):
+        text = '## ` a`\n\n## `b `\n\n## &#32;c\n\n## <a id="d"></a> d\n\n## e <br>\n'
+        self.assertEqual(feature("heading_anchors")(text), {"-a", "b-", "-c", "-d", "e-"})
+
+    def test_formatting_does_not_make_a_repeated_heading_different(self):
+        self.assertEqual(feature("heading_anchors")("## _Notes_\n\n## Notes\n"), {"notes", "notes-1"})
+
+    def test_code_spans_keep_link_syntax(self):
+        self.assertEqual(feature("heading_anchors")("## `[a](b)` and [`c[0]`](x.md)\n"), {"ab-and-c0"})
+
+    def test_html_tags_and_entities_in_headings_are_markup(self):
+        text = ("## Press <kbd>Enter</kbd> now\n\n## change [ctype<char> widen]\n\n## `vector<int>` &amp; `&amp;`\n\n"
+                "## a < b > c\n\n## <https://example.test/a>\n\n## <a id=\"x\"></a> Setup\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"press-enter-now", "change-ctype-widen", "vectorint--amp", "a--b--c", "httpsexampletesta", "-setup"})
+
+    def test_heading_code_padding(self):
+        text = ("## Use ` foo_bar ` now\n\n## Use `foo_bar` now\n\n## Use `` `key` `` now\n\n"
+                "## Use `  padded  ` now\n\n## Use `  ` now\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"use-foo_bar-now", "use-foo_bar-now-1", "use-key-now", "use--padded--now", "use----now"})
+
+    def test_heading_angle_destinations(self):
+        text = ("## See [Usage](<USAGE (Windows).md>) notes\n\n## See [Usage](<guide.md>) notes\n\n"
+                "## [A](<files/(one)/a.md>) and [B](<files/(two)/b.md>)\n\n"
+                "## Example `[A](<files/(one)/a.md>)`\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"see-usage-notes", "see-usage-notes-1", "a-and-b", "example-afilesoneamd"})
+
+    def test_escaped_markup(self):
+        text = ("## Use &copycat; or &copy; here\n\n## Shortcut \ue0001\ue001 menu\n\n"
+                "## More \ue0000\ue001 and `code`\n\n## A &#95; B\n")
+        self.assertEqual(feature("heading_anchors")(text),
+                         {"use-copycat-or--here", "shortcut-1-menu", "more-0-and-code", "a-_-b"})
+
+    def test_underscores_in_link_labels(self):
+        text = ('## _em_Notes[A_b_](<p q.md>)foo_bar\n\n## [_Build_](<a (b).md> "Usage") steps\n\n'
+                '## _See [`_x_`](guide.md) now_\n')
+        self.assertEqual(feature("heading_anchors")(text), {"_em_notesa_b_foo_bar", "build-steps", "see-_x_-now"})
+
     def test_tabs_and_non_breaking_spaces_in_headings_are_dropped(self):
         text = "## Foo\tBar\n\n## Foo\u00a0Bar\n\n## Foo Bar\n"
         self.assertEqual(feature("heading_anchors")(text), {"foobar", "foobar-1", "foo-bar"})
@@ -186,6 +276,14 @@ class DocAnchorCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_link_to_a_tamil_heading_of_the_same_document_passes(self):
+        heading = "\u0b85\u0bb1\u0bbf\u0bae\u0bc1\u0b95\u0bae\u0bcd"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, {"README.md": "Readme\n"}, {"README.md": f"[top](#{heading})\n\n# {heading}\n"})
             result = self.run_checker(root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

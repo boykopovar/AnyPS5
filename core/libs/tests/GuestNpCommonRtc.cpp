@@ -1,5 +1,6 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceRtc/include/Rtc.hpp"
 #include <cerrno>
 #include <cstdint>
@@ -25,6 +26,17 @@ template <typename Function> static bool Throws(Function function) {
         function();
     } catch (...) {
         return true;
+    }
+    return false;
+}
+
+template <typename Function> static bool RaisesGuestFault(Function function) {
+    try {
+        function();
+    } catch (const GuestFaultError&) {
+        return true;
+    } catch (...) {
+        return false;
     }
     return false;
 }
@@ -318,6 +330,20 @@ int main() {
     NpTime sum{low.tick};
     CHECK(Throws([&] { _ZN3sce2np4TimeplERKS1_(&sum, unmapped); }) && sum.tick == low.tick);
     CHECK(Throws([&] { _ZN3sce2np4TimeplERK10SceRtcTick(&sum, unmapped); }) && sum.tick == low.tick);
+    errno = 71;
+    for (NpTime* self : {static_cast<NpTime*>(nullptr), reinterpret_cast<NpTime*>(std::uintptr_t{0x10})}) {
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4Time15AddMicroSecondsEl(self, 1); }));
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4Time10AddSecondsEl(self, 1); }));
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4Time10AddMinutesEl(self, 1); }));
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4Time8AddHoursEl(self, 1); }));
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4Time7AddDaysEl(self, 1); }));
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4TimeplERKS1_(self, &low); }));
+        CHECK(RaisesGuestFault([&] { _ZN3sce2np4TimeplERK10SceRtcTick(self, &low); }));
+    }
+    CHECK(errno == 71);
+    NpTime wrapped{~0ull};
+    CHECK(_ZN3sce2np4Time15AddMicroSecondsEl(&wrapped, 1) == &wrapped && wrapped.tick == 0);
+    CHECK(_ZN3sce2np4Time7AddDaysEl(&wrapped, -1) == &wrapped && wrapped.tick == ~0ull - 86400000000ull + 1);
     RtcTick parsed{1};
     CHECK(sceNpRtcParseRFC3339(&parsed, "1970-01-01T00:00:00.00Z") == 0 && parsed.tick == unixEpochTick);
     parsed.tick = 1;

@@ -2749,18 +2749,18 @@ int APS5_VABI sceAjmFinalize(uint32_t context) {
 
 int APS5_VABI sceAjmModuleRegister(uint32_t context, uint32_t codec, int64_t reserved) {
     if (reserved != 0) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    std::lock_guard lock(g_lock);
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     if (!Registerable(codec)) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    std::lock_guard lock(g_lock);
     if (Registered(context, codec)) return SCE_AJM_ERROR_CODEC_ALREADY_REGISTERED;
     g_registeredCodecs[context] |= 1u << codec;
     return 0;
 }
 
 int APS5_VABI sceAjmModuleUnregister(uint32_t context, uint32_t codec) {
+    std::lock_guard lock(g_lock);
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     if (!Registerable(codec)) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    std::lock_guard lock(g_lock);
     if (!Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
     for (const auto& [id, instance] : g_instances)
         if (instance->context == context && instance->codec == codec) return SCE_AJM_ERROR_BUSY;
@@ -2784,9 +2784,9 @@ int APS5_VABI sceAjmMemoryUnregister(uint32_t context, void* ptr) {
 int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
     if (!instance) return SCE_AJM_ERROR_INVALID_PARAMETER;
     if ((flags & 0x380u) >= 0x180u || (flags & 0x2400u) == 0x2000u || (flags & INSTANCE_RESERVED_FLAGS) != 0) return SCE_AJM_ERROR_INVALID_FLAGS;
+    std::lock_guard lock(g_lock);
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     if (!Registerable(codec) && !SystemCodec(codec)) NotImplemented_nid_no_patch("sceAjmInstanceCreate (a codec id sceAjmModuleRegister refuses)");
-    std::lock_guard lock(g_lock);
     if (!SystemCodec(codec) && !Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
     auto created = std::make_unique<Instance>();
     created->context = context;
@@ -2797,12 +2797,14 @@ int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t fl
         created->initialized = true;
     }
     if (codec == CODEC_M4AAC) CheckAacFlags(flags);
+    const std::uint32_t start = g_nextInstance.load(std::memory_order_relaxed);
     for (std::uint32_t attempt = 0; attempt < 0x4000; ++attempt) {
-        const std::uint32_t id = (codec << 14) | (g_nextInstance.fetch_add(1, std::memory_order_relaxed) & 0x3FFF);
+        const std::uint32_t id = (codec << 14) | ((start + attempt) & 0x3FFF);
         if (g_instances.contains(id)) continue;
         const bool copied = GuestCopyOut_nid_no_patch(instance, &id, sizeof(id));
         if (!copied) return SCE_AJM_ERROR_INVALID_PARAMETER;
         g_instances.emplace(id, std::move(created));
+        g_nextInstance.store(start + attempt + 1, std::memory_order_relaxed);
         AJM_TRACE("[ajm] instance create: context %u, codec %u, flags 0x%llx -> instance %u\n", context, codec, static_cast<unsigned long long>(flags), id);
         return 0;
     }
@@ -2810,9 +2812,9 @@ int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t fl
 }
 
 int APS5_VABI sceAjmInstanceDestroy(uint32_t context, uint32_t instance) {
+    std::lock_guard lock(g_lock);
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     AJM_TRACE("[ajm] instance %u destroy\n", instance);
-    std::lock_guard lock(g_lock);
     const auto found = g_instances.find(instance);
     if (found == g_instances.end() || found->second->context != context) return SCE_AJM_ERROR_INVALID_INSTANCE;
     g_instances.erase(found);
