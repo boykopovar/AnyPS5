@@ -3351,6 +3351,7 @@ void Recorder::CountPresent() {
     }
     submissionsAtPresent.store(submissionSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
     ReferenceStorage::Shared().ReleaseIdle();
+    ReleaseIdleUploadCopy();
 }
 
 std::uint64_t Recorder::Presents() {
