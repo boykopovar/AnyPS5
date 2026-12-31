@@ -1,3 +1,4 @@
+#include "prx/libSceSaveData/include/Api.hpp"
 #include "prx/libSceSaveData.native/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -304,7 +305,9 @@ static void CheckNullArguments() {
     Require(sceSaveDataDirNameSearch2(&unterminatedCond, &result) == 0, "a dir_name ending in its last byte is accepted by sceSaveDataDirNameSearch2");
     Require(sceSaveDataGetConvertProgress(nullptr) == SaveDataErrorParameter, "null progress returns PARAMETER in sceSaveDataGetConvertProgress");
     float progress = 0.0f;
+    Require(sceSaveDataTerminate() == 0, "SaveData must terminate");
     Require(sceSaveDataGetConvertProgress(&progress) == -2137063423, "uninitialized convert progress returns NOT_INITIALIZED");
+    Require(sceSaveDataInitialize3(nullptr) == 0, "SaveData must initialize again");
     Require(sceSaveDataCheckIpmiIfSize() == 0, "sceSaveDataCheckIpmiIfSize succeeds");
     Require(sceSaveDataDebug() == 0, "sceSaveDataDebug succeeds");
     Require(sceSaveDataDebugCheckBackupData() == 0, "sceSaveDataDebugCheckBackupData succeeds");
@@ -401,6 +404,7 @@ int main() {
     std::filesystem::current_path(root);
     int status = 0;
     try {
+        Require(sceSaveDataInitialize3(nullptr) == 0, "SaveData must initialize");
         SearchAndMount();
         SortByKey();
         OtherTitle();
@@ -410,6 +414,7 @@ int main() {
         UnsetParamsReportDirectoryTime();
         CheckNullArguments();
         CheckUnmappedArguments();
+        Require(sceSaveDataTerminate() == 0, "SaveData must terminate");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         status = 1;
