@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -56,6 +57,9 @@ constexpr std::uint8_t Sentinel = 0xc7;
 constexpr std::uint32_t DepthInfo32Float = 3u | (24u << 4u);
 constexpr std::uint32_t DepthTestAlwaysAndWrite = 0x76u;
 constexpr float DrawnDepth = 0.5f;
+constexpr std::uint32_t DepthInfo16Unorm = 1u | (24u << 4u);
+constexpr std::uint32_t StencilInfo8 = 1u | (24u << 4u);
+constexpr std::uint8_t DrawnStencil = 0x5b;
 constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 constexpr std::size_t VertexOffset = 0x2000;
 constexpr std::uint32_t ComputeQueue = 0x30;
@@ -70,6 +74,7 @@ std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
 std::byte* Copied = nullptr;
 std::byte* DepthPlane = nullptr;
+std::byte* StencilPlane = nullptr;
 
 alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
     0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70,
@@ -483,6 +488,72 @@ void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
     Require(drawn == expected, std::string("queued index read: ") + phase + ": the copy of " + std::to_string(bytes) + " bytes holds " + std::to_string(drawn) + " texels of the depth drawn before it, expected " + std::to_string(expected));
 }
 
+enum class DrawnPlane { Depth32, Depth16, Stencil };
+
+std::string PacketStoreLoss(DrawnPlane kind, const char* packet, bool together, const std::function<std::vector<std::uint32_t>(std::uint64_t)>& store, std::size_t stored) {
+    auto* const memory = kind == DrawnPlane::Stencil ? StencilPlane : DepthPlane;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
+    std::memset(memory, Sentinel, Block);
+    std::memset(Copied, 0, PoolBytes);
+    ResetPool();
+    auto registers = DepthRegisters();
+    if (kind == DrawnPlane::Depth16) registers.emplace_back(0x010, DepthInfo16Unorm);
+    if (kind == DrawnPlane::Stencil) {
+        const auto low = static_cast<std::uint32_t>(address >> 8u);
+        const auto high = static_cast<std::uint32_t>(address >> 40u);
+        registers.insert(registers.end(), {{0x011, StencilInfo8}, {0x013, low}, {0x015, low}, {0x01b, high}, {0x01d, high}, {0x200, DepthTestAlwaysAndWrite | 0x701u}, {0x10b, 0x333u}, {0x10c, 0x01ffff00u | DrawnStencil}});
+    }
+    auto words = Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, registers);
+    const auto packets = store(address + 4096u);
+    if (together) {
+        words.insert(words.end(), packets.begin(), packets.end());
+        Submit(words, packet);
+    } else {
+        Submit(words, packet);
+        AgcDriverWaitIdle_nid_postfix();
+        Submit(packets, packet);
+    }
+    Submit(CopyFrom(memory, Block), packet);
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+    std::vector<std::uint32_t> plane(Block / sizeof(std::uint32_t));
+    AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Copied)), std::as_writable_bytes(std::span(plane)));
+    const auto drawnWord = kind == DrawnPlane::Depth32 ? std::bit_cast<std::uint32_t>(DrawnDepth) : kind == DrawnPlane::Depth16 ? 0x80008000u : DrawnStencil * 0x01010101u;
+    const auto texelBytes = kind == DrawnPlane::Depth32 ? 4u : kind == DrawnPlane::Depth16 ? 2u : 1u;
+    const auto covered = std::min<std::size_t>(Block, static_cast<std::size_t>(Width) * Height * texelBytes) / sizeof(std::uint32_t);
+    const auto drawn = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), drawnWord));
+    const auto kept = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), StoredWord));
+    if (kept == stored && drawn <= covered && drawn + stored >= covered) return {};
+    const char* const name = kind == DrawnPlane::Depth32 ? "32-bit depth" : kind == DrawnPlane::Depth16 ? "16-bit depth" : "stencil";
+    return std::string("\n  ") + packet + (together ? " in the draw's submission, " : " in the next submission, ") + name + ": " + std::to_string(kept) + " of " + std::to_string(stored) + " stored words, " + std::to_string(drawn) + " of " + std::to_string(covered) + " drawn words";
+}
+
+void StorePacketsIntoDrawnPlanes() {
+    const auto polled = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
+    const auto low = [](std::uint64_t address) { return static_cast<std::uint32_t>(address); };
+    const auto high = [](std::uint64_t address) { return static_cast<std::uint32_t>(address >> 32u); };
+    const auto writeOne = [&](std::uint64_t to) { return std::vector<std::uint32_t>{0xc0033700u, 0x00100500u, low(to), high(to), StoredWord}; };
+    const auto writeMany = [&](std::uint64_t to) {
+        std::vector<std::uint32_t> words{0xc0423700u, 0x00100500u, low(to), high(to)};
+        words.insert(words.end(), 64, StoredWord);
+        return words;
+    };
+    const auto release = [&](std::uint64_t to) { return std::vector<std::uint32_t>{0xc0064900u, 0x06200504u, 0x20000000u, low(to), high(to), StoredWord, 0u, 0u}; };
+    const auto conditional = [&](std::uint64_t to) { return std::vector<std::uint32_t>{0xc0074500u, 0x110u, low(polled), high(polled), 0u, 0u, low(to), high(to), StoredWord}; };
+    const auto copyData = [&](std::uint64_t to) { return std::vector<std::uint32_t>{0xc0044000u, 0x00100505u, StoredWord, 0u, low(to), high(to)}; };
+    std::string lost;
+    for (const auto kind : {DrawnPlane::Depth32, DrawnPlane::Depth16, DrawnPlane::Stencil}) {
+        for (const bool together : {false, true}) {
+            lost += PacketStoreLoss(kind, "WRITE_DATA of 1 word", together, writeOne, 1);
+            lost += PacketStoreLoss(kind, "WRITE_DATA of 64 words", together, writeMany, 64);
+            lost += PacketStoreLoss(kind, "RELEASE_MEM", together, release, 1);
+            lost += PacketStoreLoss(kind, "COND_WRITE", together, conditional, 1);
+            lost += PacketStoreLoss(kind, "COPY_DATA", together, copyData, 1);
+        }
+    }
+    Require(lost.empty(), "queued index read: packet stores into a drawn plane left" + lost);
+}
+
 }
 
 int main() {
@@ -502,9 +573,11 @@ int main() {
         Pool = AllocateWatched(PoolBytes);
         Copied = AllocateWatched(PoolBytes);
         DepthPlane = AllocateWatched(PoolBytes);
+        StencilPlane = AllocateWatched(Block);
         GuestAllocations::Mutation().Add(Pool, PoolBytes, true, true, true);
         GuestAllocations::Mutation().Add(Copied, PoolBytes, true, true, true);
         GuestAllocations::Mutation().Add(DepthPlane, PoolBytes, true, true, true);
+        GuestAllocations::Mutation().Add(StencilPlane, Block, true, true, true);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         Register(PixelLoadShader, PixelLoadCode.data(), sizeof(PixelLoadCode), 1);
@@ -593,6 +666,7 @@ int main() {
             CopyDrawnDepth(bytes, false, "a copy out of a depth plane drawn in an earlier submission");
             CopyDrawnDepth(bytes, true, "a copy out of a depth plane whose draw is still queued");
         }
+        StorePacketsIntoDrawnPlanes();
         std::puts("queued index read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;
