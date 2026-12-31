@@ -1905,12 +1905,12 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     load->transfer = nullptr;
     if (load->usesNetwork && !isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
-    if (reason.ShowsPage()) return webPageLoadErrorPage(*load, reason, isNetworkFailure);
+    if (reason.ShowsPage()) return webPageLoadErrorPage(*load, reason);
     post(&PageLoader::didFinishProgress);
     if (isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
 }
 
-void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason, bool isNetworkFailure) {
+void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason) {
     const auto& address = reason.address ? *reason.address : failed.requestURL;
     const auto request = ParseURL(address.empty() ? "about:blank" : address);
     const auto load = MakeLoad();
@@ -1921,7 +1921,7 @@ void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadErro
     load->settings = documentSettings();
     load->pageSettings = failed.pageSettings;
     ReadContent(*load, kPageLoad);
-    load->usesNetwork = isNetworkFailure || IsOfNetwork(request);
+    load->usesNetwork = IsOfNetwork(request);
     load->isErrorPage = true;
     webPageLoad(load);
 }
@@ -1937,7 +1937,7 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     webPageReloads = static_cast<bool>(load->targetItem);
     if (!load->isErrorPage) post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
-    if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(true); });
+    if (load->usesNetwork || load->isErrorPage) post([usesNetwork = load->usesNetwork](PageLoader& loader) { loader.setNetworkRequestsInProgress(usesNetwork); });
     if (!load->readsAddress) return postToWebPage([load](PageLoader& loader) { loader.webPageShowDocument(load); });
     if (!ParseURL(load->requestURL).isValid) return webPageEndProvisionalLoad(CannotShowURLError());
     if (load->usesNetwork) {
