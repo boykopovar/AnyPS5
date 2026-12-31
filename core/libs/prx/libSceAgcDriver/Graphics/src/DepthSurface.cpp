@@ -6709,6 +6709,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
+            other->scannedEpoch = 0;
             if (!other->MirrorPending() || other->MirrorStorage()->StoresThroughImport()) other->DropMirror();
         }
     }
