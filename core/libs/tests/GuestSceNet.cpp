@@ -3807,7 +3807,7 @@ static void CheckCallsOnKernelSockets() {
     Require(sceNetRecv(accepted, received, 2, 0x40) == 2 && std::memcmp(received, "ab", 2) == 0);
     NetIovec input{received, 2};
     NetMsghdr message{nullptr, 0, &input, 1, nullptr, 0, 0};
-    Require(sceNetRecvmsg(accepted, &message, 0x40) == 2 && std::memcmp(received, "cd", 2) == 0);
+    Require(sceNetRecvmsg(accepted, &message, 0x40) == 2 && std::memcmp(received, "cd", 2) == 0 && message.flags == 0);
     Require(Failed(sceNetRecv(accepted, received, 1, 0x80), 35));
     Require(sceNetShutdown(client, 1) == 0 && sceNetRecv(accepted, received, 1, 0) == 0);
     Require(Failed(sceNetSend(client, "x", 1, 0), 32));
