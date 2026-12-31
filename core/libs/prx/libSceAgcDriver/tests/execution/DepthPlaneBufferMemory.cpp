@@ -729,6 +729,42 @@ void DrawSmallerAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastC
     Require(last == smaller.width * smaller.height && last + held == plane.size(), "after a smaller draw on both sides of a held whole draw over " + std::to_string(mappings) + " mappings, " + std::to_string(last) + " texels of the last and " + std::to_string(held) + " of the held draw are in memory");
 }
 
+struct DrawnRows {
+    std::uint32_t width;
+    std::uint32_t rows;
+    std::uint32_t block = 0;
+};
+
+void DrawAfterHeldDraws(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::span<const DrawnRows> held, std::span<const DrawnRows> after) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths));
+    float depth = 0.25f;
+    std::string order;
+    const auto draw = [&](const DrawnRows& drawn) {
+        depth += 0.0625f;
+        order += " " + std::to_string(drawn.width) + "x" + std::to_string(drawn.rows) + "+" + std::to_string(drawn.block);
+        const Surface target{address + drawn.block * Block, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+        const auto covered = drawn.width * drawn.rows;
+        Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {drawn.width, drawn.rows}, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "a draw did not cover:" + order);
+    };
+    {
+        const QueuedRead read(address, depthBytes);
+        for (const auto& drawn : held) draw(drawn);
+        order += " |";
+    }
+    for (const auto& drawn : after) draw(drawn);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, depthBytes));
+    device.WaitIdle();
+    const auto expected = std::size_t{after.back().width} * after.back().rows;
+    const auto last = static_cast<std::size_t>(std::ranges::count(plane, depth));
+    Require(last == expected, "of the last draw after held draws," + order + ", " + std::to_string(last) + " of " + std::to_string(expected) + " texels are in memory");
+}
+
 void StoreAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool sameSurface) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
@@ -1151,6 +1187,11 @@ int main(int argc, char** argv) {
         DrawTwiceOverHeldStores(*device, shaders, depth);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) DrawHalfOverHeldDraw(*device, shaders, depth);
         for (const std::size_t mappings : {1u, 2u}) DrawSmallerAroundHeldDraw(*device, shaders, depth, mappings);
+        for (const std::uint32_t first : {256u, 255u}) {
+            for (const std::uint32_t last : {256u, 255u}) DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{256, first}, DrawnRows{256, 128}}, std::array{DrawnRows{256, last}});
+        }
+        DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{256, 128}, DrawnRows{128, 128, 1}, DrawnRows{128, 128}}, std::array{DrawnRows{256, 128}});
+        DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{128, 128, 1}, DrawnRows{128, 100}, DrawnRows{256, 128}, DrawnRows{256, 256}}, std::array{DrawnRows{128, 128, 1}, DrawnRows{256, 256}});
         for (const std::uint32_t slice : {0u, 1u, 3u}) {
             if (slice != 0u && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) continue;
             for (const bool stencil : {true, false}) {
