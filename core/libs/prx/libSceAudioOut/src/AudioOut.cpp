@@ -732,7 +732,7 @@ int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, s
     if (freq == 0) {
         return -2144993272;
     }
-    if (rejectHighFormat && type == PORT_TYPE_MAIN && param > 7u) {
+    if (rejectHighFormat && type == PORT_TYPE_MAIN && (param & ~0x700F0000u) > 7u) {
         return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT;
     }
 
