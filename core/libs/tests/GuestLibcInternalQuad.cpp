@@ -296,6 +296,12 @@ void TestArgumentMemory(Quad quad, Quadph quadph, const char* name) {
     Require(Throws<std::invalid_argument>([&] { quad(last, 0); }), name);
     Require(Throws<std::invalid_argument>([&] { quadph(last, T(1.5)); }), name);
     Require(std::memcmp(edge, &argument, bytes) == 0, name);
+
+    GuardedBuffer split;
+    split.ReadableAfter();
+    unsigned char* const front = split.At<unsigned char>(1);
+    *front = 0x55;
+    Require(Throws<std::invalid_argument>([&] { quadph(reinterpret_cast<T*>(front), T(0.1)); }) && *front == 0x55, name);
 }
 
 template <typename T, typename Quad>

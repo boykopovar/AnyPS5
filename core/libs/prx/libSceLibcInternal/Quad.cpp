@@ -1,6 +1,7 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -230,7 +231,11 @@ unsigned int WithArgument(T* px, const char* function, TReduce reduce) {
     const unsigned int quadrant = reduce(x);
     if (std::memcmp(&x, &argument, ValueBytes<T>) == 0) return quadrant;
     const int reducedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(px, &x, ValueBytes<T>);
+    bool written = false;
+    {
+        const GuestArena::HostWrite guard(px, ValueBytes<T>);
+        written = guard.Open() && GuestWritable_nid_no_patch(px, ValueBytes<T>) && GuestCopyOut_nid_no_patch(px, &x, ValueBytes<T>);
+    }
     errno = reducedErrno;
     require(written, ": unwritable argument");
     return quadrant;
