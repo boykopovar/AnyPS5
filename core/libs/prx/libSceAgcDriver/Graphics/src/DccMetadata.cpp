@@ -196,16 +196,16 @@ std::optional<DccKeys> MemoizedKeys(std::uint64_t begin, std::uint64_t end) {
     auto* recorder = MemoRecorder(memo);
     for (auto it = memo.entries.begin(); it != memo.entries.end(); ++it) {
         if (it->begin > begin || it->end < end) continue;
-        const auto bytes = static_cast<std::size_t>(it->end - it->begin);
+        const auto bytes = static_cast<std::size_t>(end - begin);
         bool pending = false;
         if (recorder != nullptr) {
             if (GuestMemory::GpuMutex().HeldByThisThread()) {
                 // The open batch is never signaled (also with APS5_NO_SYNC_THROUGH, where the info
                 // carries the open flag with the newest in-flight batch's fence state).
-                const auto info = recorder->DescribePendingWrite(it->begin, bytes);
+                const auto info = recorder->DescribePendingWrite(begin, bytes);
                 pending = info.has_value() && !info->signaled;
             } else {
-                pending = Recorder::SnapshotWriteOverlaps(it->begin, bytes);
+                pending = Recorder::SnapshotWriteOverlaps(begin, bytes);
             }
         }
         if (!pending) {
@@ -301,10 +301,16 @@ struct LandedKeys {
     bool unknown = false;
 };
 
+bool memoryShows(DccKeys keys, std::uint64_t begin, std::size_t count) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(begin);
+    return ByteKeys(bytes[0]) == keys && AllKeysEqual(bytes + 1, count - 1, bytes[0]);
+}
+
 LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin, std::size_t count) {
     auto writes = recorder.PendingWritesOver(begin, count);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwritten{{begin, begin + count}};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
     LandedKeys landed;
     const auto see = [&](int key) {
         if (landed.value < 0) landed.value = key;
@@ -314,13 +320,15 @@ LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin,
         if (landed.mixed || unwritten.empty()) break;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
         bool covered = false;
+        const bool known = write.value >= 0 || write.word >= 0;
         for (const auto& [from, to] : unwritten) {
             if (write.end <= from || to <= write.begin) {
                 rest.emplace_back(from, to);
                 continue;
             }
             covered = true;
-            if (write.value < 0 && write.word >= 0) {
+            if (known && write.finished) stored.emplace_back(std::max(from, write.begin), std::min(to, write.end));
+            else if (known && write.value < 0) {
                 const auto first = std::max(from, write.begin);
                 const auto last = std::min(std::min(to, write.end), first + 4u);
                 for (auto byte = first; byte < last; ++byte) see(static_cast<int>((static_cast<std::uint64_t>(write.word) >> (8u * ((byte - write.begin) % 4u))) & 0xffu));
@@ -330,10 +338,11 @@ LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin,
         }
         unwritten = std::move(rest);
         if (!covered) continue;
-        if (write.value >= 0) see(write.value);
-        else if (write.word < 0) landed.unknown = true;
+        if (!known) landed.unknown = true;
+        else if (write.value >= 0 && !write.finished) see(write.value);
     }
-    for (const auto& [from, to] : unwritten) {
+    stored.insert(stored.end(), unwritten.begin(), unwritten.end());
+    for (const auto& [from, to] : stored) {
         if (landed.mixed) break;
         const auto* keys = reinterpret_cast<const std::uint8_t*>(from);
         if (AllKeysEqual(keys + 1, static_cast<std::size_t>(to - from) - 1, keys[0])) see(keys[0]);
@@ -361,8 +370,10 @@ std::optional<DccKeys> PendingStoreKeys(Recorder& recorder, std::uint64_t begin,
         PublishShadow(begin, count, PublishScope::Whole, PublishReason::Keys);
         if (AnyShadowedOverlaps(begin, count)) return std::nullopt;
     }
-    if (note != 0 && recorder.NewestWriteNote(begin, count) == note) return keys;
+    const bool newest = note != 0 && recorder.NewestWriteNote(begin, count) == note;
+    if (newest && !recorder.PendingWriteSettled(begin, count)) return keys;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), count)) return std::nullopt;
+    if (newest && memoryShows(keys, begin, count)) return keys;
     const auto landed = KeysAfterPendingWrites(recorder, begin, count);
     if (landed.mixed) return DccKeys::Mixed;
     if (landed.unknown || landed.value < 0) return std::nullopt;
@@ -416,7 +427,9 @@ bool LayoutFor(VkFormat format, Layout& layout) {
         case VK_FORMAT_R16G16_SINT: layout = {2, {16, 16}, Kind::Sint}; return true;
         case VK_FORMAT_R16G16_SFLOAT: layout = {2, {16, 16}, Kind::Float}; return true;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: layout = {3, {11, 11, 10}, Kind::Float}; return true;
-        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: layout = {3, {5, 6, 5}, Kind::Unorm}; return true;
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: layout = {4, {1, 5, 5, 5}, Kind::Unorm}; return true;
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: layout = {4, {8, 8, 8, 8}, Kind::Unorm}; return true;
@@ -725,13 +738,14 @@ bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std:
         std::fill(bytes.begin(), bytes.end(), std::byte{0});
         return true;
     }
+    const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
+    const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
+    const bool unknownWithoutAlpha = format == VK_FORMAT_R5G6B5_UNORM_PACK16 && color != alpha;
     Layout layout{};
-    if (!IsDccClear(keys) || keys == DccKeys::ClearRegister || !LayoutFor(format, layout)) {
+    if (!IsDccClear(keys) || keys == DccKeys::ClearRegister || unknownWithoutAlpha || !LayoutFor(format, layout)) {
         std::fill(bytes.begin(), bytes.end(), std::byte{0});
         return false;
     }
-    const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
-    const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
     const bool singleComponentColor = layout.channels == 1 && !alphaOnMsb && !ShaderRecompiler::GcnGuestShaders();
     int alphaChannel = -1;
     if (layout.channels != 3 && !singleComponentColor) alphaChannel = alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;

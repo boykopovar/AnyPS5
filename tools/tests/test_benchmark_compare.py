@@ -139,6 +139,18 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["mean_frame_ms"], 100)
         self.assertTrue(result["warnings"])
 
+    def test_equal_spans_have_equal_fps(self):
+        runs = []
+        for arm, commit, start, end in (("baseline", BASE, 1.002, 2.002), ("candidate", CHANGE, 1.003, 2.003)):
+            intervals = [benchmark_interval([round(start * 1e6)], end=start),
+                         benchmark_interval([10000] * 100, start=start, end=end, first=1)]
+            path = self.write_capture(arm + ".json.gz", benchmark_capture(intervals, commit))
+            runs.append({"id": arm, "arm": arm, "pair": "1", "capture": path.name, "intervals": [1, 1]})
+        report = benchmark_compare.compare_benchmark_runs(self.write_series(runs), require_matching_context=True)
+        self.assertEqual(report["pairs"][0]["metrics"]["fps"],
+                         {"baseline": 100, "candidate": 100, "change": 0, "change_pct": 0})
+        self.assertEqual(report["aggregate"]["metrics"]["fps"]["mean_change_pct"], 0)
+
     def test_selected_complete_intervals_exclude_startup_and_keep_ordinals(self):
         data = benchmark_capture([benchmark_interval([1000000] * 2, end=2),
                                   benchmark_interval([10000] * 100, start=2, end=3, first=2),
@@ -206,6 +218,24 @@ class BenchmarkCompareTests(unittest.TestCase):
         result = self.summarize(benchmark_capture([benchmark_interval([])]))
         self.assertTrue(any("no recorded frame intervals" in warning for warning in result["warnings"]))
         self.assertFalse(any("serialization precision" in warning for warning in result["warnings"]))
+
+    def test_raw_duration_warning_respects_microsecond_truncation(self):
+        for excess_us, warn in ((999, False), (1001, True), (-1099, False), (-1101, True)):
+            with self.subTest(excess_us=excess_us):
+                frames = [12000] * 99 + [12000 + excess_us]
+                interval = benchmark_interval(frames, start=2.4, end=3.6, first=200)
+                result = self.summarize(benchmark_capture([interval]))
+                self.assertEqual(any("serialization precision" in warning for warning in result["warnings"]), warn)
+
+    def test_pooled_duration_warning_uses_shared_boundaries(self):
+        first = benchmark_interval([12006] * 100, start=2.4, end=3.6, first=200)
+        second = benchmark_interval([12006] * 100, start=3.6, end=4.8, first=300)
+        capture = benchmark_capture([first, second])
+        for selected in ((0, 1), (1, 1)):
+            self.assertFalse(self.summarize(capture, selected)["warnings"])
+        self.assertTrue(any("serialization precision" in warning for warning in self.summarize(capture)["warnings"]))
+        second["frame_us"] = [11994] * 100
+        self.assertFalse(self.summarize(capture)["warnings"])
 
     def test_zero_microsecond_frames_are_legal_without_infinite_throughput(self):
         metrics = self.summarize(benchmark_capture([benchmark_interval([0, 0], end=0.001)]))["metrics"]
@@ -505,6 +535,28 @@ class BenchmarkCompareTests(unittest.TestCase):
                         second.write_bytes(gzip.compress(serialized, mtime=1) if compress else serialized)
                         with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
                             benchmark_compare.compare_benchmark_runs(manifest)
+
+    def test_reserialized_numeric_fields_cannot_count_as_an_independent_run(self):
+        runs = self.abba()[:2]
+        first, second = (self.root / attempt["capture"] for attempt in runs)
+        capture = json.loads(gzip.decompress(first.read_bytes()))
+        manifest = self.write_series(runs)
+        for field, value in (("start_s", -0.0), ("end_s", 1.0), ("gpu_busy_ms", 20.0)):
+            with self.subTest(field=field):
+                rewritten = copy.deepcopy(capture)
+                rewritten["intervals"][0][field] = value
+                second.write_text(json.dumps(rewritten), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
+                    benchmark_compare.compare_benchmark_runs(manifest)
+
+    def test_distinct_benchmark_numbers_remain_distinct(self):
+        runs = self.abba()[:2]
+        first, second = (self.root / attempt["capture"] for attempt in runs)
+        capture = json.loads(gzip.decompress(first.read_bytes()))
+        capture["intervals"][0]["gpu_busy_ms"] = 20.001
+        second.write_text(json.dumps(capture), encoding="utf-8")
+        report = benchmark_compare.compare_benchmark_runs(self.write_series(runs))
+        self.assertEqual(report["aggregate"]["complete_pairs"], 1)
 
     def test_series_run_manifest_and_total_frame_limits(self):
         path = self.write_series(self.abba())

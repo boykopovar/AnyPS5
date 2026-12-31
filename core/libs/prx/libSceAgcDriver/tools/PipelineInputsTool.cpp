@@ -8,7 +8,7 @@ int wmain(int argc, wchar_t** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
-    constexpr const char* usage = "usage: agc_pipeline_inputs_check --inputs FILE --journal FILE\n";
+    constexpr const char* usage = "usage: agc_pipeline_inputs_check --inputs FILE --journal FILE\nFILE.incomplete beside the inputs records writes lost at shutdown; copy it with the store.\n";
     AgcDriver::Tools::PipelineInputsCheckOptions options;
     for (int index = 1; index < argc; ++index) {
         const std::filesystem::path argument = argv[index];
@@ -38,7 +38,11 @@ int main(int argc, char** argv) {
             return 4;
         }
         std::printf("%zu of %zu journaled compute pipelines have matching recorded inputs\n", report.matched, report.compute);
-        return report.matched == report.compute ? 0 : 5;
+        std::printf("%zu of %zu journaled graphics pipelines have matching recorded inputs (%zu substituted, %zu missing)\n",
+                    report.graphicsMatched, report.graphics, report.graphicsSubstituted,
+                    report.graphics - report.graphicsMatched - report.graphicsSubstituted);
+        if (report.portable != 0) std::printf("%zu portable records are not matched against the journal\n", report.portable);
+        return report.matched == report.compute && report.graphicsMatched == report.graphics ? 0 : 5;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_pipeline_inputs_check: %s\n", error.what());
         return 1;

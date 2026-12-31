@@ -500,17 +500,19 @@ public:
         return (next != _ranges.begin() && std::prev(next)->second > begin) || (next != _ranges.end() && next->first < end);
     }
 
-    bool Collect(std::uintptr_t begin, std::uintptr_t end, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+    bool Collect(std::uintptr_t begin, std::uintptr_t end, void (*written)(void*, std::uintptr_t, std::uintptr_t), void (*unreached)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (!Available()) return false;
         begin &= ~(PageBytes - 1);
         end = (end + PageBytes - 1) & ~(PageBytes - 1);
         if (end <= begin) return true;
         const auto plan = aliasPlan(begin, end);
-        Fanout fanout{this, begin, end, plan.version, &plan.own, written, context};
-        if (!takeFresh(begin, end, true, &Fanout::Report, &fanout) || !scanWritten(begin, end, &Fanout::Report, &fanout)) return false;
-        for (const auto& alias : plan.aliases) {
-            Fanout through{this, alias.begin, alias.end, plan.version, &alias.translations, written, context};
-            if (!takeFresh(alias.begin, alias.end, false, &Fanout::Report, &through) || !scanWritten(alias.begin, alias.end, &Fanout::Report, &through)) return false;
+        const auto report = unreached != nullptr ? &Fanout::ReportUnreached : nullptr;
+        Fanout fanout{this, begin, end, plan.version, &plan.own, written, unreached, context};
+        if (!takeFresh(begin, end, true, &Fanout::Report, report, &fanout) || !scanWritten(begin, end, &Fanout::Report, report, &fanout)) return unreachAliases(plan, 0, written, unreached, context);
+        for (std::size_t index = 0; index < plan.aliases.size(); ++index) {
+            const auto& alias = plan.aliases[index];
+            Fanout through{this, alias.begin, alias.end, plan.version, &alias.translations, written, unreached, context};
+            if (!takeFresh(alias.begin, alias.end, false, &Fanout::Report, report, &through) || !scanWritten(alias.begin, alias.end, &Fanout::Report, report, &through)) return unreachAliases(plan, index, written, unreached, context);
         }
         return true;
     }
@@ -528,16 +530,16 @@ public:
             while (it != _fresh.end() && it->first < end && it->second <= begin) ++it;
             if (it == _fresh.end() || it->first >= end) return true;
         }
-        Fanout fanout{this, begin, end, plan.version, &plan.own, written, context};
-        if (!takeFresh(begin, end, false, &Fanout::Report, &fanout)) return false;
+        Fanout fanout{this, begin, end, plan.version, &plan.own, written, nullptr, context};
+        if (!takeFresh(begin, end, false, &Fanout::Report, nullptr, &fanout)) return false;
         for (const auto& alias : plan.aliases) {
-            Fanout through{this, alias.begin, alias.end, plan.version, &alias.translations, written, context};
-            if (!takeFresh(alias.begin, alias.end, false, &Fanout::Report, &through)) return false;
+            Fanout through{this, alias.begin, alias.end, plan.version, &alias.translations, written, nullptr, context};
+            if (!takeFresh(alias.begin, alias.end, false, &Fanout::Report, nullptr, &through)) return false;
         }
         return true;
     }
 
-    bool CollectArmed(std::uintptr_t begin, std::uintptr_t end, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+    bool CollectArmed(std::uintptr_t begin, std::uintptr_t end, void (*written)(void*, std::uintptr_t, std::uintptr_t), void (*unreached)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (!Available()) return false;
         begin &= ~(PageBytes - 1);
         end = (end + PageBytes - 1) & ~(PageBytes - 1);
@@ -547,19 +549,44 @@ public:
         std::vector<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>> aliasArmed;
         {
             std::shared_lock lock(_lock);
-            if (!covers(begin, end)) return false;
-            armed = armedParts(begin, end);
             plan = aliasPlanLocked(begin, end);
+            if (!covers(begin, end)) {
+                lock.unlock();
+                if (unreached != nullptr) {
+                    Fanout fanout{this, begin, end, plan.version, &plan.own, written, unreached, context};
+                    Fanout::ReportUnreached(&fanout, begin, end);
+                }
+                return unreachAliases(plan, 0, written, unreached, context);
+            }
+            armed = armedParts(begin, end);
             for (const auto& alias : plan.aliases) aliasArmed.push_back(armedParts(alias.begin, alias.end));
         }
-        Fanout fanout{this, begin, end, plan.version, &plan.own, written, context};
-        for (const auto& [from, to] : armed) {
-            if (!scanWritten(from, to, &Fanout::Report, &fanout)) return false;
+        const auto report = unreached != nullptr ? &Fanout::ReportUnreached : nullptr;
+        const auto unreachArmed = [&](std::size_t first) {
+            if (unreached == nullptr) return false;
+            for (std::size_t index = first; index < plan.aliases.size(); ++index) {
+                Fanout through{this, plan.aliases[index].begin, plan.aliases[index].end, plan.version, &plan.aliases[index].translations, written, unreached, context};
+                for (const auto& [from, to] : aliasArmed[index]) Fanout::ReportUnreached(&through, from, to);
+            }
+            return false;
+        };
+        Fanout fanout{this, begin, end, plan.version, &plan.own, written, unreached, context};
+        for (auto it = armed.begin(); it != armed.end(); ++it) {
+            if (scanWritten(it->first, it->second, &Fanout::Report, report, &fanout)) continue;
+            if (unreached != nullptr) {
+                for (auto later = std::next(it); later != armed.end(); ++later) Fanout::ReportUnreached(&fanout, later->first, later->second);
+            }
+            return unreachArmed(0);
         }
         for (std::size_t index = 0; index < plan.aliases.size(); ++index) {
-            Fanout through{this, plan.aliases[index].begin, plan.aliases[index].end, plan.version, &plan.aliases[index].translations, written, context};
-            for (const auto& [from, to] : aliasArmed[index]) {
-                if (!scanWritten(from, to, &Fanout::Report, &through)) return false;
+            Fanout through{this, plan.aliases[index].begin, plan.aliases[index].end, plan.version, &plan.aliases[index].translations, written, unreached, context};
+            const auto& parts = aliasArmed[index];
+            for (auto it = parts.begin(); it != parts.end(); ++it) {
+                if (scanWritten(it->first, it->second, &Fanout::Report, report, &through)) continue;
+                if (unreached != nullptr) {
+                    for (auto later = std::next(it); later != parts.end(); ++later) Fanout::ReportUnreached(&through, later->first, later->second);
+                }
+                return unreachArmed(index + 1);
             }
         }
         return true;
@@ -591,17 +618,29 @@ private:
         std::uint64_t version;
         const std::vector<Translation>* translations;
         void (*written)(void*, std::uintptr_t, std::uintptr_t);
+        void (*unreached)(void*, std::uintptr_t, std::uintptr_t);
         void* context;
         std::vector<Translation> refreshed;
 
         static void Report(void* self, std::uintptr_t begin, std::uintptr_t end) {
             auto& fanout = *static_cast<Fanout*>(self);
             fanout.refresh();
-            fanout.written(fanout.context, begin, end);
-            for (const auto& [from, to, partner] : *fanout.translations) {
+            fanout.each(fanout.written, begin, end);
+        }
+
+        static void ReportUnreached(void* self, std::uintptr_t begin, std::uintptr_t end) {
+            auto& fanout = *static_cast<Fanout*>(self);
+            if (fanout.unreached == nullptr) return;
+            fanout.refresh();
+            fanout.each(fanout.unreached, begin, end);
+        }
+
+        void each(void (*report)(void*, std::uintptr_t, std::uintptr_t), std::uintptr_t begin, std::uintptr_t end) const {
+            report(context, begin, end);
+            for (const auto& [from, to, partner] : *translations) {
                 const auto left = std::max(from, begin);
                 const auto right = std::min(to, end);
-                if (left < right) fanout.written(fanout.context, partner + (left - from), partner + (right - from));
+                if (left < right) report(context, partner + (left - from), partner + (right - from));
             }
         }
 
@@ -613,6 +652,15 @@ private:
             translations = &refreshed;
         }
     };
+
+    bool unreachAliases(const AliasPlan& plan, std::size_t first, void (*written)(void*, std::uintptr_t, std::uintptr_t), void (*unreached)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+        if (unreached == nullptr) return false;
+        for (std::size_t index = first; index < plan.aliases.size(); ++index) {
+            Fanout through{this, plan.aliases[index].begin, plan.aliases[index].end, plan.version, &plan.aliases[index].translations, written, unreached, context};
+            Fanout::ReportUnreached(&through, plan.aliases[index].begin, plan.aliases[index].end);
+        }
+        return false;
+    }
 
     struct Link {
         std::uintptr_t end;
@@ -706,11 +754,15 @@ private:
         for (const auto& [from, piece] : kept) _links.emplace(from, piece);
     }
 
-    bool takeFresh(std::uintptr_t begin, std::uintptr_t end, bool whole, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+    bool takeFresh(std::uintptr_t begin, std::uintptr_t end, bool whole, void (*written)(void*, std::uintptr_t, std::uintptr_t), void (*unreached)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> fresh;
         {
             std::unique_lock lock(_lock);
-            if (whole && !covers(begin, end)) return false;
+            if (whole && !covers(begin, end)) {
+                lock.unlock();
+                if (unreached != nullptr) unreached(context, begin, end);
+                return false;
+            }
             auto it = _fresh.upper_bound(begin);
             if (it != _fresh.begin()) --it;
             for (; it != _fresh.end() && it->first < end; ++it) {
@@ -730,16 +782,23 @@ private:
                     insert(_fresh, left, right);
                 }
             }
-            if (whole) written(context, begin, end);
-            else for (const auto& [left, right] : fresh) written(context, left, right);
+            if (whole) {
+                if (unreached != nullptr) unreached(context, begin, end);
+                written(context, begin, end);
+            } else {
+                for (const auto& [left, right] : fresh) {
+                    if (unreached != nullptr) unreached(context, left, right);
+                    written(context, left, right);
+                }
+            }
             return false;
         }
         for (const auto& [from, to] : fresh) written(context, from, to);
         return true;
     }
 
-    bool scanWritten(std::uintptr_t begin, std::uintptr_t end, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) const {
-        std::array<page_region, 256> regions;
+    bool scanWritten(std::uintptr_t begin, std::uintptr_t end, void (*written)(void*, std::uintptr_t, std::uintptr_t), void (*unreached)(void*, std::uintptr_t, std::uintptr_t), void* context) const {
+        std::array<page_region, 256> regions{};
         auto cursor = begin;
         while (cursor < end) {
             pm_scan_arg scan{};
@@ -753,10 +812,16 @@ private:
             scan.return_mask = PAGE_IS_WRITTEN;
             const auto count = ioctl(_pagemap, PAGEMAP_SCAN, &scan);
             if (count < 0) {
+                for (const auto& region : regions) {
+                    if (region.end <= region.start) break;
+                    written(context, region.start, region.end);
+                }
+                if (unreached != nullptr) unreached(context, cursor, end);
                 written(context, cursor, end);
                 return false;
             }
             for (long i = 0; i < count; ++i) written(context, regions[i].start, regions[i].end);
+            std::fill_n(regions.begin(), count, page_region{});
             if (scan.walk_end <= cursor || scan.walk_end >= end) break;
             cursor = scan.walk_end;
         }
@@ -1192,7 +1257,10 @@ public:
     void Registered(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
-        if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) _dropped.fetch_add(1, std::memory_order_release);
+        if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) {
+            _dropped.fetch_add(1, std::memory_order_release);
+            ++_generation;
+        }
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
         _unlearned.emplace(begin, end);
@@ -1263,10 +1331,14 @@ public:
             if (hostBegin < last && first < hostEnd) return false;
         if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& held) { return held.owner != 0 && held.first < last && first < held.last; })) return false;
+        _trapping.store(true, std::memory_order_release);
         if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
         _traps.push_back(std::move(trap));
-        _trapping.store(true, std::memory_order_release);
         return true;
+    }
+
+    std::uint64_t Changes() const {
+        return _generation.load(std::memory_order_acquire);
     }
 
     std::uint64_t Generation() const {
@@ -1299,8 +1371,9 @@ public:
                 for (auto& trap : _traps)
                     if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
                 _opened.store(true, std::memory_order_release);
+                const bool opened = ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
                 ++_generation;
-                return ::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0;
+                return opened;
             }
         }
         if (interrupted == nullptr) {
@@ -1869,7 +1942,7 @@ private:
     std::map<std::uintptr_t, std::uintptr_t> _unlearned;
     std::uint64_t _protects = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
-    std::uint64_t _generation = 0;
+    std::atomic<std::uint64_t> _generation{0};
     std::uint64_t _batches = 0;
     std::atomic<bool> _trapping{false};
     std::atomic<bool> _opened{false};
@@ -2808,13 +2881,18 @@ public:
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
         if (!readWrite(first, last)) return false;
+        _trapping.store(true, std::memory_order_release);
         if (!protect(first, last, PAGE_NOACCESS)) {
             protect(first, last, PAGE_READWRITE);
+            ++_generation;
             return false;
         }
         _traps.push_back(std::move(trap));
-        _trapping.store(true, std::memory_order_release);
         return true;
+    }
+
+    std::uint64_t Changes() const {
+        return _generation.load(std::memory_order_acquire);
     }
 
     std::uint64_t Generation() const {
@@ -2851,8 +2929,9 @@ public:
                         _openedTraps.fetch_add(1, std::memory_order_release);
                     }
                 }
+                const bool opened = protect(page, page + PageBytes, PAGE_READWRITE);
                 ++_generation;
-                return protect(page, page + PageBytes, PAGE_READWRITE);
+                return opened;
             }
         }
         Slot* slot = nullptr;
@@ -3223,7 +3302,7 @@ private:
     std::vector<Trap> _traps;
     std::atomic<std::uint64_t> _dropped{1};
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> _hostWrites;
-    std::uint64_t _generation = 0;
+    std::atomic<std::uint64_t> _generation{0};
     std::uint64_t _batches = 0;
     std::atomic<std::size_t> _openedTraps{0};
     std::atomic<bool> _trapping{false};
@@ -3405,13 +3484,23 @@ bool GuestWriteWatchHandleFault_nid_postfix(std::uintptr_t address, bool write) 
 }
 
 bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
-#ifdef APS5_GUEST_WRITE_WATCH
+    return GuestWriteWatchCollectReporting_nid_postfix(address, bytes, written, nullptr, context);
+}
+
+bool GuestWriteWatchCollectReporting_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void (*unreached)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
     if (bytes == 0 || address + bytes < address) return false;
-    return Watch::Get().Collect(address, address + bytes, written, context);
+    return Watch::Get().Collect(address, address + bytes, written, unreached, context);
+#elif defined(__APPLE__)
+    if (bytes == 0 || address + bytes < address) return false;
+    if (Watch::Get().Collect(address, address + bytes, written, context)) return true;
+    if (unreached != nullptr) unreached(context, address, address + bytes);
+    return false;
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
     static_cast<void>(written);
+    static_cast<void>(unreached);
     static_cast<void>(context);
     return false;
 #endif
@@ -3458,6 +3547,9 @@ void GuestWriteWatchBeginOwnStore_nid_postfix(std::uintptr_t address, std::size_
 #if defined(__APPLE__)
     Watch::Get().BeginOwnStore(address, address + bytes);
 #else
+#ifdef _WIN32
+    GuestArena::WindowsMappings::BeginOwnStore();
+#endif
     static_cast<void>(address);
     static_cast<void>(bytes);
 #endif
@@ -3467,6 +3559,9 @@ void GuestWriteWatchEndOwnStore_nid_postfix(std::uintptr_t address, std::size_t 
 #if defined(__APPLE__)
     Watch::Get().EndOwnStore(address, address + bytes);
 #else
+#ifdef _WIN32
+    GuestArena::WindowsMappings::EndOwnStore();
+#endif
     static_cast<void>(address);
     static_cast<void>(bytes);
 #endif
@@ -3532,16 +3627,23 @@ bool GuestWriteWatchCollectFresh_nid_postfix(std::uintptr_t address, std::size_t
 }
 
 bool GuestWriteWatchCollectArmed_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+    return GuestWriteWatchCollectArmedReporting_nid_postfix(address, bytes, written, nullptr, context);
+}
+
+bool GuestWriteWatchCollectArmedReporting_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void (*unreached)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
 #if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
     if (bytes == 0 || address + bytes < address) return false;
-    return Watch::Get().CollectArmed(address, address + bytes, written, context);
+    return Watch::Get().CollectArmed(address, address + bytes, written, unreached, context);
 #elif defined(__APPLE__)
     if (bytes == 0 || address + bytes < address) return false;
-    return Watch::Get().Collect(address, address + bytes, written, context, Watch::Take::Armed);
+    if (Watch::Get().Collect(address, address + bytes, written, context, Watch::Take::Armed)) return true;
+    if (unreached != nullptr) unreached(context, address, address + bytes);
+    return false;
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
     static_cast<void>(written);
+    static_cast<void>(unreached);
     static_cast<void>(context);
     return false;
 #endif
@@ -3626,6 +3728,14 @@ void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t
 void GuestWriteWatchRearmReadTraps_nid_postfix() {
 #if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
     ReadTraps::Get().Rearm();
+#endif
+}
+
+std::uint64_t GuestWriteWatchReadTrapChanges_nid_postfix() {
+#if defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+    return ReadTraps::Get().Changes();
+#else
+    return 0;
 #endif
 }
 

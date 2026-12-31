@@ -238,7 +238,7 @@ void CheckBorders(AgcDriver::VulkanDevice& device, const PackedFormat& packed, c
 
 void CheckStoredThenLoaded(AgcDriver::VulkanDevice& device, const PackedFormat& packed) {
     const bool pair = packed.words == 2u;
-    for (std::uint32_t layer = 0; layer < Layers; ++layer) Run(device, pair ? std::span<const std::uint32_t>(StorePairCode) : std::span<const std::uint32_t>(StoreCode), Descriptor(pair ? Format32_32Uint : Format32Uint, 0xfacu), {layer, StoreBase + layer, StoreStep, 0u});
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) Run(device, pair ? std::span<const std::uint32_t>(StorePairCode) : std::span<const std::uint32_t>(StoreCode), Descriptor(pair ? Format32_32Uint : Format32Uint, pair ? 0x22cu : 0xfacu), {layer, StoreBase + layer, StoreStep, 0u});
     Result.fill(0xdeadbeefu);
     Run(device, LoadCode, Descriptor(packed.format, 0xfacu), {1u, 0u, 0u, 0u});
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
