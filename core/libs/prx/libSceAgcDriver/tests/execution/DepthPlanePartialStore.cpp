@@ -564,7 +564,7 @@ constexpr LeftCase LeftCases[]{
         plane.surface.htile = 0;
         static_cast<void>(Draw(plane.device, plane.shaders, plane.surface, {}, {LeftExtent.width, LeftExtent.height / 2u}, std::span(LeftColors).first(LeftColors.size() / 2u)));
         plane.device.WaitIdle();
-        Require(plane.Holds(ClearedDepth) == LeftTexels - UnitTexels, "a retire did not store the depth clear");
+        Require(plane.Holds(ClearedDepth) == LeftTexels, "a retire left " + std::to_string(LeftTexels - plane.Holds(ClearedDepth)) + " texels out of the depth clear");
     }},
     {"clear taken back", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
