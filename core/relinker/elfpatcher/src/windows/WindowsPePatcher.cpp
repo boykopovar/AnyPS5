@@ -166,6 +166,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     directories[2] = WindowsIconResourceBuilder().Build(icon, iconName, sections, nextRva);
     report(9500);
+    FitPeSectionLimit(sections);
     auto result = WindowsPeWriter().Write(sections, entryRva, directories, windowsGui, image.GetImageBase(), fixedBase.has_value(), false);
     report(10000);
     return result;
