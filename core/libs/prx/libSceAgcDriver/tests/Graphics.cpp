@@ -12418,6 +12418,9 @@ void sampleOrderTests() {
             }
             return true;
         };
+        const auto evaluated = [&](const std::vector<DepthOrderEvent>& events, VkImageAspectFlags aspects, VkExtent2D grid, std::span<const VkSampleLocationEXT> locations) {
+            return events.size() >= 3 && located(events[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, aspects, grid, locations) && located(events[1], VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspects, grid, locations) && located(events.back(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, aspects, grid, locations);
+        };
         constexpr VkImageAspectFlags depthStencil = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         std::vector<std::shared_ptr<void>> kept;
         for (const bool standIn : {true, false}) {
@@ -12450,7 +12453,7 @@ void sampleOrderTests() {
             CommandStateLog::expectStateLog({CommandStateLog::stateLine("viewport", 0.0f, 0.0f, 64.0f, 32.0f, 0.0f, 1.0f)}, "a draw changing only the viewport after the sample order pass");
             const auto events = onTarget();
             if (standIn) {
-                Require(events.size() == 3 && located(events[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depthStencil, {1, 1}, pixelZero) && events[1].copy && events[1].from == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && located(events[2], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, depthStencil, {1, 1}, pixelZero), "the depth swap did not copy its target between transitions that name the stand-in sample locations it was rendered with");
+                Require(events.size() == 4 && evaluated(events, depthStencil, {1, 1}, pixelZero) && events[2].copy && events[2].from == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, "the depth swap did not copy its target between transitions that leave the attachment layout and name the stand-in sample locations it was rendered with");
             } else {
                 Require(events.size() == 1 && events[0].copy && events[0].from == VK_IMAGE_LAYOUT_GENERAL, "the depth swap of a pass without sample locations transitioned its target");
             }
@@ -12465,7 +12468,7 @@ void sampleOrderTests() {
         std::copy(grid.begin(), grid.end(), depth.locations.begin());
         RecordDepthSampleLocations(context, commands, depth);
         const auto events = onTarget();
-        Require(events.size() == 2 && located(events[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT, {2, 2}, grid) && located(events[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_DEPTH_BIT, {2, 2}, grid), "a depth target drawn on a 2x2 sample location grid was not left in the general layout through transitions that name that grid's locations");
+        Require(events.size() == 3 && evaluated(events, VK_IMAGE_ASPECT_DEPTH_BIT, {2, 2}, grid), "a depth target drawn on a 2x2 sample location grid was not left in the general layout through transitions that leave the attachment layout and name that grid's locations");
         kept.clear();
         ClearSampleOrders(context.device);
         Require(mock.live == 0, "the depth swap tests leaked Vulkan objects");
