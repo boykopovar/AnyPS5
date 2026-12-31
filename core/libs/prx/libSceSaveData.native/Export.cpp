@@ -1386,6 +1386,13 @@ static void move_backup(const char* step, const std::string& from, const std::st
     flush_path(std::filesystem::path(from).parent_path().string(), true);
 }
 
+static bool out_of_space(const std::error_code& error) {
+#ifndef _WIN32
+    if (error.value() == EDQUOT) return true;
+#endif
+    return error == std::errc::no_space_on_device;
+}
+
 static void remove_whole_directory(const std::string& path) {
     std::error_code error;
     try {
@@ -1404,7 +1411,8 @@ static void remove_whole_directory(const std::string& path) {
         if (!error) return;
         if (error == std::errc::cross_device_link) error.clear();
 #endif
-    } catch (const std::filesystem::filesystem_error&) {
+    } catch (const std::filesystem::filesystem_error& failure) {
+        if (!out_of_space(failure.code())) throw;
     }
     if (error) throw std::filesystem::filesystem_error("SaveData: cannot move the deleted directory", path, error);
     RemoveTree(path);

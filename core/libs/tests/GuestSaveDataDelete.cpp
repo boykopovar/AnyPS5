@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -111,7 +112,6 @@ std::vector<char> Read(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
-#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
 std::array<std::filesystem::path, 6> WriteSaveWithBackup(const std::filesystem::path& work) {
     const auto save = work / "_sd" / "half";
     const auto backup = work / "_sd_backup" / "half" / "save";
@@ -119,7 +119,16 @@ std::array<std::filesystem::path, 6> WriteSaveWithBackup(const std::filesystem::
     for (const auto& file : files) Write(file);
     return files;
 }
-#endif
+
+bool Whole(const std::filesystem::path& file) {
+    return Read(file) == std::vector<char>{'d', 'a', 't', 'a'};
+}
+
+void CheckDeleted(const std::filesystem::path& work, std::span<const std::filesystem::path> files, const std::string& when) {
+    for (const auto& file : files) Check(!std::filesystem::exists(file), "the delete removes " + file.string() + when);
+    Check(!std::filesystem::exists(work / "_sd" / "half"), "the delete removes the directory" + when);
+    Check(!std::filesystem::exists(work / "_sd_backup" / "half"), "the delete removes the directory of the backup" + when);
+}
 
 #if defined(__linux__) && defined(__x86_64__)
 int DeleteWithRefusedCall(const char* data, std::size_t size, std::uint32_t call, std::uint32_t argument, std::uint32_t bits, std::uint32_t error) {
@@ -190,6 +199,16 @@ int main(int, char** argv) {
     Check(sceSaveDataDeleteTransactionResource(0) == 0, "delete transaction resource 0 succeeds after initialization");
     Check(sceSaveDataDeleteTransactionResource(1) == 0, "delete transaction resource 1 succeeds after initialization");
     Check(sceSaveDataDeleteTransactionResource(-1) == 0, "delete transaction resource -1 succeeds after initialization");
+    {
+        const auto files = WriteSaveWithBackup(work);
+        const auto taken = [&work](int name) { return work / "_sd_transaction" / std::to_string(name); };
+        for (int name = 1; name != 10; ++name) Write(taken(name));
+        Check(Delete("half", sizeof("half")) == static_cast<int>(0x809F000Bu), "the delete fails when a file has the name of its transaction folder");
+        for (const auto& file : files) Check(Whole(file), "the failed delete keeps " + file.string());
+        for (int name = 1; name != 10; ++name) std::filesystem::remove(taken(name));
+        Check(Delete("half", sizeof("half")) == 0, "the kept save is deleted once its transaction folder can be made");
+        CheckDeleted(work, files, " once its transaction folder can be made");
+    }
 #ifdef _WIN32
     {
         const auto files = WriteSaveWithBackup(work);
@@ -198,12 +217,10 @@ int main(int, char** argv) {
             Check(blocker != INVALID_HANDLE_VALUE, "a file of the save or its backup is held");
             Check(Delete("half", sizeof("half")) == static_cast<int>(0x809F000Bu), "deleting a held save or backup fails");
             CloseHandle(blocker);
-            for (std::size_t index = held == 1 ? 0 : 4; index < files.size(); ++index) Check(Read(files[index]) == std::vector<char>{'d', 'a', 't', 'a'}, "a failed delete keeps " + files[index].string());
+            for (std::size_t index = held == 1 ? 0 : 4; index < files.size(); ++index) Check(Whole(files[index]), "a failed delete keeps " + files[index].string());
         }
         Check(Delete("half", sizeof("half")) == 0, "deleting the released save succeeds");
-        for (const auto& file : files) Check(!std::filesystem::exists(file), "the delete removes " + file.string());
-        Check(!std::filesystem::exists(work / "_sd" / "half"), "the delete removes the directory");
-        Check(!std::filesystem::exists(work / "_sd_backup" / "half"), "the delete removes the directory of the backup");
+        CheckDeleted(work, files, " once it is released");
     }
     if (executable.root_name() == work.root_name()) {
         std::printf("savedata delete other volume: not run, the test and the temporary directory share one\n");
@@ -228,12 +245,12 @@ int main(int, char** argv) {
         std::uint32_t bits;
         std::uint32_t error;
     };
-    for (const auto& [when, call, argument, bits, error] : {RefusedCall{" when no directory can be removed", SYS_unlinkat, 2, AT_REMOVEDIR, EIO}, RefusedCall{" when no directory can be made", SYS_mkdir, 1, 0777, ENOSPC}, RefusedCall{" when the save is on another volume", SYS_rename, 0, ~0u, EXDEV}, RefusedCall{" when the save cannot be moved", SYS_rename, 0, ~0u, EACCES}}) {
+    for (const auto& [when, call, argument, bits, error] : {RefusedCall{" when no directory can be removed", SYS_unlinkat, 2, AT_REMOVEDIR, EIO}, RefusedCall{" when no directory can be made", SYS_mkdir, 1, 0777, ENOSPC}, RefusedCall{" when the quota is used up", SYS_mkdir, 1, 0777, EDQUOT}, RefusedCall{" when making a directory is not allowed", SYS_mkdir, 1, 0777, EACCES}, RefusedCall{" when the save is on another volume", SYS_rename, 0, ~0u, EXDEV}, RefusedCall{" when the save cannot be moved", SYS_rename, 0, ~0u, EACCES}}) {
         const bool kept = error == EACCES;
         const auto files = WriteSaveWithBackup(work);
         Check(DeleteWithRefusedCall("half", sizeof("half"), call, argument, bits, error) == (kept ? static_cast<int>(0x809F000Bu) : 0), std::string("the delete ") + (kept ? "fails" : "succeeds") + when);
-        for (const auto& file : files) Check(std::filesystem::exists(file) == kept, std::string("the delete ") + (kept ? "keeps " : "removes ") + file.string() + when);
-        Check(std::filesystem::exists(work / "_sd" / "half") == kept && std::filesystem::exists(work / "_sd_backup" / "half") == kept, std::string("the delete ") + (kept ? "keeps" : "removes") + " the directories" + when);
+        if (!kept) CheckDeleted(work, files, when);
+        else for (const auto& file : files) Check(Whole(file), "the delete keeps " + file.string() + when);
     }
     Check(Delete("half", sizeof("half")) == 0 && !std::filesystem::exists(work / "_sd" / "half"), "the kept save is deleted later");
 #endif
