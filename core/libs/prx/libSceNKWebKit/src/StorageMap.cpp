@@ -416,4 +416,15 @@ bool APS5_VABI _ZNK7WebCore10StorageMap8containsERKN3WTF6StringE(const StorageMa
     return StringHashMapFind(localMap.impl->map, keyImpl) != nullptr;
 }
 
+unsigned APS5_VABI _ZNK7WebCore10StorageMap6lengthEv(const StorageMap* self) {
+    const StorageMap localMap = LoadStorageMap(self, __func__);
+    const StorageMapImpl localImpl = ReadGuestValue(localMap.impl, __func__);
+    if (!localImpl.map.table) return 0U;
+    const auto tableAddress = reinterpret_cast<std::uintptr_t>(localImpl.map.table);
+    if (tableAddress < NKWebKit::WtfAbi::StringHashMapMetadataSize) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const auto* keyCount = reinterpret_cast<const unsigned*>(localImpl.map.table) +
+                           NKWebKit::WtfAbi::StringHashMapKeyCountOffset;
+    return ReadGuestValue(keyCount, __func__);
+}
+
 }

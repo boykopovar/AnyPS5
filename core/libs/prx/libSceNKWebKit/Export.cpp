@@ -19779,10 +19779,6 @@ int APS5_VABI _ZNK7WebCore10ScrollView42documentScrollPositionRelativeToViewOrig
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore10StorageMap6lengthEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI _ZNK7WebCore11CSSPageRule12selectorTextEv() {
     NotImplemented_nid_no_patch(__func__);

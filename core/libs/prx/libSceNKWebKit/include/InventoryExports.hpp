@@ -3610,7 +3610,6 @@ int APS5_VABI _ZNK7WebCore10ScrollView22contentsScrollPositionEv();
 int APS5_VABI _ZNK7WebCore10ScrollView23rootViewToTotalContentsERKNS_8IntPointE();
 int APS5_VABI _ZNK7WebCore10ScrollView29unobscuredContentRectInternalENS_14ScrollableArea36VisibleContentRectIncludesScrollbarsE();
 int APS5_VABI _ZNK7WebCore10ScrollView42documentScrollPositionRelativeToViewOriginEv();
-int APS5_VABI _ZNK7WebCore10StorageMap6lengthEv();
 int APS5_VABI _ZNK7WebCore11CSSPageRule12selectorTextEv();
 int APS5_VABI _ZNK7WebCore11CachedImage20imageSizeForRendererEPKNS_13RenderElementENS0_8SizeTypeE();
 int APS5_VABI _ZNK7WebCore11EventRegioneqERKS0_();

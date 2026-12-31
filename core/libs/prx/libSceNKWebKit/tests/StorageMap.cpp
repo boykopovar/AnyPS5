@@ -1011,6 +1011,7 @@ void TestGuestPointersAndAliases() {
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap3keyEj(badMap, 0); }));
     Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap7getItemERKN3WTF6StringE(badMap, &key); }));
     Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap8containsERKN3WTF6StringE(badMap, &key); }));
+    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap6lengthEv(badMap); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(badMap, &key, &value, &out, &quota); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap20setItemIgnoringQuotaERKN3WTF6StringES4_(badMap, &key, &value); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(badMap, &key, &out); }));
@@ -1019,6 +1020,7 @@ void TestGuestPointersAndAliases() {
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap3keyEj(&badImplMap, 0); }));
     Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap7getItemERKN3WTF6StringE(&badImplMap, &key); }));
     Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap8containsERKN3WTF6StringE(&badImplMap, &key); }));
+    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap6lengthEv(&badImplMap); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&badImplMap, &key, &value, &out, &quota); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(&badImplMap, &key, &out); }));
 
@@ -1122,6 +1124,9 @@ void TestGuestPointersAndAliases() {
     SetPageProtection(static_cast<std::byte*>(pages.boundary) + pages.pageSize, pages.pageSize, true, false);
     StorageMap splitMap{splitImpl, StorageMapNoQuota};
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap3keyEj(&splitMap, 0); }));
+    Require(_ZNK7WebCore10StorageMap6lengthEv(&splitMap) == 1U);
+    SetPageProtection(static_cast<std::byte*>(pages.boundary) + pages.pageSize, pages.pageSize, false, false);
+    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap6lengthEv(&splitMap); }));
     Require(splitImpl->refCount == 1U && splitImpl->map.table == storage.impl->map.table);
     SetPageProtection(static_cast<std::byte*>(pages.boundary) + pages.pageSize, pages.pageSize, true, true);
     std::memset(splitImpl, 0, sizeof(StorageMapImpl));
@@ -1131,6 +1136,7 @@ void TestGuestPointersAndAliases() {
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(roMap, &key, &replacement, &out, &quota); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap20setItemIgnoringQuotaERKN3WTF6StringES4_(roMap, &key, &replacement); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(roMap, &key, &out); }));
+    Require(_ZNK7WebCore10StorageMap6lengthEv(roMap) == 1U);
     Require(storage.impl->refCount == 2U && Get(storage, key).impl == value.impl && out.impl == nullptr);
     storage.impl->refCount = 1U;
 
@@ -1162,6 +1168,63 @@ void TestGuestPointersAndAliases() {
     Require(key.impl->refCount == 2 && value.impl->refCount == 2 && replacement.impl->refCount == 2);
 }
 
+void TestLength() {
+    Require(Throws<std::invalid_argument>([&] { _ZNK7WebCore10StorageMap6lengthEv(nullptr); }));
+    StorageMap nullImplMap{nullptr, StorageMapNoQuota};
+    Require(Throws<std::invalid_argument>([&] { _ZNK7WebCore10StorageMap6lengthEv(&nullImplMap); }));
+
+    StorageMap storage = NewStorage(StorageMapNoQuota);
+    Require(_ZNK7WebCore10StorageMap6lengthEv(&storage) == 0U);
+
+    String k1 = Make8("alpha");
+    String k2 = Make8("beta");
+    String k3 = Make8("gamma");
+    String v1 = Make8("1");
+    String v2 = Make8("2");
+
+    SetOutcome outcome = Set(storage, k1, v1);
+    Require(!outcome.quotaException && _ZNK7WebCore10StorageMap6lengthEv(&storage) == 1U);
+    outcome = Set(storage, k1, v2);
+    Require(!outcome.quotaException && _ZNK7WebCore10StorageMap6lengthEv(&storage) == 1U);
+    outcome = Set(storage, k2, v1);
+    Require(!outcome.quotaException && _ZNK7WebCore10StorageMap6lengthEv(&storage) == 2U);
+
+    storage.quotaSize = storage.impl->currentSize;
+    outcome = Set(storage, k3, v1);
+    Require(outcome.quotaException && _ZNK7WebCore10StorageMap6lengthEv(&storage) == 2U);
+    storage.quotaSize = StorageMapNoQuota;
+
+    storage.impl->refCount += 1U;
+    StorageMap shared{storage.impl, StorageMapNoQuota};
+    outcome = Set(shared, k3, v2);
+    Require(!outcome.quotaException);
+    Require(_ZNK7WebCore10StorageMap6lengthEv(&storage) == 2U);
+    Require(_ZNK7WebCore10StorageMap6lengthEv(&shared) == 3U);
+    DestroyStorage(shared);
+
+    Remove(storage, k1);
+    Require(_ZNK7WebCore10StorageMap6lengthEv(&storage) == 1U);
+    Remove(storage, k2);
+    Require(_ZNK7WebCore10StorageMap6lengthEv(&storage) == 0U);
+
+    GuardedPages pages;
+    StorageMapImpl badTableImpl{};
+    badTableImpl.refCount = 1U;
+    badTableImpl.map.table = reinterpret_cast<StringPair*>(static_cast<std::byte*>(pages.unmapped) + NKWebKit::WtfAbi::StringHashMapMetadataSize);
+    StorageMap badTableMap{&badTableImpl, StorageMapNoQuota};
+    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap6lengthEv(&badTableMap); }));
+
+    StorageMapImpl lowTableImpl{};
+    lowTableImpl.refCount = 1U;
+    lowTableImpl.map.table = reinterpret_cast<StringPair*>(std::uintptr_t(4));
+    StorageMap lowTableMap{&lowTableImpl, StorageMapNoQuota};
+    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap6lengthEv(&lowTableMap); }));
+
+    DestroyStorage(storage);
+    Require(k1.impl->refCount == 2 && k2.impl->refCount == 2 && k3.impl->refCount == 2);
+    Require(v1.impl->refCount == 2 && v2.impl->refCount == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -1177,5 +1240,6 @@ int main() {
     TestOutputAliases();
     TestRandomOperations();
     TestGuestPointersAndAliases();
+    TestLength();
     return 0;
 }
