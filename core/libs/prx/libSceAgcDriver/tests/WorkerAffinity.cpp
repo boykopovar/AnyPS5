@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <thread>
 #include <vector>
@@ -62,8 +63,23 @@ std::vector<int> ReservedThreadSelection() {
     return ids;
 }
 
-std::vector<int> Allowed() {
+std::vector<int> EffectiveThreadSelection() {
     auto ids = ReservedThreadSelection();
+    if (!ids.empty()) return ids;
+    using GetDefault = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static const auto getDefault = Kernel32<GetDefault>("GetProcessDefaultCpuSets");
+    Require(getDefault != nullptr, "GetProcessDefaultCpuSets is unavailable");
+    ULONG count = 0;
+    getDefault(GetCurrentProcess(), nullptr, 0, &count);
+    if (count == 0) return ids;
+    std::vector<ULONG> selected(count);
+    Require(getDefault(GetCurrentProcess(), selected.data(), count, &count) != 0, "GetProcessDefaultCpuSets failed");
+    for (ULONG i = 0; i < count; ++i) ids.push_back(static_cast<int>(selected[i]));
+    return ids;
+}
+
+std::vector<int> Allowed() {
+    auto ids = EffectiveThreadSelection();
     if (ids.empty()) {
         for (const auto& set : Sets()) ids.push_back(static_cast<int>(set.id));
     }
@@ -98,6 +114,10 @@ std::vector<int> ReservedThreadSelection() {
     return Allowed();
 }
 
+std::vector<int> EffectiveThreadSelection() {
+    return ReservedThreadSelection();
+}
+
 void SetVariable(const char* name, const char* value) {
     setenv(name, value, 1);
 }
@@ -114,6 +134,12 @@ bool Contains(const std::vector<int>& cpus, int cpu) {
     }
     return false;
 }
+
+bool SameCpus(std::vector<int> left, std::vector<int> right) {
+    std::sort(left.begin(), left.end());
+    std::sort(right.begin(), right.end());
+    return left == right;
+}
 #endif
 
 }
@@ -127,18 +153,31 @@ int main(int argc, char** argv) {
 #else
     ClearVariable("APS5_NO_COMMITTER_CORE");
     ClearVariable("APS5_NO_FINISHER_CORE");
+    ClearVariable("APS5_NO_WORKERS_ON_COMMITTER_CORE");
     ClearVariable("APS5_WORKER_AFFINITY_MASK");
     SetVariable("APS5_NO_WORKER_AFFINITY", "1");
-    if (argc > 1) SetVariable("APS5_COMMITTER_CPU", argv[1]);
+    const bool noWorkersOnCommitter = argc > 1 && std::strcmp(argv[1], "--no-workers-on-committer") == 0;
+    if (noWorkersOnCommitter) SetVariable("APS5_NO_WORKERS_ON_COMMITTER_CORE", "1");
+    const char* requested = argc > 1 && !noWorkersOnCommitter ? argv[1] : nullptr;
+    if (requested != nullptr) SetVariable("APS5_COMMITTER_CPU", requested);
     else ClearVariable("APS5_COMMITTER_CPU");
     const auto sets = Sets();
-    const char* requested = argc > 1 ? argv[1] : nullptr;
     const auto expected = CpuTopology::ChooseReservedCore(sets, {}, requested != nullptr ? std::optional<unsigned>(static_cast<unsigned>(std::strtoul(requested, nullptr, 10))) : std::nullopt);
     if (!expected.has_value()) {
         std::puts("this host reserves no committer core");
         return 77;
     }
     const auto before = Allowed();
+    std::promise<void> workerNoted;
+    std::promise<void> workerRelease;
+    std::vector<int> worker;
+    std::thread workerThread([&] {
+        AgcDriver::DriverDetail::PinWorkerThread("queue worker");
+        workerNoted.set_value();
+        workerRelease.get_future().wait();
+        worker = EffectiveThreadSelection();
+    });
+    workerNoted.get_future().wait();
     std::vector<int> committer;
     std::vector<int> committerAfterFinisher;
     std::promise<void> reserved;
@@ -161,6 +200,21 @@ int main(int argc, char** argv) {
     const auto afterFinisher = Allowed();
     finisherReserved.set_value();
     thread.join();
+    std::promise<void> lateNoted;
+    std::promise<void> lateRelease;
+    std::vector<int> lateWorker;
+    std::thread lateThread([&] {
+        AgcDriver::DriverDetail::PinWorkerThread("late queue worker");
+        lateNoted.set_value();
+        lateRelease.get_future().wait();
+        lateWorker = EffectiveThreadSelection();
+    });
+    lateNoted.get_future().wait();
+    workerRelease.set_value();
+    workerThread.join();
+    lateRelease.set_value();
+    lateThread.join();
+    Require(SameCpus(lateWorker, worker), "a queue worker registered after the committer reservation has a different placement");
 #ifdef _WIN32
     static_cast<void>(before);
     if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
@@ -198,6 +252,16 @@ int main(int argc, char** argv) {
         Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
+        bool singleCache = !sets.empty();
+        for (const auto& set : sets) singleCache = singleCache && set.lastLevelCacheKnown && set.group == committerCore->group && set.lastLevelCache == committerCore->lastLevelCache;
+        const bool committerShared = singleCache && !noWorkersOnCommitter;
+        Require(!Contains(worker, chosen), "a queue worker may run on the draw committer's single selected processor");
+        if (committerShared) {
+            const auto sibling = std::ranges::find_if(sets, [&](const auto& set) { return set.group == committerCore->group && set.core == committerCore->core && set.id != committerCore->id; });
+            if (sibling != sets.end()) Require(Contains(worker, static_cast<int>(sibling->id)), "a queue worker may not run on the draw committer's sibling processor");
+        } else {
+            Require(!onCoreOf(worker, *committerCore), "a queue worker kept a processor of the draw committer's core when sharing is off");
+        }
 #else
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
     if (second.has_value()) {
@@ -205,6 +269,26 @@ int main(int argc, char** argv) {
         Require(Contains(finisher, finisherChosen) && !Contains(finisher, chosen), "the finisher is not allowed its own reserved processor alone among the reserved ones");
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
+        bool singleCache = !sets.empty();
+        for (const auto& set : sets) singleCache = singleCache && set.lastLevelCacheKnown && set.group == expected->chosen.group && set.lastLevelCache == expected->chosen.lastLevelCache;
+        const bool committerShared = singleCache && !noWorkersOnCommitter;
+        if (committerShared && requested == nullptr) {
+            Require(Contains(worker, chosen), "a queue worker may not run on the draw committer's reserved core");
+        } else {
+            Require(!Contains(worker, chosen), "a queue worker may run on the draw committer's reserved core when it should not");
+        }
+        if (committerShared && requested != nullptr) {
+            for (const auto& set : sets) {
+                if (set.group == expected->chosen.group && set.core == expected->chosen.core && set.id != expected->chosen.id)
+                    Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the draw committer's sibling processor");
+            }
+        }
+        if (!committerShared) {
+            for (const auto& set : sets) {
+                if (set.group == expected->chosen.group && set.core == expected->chosen.core)
+                    Require(!Contains(worker, static_cast<int>(set.id)), "a queue worker kept a processor of the draw committer's core when sharing is off");
+            }
+        }
 #endif
         Require(!Contains(afterFinisher, finisherChosen), "the finisher reserved no core: another thread of the process kept its processor");
         std::printf("committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());

@@ -84,6 +84,7 @@ struct CpuSet {
     std::uint8_t efficiencyClass = 0;
     std::uint8_t lastLevelCache = 0;
     bool parked = false;
+    bool lastLevelCacheKnown = true;
 };
 
 struct CoreReservation {
@@ -197,6 +198,7 @@ inline std::vector<CpuSet> SysfsCpuSets(const std::string& root, std::uint64_t p
         const auto coreIndex = indexOf(cores, std::pair{*package, *core});
         unsigned long level = 0;
         unsigned long cacheId = 0;
+        bool cacheKnown = false;
         for (unsigned index = 0; index < 8; ++index) {
             const auto cacheBase = base + "/cache/index" + std::to_string(index);
             const auto cacheLevel = ReadSysfsNumber(cacheBase + "/level");
@@ -204,11 +206,12 @@ inline std::vector<CpuSet> SysfsCpuSets(const std::string& root, std::uint64_t p
             if (!cacheLevel.has_value() || !id.has_value() || *cacheLevel < level) continue;
             level = *cacheLevel;
             cacheId = *id;
+            cacheKnown = true;
         }
         const auto cacheIndex = indexOf(caches, std::pair{*package, cacheId});
         if (coreIndex > 0xffu || cacheIndex > 0xffu) return {};
         const bool efficientCore = ((efficient >> cpu) & 1u) != 0;
-        sets.push_back({cpu, 0, static_cast<std::uint8_t>(cpu), static_cast<std::uint8_t>(coreIndex), static_cast<std::uint8_t>(efficientCore ? 0u : 1u), static_cast<std::uint8_t>(cacheIndex), false});
+        sets.push_back({cpu, 0, static_cast<std::uint8_t>(cpu), static_cast<std::uint8_t>(coreIndex), static_cast<std::uint8_t>(efficientCore ? 0u : 1u), static_cast<std::uint8_t>(cacheIndex), false, cacheKnown});
     }
     return sets;
 }
