@@ -174,17 +174,24 @@ void CheckCallsWithoutInitialize(const std::string& when) {
     mountPs4.mount_mode = MountReadWrite | MountCreate2;
     SaveDataMountResult result{};
     std::memset(&result, 0x5A, sizeof(result));
+    SaveDataMountResult untouched{};
+    std::memcpy(&untouched, &result, sizeof(result));
     Check(sceSaveDataMount3(&mount, &result) == SaveDataErrorNotInitialized, "mount3 " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&result, &untouched, sizeof(result)) == 0, "mount3 " + when + " leaves the result");
     Check(sceSaveDataMount(&mountPs4, &result) == SaveDataErrorNotInitialized, "mount " + when + " is NOT_INITIALIZED");
-    Check(static_cast<unsigned char>(result.mount_point.data[0]) == 0x5A, "a mount " + when + " leaves the result");
+    Check(std::memcmp(&result, &untouched, sizeof(result)) == 0, "mount " + when + " leaves the result");
     Check(!std::filesystem::exists(std::filesystem::path("_sd") / "uninitialized"), "a mount " + when + " creates no save");
 
     SaveDataDirNameSearchCond cond{};
     SaveDataDirNameSearchResult search{};
     search.hit_num = 7;
+    search.set_num = 5;
+    SaveDataDirNameSearchResult unsearched{};
+    std::memcpy(&unsearched, &search, sizeof(search));
     Check(sceSaveDataDirNameSearch(&cond, &search) == SaveDataErrorNotInitialized, "search " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&search, &unsearched, sizeof(search)) == 0, "search " + when + " leaves the result");
     Check(sceSaveDataDirNameSearch2(&cond, &search) == SaveDataErrorNotInitialized, "search2 " + when + " is NOT_INITIALIZED");
-    Check(search.hit_num == 7, "a search " + when + " leaves the result");
+    Check(std::memcmp(&search, &unsearched, sizeof(search)) == 0, "search2 " + when + " leaves the result");
 
     SaveDataMountPoint point{};
     std::memcpy(point.data, "/savedata0", sizeof("/savedata0"));
