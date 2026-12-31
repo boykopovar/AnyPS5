@@ -1544,6 +1544,27 @@ std::size_t OpusSelfDelimitedBytes(const std::uint8_t* data, std::size_t size) {
     return at + total + padding;
 }
 
+std::optional<std::uint32_t> UniqueOpusStreamCount(const std::uint8_t* data, std::size_t size, std::uint32_t channels) {
+    const std::size_t samples = OpusPacketSamples(data, size);
+    if (samples == 0 || samples > 5760) return std::nullopt;
+    std::optional<std::uint32_t> count;
+    for (std::uint32_t streams = 1; streams <= channels; ++streams) {
+        if (OpusPacketSamples(data, size) != samples) break;
+        if (streams * 2 >= channels) {
+            opus_int16 lengths[48];
+            if (opus_packet_parse(data, static_cast<opus_int32>(size), nullptr, nullptr, lengths, nullptr) > 0) {
+                if (count) return std::nullopt;
+                count = streams;
+            }
+        }
+        const std::size_t bytes = OpusSelfDelimitedBytes(data, size);
+        if (bytes >= size) break;
+        data += bytes;
+        size -= bytes;
+    }
+    return count;
+}
+
 void OpenOpusFromPacket(Instance& instance, const std::uint8_t* data, std::size_t size) {
     std::uint32_t streams = 0;
     std::uint32_t coupled = 0;
@@ -1556,6 +1577,10 @@ void OpenOpusFromPacket(Instance& instance, const std::uint8_t* data, std::size_
         const std::size_t bytes = OpusSelfDelimitedBytes(data + offset, size - offset);
         if (bytes == SIZE_MAX || bytes >= size - offset) break;
         offset += bytes;
+    }
+    if (const auto count = UniqueOpusStreamCount(data, size, instance.opusChannels)) {
+        streams = *count;
+        coupled = instance.opusChannels - streams;
     }
     if (coupled * 2 + (streams - coupled) != instance.opusChannels) throw std::runtime_error("AJM Opus: a mapping family 255 packet's " + std::to_string(streams) + " streams (" + std::to_string(coupled) + " stereo) do not make its " + std::to_string(instance.opusChannels) + " channels");
     instance.opusStreams = streams;
@@ -2168,9 +2193,10 @@ std::size_t HeldSamples(const Instance& instance) {
         return delay > 0 ? static_cast<std::size_t>(delay) : 0;
     }
     const std::size_t channels = instance.codec == CODEC_PCM ? instance.pcmChannels : instance.codec == CODEC_OPUS ? instance.opusChannels : instance.codec == CODEC_MP3 ? instance.mp3Channels : instance.codec == CODEC_M4AAC ? instance.aacChannels : static_cast<std::size_t>(std::max(0, instance.info.channels));
-    if (Resampling(instance)) return ResamplerHeld(instance, channels);
+    const auto held = ResamplerHeld(instance, channels);
+    if (instance.opusPending.empty() || channels == 0) return held;
     const std::size_t sampleBytes = PcmEncoding(instance) == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    return channels == 0 ? 0 : instance.opusPending.size() / (channels * sampleBytes);
+    return held + instance.opusPending.size() / (channels * sampleBytes);
 }
 
 void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {

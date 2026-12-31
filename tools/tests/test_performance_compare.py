@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -181,6 +182,17 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(phases["steady"]["change"], 0)
         self.assertNotIn("other", phases)
 
+    def test_rank_changes_compare_phase_totals_at_the_same_precision(self):
+        self.baseline.update(presents=1000, top_phases_ms_per_frame={"falling": 0.001},
+                             phase_totals_ms={"falling": 0.600, "rising": 0.400})
+        self.candidate.update(presents=500, top_phases_ms_per_frame={"rising": 0.000},
+                              phase_totals_ms={"falling": 0.100, "rising": 0.200})
+        phases = performance_compare.compare(self.baseline, self.candidate)["top_phases_ms_per_frame"]
+        self.assertEqual(phases["rising"], {"baseline": 0.0004, "candidate": 0.0004, "change": 0, "change_pct": 0})
+        self.assertEqual(phases["falling"]["baseline"], 0.0006)
+        self.assertEqual(phases["falling"]["candidate"], 0.0002)
+        self.assertAlmostEqual(phases["falling"]["change_pct"], -200 / 3)
+
     def test_exact_trace_selection_does_not_pick_the_last_session(self):
         self.write(self.before, self.baseline, self.candidate)
         self.write(self.after, self.candidate, self.baseline)
@@ -304,6 +316,24 @@ class PerformanceCompareTests(unittest.TestCase):
                     self.assertIn("after.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped",
                                   result.stderr)
 
+    def test_unbound_counts_require_drop_flag(self):
+        self.write(self.before, self.baseline)
+        for draw, storage in ((7, 0), (0, 3), (7, 3), (0, 0)):
+            with self.subTest(draw=draw, storage=storage):
+                candidate = dict(self.candidate, owned_draw_counts={"OwnedDraw.unbound": draw},
+                                 owned_storage_counts={"OwnedStorage.unbound": storage})
+                self.write(self.after, candidate)
+                result = self.run_cli("--json")
+                if draw or storage:
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("after.jsonl:2: unbound counts disagree with trace_dropped", result.stderr)
+                    candidate["trace_dropped"] = True
+                    self.write(self.after, candidate)
+                    result = self.run_cli("--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["candidate"], candidate)
+
     def test_unbound_counts_and_thread_event_loss_are_reported_independently(self):
         for draw, storage in ((3, 0), (0, 2), (3, 2)):
             for lost in (0, 2):
@@ -362,7 +392,7 @@ class PerformanceCompareTests(unittest.TestCase):
 
     def test_native_unsigned_maxima(self):
         maximum = 2**64 - 1
-        document = dict(self.baseline, cpu_threads=2**32 - 1, memory_mib=maximum, presents=maximum,
+        document = dict(self.baseline, cpu_threads=2**32 - 1, memory_mib=maximum, presents=maximum, trace_dropped=True,
                         window=dict(self.baseline["window"], first_present=maximum),
                         graphics_track={"Graphics.Copy": maximum}, owned_draw_counts={"OwnedDraw.unbound": maximum})
         self.assertEqual(performance_compare.validate(document), document)
@@ -1015,6 +1045,22 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             prefixed_log = Path(directory) / "prefixed.log"
             prefixed_log.write_text("stderr: [FrameTiming] frame=1 flip_interval_ms=16.500\n", encoding="utf-8")
             self.assertEqual(performance_compare.load_frame_intervals(prefixed_log), [16.5])
+
+    def test_frame_timing_interval_tokens_must_be_complete_and_unique(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def load(text):
+                path = Path(directory) / "frame-timing.log"
+                path.write_text(text, encoding="utf-8")
+                return performance_compare.load_frame_intervals(path)
+
+            self.assertEqual(load("[FrameTiming] frame=1 output=1\n"
+                                  "[FrameTiming] frame=2 flip_interval_ms=16.5\n"), [16.5])
+            for token in ("120e", "120ms", "n/a", "0", "-4", "1e400"):
+                with self.subTest(token=token), self.assertRaisesRegex(ValueError, rf":2: invalid flip_interval_ms '{re.escape(token)}'"):
+                    load("[FrameTiming] frame=1 output=1\n"
+                         f"[FrameTiming] frame=2 flip_interval_ms={token} gpu_busy_ms=4.0\n")
+            with self.assertRaisesRegex(ValueError, ":1: more than one flip_interval_ms field"):
+                load("[FrameTiming] frame=1 flip_interval_ms=16.5 flip_interval_ms=16.5\n")
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

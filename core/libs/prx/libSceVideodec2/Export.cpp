@@ -928,6 +928,11 @@ int APS5_VABI sceVideodec2Flush_nid_postfix(std::uint64_t handle, FrameBuffer* f
     if (!decoder.flushing && decoder.ready.empty() && !decoder.inputs.empty()) {
         Send(decoder, nullptr);
         decoder.flushing = true;
+        if (decoder.inputs.size() > decoder.ready.size()) {
+            std::erase_if(decoder.inputs, [&](const auto& input) {
+                return std::ranges::none_of(decoder.ready, [&](const auto& picture) { return picture->pts == input.first; });
+            });
+        }
     }
     EmitDecoded(handle, decoder, frame, frame ? &localFrame : nullptr, output, localOutput);
     return 0;

@@ -1,6 +1,6 @@
 include(${CMAKE_SOURCE_DIR}/cmake/Zlib.cmake)
 
-add_library(libSceZlib SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libkernel/Time/TimedWait.cpp)
+add_library(libSceZlib SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp)
 target_include_directories(libSceZlib PRIVATE ${LIBS_INCLUDE_DIR})
 set_target_properties(libSceZlib PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(libSceZlib)
