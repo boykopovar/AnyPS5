@@ -72,6 +72,8 @@ std::string FilesOf(std::string_view body, std::string_view headers = "Content-T
     server->TakeRequests();
     NetworkScene scene;
     RequirePart(scene.RunURL("files.html"), "\nfinish");
+    const bool hasPreload = body.find("preload") != std::string_view::npos || headers.find("preload") != std::string_view::npos;
+    WaitUntil([&] { return !hasPreload || NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
     auto requests = server->TakeRequests();
     Require(std::erase_if(requests, [](const std::string& request) { return PathOf(request) == "files.html"; }) == 1);
     return Sorted(requests);
