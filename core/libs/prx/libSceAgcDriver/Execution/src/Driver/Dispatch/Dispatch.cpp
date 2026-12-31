@@ -71,11 +71,13 @@ void NotePipelineReady(std::uint64_t address) {
 }
 
 bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader) {
+    const auto total = 2 * AsyncComputeWait();
+    if (device.ComputePipelineWaitSpent(shader, total)) return false;
     auto& budget = ComputePipelineWaitBudget();
     const auto start = std::chrono::steady_clock::now();
     const auto grant = budget.Take(start);
     if (grant.allowed <= std::chrono::steady_clock::duration{}) return false;
-    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed);
+    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed, total);
     budget.Finish(grant, std::chrono::steady_clock::now());
     return settled;
 }
@@ -318,6 +320,8 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     const std::uint64_t rangeWords = localDevice->StorageBufferRangeLimit() / sizeof(std::uint32_t);
     if (!cpuRounds && rangeWords > listWords && (rangeWords - listWords) / sliceGroups > VulkanDevice::SplitSelectMaxTargets) base.listTargets = VulkanDevice::SplitSelectMaxTargets;
     base.lanesPerGroup = lanesPerGroup;
+    static std::atomic<std::uint64_t> guestDispatches{0};
+    base.guestDispatch = guestDispatches.fetch_add(1, std::memory_order_relaxed) + 1u;
     const std::uint64_t dispatchThreads = indirectArguments != 0 ? 0 : totalGroups * compute.numThreads[0] * compute.numThreads[1] * compute.numThreads[2];
     const auto borderColorTable = Graphics::BorderColorTableBase(queue.userConfig, Graphics::ComputeBorderColorBase);
     using GroupRuns = std::vector<std::pair<std::uint32_t, std::uint32_t>>;

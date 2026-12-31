@@ -3658,15 +3658,24 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
         const auto stride = linear ? column.stride : DescriptorBytes;
         const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
+        std::map<const Bindless::TableUse*, std::pair<Bindless::TableUses, Bindless::TableUses>> unions;
         std::uint64_t first = 0;
         std::uint32_t count = 0;
         const auto addRun = [&](std::uint64_t runFirst, std::uint32_t runCount) {
             if (runCount == 0u) return;
             const auto [run, inserted] = runs.try_emplace({runFirst, runCount, stride, dwords}, shared);
             if (!inserted && run->second != shared) {
+                const auto reused = unions.find(run->second.data());
+                if (reused != unions.end()) {
+                    run->second = reused->second.second;
+                    return;
+                }
                 std::vector<Bindless::TableUse> combined;
+                combined.reserve(run->second.size() + shared.size());
                 std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                const auto previous = run->second;
                 run->second = Bindless::TableUses(std::move(combined));
+                unions.emplace(previous.data(), std::pair{previous, run->second});
             }
         };
         if (column.lazyLinear && linear && column.keys != 0u) {
