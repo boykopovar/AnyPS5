@@ -32,6 +32,7 @@
 #include <vector>
 
 static constexpr int ERROR_INVALID_ID = static_cast<int>(0x817B1100);
+static constexpr int ERROR_BUSY = static_cast<int>(0x817B1021);
 static constexpr int ERROR_NULL_POINTER = static_cast<int>(0x817B1225);
 static constexpr int ERROR_NOT_FOUND = static_cast<int>(0x817B1025);
 static constexpr int ERROR_INVALID_VALUE = static_cast<int>(0x817B11FE);
@@ -198,6 +199,19 @@ static Http2Handle* FindHandle(int id, Http2Kind kind) {
 static Http2Handle* FindAnyHandle(int id) {
     const auto entry = g_handles.find(id);
     return entry != g_handles.end() ? &entry->second : nullptr;
+}
+
+static int AcceptAsyncSubmission(int requestId, std::shared_ptr<Http2AsyncState>& state) {
+    {
+        std::lock_guard lock(g_handlesMutex);
+        auto* handle = FindHandle(requestId, Http2Kind::Request);
+        if (!handle) return ERROR_INVALID_ID;
+        state = handle->async;
+    }
+    std::lock_guard lock(state->mutex);
+    if (state->deleted || state->retired) return ERROR_INVALID_ID;
+    if (state->InFlight() != 0) return ERROR_BUSY;
+    return 0;
 }
 
 static void AttachChild(int owner, int childId) {
@@ -475,6 +489,7 @@ int APS5_VABI sceHttp2Init(int libnetMemId, int libsslCtxId, size_t poolSize, in
     Http2Handle handle{Http2Kind::Context, 0, mappedSize, std::move(pool)};
     handle.sslContext = libsslCtxId;
     handle.capacity = Http2::CreateCapacity_nid_no_patch(maxConcurrentRequest);
+    handle.settings.authCache = std::make_shared<Http2::AuthCache>();
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(g_handlesMutex);
     g_handles.emplace(id, std::move(handle));
@@ -532,27 +547,35 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
     if (kqueue_option && !Http2Guest::CopyIn(&async.emplace(), kqueue_option, sizeof(Http2AsyncOption)))
         return ERROR_INVALID_VALUE;
     std::shared_ptr<Http2AsyncState> state;
-    const auto request = Transport(req_id, true, &state, true);
-    if (!request) return ERROR_INVALID_ID;
+    if (const int result = AcceptAsyncSubmission(req_id, state)) return result;
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::SubmissionResolved);
-    const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
     std::vector<std::uint8_t> body;
-    if (size && !disconnected) {
-        body.resize(size);
+    if (size) {
+        try {
+            body.resize(size);
+        } catch (const std::bad_alloc&) {
+            return ERROR_INVALID_VALUE;
+        } catch (const std::length_error&) {
+            return ERROR_INVALID_VALUE;
+        }
         if (!Http2Guest::CopyIn(body.data(), post_data, size)) return ERROR_INVALID_VALUE;
     }
+    const auto request = Transport(req_id, true, &state, true);
+    if (!request) return ERROR_INVALID_ID;
+    const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
     auto registration = PrepareAsync(req_id, 0);
     const auto operation = registration.front();
     if (disconnected) {
         {
             std::lock_guard lock(state->mutex);
             if (state->deleted || state->retired) return ERROR_INVALID_ID;
+            if (state->InFlight() != 0) return ERROR_BUSY;
             state->active.splice(state->active.end(), registration);
         }
         int result = 0;
         std::exception_ptr failure;
         try {
-            result = request->Send(post_data, size);
+            result = request->SendOwned(std::move(body));
         } catch (...) {
             failure = std::current_exception();
         }
@@ -562,6 +585,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
+        if (state->InFlight() != 0) return ERROR_BUSY;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
         Libc::StartDetachedHostThread([request, state, operation, async, body = std::move(body), req_id]() mutable {
             int result = 0;
@@ -881,7 +905,10 @@ int APS5_VABI sceHttp2WebSocketSetPingTimeout(std::int32_t requestId, std::uint3
 
 int APS5_VABI sceHttp2AuthCacheFlush(int lib_http2_ctx_id) {
     std::lock_guard lock(g_handlesMutex);
-    return FindHandle(lib_http2_ctx_id, Http2Kind::Context) ? 0 : ERROR_INVALID_ID;
+    const auto* context = FindHandle(lib_http2_ctx_id, Http2Kind::Context);
+    if (!context) return ERROR_INVALID_ID;
+    context->settings.authCache->Clear();
+    return 0;
 }
 
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* is_enable) {
@@ -928,7 +955,7 @@ int APS5_VABI sceHttp2RemoveRequestHeader(int id, const char* name) {
 
 int APS5_VABI sceHttp2SetAuthInfoCallback(int id, Http2AuthInfoCallback cb_func, void* user_arg) {
     return Update(id, __func__, [&](auto& settings) {
-        settings.authInfoCallback = reinterpret_cast<void*>(cb_func);
+        settings.authInfoCallback = cb_func;
         settings.authInfoArgument = user_arg;
     }, true);
 }

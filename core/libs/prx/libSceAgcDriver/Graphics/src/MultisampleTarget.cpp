@@ -1370,7 +1370,7 @@ struct GuardedRange {
     std::weak_ptr<MultisampleTarget> dccOwner;
 };
 
-std::shared_mutex& guardedMutex() {
+PrimedSharedMutex& guardedMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
