@@ -94,9 +94,11 @@ constexpr unsigned kStackAlignmentRegisters = 16 / sizeof(std::uint64_t);
 constexpr unsigned kCallFrameHeaderSizeInRegisters = 5;
 
 template <typename Frame>
-Frame& Checked(Frame* self, const char* function) {
+Frame LoadFrame(const Frame* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + " requires a ProtoCallFrame");
-    return *self;
+    Frame value{};
+    if (!GuestCopyIn_nid_no_patch(&value, self, sizeof(value))) GuestFault_nid_no_patch(function);
+    return value;
 }
 
 unsigned RoundArgumentCountToAlignFrame(unsigned argumentCount) {
@@ -114,27 +116,37 @@ std::uint64_t Bits(const void* pointer) {
 extern "C" {
 
 void* APS5_VABI _ZNK3JSC14ProtoCallFrame9codeBlockEv(const ProtoCallFrame* self) {
-    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(Checked(self, __func__).codeBlockValue));
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(LoadFrame(self, __func__).codeBlockValue));
 }
 
 bool APS5_VABI _ZN3JSC14ProtoCallFrame14needArityCheckEv(ProtoCallFrame* self) {
-    return Checked(self, __func__).hasArityMismatch;
+    return LoadFrame(self, __func__).hasArityMismatch;
 }
 
 void APS5_VABI _ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectEPNS_8JSObjectENS_7JSValueEiPS7_(
     ProtoCallFrame* self, void* codeBlock, void* globalObject, void* callee, std::uint64_t thisValue,
     int argCountIncludingThis, std::uint64_t* otherArgs) {
-    ProtoCallFrame& frame = Checked(self, __func__);
+    if (!self) throw std::invalid_argument(std::string(__func__) + " requires a ProtoCallFrame");
     if (codeBlock) NotImplemented_nid_no_patch(__func__);
-    frame.args = otherArgs;
-    frame.codeBlockValue = Bits(codeBlock);
-    frame.calleeValue = Bits(callee);
-    frame.globalObject = Bits(globalObject);
-    frame.argCountAndCodeOriginValue.payload = argCountIncludingThis;
-    frame.hasArityMismatch = false;
-    frame.paddedArgCount = RoundArgumentCountToAlignFrame(static_cast<unsigned>(argCountIncludingThis));
-    frame.argCountAndCodeOriginValue.tag = 0;
-    frame.thisArg = thisValue;
+    const char* const function = __func__;
+    const auto store = [function]<typename T>(T* destination, const T& value) {
+        if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+    };
+    const std::uint64_t codeBlockValue = Bits(codeBlock);
+    const std::uint64_t calleeValue = Bits(callee);
+    const std::uint64_t globalObjectValue = Bits(globalObject);
+    const std::int32_t tag = 0;
+    const bool hasArityMismatch = false;
+    const unsigned paddedArgCount = RoundArgumentCountToAlignFrame(static_cast<unsigned>(argCountIncludingThis));
+    store(&self->args, otherArgs);
+    store(&self->codeBlockValue, codeBlockValue);
+    store(&self->calleeValue, calleeValue);
+    store(&self->globalObject, globalObjectValue);
+    store(&self->argCountAndCodeOriginValue.payload, argCountIncludingThis);
+    store(&self->hasArityMismatch, hasArityMismatch);
+    store(&self->paddedArgCount, paddedArgCount);
+    store(&self->argCountAndCodeOriginValue.tag, tag);
+    store(&self->thisArg, thisValue);
 }
 
 }
