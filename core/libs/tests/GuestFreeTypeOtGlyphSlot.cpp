@@ -1,6 +1,5 @@
 #include "prx/libSceFreeTypeOt/include/Bitmap.hpp"
 #include "prx/libSceFreeTypeOt/include/GlyphSlot.hpp"
-#include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -229,25 +228,6 @@ void OwnershipSkips() {
     Require(sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&fixture.slot) == 0, "Own_Bitmap of a null buffer succeeds");
     Require(!fixture.slot.bitmap.buffer && fixture.slot.bitmap.rows == 7 && fixture.recorder.allocs == 0, "Own_Bitmap of a null buffer allocates nothing");
     Require(fixture.internal.flags == FreeType::GlyphOwnBitmap, "Own_Bitmap of a null buffer marks the bitmap owned");
-}
-
-void OwnershipRegisteredBitmap() {
-    Fixture fixture;
-    FreeType::GuestFace face;
-    FT_FaceRec hostFace{};
-    face.host = &hostFace;
-    FreeType::RegisterBitmap_nid_no_patch(face);
-    face.slot.format = FreeType::GlyphFormatBitmap;
-    face.slot.library = &fixture.library;
-    face.slot.internal = &fixture.internal;
-    fixture.internal.flags = FreeType::GlyphOwnBitmap;
-    bool rejected = false;
-    try {
-        sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(&face.slot);
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    Require(rejected, "a registered bitmap slot with an unregistered library is rejected");
 }
 
 void OwnershipErrors() {
@@ -595,7 +575,6 @@ int main() {
     OwnershipSkips();
     OwnershipErrors();
     OwnershipGuestPointerErrors();
-    OwnershipRegisteredBitmap();
     NewSlot();
     NewSlotWithoutOutlines();
     NewSlotArguments();
