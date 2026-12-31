@@ -168,6 +168,21 @@ class AccessTests(unittest.TestCase):
         )
         self.assertEqual(findings(source), [])
 
+    def test_an_address_only_callee_does_not_report_its_addressed_argument(self):
+        source = (
+            "int APS5_VABI sceExampleLookup(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleValue(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMixed(Info* info) { return info->size + (FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 1 : 0); }\n"
+            "int APS5_VABI sceExampleOther(Info* info) { return SomeChecker(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMemberCall(Info* info) { return info->checker(&info->bitmap); }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleValue", "info", ["member"]),
+            ("sceExampleMixed", "info", ["member"]),
+            ("sceExampleOther", "info", ["member"]),
+            ("sceExampleMemberCall", "info", ["member"]),
+        ])
+
     def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
         source = (
             "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
