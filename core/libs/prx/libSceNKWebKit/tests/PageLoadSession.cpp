@@ -362,6 +362,7 @@ void TestRestoredEntryWithoutAnAddress() {
     Require(events.find("action") == std::string::npos && events.find("fail") == std::string::npos);
     RequirePart(events, "\nstart |   b.html - 0.10\n");
     RequirePart(events, "\ncommit | about:blank - about:blank - 0.10\n");
+    Require(WKFrameIsDisplayingMarkupDocument(WKPageGetMainFrame(scene.page)));
     scene.Expect("", 1.5);
     RequireText(TextOf(SavedListOf(scene)), ": about:blank from about:blank 1.50 1\nB: b.html from b.html 1.50 1\n");
     scene.ExpectNumbersOfFirst(false);
@@ -370,9 +371,20 @@ void TestRestoredEntryWithoutAnAddress() {
 void TestEntryWithoutAnAddressAsFirstPage() {
     ShortListScene scene("");
     scene.EndProcess();
+    SwapOnNavigation(scene);
+    scene.ListenToHistory();
     const auto events = scene.Go(-1);
     RequirePart(events, "\ncommit | about:blank - about:blank - 0.10\n");
-    Require(events.find("navigated") == std::string::npos && events.find("moved") == std::string::npos);
+    Require(events.find("navigated") == std::string::npos && events.find("redirected") == std::string::npos);
+    RequirePart(scene.Go(1), "\ncommit | b.html - b.html - 0.50\n");
+}
+
+void TestPolicyOfAPageThatIsLeftForAnEntry() {
+    ShortListScene scene(server->root + "a.html");
+    LoadWithPolicy(scene, "b.html", false);
+    RequirePart(scene.Go(-1), "\nfinish");
+    const auto history = SavedListOf(scene);
+    Require(history.items[0].externalURLsPolicy == 1 && history.items[1].externalURLsPolicy == 1);
 }
 
 void TestEntriesWhosePageIsNotCached() {
@@ -433,5 +445,5 @@ void TestRestoredEntryWithAForm() {
 
 int main() {
     RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore,
-        &TestPolicyOfAReload, &TestPolicyThatAnEndedProcessDidNotSend, &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
+        &TestPolicyOfAReload, &TestPolicyThatAnEndedProcessDidNotSend, &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestPolicyOfAPageThatIsLeftForAnEntry, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
 }
