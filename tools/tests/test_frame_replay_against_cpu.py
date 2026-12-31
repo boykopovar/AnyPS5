@@ -161,6 +161,16 @@ class AgainstCpuTests(unittest.TestCase):
                         against.read_passes(path)
                     self.assertIn(str(path), str(raised.exception))
 
+    def test_non_object_comparison_names_the_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "passes.jsonl"
+            path.write_text(json.dumps({"pass": 7, "compared": []}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as raised:
+                against.read_passes(path)
+            message = str(raised.exception)
+            self.assertIn(str(path), message)
+            self.assertIn("pass 7", message)
+
     def test_invalid_limits_are_rejected_before_the_replay(self):
         for arguments in (["--least", "nan"], ["--least", "1.5"], ["--least", "-0.1"], ["--top", "0"]):
             with self.subTest(arguments=arguments), mock.patch("sys.stderr", io.StringIO()), \
