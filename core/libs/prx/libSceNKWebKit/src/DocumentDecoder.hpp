@@ -38,6 +38,12 @@ private:
     std::size_t readLength = 0;
 };
 
+struct DecodedSheet {
+    std::u16string encoding;
+    std::optional<std::u16string> text;
+};
+
+DecodedSheet DecodeSheet(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding);
 std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> bytes, std::u16string_view encoding);
 std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding);
 std::string Encode(std::u16string_view text, std::u16string_view knownEncoding);

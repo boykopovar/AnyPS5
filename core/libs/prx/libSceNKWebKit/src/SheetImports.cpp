@@ -1,0 +1,196 @@
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/css/parser/CSSParserImpl.cpp
+// Copyright 2014 The Chromium Authors. All rights reserved.
+// Copyright (C) 2016-2021 Apple Inc. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#include "prx/libSceNKWebKit/src/SheetImports.hpp"
+
+#include "prx/libSceNKWebKit/src/CssSelectorParser.hpp"
+#include "prx/libSceNKWebKit/src/CssTokenizer.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+namespace NKWebKit {
+
+namespace {
+
+using Css::EqualsIgnoringAsciiCase;
+using Css::Token;
+using Css::TokenRange;
+using Css::TokenType;
+
+enum class Allowed : std::uint8_t { Charset, LayerStatement, Import, Namespace, Regular };
+enum class Validity : std::uint8_t { Valid, Invalid, Unknown };
+
+std::optional<Css::TextView> ConsumeStringOrAddress(TokenRange& range) {
+    const auto& token = range.Peek();
+    if (token.Type() == TokenType::String || token.Type() == TokenType::Url) return range.ConsumeIncludingWhitespace().Value();
+    if (token.Type() != TokenType::Function || !EqualsIgnoringAsciiCase(token.Value(), "url")) return std::nullopt;
+    auto contents = range.ConsumeBlock();
+    const auto& address = contents.ConsumeIncludingWhitespace();
+    if (address.Type() == TokenType::BadString || !contents.AtEnd()) return std::nullopt;
+    return address.Value();
+}
+
+bool IsCharset(TokenRange prelude) {
+    return prelude.ConsumeIncludingWhitespace().Type() == TokenType::String && prelude.AtEnd();
+}
+
+bool IsNamespace(TokenRange prelude) {
+    if (prelude.Peek().Type() == TokenType::Ident) prelude.ConsumeIncludingWhitespace();
+    return ConsumeStringOrAddress(prelude) && prelude.AtEnd();
+}
+
+bool ConsumeLayerName(TokenRange& range) {
+    while (range.Consume().Type() == TokenType::Ident) {
+        if (!range.Peek().IsDelimiter(u'.')) {
+            range.ConsumeWhitespace();
+            return true;
+        }
+        range.Consume();
+    }
+    return false;
+}
+
+bool IsLayerList(TokenRange prelude) {
+    while (ConsumeLayerName(prelude)) {
+        if (prelude.AtEnd()) return true;
+        if (prelude.ConsumeIncludingWhitespace().Type() != TokenType::Comma) return false;
+    }
+    return false;
+}
+
+Validity ValidityOfBlockRule(const Css::TextView& name, const TokenRange& prelude) {
+    if (EqualsIgnoringAsciiCase(name, "media")) return Validity::Valid;
+    if (EqualsIgnoringAsciiCase(name, "font-face")) return prelude.AtEnd() ? Validity::Valid : Validity::Invalid;
+    return Validity::Unknown;
+}
+
+class RuleReader {
+public:
+    explicit RuleReader(SheetFiles& files) : files(files) {}
+
+    void Read(TokenRange range) {
+        while (!range.AtEnd()) {
+            switch (range.Peek().Type()) {
+            case TokenType::Whitespace:
+                range.ConsumeWhitespace();
+                break;
+            case TokenType::CommentOpen:
+            case TokenType::CommentClose:
+                range.Consume();
+                break;
+            case TokenType::AtKeyword:
+                readAtRule(range);
+                break;
+            default:
+                readStyleRule(range);
+            }
+        }
+    }
+
+private:
+    void readAtRule(TokenRange& range) {
+        const auto name = range.ConsumeIncludingWhitespace().Value();
+        const auto* start = range.Begin();
+        while (!range.AtEnd() && range.Peek().Type() != TokenType::LeftBrace && range.Peek().Type() != TokenType::Semicolon) range.ConsumeComponentValue();
+        const TokenRange prelude(start, range.Begin());
+        if (range.AtEnd() || range.Peek().Type() == TokenType::Semicolon) {
+            range.Consume();
+            return readStatement(name, prelude);
+        }
+        auto block = range.ConsumeBlock();
+        keepAddresses(block);
+        endImports(ValidityOfBlockRule(name, prelude));
+    }
+
+    void readStatement(const Css::TextView& name, TokenRange prelude) {
+        const bool hasLayers = ProgramWebKitVersion() != WebKitVersion::V610;
+        if (allowed == Allowed::Charset && EqualsIgnoringAsciiCase(name, "charset")) {
+            if (IsCharset(prelude)) allowed = hasLayers ? Allowed::LayerStatement : Allowed::Import;
+        } else if (allowed <= Allowed::Import && EqualsIgnoringAsciiCase(name, "import")) {
+            readImport(prelude);
+        } else if (allowed <= Allowed::Namespace && EqualsIgnoringAsciiCase(name, "namespace")) {
+            if (IsNamespace(prelude)) allowed = Allowed::Namespace;
+        } else if (hasLayers && EqualsIgnoringAsciiCase(name, "layer") && IsLayerList(prelude)) {
+            allowed = allowed <= Allowed::LayerStatement ? Allowed::LayerStatement : Allowed::Regular;
+        }
+    }
+
+    void readImport(TokenRange prelude) {
+        const auto address = ConsumeStringOrAddress(prelude);
+        if (!address) return;
+        if (isUnsure) {
+            files.mayImportMore = true;
+            return;
+        }
+        files.imports.push_back(address->Units());
+        allowed = Allowed::Import;
+    }
+
+    void readStyleRule(TokenRange& range) {
+        const auto* start = range.Begin();
+        while (!range.AtEnd() && range.Peek().Type() != TokenType::LeftBrace) range.ConsumeComponentValue();
+        if (range.AtEnd()) return;
+        const TokenRange prelude(start, range.Begin());
+        keepAddresses(range.ConsumeBlock());
+        if (allowed != Allowed::Regular) endImports(Css::SelectorParser::Parse(prelude, {}).First() ? Validity::Valid : Validity::Unknown);
+    }
+
+    void endImports(Validity validity) {
+        if (validity == Validity::Valid) allowed = Allowed::Regular;
+        if (validity == Validity::Unknown) isUnsure = true;
+    }
+
+    void keepAddresses(TokenRange range) {
+        while (!range.AtEnd()) {
+            const auto& token = range.Consume();
+            const bool isAddress = token.Type() == TokenType::Url || token.Type() == TokenType::String;
+            if (isAddress && token.Value().length) files.others.push_back(token.Value().Units());
+        }
+    }
+
+    SheetFiles& files;
+    Allowed allowed = Allowed::Charset;
+    bool isUnsure{};
+};
+
+}  // namespace
+
+SheetFiles FilesOfSheet(const WtfAbi::String& text) {
+    SheetFiles files;
+    const Css::Tokenizer tokenizer(text);
+    RuleReader(files).Read(tokenizer.Range());
+    return files;
+}
+
+}  // namespace NKWebKit

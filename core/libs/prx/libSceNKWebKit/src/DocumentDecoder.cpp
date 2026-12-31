@@ -423,6 +423,15 @@ std::size_t UnfinishedLength(std::span<const std::uint8_t> bytes, Encoding encod
     }
 }
 
+std::u16string EncodingInRule(std::span<const std::uint8_t> bytes) {
+    constexpr auto start = "@charset \""sv;
+    constexpr std::size_t longestIgnored = 13;
+    if (bytes.size() <= longestIgnored || !StartsWith(bytes, start)) return {};
+    const auto text = DecodeWindows1252(bytes);
+    const auto end = text.find(u"\";", start.size());
+    return end == text.find(u'"', start.size()) && end != kNotFound ? text.substr(start.size(), end - start.size()) : std::u16string();
+}
+
 }  // namespace
 
 std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding) {
@@ -521,6 +530,19 @@ std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> byt
     const auto isPlain = [](std::uint8_t byte) { return (byte >= 0x20 && byte < 0x7f) || byte == '\t' || byte == '\n' || byte == '\f' || byte == '\r'; };
     if (!std::ranges::all_of(bytes, isPlain)) return std::nullopt;
     return std::u16string(bytes.begin(), bytes.end());
+}
+
+DecodedSheet DecodeSheet(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding) {
+    auto name = encoding.empty() ? EncodingInRule(bytes) : encoding;
+    if (encoding.empty()) {
+        const auto declared = EncodingOf(name);
+        if (declared == Encoding::Utf16LittleEndian || declared == Encoding::Utf16BigEndian) name = KnownNameOf(Encoding::Utf8);
+    }
+    DocumentDecoder decoder(name.empty() ? defaultEncoding : name, {}, false);
+    auto text = decoder.Read(bytes, true);
+    const auto& used = decoder.KnownEncoding();
+    if (used.isSupported) return {std::u16string(KnownNameOf(used.decodedAs)), std::move(text)};
+    return {used.name, DecodePlainAscii(bytes, used.name)};
 }
 
 const void* QueryEncodingOf(std::u16string_view knownEncoding) {
