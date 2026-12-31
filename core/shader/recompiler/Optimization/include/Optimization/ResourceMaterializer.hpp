@@ -104,8 +104,8 @@ public:
     static std::vector<ImageResource> RuntimeImageModes(const ImageResource& image);
     static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
     static std::string RuntimeImageModeName(const ImageResource& mode);
-    static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound = false);
-    static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
+    static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers = 0, bool asBound = false);
+    static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers = 0);
     static bool DescriptorOnlyQuery(const ImageResource& image);
     static std::uint32_t ShortCubeFaceLimit(const DescriptorValue& descriptor);
     static void PrepareImageModes(ShaderInfo& info);

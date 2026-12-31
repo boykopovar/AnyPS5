@@ -171,6 +171,7 @@ std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> wor
 std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& resource);
 bool DescriptorSingleLevel(std::span<const std::uint32_t> words);
 bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::uint32_t, 8>& narrowed);
+void FlattenLargeOneDimensionalArray(GuestTextureResource& resource, std::uint32_t maxImageDimension2D);
 constexpr bool SameSurfaceLayout(const GuestTextureResource& a, const GuestTextureResource& b) {
     const bool comparePow2Pad = a.mipCount > 1u || b.mipCount > 1u;
     const bool compareAllocatedSlices = a.mipCount > 1u && b.mipCount > 1u;

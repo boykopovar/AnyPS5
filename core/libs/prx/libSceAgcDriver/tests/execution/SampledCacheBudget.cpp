@@ -1326,6 +1326,68 @@ bool lookupChangedTests(Context context) {
     return true;
 }
 
+std::array<std::uint32_t, 8> FlattenedArrayDescriptor(std::uint64_t address, std::uint32_t width, std::uint32_t layers) {
+    constexpr std::uint32_t Format8888UNorm = 56u;
+    constexpr std::uint32_t Type1DArray = 12u;
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((width - 1u) & 3u) << 30u),
+        (width - 1u) >> 2u,
+        0xfacu | (Type1DArray << 28u),
+        layers - 1u,
+        0u,
+        0u,
+        0u,
+    };
+}
+
+void flattenedIndexRefreshTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    const auto limit = context.limits.maxImageArrayLayers;
+    constexpr std::uint32_t Width = 8u;
+    if (limit == 0u || limit >= 8192u || limit + 1u > context.limits.maxImageDimension2D) {
+        std::puts("skipped, the device's maxImageArrayLayers or maxImageDimension2D leaves no oversized 1D array to flatten");
+        return;
+    }
+    const auto layers = limit + 1u;
+    Block block(context);
+    ClearCachedTextures(context.device);
+    const auto words = FlattenedArrayDescriptor(block.Surface(0), Width, layers);
+    ShaderRecompiler::DescriptorBinding binding{};
+    binding.kind = ShaderRecompiler::DescriptorKind::SampledImage;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestImages;
+    binding.descriptorSet = 0;
+    binding.binding = ShaderRecompiler::RuntimeAbi::FirstImageBinding + PlaceholderDimensionsPerClass + 2u;
+    binding.count = 1;
+    binding.imageShape = ShaderRecompiler::DescriptorImageShape::Image2D;
+    binding.imageWritten.assign(1, false);
+    binding.imageSamplers.assign(1, 0u);
+    binding.imageFlattened1DArray.assign(1, true);
+    binding.guestDescriptor.assign(words.begin(), words.end());
+    ShaderRecompiler::RecompileResult program;
+    program.bindings.push_back(std::move(binding));
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    Recorder recorder(context);
+    recorder.Activate();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable() && resources->SampledTextures().size() == 1u, "flattened index refresh: the oversized 1D array template is not reusable");
+    const auto bound = resources->SampledTextures().front();
+    ShaderResources::ProofReport report{};
+    const auto before = WriteIndexOutcomesCounted();
+    Require(resources->Revalidate(shader, &report), "flattened index refresh: the flattened template did not prove current through the compared index path");
+    const auto first = WriteIndexOutcomesCounted();
+    Require(first.accepted == before.accepted + 1u && first.compared == before.compared + 1u && first.fallback == before.fallback && first.rebound == before.rebound && first.builds == before.builds, "flattened index refresh: the compared index path refused the oversized 1D array (" + std::to_string(first.accepted - before.accepted) + " accepted, " + std::to_string(first.compared - before.compared) + " compared, " + std::to_string(first.fallback - before.fallback) + " fallback)");
+    Require(resources->SampledTextures().size() == 1u && resources->SampledTextures().front() == bound, "flattened index refresh: the compared refresh replaced or lost the flattened texture");
+    Require(resources->Revalidate(shader, &report), "flattened index refresh: the second compared proof failed");
+    const auto second = WriteIndexOutcomesCounted();
+    Require(second.accepted == first.accepted + 1u && second.compared == first.compared + 1u && second.fallback == first.fallback && second.rebound == first.rebound && second.builds == first.builds, "flattened index refresh: the second compared proof left the flattened index path");
+    resources.reset();
+    ClearCachedTextures(context.device);
+}
+
 bool demandBudgetForTest() {
     const char* value = std::getenv("APS5_TEXTURE_BUDGET_DEMAND");
     return value == nullptr || *value != '0';
@@ -3793,6 +3855,18 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             remappedEpochTests(context);
             std::puts("resource cache remapped epoch tests passed");
+            return 0;
+        }
+        if (mode == "resource-flattened-refresh") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            flattenedIndexRefreshTests(context);
+            std::puts("resource cache flattened index refresh tests passed");
+            return 0;
+        }
+        if (mode == "resource-flattened-refresh") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            flattenedIndexRefreshTests(context);
+            std::puts("resource cache flattened index refresh tests passed");
             return 0;
         }
         if (mode == "resource-released-epoch") {

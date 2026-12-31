@@ -166,6 +166,8 @@ struct TextureKey {
     std::array<std::uint32_t, 8> words;
     std::array<std::uint32_t, 4> components;
     bool depthCompare = false;
+    bool layerRows = false;
+    bool flattened1DArray = false;
     bool tableViewClamp = false;
     bool unormView = false;
     AllocationIdentity allocation;
@@ -180,15 +182,17 @@ std::uint64_t hashWords(std::uint64_t hash, const std::uint32_t* words, std::siz
 struct TextureKeyHash {
     std::size_t operator()(const TextureKey& key) const noexcept {
         auto hash = 14695981039346656037ull ^ reinterpret_cast<std::uintptr_t>(key.device);
-        hash = hashWords(hash, key.words.data(), key.words.size()) ^ static_cast<std::uint64_t>(key.depthCompare) ^ (static_cast<std::uint64_t>(key.tableViewClamp) << 1u) ^ (static_cast<std::uint64_t>(key.unormView) << 2u);
+        hash = hashWords(hash, key.words.data(), key.words.size()) ^ (static_cast<std::uint64_t>(key.depthCompare) | (static_cast<std::uint64_t>(key.layerRows) << 1u) | (static_cast<std::uint64_t>(key.flattened1DArray) << 2u) | (static_cast<std::uint64_t>(key.tableViewClamp) << 3u) | (static_cast<std::uint64_t>(key.unormView) << 4u));
         for (const auto value : {key.allocation.rangeAddress, key.allocation.rangeBytes, key.allocation.allocationAddress, key.allocation.allocationBytes, key.allocation.backingSerial, static_cast<std::uint64_t>(key.allocation.flags)}) hash = (hash ^ value) * 1099511628211ull;
         return static_cast<std::size_t>(hashWords(hash, key.components.data(), key.components.size()));
     }
 };
 
-TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words, VkComponentMapping components, bool depthCompare = false, bool tableViewClamp = false, bool unormView = false) {
+TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words, VkComponentMapping components, bool depthCompare = false, bool layerRows = false, bool flattened1DArray = false, bool tableViewClamp = false, bool unormView = false) {
     TextureKey key{device, {}, {static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a)}};
     key.depthCompare = depthCompare;
+    key.layerRows = layerRows;
+    key.flattened1DArray = flattened1DArray;
     key.tableViewClamp = tableViewClamp;
     key.unormView = unormView;
     key.allocation = ImageAllocationIdentity(words);
@@ -529,6 +533,8 @@ struct ImageMemoEntry {
     std::uint64_t guestBytes = 0;
     AllocationIdentity allocation;
     VkComponentMapping components{};
+    bool layerRows = false;
+    bool flattened1DArray = false;
     bool hasEntry = false;
     std::list<CachedTexture>::iterator entry{};
     std::uint64_t erasures = 0;
@@ -577,12 +583,14 @@ const ImageMemoEntry& decodedImage(VkDevice device, std::span<const std::uint32_
     return slot;
 }
 
-std::list<CachedTexture>::iterator findSampledEntry(TextureCache& cache, VkDevice device, const std::array<std::uint32_t, 8>& words, VkComponentMapping components) {
+std::list<CachedTexture>::iterator findSampledEntry(TextureCache& cache, VkDevice device, const std::array<std::uint32_t, 8>& words, VkComponentMapping components, bool layerRows = false, bool flattened1DArray = false) {
     auto& slot = imageMemoSlot(words);
     const bool same = slot.device == device && slot.allocation == ImageAllocationIdentity(words) && slot.words == words && slot.components.r == components.r && slot.components.g == components.g && slot.components.b == components.b && slot.components.a == components.a;
-    if (same && slot.hasEntry && slot.erasures == cache.erasures) return slot.entry;
-    const auto it = findTexture(cache, MakeTextureKey(device, words, components));
+    if (same && slot.layerRows == layerRows && slot.flattened1DArray == flattened1DArray && slot.hasEntry && slot.erasures == cache.erasures) return slot.entry;
+    const auto it = findTexture(cache, MakeTextureKey(device, words, components, false, layerRows, flattened1DArray));
     if (same) {
+        slot.layerRows = layerRows;
+        slot.flattened1DArray = flattened1DArray;
         slot.hasEntry = it != cache.entries.end();
         slot.entry = it;
         slot.erasures = cache.erasures;
@@ -1409,9 +1417,9 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
 }
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
-std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false, bool tableViewClamp = false, bool unormView = false);
+std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false, bool flattened1DArray = false, bool tableViewClamp = false, bool unormView = false);
 
-std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp, bool unormView) {
+std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool flattened1DArray, bool tableViewClamp, bool unormView) {
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
     const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto resource = UnmappedArrayViewSlice(windowed);
@@ -1460,13 +1468,13 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     if (depthBitsWidth == 32u && resource.format != float32) {
         auto bits = resource;
         bits.format = float32;
-        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
+        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, flattened1DArray, tableViewClamp, unormView);
     }
     constexpr auto unorm16 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
     if (depthBitsWidth == 16u && resource.format != unorm16) {
         auto normalized = resource;
         normalized.format = unorm16;
-        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
+        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, flattened1DArray, tableViewClamp, unormView);
     }
     const auto viewedWindow = [&] {
         const auto window = ViewedArrayWindow(resource, false);
@@ -1479,7 +1487,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         static std::atomic<std::uint64_t> windows{0};
         const auto count = windows.fetch_add(1) + 1;
         if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] sampled array view 0x%llx (%ux%u format %u, dimension %d, slices %u..%u) served from its viewed slices at 0x%llx; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<int>(resource.dimension), resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(window.baseAddress), static_cast<unsigned long long>(count));
-        return cachedTexture(context, words, window, components, 0, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
+        return cachedTexture(context, words, window, components, 0, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, flattened1DArray, tableViewClamp, unormView);
     }
     if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
     const auto residency = depthCompare || layerRows || SrgbExpandsToRgba8(context, resource.format) ? std::nullopt : MinLodResidentLevels(resource);
@@ -1666,7 +1674,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     auto slabs = slabbed ? committedSlabs(resource, guestBytes, committed) : std::nullopt;
     const auto snapshotSize = snapshotBytes(slabs, bytes);
     auto& cache = Textures();
-    const auto key = MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp, unormView);
+    const auto key = MakeTextureKey(context.device, words, components, depthCompare, layerRows, flattened1DArray, tableViewClamp, unormView);
     std::lock_guard lock(cache.mutex);
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
@@ -1953,7 +1961,7 @@ void reportHostResidency() {
 }
 #endif
 
-std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp, bool unormView) {
+std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool flattened1DArray, bool tableViewClamp, bool unormView) {
 #ifdef _WIN32
     reportHostResidency();
 #endif
@@ -1965,7 +1973,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     };
     if (memo.depth != 0 || words.size() > 8 || RuntimeSwitches::Set(RuntimeSwitch::NoSampledLookupMemo)) {
         const Nesting nested(memo.depth);
-        return lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp, unormView);
+        return lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, flattened1DArray, tableViewClamp, unormView);
     }
     const Nesting outer(memo.depth);
     SampledLookupKey key;
@@ -1975,7 +1983,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     key.address = requested.baseAddress;
     key.guestBytes = guestBytes;
     key.components = static_cast<std::uint32_t>(components.r) | (static_cast<std::uint32_t>(components.g) << 8u) | (static_cast<std::uint32_t>(components.b) << 16u) | (static_cast<std::uint32_t>(components.a) << 24u);
-    key.flags = (depthCompare ? 1u : 0u) | (layerRows ? 2u : 0u) | (tableViewClamp ? 1u << 31u : 0u) | (unormView ? 1u << 30u : 0u) | (static_cast<std::uint32_t>(multisampleViewType) << 2u);
+    key.flags = (depthCompare ? 1u : 0u) | (layerRows ? 2u : 0u) | (flattened1DArray ? 4u : 0u) | (tableViewClamp ? 1u << 31u : 0u) | (unormView ? 1u << 30u : 0u) | (static_cast<std::uint32_t>(multisampleViewType) << 8u);
     if (const auto found = memo.proofs.find(key); found != memo.proofs.end()) {
         if (auto texture = provedSampledLookup(context, found->second)) {
             auto& cache = Textures();
@@ -1993,12 +2001,12 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto unwatched = GuestMemory::UnwatchSerial();
     const auto pushes = lookupLogPushes;
-    auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp, unormView);
+    auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, flattened1DArray, tableViewClamp, unormView);
     if (texture == nullptr || lookupLogPushes != pushes + 1 || lookupLog().empty()) return texture;
     const auto& record = lookupLog().back();
     if (!MemoizableSampledLookup(record, *texture) || StorageTexture::PendingSerial() != pendingSerial || HostImportSetGeneration() != imports || GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations || GuestMemory::UnwatchSerial() != unwatched || DepthSurfaceOverlaps(context.device, record.resource.baseAddress, record.bytes)) return texture;
     if (memo.proofs.size() >= SampledLookupMemoEntries) memo.proofs.clear();
-    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp, unormView), record, pendingSerial, imports, allocations, unwatched});
+    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare, layerRows, flattened1DArray, tableViewClamp, unormView), record, pendingSerial, imports, allocations, unwatched});
     return texture;
 }
 
@@ -2757,7 +2765,7 @@ GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource
 
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType, bool unormView) {
     const auto resource = DecodeTextureResource(words);
-    return cachedTexture(context, words, resource, ViewComponents(resource), 0, false, multisampleViewType, false, false, unormView);
+    return cachedTexture(context, words, resource, ViewComponents(resource), 0, false, multisampleViewType, false, false, false, unormView);
 }
 
 bool TableEntryTakesViewClamp(const Context& context, const GuestTextureResource& resource) {
@@ -2770,7 +2778,7 @@ std::shared_ptr<Texture> cachedTableTexture(const Context& context, std::span<co
     if (!TableEntryTakesViewClamp(context, resource)) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType);
     auto viewContext = context;
     viewContext.imageViewMinLod = true;
-    return cachedTexture(viewContext, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, true);
+    return cachedTexture(viewContext, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, false, true, false);
 }
 
 std::shared_ptr<Texture> CachedSampledTableTexture(const Context& context, std::span<const std::uint32_t> words) {
@@ -6081,6 +6089,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
                     entry.count = static_cast<std::uint32_t>(words.size());
                     entry.shape = binding.imageShape;
                     entry.depthCompare = !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element);
+                    entry.flattened1DArray = element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element];
                     entry.table = false;
                     entry.known = true;
                 }
@@ -6100,6 +6109,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             entry.count = 8;
             entry.shape = element < table.images->imageShapes.size() ? std::optional(table.images->imageShapes[element]) : std::nullopt;
             entry.depthCompare = element < table.images->imageDepthCompare.size() && table.images->imageDepthCompare[element];
+            entry.flattened1DArray = false;
             entry.table = true;
             entry.known = true;
         }
@@ -6169,9 +6179,10 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         const auto& element = indexElements[i];
         std::array<std::uint32_t, 8> narrowed{};
         const auto words = firstLayerWords(std::span<const std::uint32_t>(element.words.data(), element.count), element.shape, narrowed, false);
-        const auto resource = DecodeTextureResource(words);
+        auto resource = DecodeTextureResource(words);
+        if (element.flattened1DArray) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
         const VkImageViewType multisampleViewType = element.shape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-        auto texture = element.table ? cachedTableTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType) : cachedTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType, false, false, i < textureGamma.size() && textureGamma[i] == 2u);
+        auto texture = element.table ? cachedTableTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType) : cachedTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType, false, element.flattened1DArray, false, i < textureGamma.size() && textureGamma[i] == 2u);
         if (texture == nullptr) return false;
         if (texture != textures[i]) replaced.emplace_back(i, std::move(texture));
     }
@@ -6599,12 +6610,14 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                             ++textureIndex;
                             continue;
                         }
-                        const auto resource = DecodeTextureResource(words);
+                        auto resource = DecodeTextureResource(words);
+                        if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
                         const VkComponentMapping components = ViewComponents(resource);
                         const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
                         const bool depthCompare = !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element);
                         if (textureIndex >= textures.size()) return miss("sampled texture", textureIndex);
-                        if (auto got = cachedTexture(context, words, resource, components, 0, depthCompare, multisampleViewType, layerRowsBinding(binding.imageShape, resource, depthCompare), false, textureGamma.at(textureIndex) == 2u); got != textures[textureIndex]) {
+                        const bool flattened = element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element];
+                        if (auto got = cachedTexture(context, words, resource, components, 0, depthCompare, multisampleViewType, layerRowsBinding(binding.imageShape, resource, depthCompare), flattened, false, textureGamma.at(textureIndex) == 2u); got != textures[textureIndex]) {
                             walkMismatch = std::move(got);
                             walkMismatchAt = textureIndex;
                             return miss("sampled texture", textureIndex);
@@ -6625,10 +6638,11 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                             expected = storageTextures[storageIndex - 1];
                             if (storageWritten[storageIndex]) retireRepeatedStoredDepth(context, *expected, DecodeTextureResource(words), storageMips[storageIndex]);
                         } else {
-                            const auto decoded = DecodeTextureResource(words);
-                            const auto claim = storageWritten[storageIndex] ? OverwriteClaimFor(shaders, binding, element, decoded, storageMips[storageIndex], storageIndex < storageFirstLayer.size() && storageFirstLayer[storageIndex]) : std::nullopt;
+                            auto resource = DecodeTextureResource(words);
+                            if (element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element]) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
+                            const auto claim = storageWritten[storageIndex] ? OverwriteClaimFor(shaders, binding, element, resource, storageMips[storageIndex], storageIndex < storageFirstLayer.size() && storageFirstLayer[storageIndex]) : std::nullopt;
                             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
-                            expected = cachedStorageTexture(context, words, decoded, storageMips[storageIndex], 0, storageWritten[storageIndex]);
+                            expected = cachedStorageTexture(context, words, resource, storageMips[storageIndex], 0, storageWritten[storageIndex]);
                         }
                         if (expected != storageTextures[storageIndex]) return miss("storage image", storageIndex, true);
                         ++storageIndex;
@@ -8289,9 +8303,11 @@ bool ShaderResources::precollectImages() {
             const auto raw = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * elementWords, elementWords);
             std::array<std::uint32_t, 8> narrowed{};
             const auto words = firstLayerWords(raw, sampled ? binding.imageShape : std::nullopt, narrowed, false);
+            const bool flattened = element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element];
             if (sampled && !imageRecords.empty()) {
                 const auto& previous = imageRecords.back();
-                if (previous.sampled && previous.decoded && words.size() == 8 && std::equal(words.begin(), words.end(), previous.words.begin()) && (binding.imageDepthCompare.empty() || !binding.imageDepthCompare.at(element))) {
+                const bool layerRows = !flattened && layerRowsBinding(binding.imageShape, previous.resource, false);
+                if (previous.sampled && previous.decoded && previous.flattened1DArray == flattened && previous.layerRows == layerRows && words.size() == 8 && std::equal(words.begin(), words.end(), previous.words.begin()) && (binding.imageDepthCompare.empty() || !binding.imageDepthCompare.at(element))) {
                     ImageRecord repeated;
                     repeated.sampled = true;
                     repeated.decoded = previous.decoded;
@@ -8299,29 +8315,44 @@ bool ShaderResources::precollectImages() {
                     repeated.resource = previous.resource;
                     repeated.guestBytes = previous.guestBytes;
                     repeated.components = previous.components;
+                    repeated.layerRows = previous.layerRows;
+                    repeated.flattened1DArray = previous.flattened1DArray;
                     imageRecords.push_back(repeated);
                     continue;
                 }
             }
             ImageRecord record;
             record.sampled = sampled;
+            record.flattened1DArray = flattened;
             if (sampled ? !IsNullSampledTextureResource(words) : !IsNullTextureResource(words)) {
                 const auto* memo = words.size() == 8 ? &decodedImage(context.device, words) : nullptr;
                 record.resource = memo != nullptr ? memo->resource : DecodeTextureResource(words);
-                record.guestBytes = memo != nullptr ? memo->guestBytes : SurfaceGuestBytes(record.resource);
-                record.generation = GuestMemory::CollectWrites(record.resource.baseAddress, static_cast<std::size_t>(record.guestBytes));
-                record.decoded = true;
-                if (record.sampled && !noRecords && words.size() == 8 && (binding.imageDepthCompare.empty() || !binding.imageDepthCompare.at(element))) {
-                    std::copy(words.begin(), words.end(), record.words.begin());
-                    record.components = memo->components;
-                    auto& cache = Textures();
-                    std::lock_guard lock(cache.mutex);
-                    if (const auto it = findSampledEntry(cache, context.device, record.words, record.components); it != cache.entries.end()) {
-                        record.texture = it->texture;
-                        record.source = it->source;
-                        record.entryKeys = it->keys;
-                        record.entryGeneration = it->generation;
-                        if (TextureCountersReported()) counters.records.fetch_add(1, std::memory_order_relaxed);
+                bool flattenable = true;
+                if (flattened) {
+                    try {
+                        FlattenLargeOneDimensionalArray(record.resource, context.limits.maxImageDimension2D);
+                    } catch (const std::runtime_error&) {
+                        // Stage B decodes and refuses a layout that cannot be flattened.
+                        flattenable = false;
+                    }
+                }
+                if (flattenable) {
+                    record.guestBytes = (memo != nullptr && !flattened) ? memo->guestBytes : SurfaceGuestBytes(record.resource);
+                    record.layerRows = sampled && !flattened && layerRowsBinding(binding.imageShape, record.resource, false);
+                    record.generation = GuestMemory::CollectWrites(record.resource.baseAddress, static_cast<std::size_t>(record.guestBytes));
+                    record.decoded = true;
+                    if (record.sampled && !noRecords && words.size() == 8 && (binding.imageDepthCompare.empty() || !binding.imageDepthCompare.at(element))) {
+                        std::copy(words.begin(), words.end(), record.words.begin());
+                        record.components = memo->components;
+                        auto& cache = Textures();
+                        std::lock_guard lock(cache.mutex);
+                        if (const auto it = findSampledEntry(cache, context.device, record.words, record.components, record.layerRows, record.flattened1DArray); it != cache.entries.end()) {
+                            record.texture = it->texture;
+                            record.source = it->source;
+                            record.entryKeys = it->keys;
+                            record.entryGeneration = it->generation;
+                            if (TextureCountersReported()) counters.records.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -8380,7 +8411,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     // next lookup would make another), and it takes the stage-A generation like a hit would.
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
-    const auto it = findSampledEntry(cache, context.device, record.words, record.components);
+    const auto it = findSampledEntry(cache, context.device, record.words, record.components, record.layerRows, record.flattened1DArray);
     if (it == cache.entries.end() || it->texture != record.texture || it->committed.has_value() || it->surfaceBytes != record.guestBytes) return nullptr;
     if (it->source == nullptr) it->generation = record.generation;
     touchTexture(cache, it);
@@ -8425,7 +8456,9 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                 --plannedSampledImages;
                 continue;
             }
-            const auto resource = record != nullptr && record->decoded ? record->resource : DecodeTextureResource(words);
+            auto resource = record != nullptr && record->decoded ? record->resource : DecodeTextureResource(words);
+            const bool flattened = element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element];
+            if (flattened) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
             const auto minLod = context.shaderImageMinLod && resource.minLod > resource.baseLevel * 256u && resource.lastLevel > resource.baseLevel ? std::min(resource.minLod - resource.baseLevel * 256u, (resource.lastLevel - resource.baseLevel) * 256u) : 0u;
             if (minLod != 0u && !shaderSamplers.empty()) {
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
@@ -8446,12 +8479,12 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             Require(!layerRows || (resource.baseArray <= resource.depthOrLastArray && resource.depthOrLastArray - resource.baseArray >= context.limits.maxImageArrayLayers), "a 1D array within maxImageArrayLayers was bound as rows of a 2D image");
             if (!firstLayer && !depth1D && !firstSample && !layerRows && !MatchesGuestDimension(*binding.imageShape, resource.dimension)) throw std::runtime_error("AGC graphics: guest texture dimension disagrees with the shader's declared image shape (shape " + std::to_string(static_cast<int>(*binding.imageShape)) + ", dimension " + std::to_string(static_cast<int>(resource.dimension)) + ")");
             const VkComponentMapping components = ViewComponents(resource);
-            const auto guestBytes = record != nullptr && record->decoded ? record->guestBytes : SurfaceGuestBytes(resource);
+            const auto guestBytes = !flattened && record != nullptr && record->decoded ? record->guestBytes : SurfaceGuestBytes(resource);
             CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
             if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
             std::shared_ptr<Texture> texture;
             const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            if (previousSampled.texture != nullptr && (!skippedSrgb || previousSampled.texture->HasUnormView()) && previousSampled.depthCompare == depthCompare && previousSampled.multisampleViewType == multisampleViewType && previousSampled.firstSample == firstSample && previousSampled.layerRows == layerRows && words.size() == 8 && std::equal(words.begin(), words.end(), previousSampled.words.begin())) texture = previousSampled.texture;
+            if (previousSampled.texture != nullptr && (!skippedSrgb || previousSampled.texture->HasUnormView()) && previousSampled.depthCompare == depthCompare && previousSampled.multisampleViewType == multisampleViewType && previousSampled.firstSample == firstSample && previousSampled.layerRows == layerRows && previousSampled.flattened1DArray == flattened && words.size() == 8 && std::equal(words.begin(), words.end(), previousSampled.words.begin())) texture = previousSampled.texture;
             if (texture == nullptr && !firstSample && record != nullptr && record->texture != nullptr && (!skippedSrgb || record->texture->HasUnormView())) {
                 texture = fastTexture(*record);
                 if (TextureCountersReported()) (texture != nullptr ? counters.fastHits : counters.fastMisses).fetch_add(1, std::memory_order_relaxed);
@@ -8461,7 +8494,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                 texture = DepthSurfaceAt(resource.baseAddress) ? DepthSurfaceFirstSample(context, words, resource, components) : MultisampleTargetFirstSample(context, resource, components);
                 Require(!skippedSrgb || texture->HasUnormView(), "reading sample 0 of a multisampled sRGB texture through a sampler that skips degamma is not implemented");
             }
-            if (texture == nullptr) texture = cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType, layerRows, false, skippedSrgb);
+            if (texture == nullptr) texture = cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType, layerRows, flattened, false, skippedSrgb);
             if (resource.dimension == TextureDimension::k2DMsaa) multisampleSources.push_back(resource.baseAddress);
             bool baseLevel = false;
             if (element < binding.imageUnnormalized.size() && binding.imageUnnormalized[element]) {
@@ -8492,6 +8525,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                 previousSampled.multisampleViewType = multisampleViewType;
                 previousSampled.firstSample = firstSample;
                 previousSampled.layerRows = layerRows;
+                previousSampled.flattened1DArray = flattened;
                 previousSampled.texture = texture;
             }
             textures.push_back(std::move(texture));
@@ -8521,7 +8555,9 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             --plannedStorageImages;
             continue;
         }
-        const auto resource = record != nullptr && record->decoded ? record->resource : DecodeTextureResource(words);
+        auto resource = record != nullptr && record->decoded ? record->resource : DecodeTextureResource(words);
+        const bool flattened = element < binding.imageFlattened1DArray.size() && binding.imageFlattened1DArray[element];
+        if (flattened) FlattenLargeOneDimensionalArray(resource, context.limits.maxImageDimension2D);
         const bool firstLayer = (binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2D && resource.dimension == TextureDimension::k2DArray) || (binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image1D && resource.dimension == TextureDimension::k1DArray && resource.baseArray == resource.depthOrLastArray);
         if (binding.imageShape.has_value() && !firstLayer && !MatchesGuestDimension(*binding.imageShape, resource.dimension)) throw std::runtime_error("AGC graphics: guest storage texture dimension disagrees with the shader's declared image shape (shape " + std::to_string(static_cast<int>(*binding.imageShape)) + ", dimension " + std::to_string(static_cast<int>(resource.dimension)) + ")");
         if (resource.dimension == TextureDimension::k2DMsaa) {
@@ -8544,7 +8580,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         }
         const auto mip = std::min(resource.baseLevel + mipOffset, resource.mipCount - 1u);
         Require(resource.minLod <= mip * 256u, "guest storage texture descriptor clamps its minimum LOD above the level it addresses, which is not implemented");
-        const auto guestBytes = record != nullptr && record->decoded ? record->guestBytes : SurfaceGuestBytes(resource);
+        const auto guestBytes = !flattened && record != nullptr && record->decoded ? record->guestBytes : SurfaceGuestBytes(resource);
         CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
         if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
         // Images the shader only reads have nothing to store back.
@@ -9519,7 +9555,7 @@ void ShaderResources::resolveImageTables() {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
-                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, false, false, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
