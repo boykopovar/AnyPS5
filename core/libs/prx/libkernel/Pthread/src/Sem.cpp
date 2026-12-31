@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -55,6 +56,28 @@ ResolvedSem resolveSem(PthreadSem* sem) {
     return {it->second, 0};
 }
 
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
+
 struct SemaphoreWaitCleanupContext {
     std::shared_ptr<PthreadSemPrivate> owner;
     bool waiterRegistered = false;
@@ -66,9 +89,12 @@ static const auto CleanupSemaphoreWait = [](void* argument) APS5_VABI {
         return;
     auto* owner = context->owner.get();
     if (context->waiterRegistered) {
-        std::lock_guard lock(owner->_mutex);
+        WaitStateLock stateLock{owner->_mutex};
+        std::lock_guard lock(stateLock);
         if (owner->_waiters > 0)
             --owner->_waiters;
+        if (!owner->_destroyed && owner->_count > 0 && owner->_waiters > 0)
+            owner->_cv.NotifyOne();
         context->waiterRegistered = false;
     }
     context->owner.reset();
@@ -154,7 +180,8 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
         return resolved.error;
     SemaphoreWaitCleanupContext cleanupContext{std::move(resolved.owner), false};
     auto* current = cleanupContext.owner.get();
-    std::unique_lock lock(current->_mutex);
+    WaitStateLock stateLock{current->_mutex};
+    std::unique_lock lock(stateLock);
     if (current->_destroyed)
         return invalidSem();
     ++current->_waiters;
@@ -176,6 +203,8 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
             if (!lock.owns_lock())
                 lock.lock();
             --current->_waiters;
+            if (!current->_destroyed && current->_count > 0 && current->_waiters > 0)
+                current->_cv.NotifyOne();
             cleanupContext.waiterRegistered = false;
         }
         ThreadCancel::CleanupRestore(cleanupMark);
@@ -204,7 +233,8 @@ int APS5_VABI scePthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
         return resolved.error;
     SemaphoreWaitCleanupContext cleanupContext{std::move(resolved.owner), false};
     auto* current = cleanupContext.owner.get();
-    std::unique_lock lock(current->_mutex);
+    WaitStateLock stateLock{current->_mutex};
+    std::unique_lock lock(stateLock);
     if (current->_destroyed)
         return invalidSem();
     ++current->_waiters;
@@ -230,6 +260,8 @@ int APS5_VABI scePthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
             if (!lock.owns_lock())
                 lock.lock();
             --current->_waiters;
+            if (!current->_destroyed && current->_count > 0 && current->_waiters > 0)
+                current->_cv.NotifyOne();
             cleanupContext.waiterRegistered = false;
         }
         ThreadCancel::CleanupRestore(cleanupMark);
