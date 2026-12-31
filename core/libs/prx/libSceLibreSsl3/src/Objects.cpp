@@ -376,8 +376,7 @@ int ObjectNid(const LibreSslAsn1Object* object) {
     if (localObject.nid != 0) return localObject.nid;
     if (localObject.length == 0) return 0;
     std::vector<unsigned char> localData;
-    if (localObject.length > 0) {
-        if (!localObject.data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
+    if (localObject.length > 0 && localObject.data) {
         localData.resize(static_cast<std::size_t>(localObject.length));
         savedErrno = errno;
         const bool copiedData = GuestCopyIn_nid_no_patch(localData.data(), localObject.data, localData.size());
@@ -389,6 +388,7 @@ int ObjectNid(const LibreSslAsn1Object* object) {
         ObjectRegistry& registry = Registry();
         std::lock_guard lock(registry.mutex);
         if (!registry.byData.empty()) {
+            if (localObject.length > 0 && !localObject.data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
             if (const LibreSslAsn1Object* added = LookupAddedByData(registry.byData, &localObject)) return added->nid;
         }
     }
