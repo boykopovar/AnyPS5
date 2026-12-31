@@ -491,7 +491,7 @@ int APS5_VABI sceAgcGetFusedShaderSize_0080(SizeAlign* dst, const Shader* front,
     const SizeAlign answer{std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister), 4};
     const GuestArena::HostWrite guard(dst, sizeof(answer));
     if (!guard.Open() || !GuestWritable_nid_no_patch(dst, sizeof(answer))) APS5_INVALID_ARG_EX;
-    std::memcpy(dst, &answer, sizeof(answer));
+    if (!GuestCopyOut_nid_no_patch(dst, &answer, sizeof(answer))) APS5_INVALID_ARG_EX;
     return 0;
 }
 
@@ -506,8 +506,10 @@ int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, cons
     const std::uint32_t align = 4;
     const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
     if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
-    std::memcpy(&dst->m_size, &size, sizeof(size));
-    std::memcpy(&dst->m_align, &align, sizeof(align));
+    std::array<unsigned char, offsetof(SizeAlign, m_align) + sizeof(align)> staged{};
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_size), &size, sizeof(size));
+    std::memcpy(staged.data() + offsetof(SizeAlign, m_align), &align, sizeof(align));
+    if (!GuestCopyOut_nid_no_patch(dst, staged.data(), staged.size())) APS5_INVALID_ARG_EX;
     return 0;
 }
 
