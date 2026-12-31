@@ -285,7 +285,7 @@ std::optional<Affine> CommonMultiple(const Affine& left, const Affine& right) {
 [[noreturn]] void Fail(const char* reason, std::uint32_t pc) {
     char text[640];
     std::snprintf(text, sizeof(text), "tessellation lowering: %s at pc 0x%x", reason, pc);
-    throw std::runtime_error(text);
+    throw TessellationRefusal(text);
 }
 
 bool IsImmediate(const IrValue* raw, std::uint32_t expected) {

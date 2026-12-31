@@ -735,6 +735,66 @@ void TestIntegerOutputsUnmapped() {
     Require(_Stolx_nid_postfix("12", &end, 10, &error) == 12 && error == 0, "_Stolx still converts after the failures");
 }
 
+template<typename TConvert>
+void CheckInaccessibleOutputs(TConvert convert, const char* message) {
+    const auto throws = [&](char** end, int* error) {
+        *__error_nid_postfix() = 77;
+        try {
+            convert(end, error);
+        } catch (const std::invalid_argument&) {
+            return *__error_nid_postfix() == 77;
+        }
+        return false;
+    };
+    auto* const unmappedError = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    const ReadOnlyScalar<char*> readOnlyEnd(nullptr);
+    const ReadOnlyScalar<int> readOnlyError(123);
+    char* end = nullptr;
+    int error = 123;
+    Require(throws(unmappedEnd, &error) && throws(readOnlyEnd.Data(), &error), message);
+    Require(throws(&end, unmappedError) && throws(&end, readOnlyError.Data()) && end == nullptr, message);
+    Require(*readOnlyEnd.Data() == nullptr && *readOnlyError.Data() == 123, message);
+    convert(nullptr, nullptr);
+    convert(&end, &error);
+    Require(end != nullptr && error != 123, message);
+}
+
+void TestConversionOutputsInaccessible() {
+    for (const char* const text : {"1.5", "1e400", "1e-400", "0x1p3", "0x1p99999", "nan", "z"}) {
+        for (const std::int64_t scale : {0, 1}) {
+            CheckInaccessibleOutputs([&](char** end, int* error) { _Stodx_nid_postfix(text, end, scale, error); }, "_Stodx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _Stofx_nid_postfix(text, end, scale, error); }, "_Stofx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _Stoldx_nid_postfix(text, end, scale, error); }, "_Stoldx checks its outputs");
+        }
+    }
+    for (const char* const text : {"12", "-7", "99999999999999999999999", "z"}) {
+        for (const int base : {0, 10, 37}) {
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v27_StollxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stollx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stoullx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stolx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stoulx checks its outputs");
+        }
+    }
+}
+
+void TestErrorOutputAliasesErrno() {
+    int& guestErrno = *__error_nid_postfix();
+    const auto left = [&](auto convert, const char* text, int base) {
+        guestErrno = 77;
+        convert(text, nullptr, base, &guestErrno);
+        return guestErrno;
+    };
+    const auto check = [&](auto convert, const char* message) {
+        Require(left(convert, "12", 10) == 0 && left(convert, "12", 37) == 0, message);
+        Require(left(convert, "99999999999999999999999", 10) == 1, message);
+    };
+    check(_ZNSt8__sce_v27_StollxEPKcPPciPi_nid_postfix, "sce v2 _Stollx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix, "sce v2 _Stoullx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix, "sce v2 _Stolx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix, "sce v2 _Stoulx leaves its status when the output is errno");
+}
+
 void TestFloatingRounds() {
     GuestFloatingPointEnvironment saved;
     Require(fegetenv_nid_postfix(&saved) == 0, "save floating environment");
@@ -1181,6 +1241,8 @@ int main() {
     TestRejectedSign();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
+    TestConversionOutputsInaccessible();
+    TestErrorOutputAliasesErrno();
     TestArithmetic();
     TestDispatch();
     TestLongDoubleHelpers();

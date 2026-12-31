@@ -522,8 +522,9 @@ void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
 int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefaultTimerPeriod = false);
 
 int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
-    if ((change.flags & ~(EV_ADD | EV_ONESHOT | EV_ENABLE | EV_DISABLE)) != 0) {
-        NotImplemented_nid_no_patch("kevent: changing an EVFILT_TIMER with flags other than EV_ADD, EV_ONESHOT, EV_ENABLE and EV_DISABLE");
+    const bool receipt = change.flags == (EV_ADD | EV_RECEIPT) && change.data > 0;
+    if (!receipt && (change.flags & ~(EV_ADD | EV_ONESHOT | EV_ENABLE | EV_DISABLE)) != 0) {
+        NotImplemented_nid_no_patch("kevent: unsupported flags for an EVFILT_TIMER change");
     }
     auto periodNs = TimerPeriodNanos(change.data, change.fflags);
     if (change.data < 0 || (change.fflags & ~NOTE_TIMER_PRECMASK) != 0 || !periodNs) {
@@ -535,17 +536,12 @@ int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     bool oneShot = false;
     bool overflow = false;
     const bool oneShotChange = (change.flags & EV_ONESHOT) != 0;
-    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, oneShotChange, periodNs](KernelEqueueEvent& event) {
+    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, oneShotChange, periodNs, receipt](KernelEqueueEvent& event) {
         if (event.intervalNs == 0) {
             oneShot = !oneShotChange;
             return;
         }
-        if (!event.enabled) {
-            event.intervalNs = *periodNs;
-            event.event.udata = change.udata;
-            return;
-        }
-        if (*periodNs > std::numeric_limits<std::uint64_t>::max() - event.deadlineNs) {
+        if ((event.enabled || receipt) && *periodNs > std::numeric_limits<std::uint64_t>::max() - event.deadlineNs) {
             overflow = true;
             return;
         }
@@ -558,6 +554,7 @@ int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     if (overflow) {
         NotImplemented_nid_no_patch("kevent: re-adding an EVFILT_TIMER with a period that overflows the armed expiry");
     }
+    if (receipt) return error;
     change.fflags = 0;
     change.data = 0;
     if (error != 0 || (change.flags & (EV_ENABLE | EV_DISABLE)) == 0) {

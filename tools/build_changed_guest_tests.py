@@ -346,7 +346,7 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
         command = [str(part) for part in test.get("command", [])]
         owner = test_owner(command, targets_by_name)
         references = {
-            targets_by_name.get(Path(part).stem.casefold()) for part in command
+            target_from_argument(part, targets_by_name) for part in command
             if not part.startswith("-") and ("/" in part or "\\" in part or Path(part).suffix.casefold() == ".exe")
         }
         if owner is not None and (selected is None or owner in selected or references & selected):

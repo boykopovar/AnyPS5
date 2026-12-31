@@ -367,6 +367,7 @@ void TestTargetChurn() {
         session.Destroy(previous);
         Require(previous.identifier.impl->refCount == 2);
         previous = next;
+        session.Create(previous);
     }
     Require(session.log.empty() && session.channel.messages.empty());
     _ZN9Inspector20InspectorTargetAgent27didCreateFrontendAndBackendEPNS_14FrontendRouterEPNS_17BackendDispatcherE(session.agent, session.router, session.backend);

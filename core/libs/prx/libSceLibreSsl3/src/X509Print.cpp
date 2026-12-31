@@ -29,6 +29,22 @@ struct CertificateFields {
 
 static_assert(sizeof(CertificateFields) == 24);
 static_assert(sizeof(LibreSsl3Asn1String) == sizeof(Asn1String));
+static_assert(offsetof(LibreSsl3Asn1String, length) == offsetof(Asn1String, length));
+static_assert(offsetof(LibreSsl3Asn1String, type) == offsetof(Asn1String, type));
+static_assert(offsetof(LibreSsl3Asn1String, data) == offsetof(Asn1String, data));
+static_assert(offsetof(LibreSsl3Asn1String, flags) == offsetof(Asn1String, flags));
+static_assert(sizeof(LibreSsl3X509Algor) == sizeof(LibreSslX509Algorithm));
+static_assert(offsetof(LibreSsl3X509Algor, algorithm) == offsetof(LibreSslX509Algorithm, algorithm));
+static_assert(offsetof(LibreSsl3X509Algor, parameter) == offsetof(LibreSslX509Algorithm, parameter));
+static_assert(sizeof(LibreSsl3CertificateInfo) == sizeof(LibreSslX509CertInfo));
+static_assert(offsetof(LibreSsl3CertificateInfo, version) == offsetof(LibreSslX509CertInfo, version));
+static_assert(offsetof(LibreSsl3CertificateInfo, serialNumber) == offsetof(LibreSslX509CertInfo, serialNumber));
+static_assert(offsetof(LibreSsl3CertificateInfo, signature) == offsetof(LibreSslX509CertInfo, signature));
+static_assert(offsetof(LibreSsl3CertificateInfo, issuer) == offsetof(LibreSslX509CertInfo, issuer));
+static_assert(offsetof(LibreSsl3CertificateInfo, validity) == offsetof(LibreSslX509CertInfo, validity));
+static_assert(offsetof(LibreSsl3CertificateInfo, subject) == offsetof(LibreSslX509CertInfo, subject));
+static_assert(offsetof(LibreSsl3CertificateInfo, key) == offsetof(LibreSslX509CertInfo, key));
+static_assert(offsetof(LibreSsl3CertificateInfo, extensions) == offsetof(LibreSslX509CertInfo, extensions));
 static_assert(sizeof(LibreSsl3X509Validity) == 2 * sizeof(void*));
 static_assert(sizeof(LibreSslAsn1Object) == sizeof(Asn1Object_nid_no_patch));
 
@@ -207,10 +223,10 @@ int PrintWithSharedPrinter(LibreSsl::Bio* bio, const LibreSsl3Certificate* certi
             key.pkey = nullptr;
             info.key = &key;
         }
-        shared.certificateInfo = &info;
+        shared.certificateInfo = reinterpret_cast<LibreSslX509CertInfo*>(&info);
     }
-    shared.signatureAlgorithm = const_cast<LibreSsl3X509Algor*>(fields.sigAlg);
-    shared.signature = const_cast<LibreSsl3Asn1String*>(fields.signature);
+    shared.signatureAlgorithm = reinterpret_cast<LibreSslX509Algorithm*>(const_cast<LibreSsl3X509Algor*>(fields.sigAlg));
+    shared.signature = reinterpret_cast<Asn1String*>(const_cast<LibreSsl3Asn1String*>(fields.signature));
     return LibreSslX509PrintEx_nid_no_patch(bio, &shared, nameFlags, certFlags, &WriteExtensionHeading, true);
 }
 

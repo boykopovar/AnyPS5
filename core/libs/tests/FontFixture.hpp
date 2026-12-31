@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace FontFixture {
@@ -69,6 +70,26 @@ inline std::vector<unsigned char> BuildFont(int glyphCount, std::map<std::string
         font.resize((font.size() + 3) & ~std::size_t{3});
     }
     return font;
+}
+
+inline std::vector<unsigned char> RoundedComponentFont(bool vertical, std::map<std::string, std::vector<unsigned char>> extra = {}, bool instructed = false) {
+    std::map<std::string, std::vector<unsigned char>> tables = std::move(extra);
+    std::vector<unsigned char> glyf = Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700,
+                                             -1, 117, -20, 530, 970, 0x27, 1, 17, -20, instructed ? 0x107 : 0x07, 1, 130, 270});
+    if (instructed) {
+        const std::vector<unsigned char> instructions = Words({1, 0});
+        glyf.insert(glyf.end(), instructions.begin(), instructions.end());
+    }
+    tables["glyf"] = std::move(glyf);
+    tables["loca"] = Words({0, 0, 17, instructed ? 32 : 30});
+    tables["maxp"] = Words({1, 0, 3, 4, 1, 8, 2, 2, 0, 0, 0, 0, 0, 0, 2, 1});
+    if (vertical) {
+        tables["vhea"] = Words({1, 0, 880, -120, 0, 1000, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1});
+        tables["vmtx"] = Words({1000, 50, 60, 70});
+    } else {
+        tables["cmap"] = Words({0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 'A', 0xFFFF, 0, 'A', 0xFFFF, 2 - 'A', 1, 0, 0});
+    }
+    return BuildFont(3, std::move(tables));
 }
 
 }

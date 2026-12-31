@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -37,3 +38,5 @@ inline std::string GuestTimeZoneNameToUtf8(const char* name, unsigned int codePa
     return utf8;
 }
 #endif
+
+int GuestZoneIsDst_nid_no_patch(std::string_view name);

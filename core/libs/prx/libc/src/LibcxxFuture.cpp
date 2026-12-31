@@ -137,17 +137,13 @@ void APS5_VABI DeleteState_nid_no_patch(LibcxxAssocSubState* state) {
     _ZdlPv_nid_postfix(state);
 }
 
-[[noreturn]] void APS5_VABI ExecuteState_nid_no_patch(LibcxxAssocSubState*) {
-    ThrowFutureError(NoState);
-}
-
 }
 
 extern "C" {
 
 constinit const LibcException::LibcxxAssocSubStateVtable _ZTVNSt3__117__assoc_sub_stateE_nid_postfix {
     0, &_ZTINSt3__117__assoc_sub_stateE_nid_postfix, DestroyState_nid_no_patch, DeleteState_nid_no_patch,
-    _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix, ExecuteState_nid_no_patch,
+    _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix, _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix,
 };
 
 void APS5_VABI _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix(LibcxxAssocSubState* self) noexcept {
@@ -184,6 +180,16 @@ void APS5_VABI _ZNSt3__117__assoc_sub_state4waitEv_nid_postfix(LibcxxAssocSubSta
     SubWait(self, &guard.lock);
 }
 
+void APS5_VABI _ZNSt3__117__assoc_sub_state4copyEv_nid_postfix(LibcxxAssocSubState* self) {
+    StateLock guard(self);
+    SubWait(self, &guard.lock);
+    if (self->exception.object != nullptr) _ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix(&self->exception);
+}
+
+[[noreturn]] void APS5_VABI _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix(LibcxxAssocSubState*) {
+    ThrowFutureError(NoState);
+}
+
 void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcException::LibcxxFutureVoid* self, LibcxxAssocSubState* state) {
     if (!state) throw std::invalid_argument("std::__1::future<void>: null shared state");
     self->state = state;
@@ -194,6 +200,22 @@ void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcEx
 }
 
 void APS5_VABI _ZNSt3__16futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept {
+    if (self->state) ReleaseShared(self->state);
+}
+
+void APS5_VABI _ZNSt3__16futureIvE3getEv_nid_postfix(LibcException::LibcxxFutureVoid* self) {
+    struct Release {
+        LibcxxAssocSubState* state;
+        ~Release() { ReleaseShared(state); }
+    };
+    LibcxxAssocSubState* const state = self->state;
+    if (!state) throw std::invalid_argument("std::__1::future<void>::get: null shared state");
+    const Release release {state};
+    self->state = nullptr;
+    _ZNSt3__117__assoc_sub_state4copyEv_nid_postfix(state);
+}
+
+void APS5_VABI _ZNSt3__113shared_futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept {
     if (self->state) ReleaseShared(self->state);
 }
 

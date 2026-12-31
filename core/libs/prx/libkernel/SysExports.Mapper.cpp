@@ -2,7 +2,6 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel/Apr/include/AmmExportCommands.hpp"
-#include "prx/libkernel/Apr/include/SubmissionDelivery.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -35,22 +34,16 @@ int APS5_VABI sceKernelCallIndirectBuffer(std::uint32_t priority, void* base, st
 
 int APS5_VABI sceKernelCallIndirectBuffer2(std::uint32_t priority, void* base, std::uint64_t bytes, KernelMapperSubmitResult* result, std::uint32_t* id) {
     if (!ProbeWritable(result, sizeof(*result)) || !ProbeWritable(id, sizeof(*id))) return SCE_KERNEL_ERROR_EFAULT;
-    const SubmissionDelivery delivery;
-    const auto submitted = CallIndirectBuffer(__func__, priority, base, bytes);
     if (result) {
         const KernelMapperSubmitResult zero{0, 0};
         if (!GuestCopyOut_nid_no_patch(result, &zero, sizeof(zero))) return SCE_KERNEL_ERROR_EFAULT;
     }
-    if (id && !GuestCopyOut_nid_no_patch(id, &submitted, sizeof(submitted))) return SCE_KERNEL_ERROR_EFAULT;
-    return 0;
+    return CallIndirectBuffer(__func__, priority, base, bytes, id) != 0u ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceKernelCallIndirectBuffer3(std::uint32_t priority, void* base, std::uint64_t bytes, std::uint32_t* id) {
     if (!ProbeWritable(id, sizeof(*id))) return SCE_KERNEL_ERROR_EFAULT;
-    const SubmissionDelivery delivery;
-    const auto submitted = CallIndirectBuffer(__func__, priority, base, bytes);
-    if (id && !GuestCopyOut_nid_no_patch(id, &submitted, sizeof(submitted))) return SCE_KERNEL_ERROR_EFAULT;
-    return 0;
+    return CallIndirectBuffer(__func__, priority, base, bytes, id) != 0u ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceKernelGiveDirectMemoryToMapper(std::int64_t searchStart, std::int64_t searchEnd, std::size_t size, std::size_t alignment, int usage, std::int64_t* offset) {

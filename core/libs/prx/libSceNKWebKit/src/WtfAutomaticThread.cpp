@@ -144,7 +144,7 @@ const AutomaticThreadVtableStorage automaticThreadVtable = {
         reinterpret_cast<decltype(AutomaticThreadVtable::work)>(&__cxa_pure_virtual_nid_postfix),
         reinterpret_cast<decltype(AutomaticThreadVtable::threadDidStart)>(&_ZN3WTF15AutomaticThread14threadDidStartEv),
         reinterpret_cast<decltype(AutomaticThreadVtable::threadIsStopping)>(&_ZN3WTF15AutomaticThread16threadIsStoppingERKNS_14AbstractLockerE),
-        reinterpret_cast<decltype(AutomaticThreadVtable::shouldSleep)>(reinterpret_cast<const void*>(&_ZN3WTF15AutomaticThread11shouldSleepERKNS_14AbstractLockerE)),
+        reinterpret_cast<decltype(AutomaticThreadVtable::shouldSleep)>(reinterpret_cast<void*>(&_ZN3WTF15AutomaticThread11shouldSleepERKNS_14AbstractLockerE)),
     },
 };
 

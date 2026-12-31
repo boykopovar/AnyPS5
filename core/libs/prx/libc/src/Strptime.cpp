@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestTime.hpp"
+#include "prx/libc/include/GuestTimeZoneName.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cctype>
@@ -83,6 +84,7 @@ bool ParseDigits(const char*& buf, int minDigits, int maxDigits, int minVal, int
 
 bool ParseSignedInt64(const char*& buf, std::int64_t& out) {
     const char* p = buf;
+    while (std::isspace(static_cast<unsigned char>(*p))) ++p;
     bool negative = false;
     if (*p == '-') {
         negative = true;
@@ -298,7 +300,11 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             }
             case 'd':
             case 'e': {
-                while (*b == ' ') ++b;
+                if (*f == 'e' && *b != ' ' && std::isspace(static_cast<unsigned char>(*b))) {
+                    ++b;
+                } else {
+                    while (*b == ' ') ++b;
+                }
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 1, 31, val)) return nullptr;
                 tm.tm_mday = val;
@@ -430,7 +436,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                     int hours = 0;
                     if (!ParseDigits(b, 2, 2, 0, 23, hours)) return nullptr;
                     int mins = 0;
-                    if (*b == ':') ++b;
+                    if (*b == ':' && b[1] >= '0' && b[1] <= '9') ++b;
                     if (*b >= '0' && *b <= '9') {
                         if (!ParseDigits(b, 2, 2, 0, 59, mins)) return nullptr;
                     }
@@ -449,6 +455,8 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 const std::string_view name(start, static_cast<std::size_t>(b - start));
                 if (name == "UTC" || name == "GMT") {
                     state.isUtc = true;
+                } else if (const int isDst = GuestZoneIsDst_nid_no_patch(name); isDst >= 0) {
+                    tm.tm_isdst = isDst;
                 }
                 break;
             }
@@ -533,7 +541,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             tm.tm_year = ResolveTwoDigitYear(state.yearTwoDigit, state.century) - 1900;
             state.hasYear = true;
         } else if (state.century >= 0 && !state.hasIsoYear && state.isoYearTwoDigit < 0) {
-            const int existingYearInCentury = (tm.tm_year >= 0 ? tm.tm_year % 100 : (100 - ((-tm.tm_year) % 100)) % 100);
+            const int existingYearInCentury = (tm.tm_year % 100 + 100) % 100;
             tm.tm_year = (state.century * 100 + existingYearInCentury) - 1900;
             state.hasYear = true;
         }

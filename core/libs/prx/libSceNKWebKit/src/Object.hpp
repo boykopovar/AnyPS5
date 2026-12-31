@@ -173,6 +173,16 @@ public:
 };
 
 template<typename T>
+struct InstanceCounter {
+    InstanceCounter() { count.fetch_add(1, std::memory_order_relaxed); }
+    InstanceCounter(const InstanceCounter&) = delete;
+    InstanceCounter& operator=(const InstanceCounter&) = delete;
+    ~InstanceCounter() { count.fetch_sub(1, std::memory_order_relaxed); }
+
+    static inline std::atomic<std::uint32_t> count{0};
+};
+
+template<typename T>
 class Retained {
 public:
     Retained() = default;

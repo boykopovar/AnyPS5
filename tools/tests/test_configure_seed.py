@@ -451,6 +451,37 @@ class ConfigureSeedTests(ConfigureSeedProject):
 
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
+    def test_equals_names_round_trip(self):
+        prefix = "P" * 65
+        names = ("=PROBE", "=", "==PROBE", f"{prefix} =2", '"A"=PROBE', 'FOO":bar=2', 'BAR":TYPE=value')
+        initial = self.root / "equals.cmake"
+        initial.write_text("".join(f'set([[{name}]] TRUE CACHE INTERNAL [[Test {name}]])\n' for name in names),
+                           encoding="utf-8")
+        self.configure_cache_only("equals", "-C", str(initial))
+        cache = self.root / "equals" / "CMakeCache.txt"
+        expected = {name: ("TRUE", f"Test {name}") for name in names}
+        self.assertEqual(configure_seed.checks(cache), expected)
+        self.configure_cache_only("equals-seeded", "-C", str(self.seed(cache, "equals-seed.cmake")))
+        self.assertEqual(configure_seed.checks(self.root / "equals-seeded" / "CMakeCache.txt"), expected)
+
+    def test_flag_with_value_round_trips(self):
+        cache = self.root / "flag.txt"
+        cache.write_text("//Test SUPPORTS_Wformat=2\nSUPPORTS_Wformat=2:INTERNAL=1\n"
+                         "//Result of TRY_COMPILE\nPROBE=2:INTERNAL=TRUE\n", encoding="utf-8")
+        self.configure_cache_only("flag", "-C", str(self.seed(cache, "flag.cmake")))
+        seeded = self.root / "flag" / "CMakeCache.txt"
+        self.assertEqual(configure_seed.checks(seeded), {
+            "SUPPORTS_Wformat=2": ("1", "Test SUPPORTS_Wformat=2"),
+            "PROBE=2": ("TRUE", "Result of TRY_COMPILE"),
+        })
+
+    def test_check_names_starting_with_hash_round_trip(self):
+        cache = self.root / "hash-check.txt"
+        cache.write_text("//Result of TRY_COMPILE\n#PROBE:INTERNAL=TRUE\n#PROBE:INTERNAL=ignored\n", encoding="utf-8")
+        self.configure_cache_only("hash-check", "-C", str(self.seed(cache, "hash-check.cmake")))
+        seeded = self.root / "hash-check" / "CMakeCache.txt"
+        self.assertEqual(configure_seed.checks(seeded), {"#PROBE": ("TRUE", "Result of TRY_COMPILE")})
+
     def test_check_names_with_leading_slashes_round_trip_through_cmake(self):
         source = self.root / "slash-check-source"
         source.mkdir()
@@ -549,6 +580,23 @@ class ConfigureSeedRoundTripTests(ConfigureSeedProject):
         self.assertIn(f"MINI_ODD:INTERNAL={value}\n", seeded)
         self.assertEqual(configure_seed.checks(self.root / "odd-seeded" / "CMakeCache.txt")["MINI_ODD"][0], value)
 
+    def test_carriage_returns_round_trip(self):
+        cache = self.root / "carriage.txt"
+        cache.write_bytes(b"//Test help\rtail\r\nMINI\rNAME:INTERNAL=before\rafter\r\n")
+        seed = self.seed(cache, "carriage.cmake")
+        self.assertEqual(seed.read_bytes(), b'set("MINI\\rNAME" "before\\rafter" CACHE INTERNAL "Test help\\rtail")\n')
+        self.configure_cache_only("carriage", "-C", str(seed))
+        self.assertEqual(configure_seed.checks(self.root / "carriage" / "CMakeCache.txt"),
+                         {"MINI\rNAME": ("before\rafter", "Test help\rtail")})
+
+    def test_literal_at_references_round_trip(self):
+        cache = self.root / "literal.txt"
+        cache.write_text("//Test @CMAKE_VERSION@\nMINI_@CMAKE_VERSION@:INTERNAL=path\\@CMAKE_VERSION@\n",
+                         encoding="utf-8")
+        self.configure_cache_only("literal", "-C", str(self.seed(cache, "literal.cmake")))
+        self.assertEqual(configure_seed.checks(self.root / "literal" / "CMakeCache.txt"),
+                         {"MINI_@CMAKE_VERSION@": (r"path\@CMAKE_VERSION@", "Test @CMAKE_VERSION@")})
+
     def test_values_cmake_quotes_for_trailing_whitespace_round_trip(self):
         source = self.root / "quoted-source"
         source.mkdir(exist_ok=True)
@@ -574,11 +622,30 @@ class ConfigureSeedRoundTripTests(ConfigureSeedProject):
 
 
 class ChecksParsingTests(unittest.TestCase):
+    def test_cache_padding_matches_cmake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            cache.write_bytes(b"//Test LEADING\nLEADING:INTERNAL=  value \t\n"
+                              b"//Test BLANK\nBLANK:INTERNAL= \t \n"
+                              b"//Test QUOTED\nQUOTED:INTERNAL='value\t '  \n"
+                              b"//CHECK_TYPE_SIZE: sizeof(long)\nSIZE:INTERNAL=0 \t\n"
+                              b"//Result of TRY_COMPILE\nHAVE_SIZE:INTERNAL=TRUE\n")
+            self.assertEqual(configure_seed.checks(cache), {
+                "LEADING": ("  value", "Test LEADING"),
+                "BLANK": (" \t ", "Test BLANK"),
+                "QUOTED": ("value\t ", "Test QUOTED"),
+            })
+
     def test_later_non_check_assignment_supersedes_a_check(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"
             for later in ("//User option\nHAVE_EXAMPLE:BOOL=OFF\n",
+                          '//Test HAVE_EXAMPLE\n"HAVE_EXAMPLE"=manual:INTERNAL=1\n',
                           "//Manual entry\nHAVE_EXAMPLE:INTERNAL=manual\n",
+                          "HAVE_EXAMPLE=manual\n",
+                          '"HAVE_EXAMPLE"=manual\n',
+                          '"HAVE_EXAMPLE"=path":INTERNAL=1\n',
+                          "HAVE_EXAMPLE:=manual\n",
                           '"HAVE_EXAMPLE":INTERNAL=undocumented'):
                 with self.subTest(later=later):
                     cache.write_text("//Have function example\nHAVE_EXAMPLE:INTERNAL=1\n" + later, encoding="utf-8")
@@ -746,14 +813,44 @@ class ChecksParsingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"
             cache.write_text('//Test MINI_COLON\n"MINI_COLON:CHECK":INTERNAL=1\n'
+                             '//Test MINI_TEXT\n"MINI_TEXT:CHECK":INTERNAL=path":mode=1\n'
                              '//Test MINI_COLON_QUOTE\n"MINI_"X":COLON":INTERNAL=0\n'
                              '//An ordinary entry\n"ORDINARY:COLON":INTERNAL=1\n'
                              '"MALFORMED:COLON":INTERNAL=1\n'
                              '//Test AMBIGUOUS\n"A:B":INTERNAL=abc":INTERNAL=1\n', encoding="utf-8")
             self.assertEqual(configure_seed.checks(cache), {
                 "MINI_COLON:CHECK": ("1", "Test MINI_COLON"),
+                "MINI_TEXT:CHECK": ('path":mode=1', "Test MINI_TEXT"),
                 'MINI_"X":COLON': ("0", "Test MINI_COLON_QUOTE"),
             })
+            entry = '//Test FOO\nFOO:INTERNAL=1\n//Test FOO":bar=2\n"FOO":bar=2":INTERNAL=TRUE\n'
+            cache.write_text(entry, encoding="utf-8")
+            self.assertEqual(configure_seed.checks(cache), {
+                "FOO": ("1", "Test FOO"),
+                'FOO":bar=2': ("TRUE", 'Test FOO":bar=2'),
+            })
+            for kind in ("bool", "", "STRING"):
+                with self.subTest(kind=kind):
+                    cache.write_text(entry + f'"FOO":bar=2":{kind}=0\n', encoding="utf-8")
+                    self.assertEqual(configure_seed.checks(cache), {"FOO": ("1", "Test FOO")})
+            cache.write_text('//Test A\nA:INTERNAL=1\n//Test "A"=PROBE\n"A"=PROBE:INTERNAL=TRUE\n'
+                             '"A"=PROBE:BOOL=OFF\n', encoding="utf-8")
+            self.assertEqual(configure_seed.checks(cache), {"A": ("1", "Test A")})
+
+    def test_quoted_values_do_not_override_checks_with_different_help(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            with self.subTest("typed entry"):
+                cache.write_text('//Test A:B":INTERNAL=path\n"A:B":INTERNAL=path":INTERNAL=TRUE\n'
+                                 '//Result of TRY_COMPILE\n"A:B":INTERNAL=path":mode=1\n', encoding="utf-8")
+                self.assertEqual(configure_seed.checks(cache), {
+                    'A:B":INTERNAL=path': ("TRUE", 'Test A:B":INTERNAL=path'),
+                    "A:B": ('path":mode=1', "Result of TRY_COMPILE"),
+                })
+            with self.subTest("untyped override"):
+                cache.write_text('//Test A\nA:INTERNAL=1\n//Test "A"=manual\n"A"=manual:INTERNAL=TRUE\n'
+                                 '//Test A\n"A"=manual:INTERNAL=1\n', encoding="utf-8")
+                self.assertEqual(configure_seed.checks(cache), {'"A"=manual': ("TRUE", 'Test "A"=manual')})
 
     def test_checks_reads_cache_with_utf8_bom(self):
         with tempfile.TemporaryDirectory() as directory:

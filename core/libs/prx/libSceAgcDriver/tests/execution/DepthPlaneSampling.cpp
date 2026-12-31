@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "HostImportWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -44,6 +45,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -92,6 +94,8 @@ constexpr std::size_t GuestDepthBitsOffset = 0x480000;
 constexpr std::size_t FrameCopiesOffset = 0x520000;
 constexpr std::size_t ReusedArrayOffset = 0x680000;
 constexpr std::size_t ReloadOffset = 0x700000;
+constexpr std::uint32_t TailLastArray = 255;
+constexpr std::uint32_t GapCommittedSlice = 5;
 constexpr std::uint32_t TableLanes = 64;
 constexpr std::uint32_t TableTextures = 1500;
 constexpr std::uint32_t TableStride = 32;
@@ -194,36 +198,50 @@ alignas(256) std::array<std::byte, 320 * 320 * 4> Pixels{};
 
 class GuestBlock {
 public:
-    explicit GuestBlock(std::size_t size = BlockBytes, bool gpu = true) : bytes(size) {
+    using Range = std::pair<std::size_t, std::size_t>;
+
+    explicit GuestBlock(std::size_t size = BlockBytes, bool gpu = true) : GuestBlock({{0, size}}, size, gpu) {}
+
+    GuestBlock(std::vector<Range> committed, std::size_t reserved, bool gpu = true) : committed(std::move(committed)), reserved(reserved) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(reserved, 65536));
+        if (block != nullptr) {
+            for (const auto& [offset, bytes] : this->committed) GuestArena::GuestArenaCommit_nid_postfix(block + offset, bytes, PAGE_READWRITE, bytes);
+        }
 #else
         constexpr std::uintptr_t alignment = 65536;
-        void* mapped = mmap(nullptr, bytes + alignment, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, reserved + alignment, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + alignment - 1) & ~(alignment - 1);
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned + bytes != begin + bytes + alignment) munmap(reinterpret_cast<void*>(aligned + bytes), begin + alignment - aligned);
+            if (aligned + reserved != begin + reserved + alignment) munmap(reinterpret_cast<void*>(aligned + reserved), begin + alignment - aligned);
             block = reinterpret_cast<std::uint8_t*>(aligned);
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
+            const bool mapped = std::all_of(this->committed.begin(), this->committed.end(), [&](const Range& range) { return mprotect(block + range.first, range.second, PROT_READ | PROT_WRITE) == 0; });
+            if (!mapped) {
+                munmap(block, reserved);
+                block = nullptr;
+            } else {
+                for (const auto& [offset, bytes] : this->committed) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block + offset, bytes);
+            }
         }
 #endif
         Require(block != nullptr, "depth plane sampling: cannot allocate the guest block");
-        std::memset(block, 0, bytes);
-        GuestAllocations::Mutation().Add(block, bytes, true, true, gpu);
-        AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(block), bytes);
+        for (const auto& [offset, bytes] : this->committed) {
+            std::memset(block + offset, 0, bytes);
+            GuestAllocations::Mutation().Add(block + offset, bytes, true, true, gpu);
+            AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(block + offset), bytes);
+        }
     }
 
     ~GuestBlock() {
-        GuestAllocations::Mutation().Remove(block);
+        for (const auto& range : committed) GuestAllocations::Mutation().Remove(block + range.first);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, bytes);
-        GuestArena::GuestArenaRelease_nid_postfix(block, bytes);
+        for (const auto& [offset, bytes] : committed) GuestArena::GuestArenaReset_nid_postfix(block + offset, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, reserved);
 #else
-        munmap(block, bytes);
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, bytes);
+        for (const auto& [offset, bytes] : committed) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block + offset, bytes);
+        munmap(block, reserved);
 #endif
     }
 
@@ -233,7 +251,8 @@ public:
     std::uint8_t* At(std::size_t offset) { return block + offset; }
 
 private:
-    std::size_t bytes = 0;
+    std::vector<Range> committed;
+    std::size_t reserved;
     std::uint8_t* block = nullptr;
 };
 
@@ -703,6 +722,72 @@ bool SamplePendingMetadataWrite(AgcDriver::VulkanDevice& device, GuestBlock& blo
     Require(std::all_of(keys, keys + bytes / sizeof(*keys), [](std::uint32_t word) { return word == 0xfffc000fu; }), "the pending GPU write over the HTILE did not land");
     std::printf("pending HTILE write: %u sampled pixels 0x%08x\n", Threads, output.front());
     return true;
+}
+
+void SampleStoredDepthClear(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{128, 128};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    auto* texels = block.At(ReloadOffset + 0x40000u);
+    auto* keys = reinterpret_cast<std::uint32_t*>(block.At(0x970000));
+    const auto metadata = reinterpret_cast<std::uintptr_t>(keys);
+    std::fill_n(keys, bytes / sizeof(*keys), 0xfffc000fu);
+    DepthTarget depth{reinterpret_cast<std::uintptr_t>(texels), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    depth.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    depth.htileAddress = metadata;
+    DrawTriangle(device, extent, DrawnDepth, std::nullopt, depth);
+    const Shape shape{Format32Float, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
+    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, metadata, true);
+    const auto load = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        DispatchLoad(device, sample, shape, output);
+    };
+    load();
+    Expect(output, Bits(DrawnDepth), "depth sampled before a clear was stored in its HTILE");
+    std::fill_n(keys, bytes / sizeof(*keys), 0xfffffff0u);
+    load();
+    Expect(output, Bits(1.0f), "depth sampled after a clear was stored in its HTILE");
+    auto withoutHtile = depth;
+    withoutHtile.htileAddress = 0;
+    DrawTriangle(device, extent, DrawnDepth, std::nullopt, withoutHtile);
+    load();
+    Expect(output, Bits(DrawnDepth), "depth drawn after its stored HTILE clear was sampled");
+    std::printf("HTILE clear stored without a fill: sampled, drawn over and sampled again\n");
+}
+
+void SampleDepthBesideHtileReach(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{128, 128};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    auto* keys = reinterpret_cast<std::uint32_t*>(block.At(0x990000));
+    const auto metadata = reinterpret_cast<std::uintptr_t>(keys);
+    std::fill_n(keys, bytes / sizeof(*keys), 0xfffc000fu);
+    DepthTarget depth{reinterpret_cast<std::uintptr_t>(block.At(ReloadOffset + 0x50000u)), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    depth.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    depth.htileAddress = metadata;
+    DrawTriangle(device, extent, DrawnDepth, std::nullopt, depth);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    Require(recorder != nullptr, "the HTILE reach case needs the device's active recorder");
+    static_cast<void>(recorder->Commands());
+    const std::array reach{std::pair<std::uint64_t, std::uint64_t>{metadata, metadata + bytes}};
+    recorder->NotePendingReach(reach);
+    Require(recorder->PendingWriteOverlaps(metadata, bytes), "the reach over the HTILE was not noted");
+    GuestTextureResource resource{};
+    resource.baseAddress = depth.address;
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = Format32Float;
+    resource.dimension = TextureDimension::k2D;
+    resource.tileMode = TextureTileMode::kZ64KBX;
+    resource.mipCount = resource.allocatedMipCount = 1u;
+    resource.dccAddress = metadata;
+    resource.dccPipeAligned = true;
+    resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
+    const std::array<std::uint32_t, 8> descriptor{};
+    Require(DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), descriptor, resource, {}) != nullptr, "depth could not be sampled while a dispatch may write its HTILE");
+    Require(recorder->PendingWriteOverlaps(metadata, bytes), "sampling depth waited for a dispatch that only may write its HTILE");
 }
 
 void SampleExpandedDepthMetadata(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
@@ -1258,6 +1343,45 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     Require(AgcDriver::Graphics::SharedResourceCache().Size() < cachedBeforeHit, "the resource cache did not drop the entry holding the depth plane copy evicted on a cache hit");
 }
 
+bool CopyCanBeSparse(AgcDriver::VulkanDevice& device) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    return AgcDriver::Graphics::DepthPlaneCopyCanBeSparse(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), {128, 128}, VK_FORMAT_D32_SFLOAT, TailLastArray + 1u);
+}
+
+void UnbackedTailCase(AgcDriver::VulkanDevice& device, GuestBlock& tail, std::span<std::uint32_t> output) {
+    auto* base = tail.At(0);
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth);
+    FillSlice(base + SliceBytes, SliceBytes, Bits(0.5f), 4u);
+    const Shape shape{Format32Float, 128, 128, Type2DArray, TailLastArray, Swizzle64KbZX};
+    const std::array<std::pair<std::uint32_t, float>, 4> expected{{{0u, DrawnDepth}, {1u, 0.5f}, {2u, 0.0f}, {TailLastArray, 0.0f}}};
+    for (const auto& [slice, value] : expected) {
+        Load(device, base, shape, slice, output);
+        Expect(output, Bits(value), "D32 2D array of 256 slices whose last 254 lie past the committed guest memory, slice " + std::to_string(slice));
+    }
+    const auto held = AgcDriver::Graphics::DepthPlaneCopyBytes();
+    const bool sparse = CopyCanBeSparse(device);
+    std::printf("depth plane copy of uncommitted slices: %s, %zu bytes\n", sparse ? "sparse" : "every slice bound", static_cast<std::size_t>(held));
+    Require(AgcDriver::Graphics::DepthPlaneCopyCount() == 1u && (sparse ? held < 16u * SliceBytes : held >= (TailLastArray + 1u) * SliceBytes), "a D32 2D array of 256 slices with 2 in committed guest memory holds " + std::to_string(held) + " bytes in " + std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " depth plane copies, expected " + (sparse ? "memory for its 2 committed slices only" : "every slice"));
+}
+
+void CommittedAfterGapCase(AgcDriver::VulkanDevice& device, GuestBlock& gapped, std::span<std::uint32_t> output) {
+    auto* base = gapped.At(0);
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth);
+    FillSlice(base + SliceBytes, SliceBytes, Bits(0.5f), 4u);
+    FillSlice(base + GapCommittedSlice * SliceBytes, SliceBytes, Bits(0.625f), 4u);
+    const auto before = AgcDriver::Graphics::DepthPlaneCopyBytes();
+    const Shape shape{Format32Float, 128, 128, Type2DArray, TailLastArray, Swizzle64KbZX};
+    const std::array<std::pair<std::uint32_t, float>, 6> expected{{{0u, DrawnDepth}, {1u, 0.5f}, {2u, 0.0f}, {GapCommittedSlice - 1u, 0.0f}, {GapCommittedSlice, 0.625f}, {TailLastArray, 0.0f}}};
+    for (const auto& [slice, value] : expected) {
+        Load(device, base, shape, slice, output);
+        Expect(output, Bits(value), "D32 2D array of 256 slices with slice " + std::to_string(GapCommittedSlice) + " committed after uncommitted slices, slice " + std::to_string(slice));
+    }
+    const auto after = AgcDriver::Graphics::DepthPlaneCopyBytes();
+    const bool sparse = CopyCanBeSparse(device);
+    std::printf("depth plane copy with committed slices after a gap: %s, %zu bytes held after it\n", sparse ? "sparse" : "every slice bound", static_cast<std::size_t>(after));
+    Require(sparse ? after < before + 16u * SliceBytes : after >= (TailLastArray + 1u) * SliceBytes, "a D32 2D array of 256 slices committed up to slice " + std::to_string(GapCommittedSlice) + " grew the depth plane copies from " + std::to_string(before) + " to " + std::to_string(after) + " bytes, expected " + (sparse ? "memory for its first " + std::to_string(GapCommittedSlice + 1u) + " slices only" : "every slice"));
+}
+
 void ExpectRefusal(AgcDriver::VulkanDevice& device, GuestBlock& block, std::size_t offset, const Shape& shape, std::uint32_t baseArray, const std::string& expected, const std::string& what) {
     const auto words = TextureDescriptor(block.At(offset), shape);
     auto resource = AgcDriver::Graphics::DecodeTextureResource(words);
@@ -1377,6 +1501,184 @@ void ParallelAtlasCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::
     Require(pooled == (parallel ? 8u : 0u), std::to_string(pooled) + " of the case's 8 depth-only draws were recorded on the recording pool, expected " + (parallel ? "all" : "none"));
 }
 
+constexpr std::size_t TrackedUnits = 4;
+constexpr VkExtent2D TrackedExtent{128, 128 * TrackedUnits};
+constexpr std::size_t TrackedPlaneBytes = TrackedUnits * SliceBytes;
+using TrackedDepths = std::array<float, TrackedUnits>;
+using PlaneReads = std::vector<std::pair<std::uint64_t, std::size_t>>;
+
+struct LateStore {
+    std::size_t readUnit;
+    std::size_t unit;
+    float depth;
+};
+
+struct PlaneObserver {
+    std::uint8_t* plane = nullptr;
+    PlaneReads reads;
+    std::optional<LateStore> late;
+};
+
+PlaneObserver* planeObserver = nullptr;
+
+void StoreTrackedUnit(std::uint8_t* plane, std::size_t unit, float depth) {
+    FillSlice(plane + unit * SliceBytes, SliceBytes, Bits(depth), 4u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
+void ObservePlaneRead(std::uint64_t address, std::size_t bytes) {
+    const auto plane = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planeObserver->plane));
+    if (address < plane || address >= plane + TrackedPlaneBytes) return;
+    planeObserver->reads.emplace_back(address - plane, bytes);
+    if (!planeObserver->late.has_value()) return;
+    const auto late = *planeObserver->late;
+    const auto awaited = plane + late.readUnit * SliceBytes;
+    if (awaited < address || awaited >= address + bytes) return;
+    planeObserver->late.reset();
+    StoreTrackedUnit(planeObserver->plane, late.unit, late.depth);
+}
+
+class TrackedPlane {
+public:
+    TrackedPlane(AgcDriver::VulkanDevice& device, std::uint8_t* plane, std::span<std::uint32_t> output, std::string name, bool imported) : device(device), plane(plane), output(output), name(std::move(name)) {
+        planeObserver = &observer;
+        observer.plane = plane;
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
+        for (std::size_t unit = 0; unit < TrackedUnits; ++unit) loads.push_back(CompileLoad(device, plane, shape, 0, output, false, static_cast<std::uint32_t>(unit * 128u)));
+        DrawDepth(device, Address(), TrackedExtent, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
+        Require(observer.reads == PlaneReads{{0u, TrackedPlaneBytes}}, this->name + ": the first bind did not take one snapshot of the whole plane");
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(), TrackedPlaneBytes));
+        device.WaitIdle();
+        Require(!imported || AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), Address(), TrackedPlaneBytes), this->name + ": the drawn plane was not stored through a host import");
+        expected.fill(DrawnDepth);
+        ExpectMemory(plane, TrackedPlaneBytes, DrawnDepth, this->name + ": the drawn plane");
+        ExpectReads({}, "a bind after the drawn plane was stored");
+    }
+
+    ~TrackedPlane() {
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+        planeObserver = nullptr;
+    }
+
+    TrackedPlane(const TrackedPlane&) = delete;
+    TrackedPlane& operator=(const TrackedPlane&) = delete;
+
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); }
+
+    void Store(std::size_t unit, float depth) {
+        StoreTrackedUnit(plane, unit, depth);
+        expected[unit] = depth;
+    }
+
+    void StoreAtRead(const LateStore& late) {
+        observer.late = late;
+        expected[late.unit] = late.depth;
+    }
+
+    void Bind() {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, &ObservePlaneRead);
+        AgcDriver::Graphics::SharedResourceCache().Clear();
+        observer.reads.clear();
+        DispatchLoad(device, loads.front(), shape, output);
+        Require(!observer.late.has_value(), name + ": the late store did not land during the bind");
+    }
+
+    void ExpectReads(const std::vector<std::size_t>& units, const std::string& what) {
+        Bind();
+        PlaneReads reads;
+        if (std::getenv("APS5_NO_DEPTH_UNIT_READ") != nullptr) {
+            if (!units.empty()) reads.emplace_back(0u, TrackedPlaneBytes);
+        } else {
+            for (const auto unit : units) reads.emplace_back(unit * SliceBytes, SliceBytes);
+        }
+        Require(observer.reads == reads, name + ": " + what + " made " + std::to_string(observer.reads.size()) + " reads of the plane, or read other units than the " + std::to_string(units.size()) + " written ones");
+    }
+
+    void ExpectSampled(const TrackedDepths& depths, const std::string& what) {
+        for (std::size_t unit = 0; unit < TrackedUnits; ++unit) {
+            DispatchLoad(device, loads[unit], shape, output);
+            Expect(output, Bits(depths[unit]), name + ": " + what + ", unit " + std::to_string(unit));
+        }
+    }
+
+    void ExpectMemorySampled(const std::string& what) {
+        for (std::size_t unit = 0; unit < TrackedUnits; ++unit) ExpectMemory(plane + unit * SliceBytes, SliceBytes, expected[unit], name + ": " + what + ", unit " + std::to_string(unit));
+        ExpectSampled(expected, what);
+    }
+
+    void ExpectSnapshotIsMemory(const TrackedDepths& depths) {
+        AgcDriver::GuestMemory::Unwatch(Address(), TrackedPlaneBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(AgcDriver::GuestMemory::CollectWrites(Address(), TrackedPlaneBytes) == 0u, name + ": the unwatched plane is still answered by the write tracker");
+        const auto refreshes = AgcDriver::Graphics::StorageTexture::OwnRefreshWork();
+        Bind();
+        Require(observer.reads.size() == TrackedUnits, name + ": the unwatched plane was not compared with its snapshot");
+        Require(AgcDriver::Graphics::StorageTexture::OwnRefreshWork() == refreshes, name + ": the snapshot differed from guest memory nothing wrote since the last bind");
+        ExpectSampled(depths, "the plane after its snapshot was compared");
+    }
+
+    void ExpectSnapshotIsMemory() { ExpectSnapshotIsMemory(expected); }
+
+private:
+    static constexpr Shape shape{Format32Float, TrackedExtent.width, TrackedExtent.height, Type2D, 0, Swizzle64KbZX};
+    AgcDriver::VulkanDevice& device;
+    std::uint8_t* plane;
+    std::span<std::uint32_t> output;
+    std::string name;
+    PlaneObserver observer;
+    std::vector<ShaderRecompiler::RecompileResult> loads;
+    TrackedDepths expected{};
+};
+
+bool TrackedUnitsCase(AgcDriver::VulkanDevice& device, GuestBlock& planes, std::span<std::uint32_t> output, bool imported) {
+    Require(AgcDriver::Graphics::DepthSliceBytes(TrackedExtent, 4u) == TrackedPlaneBytes, "the tracked depth plane is not four 64 KiB units");
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(planes.At(0)));
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, 5u * TrackedPlaneBytes)) return false;
+    if (imported && !HostImportStoresKeepWriteWatch(AgcDriver::VulkanDeviceTestAccess::ContextOf(device))) return false;
+    {
+        TrackedPlane plane(device, planes.At(0), output, "written units", imported);
+        plane.Store(2, 0.5f);
+        plane.ExpectReads({2}, "one written unit");
+        plane.ExpectMemorySampled("one written unit");
+        plane.Store(1, 0.625f);
+        plane.Store(3, 0.75f);
+        plane.ExpectReads({1, 3}, "two written units");
+        plane.ExpectMemorySampled("two written units");
+        plane.ExpectReads({}, "no written unit");
+        plane.ExpectMemorySampled("no written unit");
+        plane.ExpectSnapshotIsMemory();
+    }
+    const std::array<std::pair<LateStore, const char*>, 3> lateStores{{
+        {{1, 1, 0.875f}, "a store before the read of its written unit"},
+        {{3, 1, 0.875f}, "a store behind the read of its written unit"},
+        {{1, 0, 0.875f}, "a store into a unit not written before"},
+    }};
+    for (std::size_t index = 0; index < lateStores.size(); ++index) {
+        const auto& [late, what] = lateStores[index];
+        TrackedPlane plane(device, planes.At((index + 1u) * TrackedPlaneBytes), output, what, imported);
+        plane.Store(1, 0.625f);
+        plane.Store(3, 0.75f);
+        plane.StoreAtRead(late);
+        plane.ExpectReads({1, 3}, "the bind the store lands in");
+        plane.Bind();
+        plane.ExpectMemorySampled("the bind after the store");
+        plane.ExpectSnapshotIsMemory();
+    }
+    {
+        TrackedPlane plane(device, planes.At(4u * TrackedPlaneBytes), output, "written unit under a pending clear", imported);
+        plane.Store(2, 0.5f);
+        AgcDriver::Graphics::NoteDepthMetadataFill(plane.Address(), TrackedPlaneBytes, Bits(0.75f));
+        TrackedDepths cleared{};
+        cleared.fill(0.75f);
+        plane.ExpectReads({2}, "one written unit under a pending clear");
+        plane.ExpectSampled(cleared, "the cleared plane");
+        plane.ExpectSnapshotIsMemory(cleared);
+    }
+    std::puts("tracked depth plane units tests passed");
+    return true;
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "0");
@@ -1387,7 +1689,12 @@ int main(int argc, char** argv) {
         const std::vector<std::string> arguments(argv + 1, argv + argc);
         const bool evicting = std::find(arguments.begin(), arguments.end(), "--evicting") != arguments.end();
         const bool requireWriteWatch = std::find(arguments.begin(), arguments.end(), "--require-write-watch") != arguments.end();
+        const bool trackedUnits = std::find(arguments.begin(), arguments.end(), "--tracked-units") != arguments.end();
         GuestBlock block;
+        GuestBlock tail({{0, 2u * SliceBytes}}, (TailLastArray + 1u) * SliceBytes);
+        GuestBlock gapped({{0, 2u * SliceBytes}, {GapCommittedSlice * SliceBytes, SliceBytes}}, (TailLastArray + 1u) * SliceBytes);
+        std::optional<GuestBlock> trackedPlanes;
+        if (trackedUnits) trackedPlanes.emplace(5u * TrackedPlaneBytes);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const std::span<std::uint32_t> epochOutput(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
@@ -1431,8 +1738,14 @@ int main(int argc, char** argv) {
             return 0;
         }
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (trackedUnits) return TrackedUnitsCase(*device, *trackedPlanes, output, std::find(arguments.begin(), arguments.end(), "--imported") != arguments.end()) ? 0 : VulkanTestSkipped;
         if (std::find(arguments.begin(), arguments.end(), "--sampled-metadata-only") != arguments.end()) {
             SampleExpandedDepthMetadata(*device, block, output);
+            return 0;
+        }
+        if (std::find(arguments.begin(), arguments.end(), "--stored-htile-clear-only") != arguments.end()) {
+            SampleStoredDepthClear(*device, block, output);
+            SampleDepthBesideHtileReach(*device, block);
             return 0;
         }
         if (std::find(arguments.begin(), arguments.end(), "--unregistered-d16-htile-only") != arguments.end()) {
@@ -1449,6 +1762,10 @@ int main(int argc, char** argv) {
             AgcDriver::Graphics::Recorder::CountPresent();
             AgcDriver::Graphics::Recorder::CountPresent();
         };
+        UnbackedTailCase(*device, tail, output);
+        present();
+        CommittedAfterGapCase(*device, gapped, output);
+        present();
         ArrayCase(*device, block, output);
         present();
         CubeCase(*device, block, output);

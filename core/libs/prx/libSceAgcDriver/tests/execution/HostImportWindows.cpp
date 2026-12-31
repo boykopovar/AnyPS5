@@ -170,7 +170,7 @@ Outcome ResidentMappingsImportAfterCollection() {
     constexpr std::size_t bytes = MiB;
     auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 0x200000));
     Require(data != nullptr, "cannot allocate resident import address");
-    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, bytes, nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, bytes, nullptr);
     Require(section != nullptr, "cannot reserve resident import backing");
     GuestArena::GuestArenaMapDirect_nid_postfix(data, bytes, section, 0, PAGE_READWRITE);
     std::memset(data, 0x37, bytes);
@@ -297,6 +297,7 @@ Outcome MixedBlocksImportInSmallerRuns() {
         return info.Type;
     };
     Require(type(at(0)) == MEM_PRIVATE && type(at(1)) == MEM_MAPPED && type(at(8)) == MEM_MAPPED && type(at(9)) == MEM_MAPPED && type(at(16)) == MEM_PRIVATE && type(at(17)) == MEM_MAPPED, "the mixed import block does not hold the resident memory and shared views it maps");
+    for (const std::size_t index : {0u, 16u}) GuestArena::GuestArenaCompareWhenShared_nid_no_patch(reinterpret_cast<std::uintptr_t>(at(index)), piece);
     const std::array<std::pair<std::size_t, std::size_t>, 5> ranges{{{0, 1}, {1, 1}, {8, 1}, {9, 1}, {16, 2}}};
     for (const auto& [index, count] : ranges) GuestAllocations::Mutation().Add(at(index), count * piece, true, true, true);
     const auto address = [&](std::size_t index) { return reinterpret_cast<std::uint64_t>(at(index)); };
@@ -363,6 +364,7 @@ Outcome JoinRetiresResidentDirectImports() {
     GuestArena::GuestArenaMapDirect_nid_postfix(at(3), piece, sections[1], 0, PAGE_READWRITE);
     std::memset(at(0), 0x5a, piece);
     Require(type(at(0)) == MEM_PRIVATE && type(at(1)) == MEM_MAPPED, "the resident join block does not hold a resident run beside a shared view");
+    GuestArena::GuestArenaCompareWhenShared_nid_no_patch(reinterpret_cast<std::uintptr_t>(at(0)), piece);
     GuestAllocations::Mutation().Add(at(0), piece, true, true, true);
     GuestAllocations::Mutation().Add(at(1), piece, true, true, true);
     {
@@ -474,7 +476,7 @@ void AliasFailurePropagates(AgcDriver::VulkanDevice& device) {
     } cleanup{device.Device()};
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     Graphics::ClearHostImports(device.Device());
-    cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, GuestAlignment, nullptr);
+    cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, GuestAlignment, nullptr);
     Require(cleanup.section != nullptr, "cannot create the alias failure backing");
     cleanup.data = MapViewOfFile(cleanup.section, FILE_MAP_WRITE, 0, 0, GuestAlignment);
     Require(cleanup.data != nullptr, "cannot map the alias failure backing");

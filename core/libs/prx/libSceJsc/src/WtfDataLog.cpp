@@ -37,6 +37,7 @@
  */
 
 #include "prx/libSceJsc/include/WtfDataLogExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
@@ -250,7 +251,8 @@ void APS5_VABI _ZN3WTF11setDataFileEOSt10unique_ptrINS_11PrintStreamESt14default
     PrintStream* stream = nullptr;
     RequireGuestCopy(GuestCopyIn_nid_no_patch(&stream, &file->pointer, sizeof(stream)), savedErrno, "WTF::setDataFile: unreadable unique_ptr");
     PrintStream* current = dataFile.load(std::memory_order_acquire);
-    if (current && current != LockedFileData()) throw std::logic_error("WTF::setDataFile: a data file stream was already installed");
+    const bool keepsFirstStream = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+    if (keepsFirstStream && current && current != LockedFileData()) throw std::logic_error("WTF::setDataFile: a data file stream was already installed");
     PrintStream* const released = nullptr;
     RequireGuestCopy(GuestCopyOut_nid_no_patch(&file->pointer, &released, sizeof(released)), savedErrno, "WTF::setDataFile: unwritable unique_ptr");
     dataFile.store(stream, std::memory_order_release);

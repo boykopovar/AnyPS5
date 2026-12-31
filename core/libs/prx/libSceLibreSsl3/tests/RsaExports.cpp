@@ -11,9 +11,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <new>
 #include <source_location>
 #include <type_traits>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using KeyQuery = int (APS5_VABI*)(const LibreSsl3Rsa*);
 static_assert(std::is_same_v<decltype(&RSA_size_nid_disambig1_nid_postfix), KeyQuery>);
@@ -212,6 +225,89 @@ void TestParentCrypto() {
     Require(live.size() == baseline);
 }
 
+void TestNativeKeyGeneration() {
+    const std::size_t baseline = live.size();
+    auto* rsa = RSA_new_nid_disambig1_nid_postfix();
+    auto* exponent = BN_bin2bn_nid_postfix(PublicExponent, sizeof(PublicExponent), nullptr);
+    Require(rsa != nullptr && exponent != nullptr);
+    Require(RSA_generate_key_ex_nid_disambig1_nid_postfix(rsa, 1024, exponent, nullptr) == 1);
+    Require(rsa->method == nullptr && rsa->pss == nullptr && rsa->references == 1 && rsa->flags == 0);
+    for (const void* field : {rsa->n, rsa->e, rsa->d, rsa->p, rsa->q, rsa->dmp1, rsa->dmq1, rsa->iqmp}) Require(field != nullptr);
+    Require(RSA_size_nid_disambig1_nid_postfix(rsa) == 128);
+    Require(RSA_check_key_nid_postfix(rsa) == 1);
+    const std::array<unsigned char, 5> message{'a', 'n', 'y', 'p', 's'};
+    std::array<unsigned char, 128> encrypted{};
+    std::array<unsigned char, 128> decrypted{};
+    Require(RSA_public_encrypt_nid_disambig1_nid_postfix(message.size(), message.data(), encrypted.data(), rsa, LibreSsl3RsaPaddingPkcs1) == 128);
+    Require(RSA_private_decrypt_nid_disambig1_nid_postfix(128, encrypted.data(), decrypted.data(), rsa, LibreSsl3RsaPaddingPkcs1) == static_cast<int>(message.size()));
+    Require(std::memcmp(decrypted.data(), message.data(), message.size()) == 0);
+    BN_free_nid_postfix(exponent);
+    RSA_free_nid_disambig1_nid_postfix(rsa);
+    Require(live.size() == baseline);
+}
+
+void TestParentKeyGeneration() {
+    const std::size_t baseline = live.size();
+    auto* parent = RSA_new_nid_postfix();
+    auto* exponent = BN_bin2bn_nid_postfix(PublicExponent, sizeof(PublicExponent), nullptr);
+    Require(parent != nullptr && parent->meth != nullptr && exponent != nullptr);
+    auto* key = reinterpret_cast<LibreSsl3Rsa*>(parent);
+    Require(RSA_generate_key_ex_nid_disambig1_nid_postfix(key, 512, exponent, nullptr) == 1);
+    Require(RSA_size_nid_postfix(parent) == 64 && parent->p != nullptr && parent->q != nullptr);
+    BN_free_nid_postfix(exponent);
+    RSA_free_nid_disambig1_nid_postfix(key);
+    Require(live.size() == baseline);
+}
+
+struct ProgressCallback {
+    std::uint32_t version;
+    void* argument;
+    void* callback;
+};
+
+constexpr std::size_t PageSize = 4096;
+void* protectedPage = nullptr;
+
+int APS5_VABI ProtectAfterPrimes(int stage, int count, void*) {
+    if (stage != 3 || count != 1) return 1;
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(protectedPage, PageSize, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(protectedPage, PageSize, PROT_READ) == 0);
+#endif
+    return 1;
+}
+
+void TestKeyGenerationKeepsCallerFields() {
+    const std::size_t baseline = live.size();
+    auto* exponent = BN_bin2bn_nid_postfix(PublicExponent, sizeof(PublicExponent), nullptr);
+    auto* prime = BN_new_nid_postfix();
+    Require(exponent != nullptr && prime != nullptr);
+    ProgressCallback progress{2, nullptr, reinterpret_cast<void*>(ProtectAfterPrimes)};
+    for (int attempt = 0; attempt < 16; ++attempt) {
+#ifdef _WIN32
+        protectedPage = VirtualAlloc(nullptr, PageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(protectedPage != nullptr);
+#else
+        protectedPage = mmap(nullptr, PageSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        Require(protectedPage != MAP_FAILED);
+#endif
+        auto* rsa = new (protectedPage) LibreSsl3Rsa{};
+        rsa->q = prime;
+        Throws([&] { RSA_generate_key_ex_nid_disambig1_nid_postfix(rsa, 512, exponent, &progress); });
+        Require(rsa->p == nullptr && rsa->q == prime && live.contains(prime));
+#ifdef _WIN32
+        Require(VirtualFree(protectedPage, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(protectedPage, PageSize) == 0);
+#endif
+    }
+    BN_free_nid_postfix(prime);
+    BN_free_nid_postfix(exponent);
+    Require(live.size() == baseline);
+}
+
 void TestNativeKey() {
     const std::size_t baseline = live.size();
     auto* rsa = NewNativeKey();
@@ -341,6 +437,9 @@ int main() {
     TestParentRouting();
     TestParentCrypto();
     TestNativeKey();
+    TestNativeKeyGeneration();
+    TestParentKeyGeneration();
+    TestKeyGenerationKeepsCallerFields();
     TestDigestInfoObjects();
     TestInvalidKeys();
     return 0;

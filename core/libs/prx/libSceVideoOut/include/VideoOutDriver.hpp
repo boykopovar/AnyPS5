@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
 
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -119,6 +120,7 @@ static constexpr int VIDEO_OUT_BUFFER_INDEX_BLACK = -2;
 static constexpr int VIDEO_OUT_BUFFER_INDEX_BLANK = -1;
 
 static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_DEFAULT = 0x0000000000000001ULL;
+static constexpr int VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ = 119;
 static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_119_88HZ = 0x000000000000000FULL;
 
 static constexpr std::uint32_t VIDEO_OUT_DYNAMIC_RANGE_SDR = 1;
@@ -173,7 +175,7 @@ struct VideoOutConfig {
     bool opened = false;
     bool closing = false;
     bool ps4 = false;
-    bool buffersEverRegistered = false;
+    std::bitset<VIDEO_OUT_BUFFER_NUM_MAX> buffersEverRegistered;
     bool shownBufferUnregistered = false;
     std::exception_ptr failure;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
@@ -260,10 +262,14 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     std::chrono::steady_clock::time_point queuedAt;
 
     ~FlipRequest() override;
+    void GpuReached() override;
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) override;
     void Fail(std::exception_ptr error) noexcept override;
     void Cancel() noexcept;
     bool ReleaseLocked() noexcept;
+    void Submitted() override;
+    void ReserveReuseLocked();
+    void CompleteReuseLocked() noexcept;
 };
 
 struct FlipQueue {
@@ -279,6 +285,7 @@ struct FlipQueue {
     bool stopping = false;
 };
 
+std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::shared_ptr<VideoOutConfig> cfg, std::uint32_t index);
 int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
 
 class VideoOutDriver {

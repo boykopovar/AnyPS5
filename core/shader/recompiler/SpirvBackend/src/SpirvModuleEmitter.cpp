@@ -1383,6 +1383,11 @@ std::uint32_t MeshArray(SpirvEmitterState& state, std::uint32_t storage, std::ui
     return state.module.DefineGlobalVariable(TypePointer(state, storage, array), storage);
 }
 
+std::uint32_t MeshWorkgroupArray(SpirvEmitterState& state, std::uint32_t type, std::uint32_t dwords, std::uint32_t count) {
+    state.meshWorkgroupBytes += 4ull * dwords * count;
+    return MeshArray(state, spv::StorageClassWorkgroup, type, count);
+}
+
 std::uint32_t MeshElement(SpirvEmitterState& state, std::uint32_t variable, std::uint32_t storage, std::uint32_t type, std::uint32_t index) {
     const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpAccessChain, TypePointer(state, storage, type), pointer, variable, index);
@@ -1620,8 +1625,11 @@ void DefineMeshOutputs(SpirvEmitterState& state) {
         }
         const auto type = MeshOutputType(state, output.kind);
         const bool shared = IsMeshPrimitiveOutput(output.kind);
-        output.meshDataVariable = MeshArray(state, shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type, shared ? mesh.maxVertices : state.laneCount);
+        output.meshDataVariable = shared ? MeshWorkgroupArray(state, type, 1u, mesh.maxVertices) : MeshArray(state, spv::StorageClassPrivate, type, state.laneCount);
         if (state.meshBarycentricVertex && output.kind == StageOutputKind::Parameter && std::ranges::find(state.meshExportedLocations, output.location) == state.meshExportedLocations.end()) {
+            continue;
+        }
+        if (output.kind == StageOutputKind::Parameter && output.location == state.meshLayerLocation) {
             continue;
         }
         const auto primitiveBuiltIn = output.kind == StageOutputKind::Layer ? spv::BuiltInLayer : spv::BuiltInViewportIndex;
@@ -1637,6 +1645,13 @@ void DefineMeshOutputs(SpirvEmitterState& state) {
         if (output.kind == StageOutputKind::Position) {
             state.module.AddAnnotation(spv::OpDecorate, output.variableId, spv::DecorationInvariant);
         }
+    }
+    if (state.meshLayerLocation != BarycentricEmulationLayout::NoLocation) {
+        state.meshLayerVariable = MeshArray(state, spv::StorageClassOutput, TypeI32(state), mesh.maxPrimitives);
+        state.interfaceVariables.push_back(state.meshLayerVariable);
+        state.module.AddName(state.meshLayerVariable, "meshLayer");
+        state.module.AddAnnotation(spv::OpDecorate, state.meshLayerVariable, spv::DecorationLocation, state.meshLayerLocation);
+        state.module.AddAnnotation(spv::OpDecorate, state.meshLayerVariable, spv::DecorationPerPrimitiveEXT);
     }
     if (state.meshBarycentricVertex) {
         if (std::ranges::none_of(state.outputs, [](const SpirvOutputBinding& output) { return output.kind == StageOutputKind::Position; })) {
@@ -1659,7 +1674,7 @@ void DefineMeshOutputs(SpirvEmitterState& state) {
         }
         const auto corners = state.module.Type(spv::OpTypeArray, TypeF32Vector(state, 4u), ConstantU32(state, 3u));
         if (state.barycentricPositionsLocation != BarycentricEmulationLayout::NoLocation) {
-            state.meshPositionStaging = MeshArray(state, spv::StorageClassWorkgroup, TypeF32Vector(state, 4u), mesh.maxVertices);
+            state.meshPositionStaging = MeshWorkgroupArray(state, TypeF32Vector(state, 4u), 4u, mesh.maxVertices);
             state.meshFlatPositions = MeshArray(state, spv::StorageClassOutput, corners, mesh.maxPrimitives);
             state.interfaceVariables.push_back(state.meshFlatPositions);
             state.module.AddName(state.meshFlatPositions, "meshBarycentricPositions");
@@ -1671,7 +1686,7 @@ void DefineMeshOutputs(SpirvEmitterState& state) {
             if (source == state.outputs.end()) {
                 throw std::runtime_error("barycentric emulation on the mesh path: the mesh program does not export per-vertex parameter " + std::to_string(sourceLocation));
             }
-            const auto staging = MeshArray(state, spv::StorageClassWorkgroup, TypeF32Vector(state, 4u), mesh.maxVertices);
+            const auto staging = MeshWorkgroupArray(state, TypeF32Vector(state, 4u), 4u, mesh.maxVertices);
             const auto perPrimitive = MeshArray(state, spv::StorageClassOutput, corners, mesh.maxPrimitives);
             state.interfaceVariables.push_back(perPrimitive);
             state.module.AddName(perPrimitive, "meshPerVertexParameter" + std::to_string(sourceLocation));
@@ -1680,7 +1695,7 @@ void DefineMeshOutputs(SpirvEmitterState& state) {
             state.meshVertexParameters.push_back({source->meshDataVariable, staging, perPrimitive});
         }
     }
-    state.meshAllocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2u);
+    state.meshAllocation = MeshWorkgroupArray(state, TypeU32(state), 1u, 2u);
     state.meshPrimitiveData = MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.laneCount);
     state.meshPrimitives = MeshArray(state, spv::StorageClassOutput, mesh.outputPrimitiveSize == 1u ? TypeU32(state) : TypeU32Vector(state, mesh.outputPrimitiveSize), mesh.maxPrimitives);
     state.meshCull = MeshArray(state, spv::StorageClassOutput, TypeBool(state), mesh.maxPrimitives);
@@ -1901,6 +1916,7 @@ void EmitMeshEntryPoint(SpirvEmitterState& state) {
                 state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeU32(state)), pointer, output.variableId, index, ConstantU32(state, 0u));
                 state.module.AddFunction(spv::OpStore, pointer, viewport);
             }
+            auto layerValue = ConstantU32(state, 0u);
             for (const auto& output : state.outputs) {
                 if (output.kind != StageOutputKind::Layer) {
                     continue;
@@ -1921,6 +1937,10 @@ void EmitMeshEntryPoint(SpirvEmitterState& state) {
                 state.module.AddFunction(spv::OpLogicalOr, TypeBool(state), discarded, culled, outside);
                 decision = discarded;
                 state.module.AddFunction(spv::OpStore, pointer, selected);
+                layerValue = selected;
+            }
+            if (state.meshLayerVariable != 0u) {
+                state.module.AddFunction(spv::OpStore, MeshElement(state, state.meshLayerVariable, spv::StorageClassOutput, TypeI32(state), index), Unary(state, spv::OpBitcast, TypeI32(state), layerValue));
             }
             const auto cullPointer = MeshElement(state, state.meshCull, spv::StorageClassOutput, TypeBool(state), index);
             state.module.AddFunction(spv::OpStore, cullPointer, ConstantBool(state, false));
@@ -2606,7 +2626,7 @@ std::uint32_t LoadMeshArgumentWord(SpirvEmitterState& state, std::uint32_t addre
 
 }
 
-std::uint32_t EmitMeshRestartStart(SpirvValueEmitContext& ctx, const IrValue& inst) {
+std::uint32_t EmitMeshRestartWord(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (state.program.Resources().stage != IrShaderStage::Mesh) {
         ctx.Fail(inst, "mesh restart table read outside a mesh shader");
@@ -2617,7 +2637,8 @@ std::uint32_t EmitMeshRestartStart(SpirvValueEmitContext& ctx, const IrValue& in
         const auto last = Binary(state, spv::OpISub, TypeU32(state), length, ConstantU32(state, 1u));
         const auto position = state.module.AllocateId();
         state.module.AddFunction(spv::OpExtInst, TypeU32(state), position, GlslStd450(state), GLSLstd450UMin, ctx.Arg(inst, 0), last);
-        return LoadMeshArgumentWord(state, address, Binary(state, spv::OpIAdd, TypeU32(state), position, ConstantU32(state, MeshRestartTableDword)));
+        const auto entry = inst.Argument(2)->ImmediateU32() == MeshRestartPositionColumn ? position : Binary(state, spv::OpIAdd, TypeU32(state), position, length);
+        return LoadMeshArgumentWord(state, address, Binary(state, spv::OpIAdd, TypeU32(state), entry, ConstantU32(state, MeshRestartTableDword)));
     });
 }
 
@@ -2788,10 +2809,12 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
                     state.module.AddFunction(spv::OpStore, state.depthVariable, clamped);
                 }
             }
-            if ((exp.en & 2u) != 0u && state.stencilRefVariable != 0u) {
+            if ((exp.en & 2u) != 0u && (state.stencilRefVariable != 0u || state.stencilAttachmentVariable != 0u)) {
                 auto raw = ExportRawComponent(ctx, data, 1);
                 if (state.inputInfo.pixel != nullptr && state.inputInfo.pixel->psStencilOperationValueExport) raw = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, raw, ConstantU32(state, 8u)), ConstantU32(state, 0xffu));
-                if (state.stencilReplay) {
+                if (state.stencilAttachmentVariable != 0u) {
+                    state.module.AddFunction(spv::OpStore, state.stencilAttachmentVariable, raw);
+                } else if (state.stencilReplay) {
                     const auto value = state.module.AllocateId();
                     state.module.AddFunction(spv::OpBitcast, TypeI32(state), value, raw);
                     state.module.AddFunction(spv::OpStore, state.stencilRefVariable, value);

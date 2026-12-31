@@ -1480,6 +1480,21 @@ void CheckNotifyPremiumFeature() {
     Require(sceNpNotifyPremiumFeature(&param) == 0, "the restored parameter must be accepted");
 }
 
+void CheckNotifyPremiumAddcontEntitlement() {
+    NpUnifiedEntitlementLabel label{};
+    std::memcpy(label.data, "ADDCONT000000001", 16);
+    const auto passed = label;
+    Require(sceNpSetNotifyPremiumAddcontEntitlement(0x10000, &label) == 0, "a user id with an entitlement label must be accepted");
+    Require(std::memcmp(&label, &passed, sizeof(label)) == 0, "the entitlement label must be left untouched");
+    Require(sceNpSetNotifyPremiumAddcontEntitlement(-1, &label) == InvalidArgument, "user id -1 must be refused");
+    Require(sceNpSetNotifyPremiumAddcontEntitlement(0x10000, nullptr) == InvalidArgument, "a null entitlement label must be refused");
+    errno = 71;
+    Require(sceNpSetNotifyPremiumAddcontEntitlement(0x10000, reinterpret_cast<const NpUnifiedEntitlementLabel*>(std::uintptr_t{0x30})) == InvalidArgument && errno == 71, "an unreadable entitlement label must be refused and keep errno");
+    label.data[0] = '\0';
+    Require(sceNpSetNotifyPremiumAddcontEntitlement(0x10000, &label) == InvalidArgument, "an empty entitlement label must be refused");
+    for (int call = 0; call < 2; ++call) Require(sceNpClearNotifyPremiumAddcontEntitlement() == 0, "clearing the entitlement must succeed, also when none is set");
+}
+
 void CheckPremiumAndReachability() {
     const int request = sceNpCreateRequest();
     Require(request > 0, "sceNpCreateRequest must return a positive request id");
@@ -1651,6 +1666,7 @@ int main() {
     CheckPlusAndContentRestriction();
     CheckSetNpTitleId();
     CheckNotifyPremiumFeature();
+    CheckNotifyPremiumAddcontEntitlement();
     CheckUnknownFieldComparisons();
     NpId npId{};
     std::memset(&npId, 0x5a, sizeof(npId));
@@ -1691,23 +1707,6 @@ int main() {
     Require(sceNpGetUserIdByAccountId(0x1234, nullptr) == InvalidArgument, "sceNpGetUserIdByAccountId must reject a null output");
     Require(sceNpGetUserIdByAccountId(0x1234, &userId) == SignedOut, "sceNpGetUserIdByAccountId must report NP as signed out");
     Require(userId == 0x5a5a, "sceNpGetUserIdByAccountId must leave the user id untouched");
-    NpOnlineId buffer{};
-    try {
-        sceNpUnknown_8weiQyIdI3A(0x10000, &buffer);
-
-        Require(false, "sceNpUnknown_8weiQyIdI3A must report that it is not implemented");
-    } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()) == "sceNpUnknown_8weiQyIdI3A not implemented",
-            "sceNpUnknown_8weiQyIdI3A threw");
-    }
-    try {
-        sceNpUnknown_WxLcN76q19o();
-
-        Require(false, "sceNpUnknown_WxLcN76q19o must report that it is not implemented");
-    } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()) == "sceNpUnknown_WxLcN76q19o not implemented",
-            "sceNpUnknown_WxLcN76q19o threw");
-    }
     std::uint32_t state = 0x5a5a;
     Require(sceNpGetState(0x10000, &state) == 0 && state == StateSignedOut, "sceNpGetState must report the user as signed out");
     Require(sceNpGetState(0x10000, nullptr) == InvalidArgument, "sceNpGetState must reject a null state");

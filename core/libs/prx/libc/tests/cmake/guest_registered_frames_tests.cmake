@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_registered_frames_tests ${LIBS_INCLUDE_DIR}/tests/GuestRegisteredFrames.cpp)
+    target_include_directories(guest_registered_frames_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_registered_frames_tests PRIVATE libc)
+    configure_windows_unwind(guest_registered_frames_tests)
+    add_test(NAME guest_registered_frames COMMAND guest_registered_frames_tests)
+    set_tests_properties(guest_registered_frames PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_registered_frames PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
