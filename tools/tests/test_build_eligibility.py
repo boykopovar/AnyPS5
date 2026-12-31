@@ -216,7 +216,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
                      "core/libs/prx/libScePad/tests/InputCommandFile.cpp", "core/libs/prx/libScePad/include/InputCommandFile.hpp",
                      "core/shader/recompiler/IntermediateRepresentation/src/IrValue.cpp",
                      "core/shader/recompiler/ShaderCacheVersion.cmake", ".github/pull_request_template.md",
-                     ".github/workflows/pr-overlap.yml", ".github/workflows/build-manual.yml"):
+                     ".github/workflows/pr-overlap.yml", ".github/workflows/build-linux.yml", ".github/workflows/build-manual.yml"):
             with self.subTest(path=path):
                 self.assertIs(self.run_gate([{"sha": "a"}], None, files=(path,))["outputs"]["relinker"], True)
 
@@ -300,7 +300,8 @@ class LinuxRoutingTests(unittest.TestCase):
 const assert = require('node:assert/strict');
 const context = { sha: 'new', repo: { owner: 'o', repo: 'r' } };
 const core = { summary: { addRaw: () => ({ write: async () => {} }) } };
-async function check(sha) {
+async function check(sha, attempt = 1) {
+    process.env.GITHUB_RUN_ATTEMPT = String(attempt);
     const github = { rest: { git: { getRef: async ({ref}) => {
         assert.equal(ref, 'heads/main');
         if (!sha) throw Error('API error');
@@ -312,6 +313,8 @@ async function check(sha) {
     assert.equal(await check('new'), true);
     assert.equal(await check('newer'), false);
     await assert.rejects(check(null), /API error/);
+    assert.equal(await check('newer', 2), true);
+    assert.equal(await check(null, 3), true);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         subprocess.run(["node", "-"], input=harness, text=True, check=True)

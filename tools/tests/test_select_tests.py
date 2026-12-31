@@ -150,7 +150,7 @@ class SelectTests(SelectFixture):
 
     def test_global_files_run_everything(self):
         for changed in ("CMakeLists.txt", "cmake/Toolchain.cmake", ".github/workflows/build.yml", "3rdparty/x/y.c",
-                        "tools/select_tests.py"):
+                        ".github/workflows/build-linux.yml", "tools/select_tests.py"):
             with self.subTest(changed=changed):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)

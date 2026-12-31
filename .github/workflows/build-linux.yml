@@ -49,6 +49,7 @@ jobs:
         with:
           retries: 3
           script: |
+            if (Number(process.env.GITHUB_RUN_ATTEMPT) > 1) return true;
             const { data } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' });
             if (data.object.sha === context.sha) return true;
             await core.summary.addRaw(`Skipping superseded push ${context.sha}. Current main is ${data.object.sha}.`).write();
