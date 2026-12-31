@@ -870,6 +870,47 @@ class ProgressHistoryTests(unittest.TestCase):
         for label in ("Aug 3", "Aug 10", "Aug 17", "Aug 24", "Aug 31"):
             self.assertIn(f">{label}<", svg)
 
+    def axis_text(self, svg):
+        return [(float(x), label) for x, label in
+                re.findall(r'<text (?:class="x" )?x="([^"]+)" y="[^"]+" text-anchor="middle" font-size="11"[^>]*>([^<]*)<', svg)]
+
+    def calendar_points(self, days, skipped=lambda day: False):
+        start = date(2026, 1, 1).toordinal()
+        return [{"date": day.isoformat(), "libraries": {"done": i, "total": 1000, "percent": i / 10}, "shaders": None,
+                 "shader_metric": None}
+                for i, day in enumerate(date.fromordinal(start + i) for i in range(days)) if not skipped(day)]
+
+    def test_month_labels_name_the_year_only_when_it_changes(self):
+        months = ["Jan 2026", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan 2027", "Feb"]
+        for draw in (progress_history.chart, progress_history.daily):
+            with self.subTest(chart=draw.__name__):
+                self.assertEqual([label for _, label in self.axis_text(draw(self.calendar_points(400)))], months)
+
+    def test_sparse_daily_bars_distinguish_the_same_date_in_different_years(self):
+        dates = ("2026-12-05", "2027-01-05", "2027-02-05", "2028-01-05")
+        points = [{**point, "date": day} for point, day in zip(self.calendar_points(len(dates)), dates)]
+        labels = [label for _, label in self.axis_text(progress_history.daily(points))]
+        self.assertEqual(labels, ["Jan 5 2027", "Feb 5", "Jan 5 2028"])
+
+    def test_axis_labels_keep_clear_of_each_other(self):
+        dejavu_width = {len("May"): 22.7, len("May 1"): 33.2, len("May 27"): 40.2, len("May 2036"): 54.2}
+        for days in (15, 100, 134, 150, 365, 400, 900):
+            for draw in (progress_history.chart, progress_history.daily):
+                with self.subTest(days=days, chart=draw.__name__):
+                    boxes = [(x, dejavu_width[len(label)] / 2)
+                             for x, label in self.axis_text(draw(self.calendar_points(days)))]
+                    self.assertGreater(len(boxes), 5)
+                    self.assertGreaterEqual(min(b - q - a - p for (a, p), (b, q) in zip(boxes, boxes[1:])), 2)
+
+    def test_daily_labels_survive_mondays_without_measurements(self):
+        names = lambda points: [label for _, label in self.axis_text(progress_history.daily(points))]
+        self.assertEqual(names(self.calendar_points(40, lambda day: day.weekday() == 0)),
+                         ["Jan 6", "Jan 13", "Jan 20", "Jan 27", "Feb 3"])
+        months = ["Jan 2026", "Feb", "Mar", "Apr", "May", "Jun", "Jul"]
+        for skipped in (lambda day: False, lambda day: day == date(2026, 3, 2), lambda day: day.weekday() == 0,
+                        lambda day: date(2026, 2, 27) < day < date(2026, 3, 9)):
+            self.assertEqual(names(self.calendar_points(200, skipped)), months)
+
     def test_history_table_shows_net_implemented_functions(self):
         def point(day, done, total):
             return {"date": day, "libraries": {"done": done, "total": total, "percent": round(100 * done / total, 2)},

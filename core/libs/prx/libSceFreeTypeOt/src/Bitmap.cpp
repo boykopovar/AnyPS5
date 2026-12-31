@@ -7,7 +7,11 @@
 #include "prx/libSceFreeTypeOt/include/Bitmap.hpp"
 #include "prx/libSceFreeTypeOt/include/GlyphSlot.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
+#include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+
+#include FT_BITMAP_H
 
 #include <cerrno>
 #include <cstddef>
@@ -33,6 +37,32 @@ bool GuestCopyBytesOutPreservingErrno(void* destination, const void* source, std
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, size);
     errno = savedErrno;
     return ok;
+}
+
+int OwnRegisteredBitmap(GuestLibrary* library, GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& record, const char* function) {
+    for (const auto& face : library->faces) {
+        if (&face->slot != slot) continue;
+        if (face->finalized || face->library != library || record.face != &face->rec || record.internal != face.get() ||
+            !face->host || !face->host->glyph || face->host->glyph->format != FT_GLYPH_FORMAT_BITMAP)
+            NotImplemented_nid_no_patch(function);
+        const FT_GlyphSlot host = face->host->glyph;
+        const auto& bitmap = host->bitmap;
+        if (record.bitmap.buffer != bitmap.buffer || record.bitmap.rows != bitmap.rows || record.bitmap.width != bitmap.width ||
+            record.bitmap.pitch != bitmap.pitch || record.bitmap.num_grays != bitmap.num_grays || record.bitmap.pixel_mode != bitmap.pixel_mode ||
+            record.bitmap.palette_mode != bitmap.palette_mode || record.bitmap.palette != bitmap.palette)
+            NotImplemented_nid_no_patch(function);
+        const int savedErrno = errno;
+        const GuestArena::HostWrite write(&slot->bitmap, sizeof(slot->bitmap));
+        const bool writable = write.Open() && GuestWritable_nid_no_patch(&slot->bitmap, sizeof(slot->bitmap));
+        errno = savedErrno;
+        if (!writable) NotImplemented_nid_no_patch(function);
+        const int error = FT_GlyphSlot_Own_Bitmap(host);
+        if (!error) {
+            slot->bitmap = {bitmap.rows, bitmap.width, bitmap.pitch, bitmap.buffer, bitmap.num_grays, bitmap.pixel_mode, bitmap.palette_mode, bitmap.palette};
+        }
+        return error;
+    }
+    NotImplemented_nid_no_patch(function);
 }
 
 std::int32_t CopyBitmap(GuestMemoryRec* memory, const GuestBitmap& source, GuestBitmap& target, const char* function, unsigned char*& allocatedBuffer) {
@@ -71,6 +101,10 @@ int APS5_VABI sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(GuestGlyphSlotRec* sl
     GuestGlyphSlotRec guestSlot{};
     if (!GuestCopyBytesInPreservingErrno(&guestSlot, slot, sizeof(guestSlot))) NotImplemented_nid_no_patch(function);
     if (guestSlot.format != GlyphFormatBitmap) return 0;
+    auto* owner = static_cast<GuestLibrary*>(guestSlot.library);
+    const bool registered = FreeTypeIsRegisteredLibrary_nid_no_patch(owner);
+    if (registered != FreeTypeIsRegisteredBitmap_nid_no_patch(&slot->bitmap)) NotImplemented_nid_no_patch(function);
+    if (registered) return OwnRegisteredBitmap(owner, slot, guestSlot, function);
     auto* internal = static_cast<GuestSlotInternalRec*>(guestSlot.internal);
     if (!internal) NotImplemented_nid_no_patch(function);
     GuestSlotInternalRec guestInternal{};

@@ -127,6 +127,7 @@ struct HtileFillNote {
     std::size_t copyBytes = 0u;
     std::uint64_t copiesBefore = 0u;
     std::uint64_t spanId = 0u;
+    std::uint64_t surfaceNote = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);
@@ -216,6 +217,7 @@ void NoteMemoryValueFill(const MemoryValueFill& fill);
 bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resource, const Texture* texture);
 void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32_t pattern);
 std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, std::uint32_t pattern);
+bool NativeStencilPlaneOver(std::uint64_t address, std::size_t bytes);
 void NoteDepthRenderControl(const DepthRenderControl& draw);
 bool DepthRenderControlDrains(const DepthRenderControl& draw);
 VkImageAspectFlags HtileFillClears(std::uint32_t pattern, bool stencilInHtile);

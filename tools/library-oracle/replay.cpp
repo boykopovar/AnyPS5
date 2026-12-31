@@ -26,6 +26,7 @@
 
 namespace {
 
+using ErrorLocation = int*(APS5_VABI*)();
 using Function = std::uint64_t(APS5_VABI*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 
 constexpr std::size_t MaximumArguments = 16;
@@ -200,6 +201,16 @@ void* Resolve(const std::string& library, const std::string& function) {
     return nullptr;
 }
 
+bool ExpectedError(const std::vector<std::string>& columns, std::string& expected) {
+    for (std::size_t c = 8; c < columns.size(); ++c) {
+        if (columns[c].rfind("errno=", 0) != 0) continue;
+        const std::string value = columns[c].substr(6);
+        if (!expected.empty() || value.empty() || value.size() > 9 || value.find_first_not_of("0123456789") != std::string::npos) return false;
+        expected = value;
+    }
+    return true;
+}
+
 std::uint64_t Address(const Argument& argument) {
     return reinterpret_cast<std::uint64_t>(argument.kind == "dcb" ? argument.descriptor.data() : argument.buffer.data());
 }
@@ -355,28 +366,46 @@ int main(int argc, char** argv) {
             auto arguments = std::make_unique<Arguments>();
             std::uint64_t values[MaximumArguments] {};
             const auto tokens = spec == "-" ? std::vector<std::string>{} : Split(spec, ',');
-            if (tokens.size() > MaximumArguments || !Build(tokens, ran, *arguments, values)) {
+            const bool setup = HasFlag(expect, "setup");
+            std::string expectedError;
+            bool readable = false;
+            try {
+                readable = tokens.size() <= MaximumArguments && Build(tokens, ran, *arguments, values) && ExpectedError(columns, expectedError) && (!setup || expectedError.empty());
+            } catch (const std::exception&) {
+                readable = false;
+            }
+            if (!readable) {
                 std::printf("BADSPEC\t%s\t%s\n", id.c_str(), spec.c_str());
+                ++skipped;
+                continue;
+            }
+            const auto errorLocation = expectedError.empty() ? nullptr : reinterpret_cast<ErrorLocation>(Resolve("-", "__error"));
+            if (!expectedError.empty() && !errorLocation) {
+                std::printf("MISSING\t%s\t__error\n", id.c_str());
                 ++skipped;
                 continue;
             }
             std::fprintf(stderr, "RUN\t%s\n", id.c_str());
             std::fflush(stderr);
             std::uint64_t result = 0;
+            int callError = 0;
             std::string thrown;
             try {
+                if (errorLocation) *errorLocation() = 0;
                 result = reinterpret_cast<Function>(target)(values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8], values[9], values[10], values[11], values[12], values[13], values[14], values[15]);
+                if (errorLocation) callError = *errorLocation();
             } catch (const std::exception& error) {
                 thrown = error.what();
                 if (thrown.empty()) thrown = "std::exception";
             } catch (...) {
                 thrown = "unknown exception";
             }
-            ++compared;
+            if (setup) ++skipped;
+            else ++compared;
             std::ostringstream difference;
             if (!thrown.empty()) {
                 difference << " threw '" << thrown << "'";
-            } else {
+            } else if (!setup) {
                 int returnOffset = -1;
                 for (const auto& flag : Split(expect, ','))
                     if (flag.rfind("retoff:", 0) == 0) returnOffset = std::stoi(flag.substr(7));
@@ -389,6 +418,7 @@ int main(int argc, char** argv) {
                     const std::uint64_t console = std::stoull(columns[6], nullptr, 16) & mask;
                     if ((result & mask) != console) difference << " ret console=0x" << std::hex << console << " anyps5=0x" << (result & mask) << std::dec;
                 }
+                if (errorLocation && callError != std::stoi(expectedError)) difference << " errno console=" << std::stoi(expectedError) << " anyps5=" << callError;
                 if (!HasFlag(expect, "ret") && !HasFlag(expect, "redact")) {
                     for (std::size_t c = 8; c < columns.size(); ++c) {
                         const auto& field = columns[c];

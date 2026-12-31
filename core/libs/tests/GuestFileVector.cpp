@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,9 +41,13 @@ static int MakePipe(int* ends) { return ::pipe(ends); }
 static int ClosePipe(int end) { return ::close(end); }
 #endif
 
+static std::filesystem::path removedOnFailure;
+
 static void Check(bool value, int line) {
     if (!value) {
         std::fprintf(stderr, "File vector check failed at line %d\n", line);
+        std::error_code error;
+        if (!removedOnFailure.empty()) std::filesystem::remove_all(removedOnFailure, error);
         std::abort();
     }
 }
@@ -323,6 +328,8 @@ static void LargeTransfers(const std::filesystem::path& root, LargePart part) {
 #ifdef _WIN32
     DWORD returned = 0;
     Require(::DeviceIoControl(reinterpret_cast<HANDLE>(::_get_osfhandle(file)), FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr));
+    const HANDLE removal = ::CreateFileA(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    Require(removal != INVALID_HANDLE_VALUE);
 #endif
     Require(sceKernelFtruncate(file, Length) == 0);
     Require(sceKernelPwrite(file, "abcdefghijklmnop", 16, Gib - 8) == 16);
@@ -330,6 +337,8 @@ static void LargeTransfers(const std::filesystem::path& root, LargePart part) {
     part(region, file, path);
 
 #ifdef _WIN32
+    Require(std::filesystem::remove(path));
+    Require(::CloseHandle(removal));
     for (std::size_t offset = 0; offset < Wide; offset += Slot) Require(::UnmapViewOfFile(region + offset));
     Require(::VirtualFree(region + Wide, 0, MEM_RELEASE) && ::CloseHandle(memory));
 #else
@@ -338,10 +347,17 @@ static void LargeTransfers(const std::filesystem::path& root, LargePart part) {
 }
 
 int main(int argc, char** argv) {
+    const bool large = argc == 3 && std::strcmp(argv[1], "--large") == 0;
+    const char* const largeDirectory = std::getenv("ANYPS5_TEST_LARGE_FILE_DIRECTORY");
+    if (large && largeDirectory != nullptr && *largeDirectory != '\0') {
+        std::fprintf(stderr, "File vector large file directory: %s\n", largeDirectory);
+        std::filesystem::current_path(largeDirectory);
+    }
     const auto root = std::filesystem::path("anyps5-file-vector-test-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
-    if (argc == 3 && std::strcmp(argv[1], "--large") == 0) {
+    if (large) {
+        removedOnFailure = root;
         const auto part = std::find_if(LargeParts.begin(), LargeParts.end(), [&](const auto& entry) { return std::strcmp(entry.first, argv[2]) == 0; });
         Require(part != LargeParts.end());
         LargeTransfers(root, part->second);
