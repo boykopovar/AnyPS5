@@ -80,6 +80,7 @@ _SAFE_BOOL_BEFORE = re.compile(r"(?:!|&&|\|\||\bif\s*\(\s*!?\s*|\bwhile\s*\(\s*!
 _SAFE_BOOL_AFTER = re.compile(r"^\s*(?:\)|&&|\|\||;)")
 _CAST_ONLY = re.compile(r"^(?:\(\s*[\w\s:*<>]+\)(?=\s*\S)|(?:reinterpret|static|const)_cast\s*" + CAST_TYPE + r")\s*")
 _MACRO_NAME = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.MULTILINE)
+_MEMBER_TEMPLATE = re.compile(r"(?:\.|->|::)\s*template\s*$")
 _PARAM_NAME = re.compile(r"(\w+)\s*(?:=[^,]*)?$")
 _UNSAFE_OFFSET = re.compile(r"[\[\]*?:,=;{}]|\+\+|--|->")
 _WORD_BOUNDARY_CACHE = {}
@@ -822,7 +823,9 @@ def _address_only_accesses(body, names, parameter_names=(), macros=()):
         if called in macros or _has_local_binding(body, parameter_names, called):
             continue
         before = text_before(body, match.start())
-        if before.endswith((".", "->", "std::")):
+        if before.endswith((".", "->", "std::")) or _MEMBER_TEMPLATE.search(before):
+            continue
+        if match.group(2):
             continue
         open_paren = match.end(2)
         inside = body[open_paren + 1:closing(body, open_paren)]

@@ -594,6 +594,20 @@ class SafeCopyWrapperTests(unittest.TestCase):
                 return [(entry["function"], entry["parameter"], entry["kinds"])
                         for entry in guest_pointer_audit.audit([root / "core" / "libs" / "prx" / "libSceExample"], follow_helpers=follow_helpers)]
 
+    def test_a_template_qualified_address_only_name_keeps_the_exemption_off(self):
+        source = (
+            "int APS5_VABI sceExampleMemberTemplate(Info* info) { Checker checker{}; return checker.template FreeTypeIsRegisteredBitmap_nid_no_patch<int>(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMemberTemplatePlain(Info* info) { Checker checker{}; return checker.template FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMemberTemplateArrow(Info* info) { Checker* checker = nullptr; return checker->template FreeTypeIsRegisteredBitmap_nid_no_patch<int>(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleTemplateCall(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch<int>(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleMemberTemplate", "info", ["member"]),
+            ("sceExampleMemberTemplatePlain", "info", ["member"]),
+            ("sceExampleMemberTemplateArrow", "info", ["member"]),
+            ("sceExampleTemplateCall", "info", ["member"]),
+        ])
+
     def test_an_object_like_macro_named_like_an_address_only_callee_is_not_exempt(self):
         files = {
             "libSceExample/Export.cpp": (
