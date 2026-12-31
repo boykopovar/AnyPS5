@@ -103,7 +103,7 @@ int APS5_VABI sceFreeTypeOtGlyphSlotOwnBitmap_nid_no_patch(GuestGlyphSlotRec* sl
     if (guestSlot.format != GlyphFormatBitmap) return 0;
     auto* owner = static_cast<GuestLibrary*>(guestSlot.library);
     const bool registered = FreeTypeIsRegisteredLibrary_nid_no_patch(owner);
-    if (registered != FreeTypeIsRegisteredBitmap_nid_no_patch(&slot->bitmap)) NotImplemented_nid_no_patch(function);
+    if (registered != FreeTypeIsRegisteredBitmap_nid_no_patch(&guestSlot.bitmap)) NotImplemented_nid_no_patch(function);
     if (registered) return OwnRegisteredBitmap(owner, slot, guestSlot, function);
     auto* internal = static_cast<GuestSlotInternalRec*>(guestSlot.internal);
     if (!internal) NotImplemented_nid_no_patch(function);
