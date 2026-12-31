@@ -230,7 +230,7 @@ int main() {
     Require(scePadSetAudioOutPath(handle, 1) == PAD_OK);
     PadSetPortConnected_nid_postfix(0, true);
     Require(scePadClose_nid_postfix(handle) == PAD_OK);
-    Require(scePadSetAudioOutPath(handle, 2) == PAD_OK);
+    Require(scePadSetAudioOutPath(handle, 2) == PAD_ERROR_INVALID_HANDLE);
 
     const int special = scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
     Require(special > 0);
@@ -240,7 +240,7 @@ int main() {
     Require(scePadSetVolumeGain(special, &gain) == PAD_OK);
     Require(scePadSetVolumeGain(special, nullptr) == PAD_ERROR_INVALID_ARG);
     out = FetchAt(0, seen, __LINE__);
-    Require(out.audioOutPath == 2);
+    Require(out.audioOutPath == 1);
     Require(scePadClose_nid_postfix(special) == PAD_OK);
 
     TestPadHapticBuffer();

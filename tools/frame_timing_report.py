@@ -9,8 +9,8 @@ import os
 import re
 import sys
 
-METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)')
-FLIP = re.compile(r' flip_complete_at_ms=([0-9.]+)')
+METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)(?=\s|$)')
+FLIP = re.compile(r' flip_complete_at_ms=(\S*)')
 FLIP_INTERVAL = re.compile(r' flip_interval_ms=(\S*)')
 FRAME_FIELDS = re.compile(r' (frame|output)=([0-9]+)(?=\s|$)')
 
@@ -49,7 +49,7 @@ def record_outlier(heap, limit, line_number, line, offset, metrics):
         heapq.heappush(heap, entry)
 
 
-def summarize(lines, start=0.0, end=None, *, outlier_limit=None):
+def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=None):
     start = Decimal(str(start))
     if end is not None:
         end = Decimal(str(end))
@@ -66,12 +66,18 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None):
         flip = FLIP.search(line)
         if flip is None:
             continue
+        if not re.fullmatch(r'[0-9]+(?:\.[0-9]*)?|\.[0-9]+', flip.group(1)):
+            raise ValueError(f'line {line_number}: invalid flip_complete_at_ms')
         at = Decimal(flip.group(1))
         if first is None:
             first = at
         offset = (at - first) / 1000
         if offset < start or (end is not None and offset > end):
             continue
+        if output_handle is not None:
+            fields = dict(FRAME_FIELDS.findall(line))
+            if 'output' not in fields or int(fields['output']) != output_handle:
+                continue
         frames += 1
         metrics = METRIC.findall(line)
         if len(metrics) != line.count('=('):
@@ -79,7 +85,9 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None):
         if outlier_limit:
             record_outlier(outliers, outlier_limit, line_number, line, offset, metrics)
         for name, count, total, maximum, size in metrics:
-            stage = stages.setdefault(name, {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0})
+            stage = stages.get(name)
+            if stage is None:
+                stage = stages[name] = {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0}
             stage['count'] += int(count)
             stage['total_ms'] += float(total)
             stage['max_ms'] = max(stage['max_ms'], float(maximum))
@@ -96,6 +104,8 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None):
         })
     rows.sort(key=lambda row: (-row['ms_per_frame'], row['stage']))
     report = {'frames': frames, 'stages': rows}
+    if output_handle is not None:
+        report['output'] = output_handle
     if outlier_limit is not None:
         report['outliers'] = [entry[2] for entry in sorted(outliers, reverse=True)]
     return report
@@ -128,11 +138,15 @@ def main(argv=None):
     parser.add_argument('log')
     parser.add_argument('--from', dest='start', type=window_bound, default='0', help='window start, seconds after the first logged flip')
     parser.add_argument('--to', dest='end', type=window_bound, default=None, help='window end, seconds after the first logged flip')
+    parser.add_argument('--output-handle', type=int, metavar='HANDLE',
+                        help='only include flips with this decimal output handle, keeping the original time origin')
     parser.add_argument('--top', type=int, default=30)
     parser.add_argument('--match', default=None, help='keep stages whose name contains this text')
     parser.add_argument('--outliers', type=int, metavar='N', help='also show the N longest logged flip intervals')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(normalized)
+    if args.output_handle is not None and not 0 <= args.output_handle <= 0xffffffff:
+        parser.error("--output-handle must be between 0 and 4294967295")
     if args.top < 0:
         parser.error("--top must be non-negative")
     if args.outliers is not None and args.outliers < 1:
@@ -140,8 +154,9 @@ def main(argv=None):
     if args.end is not None and args.end < args.start:
         parser.error("--to must be greater than or equal to --from")
     try:
-        with open(args.log, encoding='utf-8', errors='replace') as handle:
-            report = summarize(handle, args.start, args.end, outlier_limit=args.outliers)
+        with open(args.log, encoding='utf-8-sig', errors='replace') as handle:
+            report = summarize(handle, args.start, args.end, outlier_limit=args.outliers,
+                               output_handle=args.output_handle)
     except OSError as error:
         parser.error(f"{args.log}: {error.strerror or error}")
     except (ValueError, InvalidOperation) as error:
@@ -157,7 +172,8 @@ def main(argv=None):
             json.dump(report, sys.stdout, indent=2)
             sys.stdout.write('\n')
         else:
-            print(f"{report['frames']} frames")
+            selection = '' if args.output_handle is None else f' on output {args.output_handle}'
+            print(f"{report['frames']} frames{selection}")
             for row in report['stages']:
                 print(f"{row['ms_per_frame']:9.3f} ms/frame {row['calls_per_frame']:9.1f} calls/frame {row['us_per_call']:9.2f} us/call  {row['stage']}")
             if args.outliers is not None:

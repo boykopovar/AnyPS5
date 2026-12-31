@@ -575,6 +575,117 @@ static void TestAudio3dChainEncoders() {
     Require(sceAcmChain_Audio3dPO2_RenderDelay(&nullBufBatch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer && nullBufBatch.offset == 0 && nullBufBatch.buffer_size == sizeof(commands));
 }
 
+struct PausedContextCreate {
+    std::uintptr_t target;
+    bool protectReadOnly;
+    bool hit = false;
+    std::promise<void> entered;
+    std::future<void> resume;
+};
+
+static PausedContextCreate* pausedCreate;
+
+static void PauseContextCreateWrite(std::uintptr_t address, std::size_t) {
+    auto* const state = pausedCreate;
+    if (!state || state->hit || address != state->target) return;
+    state->hit = true;
+    state->entered.set_value();
+    state->resume.wait();
+    if (state->protectReadOnly) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const auto pageMask = ~(static_cast<std::uintptr_t>(info.dwPageSize) - 1);
+        auto* const page = reinterpret_cast<void*>(address & pageMask);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(page, info.dwPageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        auto* const page = reinterpret_cast<void*>(address & ~(pageSize - 1));
+        Require(mprotect(page, pageSize, PROT_READ) == 0);
+#endif
+    }
+}
+
+static void TestContextCreatePublicationAndBounds() {
+    using namespace std::chrono_literals;
+    constexpr std::uint32_t noBatch = 0xFFFFFFFFu;
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const pages = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long nativePage = sysconf(_SC_PAGESIZE);
+    Require(nativePage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(nativePage);
+    auto* const pages = static_cast<std::byte*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* const straddling = pages + pageSize - sizeof(AcmContextId) / 2;
+    straddling[0] = std::byte{0xAB};
+    straddling[1] = std::byte{0xCD};
+    errno = 71;
+    Require(sceAcmContextCreate(reinterpret_cast<AcmContextId*>(straddling)) == BadPointer);
+    Require(errno == 71);
+    Require(straddling[0] == std::byte{0xAB} && straddling[1] == std::byte{0xCD});
+
+    AcmContextId probe = 0;
+    Require(sceAcmContextCreate(&probe) == 0 && probe != 0);
+    Require(sceAcmContextDestroy(probe) == 0);
+
+    auto* const created = reinterpret_cast<AcmContextId*>(pages);
+    const auto runPaused = [&](AcmContextId expectedId, bool protectReadOnly, AcmContextId sentinel) {
+        *created = sentinel;
+        std::promise<void> resume;
+        PausedContextCreate pause{reinterpret_cast<std::uintptr_t>(created), protectReadOnly, false, {}, resume.get_future()};
+        auto entered = pause.entered.get_future();
+        pausedCreate = &pause;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PauseContextCreateWrite);
+        int createErrno = 0;
+        auto creator = std::async(std::launch::async, [&] {
+            errno = 73;
+            const int rc = sceAcmContextCreate(created);
+            createErrno = errno;
+            return rc;
+        });
+        const auto reached = entered.wait_for(5s);
+        const int waitWhilePaused = sceAcmBatchWait(expectedId, noBatch, 0);
+        resume.set_value();
+        const int createResult = creator.get();
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        pausedCreate = nullptr;
+        Require(reached == std::future_status::ready);
+        Require(waitWhilePaused == 0);
+        Require(createErrno == 73);
+        return createResult;
+    };
+
+    AcmContextId expectedId = probe + 1;
+    if (expectedId == 0) expectedId = 1;
+    Require(runPaused(expectedId, false, 0xDEADBEEFu) == 0);
+    Require(*created == expectedId);
+    Require(sceAcmBatchWait(expectedId, noBatch, 0) == 0);
+    Require(sceAcmContextDestroy(expectedId) == 0);
+
+    expectedId = expectedId + 1;
+    if (expectedId == 0) expectedId = 1;
+    Require(runPaused(expectedId, true, 0xCAFEBABEu) == BadPointer);
+    Require(*created == 0xCAFEBABEu);
+    Require(sceAcmBatchWait(expectedId, noBatch, 0) == BadContext);
+    Require(sceAcmContextDestroy(expectedId) == BadContext);
+
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * pageSize);
+#endif
+}
+
 int main() {
     TestForwardTransformExecution();
     TestHalfOutputRounding();
@@ -583,6 +694,7 @@ int main() {
     TestInverseTransformExecution(true, true);
     TestIndependentContexts(false);
     TestIndependentContexts(true);
+    TestContextCreatePublicationAndBounds();
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
     auto* badBatch = reinterpret_cast<AcmBatchId*>(static_cast<std::uintptr_t>(0x10));
     auto* badError = reinterpret_cast<AcmBatchError*>(static_cast<std::uintptr_t>(0x10));
@@ -621,10 +733,11 @@ int main() {
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, nullptr) == BadPointer);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, badError, &batch1) == BadPointer);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, &validError, &batch1) == BadPointer);
-    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, badBatch) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffer", [&] { sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, badBatch); }));
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &batch1) == 0 && batch1 != 0);
     errno = 0;
-    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffer", [&] { sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, reinterpret_cast<std::uint32_t*>(0x10)); }));
+    Require(Faults("sceAcmBatchStartBuffer", [&] { sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, badBatch); }));
     Require(errno == 0);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, reinterpret_cast<AcmBatchError*>(0x10), &batch1) == BadPointer);
     Require(errno == 0);
@@ -646,10 +759,11 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, nullptr) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, badError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, &validError, &batch2) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffers", [&] { sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch); }));
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 == 1);
     errno = 0;
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
+    Require(Faults("sceAcmBatchStartBuffers", [&] { sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)); }));
+    Require(Faults("sceAcmBatchStartBuffers", [&] { sceAcmBatchStartBuffers(context2, 2, noInfos, nullptr, badBatch); }));
     Require(errno == 0);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
@@ -1321,28 +1435,34 @@ int main() {
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
 #ifdef _WIN32
-    auto* const reverbHeaderGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 3 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    Require(reverbHeaderGuardMem != nullptr);
+    auto* const reverbJobGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 3 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(reverbJobGuardMem != nullptr);
 #else
-    auto* const reverbHeaderGuardMem = static_cast<std::byte*>(mmap(nullptr, 3 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    Require(reverbHeaderGuardMem != MAP_FAILED);
+    auto* const reverbJobGuardMem = static_cast<std::byte*>(mmap(nullptr, 3 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(reverbJobGuardMem != MAP_FAILED);
 #endif
-    std::memset(reverbHeaderGuardMem, 0xCC, 3 * acmPageSize);
+    std::memset(reverbJobGuardMem, 0xCC, 3 * acmPageSize);
 #ifdef _WIN32
-    DWORD headerOldProtect = 0;
-    Require(VirtualProtect(reverbHeaderGuardMem + acmPageSize, acmPageSize, PAGE_READONLY, &headerOldProtect) != 0);
+    DWORD jobOldProtect = 0;
+    Require(VirtualProtect(reverbJobGuardMem + acmPageSize, acmPageSize, PAGE_READONLY, &jobOldProtect) != 0);
 #else
-    Require(mprotect(reverbHeaderGuardMem + acmPageSize, acmPageSize, PROT_READ) == 0);
+    Require(mprotect(reverbJobGuardMem + acmPageSize, acmPageSize, PROT_READ) == 0);
 #endif
-    AcmBatchInfo reverbHeaderGuardBatch{reverbHeaderGuardMem + 2 * acmPageSize - 8, 0, acmPageSize + 8};
-    AcmReverbInput headerGuardInput = probeReverbInput;
-    headerGuardInput.currentBlock = 0;
-    headerGuardInput.availableBlocks = 0;
+    AcmBatchInfo reverbJobGuardBatch{reverbJobGuardMem + acmPageSize - 80, 0, acmPageSize + 80 + 0x280};
+    AcmReverbInput jobGuardInput = probeReverbInput;
+    jobGuardInput.currentBlock = 0;
+    jobGuardInput.availableBlocks = 0;
     errno = 71;
-    Require(Faults("sceAcm_ConvReverb_SharedInput", [&] { sceAcm_ConvReverb_SharedInput(&reverbHeaderGuardBatch, 1, &headerGuardInput, 1, roFilters, nullptr, roOutputs); }));
-    Require(errno == 71 && reverbHeaderGuardBatch.offset == 0 && reverbHeaderGuardBatch.buffer_size == acmPageSize + 8);
-    Require(headerGuardInput.currentBlock == 3 && headerGuardInput.availableBlocks == 1);
-    for (std::size_t index = acmPageSize; index < 3 * acmPageSize; ++index) Require(reverbHeaderGuardMem[index] == std::byte{0xCC});
+    Require(Faults("sceAcm_ConvReverb_SharedInput", [&] { sceAcm_ConvReverb_SharedInput(&reverbJobGuardBatch, 1, &jobGuardInput, 1, roFilters, nullptr, roOutputs); }));
+    Require(errno == 71 && reverbJobGuardBatch.offset == 0 && reverbJobGuardBatch.buffer_size == acmPageSize + 80 + 0x280);
+    Require(jobGuardInput.currentBlock == 3 && jobGuardInput.availableBlocks == 1);
+    Require(reverbJobGuardMem[acmPageSize - 80] != std::byte{0xCC});
+    for (std::size_t index = 0; index < acmPageSize - 80; ++index) Require(reverbJobGuardMem[index] == std::byte{0xCC});
+    for (std::size_t index = acmPageSize - 8; index < 2 * acmPageSize; ++index) Require(reverbJobGuardMem[index] == std::byte{0xCC});
+    std::uint64_t descriptorFirst = 0;
+    std::memcpy(&descriptorFirst, reverbJobGuardMem + 2 * acmPageSize, sizeof(descriptorFirst));
+    Require(descriptorFirst == reinterpret_cast<std::uintptr_t>(memory + 0xE000));
+    for (std::size_t index = 2 * acmPageSize + 0x280; index < 3 * acmPageSize; ++index) Require(reverbJobGuardMem[index] == std::byte{0xCC});
 #ifdef _WIN32
     auto* const reverbGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(reverbGuardMem != nullptr);
@@ -1374,13 +1494,13 @@ int main() {
     VirtualFree(reverbGuardMem, 0, MEM_RELEASE);
     VirtualFree(entryArrayMem, 0, MEM_RELEASE);
     VirtualFree(commitGuardMem, 0, MEM_RELEASE);
-    VirtualFree(reverbHeaderGuardMem, 0, MEM_RELEASE);
+    VirtualFree(reverbJobGuardMem, 0, MEM_RELEASE);
 #else
     munmap(fftReadOnlyMem, acmPageSize);
     munmap(reverbGuardMem, 2 * acmPageSize);
     munmap(entryArrayMem, 2 * acmPageSize);
     munmap(commitGuardMem, acmPageSize);
-    munmap(reverbHeaderGuardMem, 3 * acmPageSize);
+    munmap(reverbJobGuardMem, 3 * acmPageSize);
 #endif
 
     AcmBatchInfo initInfo{};

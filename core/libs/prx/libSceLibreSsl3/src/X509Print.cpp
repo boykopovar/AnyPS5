@@ -4,7 +4,6 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,13 +14,12 @@
 
 namespace {
 
-constexpr int PositiveIntegerType = 2;
-constexpr int NegativeIntegerType = 0x102;
 constexpr int DsaKeyType = 116;
 constexpr int SignatureIndent = 9;
 constexpr std::size_t SignatureWidth = 18;
-constexpr int VersionIndent = 8;
-constexpr int SerialIndent = 12;
+constexpr std::uint64_t NoPubkeyFlag = 1ULL << 7;
+constexpr std::uint64_t HeaderVersionSerialOnly = 0x7f8;
+constexpr std::uint64_t PubkeyAndExtensionsOnly = 0x67f;
 
 struct CertificateFields {
     const LibreSsl3CertificateInfo* certInfo;
@@ -31,6 +29,22 @@ struct CertificateFields {
 
 static_assert(sizeof(CertificateFields) == 24);
 static_assert(sizeof(LibreSsl3Asn1String) == sizeof(Asn1String));
+static_assert(offsetof(LibreSsl3Asn1String, length) == offsetof(Asn1String, length));
+static_assert(offsetof(LibreSsl3Asn1String, type) == offsetof(Asn1String, type));
+static_assert(offsetof(LibreSsl3Asn1String, data) == offsetof(Asn1String, data));
+static_assert(offsetof(LibreSsl3Asn1String, flags) == offsetof(Asn1String, flags));
+static_assert(sizeof(LibreSsl3X509Algor) == sizeof(LibreSslX509Algorithm));
+static_assert(offsetof(LibreSsl3X509Algor, algorithm) == offsetof(LibreSslX509Algorithm, algorithm));
+static_assert(offsetof(LibreSsl3X509Algor, parameter) == offsetof(LibreSslX509Algorithm, parameter));
+static_assert(sizeof(LibreSsl3CertificateInfo) == sizeof(LibreSslX509CertInfo));
+static_assert(offsetof(LibreSsl3CertificateInfo, version) == offsetof(LibreSslX509CertInfo, version));
+static_assert(offsetof(LibreSsl3CertificateInfo, serialNumber) == offsetof(LibreSslX509CertInfo, serialNumber));
+static_assert(offsetof(LibreSsl3CertificateInfo, signature) == offsetof(LibreSslX509CertInfo, signature));
+static_assert(offsetof(LibreSsl3CertificateInfo, issuer) == offsetof(LibreSslX509CertInfo, issuer));
+static_assert(offsetof(LibreSsl3CertificateInfo, validity) == offsetof(LibreSslX509CertInfo, validity));
+static_assert(offsetof(LibreSsl3CertificateInfo, subject) == offsetof(LibreSslX509CertInfo, subject));
+static_assert(offsetof(LibreSsl3CertificateInfo, key) == offsetof(LibreSslX509CertInfo, key));
+static_assert(offsetof(LibreSsl3CertificateInfo, extensions) == offsetof(LibreSslX509CertInfo, extensions));
 static_assert(sizeof(LibreSsl3X509Validity) == 2 * sizeof(void*));
 static_assert(sizeof(LibreSslAsn1Object) == sizeof(Asn1Object_nid_no_patch));
 
@@ -53,23 +67,11 @@ void CopyBytesIn(void* destination, const void* source, std::size_t bytes) {
 
 template <std::size_t Size>
 int WriteLiteral(LibreSsl::Bio* bio, const char (&text)[Size]) {
-    return BIO_write_nid_postfix(bio, text, static_cast<int>(Size - 1));
+    return LibreSslBioWrite_nid_no_patch(bio, text, static_cast<int>(Size - 1));
 }
 
 int WriteText(LibreSsl::Bio* bio, const std::string& text) {
-    return BIO_write_nid_postfix(bio, text.data(), static_cast<int>(text.size()));
-}
-
-std::string Decimal(std::uint64_t value) {
-    char buffer[24];
-    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value).ptr;
-    return std::string(buffer, end);
-}
-
-std::string Hexadecimal(std::uint64_t value) {
-    char buffer[24];
-    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value, 16).ptr;
-    return std::string(buffer, end);
+    return LibreSslBioWrite_nid_no_patch(bio, text.data(), static_cast<int>(text.size()));
 }
 
 std::string ByteHexadecimal(unsigned char value) {
@@ -106,9 +108,9 @@ bool PrintFlatName(LibreSsl::Bio* bio, const std::string& text) {
     for (std::size_t position = 1;; ++position) {
         if (IsNameEntryStart(text, position) || text[position] == '\0') {
             const int length = static_cast<int>(position - cursor);
-            if (BIO_write_nid_postfix(bio, text.data() + cursor, length) != length) return false;
+            if (LibreSslBioWrite_nid_no_patch(bio, text.data() + cursor, length) != length) return false;
             cursor = position + 1;
-            if (text[position] != '\0' && BIO_write_nid_postfix(bio, ", ", 2) != 2) return false;
+            if (text[position] != '\0' && LibreSslBioWrite_nid_no_patch(bio, ", ", 2) != 2) return false;
         }
         if (text[position] == '\0') return true;
     }
@@ -126,17 +128,6 @@ bool PrintName(LibreSsl::Bio* bio, const void* guestName, const char* title) {
     if (!flat) return false;
     if (!PrintFlatName(bio, GuestString(flat.get()))) return false;
     return WriteLiteral(bio, "\n") > 0;
-}
-
-bool PrintVersion(LibreSsl::Bio* bio, const void* guestVersion) {
-    const std::int64_t version = ASN1_INTEGER_get_nid_postfix(reinterpret_cast<const Asn1String*>(guestVersion));
-    std::string text(VersionIndent, ' ');
-    text += "Version: ";
-    text += Decimal(static_cast<std::uint64_t>(version) + 1);
-    text += " (0x";
-    text += Hexadecimal(static_cast<std::uint64_t>(version));
-    text += ")\n";
-    return WriteText(bio, text) > 0;
 }
 
 bool PrintSignatureDump(LibreSsl::Bio* bio, const LibreSsl3Asn1String* guestSignature) {
@@ -181,56 +172,6 @@ bool PrintSignatureAlgorithm(LibreSsl::Bio* bio, const LibreSsl3X509Algor* guest
     return PrintSignatureDump(bio, guestSignature);
 }
 
-bool PrintSerial(LibreSsl::Bio* bio, const void* guestSerial) {
-    if (WriteLiteral(bio, "        Serial Number:") <= 0) return false;
-    if (!guestSerial) throw std::invalid_argument("X509_print: null serial number");
-    const LibreSsl3Asn1String serial = CopyIn(static_cast<const LibreSsl3Asn1String*>(guestSerial), "X509_print");
-    const bool negative = serial.type == NegativeIntegerType;
-    bool representable = false;
-    std::uint64_t magnitude = 0;
-    if ((serial.type == PositiveIntegerType || negative) && serial.length >= 0 &&
-        serial.length <= static_cast<int>(sizeof(std::int64_t))) {
-        if (serial.length == 0) {
-            representable = true;
-        } else if (serial.data) {
-            for (int index = 0; index < serial.length; ++index) {
-                unsigned char byte = 0;
-                CopyBytesIn(&byte, serial.data + index, 1);
-                magnitude = (magnitude << 8) | byte;
-            }
-            const std::uint64_t limit = negative
-                ? std::uint64_t{1} << 63
-                : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-            representable = magnitude <= limit;
-        }
-    }
-    if (representable) {
-        std::string text(" ");
-        if (negative) text += "-";
-        text += Decimal(magnitude);
-        text += " (";
-        if (negative) text += "-";
-        text += "0x";
-        text += Hexadecimal(magnitude);
-        text += ")\n";
-        return WriteText(bio, text) > 0;
-    }
-    if (serial.length < 0) throw std::invalid_argument("X509_print: negative serial number length");
-    if (serial.length > 0 && !serial.data) throw std::invalid_argument("X509_print: null serial number data");
-    std::string prefix("\n");
-    prefix.append(SerialIndent, ' ');
-    if (serial.type == NegativeIntegerType) prefix += " (Negative)";
-    if (WriteText(bio, prefix) <= 0) return false;
-    for (int index = 0; index < serial.length; ++index) {
-        unsigned char byte = 0;
-        CopyBytesIn(&byte, serial.data + index, 1);
-        std::string pair = ByteHexadecimal(byte);
-        pair += index + 1 == serial.length ? '\n' : ':';
-        if (WriteText(bio, pair) <= 0) return false;
-    }
-    return true;
-}
-
 bool PrintValidity(LibreSsl::Bio* bio, const void* guestValidity) {
     if (WriteLiteral(bio, "        Validity\n") <= 0) return false;
     if (WriteLiteral(bio, "            Not Before: ") <= 0) return false;
@@ -267,6 +208,28 @@ int APS5_VABI WriteExtensionHeading(LibreSsl::Bio* bio, const LibreSslAsn1Object
     return WriteText(bio, text);
 }
 
+int PrintWithSharedPrinter(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate,
+    std::uint64_t nameFlags, std::uint64_t certFlags) {
+    if (!bio || !certificate)
+        return LibreSslX509PrintEx_nid_no_patch(bio, nullptr, nameFlags, certFlags, &WriteExtensionHeading, true);
+    const CertificateFields fields = CopyIn(reinterpret_cast<const CertificateFields*>(certificate), "X509_print");
+    LibreSsl3CertificateInfo info{};
+    LibreSsl3X509Pubkey key{};
+    LibreSslX509 shared{};
+    if (fields.certInfo) {
+        info = CopyIn(fields.certInfo, "X509_print");
+        if (info.key && !(certFlags & NoPubkeyFlag)) {
+            key = CopyIn(info.key, "X509_print");
+            key.pkey = nullptr;
+            info.key = &key;
+        }
+        shared.certificateInfo = reinterpret_cast<LibreSslX509CertInfo*>(&info);
+    }
+    shared.signatureAlgorithm = reinterpret_cast<LibreSslX509Algorithm*>(const_cast<LibreSsl3X509Algor*>(fields.sigAlg));
+    shared.signature = reinterpret_cast<Asn1String*>(const_cast<LibreSsl3Asn1String*>(fields.signature));
+    return LibreSslX509PrintEx_nid_no_patch(bio, &shared, nameFlags, certFlags, &WriteExtensionHeading, true);
+}
+
 }
 
 extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate) {
@@ -274,20 +237,17 @@ extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreS
     const CertificateFields fields = CopyIn(reinterpret_cast<const CertificateFields*>(certificate), "X509_print");
     if (!fields.certInfo) throw std::invalid_argument("X509_print: null certificate info");
     const LibreSsl3CertificateInfo info = CopyIn(fields.certInfo, "X509_print");
-    if (WriteLiteral(bio, "Certificate:\n") <= 0) return 0;
-    if (WriteLiteral(bio, "    Data:\n") <= 0) return 0;
-    if (!PrintVersion(bio, info.version)) return 0;
-    if (!PrintSerial(bio, info.serialNumber)) return 0;
+    if (!PrintWithSharedPrinter(bio, certificate, 0, HeaderVersionSerialOnly)) return 0;
     if (!PrintSignatureAlgorithm(bio, fields.sigAlg, nullptr)) return 0;
     if (!PrintName(bio, info.issuer, "        Issuer: ")) return 0;
     if (!PrintValidity(bio, info.validity)) return 0;
     if (!PrintName(bio, info.subject, "        Subject: ")) return 0;
+    if (!PrintWithSharedPrinter(bio, certificate, 0, PubkeyAndExtensionsOnly)) return 0;
     if (!PrintSignatureAlgorithm(bio, fields.sigAlg, fields.signature)) return 0;
     return 1;
 }
 
 extern "C" int APS5_VABI X509_print_ex_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
     const LibreSsl3Certificate* certificate, std::uint64_t nameFlags, std::uint64_t certFlags) {
-    return LibreSslX509PrintEx_nid_no_patch(
-        bio, reinterpret_cast<const LibreSslX509*>(certificate), nameFlags, certFlags, &WriteExtensionHeading);
+    return PrintWithSharedPrinter(bio, certificate, nameFlags, certFlags);
 }

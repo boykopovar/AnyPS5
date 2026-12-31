@@ -1,5 +1,7 @@
 #include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
+#include "prx/libSceNpTrophy2/include/NpTrophy2Constants.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -33,14 +35,25 @@ std::string labelled(const char* format, std::uint32_t serviceLabel) {
 }
 
 std::optional<std::string> readTitleFile(const std::string& guestPath) {
-    const auto path = ResolvePath_nid_no_patch(guestPath.c_str());
-    std::error_code error;
-    const bool exists = std::filesystem::exists(path, error);
-    if (error) throw std::filesystem::filesystem_error("cannot check the file", path, error);
-    if (!exists) return std::nullopt;
-    const auto size = std::filesystem::file_size(path);
+    const auto path = ResolveArchivedPath_nid_no_patch(guestPath.c_str());
+    const bool archived = AppArchiveOnly_nid_no_patch(path);
+    AppArchiveNode node{};
+    if (archived) {
+        if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory) throw std::runtime_error("cannot open " + guestPath + " in app0.zar");
+    } else {
+        std::error_code error;
+        const bool exists = std::filesystem::exists(path, error);
+        if (error) throw std::filesystem::filesystem_error("cannot check the file", path, error);
+        if (!exists) return std::nullopt;
+    }
+    const auto size = archived ? node.Size : std::filesystem::file_size(path);
     if (size > MaxUcpSize) throw std::runtime_error("it has " + std::to_string(size) + " bytes, more than " + std::to_string(MaxUcpSize));
     std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (archived) {
+        if (size && AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.data(), size) != size)
+            throw std::runtime_error("cannot read " + guestPath + " in app0.zar");
+        return bytes;
+    }
     std::ifstream file(path, std::ios::binary);
     if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) throw std::runtime_error("cannot read " + path.string());
     return bytes;
@@ -132,6 +145,48 @@ void CopyText(char* destination, std::size_t size, std::string_view text) {
     destination[length] = '\0';
 }
 
+int CopyIcon(int context, IconKind kind, std::int32_t id, void* buffer, std::size_t* size, const char* caller) {
+    const auto owner = FindContext(context);
+    const auto* package = owner ? Package(owner->serviceLabel) : nullptr;
+    const std::string* icon = nullptr;
+    if (package != nullptr) {
+        const std::map<std::int32_t, std::string>* icons = nullptr;
+        if (kind == IconKind::Game && package->gameIcon) icon = &*package->gameIcon;
+        if (kind == IconKind::Group) icons = &package->groupIcons;
+        if (kind == IconKind::Trophy) icons = &package->trophyIcons;
+        if (kind == IconKind::Reward) icons = &package->rewardIcons;
+        if (icons != nullptr) {
+            if (const auto found = icons->find(id); found != icons->end()) icon = &found->second;
+        }
+    }
+    const auto writeSize = [size, caller](std::size_t value) {
+        if (!GuestCopyOut_nid_no_patch(size, &value, sizeof(value))) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    };
+    if (icon == nullptr) {
+        if (size != nullptr) writeSize(NP_TROPHY2_ICON_SIZE_NONE);
+        return SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND;
+    }
+    if (size == nullptr) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    if (kind == IconKind::Trophy || kind == IconKind::Reward) {
+        const auto trophy = package->trophies.find(id);
+        if (trophy != package->trophies.end() && trophy->second.hidden && !UnlockedBy(owner->userId, owner->serviceLabel)(id)) {
+            throw std::runtime_error(std::string(caller) + ": trophy " + std::to_string(id) + " is hidden and locked, and whether the console gives out its icon is not known");
+        }
+    }
+    if (buffer == nullptr) {
+        writeSize(icon->size());
+        return SCE_NP_TROPHY2_OK;
+    }
+    std::size_t capacity = 0;
+    if (!GuestCopyIn_nid_no_patch(&capacity, size, sizeof(capacity))) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    if (capacity < icon->size()) {
+        throw std::runtime_error(std::string(caller) + ": the buffer holds " + std::to_string(capacity) + " bytes and the icon " + std::to_string(icon->size()) + ", and the console's answer to that is not known");
+    }
+    if (!GuestCopyOut_nid_no_patch(buffer, icon->data(), icon->size())) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    writeSize(icon->size());
+    return SCE_NP_TROPHY2_OK;
+}
+
 UnlockedQuery UnlockedBy(std::int32_t userId, std::uint32_t serviceLabel) {
     return [userId, serviceLabel](std::int32_t trophyId) { return TitleStore().UnlockTick(userId, serviceLabel, trophyId).has_value(); };
 }
@@ -193,11 +248,12 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
                 changes.updates.push_back({rule.statId, first, rule.input});
                 continue;
             }
-            const auto current = stats.Value(userId, serviceLabel, rule.statId).value_or(definition.initial);
             std::uint64_t next = mask;
-            if (definition.aggregation == StatAggregation::Collection) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
-            else if (definition.aggregation == StatAggregation::EachLatest) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
-            stats.Set(userId, serviceLabel, rule.statId, next);
+            if (definition.aggregation == StatAggregation::Collection || definition.aggregation == StatAggregation::EachLatest) {
+                next = stats.UpdateBits(userId, serviceLabel, rule.statId, definition.initial, mask, rule.convert == StatConvert::Reverse);
+            } else {
+                stats.Set(userId, serviceLabel, rule.statId, next);
+            }
             changes.updates.push_back({rule.statId, next, rule.input});
             continue;
         }

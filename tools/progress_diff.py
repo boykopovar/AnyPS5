@@ -6,30 +6,13 @@ from pathlib import Path
 import progress
 
 
-def comparison_owners(groups):
-    direct = {name: group["shared_sources"] for name, group in groups.items() if "shared_sources" in group}
-    terminal = {}
-    for name in direct:
-        path = set()
-        owner = name
-        while owner in direct and owner not in terminal:
-            if owner in path:
-                raise ValueError(f"shared-source cycle at {owner!r}")
-            path.add(owner)
-            owner = direct[owner]
-        owner = terminal.get(owner, owner)
-        for wrapper in path:
-            terminal[wrapper] = owner
-    return {name: owner for name, owner in terminal.items() if owner in groups}
-
-
 def compare(base, head):
     result = {}
     states = ("done", "todo", "inert")
     for section in ("libraries", "shaders"):
         before = {group["name"] for group in base[section]["groups"]}
         after = {group["name"]: group for group in head[section]["groups"]}
-        owners = comparison_owners(after)
+        owners = progress.comparison_owners(after)
         groups = {}
         for name in sorted(before | after.keys()):
             presence = "added" if name not in before else "removed" if name not in after else "both"
@@ -61,9 +44,17 @@ def read_snapshot(path):
     try:
         snapshot = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
         progress.validate_snapshot(snapshot)
+        validate_shared_sources(snapshot)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{path}: {error}") from error
     return snapshot
+
+
+def validate_shared_sources(snapshot):
+    owner_resolver = getattr(progress, "comparison_owners", None) or comparison_owners
+    for section in ("libraries", "shaders"):
+        groups = {group["name"]: group for group in snapshot[section]["groups"]}
+        owner_resolver(groups)
 
 
 def main(argv=None):

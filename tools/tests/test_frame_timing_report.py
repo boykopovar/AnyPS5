@@ -38,6 +38,48 @@ OUTLIER_LOG = [
 
 
 class FrameTimingReportTest(unittest.TestCase):
+    def test_select_one_output_for_stage_counts_and_outliers(self):
+        records = [
+            frame(1000, [('Other', '(1,700,700)')], number=1, output=7, interval=300),
+            frame(1125, [('Draw', '(4,10,5)')], number=2, output=0, interval=70),
+            frame(1150, [('Other', '(2,600,300)')], number=3, output=7, interval=200),
+            frame(1200, [], number=4, output=0),
+            frame(1250, [('Other', '(2,40,20)')], number=5, interval=100),
+        ]
+        all_outputs = frame_timing_report.summarize(records)
+        self.assertEqual(all_outputs['frames'], 5)
+        self.assertNotIn('output', all_outputs)
+        result = frame_timing_report.summarize(records, 0.125, 0.25, output_handle=0, outlier_limit=2)
+        self.assertEqual(result['output'], 0)
+        self.assertEqual(result['frames'], 2)
+        self.assertEqual([stage['stage'] for stage in result['stages']], ['Draw'])
+        self.assertEqual(result['stages'][0]['ms_per_frame'], 5.0)
+        self.assertEqual(result['stages'][0]['calls_per_frame'], 2.0)
+        self.assertEqual(result['stages'][0]['us_per_call'], 2500.0)
+        self.assertEqual([(r['frame'], r['output'], r['line'], r['offset_s']) for r in result['outliers']],
+                         [(2, 0, 2, 0.125)])
+
+    def test_cli_output_handle_keeps_the_log_time_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(frame(1000, [], output=1) + frame(1500, [], output=4294967295), encoding='utf-8')
+            args = [str(path), '--from', '0.5', '--to', '0.5', '--output-handle']
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([*args, '4294967295'])
+            self.assertEqual(status, 0)
+            self.assertIn('1 frames', output.getvalue())
+            self.assertIn('output 4294967295', output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([*args, '1', '--json', '--outliers', '1'])
+            self.assertEqual(status, 1)
+            self.assertEqual(json.loads(output.getvalue()), {'output': 1, 'frames': 0, 'stages': [], 'outliers': []})
+            for invalid in ('-1', '4294967296', '1.2'):
+                with self.subTest(value=invalid), contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as caught:
+                        frame_timing_report.main([*args, invalid])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn('--output-handle', errors.getvalue())
+
     def test_sums_per_frame_in_window(self):
         report = frame_timing_report.summarize(LOG, 0.0, 1.0)
         self.assertEqual(report['frames'], 2)
@@ -55,6 +97,12 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(report['frames'], 1)
         self.assertEqual(report['stages'][0]['stage'], 'Driver.Draw.total')
         self.assertAlmostEqual(report['stages'][0]['ms_per_frame'], 100.0)
+
+    def test_invalid_completion_time_cannot_shift_the_window(self):
+        for value in ('12ms', '12.0extra', '1..2', ''):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'line 2: invalid flip_complete_at_ms'):
+                frame_timing_report.summarize(['startup\n', f'[FrameTiming] flip_complete_at_ms={value}\n'])
+
 
     def test_empty_window(self):
         self.assertEqual(frame_timing_report.summarize(LOG, 10.0, 20.0), {'frames': 0, 'stages': []})
@@ -80,6 +128,15 @@ class FrameTimingReportTest(unittest.TestCase):
         report = frame_timing_report.summarize(LOG, outlier_limit=5)
         self.assertEqual(report['frames'], 3)
         self.assertEqual(report['outliers'], [])
+
+    def test_outlier_cutoff_keeps_decimal_precision(self):
+        lines = [frame(1000, [], number=1, interval='16.0000000000000001'),
+                 frame(1016, [], number=2, interval='16.0000000000000002'),
+                 frame(1032, [], number=3, interval='16.0000000000000002')]
+        outliers = frame_timing_report.summarize(lines, outlier_limit=1)['outliers']
+        self.assertEqual([row['frame'] for row in outliers], [2])
+        self.assertEqual(outliers[0]['interval_ms'], 16.0)
+
 
     def test_outliers_reject_invalid_logged_intervals_with_line_number(self):
         for interval in ('', '1..2', '-1', 'NaN', 'sNaN', 'Infinity', '1e1000'):
@@ -127,6 +184,18 @@ class FrameTimingReportTest(unittest.TestCase):
                             os.close(writer)
                         self.assertEqual(result.returncode, expected, result.stderr)
                         self.assertEqual(result.stderr, b'')
+
+    def test_utf8_bom_keeps_first_frame_and_time_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(OUTLIER_LOG), encoding='utf-8-sig')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([str(path), '--to', '0.016', '--outliers', '1', '--json'])
+            self.assertEqual(status, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['frames'], 2)
+            self.assertEqual(report['stages'][0]['ms_per_frame'], 1.5)
+            self.assertEqual(report['outliers'][0]['offset_s'], 0.016)
 
     def test_cli_window_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -209,6 +278,11 @@ class FrameTimingReportTest(unittest.TestCase):
                 status = frame_timing_report.main([str(path), '--from', '10'])
             self.assertEqual(status, 1)
             self.assertIn('0 frames', output.getvalue())
+
+    def test_rejects_trailing_junk_in_metric(self):
+        broken = frame(1016, [('Driver.Packet.dispatch', '(4,1.000,0.500),4096')])
+        with self.assertRaisesRegex(ValueError, 'line 3: malformed frame timing metric'):
+            frame_timing_report.summarize([*LOG[:2], broken])
 
     def test_cli_rejects_malformed_terminated_metric(self):
         broken = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)'),

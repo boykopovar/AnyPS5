@@ -1,6 +1,7 @@
-/* Derived from LibreSSL 4.0.0 libtls tls.c and tls_server.c at
+/* Derived from LibreSSL 4.0.0 libtls tls.c, tls_server.c and tls_config.c at
  * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls.c
- * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls_server.c */
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls_server.c
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls_config.c */
 /* Altered: context roles, server configuration validation and accepted contexts are mapped to the mbedTLS transport. */
 /* $OpenBSD: tls_server.c,v 1.51 2024/03/26 08:54:48 joshua Exp $ */
 /*
@@ -19,13 +20,14 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
+#include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 #include <new>
-#include <stdexcept>
 #include <string>
 
 namespace {
@@ -43,12 +45,14 @@ struct ConfigStorage {
     int verifyClient = 0;
     int verifyName = 1;
     const char* error = nullptr;
+    std::string errorText;
 };
 
 struct ContextStorage {
     ConfigStorage* config;
     TlsRole role;
     std::string error;
+    bool serverReady = false;
 };
 
 ConfigStorage* Storage(TlsConfig* config) {
@@ -89,13 +93,34 @@ void ClearMemory(std::uint8_t*& bytes, std::size_t& length) {
     length = 0;
 }
 
+bool CopyGuestString(const char* source, std::string& out) {
+    out.clear();
+    if (!source) return false;
+    constexpr std::size_t PageSize = 4096;
+    char chunk[PageSize];
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    while (true) {
+        const std::size_t step = PageSize - address % PageSize;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), step)) return false;
+        if (const void* end = std::memchr(chunk, 0, step)) {
+            out.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+            return true;
+        }
+        out.append(chunk, step);
+        address += step;
+    }
+}
+
 int SetMemory(std::uint8_t*& destination, std::size_t& destinationLength,
               const std::uint8_t* source, std::size_t length) {
     ClearMemory(destination, destinationLength);
     if (!source || !length) return 0;
     auto* copy = static_cast<std::uint8_t*>(std::malloc(length));
     if (!copy) return -1;
-    std::memcpy(copy, source, length);
+    if (!GuestCopyIn_nid_no_patch(copy, source, length)) {
+        std::free(copy);
+        GuestFault_nid_no_patch(__func__);
+    }
     destination = copy;
     destinationLength = length;
     return 0;
@@ -124,10 +149,14 @@ const char* ResolveCiphers(const char* ciphers) {
     return ciphers;
 }
 
-bool IsPresetCiphers(const char* ciphers) {
-    for (const char* preset : {CiphersDefault, CiphersCompat, CiphersLegacy, CiphersAll})
-        if (std::strcmp(ciphers, preset) == 0) return true;
-    return false;
+bool MatchesAnyCipher(const char* rules) {
+    LibreSslCtxInternal internal{};
+    LibreSslCtx context{};
+    context.internal = &internal;
+    const int matched = SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&context, rules);
+    sk_free_nid_postfix(static_cast<LibreSslStack*>(context.cipherList));
+    sk_free_nid_postfix(static_cast<LibreSslStack*>(internal.cipherListById));
+    return matched == 1;
 }
 
 void Retain(ConfigStorage* config) {
@@ -162,7 +191,10 @@ int SetKey(TlsConfig* config, const std::uint8_t* key, std::size_t length) {
         state.error = "out of memory";
         return -1;
     }
-    std::memcpy(copy, key, length);
+    if (!GuestCopyIn_nid_no_patch(copy, key, length)) {
+        std::free(copy);
+        GuestFault_nid_no_patch(__func__);
+    }
     state.key = copy;
     state.keyLength = length;
     return 0;
@@ -219,6 +251,7 @@ int APS5_VABI tls_configure_nid_postfix(TlsContext* context, TlsConfig* config) 
     Release(state->config);
     state->config = replacement;
     if (state->role == TlsRole::Server) {
+        state->serverReady = false;
         TlsTransportConfig settings{};
         settings.cert = replacement->cert;
         settings.certLength = replacement->certLength;
@@ -230,6 +263,7 @@ int APS5_VABI tls_configure_nid_postfix(TlsContext* context, TlsConfig* config) 
             state->error = message;
             return -1;
         }
+        state->serverReady = true;
     }
     return 0;
 }
@@ -265,16 +299,24 @@ int APS5_VABI tls_config_set_protocols_nid_postfix(TlsConfig* config, std::uint3
 
 int APS5_VABI tls_config_set_ciphers_nid_postfix(TlsConfig* config, const char* ciphers) {
     if (!config) return -1;
-    const char* resolved = ResolveCiphers(ciphers);
-    if (!IsPresetCiphers(resolved))
-        throw std::runtime_error("tls_config_set_ciphers: validating a cipher string other than the libtls presets is not implemented");
     auto& state = *Storage(config);
-    std::free(state.ciphers);
-    state.ciphers = nullptr;
+    std::string cipherCopy;
+    const char* input = nullptr;
+    if (ciphers) {
+        if (!CopyGuestString(ciphers, cipherCopy)) GuestFault_nid_no_patch(__func__);
+        input = cipherCopy.c_str();
+    }
+    const char* resolved = ResolveCiphers(input);
+    if (!MatchesAnyCipher(resolved)) {
+        state.errorText = std::string("no ciphers for '") + resolved + "'";
+        state.error = state.errorText.c_str();
+        return -1;
+    }
     const std::size_t size = std::strlen(resolved) + 1;
     auto* copy = static_cast<char*>(std::malloc(size));
     if (!copy) return -1;
     std::memcpy(copy, resolved, size);
+    std::free(state.ciphers);
     state.ciphers = copy;
     return 0;
 }
@@ -301,6 +343,7 @@ bool TlsTransportGetConfig_nid_no_patch(TlsContext* context, TlsTransportConfig*
     config->role = state->role;
     config->verifyClient = state->config->verifyClient != 0;
     config->verifyName = state->config->verifyName != 0;
+    config->serverReady = state->serverReady;
     return true;
 }
 

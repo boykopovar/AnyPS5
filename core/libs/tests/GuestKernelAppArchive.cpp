@@ -118,6 +118,8 @@ void Archive(const std::filesystem::path& root) {
         const auto suffix = std::string(1, static_cast<char>('a' + index / 10)) + static_cast<char>('0' + index % 10);
         files.emplace("sce_sys/Concurrent/" + suffix, std::vector<char>{static_cast<char>(index)});
     }
+    const std::string params = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"kernel":{"flexibleMemorySize":16777216}})";
+    files.emplace("sce_sys/param.json", std::vector<char>(params.begin(), params.end()));
     AppArchiveFixture::WriteArchive(root / "app0.zar", files, {"EmptyArchive"});
     std::ofstream eboot(root / "app0" / "eboot.bin", std::ios::binary);
     eboot << "disk";
@@ -466,7 +468,7 @@ void Status() {
     Check(sceKernelStat("/app0/Data/Small.txt", badStatus) == SCE_KERNEL_ERROR_EFAULT);
     FileStat status{};
     Check(sceKernelStat("/app0/Data/Small.txt", &status) == 0);
-    Check((status.st_mode & TypeMask) == RegularType && (status.st_mode & 0222) == 0 && status.st_size == 3 && status.st_blocks == 1);
+    Check((status.st_mode & TypeMask) == RegularType && (status.st_mode & 0222) == 0 && status.st_size == 3 && status.st_blocks == 1 && status.st_blksize == 0x10000);
     Check(sceKernelStat("/app0/data", &status) == 0 && (status.st_mode & TypeMask) == DirectoryType && status.st_blksize == 0x10000);
     Check(sceKernelStat("/app0/Data/", &status) == 0);
     Check(sceKernelStat("/app0/Data/Small.txt/", &status) == SCE_KERNEL_ERROR_ENOTDIR);
@@ -479,7 +481,7 @@ void Status() {
 
     *__error_nid_postfix() = 71;
     Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && *__error_nid_postfix() == 71);
-    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1);
+    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1 && status.st_blksize == 0x10000);
     Check(lstat_nid_postfix("/app0/data/", &status) == 0);
     Check(status.st_mode == (DirectoryType | 0555) && status.st_blksize == 0x10000);
     Check(lstat_nid_postfix("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
@@ -620,7 +622,7 @@ void Refusals() {
     Check(NotImplemented([fd] { (void)sceKernelFchmod(fd, 0444); }));
     Check(NotImplemented([fd] { (void)sceKernelFutimes(fd, nullptr); }));
     FileStat status{};
-    Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3);
+    Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3 && status.st_blksize == 0x10000);
     Check(sceKernelClose(fd) == 0);
 }
 
@@ -1573,6 +1575,9 @@ int main(int argc, char** argv) {
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
     if (mode == "archive") {
         Archive(root);
+        std::size_t configured = 0;
+        Check(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured == 16777216);
+        Check(!std::filesystem::exists(root / "app0/sce_sys/param.json"));
         ArchivedDirectoryDescriptorResolution();
         FileNumbers();
         ConcurrentArchiveDirectoryEntries();

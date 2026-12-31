@@ -82,6 +82,7 @@
  */
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ExtendedPrecisionParts.hpp"
 #include <bit>
 #include <cerrno>
 #include <cmath>
@@ -214,12 +215,12 @@ double HighPart(double x) {
 }
 
 [[gnu::noinline, gnu::cold]] double SlowDscale(double result, int exponent) {
-    _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(&result, exponent);
+    LibcDetail::ScaleFieldBits<std::uint64_t, 52, 11>(&result, exponent);
     return result;
 }
 
 [[gnu::noinline, gnu::cold]] double NegativeIntegerEdom(double x) {
-    errno = EDOM;
+    _Feraise_nid_postfix(0x01);
     volatile double zero = 0.0;
     return (x - x) / zero;
 }

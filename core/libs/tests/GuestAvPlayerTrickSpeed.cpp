@@ -10,6 +10,53 @@ void WriteWebmMovie() {
     Check(static_cast<bool>(file), "cannot write the WebM movie");
 }
 
+void CheckPausedVideoPollKeepsAudio() {
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "paused player initialization failed");
+    const auto close = [](AvPlayerInternal* handle) { sceAvPlayerClose(handle); };
+    std::unique_ptr<AvPlayerInternal, decltype(close)> cleanup(player, close);
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "paused source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "paused ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "paused video stream failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "paused audio stream failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerStart(player) == 0, "paused start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame); }), "first picture missing");
+    Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1; }), "audio did not queue");
+    Check(sceAvPlayerPause(player) == 0, "pause failed");
+    Check(sceAvPlayerSetTrickSpeed(player, 400) == 0, "fast forward failed");
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "second picture delivered while paused");
+    Check(sceAvPlayerSetTrickSpeed(player, 100) == 0, "normal speed failed");
+    Check(sceAvPlayerResume(player) == 0, "resume failed");
+    AvPlayerFrameInfo sound{};
+    Check(sceAvPlayerGetAudioData(player, &sound) && sound.timestamp == 0, "paused video poll discarded the first audio frame");
+}
+
+void CheckAudioOnlyFastForwardEnds() {
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "audio-only player initialization failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio-only source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "audio-only ready missing");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "audio-only stream failed");
+    Check(sceAvPlayerStart(player) == 0, "audio-only start failed");
+    AvPlayerFrameInfo sound{};
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound); }), "audio-only sound missing");
+    Check(sceAvPlayerSetTrickSpeed(player, 400) == AvPlayer::SCE_OK, "audio-only trick speed rejected");
+    bool delivered = false;
+    const bool ended = WaitFor([&] {
+        delivered = sceAvPlayerGetAudioData(player, &sound) || delivered;
+        return !sceAvPlayerIsActive(player);
+    }, 3000);
+    Check(!delivered, "sound was handed out at trick speed");
+    Check(ended && WaitFor([&] { return events.Seen(EventStop); }), "an audio-only source did not end at trick speed");
+    Check(sceAvPlayerClose(player) == 0, "audio-only player close failed");
+}
+
 }
 
 int main() {
@@ -20,6 +67,8 @@ int main() {
         std::filesystem::copy_file(MoviePath, "app0/archive.mp4/movie", std::filesystem::copy_options::overwrite_existing);
         std::filesystem::copy_file(MoviePath, "app0/avplayer.unknown", std::filesystem::copy_options::overwrite_existing);
         std::filesystem::copy_file(MoviePath, "app0/avplayer.m3d", std::filesystem::copy_options::overwrite_existing);
+        CheckAudioOnlyFastForwardEnds();
+        CheckPausedVideoPollKeepsAudio();
         auto init = InitData(nullptr);
         auto* player = sceAvPlayerInit(&init);
         Check(player != nullptr, "AVPlayer initialization failed");
