@@ -102,9 +102,10 @@ void TestOpenQuestion() {
     scene.LoadUntilAsked("k/a.html");
     WKPageStopLoading(scene.page);
     scene.RunUntil({"\nfail WebKitErrorDomain 302 'Load request cancelled' k/a.html"});
-    Use("name", "word")(scene.kept.front());
-    RunUntilIdle();
-    Require(server->TakeRequests().size() == 1);
+    Use("late", "word")(scene.kept.front());
+    scene.Take();
+    scene.RunURL("a.html");
+    RequireText(SignInScene::Requests(), "/k/a.html" + Known() + "\n/a.html\n");
     scene.Forget();
     RequireText(scene.Visit("k/a.html"), "/k/a.html" + Known() + "\nIn");
 
@@ -140,7 +141,9 @@ void TestOpenQuestion() {
         if (cancels) Cancel(joined.kept.front());
         else Use("name", "word")(joined.kept.front());
         joined.RunUntil({cancels ? "\nfail " : "\nfinish"});
-        Require(SignInScene::Requests() == (cancels ? "" : "/k/b.html" + Known() + "\n"));
+        joined.Take();
+        joined.RunURL("a.html");
+        RequireText(SignInScene::Requests(), (cancels ? "" : "/k/b.html" + Known() + "\n") + "/a.html\n");
     }
 
     const Store ended;
