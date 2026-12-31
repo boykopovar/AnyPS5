@@ -17887,6 +17887,14 @@ void compactListRestartTests() {
     Require(CompactListRestart(std::as_writable_bytes(std::span(restartOnly)), 2, 3) == 0, "a draw of only restart indices kept an index");
 }
 
+void meshStripRestartTableTests() {
+    using AgcDriver::Graphics::MeshStripRestartTable;
+    const std::array<std::uint16_t, 6> lines{0, 1, 2, 0xffff, 3, 4};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(lines)), 2, 2) == std::vector<std::uint32_t>{6, 0, 0, 0, 4, 4, 4, 0, 1, 2, 2, 2, 3}, "the lines after a restart in a line strip are numbered wrong");
+    const std::array<std::uint32_t, 8> triangles{0, 1, 2, 3, 0xffffffffu, 4, 5, 6};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(triangles)), 4, 3) == std::vector<std::uint32_t>{8, 0, 0, 0, 0, 5, 5, 5, 5, 0, 1, 2, 2, 2, 2, 3, 3}, "the triangles after a restart in a triangle strip are numbered wrong");
+}
+
 void storeAtFlipTests() {
     using AgcDriver::Graphics::StorageTexture;
     Require(!StorageTexture::StoreAtFlipRequested(nullptr), "an unset APS5_STORE_AT_FLIP stored at each flip");
@@ -22779,6 +22787,7 @@ int main(int argc, char** argv) {
         highestDrawIndexTests();
         drawIndexRangeTests();
         compactListRestartTests();
+        meshStripRestartTableTests();
         storeAtFlipTests();
         storeAtLabelTests();
         nullVertexDescriptorTests();
