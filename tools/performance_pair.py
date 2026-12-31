@@ -23,10 +23,24 @@ METRICS = (("Mean frame interval", lambda summary: summary["window"]["ms"] / sum
            ("GPU busy per present", lambda summary: summary["gpu_busy_ms_per_present"]))
 
 
+def run_git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
 def git(repo, *args):
-    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    done = run_git(repo, *args)
     if done.returncode:
         raise RuntimeError(f"git {' '.join(args)} failed in {repo}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def merge_base(repo, main, changed):
+    done = run_git(repo, "merge-base", main, changed)
+    if done.returncode == 1:
+        raise ValueError(f"{repo} holds no common commit of {main} and {changed[:12]}; run git fetch --unshallow in a shallow clone, "
+                         "or pass --baseline")
+    if done.returncode:
+        raise RuntimeError(f"git merge-base failed in {repo}: {done.stderr.strip()}")
     return done.stdout.strip()
 
 
@@ -40,7 +54,7 @@ def resolve_commits(repo, remote, pull, candidate, baseline):
         git(repo, "fetch", "--no-tags", remote, f"refs/pull/{pull}/head")
         candidate = "FETCH_HEAD"
     changed = git(repo, "rev-parse", "--verify", f"{candidate}^{{commit}}")
-    base = git(repo, "rev-parse", "--verify", f"{baseline}^{{commit}}") if baseline else git(repo, "merge-base", f"{remote}/main", changed)
+    base = git(repo, "rev-parse", "--verify", f"{baseline}^{{commit}}") if baseline else merge_base(repo, f"{remote}/main", changed)
     if base == changed:
         raise ValueError(f"the change and its base are the same commit {base[:12]}")
     return base, changed
@@ -52,7 +66,7 @@ def checkout(repo, root, commit):
         raise ValueError(f"{source} has {len(str(source))} characters and the build needs at most {WINDOWS_SOURCE_LIMIT} on Windows; "
                          "use a shorter --out")
     if not source.exists():
-        git(repo, "worktree", "add", "--detach", str(source), commit)
+        git(repo, "worktree", "add", "--force", "--detach", str(source), commit)
     if git(source, "rev-parse", "HEAD") != commit:
         raise ValueError(f"{source} is not at {commit[:12]}; remove it with git worktree remove")
     if git(source, "config", "--type=bool", "--default=false", "--get", "core.sparseCheckout") == "true":
@@ -91,7 +105,10 @@ def capture(title_id, build_dir, out, forwarded):
         raise RuntimeError(f"title_run.py exited with {code} and wrote {len(written)} summaries under {out}")
     directory = written.pop().parent
     document = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-    run = document["titles"][title_id]["runs"][0]
+    entry = document["titles"][title_id]
+    if entry["missing_content"]:
+        raise RuntimeError(f"--content lacks {', '.join(entry['missing_content'])}, so the title ran without it")
+    run = entry["runs"][0]
     if code or run.get("state") != "complete":
         raise RuntimeError(f"capture is {run.get('state')}: {run.get('reason')}; see run1 and relink.log in {directory / title_id}")
     path = directory / title_id / "run1" / "aps5-summary.jsonl"

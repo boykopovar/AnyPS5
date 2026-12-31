@@ -27,6 +27,7 @@ TITLE = r'''#!{python}
 import gzip, json, os, pathlib, signal, sys, time
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 directory = pathlib.Path(os.environ["APS5_TRACE_DIR"])
+save = pathlib.Path("_sd/slot")
 if "APS5_TRACE_FRAMES" in os.environ:
     pid, commit, interval = os.getpid(), "{commit}", {interval}
     name = f"aps5-trace-{{commit}}-{{pid}}.json.gz"
@@ -40,7 +41,7 @@ if "APS5_TRACE_FRAMES" in os.environ:
     summary = {{
         "commit": commit, "dirty": False,
         "env": {{key: "<path>" if "/" in value else value for key, value in os.environ.items() if key.startswith("APS5_")}},
-        "gpu": "GPU", "driver": "Driver", "os": "OS", "resolution": "1920x1080", "title_id": "PPSA00001", "title": "Fixture",
+        "gpu": "GPU", "driver": "Driver", "os": "OS", "resolution": "1920x1080", "title_id": "PPSA00001", "title": save.read_text() if save.exists() else "Fixture",
         "content_version": "01.000.000", "window": {{"spec": "frames 3:2", "first_present": 3, "ms": interval * 2}}, "presents": 2,
         "frame_ms": {{"p50": interval, "p90": interval, "p99": interval, "max": interval}}, "gpu_busy_ms_per_present": 5.0,
         "worker_busy_pct": {{}}, "phase_totals_ms": {{}}, "top_phases_ms_per_frame": {{}}, "trace_dropped": False, "trace": name}}
@@ -199,6 +200,22 @@ class Commits(unittest.TestCase):
         root.mkdir()
         self.assertTrue((performance_pair.checkout(self.clone, root, commit) / "cmake/file").is_file())
 
+    def test_deleted_checkout_is_created_again(self):
+        root = self.clone.parent / "out"
+        root.mkdir()
+        _, commit = performance_pair.resolve_commits(self.clone, "upstream", 7, None, None)
+        source = performance_pair.checkout(self.clone, root, commit)
+        source.rename(root / "elsewhere")
+        self.assertEqual(performance_pair.checkout(self.clone, root, commit), source)
+        self.assertTrue(source.is_dir())
+
+    def test_shallow_clone_without_a_merge_base_is_named(self):
+        shallow = self.clone.parent / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", (self.clone.parent / "project").resolve().as_uri(), str(shallow)],
+                       check=True, capture_output=True)
+        with self.assertRaisesRegex(ValueError, "no common commit .* git fetch --unshallow"):
+            performance_pair.resolve_commits(shallow, None, 7, None, None)
+
     def test_checkout_is_reused_and_rejects_local_changes(self):
         self.commit_file("file")
         _, commit = performance_pair.resolve_commits(self.clone, "upstream", None, "upstream/main", "upstream/main~1")
@@ -277,10 +294,10 @@ class EndToEnd(unittest.TestCase):
         relinker.with_name("title.py").write_text(TITLE.format(python=sys.executable, commit=commit, interval=interval))
         return directory
 
-    def invoke(self):
+    def invoke(self, *extra):
         command = [sys.executable, str(performance_pair.TOOLS / "performance_pair.py"), "PPSA00001", "--games", str(self.root / "games"),
                    "--builds", *map(str, self.builds), "--trace-frames", "3:2", "--rounds", "2", "--warmup-seconds", "1", "--seconds", "20",
-                   "--scene", "main menu", "--out", str(self.root / "out")]
+                   "--scene", "main menu", "--out", str(self.root / "out"), *extra]
         controller, terminal = os.openpty()
         with os.fdopen(controller, "rb", buffering=0) as reader:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=terminal, stderr=terminal)
@@ -308,6 +325,20 @@ class EndToEnd(unittest.TestCase):
         commits = [json.loads(line)["commit"] for line in (self.root / "out/summaries.txt").read_text().splitlines()]
         self.assertEqual([commits[0], commits[2]], [commits[1], commits[3]])
         self.assertNotEqual(commits[0], commits[2])
+
+    def test_save_file_reaches_every_capture_and_must_exist(self):
+        (self.root / "titles.json").write_text(json.dumps({"PPSA00001": {"files": {"_sd/slot": {"content": "slot"}}}}))
+        (self.root / "content").mkdir()
+        options = ("--titles", str(self.root / "titles.json"), "--content", str(self.root / "content"))
+        code, output = self.invoke(*options)
+        self.assertEqual(code, 2, output)
+        self.assertIn("--content lacks slot, so the title ran without it", output)
+        self.assertNotIn("capture 2 of 4", output)
+        (self.root / "content/slot").write_text("Level 3")
+        code, output = self.invoke(*options)
+        self.assertEqual(code, 0, output)
+        lines = (self.root / "out/summaries.txt").read_text().splitlines()
+        self.assertEqual([json.loads(line)["title"] for line in lines], ["Level 3"] * 4)
 
     def test_stale_library_is_rejected(self):
         self.builds[1] = self.make_build("three", 10.0, commit="0" * 12)

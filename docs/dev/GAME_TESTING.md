@@ -234,7 +234,13 @@ python tools/performance_pair.py PPSA00001 --games games --pull 1234 --trace-sec
 
 It builds and runs the code of the pull request, so review it first. The sources and builds stay under `--out` and are reused by the next run. The build uses the options from [BUILD.md](BUILD.md); add others with `--cmake-arg`. On Windows, use a short `--out` such as `C:\pair`: the full build path is limited to 260 characters. `--builds <main> <change>` uses two finished build directories instead.
 
-Each build is captured `--rounds` times (default 4) with the performance profile above, starting with main, change, change, main. Bring the title to the same scene each time, or use a pad recipe. The tool stops when a capture is incomplete, ran another commit, had local changes, or differs from the first in its recorded configuration. `report.md` holds a table and one summary line of each build, and is meant to be pasted into the description. Attach `summaries.txt`, which holds every line, and the traces the tool lists. It also writes a digest of each trace. A row marked `overlap` does not show a difference. A row marked `separate` can still be chance: two equally fast builds give one in 33.3% of comparisons with two captures each, 10.0% with three and 2.9% with four.
+Each build is captured `--rounds` times (default 4) with the performance profile above, starting with main, change, change, main. Bring the title to the same scene each time, or use a pad recipe. With the default of eight captures the title starts 16 times, twice for each capture. Every capture starts from an empty runtime directory, so saves of earlier runs are not there. To start from a save, list the files of its `_sd/` and `_sd_mem/` folders under `files` in a catalog passed with `--titles`, and pass the directory that holds them with `--content`:
+
+```json
+{"PPSA00001": {"files": {"_sd/<path of the save file>": {"content": "<file in the --content directory>"}}}}
+```
+
+The tool stops when a capture is incomplete, lacks a file of the catalog, ran another commit, had local changes, or differs from the first in its recorded configuration. `report.md` holds a table and one summary line of each build, and is meant to be pasted into the description. Attach `summaries.txt`, which holds every line, and the traces the tool lists. It also writes a digest of each trace. A row marked `overlap` does not show a difference. A row marked `separate` can still be chance: two equally fast builds give one in 33.3% of comparisons with two captures each, 10.0% with three and 2.9% with four.
 
 ## Reading a saturated benchmark interval
 
