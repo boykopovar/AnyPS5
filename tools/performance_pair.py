@@ -91,15 +91,16 @@ def checkout(repo, root, commit):
 
 def build(sources, cmake_args):
     builds = {side: source / "build" for side, source in sources.items()}
-    configure = [["cmake", "-S", str(source), "-B", str(builds[side]), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+    configure = [(side, ["cmake", "-S", str(source), "-B", str(builds[side]), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                   "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++", f"-DPython3_EXECUTABLE={Path(sys.executable).as_posix()}",
-                  "-DBUILD_TESTING=OFF", *cmake_args] for side, source in sources.items()]
-    compile_both = [["cmake", "--build", str(directory), *target, "--parallel"]
-                    for directory in builds.values() for target in ((), ("--target", "libs"))]
-    for command in configure + compile_both:
+                  "-DBUILD_TESTING=OFF", *cmake_args]) for side, source in sources.items()]
+    compile_both = [(side, ["cmake", "--build", str(directory), *target, "--parallel"])
+                    for side, directory in builds.items() for target in ((), ("--target", "libs"))]
+    for side, command in configure + compile_both:
         print("+", subprocess.list2cmdline(command), flush=True)
         if subprocess.run(command).returncode:
-            raise RuntimeError(f"failed: {subprocess.list2cmdline(command)}")
+            advice = "; if a newer main builds, merge it into the change and pass the result with --candidate" if side == "main" else ""
+            raise RuntimeError(f"the {side} build failed: {subprocess.list2cmdline(command)}{advice}")
     return builds
 
 

@@ -261,11 +261,13 @@ class Build(unittest.TestCase):
         self.assertEqual([command[2:-1] for command in commands[2:]],
                          [[one], [one, "--target", "libs"], [two], [two, "--target", "libs"]])
 
-    def test_failed_configuration_stops_before_compiling(self):
-        with (mock.patch.object(performance_pair.subprocess, "run", side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=1)]) as called,
-              contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "failed: cmake -S two")):
-            performance_pair.build({"main": Path("one"), "change": Path("two")}, [])
-        self.assertEqual(called.call_count, 2)
+    def test_first_failure_stops_the_build_and_names_the_side(self):
+        for codes, message in (([0, 1], "the change build failed: cmake -S two .*OFF$"),
+                               ([0, 0, 0, 1], "the main build failed: cmake --build .* libs --parallel; if a newer main builds, merge it")):
+            with (self.subTest(message), contextlib.redirect_stdout(io.StringIO()),
+                  mock.patch.object(performance_pair.subprocess, "run", side_effect=[mock.Mock(returncode=code) for code in codes]),
+                  self.assertRaisesRegex(RuntimeError, message)):
+                performance_pair.build({"main": Path("one"), "change": Path("two")}, [])
 
 
 class Preflight(unittest.TestCase):
