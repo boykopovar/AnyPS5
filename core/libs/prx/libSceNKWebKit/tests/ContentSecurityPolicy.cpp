@@ -1,5 +1,4 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
-#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
@@ -20,8 +19,8 @@
 namespace {
 
 using NKWebKit::ContentPolicy::HeaderType;
+using NKWebKit::WebCoreAbi::ContentPolicyHeaders;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicyClient;
-using NKWebKit::WebCoreAbi::ContentSecurityPolicyResponseHeaders;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
@@ -115,8 +114,8 @@ private:
     }
 };
 
-ContentSecurityPolicyResponseHeaders MakeHeaders(String enforced, String reported = {}, int status = 200) {
-    ContentSecurityPolicyResponseHeaders headers;
+ContentPolicyHeaders MakeHeaders(String enforced, String reported = {}, int status = 200) {
+    ContentPolicyHeaders headers;
     if (enforced.impl) headers.headers.Append({std::move(enforced), HeaderType::Enforce});
     if (reported.impl) headers.headers.Append({std::move(reported), HeaderType::Report});
     headers.httpStatusCode = status;
@@ -144,12 +143,12 @@ public:
     template<typename T>
     T& StateAt(std::size_t offset) { return At<T>(stateOffset() + offset); }
 
-    void Receive(const ContentSecurityPolicyResponseHeaders& headers, int reportParsingErrors = 1) {
+    void Receive(const ContentPolicyHeaders& headers, int reportParsingErrors = 1) {
         String referrer = Text("http://referrer/");
         _ZN7WebCore21ContentSecurityPolicy17didReceiveHeadersERKNS_36ContentSecurityPolicyResponseHeadersEON3WTF6StringENS0_19ReportParsingErrorsE(Get(), &headers, &referrer, reportParsingErrors);
         Require(!referrer.impl);
     }
-    ContentSecurityPolicyResponseHeaders ResponseHeaders() { return _ZNK7WebCore21ContentSecurityPolicy15responseHeadersEv(Get()); }
+    ContentPolicyHeaders ResponseHeaders() { return _ZNK7WebCore21ContentSecurityPolicy15responseHeadersEv(Get()); }
     bool OverridesXFrameOptions() { return _ZNK7WebCore21ContentSecurityPolicy22overridesXFrameOptionsEv(Get()); }
     std::uint32_t SandboxFlags() { return StateAt<std::uint32_t>(56); }
     std::string Upgrade(std::string_view address, int requestType) {
@@ -169,7 +168,7 @@ private:
     alignas(16) std::array<unsigned char, 256> m_bytes;
 };
 
-Messages MessagesOf(const ContentSecurityPolicyResponseHeaders& headers) {
+Messages MessagesOf(const ContentPolicyHeaders& headers) {
     Client client;
     Policy policy(client.Get());
     policy.Receive(headers);
@@ -293,42 +292,6 @@ void TestClient() {
         Require(StopsWithName([&] { _ZN7WebCore27ContentSecurityPolicyClientD0Ev(&copy); }, "ContentSecurityPolicyClientD0Ev"));
         Require(Stops([] { _ZN7WebCore27ContentSecurityPolicyClientC2Ev(nullptr); }));
         Require(Stops([&] { _ZN7WebCore27ContentSecurityPolicyClientC2ERKS0_(nullptr, &derived); }));
-    }
-}
-
-void TestResponseHeaders() {
-    using Constructor = decltype(_ZN7WebCore36ContentSecurityPolicyResponseHeadersC1ERKNS_16ResourceResponseE);
-    const auto set = [](ProgramResponse& response, std::string_view name, std::string_view value) {
-        const String nameString = Text(name);
-        const String valueString = Text(value);
-        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&response.Head(), nameString, valueString);
-    };
-    for (const std::uint32_t sdk : {Sdk300, Sdk500, Sdk800, Sdk900}) {
-        UseSdk(sdk);
-        for (Constructor* const constructor : {&_ZN7WebCore36ContentSecurityPolicyResponseHeadersC1ERKNS_16ResourceResponseE, &_ZN7WebCore36ContentSecurityPolicyResponseHeadersC2ERKNS_16ResourceResponseE}) {
-            ProgramResponse response;
-            response.SetStatus(404);
-            ContentSecurityPolicyResponseHeaders headers;
-            const auto rebuild = [&] {
-                std::destroy_at(&headers);
-                std::memset(static_cast<void*>(&headers), 0xa5, sizeof(headers));
-                constructor(&headers, &response.Head());
-            };
-            rebuild();
-            Require(!headers.headers.Size() && headers.httpStatusCode == 404 && !headers.isEmptyForMarkable);
-
-            set(response, "content-security-policy-report-only", "img-src a");
-            rebuild();
-            Require(headers.headers.Size() == 1 && headers.headers[0].type == HeaderType::Report && Read(headers.headers[0].text.impl) == "img-src a");
-
-            set(response, "Content-Security-Policy", "sandbox");
-            rebuild();
-            Require(headers.headers.Size() == 2);
-            Require(headers.headers[0].type == HeaderType::Enforce && Read(headers.headers[0].text.impl) == "sandbox");
-            Require(headers.headers[1].type == HeaderType::Report && Read(headers.headers[1].text.impl) == "img-src a");
-            Require(Stops([&] { constructor(nullptr, &response.Head()); }));
-            Require(Stops([&] { constructor(&headers, nullptr); }));
-        }
     }
 }
 
@@ -570,7 +533,7 @@ void TestInvalidArguments() {
     alignas(16) std::array<std::byte, 256> bytes{};
     String referrer;
     ProgramURL url;
-    const auto receive = [&](void* self, const ContentSecurityPolicyResponseHeaders* received, String* target) {
+    const auto receive = [&](void* self, const ContentPolicyHeaders* received, String* target) {
         return Stops([&] { _ZN7WebCore21ContentSecurityPolicy17didReceiveHeadersERKNS_36ContentSecurityPolicyResponseHeadersEON3WTF6StringENS0_19ReportParsingErrorsE(self, received, target, 1); });
     };
     Require(receive(nullptr, &headers, &referrer) && receive(bytes.data(), nullptr, &referrer) && receive(bytes.data(), &headers, nullptr));
@@ -588,7 +551,6 @@ int main() {
     TestDocumentAddress();
     TestLaterForm();
     TestClient();
-    TestResponseHeaders();
     TestPolicies();
     TestFrameOptions();
     TestUpgrades();

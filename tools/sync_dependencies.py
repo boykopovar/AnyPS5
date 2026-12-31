@@ -270,8 +270,12 @@ def main():
                 result["hotspots"] = hotspots(source)
         serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.dot:
-            with args.dot.open("x", encoding="utf-8") as dot_output:
-                dot_output.write(dot(result))
+            try:
+                dot_bytes = dot(result).encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(f"{args.dot}: DOT output cannot be encoded as UTF-8: {error}") from error
+            with args.dot.open("xb") as dot_output:
+                dot_output.write(dot_bytes)
         write_stdout(serialized)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))

@@ -18,10 +18,6 @@
 
 ## remove | `_ZN7WebCore27ContentSecurityPolicyClientD1Ev` | `cMEdJ1S+9Pk` |
 
-## remove | `_ZN7WebCore36ContentSecurityPolicyResponseHeadersC1ERKNS_16ResourceResponseE` | `01beKkjIUv8` |
-
-## remove | `_ZN7WebCore36ContentSecurityPolicyResponseHeadersC2ERKNS_16ResourceResponseE` | `2gPLknvqjzk` |
-
 ## remove | `_ZNK7WebCore21ContentSecurityPolicy15responseHeadersEv` | `g0McDMiyiN8` |
 
 ## remove | `_ZNK7WebCore21ContentSecurityPolicy22overridesXFrameOptionsEv` | `qvPRZI8SUG4` |

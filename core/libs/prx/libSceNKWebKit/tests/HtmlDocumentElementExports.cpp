@@ -190,6 +190,10 @@ void TestStops() {
         _ZN7WebCore17HTMLAnchorElement4textEv, _ZNK7WebCore15HTMLBaseElement4hrefEv,
         _ZNK7WebCore15HTMLLinkElement3relEv, _ZNK7WebCore15HTMLLinkElement11crossOriginEv,
         _ZNK7WebCore17HTMLScriptElement11crossOriginEv, _ZNK7WebCore16HTMLTitleElement4textEv);
+    for (const std::uint32_t version : {0u, 0x08ffffffu, 0x06000000u}) {
+        ProgramSdkVersion::Set(version);
+        Require(Is(_ZN7WebCore17HTMLAnchorElement4textEv(ById(*document, "a")), "text"));
+    }
 }
 
 }
