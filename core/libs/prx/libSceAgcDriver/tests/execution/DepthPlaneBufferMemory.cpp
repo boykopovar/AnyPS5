@@ -446,6 +446,95 @@ void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHa
     Require(static_cast<std::size_t>(std::ranges::count(row, stored)) == 0u, "the stored row does not tell the layouts apart for the " + name);
 }
 
+std::uint32_t TexelInBlock(const AgcDriver::Graphics::TextureSwizzleEquation& equation, std::uint32_t x, std::uint32_t y) {
+    std::uint32_t offset = 0;
+    for (std::uint32_t bit = 0; bit < equation.bits.size(); ++bit) offset |= (static_cast<std::uint32_t>(std::popcount(equation.bits[bit] & (x | (y << 12u)))) & 1u) << bit;
+    return offset / equation.elementBytes;
+}
+
+enum class LinearAccess { ReadDrawn, StoreIntoDrawn, StoreIntoDrawnThenRead, StoreBeforeFirstDraw };
+
+void AccessThroughLinearImage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool stencil, LinearAccess access) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    std::vector<std::uint8_t> values(whole);
+    for (std::uint32_t texel = 0; texel < whole; ++texel) values[texel] = (texel * 0x9e3779b1u) >> 31u != 0u ? 3u : 1u;
+    const auto fill = [&] {
+        std::ranges::transform(values, depths, [](std::uint8_t value) { return static_cast<float>(value) / 4.0f; });
+        std::ranges::copy(values, stencils);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    fill();
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface target{address(depths), address(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, any.swizzle};
+    const auto base = stencil ? target.stencil : target.depth;
+    const auto* equation = AgcDriver::Graphics::FindTextureSwizzleEquation(any.swizzle, stencil ? 1u : 4u);
+    Require(equation != nullptr, "a depth plane has no swizzle equation");
+    const std::string name = stencil ? "stencil plane" : "depth plane";
+    const auto draw = [&](std::uint8_t value, VkCompareOp compare) {
+        const bool writes = compare != VK_COMPARE_OP_EQUAL;
+        DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil && writes, .depthCompare = compare, .stencilTest = stencil};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, compare, 0xffu, writes ? 0xffu : 0u, value};
+        options.minDepth = options.maxDepth = static_cast<float>(value) / 4.0f;
+        return Draw(device, shaders, target, options, extent, pixels);
+    };
+    const auto bits = [&](std::uint8_t value) { return stencil ? std::uint32_t{value} : std::bit_cast<std::uint32_t>(static_cast<float>(value) / 4.0f); };
+    const auto run = [&](std::span<const std::uint32_t> code, std::uint32_t swizzle) { return RunRow(device, code, base, extent.width, extent.height, swizzle, stencil ? 5u : 22u, 0u); };
+    const auto changed = [&](std::uint32_t first, std::span<const std::uint8_t> expected) {
+        std::size_t count = 0;
+        for (std::uint32_t texel = first; texel < whole; ++texel) count += (stencil ? std::uint32_t{stencils[texel]} : std::bit_cast<std::uint32_t>(depths[texel])) != bits(expected[texel]) ? 1u : 0u;
+        return count;
+    };
+    const auto wrongInOwnLayout = [&] {
+        const auto own = run(LoadCode, any.swizzle);
+        std::size_t wrong = 0;
+        for (std::uint32_t x = 0; x < LoadThreads; ++x) wrong += own[x] != bits(values[TexelInBlock(*equation, x, 0u)]) ? 1u : 0u;
+        return wrong;
+    };
+    if (access != LinearAccess::StoreBeforeFirstDraw) {
+        Require(draw(3u, VK_COMPARE_OP_ALWAYS) == whole, "the first draw did not cover the " + name);
+        fill();
+        const auto undrawn = values;
+        const auto raised = static_cast<std::uint64_t>(std::ranges::count(values, std::uint8_t{1}));
+        Require(draw(2u, VK_COMPARE_OP_GREATER) == raised, "the draw before a linear access did not raise every lower texel of the " + name);
+        std::ranges::replace(values, std::uint8_t{1}, std::uint8_t{2});
+        const auto wrong = wrongInOwnLayout();
+        Require(wrong == 0u, std::to_string(wrong) + " of " + std::to_string(LoadThreads) + " texels are wrong in an image with the layout of the " + name);
+        Require(changed(0u, undrawn) == 0u, "an image with the layout of the " + name + " was read through memory instead of from the drawn plane");
+    }
+    if (access == LinearAccess::ReadDrawn) {
+        const auto row = run(LoadCode, 0u);
+        std::size_t wrong = 0;
+        for (std::uint32_t x = 0; x < LoadThreads; ++x) wrong += row[x] != bits(values[x]) ? 1u : 0u;
+        Require(wrong == 0u, std::to_string(wrong) + " of " + std::to_string(LoadThreads) + " texels are wrong in a linear image over the drawn " + name);
+        return;
+    }
+    static_cast<void>(run(stencil ? std::span<const std::uint32_t>(StoreStencilCode) : std::span<const std::uint32_t>(StoreDepthCode), 0u));
+    std::fill_n(values.begin(), LoadThreads, std::uint8_t{4});
+    if (access == LinearAccess::StoreIntoDrawnThenRead) {
+        const auto wrong = wrongInOwnLayout();
+        Require(wrong == 0u, std::to_string(wrong) + " of " + std::to_string(LoadThreads) + " texels are wrong in an image with the layout of the " + name + " after a linear image stored into it");
+    }
+    const auto passed = draw(4u, VK_COMPARE_OP_EQUAL);
+    std::size_t misplaced = 0;
+    const std::uint32_t blockWidth = stencil ? 256u : 128u;
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) {
+            const bool stored = x < blockWidth && y < blockWidth && TexelInBlock(*equation, x, y) < LoadThreads;
+            misplaced += (pixels[(y * extent.width + x) * 4u] != std::byte{0}) != stored ? 1u : 0u;
+        }
+    }
+    Draw(device, Compile(device, reinterpret_cast<const void*>(base)), any, {.depthTest = false});
+    const auto lost = changed(0u, values) - changed(LoadThreads, values);
+    const auto others = changed(LoadThreads, values);
+    Require(lost == 0u && others == 0u, "after a linear image stored " + std::to_string(LoadThreads) + " texels into the " + name + (access != LinearAccess::StoreBeforeFirstDraw ? " drawn before, " : " drawn later, ") + std::to_string(lost) + " of them and " + std::to_string(others) + " of the other " + std::to_string(whole - LoadThreads) + " texels are wrong in memory");
+    Require(passed == LoadThreads && misplaced == 0u, "a draw after a linear image stored " + std::to_string(LoadThreads) + " texels into the " + name + (access != LinearAccess::StoreBeforeFirstDraw ? " drawn before found " : " drawn for the first time found ") + std::to_string(passed) + " of them, " + std::to_string(misplaced) + " samples differ");
+}
+
 void ClearAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool bound) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
@@ -889,6 +978,9 @@ int main(int argc, char** argv) {
         Require(Draw(*device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw writing depth 0.5 did not cover the target");
         Draw(*device, reader, depth, {.depthTest = false});
         Require(Holding(plane, 0.5f) == static_cast<std::size_t>(Width) * Height, "a vertex fetch from the depth plane did not see the depth 0.5 a draw wrote into it");
+        for (const bool stencil : {false, true}) {
+            for (const auto access : {LinearAccess::ReadDrawn, LinearAccess::StoreIntoDrawn, LinearAccess::StoreIntoDrawnThenRead, LinearAccess::StoreBeforeFirstDraw}) AccessThroughLinearImage(*device, shaders, depth, stencil, access);
+        }
         for (const auto place : {OldVertices::InDepth, OldVertices::InStencil, OldVertices::InRecipeDepth}) CheckVerticesLeftPlane(*device, depth, place);
         for (const auto writer : {StencilWriter::OtherLayout, StencilWriter::OtherFormat, StencilWriter::ColorTarget}) OverwriteStencilUnderDepth(*device, shaders, depth, writer);
 
