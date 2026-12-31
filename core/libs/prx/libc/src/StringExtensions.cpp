@@ -61,6 +61,17 @@ long long APS5_VABI strtonum_nid_postfix(const char* text, long long minimum, lo
         return 0;
     };
     if (minimum > maximum) return fail("invalid", 22);
+    std::string copy;
+    int copyError = 0;
+    for (std::size_t limit = 128;; limit *= 2) {
+        copyError = CopyGuestString_nid_no_patch(text, limit, copy);
+        if (copyError != 63 || limit > (std::size_t{1} << 20)) break;
+    }
+    if (copyError != 0) {
+        errno = copyError;
+        return 0;
+    }
+    text = copy.c_str();
     errno = 0;
     char* end = nullptr;
     const long long value = std::strtoll(text, &end, 10);
