@@ -91,14 +91,14 @@ double* Setw(double* p, int n, double x) {
             p[0] = x0;
             p[1] = 0.0;
         } else {
-            _Dint_nid_postfix(&x0, WordBits);
+            TruncateDouble_nid_no_patch(&x0, WordBits);
             ScaleDouble_nid_no_patch(&x0, xexp);
             p[0] = x0;
             p[1] = x - x0;
             if ((Bits & 1) != 0 && 2 < n && p[1] != 0.0) {
                 x = p[1];
                 UnscaleDouble_nid_no_patch(&xexp, &p[1]);
-                _Dint_nid_postfix(&p[1], WordBits);
+                TruncateDouble_nid_no_patch(&p[1], WordBits);
                 ScaleDouble_nid_no_patch(&p[1], xexp);
                 p[2] = x - p[1];
                 if (3 < n && p[2] != 0.0) p[3] = 0.0;
@@ -163,7 +163,7 @@ double* Addh(double* p, int n, double x0) {
             x0 = p[k];
             UnscaleDouble_nid_no_patch(&xexp, &x0);
             if (prevexp - mybits < xexp) {
-                _Dint_nid_postfix(&x0, static_cast<short>(xexp - (prevexp - mybits)));
+                TruncateDouble_nid_no_patch(&x0, static_cast<short>(xexp - (prevexp - mybits)));
                 ScaleDouble_nid_no_patch(&x0, xexp);
                 if ((p[k] -= x0) == 0.0) CopyUp(p, k, n);
                 if (--k == 0) {
@@ -178,7 +178,7 @@ double* Addh(double* p, int n, double x0) {
             } else {
                 x0 = p[k];
                 UnscaleDouble_nid_no_patch(&yexp, &p[k]);
-                _Dint_nid_postfix(&p[k], WordBits);
+                TruncateDouble_nid_no_patch(&p[k], WordBits);
                 ScaleDouble_nid_no_patch(&p[k], yexp);
                 x0 -= p[k];
                 prevexp = yexp;
@@ -221,7 +221,7 @@ double* Mulh(double* p, int n, double x0) {
         double y0 = buf[0];
         short xexp = 0;
         UnscaleDouble_nid_no_patch(&xexp, &y0);
-        _Dint_nid_postfix(&y0, WordBits);
+        TruncateDouble_nid_no_patch(&y0, WordBits);
         ScaleDouble_nid_no_patch(&y0, xexp);
         Addh(p, n, y0);
         Addh(p, n, buf[0] - y0);
