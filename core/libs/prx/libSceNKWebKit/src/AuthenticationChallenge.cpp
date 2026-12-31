@@ -64,8 +64,7 @@ void APS5_VABI WKAuthenticationDecisionListenerRejectProtectionSpaceAndContinue(
 void APS5_VABI WKAuthenticationDecisionListenerUseCredential(const void* decisionListenerRef, const void* credentialRef) {
     auto* listener = NKWebKit::Cast<NKWebKit::AuthenticationDecisionListener>(decisionListenerRef, __func__);
     auto* cred = NKWebKit::CastOrNull<NKWebKit::ObjectOf<NKWebKit::ObjectType::Credential>>(credentialRef, __func__);
-    listener->credential = NKWebKit::Retained<NKWebKit::Object>::Share(cred);
-    listener->Answer(NKWebKit::AuthenticationDecisionListener::Decision::UseCredential);
+    listener->Answer(NKWebKit::AuthenticationDecisionListener::Decision::UseCredential, NKWebKit::Retained<NKWebKit::Object>::Share(cred));
 }
 
 }

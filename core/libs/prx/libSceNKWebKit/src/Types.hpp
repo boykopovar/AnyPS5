@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -570,14 +571,21 @@ public:
 
     ~AuthenticationDecisionListener() override { Answer(Decision::Cancel); }
 
-    void Answer(Decision answer) {
-        decision = answer;
-        if (const auto handler = std::exchange(completionHandler, nullptr)) handler(answer, credential.Get());
+    void Answer(Decision answer, Retained<Object> given = nullptr) {
+        CompletionHandler handler;
+        {
+            const std::lock_guard lock(answerMutex);
+            decision = answer;
+            credential = given;
+            handler = std::exchange(completionHandler, nullptr);
+        }
+        if (handler) handler(answer, given.Get());
     }
 
     Decision decision = Decision::None;
     Retained<Object> credential;
     CompletionHandler completionHandler;
+    std::mutex answerMutex;
 };
 
 class AuthenticationChallenge final : public ObjectOf<ObjectType::AuthenticationChallenge> {
