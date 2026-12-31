@@ -545,6 +545,8 @@ static void TestCaptureValidation() {
         });
         Control(fresh, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
         ExpectRejected<std::invalid_argument>(accepted, "a block that does not fit a buffered setup", [&] { AddBlocks(fresh, pcm.data(), 0, {0, 1, 0, 0, 2, 0, 0}); });
+        const Ngs2CustomVoiceChannelMixerParam mixer{{sizeof(mixer), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER}, {}};
+        Require(sceNgs2VoiceControl(configured, &mixer.header) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
         Require(accepted == 0);
         Require(AddBlocks(fresh, pcm.data(), 0, {0, 4, 0, 0, 2, 0, 0}) == SCE_NGS2_OK);
         Require(AddBlocks(configured, pcm.data(), SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND, {0, 2, 0, 0, 0, 0, 0}) == SCE_NGS2_OK);
