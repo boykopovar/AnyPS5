@@ -333,10 +333,13 @@ int Measure(const AgcDriver::PresentationWindow& window) {
     std::uint32_t iterations = 1000003u;
     double spin = 0;
     for (std::uint32_t attempt = 0; attempt < 8; ++attempt) {
-        const auto start = Clock::now();
-        SubmitSpin(block, iterations);
-        WaitDone(block);
-        spin = Ms(Clock::now() - start);
+        spin = 1e9;
+        for (std::uint32_t run = 0; run < 3 && spin >= 300; ++run) {
+            const auto start = Clock::now();
+            SubmitSpin(block, iterations);
+            WaitDone(block);
+            spin = std::min(spin, Ms(Clock::now() - start));
+        }
         if (spin >= 300) break;
         iterations *= 2u;
     }
