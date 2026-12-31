@@ -31,7 +31,7 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::size_t BaseEntries = 32;
 constexpr std::size_t BaseShrinkWindow = 2;
-constexpr std::uint32_t Dispatches = 48;
+constexpr std::uint32_t Dispatches = 96;
 constexpr std::uint32_t Passes = 4;
 constexpr std::uint32_t HotDispatches = 2;
 constexpr std::uint32_t HotRepeats = 160;
