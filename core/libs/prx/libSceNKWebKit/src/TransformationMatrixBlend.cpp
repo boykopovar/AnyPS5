@@ -215,7 +215,8 @@ void Slerp(double (&qa)[4], const double (&qb)[4], double t) {
     qa[3] = aw * scale + bw * inverseScale;
 }
 
-double BlendValue(double from, double to, double progress, CompositeOperation operation) {
+double BlendValue(double from, double to, double progress, CompositeOperation operation, bool skipEqual = false) {
+    if (skipEqual && from == to) return from;
     return operation == CompositeOperation::Replace ? from + (to - from) * progress : from + (from + (to - from) * progress);
 }
 
@@ -464,7 +465,7 @@ bool Decompose4(const TransformationMatrix& self, Decomposed4& result) {
 
 namespace {
 
-void Blend2(TransformationMatrix& self, const TransformationMatrix& from, double progress, CompositeOperation operation) {
+void Blend2(TransformationMatrix& self, const TransformationMatrix& from, double progress, CompositeOperation operation, bool skipEqual = false) {
     Decomposed2 source;
     Decomposed2 target;
     Decompose2(from, source);
@@ -484,7 +485,7 @@ void Blend2(TransformationMatrix& self, const TransformationMatrix& from, double
             target.angle -= 360;
     }
 
-    const auto blend = [&](double Decomposed2::*member) { source.*member = BlendValue(source.*member, target.*member, progress, operation); };
+    const auto blend = [&](double Decomposed2::*member) { source.*member = BlendValue(source.*member, target.*member, progress, operation, skipEqual); };
     for (const auto member : {&Decomposed2::m11, &Decomposed2::m12, &Decomposed2::m21, &Decomposed2::m22, &Decomposed2::translateX, &Decomposed2::translateY,
              &Decomposed2::scaleX, &Decomposed2::scaleY, &Decomposed2::angle}) {
         blend(member);
@@ -492,7 +493,7 @@ void Blend2(TransformationMatrix& self, const TransformationMatrix& from, double
     Recompose2(self, source);
 }
 
-void Blend4(TransformationMatrix& self, const TransformationMatrix& from, double progress, CompositeOperation operation) {
+void Blend4(TransformationMatrix& self, const TransformationMatrix& from, double progress, CompositeOperation operation, bool skipEqual = false) {
     Decomposed4 source;
     Decomposed4 target;
     if (!Decompose4(from, source) || !Decompose4(self, target)) {
@@ -500,7 +501,7 @@ void Blend4(TransformationMatrix& self, const TransformationMatrix& from, double
         return;
     }
 
-    const auto blend = [&](double& value, double other) { value = BlendValue(value, other, progress, operation); };
+    const auto blend = [&](double& value, double other) { value = BlendValue(value, other, progress, operation, skipEqual); };
     for (int i = 0; i < 3; ++i) blend(source.scale[i], target.scale[i]);
     blend(source.skewXY, target.skewXY);
     blend(source.skewXZ, target.skewXZ);
@@ -509,6 +510,14 @@ void Blend4(TransformationMatrix& self, const TransformationMatrix& from, double
     for (int i = 0; i < 4; ++i) blend(source.perspective[i], target.perspective[i]);
     Slerp(source.quaternion, target.quaternion, progress);
     Recompose4(self, source);
+}
+
+void BlendLegacy(TransformationMatrix& self, const TransformationMatrix& from, double progress) {
+    if (IsIdentity(from) && IsIdentity(self)) return;
+    if (IsAffine(from) && IsAffine(self))
+        Blend2(self, from, progress, CompositeOperation::Replace, true);
+    else
+        Blend4(self, from, progress, CompositeOperation::Replace, true);
 }
 
 bool InverseMatrix(const Matrix4& m, TransformationMatrix& result) {
@@ -578,6 +587,27 @@ WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix8rotat
 void* APS5_VABI _ZNK7WebCore20TransformationMatrix7inverseEv(void* result, const WebCore::TransformationMatrix* self) {
     NKWebKit::Transforms::InvertMatrix(result, NKWebKit::LoadGuest(self, __func__), __func__);
     return result;
+}
+
+void APS5_VABI _ZN7WebCore20TransformationMatrix5blendERKS0_d(WebCore::TransformationMatrix* self, const WebCore::TransformationMatrix& from, double progress) {
+    const auto source = NKWebKit::LoadGuest(&from, __func__);
+    auto target = NKWebKit::LoadGuest(self, __func__);
+    NKWebKit::Transforms::BlendLegacy(target, source, progress);
+    NKWebKit::StoreGuest(self, target, __func__);
+}
+
+void APS5_VABI _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(WebCore::TransformationMatrix* self, const WebCore::TransformationMatrix& from, double progress) {
+    const auto source = NKWebKit::LoadGuest(&from, __func__);
+    auto target = NKWebKit::LoadGuest(self, __func__);
+    NKWebKit::Transforms::Blend2(target, source, progress, NKWebKit::Transforms::CompositeOperation::Replace, true);
+    NKWebKit::StoreGuest(self, target, __func__);
+}
+
+void APS5_VABI _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(WebCore::TransformationMatrix* self, const WebCore::TransformationMatrix& from, double progress) {
+    const auto source = NKWebKit::LoadGuest(&from, __func__);
+    auto target = NKWebKit::LoadGuest(self, __func__);
+    NKWebKit::Transforms::Blend4(target, source, progress, NKWebKit::Transforms::CompositeOperation::Replace, true);
+    NKWebKit::StoreGuest(self, target, __func__);
 }
 
 }

@@ -33,5 +33,8 @@ extern "C" {
 WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix7scale3dEddd(WebCore::TransformationMatrix* self, double sx, double sy, double sz);
 WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix8rotate3dEdddd(WebCore::TransformationMatrix* self, double x, double y, double z, double angle);
 void* APS5_VABI _ZNK7WebCore20TransformationMatrix7inverseEv(void* result, const WebCore::TransformationMatrix* self);
+void APS5_VABI _ZN7WebCore20TransformationMatrix5blendERKS0_d(WebCore::TransformationMatrix* self, const WebCore::TransformationMatrix& from, double progress);
+void APS5_VABI _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(WebCore::TransformationMatrix* self, const WebCore::TransformationMatrix& from, double progress);
+void APS5_VABI _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(WebCore::TransformationMatrix* self, const WebCore::TransformationMatrix& from, double progress);
 
 }

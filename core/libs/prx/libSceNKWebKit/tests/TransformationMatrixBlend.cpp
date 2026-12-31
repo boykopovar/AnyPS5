@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 using NKWebKit::Transforms::BlendMatrix;
 using WebCore::TransformationMatrix;
@@ -102,6 +104,80 @@ static void TestBlend() {
     }
 }
 
+static void TestBlendExports() {
+    TransformationMatrix identity{};
+    _ZN7WebCore20TransformationMatrix5blendERKS0_d(&identity, TransformationMatrix{}, 0.5);
+    Require(Near(identity, {}));
+
+    const TransformationMatrix from2d{{{2, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {10, 4, 0, 1}}};
+    const TransformationMatrix to2d{{{4, 0, 0, 0}, {0, 3, 0, 0}, {0, 0, 1, 0}, {20, 8, 0, 1}}};
+    const TransformationMatrix half2d{{{3, 0, 0, 0}, {0, 2, 0, 0}, {0, 0, 1, 0}, {15, 6, 0, 1}}};
+    for (const auto& [progress, expected] : {std::pair{0.0, from2d}, std::pair{0.5, half2d}, std::pair{1.0, to2d}}) {
+        TransformationMatrix matrix = to2d;
+        _ZN7WebCore20TransformationMatrix5blendERKS0_d(&matrix, from2d, progress);
+        Require(Near(matrix, expected));
+        matrix = to2d;
+        _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&matrix, from2d, progress);
+        Require(Near(matrix, expected));
+        matrix = to2d;
+        _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&matrix, from2d, progress);
+        Require(Near(matrix, expected));
+    }
+
+    TransformationMatrix flat = Rotation(0, 0, 1, 10);
+    _ZN7WebCore20TransformationMatrix5blendERKS0_d(&flat, Rotation(0, 0, 1, 350), 0.75);
+    Require(Near(flat, Rotation(0, 0, 1, 5)));
+    flat = Rotation(0, 0, 1, 10);
+    _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&flat, Rotation(0, 0, 1, 350), 0.75);
+    Require(Near(flat, Rotation(0, 0, 1, 5)));
+
+    const TransformationMatrix from3d{{{2, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 2, 0}, {10, 0, 4, 1}}};
+    const TransformationMatrix to3d{{{4, 0, 0, 0}, {0, 3, 0, 0}, {0, 0, 6, 0}, {20, 8, 12, 1}}};
+    const TransformationMatrix half3d{{{3, 0, 0, 0}, {0, 2, 0, 0}, {0, 0, 4, 0}, {15, 4, 8, 1}}};
+    TransformationMatrix matrix = to3d;
+    _ZN7WebCore20TransformationMatrix5blendERKS0_d(&matrix, from3d, 0.5);
+    Require(Near(matrix, half3d));
+    matrix = to3d;
+    _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&matrix, from3d, 0.5);
+    Require(Near(matrix, half3d));
+    matrix = to3d;
+    _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&matrix, from3d, 0.5);
+    Require(Near(matrix, {{{3, 0, 0, 0}, {0, 2, 0, 0}, {0, 0, 1, 0}, {15, 4, 0, 1}}}));
+
+    TransformationMatrix turned = Rotation(0, 1, 0, 90);
+    _ZN7WebCore20TransformationMatrix5blendERKS0_d(&turned, Rotation(0, 1, 0, 30), 0.5);
+    Require(Near(turned, Rotation(0, 1, 0, 60)));
+    turned = Rotation(0, 1, 0, 90);
+    _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&turned, Rotation(0, 1, 0, 30), 0.5);
+    Require(Near(turned, Rotation(0, 1, 0, 60)));
+
+    const TransformationMatrix singular{{{0, 0, 0, 0}, {0, 2, 0, 0}, {0, 0, 2, 0}, {5, 0, 0, 1}}};
+    for (const double progress : {0.0, 0.25, 0.5, 1.0}) {
+        matrix = to3d;
+        _ZN7WebCore20TransformationMatrix5blendERKS0_d(&matrix, singular, progress);
+        Require(Near(matrix, progress < 0.5 ? singular : to3d));
+        matrix = to3d;
+        _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&matrix, singular, progress);
+        Require(Near(matrix, progress < 0.5 ? singular : to3d));
+        matrix = singular;
+        _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&matrix, from3d, progress);
+        Require(Near(matrix, progress < 0.5 ? from3d : singular));
+    }
+
+    matrix = to3d;
+    _ZN7WebCore20TransformationMatrix5blendERKS0_d(&matrix, matrix, 0.5);
+    Require(Near(matrix, to3d));
+
+    const double inf = std::numeric_limits<double>::infinity();
+    TransformationMatrix infiniteShift{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {inf, 0, 0, 1}}};
+    TransformationMatrix copy = infiniteShift;
+    _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&copy, infiniteShift, 0.5);
+    Require(std::isinf(copy.m_matrix[3][0]) && copy.m_matrix[3][0] > 0);
+    copy = infiniteShift;
+    _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&copy, infiniteShift, 0.5);
+    Require(std::isinf(copy.m_matrix[3][0]) && copy.m_matrix[3][0] > 0);
+}
+
 template<typename TFunction>
 static bool IsRefused(TFunction function) {
     const auto before = NotImplementedCalls_nid_no_patch();
@@ -125,7 +201,14 @@ static void TestGuestPointers() {
         Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix7scale3dEddd(bad, 1, 2, 3); }));
         Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix8rotate3dEdddd(bad, 1, 2, 3, 4); }));
         Require(IsRefused([&] { _ZNK7WebCore20TransformationMatrix7inverseEv(&inverse, bad); }));
+        Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix5blendERKS0_d(bad, matrix, 0.5); }));
+        Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(bad, matrix, 0.5); }));
+        Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(bad, matrix, 0.5); }));
     }
+    const auto& badRef = *Unmapped<TransformationMatrix>();
+    Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix5blendERKS0_d(&matrix, badRef, 0.5); }));
+    Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&matrix, badRef, 0.5); }));
+    Require(IsRefused([&] { _ZN7WebCore20TransformationMatrix6blend4ERKS0_d(&matrix, badRef, 0.5); }));
     Require(Near(matrix, {}));
 }
 
@@ -151,11 +234,17 @@ static void TestVersions() {
     matrix = {};
     NKWebKit::Transforms::Rotate(matrix, 360);
     Require(matrix.m_matrix[0][1] && Near(matrix, {}));
+    matrix = {};
+    _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&matrix, TransformationMatrix{}, 0.5);
+    Require(matrix.m_matrix[0][1] && Near(matrix, {}));
 
     for (const std::uint32_t version : {0x08000000U, 0x09000000U}) {
         ProgramSdkVersion::Set(version);
         matrix = {};
         NKWebKit::Transforms::Rotate(matrix, 360);
+        Require(!matrix.m_matrix[0][1]);
+        matrix = {};
+        _ZN7WebCore20TransformationMatrix6blend2ERKS0_d(&matrix, TransformationMatrix{}, 0.5);
         Require(!matrix.m_matrix[0][1]);
         Require(NKWebKit::Transforms::Decompose4(perspective, decomposed) == (version == 0x08000000U));
     }
@@ -167,6 +256,7 @@ int main() {
     TestRotateAndScale();
     TestInverse();
     TestBlend();
+    TestBlendExports();
     TestVersions();
     return 0;
 }
