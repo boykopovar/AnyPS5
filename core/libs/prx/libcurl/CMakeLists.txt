@@ -14,7 +14,7 @@ if(NOT curlMbedDefinitions)
     set(curlMbedDefinitions "")
 endif()
 get_target_property(curlNgBinaryDir nghttp2_static BINARY_DIR)
-set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/FileBackend.cmake]=])\n")
+set(curlProjectSetup "include([=[${curlRepositoryRoot}/cmake/FloatContraction.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/FileBackend.cmake]=])\n")
 if(DEFINED CMAKE_C_COMPILER_LAUNCHER)
     file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake
         CONTENT "set(CMAKE_C_COMPILER_LAUNCHER [=[@CMAKE_C_COMPILER_LAUNCHER@]=])\n" @ONLY)

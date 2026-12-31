@@ -29,6 +29,10 @@ class JpegToolchainFixture(unittest.TestCase):
             sources = "probe.c probe.cpp" if launcher else "probe.c"
             (jpeg / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.20)
 project(JpegToolchainChild LANGUAGES {languages})
+get_directory_property(options COMPILE_OPTIONS)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT options MATCHES "-ffp-contract=off")
+    message(FATAL_ERROR "nested JPEG build may contract floating-point expressions")
+endif()
 add_library(turbojpeg STATIC {sources})
 if(MSVC)
     set_target_properties(turbojpeg PROPERTIES OUTPUT_NAME turbojpeg-static)
