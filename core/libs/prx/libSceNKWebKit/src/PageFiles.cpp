@@ -49,6 +49,11 @@ bool PageFiles::HasOpenSheet() const {
     return std::ranges::any_of(files, [](const File& file) { return std::ranges::any_of(file->uses, [](const SheetUse& use) { return !use.isInactive; }); });
 }
 
+bool PageFiles::HasLoaded(const std::string& address) const {
+    const auto file = Find(address.substr(0, address.find('#')));
+    return file && file->isDone;
+}
+
 bool PageFiles::HasTrackedFile() const {
     return std::ranges::any_of(files, &PageFile::isTracked);
 }

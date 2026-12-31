@@ -64,6 +64,7 @@ public:
     void Close();
     std::size_t HeldBy() const;
     bool HasOpenSheet() const;
+    bool HasLoaded(const std::string& address) const;
     bool HasTrackedFile() const;
 
     DocumentFiles finder;

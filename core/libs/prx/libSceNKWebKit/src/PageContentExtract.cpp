@@ -3,7 +3,9 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -154,8 +156,11 @@ void APS5_VABI WKFrameGetMainResourceData(const void* frameRef, WKResultErrorFun
 }
 
 void APS5_VABI WKFrameGetResourceData(const void* frameRef, const void* urlRef, WKResultErrorFunction callback, void* context) {
-    NKWebKit::Cast<NKWebKit::URL>(urlRef, __func__);
-    AskForData(frameRef, context, callback, __func__, [](const NKWebKit::DocumentLoad&) { return std::vector<std::uint8_t>(); });
+    const auto address = NKWebKit::ParseURL(NKWebKit::Cast<NKWebKit::URL>(urlRef, __func__)->text).text;
+    AskForData(frameRef, context, callback, __func__, [address](const NKWebKit::DocumentLoad& document) {
+        if (document.files && document.files->HasLoaded(address)) NotImplemented_nid_no_patch("WKFrameGetResourceData: the content of a style sheet or an image");
+        return std::vector<std::uint8_t>();
+    });
 }
 
 void APS5_VABI WKFrameGetWebArchive(const void* frameRef, WKResultErrorFunction callback, void* context) {
