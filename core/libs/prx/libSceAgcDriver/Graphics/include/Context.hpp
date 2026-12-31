@@ -306,6 +306,7 @@ struct Context {
     mutable std::shared_ptr<BufferPool> bufferPool;
     TextureCache* textureCache = nullptr;
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    bool persistPipelineJournal = true;
     bool depthClamp = false;
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
@@ -465,6 +466,7 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    VkDeviceSize maxMemoryAllocationSize = VK_WHOLE_SIZE;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {

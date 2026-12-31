@@ -8844,6 +8844,42 @@ void limitDescriptorRunTests() {
         }
         Require(mock.live == 0, "the cache checks of a PS4 V# of the range limit leaked Vulkan objects");
     }
+    for (const bool grow : {false, true}) {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto setSecond = [&](bool present) {
+            auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+            if (present) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, second, secondBytes, true, true, true);
+            else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, second);
+            GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        };
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        auto run = makeBinding(Role::GuestBuffers, 0, 1, vsharp(base, limit));
+        run.bufferWritten = {false};
+        vertex.bindings.push_back(run);
+        mock = MockVulkan{};
+        const auto context = mockContext();
+        if (grow) setSecond(false);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::Recorder recorder(context);
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto built = findWrite(0).buffers[0].range;
+            setSecond(grow);
+            const std::array<AgcDriver::Graphics::CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto moved = resources.MovedReadOnlyBuffers(stages, recorder, &color);
+            if (!grow) setSecond(true);
+            const std::size_t shortBytes = runTailBytes - secondBytes;
+            Require(built == (grow ? shortBytes : runTailBytes), "a PS4 title's V# of the range limit was not built up to the end of its registered run");
+            Require(moved && moved->size() == 1 && moved->front().size == (grow ? runTailBytes : shortBytes),
+                    std::string("a PS4 title's V# of the range limit with unchanged words kept its old size after its registered run got ") + (grow ? "longer" : "shorter"));
+            recorder.Sync();
+        }
+        Require(mock.live == 0, "a PS4 title's V# of the range limit whose registered run changed leaked Vulkan objects");
+    }
     {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
         GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, unreadable);
@@ -9776,6 +9812,44 @@ void resourceTests() {
         const std::array<AgcDriver::Graphics::CompiledShader, 2> boundedStages{{{ShaderRecompiler::ShaderStage::Vertex, &bounded, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
         moved = boundedResources.MovedReadOnlyBuffers(boundedStages, recorder, &state.color);
         Require(moved.has_value() && moved->empty(), "a cached build whose strided buffer is read 4 bytes into the render target took it as moved for the same words and target (" + listed(moved) + ")");
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> unclippedStages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        moved = resources.MovedReadOnlyBuffers(unclippedStages, recorder, nullptr);
+        Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 232u && moved->front().size == 240, "a strided buffer with the same words took the fast path when the render target disappeared (" + listed(moved) + ")");
+        auto farColor = state.color;
+        farColor.address += 0x10000000u;
+        ShaderRecompiler::RecompileResult swizzledVertex;
+        swizzledVertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {true}; }));
+        AgcDriver::Graphics::ShaderResources swizzledResources(context, swizzledVertex, fragment, farColor, 0, 0);
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> swizzledStages{{{ShaderRecompiler::ShaderStage::Vertex, &swizzledVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        moved = swizzledResources.MovedReadOnlyBuffers(swizzledStages, recorder, &state.color);
+        Require(!moved.has_value(), "a written swizzled buffer with the same words was not refused when the render target moved into its tail (" + listed(moved) + ")");
+        std::vector<std::byte> storage(0x8000u);
+        auto* mappedBlock = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(storage.data()) + 0x3fffu) & ~std::uintptr_t{0x3fffu});
+        constexpr std::size_t mappedBytes = 0x4000u;
+        auto oversizedContext = context;
+        oversizedContext.limits.maxStorageBufferRange = 0x8000u;
+        ShaderRecompiler::RecompileResult oversizedVertex;
+        oversizedVertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(mappedBlock, 0xffffffffu)));
+        AgcDriver::Graphics::ShaderResources oversizedResources(oversizedContext, oversizedVertex, fragment, farColor, 0, 0);
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> oversizedStages{{{ShaderRecompiler::ShaderStage::Vertex, &oversizedVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        {
+            struct AllocationGuard {
+                void* base;
+                std::size_t bytes;
+                AllocationGuard(void* p, std::size_t n) : base(p), bytes(n) {
+                    auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+                    GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, base, bytes, true, true, true);
+                    GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+                }
+                ~AllocationGuard() {
+                    auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+                    GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, base);
+                    GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+                }
+            } registered{mappedBlock, mappedBytes};
+            moved = oversizedResources.MovedReadOnlyBuffers(oversizedStages, recorder, &farColor);
+            Require(!moved.has_value(), "an oversized buffer built empty was not refused once memory was registered at its base (" + listed(moved) + ")");
+        }
         recorder.Sync();
     }
     Require(mock.live == 0, "the strided buffer's moved check leaked Vulkan objects");
@@ -12356,6 +12430,9 @@ void sampleOrderTests() {
             }
             return true;
         };
+        const auto evaluated = [&](const std::vector<DepthOrderEvent>& events, VkImageAspectFlags aspects, VkExtent2D grid, std::span<const VkSampleLocationEXT> locations) {
+            return events.size() >= 3 && located(events[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, aspects, grid, locations) && located(events[1], VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspects, grid, locations) && located(events.back(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, aspects, grid, locations);
+        };
         constexpr VkImageAspectFlags depthStencil = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         std::vector<std::shared_ptr<void>> kept;
         for (const bool standIn : {true, false}) {
@@ -12388,7 +12465,7 @@ void sampleOrderTests() {
             CommandStateLog::expectStateLog({CommandStateLog::stateLine("viewport", 0.0f, 0.0f, 64.0f, 32.0f, 0.0f, 1.0f)}, "a draw changing only the viewport after the sample order pass");
             const auto events = onTarget();
             if (standIn) {
-                Require(events.size() == 3 && located(events[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, depthStencil, {1, 1}, pixelZero) && events[1].copy && events[1].from == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && located(events[2], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, depthStencil, {1, 1}, pixelZero), "the depth swap did not copy its target between transitions that name the stand-in sample locations it was rendered with");
+                Require(events.size() == 4 && evaluated(events, depthStencil, {1, 1}, pixelZero) && events[2].copy && events[2].from == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, "the depth swap did not copy its target between transitions that leave the attachment layout and name the stand-in sample locations it was rendered with");
             } else {
                 Require(events.size() == 1 && events[0].copy && events[0].from == VK_IMAGE_LAYOUT_GENERAL, "the depth swap of a pass without sample locations transitioned its target");
             }
@@ -12403,7 +12480,7 @@ void sampleOrderTests() {
         std::copy(grid.begin(), grid.end(), depth.locations.begin());
         RecordDepthSampleLocations(context, commands, depth);
         const auto events = onTarget();
-        Require(events.size() == 2 && located(events[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT, {2, 2}, grid) && located(events[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_DEPTH_BIT, {2, 2}, grid), "a depth target drawn on a 2x2 sample location grid was not left in the general layout through transitions that name that grid's locations");
+        Require(events.size() == 3 && evaluated(events, VK_IMAGE_ASPECT_DEPTH_BIT, {2, 2}, grid), "a depth target drawn on a 2x2 sample location grid was not left in the general layout through transitions that leave the attachment layout and name that grid's locations");
         kept.clear();
         ClearSampleOrders(context.device);
         Require(mock.live == 0, "the depth swap tests leaked Vulkan objects");

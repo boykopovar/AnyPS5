@@ -50,6 +50,15 @@ extern "C" {
     resume(exception);
     std::abort();
 }
+[[noreturn]] void NativeRethrow() asm("___cxa_rethrow");
+[[noreturn]] void NativeRethrow() {
+    if (LibcException::HostHoldsGuestException()) LibcException::RethrowHostCatch();
+    using Rethrow = void (*)();
+    const auto rethrow = reinterpret_cast<Rethrow>(dlsym(RTLD_NEXT, "__cxa_rethrow"));
+    if (!rethrow) std::abort();
+    rethrow();
+    std::abort();
+}
 }
 #endif
 
