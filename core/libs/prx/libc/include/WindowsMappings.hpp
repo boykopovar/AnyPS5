@@ -788,7 +788,7 @@ public:
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             const auto& view = it->second;
             if (!view.resident) {
-                if (view.aliasDemoted || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || !writable(view.protection)) return true;
+                if (view.aliasDemoted || view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || !writable(view.protection)) return true;
                 continue;
             }
             if (view.aliasDemoted) return true;
@@ -805,7 +805,7 @@ public:
             for (auto it = firstView; it != views.end() && it->first < last; ++it) {
                 const auto& view = it->second;
                 if (view.aliasDemoted) return false;
-                if (!view.resident && (view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || !writable(view.protection))) return false;
+                if (!view.resident && (view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || !writable(view.protection))) return false;
             }
         }
         struct TrapRegion {

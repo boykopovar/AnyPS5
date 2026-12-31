@@ -139,9 +139,14 @@ void CheckPinned() {
 
 void CheckSharedAliasLock() {
     SRWLOCK holderLock = SRWLOCK_INIT;
+    std::atomic<bool> held{false};
+    std::atomic<bool> mutating{false};
     static SRWLOCK* activeHolder = nullptr;
+    static std::atomic<bool>* activeMutating = nullptr;
     activeHolder = &holderLock;
+    activeMutating = &mutating;
     Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t begin, std::uintptr_t end) {
+        activeMutating->store(true, std::memory_order_release);
         AcquireSRWLockExclusive(activeHolder);
         Store(begin, end);
         ReleaseSRWLockExclusive(activeHolder);
@@ -149,8 +154,6 @@ void CheckSharedAliasLock() {
     firstView = Map(physical, 2 * Block);
     std::memset(firstView, Fresh, 2 * Block);
     Require(GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(firstView + Block), Page), "a direct memory page in the second block was not trapped");
-    std::atomic<bool> held{false};
-    std::atomic<bool> mutating{false};
     std::atomic<bool> leased{false};
     std::atomic<bool> finished{false};
     std::thread device([&] {
@@ -173,8 +176,6 @@ void CheckSharedAliasLock() {
         }
     });
     while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
-    mutating.store(true, std::memory_order_release);
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const auto* second = Map(physical, Block);
     finished.store(true, std::memory_order_release);
     device.join();
