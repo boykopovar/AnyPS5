@@ -169,6 +169,7 @@ void APS5_VABI u_cleanup_nid_postfix() {
         const std::lock_guard lock(MemoryLock);
         Memory = {};
     }
+    IcuTraceCleanup_nid_no_patch();
     const std::lock_guard lock(DirectoryLock);
     DataDirectory.clear();
     TimeZoneDirectory.clear();

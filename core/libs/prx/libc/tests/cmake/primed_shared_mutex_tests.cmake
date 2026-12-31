@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+    add_test_executable(primed_shared_mutex_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/PrimedSharedMutex.cpp)
+    target_include_directories(primed_shared_mutex_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(primed_shared_mutex_tests)
+    add_test(NAME primed_shared_mutex COMMAND primed_shared_mutex_tests)
+    set_tests_properties(primed_shared_mutex PROPERTIES TIMEOUT 60)
+endif()
