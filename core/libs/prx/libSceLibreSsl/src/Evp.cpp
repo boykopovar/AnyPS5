@@ -430,7 +430,7 @@ int DigestFinal(EvpMdContext& context, unsigned char* digest, std::uint32_t* siz
     return result;
 }
 
-int CopyContext(EvpMdContext& to, const EvpMdContext& from, const char* function) {
+int CopyContext(EvpMdContext& to, const EvpMdContext& from, const char* function, EvpMdContext* guestTo = nullptr, EvpMdContext* guestFrom = nullptr) {
     if (!from.digest) return Fail(InputNotInitialized);
     RequireNoEngineOrKey(from, function);
     if (&to == &from) return 1;
@@ -439,7 +439,7 @@ int CopyContext(EvpMdContext& to, const EvpMdContext& from, const char* function
         reused = to.mdData;
         to.flags |= FlagReuse;
     }
-    CleanupContext(to, function);
+    CleanupContext(to, function, guestTo);
     std::memcpy(&to, &from, sizeof(to));
     to.mdData = nullptr;
     to.pkeyContext = nullptr;
@@ -464,11 +464,25 @@ int CopyContext(EvpMdContext& to, const EvpMdContext& from, const char* function
     if (from.pkeyContext) {
         to.pkeyContext = PkeyContextDuplicate_nid_no_patch(static_cast<PkeyContext*>(from.pkeyContext));
         if (!to.pkeyContext) {
-            CleanupContext(to, function);
+            CleanupContext(to, function, guestTo);
             return 0;
         }
     }
-    if (to.digest->copy) return to.digest->copy(&to, &from);
+    if (to.digest->copy) {
+        if (!guestTo || !guestFrom) return to.digest->copy(&to, &from);
+        CopyGuestOutFaulting(guestTo, to, function);
+        CopyGuestOutFaulting(guestFrom, from, function);
+        try {
+            const int result = to.digest->copy(guestTo, guestFrom);
+            CopyGuestInFaulting(guestTo, to, function);
+            CopyGuestInFaulting(guestFrom, const_cast<EvpMdContext&>(from), function);
+            return result;
+        } catch (...) {
+            CopyGuestInFaulting(guestTo, to, function);
+            CopyGuestInFaulting(guestFrom, const_cast<EvpMdContext&>(from), function);
+            throw;
+        }
+    }
     return 1;
 }
 
@@ -561,7 +575,7 @@ int HmacInit(HmacContext& context, const void* key, int length, const EvpMd* md,
         if (!DigestUpdate(context.outerContext, pad, block, function, guestOuter)) return 0;
     }
     if (cleanupAttempted) *cleanupAttempted = false;
-    return CopyContext(context.mdContext, context.innerContext, function) ? 1 : 0;
+    return CopyContext(context.mdContext, context.innerContext, function, guestMd, guestInner) ? 1 : 0;
 }
 
 int HmacUpdate(HmacContext& context, const unsigned char* data, std::size_t length, const char* function, HmacContext* guestContext = nullptr) {
@@ -576,7 +590,7 @@ int HmacFinal(HmacContext& context, unsigned char* digest, std::uint32_t* length
     std::uint32_t innerLength = 0;
     if (!DigestFinal(context.mdContext, inner, &innerLength, function, cleanupAttempted, guestMd)) return 0;
     if (cleanupAttempted) *cleanupAttempted = false;
-    if (!CopyContext(context.mdContext, context.outerContext, function)) return 0;
+    if (!CopyContext(context.mdContext, context.outerContext, function, guestMd, guestContext ? &guestContext->outerContext : nullptr)) return 0;
     if (!DigestUpdate(context.mdContext, inner, innerLength, function, guestMd)) return 0;
     if (!DigestFinal(context.mdContext, digest, length, function, cleanupAttempted, guestMd)) return 0;
     return 1;
