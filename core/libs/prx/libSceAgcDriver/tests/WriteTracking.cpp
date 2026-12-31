@@ -3479,6 +3479,7 @@ void CheckAdoptLatestEpoch() {
 }
 
 void CheckBlocksUnchangedSince() {
+    constexpr std::size_t Page = 4096;
     constexpr std::size_t bytes = 3 * Block;
     auto* memory = static_cast<std::uint8_t*>(AllocateWatched(bytes));
     const auto base = reinterpret_cast<std::uint64_t>(memory);
@@ -3504,6 +3505,12 @@ void CheckBlocksUnchangedSince() {
     Require(drvGen > observed, "driver write did not advance generation");
     BlocksUnchangedSince(queries, unchanged);
     Require(unchanged[0] == 1 && unchanged[1] == 0 && unchanged[2] == 1, "driver write did not invalidate only its own block");
+    const std::array<UnchangedQuery, 1> besideQueries{{{base + Block + Page, Page, observed}}};
+    std::array<std::uint8_t, 1> besideUnchanged{};
+    RangesUnchangedSince(besideQueries, besideUnchanged);
+    Require(besideUnchanged[0] == 1, "a driver write in another page of the same block invalidated an unchanged range");
+    BlocksUnchangedSince(besideQueries, besideUnchanged);
+    Require(besideUnchanged[0] == 0, "a block-level unchanged query ignored a driver write in the same block");
 
     static_cast<volatile std::uint8_t*>(memory)[2 * Block + 8] = 0x44;
     const auto cpuGen = CollectWritesUncached(base + 2 * Block, Block);

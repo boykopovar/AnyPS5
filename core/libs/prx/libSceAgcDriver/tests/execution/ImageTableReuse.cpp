@@ -75,6 +75,13 @@ alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 30> TableDirectSamplerCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4280902u, 0x24000010u, 0x360200bfu, 0x7e020d01u,
+    0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c8f08u, 0x01090401u, 0x7e120202u,
+    0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e020d00u, 0x082802f7u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
 };
@@ -168,10 +175,9 @@ void Fill(const GuestBlock& block, std::uint32_t texture, float bias) {
     for (std::uint32_t texel = 0; texel < Width * Height; ++texel) block.Texels(texture)[texel] = bias + static_cast<float>(texture) * 100.0f + static_cast<float>(texel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, const std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::uint32_t entries = Records) {
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, const std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::uint32_t entries = Records, std::span<const std::uint32_t> code = TableCode) {
     const auto srtAddress = AddressOf(srt);
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
-    const std::span<const std::uint32_t> code(TableCode);
     const std::span<const std::uint32_t> table(block.Table(), entries * Stride / 4u);
     const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
         {AddressOf(code.data()), std::as_bytes(code)},
@@ -215,10 +221,10 @@ void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32
     device.WaitIdle();
 }
 
-std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, std::uint32_t* keys = Keys.data()) {
+std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, std::uint32_t* keys = Keys.data(), const std::uint32_t* code = TableCode.data()) {
     keys[0] = record;
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
-    device.Dispatch(result, 1, 1, 1, {}, AddressOf(TableCode.data()));
+    device.Dispatch(result, 1, 1, 1, {}, AddressOf(code));
     device.WaitIdle();
     std::vector<std::uint32_t> red(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u];
@@ -276,6 +282,18 @@ void ExpectWrites(const AgcDriver::Graphics::ImageTableReuseCounts& before, std:
 void Expect(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t reused, std::uint64_t resolved, const std::string& what) {
     const auto step = Since(before);
     Require(step.reused == reused && step.resolved == resolved, "image table reuse: " + what + ": " + std::to_string(step.reused) + " reused and " + std::to_string(step.resolved) + " resolved tables, expected " + std::to_string(reused) + " and " + std::to_string(resolved));
+}
+
+void ExpectPatch(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t patched, std::uint64_t carried, std::uint64_t built, const std::string& what) {
+    const auto now = AgcDriver::Graphics::ImageTableReuses();
+    const auto patchedNow = now.patched - before.patched;
+    const auto carriedNow = now.elementsCarried - before.elementsCarried;
+    const auto builtNow = now.elementsBuilt - before.elementsBuilt;
+    if (std::getenv("APS5_NO_TABLE_PATCH") != nullptr) {
+        Require(patchedNow == 0u && carriedNow == 0u, "image table reuse: " + what + ": tables were patched with patching turned off");
+        return;
+    }
+    Require(patchedNow == patched && carriedNow == carried && builtNow == built, "image table reuse: " + what + ": " + std::to_string(patchedNow) + " patched tables carrying " + std::to_string(carriedNow) + " elements and building " + std::to_string(builtNow) + ", expected " + std::to_string(patched) + ", " + std::to_string(carried) + " and " + std::to_string(built));
 }
 
 void RunImageStore(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -448,6 +466,19 @@ bool RunReusedTableRecords(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     Require(firstResources->Revalidate(firstShader, &report) && report.path == ShaderResources::ProofPath::Fast, "image table reuse records: the build that resolved the table did not take the fast proof");
     secondResources.reset();
     firstResources.reset();
+    Fill(plain, Records + 17, 0.875f);
+    SetRecord(block, 17, Records + 17, &plain);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto patched = Compile(device, block, srt, keys);
+    const AgcDriver::Graphics::CompiledShader patchedShader{ShaderStage::Compute, &patched, 0};
+    const auto patchBefore = AgcDriver::Graphics::ImageTableReuses();
+    auto patchedResources = std::make_shared<ShaderResources>(context, patchedShader);
+    ExpectPatch(patchBefore, 1, Records - 1, 1, "a patched table's records");
+    Require(patchedResources->Reusable(), "image table reuse records: the build over the patched table is not reusable");
+    Require(patchedResources->Revalidate(patchedShader, &report), "image table reuse records: the build over the patched table did not prove current");
+    if (extended || std::getenv("APS5_NO_TABLE_PATCH") != nullptr) Require(report.path == ShaderResources::ProofPath::Fast, "image table reuse records: the build over the patched table took the full walk instead of the fast proof");
+    else Require(report.path == ShaderResources::ProofPath::Full, "image table reuse records: with the extended fast proofs off the build over the patched table took the fast proof, so the test no longer reaches the case");
+    patchedResources.reset();
     return true;
 }
 
@@ -955,6 +986,72 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     return true;
 }
 
+bool RunPatchedTableCarry(AgcDriver::VulkanDevice& device) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::puts("guest memory has no write watch: patched table carry cases are not tested");
+        return false;
+    }
+    {
+        GuestBlock block;
+        for (std::uint32_t texture = 0; texture < Records; ++texture) {
+            Fill(block, texture, 0.25f);
+            SetRecord(block, texture, texture);
+        }
+        Fill(block, Moved, 0.5f);
+        for (std::uint32_t key = 0; key < Records; ++key) Keys[key] = key;
+        SetTableInputs(block, Records, Keys.data());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto base = Compile(device, block);
+        Require(Dispatch(device, base, 5) == Row(block.Texels(5)), "image table reuse: the base table before a sampler refusal sampled the wrong entry");
+        auto anisotropic = PointClamp;
+        anisotropic[0] |= 2u << 9u;
+        anisotropic[2] |= (1u << 29u) | (2u << 20u) | (2u << 22u);
+        std::copy(anisotropic.begin(), anisotropic.end(), Srt.begin() + 12);
+        SetRecord(block, 17, Moved);
+        SetTableInputs(block, Records, Keys.data());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto refused = Compile(device, block, Srt.data(), Keys.data(), Records, TableDirectSamplerCode);
+        const auto patchBefore = AgcDriver::Graphics::ImageTableReuses();
+        static_cast<void>(Dispatch(device, refused, 5, Keys.data(), TableDirectSamplerCode.data()));
+        ExpectPatch(patchBefore, 1, Records - 1, 1, "a changed table built with a sampler it refuses");
+        std::copy(PointClamp.begin(), PointClamp.end(), Srt.begin() + 12);
+        SetTableInputs(block, Records, Keys.data());
+        const auto pointAgain = Compile(device, block, Srt.data(), Keys.data(), Records, TableDirectSamplerCode);
+        Require(Dispatch(device, pointAgain, 5, Keys.data(), TableDirectSamplerCode.data()) == Row(block.Texels(5)), "image table reuse: a carried entry refused by one sampler stayed a rejection when the table was used with a point sampler");
+        Require(Dispatch(device, pointAgain, 17, Keys.data(), TableDirectSamplerCode.data()) == Row(block.Texels(Moved)), "image table reuse: the changed record of a table carried across a sampler refusal sampled the wrong entry with a point sampler");
+    }
+    {
+        GuestBlock block;
+        for (std::uint32_t texture = 0; texture < Records; ++texture) Fill(block, texture, 0.25f);
+        Fill(block, Moved, 0.5f);
+        for (std::uint32_t texture = 0; texture < Records; ++texture) SetRecord(block, texture, texture);
+        for (std::uint32_t key = 0; key < Records; ++key) Keys[key] = key;
+        GuestBlock unavailable(UnimportableBytes);
+        const auto released = AddressOf(unavailable.Texels(0));
+        unavailable.KeepUnavailable();
+        const auto invalid = Image(reinterpret_cast<const void*>(released));
+        std::copy(invalid.begin(), invalid.end(), block.Table() + 7 * (Stride / 4u) + 4u);
+        SetTableInputs(block, Records, Keys.data());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto initial = Compile(device, block);
+        Require(Dispatch(device, initial, 5) == Row(block.Texels(5)), "image table reuse: the table with one unmapped entry sampled the wrong mapped entry");
+        SetRecord(block, 7, Moved);
+        SetTableInputs(block, Records, Keys.data());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto fixed = Compile(device, block);
+        auto before = AgcDriver::Graphics::ImageTableReuses();
+        Require(Dispatch(device, fixed, 7) == Row(block.Texels(Moved)), "image table reuse: a table patched after its unmapped entry was repaired sampled the wrong entry");
+        ExpectPatch(before, 1, Records - 1, 1, "a table whose rejected entry was fixed");
+        for (std::uint32_t epoch = 0; epoch < 5; ++epoch) {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            before = AgcDriver::Graphics::ImageTableReuses();
+            Require(Dispatch(device, fixed, 7) == Row(block.Texels(Moved)), "image table reuse: a patched table after its rejected entry was fixed sampled the wrong entry in a later epoch");
+            Expect(before, 1, 0, "a patched table after its rejected entry was fixed, epoch " + std::to_string(epoch));
+        }
+    }
+    return true;
+}
+
 void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& stores) {
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
         Fill(block, texture, 0.25f);
@@ -1032,6 +1129,22 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     const auto keyed = Since(before);
     Require((keyed.reused == 2 && keyed.resolved == 2) || (keyed.reused == 3 && keyed.resolved == 1), "image table reuse: two tables that differ in one record did not keep separate entries");
     ExpectWrites(before, 0, 4, "two tables that differ in one record, alternating");
+    ExpectPatch(before, 1, Records - 1, 1, "two tables that differ in one record");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Fill(block, Records + 17, 0.625f);
+    SetRecord(block, 23, Records + 17);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto moved2 = Compile(device, block);
+    Require(Dispatch(device, moved2, 23) == Row(block.Texels(Records + 17)), "image table reuse: a second moved record sampled the old texture");
+    ExpectPatch(before, 1, Records - 2, 2, "a table that changed one record while another table was kept");
+    before = AgcDriver::Graphics::ImageTableReuses();
+    std::vector<float> storedAgain(Width * Height);
+    for (std::uint32_t texel = 0; texel < Width * Height; ++texel) storedAgain[texel] = -7.0f - static_cast<float>(texel);
+    AgcDriver::GuestMemory::Write(AddressOf(block.Texels(11)), std::as_bytes(std::span(storedAgain)));
+    Require(Dispatch(device, moved2, 23) == Row(block.Texels(Records + 17)), "image table reuse: a table patched over a written entry sampled the wrong changed record");
+    Require(Dispatch(device, moved2, 11) == Row(storedAgain.data()), "image table reuse: a patched table kept stale texels over a written entry");
+    ExpectPatch(before, 1, Records - 4, 4, "a table whose texels were written");
 
     SetOutput(block.Texels(13));
     const auto writer = Compile(device, block);
@@ -1161,6 +1274,7 @@ int main(int argc, char** argv) {
         RunTests(*device, block, stores);
         RunPendingWriteBack(*device, pending);
         RunViewedStore(*device, viewed, plain);
+        if (!RunPatchedTableCarry(*device)) return VulkanTestSkipped;
         std::puts("image table reuse tests passed");
         return 0;
     } catch (const std::exception& error) {

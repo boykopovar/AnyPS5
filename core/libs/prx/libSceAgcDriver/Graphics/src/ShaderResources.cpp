@@ -614,6 +614,9 @@ struct TextureCounters {
     std::atomic<std::uint64_t> tableEntryMemoHits{0};
     std::atomic<std::uint64_t> tablesReplayed{0};
     std::atomic<std::uint64_t> tablesResolved{0};
+    std::atomic<std::uint64_t> tablesPatched{0};
+    std::atomic<std::uint64_t> elementsCarried{0};
+    std::atomic<std::uint64_t> elementsBuilt{0};
     std::atomic<std::uint64_t> tableWritesKept{0};
     std::atomic<std::uint64_t> tableWritesMade{0};
     std::atomic<std::uint64_t> variantSurfaces{0};
@@ -795,7 +798,7 @@ void reportTextureCounters() {
     auto last = counters.lastReport.load();
     if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
-    AgcDriver::ProfilePrint_nid_no_patch("[textures] sampled created: %llu from storage images, %llu cleared on the GPU, %llu uploaded on the GPU from host imports, %llu snapshots (%llu snapshot reads over recorded writes inside cachedTexture, %llu storage-path fallbacks); stage-A records %llu: %llu fast hits, %llu full lookups; storage images %llu hits, %llu created, %llu own-object refreshes; image tables %llu reused (%llu found cached by the entry memo), %llu resolved; dynamic-resolution variants: %llu surfaces, %llu entries substituted, %llu entries rejected; %llu one-layer 2D array entries bound to the 2D texture of their surface; untracked snapshots %llu kept by the write-watch hint, %llu compared; views kept through a pending alias: %llu lookups, %llu revalidations\n", count(counters.fromStorage), count(counters.cleared), count(counters.imported), count(counters.snapshots), count(counters.pendingReads), count(counters.storageFallbacks), count(counters.records), count(counters.fastHits), count(counters.fastMisses), count(counters.storageHits), count(counters.storageCreated), count(counters.ownRefreshes), count(counters.tablesReused), count(counters.tableEntryMemoHits), count(counters.tablesResolved), count(counters.variantSurfaces), count(counters.variantSubstituted), count(counters.variantRejected), count(counters.arrayViewsShared), count(counters.untrackedKept), count(counters.untrackedCompared), count(counters.aliasViews), count(counters.aliasRefreshes));
+    AgcDriver::ProfilePrint_nid_no_patch("[textures] sampled created: %llu from storage images, %llu cleared on the GPU, %llu uploaded on the GPU from host imports, %llu snapshots (%llu snapshot reads over recorded writes inside cachedTexture, %llu storage-path fallbacks); stage-A records %llu: %llu fast hits, %llu full lookups; storage images %llu hits, %llu created, %llu own-object refreshes; image tables %llu reused (%llu found cached by the entry memo), %llu resolved (%llu patched, %llu elements carried, %llu elements built); dynamic-resolution variants: %llu surfaces, %llu entries substituted, %llu entries rejected; %llu one-layer 2D array entries bound to the 2D texture of their surface; untracked snapshots %llu kept by the write-watch hint, %llu compared; views kept through a pending alias: %llu lookups, %llu revalidations\n", count(counters.fromStorage), count(counters.cleared), count(counters.imported), count(counters.snapshots), count(counters.pendingReads), count(counters.storageFallbacks), count(counters.records), count(counters.fastHits), count(counters.fastMisses), count(counters.storageHits), count(counters.storageCreated), count(counters.ownRefreshes), count(counters.tablesReused), count(counters.tableEntryMemoHits), count(counters.tablesResolved), count(counters.tablesPatched), count(counters.elementsCarried), count(counters.elementsBuilt), count(counters.variantSurfaces), count(counters.variantSubstituted), count(counters.variantRejected), count(counters.arrayViewsShared), count(counters.untrackedKept), count(counters.untrackedCompared), count(counters.aliasViews), count(counters.aliasRefreshes));
     AgcDriver::ProfilePrint_nid_no_patch("[textures] page digests: %llu snapshots made as page digests, %llu snapshot compares against page digests\n", count(counters.digested), count(counters.digestCompares));
     if (GuestMemory::DigestEpochMemo() != GuestMemory::DigestMemoMode::Off) AgcDriver::ProfilePrint_nid_no_patch("%s", GuestMemory::DigestMemoReport().c_str());
 }
@@ -3513,6 +3516,11 @@ bool TableReplay() {
     return !disabled;
 }
 
+bool TablePatchEnabled() {
+    static const bool disabled = std::getenv("APS5_NO_TABLE_PATCH") != nullptr;
+    return !disabled;
+}
+
 struct TableState {
     std::uint64_t unwatched = 0;
     std::uint64_t allocations = 0;
@@ -3545,6 +3553,7 @@ struct ReusedTableElement {
     std::uint32_t representative = NoRepresentative;
     bool partner = false;
     bool compared = false;
+    bool shareable = true;
 };
 
 struct ReusedTable {
@@ -3667,6 +3676,94 @@ std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecomp
     auto table = std::move(*found);
     cache.tables.erase(found);
     return table;
+}
+
+struct PatchElement {
+    TextureKey key{};
+    std::weak_ptr<Texture> texture;
+    GuestTextureResource resource{};
+    std::uint64_t guestBytes = 0;
+    GuestMemory::UnchangedQuery query{};
+    bool present = false;
+    bool carry = false;
+    bool firstLayer = false;
+    bool shareable = true;
+    std::shared_ptr<Texture> locked;
+};
+
+struct PatchDonor {
+    std::uint64_t pendingSerial = 0;
+    std::vector<PatchElement> elements;
+};
+
+PatchDonor BuildNearDonor(const ReusedTable& best, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
+    PatchDonor donor;
+    donor.pendingSerial = best.pendingSerial;
+    donor.elements.resize(binding.count);
+    const auto words = binding.guestDescriptor.data();
+    std::size_t queryIndex = 0;
+    for (std::size_t position = 0; position < best.elements.size(); ++position) {
+        const auto element = best.order.empty() ? static_cast<std::uint32_t>(position) : best.order[position];
+        if (element >= binding.count) continue;
+        const auto& entry = best.elements[element];
+        const bool normal = !entry.rejected && !entry.live && !entry.substitute && !entry.partner;
+        if (!normal || entry.compared) continue;
+        if (queryIndex >= best.queries.size()) return {};
+        const auto query = best.queries[queryIndex++];
+        const auto offset = static_cast<std::size_t>(element) * 8u;
+        if (std::memcmp(words + offset, best.words.data() + offset, 8u * sizeof(std::uint32_t)) != 0) continue;
+        if (entry.guestBytes == 0u || entry.texture.expired()) continue;
+        auto& carried = donor.elements[element];
+        carried.key = entry.key;
+        carried.texture = entry.texture;
+        carried.resource = entry.resource;
+        carried.guestBytes = entry.guestBytes;
+        carried.firstLayer = entry.firstLayer;
+        carried.shareable = entry.shareable;
+        carried.query = query;
+        carried.present = true;
+    }
+    if (queryIndex != best.queries.size()) return {};
+    return donor;
+}
+
+PatchDonor FindNearTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t epoch, const TableState& state, const ReusedTable* previous = nullptr) {
+    if (!TablePatchEnabled() || !TableReuseEnabled() || epoch == 0 || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return {};
+    if (binding.count == 0u || binding.guestDescriptor.size() < static_cast<std::size_t>(binding.count) * 8u) return {};
+    const auto matches = [&](const ReusedTable& table) {
+        std::size_t matched = 0;
+        const auto words = binding.guestDescriptor.data();
+        const auto* old = table.words.data();
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const auto offset = static_cast<std::size_t>(element) * 8u;
+            if (std::memcmp(words + offset, old + offset, 8u * sizeof(std::uint32_t)) == 0) ++matched;
+        }
+        return matched;
+    };
+    const auto compatible = [&](const ReusedTable& table) {
+        return table.device == device && table.elements.size() == binding.count && table.words.size() == binding.guestDescriptor.size() && table.shapes == binding.imageShapes && table.depthCompare == binding.imageDepthCompare;
+    };
+    auto& cache = ReusedTables();
+    const std::lock_guard lock(cache.mutex);
+    const ReusedTable* best = nullptr;
+    std::size_t bestMatches = 0;
+    if (previous != nullptr && compatible(*previous)) {
+        best = previous;
+        bestMatches = matches(*previous);
+        if (bestMatches == binding.count) return BuildNearDonor(*best, binding, state);
+    }
+    for (auto& holder : cache.tables) {
+        auto& table = *holder;
+        if (!compatible(table)) continue;
+        if (!RebaseTable(table, state)) continue;
+        const auto matched = matches(table);
+        if (matched <= bestMatches) continue;
+        best = &table;
+        bestMatches = matched;
+        if (bestMatches == binding.count) break;
+    }
+    if (best == nullptr || bestMatches < 2u) return {};
+    return BuildNearDonor(*best, binding, state);
 }
 
 bool TableCurrent(ReusedTable& table) {
@@ -9371,7 +9468,6 @@ void ShaderResources::resolveImageTables() {
         const bool mixedExtents = resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
         const auto& representatives = table.representatives;
         markRepresentatives();
-        flushTableKeys([&](std::uint32_t element) { return representatives.empty() || representatives[element] == NoRepresentative; });
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
         if (!partners.empty()) {
@@ -9383,7 +9479,100 @@ void ShaderResources::resolveImageTables() {
                 if (partners[element] != NoRepresentative) order.push_back(element);
             }
         }
+        std::vector<PatchElement> carried;
+        bool patchUsed = false;
+        if (reusable && item != nullptr && !storageTable && TablePatchEnabled()) {
+            auto donor = FindNearTable(context.device, binding, buildEpoch, state, reused.get());
+            if (!donor.elements.empty()) {
+                if (StorageTexture::PendingSerial() != donor.pendingSerial) {
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+                    for (const auto& element : donor.elements) {
+                        if (element.present) ranges.emplace_back(element.resource.baseAddress, element.resource.baseAddress + element.guestBytes);
+                    }
+                    if (StorageTexture::AnyPendingOverlaps(ranges)) donor.elements.clear();
+                }
+                bool aborted = donor.elements.empty();
+                bool any = false;
+                constexpr std::size_t Batch = 64;
+                std::vector<std::uint32_t> batch;
+                batch.reserve(Batch);
+                const auto flushBatch = [&] {
+                    bool landed = false;
+                    const bool pending = AnyPendingCpuWrites(context);
+                    for (const auto element : batch) {
+                        auto& patch = donor.elements[element];
+                        if (!patch.present) continue;
+                        if (pending && CompletePendingCpuWrites(context, patch.resource.baseAddress, static_cast<std::size_t>(patch.guestBytes))) landed = true;
+                        const auto address = patch.resource.baseAddress;
+                        const auto bytes = static_cast<std::size_t>(patch.guestBytes);
+                        if (!HostOnlySampleRanges(address, bytes).empty() || !FlushDepthPlanes(address, bytes).empty() || GuestMemory::CollectWrites(address, bytes) == 0) patch.present = false;
+                    }
+                    if (landed && CurrentTableState() != state) {
+                        donor.elements.clear();
+                        aborted = true;
+                        return std::size_t{0};
+                    }
+                    std::vector<GuestMemory::UnchangedQuery> queries;
+                    std::vector<std::uint32_t> elements;
+                    for (const auto element : batch) {
+                        auto& patch = donor.elements[element];
+                        if (!patch.present) continue;
+                        queries.push_back(patch.query);
+                        elements.push_back(element);
+                    }
+                    std::vector<std::uint8_t> unchanged(queries.size(), 0u);
+                    GuestMemory::RangesUnchangedSince(queries, unchanged);
+                    std::size_t hits = 0;
+                    if (!queries.empty()) {
+                        auto& cache = Textures();
+                        std::lock_guard lock(cache.mutex);
+                        for (std::size_t index = 0; index < elements.size(); ++index) {
+                            if (unchanged[index] == 0u) continue;
+                            auto& patch = donor.elements[elements[index]];
+                            const auto it = findTexture(cache, patch.key);
+                            if (it == cache.entries.end()) continue;
+                            auto expected = patch.texture.lock();
+                            if (expected == nullptr || expected != it->texture) continue;
+                            patch.locked = std::move(expected);
+                            patch.carry = true;
+                            touchTexture(cache, it);
+                            ++hits;
+                        }
+                    }
+                    if (CurrentTableState() != state) {
+                        donor.elements.clear();
+                        aborted = true;
+                        return std::size_t{0};
+                    }
+                    return hits;
+                };
+                for (std::uint32_t element = 0; element < binding.count && !aborted; ++element) {
+                    if (!donor.elements[element].present) continue;
+                    batch.push_back(element);
+                    if (batch.size() < Batch && element + 1u < binding.count) continue;
+                    const auto hits = flushBatch();
+                    batch.clear();
+                    if (aborted) break;
+                    if (!any && hits == 0u) {
+                        donor.elements.clear();
+                        aborted = true;
+                        break;
+                    }
+                    any = any || hits != 0u;
+                }
+                if (!aborted && !batch.empty()) {
+                    const auto hits = flushBatch();
+                    any = any || hits != 0u;
+                }
+                if (!aborted && any) carried = std::move(donor.elements);
+            }
+        }
+        flushTableKeys([&](std::uint32_t element) {
+            if (!carried.empty() && element < carried.size() && carried[element].carry) return false;
+            return representatives.empty() || representatives[element] == NoRepresentative;
+        });
         precompareElements([&](std::uint32_t element) {
+            if (!carried.empty() && element < carried.size() && carried[element].carry) return false;
             return (representatives.empty() || representatives[element] == NoRepresentative) && (partners.empty() || partners[element] == NoRepresentative);
         });
         const auto record = [&](std::uint32_t element) -> ReusedTableElement& {
@@ -9444,6 +9633,34 @@ void ShaderResources::resolveImageTables() {
                     continue;
                 }
             }
+            if (!carried.empty() && element < carried.size() && carried[element].carry) {
+                auto& patch = carried[element];
+                auto texture = patch.locked;
+                const auto message = bind(element, words, std::move(patch.locked), patch.resource, patch.guestBytes, patch.firstLayer);
+                patchUsed = true;
+                if (reusable) {
+                    ReusedTableElement kept;
+                    kept.key = patch.key;
+                    kept.texture = texture;
+                    kept.resource = patch.resource;
+                    kept.guestBytes = patch.guestBytes;
+                    kept.firstLayer = patch.firstLayer;
+                    kept.shareable = patch.shareable;
+                    record(element) = std::move(kept);
+                    fresh.queries.push_back(patch.query);
+                    fresh.ranges.emplace_back(patch.resource.baseAddress, patch.resource.baseAddress + patch.guestBytes);
+                    fresh.shareable &= patch.shareable;
+                }
+                if (!message.empty()) {
+                    fresh.bound[element] = message;
+                    unresolvedLiveTableEntry |= needsSource(element);
+                } else if (!RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
+                    logLookup({texture.get(), patch.resource, patch.guestBytes, DccKeys::Uncompressed, patch.query.generation, nullptr});
+                }
+                counters.elementsCarried.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            counters.elementsBuilt.fetch_add(1, std::memory_order_relaxed);
             DecodedEntry decoded;
             try {
                 decoded = decodeEntry(element, words);
@@ -9520,9 +9737,10 @@ void ShaderResources::resolveImageTables() {
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
                     record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                    record(element).shareable = looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
-                    fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
+                    fresh.shareable &= record(element).shareable;
                 } else if (compareSkip && looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && sampled.guestBytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
                     ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
                     compared.compared = true;
@@ -9539,9 +9757,10 @@ void ShaderResources::resolveImageTables() {
         for (const auto element : substitutes) {
             bindSubstitute(element, representatives[element]);
         }
+        if (patchUsed) counters.tablesPatched.fetch_add(1, std::memory_order_relaxed);
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return (!element.live || element.compared) && !element.partner; });
-        if (reusable && anyKept && CurrentTableState() == state) {
+        if (reusable && anyKept && CurrentTableState() == state && !GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) {
             const auto serial = StorageTexture::PendingSerial();
             if (!StorageTexture::AnyPendingOverlaps(fresh.ranges) && StorageTexture::PendingSerial() == serial) {
                 fresh.device = context.device;
@@ -9707,7 +9926,7 @@ std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint6
 
 ImageTableReuseCounts ImageTableReuses() {
     const auto& counters = TextureCounts();
-    return {counters.tablesReused.load(std::memory_order_relaxed) + counters.tablesReplayed.load(std::memory_order_relaxed), counters.tablesResolved.load(std::memory_order_relaxed), counters.tablesReplayed.load(std::memory_order_relaxed), counters.tableWritesKept.load(std::memory_order_relaxed), counters.tableWritesMade.load(std::memory_order_relaxed), counters.variantSurfaces.load(std::memory_order_relaxed), counters.variantSubstituted.load(std::memory_order_relaxed), counters.variantRejected.load(std::memory_order_relaxed), counters.arrayViewsShared.load(std::memory_order_relaxed), counters.tableEntryMemoHits.load(std::memory_order_relaxed), counters.precompared.load(std::memory_order_relaxed), counters.precompareUsed.load(std::memory_order_relaxed), counters.lookupsSkipped.load(std::memory_order_relaxed)};
+    return {counters.tablesReused.load(std::memory_order_relaxed) + counters.tablesReplayed.load(std::memory_order_relaxed), counters.tablesResolved.load(std::memory_order_relaxed), counters.tablesReplayed.load(std::memory_order_relaxed), counters.tableWritesKept.load(std::memory_order_relaxed), counters.tableWritesMade.load(std::memory_order_relaxed), counters.variantSurfaces.load(std::memory_order_relaxed), counters.variantSubstituted.load(std::memory_order_relaxed), counters.variantRejected.load(std::memory_order_relaxed), counters.arrayViewsShared.load(std::memory_order_relaxed), counters.tableEntryMemoHits.load(std::memory_order_relaxed), counters.precompared.load(std::memory_order_relaxed), counters.precompareUsed.load(std::memory_order_relaxed), counters.lookupsSkipped.load(std::memory_order_relaxed), counters.tablesPatched.load(std::memory_order_relaxed), counters.elementsCarried.load(std::memory_order_relaxed), counters.elementsBuilt.load(std::memory_order_relaxed)};
 }
 
 void ShaderResources::finishImageTables() {

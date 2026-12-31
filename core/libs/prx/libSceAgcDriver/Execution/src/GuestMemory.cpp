@@ -4674,6 +4674,21 @@ void BlocksUnchangedSince(std::span<const UnchangedQuery> queries, std::span<std
     }
 }
 
+void RangesUnchangedSince(std::span<const UnchangedQuery> queries, std::span<std::uint8_t> unchanged) {
+    std::fill(unchanged.begin(), unchanged.end(), std::uint8_t{0});
+    if (queries.empty()) return;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched) return;
+    const auto n = std::min(queries.size(), unchanged.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& [address, bytes, generation] = queries[i];
+        if (generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) continue;
+        unchanged[i] = tracker.rangeUnchanged(address, bytes, generation) ? 1 : 0;
+    }
+}
+
 namespace {
 
 // Per-thread GpuMutex wait accounting (APS5_PROFILE_DRAW): a queue worker tags its thread, other
