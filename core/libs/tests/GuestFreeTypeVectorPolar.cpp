@@ -412,6 +412,7 @@ static void TestWideValues() {
         {0x40000001LL, 0x40000002LL, 1518500248LL},
         {-0x80000001LL, 0x40000001LL, 2400959712LL},
         {0x100000001LL, 0x100000002LL, 9LL},
+        {(1LL << 40) + 1, 1, 1},
     };
     for (const auto& value : lengths) {
         const GuestVector vector{value.x, value.y};
@@ -434,6 +435,7 @@ static void TestWideValues() {
         {-0x80000001LL, 0x40000001LL, 45 << 16, -2277750228LL, -759250560LL},
         {0x100000001LL, 0x100000002LL, 90 << 16, -8, 10},
         {0, 0x80000000LL, -90 << 16, 2147483652LL, 64},
+        {(1LL << 40) + 1, 0, 90 << 16, 0, 1},
     };
     for (const auto& value : rotations) {
         GuestVector vector{value.x, value.y};
@@ -456,6 +458,8 @@ static void TestWideValues() {
         {-0x80000001LL, 0x40000001LL, 2400959712LL, 10055520},
         {0x100000001LL, 0x100000002LL, 9LL, 2949120},
         {0, 0x80000000LL, 2147483652LL, 5898240},
+        {(1LL << 40) + 1, 1, 1, 2949120},
+        {(1LL << 40) + 1, 0, 1, 0},
     };
     for (const auto& value : polarized) {
         const GuestVector vector{value.x, value.y};
@@ -482,6 +486,8 @@ static void TestWideValues() {
         {0x40000001LL, 90 << 16, -32, 1073741826LL},
         {-0x80000001LL, 90 << 16, 64, -2147483652LL},
         {0, 90 << 16, 0, 0},
+        {(1LL << 40) + 1, 90 << 16, 0, 1},
+        {(1LL << 40) + 1, 0, (1LL << 40) + 1, 0},
     };
     for (const auto& value : fromPolar) {
         GuestVector vector{11, 13};

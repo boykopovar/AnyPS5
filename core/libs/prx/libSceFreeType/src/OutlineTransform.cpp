@@ -120,11 +120,10 @@ std::int64_t CheckedNegate(std::int64_t value, const char* function) {
     return -value;
 }
 
-std::int64_t MulFix(std::int64_t first, std::int64_t second, const char* function) {
+std::int64_t MulFix(std::int64_t first, std::int64_t second) {
     const std::int64_t product = Mul64(first, second);
-    const __int128 rounded = static_cast<__int128>(product) + 0x8000 + (product >> 63);
-    if (rounded < std::numeric_limits<std::int64_t>::min() || rounded > std::numeric_limits<std::int64_t>::max()) SignedOverflow(function);
-    return static_cast<std::int64_t>(rounded >> 16);
+    const std::int64_t rounded = Add64(product, 0x8000 + (product >> 63));
+    return rounded >> 16;
 }
 
 std::int64_t MulDiv(std::int64_t first, std::int64_t second, std::int64_t third) {
@@ -317,7 +316,7 @@ int EmboldenXY(GuestOutline* outline, std::int64_t xStrength, std::int64_t yStre
                     anchor = in;
                     lAnchor = lIn;
                 }
-                d = CheckedAdd(MulFix(in.x, out.x, function), MulFix(in.y, out.y, function), function);
+                d = CheckedAdd(MulFix(in.x, out.x), MulFix(in.y, out.y), function);
                 if (d > -0xF000LL) {
                     d = CheckedAdd(d, 0x10000LL, function);
                     shift.x = CheckedAdd(in.y, out.y, function);
@@ -327,15 +326,15 @@ int EmboldenXY(GuestOutline* outline, std::int64_t xStrength, std::int64_t yStre
                     } else {
                         shift.y = CheckedNegate(shift.y, function);
                     }
-                    q = CheckedSub(MulFix(out.x, in.y, function), MulFix(out.y, in.x, function), function);
+                    q = CheckedSub(MulFix(out.x, in.y), MulFix(out.y, in.x), function);
                     if (orientation == OrientationTrueType) q = CheckedNegate(q, function);
                     l = std::min(lIn, lOut);
-                    if (MulFix(xStrength, q, function) <= MulFix(l, d, function)) {
+                    if (MulFix(xStrength, q) <= MulFix(l, d)) {
                         shift.x = MulDiv(shift.x, xStrength, d);
                     } else {
                         shift.x = MulDiv(shift.x, l, q);
                     }
-                    if (MulFix(yStrength, q, function) <= MulFix(l, d, function)) {
+                    if (MulFix(yStrength, q) <= MulFix(l, d)) {
                         shift.y = MulDiv(shift.y, yStrength, d);
                     } else {
                         shift.y = MulDiv(shift.y, l, q);
@@ -369,8 +368,8 @@ void TransformOutline(const GuestOutline* outline, const GuestMatrix* matrix, co
     if (!GuestCopyIn_nid_no_patch(&factors, matrix, sizeof(factors))) return;
     for (std::size_t index = 0; index < native.points.Size(); ++index) {
         const GuestVector point = native.points[index];
-        const std::int64_t x = CheckedAdd(MulFix(point.x, factors.xx, function), MulFix(point.y, factors.xy, function), function);
-        const std::int64_t y = CheckedAdd(MulFix(point.x, factors.yx, function), MulFix(point.y, factors.yy, function), function);
+        const std::int64_t x = CheckedAdd(MulFix(point.x, factors.xx), MulFix(point.y, factors.xy), function);
+        const std::int64_t y = CheckedAdd(MulFix(point.x, factors.yx), MulFix(point.y, factors.yy), function);
         native.points[index] = {x, y};
     }
     native.Publish();

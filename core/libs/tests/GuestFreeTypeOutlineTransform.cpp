@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <vector>
@@ -215,6 +216,22 @@ static void TestWideInputs() {
 #ifndef _WIN32
         FT_Vector nativePoints[] = {{1, 0}};
         const FT_Matrix nativeMatrix{0x100000000LL, 0, 0, 0x10000};
+        FT_Outline nativeOutline{1, 1, nativePoints, tags, contours, 0};
+        FT_Outline_Transform(&nativeOutline, &nativeMatrix);
+        Require(points[0].x == nativePoints[0].x && points[0].y == nativePoints[0].y);
+#endif
+    }
+    {
+        GuestVector points[] = {{1, 0}};
+        unsigned char tags[] = {1};
+        unsigned short contours[] = {0};
+        GuestOutline outline{1, 1, points, tags, contours, 0};
+        const GuestMatrix matrix{std::numeric_limits<std::int64_t>::max(), 0, 0, 0x10000};
+        FT_Outline_Transform_nid_postfix(&outline, &matrix);
+        Require(points[0].x == -140737488355328LL && points[0].y == 0);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{1, 0}};
+        const FT_Matrix nativeMatrix{std::numeric_limits<std::int64_t>::max(), 0, 0, 0x10000};
         FT_Outline nativeOutline{1, 1, nativePoints, tags, contours, 0};
         FT_Outline_Transform(&nativeOutline, &nativeMatrix);
         Require(points[0].x == nativePoints[0].x && points[0].y == nativePoints[0].y);

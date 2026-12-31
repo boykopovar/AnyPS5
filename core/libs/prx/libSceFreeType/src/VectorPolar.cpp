@@ -87,14 +87,8 @@ int Prenorm(GuestVector& vector, const char* function) {
     int shift = Msb32(static_cast<std::uint32_t>(x | y), function);
     if (shift <= TrigSafeMsb) {
         shift = TrigSafeMsb - shift;
-        const __int128 shiftedX = static_cast<__int128>(vector.x) << shift;
-        const __int128 shiftedY = static_cast<__int128>(vector.y) << shift;
-        if (shiftedX < std::numeric_limits<std::int64_t>::min() || shiftedX > std::numeric_limits<std::int64_t>::max() ||
-            shiftedY < std::numeric_limits<std::int64_t>::min() || shiftedY > std::numeric_limits<std::int64_t>::max()) {
-            SignedOverflow(function);
-        }
-        vector.x = static_cast<std::int64_t>(shiftedX);
-        vector.y = static_cast<std::int64_t>(shiftedY);
+        vector.x = ShiftLeft(vector.x, shift);
+        vector.y = ShiftLeft(vector.y, shift);
     } else {
         shift -= TrigSafeMsb;
         vector.x >>= shift;
