@@ -1338,6 +1338,10 @@ static void TestBufferedCustomFilter() {
         filter.param.fcq.frequency = first ? 800.0f : 3000.0f;
         filter.param.fcq.q = 0.707f;
         filter.param.fcq.level = 1.0f;
+        auto bad = filter;
+        bad.type = 12;
+        bad.header = {sizeof(bad), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER};
+        Require(sceNgs2VoiceControl(voice, &bad.header) == SCE_NGS2_ERROR_INVALID_FILTER_TYPE);
         Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER, filter);
     });
 }
@@ -1353,6 +1357,15 @@ static void TestBufferedCustomReverb() {
         room.reverb_delay = 0.002f;
         room.diffusion = room.density = 100.0f;
         room.hf_reference = 5000.0f;
+        Ngs2ReverbVoiceI3DL2Param bad{{sizeof(bad), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB}, room};
+        bad.i3dl2.wet = std::nanf("");
+        bool threw = false;
+        try {
+            sceNgs2VoiceControl(voice, &bad.header);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
         Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB, Ngs2ReverbVoiceI3DL2Param{{}, room});
     });
 }
