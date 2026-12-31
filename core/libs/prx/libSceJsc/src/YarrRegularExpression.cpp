@@ -344,8 +344,15 @@ void CheckedPrivate(const RegularExpression* self, RegularExpressionPrivate*& ou
     outPtr = expr.d;
 }
 
+bool IsInsideSurrogatePair(const std::uint8_t* buffer, unsigned length, int index) {
+    if (index <= 0 || static_cast<unsigned>(index) >= length) return false;
+    char16_t pair[2];
+    std::memcpy(pair, buffer + static_cast<std::size_t>(index - 1) * 2, sizeof(pair));
+    return pair[0] >= 0xD800 && pair[0] <= 0xDBFF && pair[1] >= 0xDC00 && pair[1] <= 0xDFFF;
+}
+
 int MatchBuffer(RegularExpressionPrivate& d, const std::uint8_t* buffer, unsigned length, bool is8Bit,
-                int startFrom, int* matchLength) {
+                int startFrom, int* matchLength, std::vector<char16_t>& split) {
     if (!d.regExpByteCode) return -1;
     const auto* bytecode = static_cast<const std::uint8_t*>(d.regExpByteCode);
     bool matched = false;
@@ -353,7 +360,20 @@ int MatchBuffer(RegularExpressionPrivate& d, const std::uint8_t* buffer, unsigne
     if (length <= static_cast<unsigned>(INT_MAX) && static_cast<unsigned>(startFrom) <= length) {
         EngineState state{static_cast<const char*>(__builtin_frame_address(0)), 0};
         const int type = is8Bit ? 0 : 1;
+        char16_t* replaced = nullptr;
+        char16_t original = 0;
+        if (!is8Bit && (lre_get_flags(bytecode) & LRE_FLAG_UNICODE) && IsInsideSurrogatePair(buffer, length, startFrom)) {
+            if (split.empty()) {
+                split.resize(length);
+                std::memcpy(split.data(), buffer, std::size_t{length} * 2);
+            }
+            replaced = &split[static_cast<std::size_t>(startFrom - 1)];
+            original = *replaced;
+            *replaced = u'\uFFFD';
+            buffer = reinterpret_cast<const std::uint8_t*>(split.data());
+        }
         const int result = lre_exec(captures, bytecode, buffer, startFrom, static_cast<int>(length), type, &state);
+        if (replaced) *replaced = original;
         if (result == LRE_RET_MEMORY_ERROR) throw std::bad_alloc();
         if (result == 1) matched = true;
         else if (result != 0 && result != LRE_RET_TIMEOUT) throw std::logic_error("JSC::Yarr::RegularExpression: unknown libregexp result " + std::to_string(result));
@@ -383,7 +403,8 @@ int Match(RegularExpressionPrivate* dPtr, RegularExpressionPrivate& dState, cons
     if (!stringRef.impl) return -1;
     const GuestUnits input = CheckedUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
     int matchedLength = 0;
-    const int begin = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, startFrom, &matchedLength);
+    std::vector<char16_t> split;
+    const int begin = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, startFrom, &matchedLength, split);
     if (!CopyOutAtOffset(dPtr, offsetof(RegularExpressionPrivate, lastMatchLength), dState.lastMatchLength))
         throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable private state");
     if (begin >= 0 && matchLength && !CopyOut(matchLength, matchedLength))
@@ -487,10 +508,11 @@ void Replace(StringReference* string, const RegularExpression* target, const Str
     std::vector<char16_t> rebuilt;
     unsigned index = 0;
     bool changed = false;
+    std::vector<char16_t> split;
     while (index < text.size()) {
         int matchLength = 0;
         const int begin = MatchBuffer(dState, reinterpret_cast<const std::uint8_t*>(text.data()),
-                                      static_cast<unsigned>(text.size()), false, static_cast<int>(index), &matchLength);
+                                      static_cast<unsigned>(text.size()), false, static_cast<int>(index), &matchLength, split);
         if (begin < 0) break;
         const unsigned start = static_cast<unsigned>(begin);
         const unsigned removed = static_cast<unsigned>(matchLength);
@@ -499,6 +521,7 @@ void Replace(StringReference* string, const RegularExpression* target, const Str
         for (unsigned at = 0; at < replacementUnits.length; ++at) rebuilt.push_back(replacementUnits.At(at));
         rebuilt.insert(rebuilt.end(), text.begin() + start + removed, text.end());
         text.swap(rebuilt);
+        split.clear();
         index = start + replacementUnits.length;
         changed = true;
         if (!removed) break;
@@ -567,9 +590,10 @@ int APS5_VABI _ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6StringE(const R
         const GuestUnits input = CheckedUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
         int start = 0;
         int pos = -1;
+        std::vector<char16_t> split;
         do {
             int matchLength = 0;
-            pos = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, start, &matchLength);
+            pos = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, start, &matchLength, split);
             if (pos >= 0) {
                 if (pos + matchLength > lastPos + lastMatchLength) {
                     lastPos = pos;
