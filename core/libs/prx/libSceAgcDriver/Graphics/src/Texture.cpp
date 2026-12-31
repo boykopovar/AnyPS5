@@ -11343,14 +11343,19 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         written.insert(written.end(), late.begin(), late.end());
         const auto stored = outsideOf(held, late);
         traceLeft(outsideOf(held, stored), "before the store of a block");
-        for (const auto& [from, to] : stored) {
-            const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
-            const auto length = static_cast<std::size_t>(to - from);
-            const auto refused = GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
-            traceLeft(refused, "inside the store of a block");
-            appendRanges(written, refused);
-            for (const auto& [first, stop] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (first - descriptor.baseAddress), current.data() + (first - descriptor.baseAddress), static_cast<std::size_t>(stop - first));
+        GuestRanges refusedPages;
+        for (const auto& piece : stored) {
+            for (const auto& [from, to] : outsideOf({piece}, refusedPages)) {
+                constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+                const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
+                const auto length = static_cast<std::size_t>(to - from);
+                const auto refused = GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
+                traceLeft(refused, "inside the store of a block");
+                for (const auto& [first, stop] : refused) appendRange(refusedPages, first / page * page, (stop + page - 1) / page * page);
+                for (const auto& [first, stop] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (first - descriptor.baseAddress), current.data() + (first - descriptor.baseAddress), static_cast<std::size_t>(stop - first));
+            }
         }
+        appendRanges(written, refusedPages);
         reportGuest(held);
     }
     reportGuest(leftToGuest);
