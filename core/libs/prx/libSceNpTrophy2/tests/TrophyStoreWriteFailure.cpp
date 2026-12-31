@@ -27,7 +27,7 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void CheckFailedRename(const fs::path& directory) {
+void CheckBlockedRecord(const fs::path& directory) {
     constexpr int userId = 0x10000000;
     constexpr unsigned serviceLabel = 0;
     NpTrophy2::TrophyStore store(directory);
@@ -37,16 +37,16 @@ void CheckFailedRename(const fs::path& directory) {
     fs::rename(record, backup);
     Require(fs::create_directory(record), "could not block the destination path");
 
-    bool renameFailed = false;
+    bool updateFailed = false;
     try {
         store.Unlock(userId, serviceLabel, 1, 2000);
-    } catch (const fs::filesystem_error& error) {
-        renameFailed = error.path2() == record;
+    } catch (const std::runtime_error& error) {
+        updateFailed = std::string(error.what()).find(record.string()) != std::string::npos;
     }
-    Require(renameFailed, "publishing the trophy record did not fail at rename");
+    Require(updateFailed, "refreshing the obstructed record did not report the record path");
     Require(!store.UnlockTick(userId, serviceLabel, 1), "a failed write published an unlock in memory");
     for (const auto& entry : fs::directory_iterator(directory)) {
-        Require(entry.path() == record || entry.path() == backup, "failed trophy record rename left a staging file");
+        Require(entry.path() == record || entry.path() == backup, "failed trophy record update left a staging file");
     }
 
     Require(fs::remove(record), "could not unblock the destination path");
@@ -99,7 +99,7 @@ int main() try {
     fs::remove_all(directory);
     fs::create_directory(directory);
 #endif
-    CheckFailedRename(directory);
+    CheckBlockedRecord(directory);
     std::puts("Trophy record write failure tests passed");
     return 0;
 } catch (const std::exception& error) {

@@ -147,6 +147,14 @@ Pad::PadButton parsePadButton(std::string_view name) {
     throw std::runtime_error("unknown pad button '" + std::string(name) + "'");
 }
 
+Pad::ControllerButtonTarget parseControllerButtonTarget(std::string_view value) {
+    const auto normalized = upper(value);
+    if (normalized == "NONE") return Pad::PadButton::None;
+    if (normalized == "TOUCHLEFT") return {Pad::PadButton::TouchPad, Pad::TouchPosition::Left};
+    if (normalized == "TOUCHRIGHT") return {Pad::PadButton::TouchPad, Pad::TouchPosition::Right};
+    return parsePadButton(value);
+}
+
 SDL_GameControllerAxis parseControllerAxis(const std::string& name) {
     const auto axis = name.starts_with('+') || name.starts_with('-')
         ? SDL_CONTROLLER_AXIS_INVALID : SDL_GameControllerGetAxisFromString(name.c_str());
@@ -158,7 +166,7 @@ Pad::ControllerAxisTarget parseControllerAxisTarget(SDL_GameControllerAxis axis,
     const auto normalized = upper(value);
     if (normalized == "NONE") return {};
     if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
-        return {.button = parsePadButton(value)};
+        return {.button = parseControllerButtonTarget(value)};
     }
     const bool inverted = normalized.starts_with('-');
     const auto name = std::string_view(normalized).substr(inverted ? 1 : 0);
@@ -467,7 +475,7 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
             if (configured) invalidLine(source, lineNumber, "SDL controller button '" + name + "' is set more than once");
             try {
                 auto& buttons = player == 0 ? configuration.controllerButtons : configuration.controllerSlots[player - 1].buttons;
-                buttons[index] = upper(value) == "NONE" ? Pad::PadButton::None : parsePadButton(value);
+                buttons[index] = parseControllerButtonTarget(value);
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }

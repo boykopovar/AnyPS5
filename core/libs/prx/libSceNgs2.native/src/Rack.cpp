@@ -299,17 +299,23 @@ static int CreateRack(Ngs2Handle systemHandle, std::uint32_t rackId, const RackO
 int Ngs2DestroyRack(Ngs2Rack& rack, Ngs2ContextBufferInfo* outBufferInfo) {
     if (rack.lockDepth != 0) Ngs2LeaveExclusive(rack.lockDepth);
     rack.destroying = true;
-    auto& racks = rack.system != nullptr ? rack.system->racks : Ngs2DetachedRacks();
-    if (rack.system != nullptr) ++rack.system->topologyGeneration;
-    std::erase(racks, &rack);
-    Ngs2NotifyWaiters();
-    for (auto* other : racks) {
-        for (auto& voice : other->voices) {
+    const auto disconnect = [&](std::span<Ngs2Voice> voices) {
+        for (auto& voice : voices) {
             for (auto& port : voice.ports) {
                 if (port.dest != nullptr && port.dest->rack == &rack) port.dest = nullptr;
             }
             Ngs2DetachPendingPatches(voice, rack);
         }
+    };
+    if (rack.system != nullptr) {
+        ++rack.system->topologyGeneration;
+        std::erase(rack.system->racks, &rack);
+        Ngs2NotifyWaiters();
+        for (auto* other : rack.system->racks) disconnect(other->voices);
+    } else {
+        std::erase_if(Ngs2DetachedRacks(), [&](const Ngs2DetachedRack& detached) { return detached.rack == &rack; });
+        Ngs2NotifyWaiters();
+        for (const auto& detached : Ngs2DetachedRacks()) disconnect(detached.voices);
     }
     rack.system = nullptr;
     const auto bufferInfo = rack.bufferInfo;

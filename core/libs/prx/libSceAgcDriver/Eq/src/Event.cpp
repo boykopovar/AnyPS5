@@ -76,12 +76,16 @@ void AgcDriverDeliverEopInterrupt(std::uint32_t queue, std::uint32_t context) {
         std::lock_guard lock(g_mutex);
         registrations = g_registrations;
     }
+    bool closed = false;
     for (const auto& registration : registrations) {
         if (queue < registration.queue || queue - registration.queue >= registration.queueCount) continue;
         std::uint64_t data = registration.identData ? static_cast<std::uint64_t>(registration.ident)
             : static_cast<std::uint64_t>(static_cast<std::uint8_t>(registration.queue)) | (static_cast<std::uint64_t>(context) << 16u);
-        EqueueTriggerEvent_nid_postfix(registration.eq, registration.ident, EvfiltGraphicsCore, &data);
+        if (EqueueTriggerEvent_nid_postfix(registration.eq, registration.ident, EvfiltGraphicsCore, &data) == SCE_KERNEL_ERROR_EBADF) closed = true;
     }
+    if (!closed) return;
+    std::lock_guard lock(g_mutex);
+    std::erase_if(g_registrations, [](const Registration& registration) { return !EqueuePin_nid_postfix(registration.eq); });
 }
 
 extern "C" {

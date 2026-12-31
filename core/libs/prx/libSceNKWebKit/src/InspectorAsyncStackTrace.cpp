@@ -52,6 +52,8 @@
 
 #include "prx/libSceNKWebKit/include/InspectorCallStackExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/JsonExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -84,6 +86,10 @@ std::size_t Size(AsyncStackTrace& trace) {
     return Stack(trace)->frames.size;
 }
 
+bool StackKeepsParentTrace() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
 bool IsLocked(const AsyncStackTrace& trace) {
     return trace.state == AsyncStackTraceState::Pending
         || trace.state == AsyncStackTraceState::Active
@@ -106,7 +112,7 @@ AsyncStackTrace* Create(ScriptCallStack* callStack, bool singleShot, AsyncStackT
 void RequireRemovable(const AsyncStackTrace& trace) {
     AsyncStackTrace* parent = trace.parent;
     if (!parent) return;
-    if (!trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
+    if (StackKeepsParentTrace() && !trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
     if (!parent->childCount) throw std::logic_error("Inspector::AsyncStackTrace: parent has no children");
 }
 
@@ -118,7 +124,7 @@ void Remove(AsyncStackTrace& trace) {
     --parent->childCount;
     trace.parent = nullptr;
     NKWebKit::InspectorAbi::Release(parent);
-    NKWebKit::InspectorAbi::Release(std::exchange(callStack->parentStackTrace, nullptr));
+    if (StackKeepsParentTrace()) NKWebKit::InspectorAbi::Release(std::exchange(callStack->parentStackTrace, nullptr));
 }
 
 void Destroy(AsyncStackTrace& trace) {
@@ -252,6 +258,26 @@ void APS5_VABI _ZN9Inspector15AsyncStackTraceD1Ev(AsyncStackTrace* self) {
 
 void APS5_VABI _ZN9Inspector15AsyncStackTraceD2Ev(AsyncStackTrace* self) {
     Destroy(Checked(self));
+}
+
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK9Inspector15AsyncStackTrace20buildInspectorObjectEv(const AsyncStackTrace* self) {
+    const auto& trace = Checked(self);
+    if (!trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
+    auto top = _ZN3WTF8JSONImpl6Object6createEv();
+    auto object = top;
+    for (const AsyncStackTrace* current = &trace;;) {
+        using NKWebKit::JsonAbi::MakeString;
+        using NKWebKit::JsonAbi::SetValue;
+        SetValue(*object, MakeString({"callFrames"}), _ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(current->callStack));
+        if (current->truncated) SetValue(*object, MakeString({"truncated"}), _ZN3WTF8JSONImpl5Value6createEb(true));
+        if (NKWebKit::InspectorAbi::IsNative(_ZNK9Inspector15ScriptCallStack2atEm(current->callStack, 0).scriptName))
+            SetValue(*object, MakeString({"topCallFrameIsBoundary"}), _ZN3WTF8JSONImpl5Value6createEb(true));
+        current = current->parent;
+        if (!current) return top;
+        auto parent = _ZN3WTF8JSONImpl6Object6createEv();
+        SetValue(*object, MakeString({"parentStackTrace"}), NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value>(parent));
+        object = std::move(parent);
+    }
 }
 
 bool APS5_VABI _ZNK9Inspector15AsyncStackTrace8isLockedEv(const AsyncStackTrace* self) {

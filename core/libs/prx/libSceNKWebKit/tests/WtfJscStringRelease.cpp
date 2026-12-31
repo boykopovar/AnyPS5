@@ -1,6 +1,8 @@
 #include "prx/libSceJsc/include/WtfStringCreateExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfAtomStringExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <array>
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <source_location>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -46,6 +49,14 @@ std::string Read(const JscString& string) {
     return text;
 }
 
+String Atom(const std::string& text) {
+    return _ZN3WTF14AtomStringImpl3addEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+}
+
+const StringImpl* ListedAtom(const std::string& text) {
+    return _ZN3WTF14AtomStringImpl6lookUpEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size())).impl;
+}
+
 constexpr int ErrnoBefore = 1077;
 constexpr int ErrnoOfCallback = 1088;
 
@@ -66,6 +77,7 @@ struct Buffer {
     std::string order;
     unsigned size{0};
     unsigned keysAtFree{~0u};
+    bool isAtomAtFree{false};
     int errnoAtFree{0};
 
     explicit Buffer(const std::string& text) : wide(text.begin(), text.end()), narrow(text) {}
@@ -84,6 +96,7 @@ void APS5_VABI CallFree_nid_no_patch(ExternalStringFreeCallable* self, ExternalS
     buffer.errnoAtFree = std::exchange(errno, ErrnoOfCallback);
     if (buffer.target) buffer.targetAtFree = buffer.target->impl;
     if (buffer.registry) buffer.keysAtFree = buffer.registry->table.KeyCount();
+    buffer.isAtomAtFree = ListedAtom(buffer.narrow) != nullptr;
 }
 
 const ExternalStringFreeVtable CallableVtable{DestroyCallable_nid_no_patch, DestroyCallable_nid_no_patch, CallFree_nid_no_patch};
@@ -140,7 +153,7 @@ void RequireFreedOnce(const Buffer& buffer, bool is8Bit, const JscString& result
     Require(buffer.order == "cd");
     Require(buffer.freed == (is8Bit ? static_cast<const void*>(buffer.narrow.data()) : buffer.wide.data()));
     Require(buffer.size == buffer.narrow.size() * (is8Bit ? 1 : 2) + 24);
-    Require(buffer.targetAtFree == result.impl);
+    Require(buffer.targetAtFree == result.impl && !buffer.isAtomAtFree);
     Require(buffer.errnoAtFree == ErrnoBefore && errno == ErrnoOfCallback);
 }
 
@@ -237,6 +250,71 @@ void TestShrinkingRegistry() {
     _ZN3WTF14SymbolRegistryD1Ev(&registry);
 }
 
+void RequireNewAtom(const std::string& text, const void* oldCharacters) {
+    Require(!ListedAtom(text));
+    const String again = Atom(text);
+    Require(again.impl->hashAndFlags & StringImplIsAtom && again.impl->refCount == 2 && again.impl->data != oldCharacters);
+    Require(EqualsLiteral(again.impl, text) && ListedAtom(text) == again.impl);
+}
+
+void TestAtom(const Operation& operation, bool is8Bit) {
+    Buffer buffer("outside");
+    String external = buffer.Create(is8Bit);
+    JscString string = Hand(_ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(external.impl));
+    Require(ListedAtom("outside") == external.impl && external.impl->hashAndFlags & StringImplIsAtom);
+    buffer.target = &string;
+
+    JscString held = Hand(std::move(external));
+    operation.run(string);
+    Require(Read(string) == operation.result && buffer.order.empty());
+    Require(Read(held) == "outside" && held.impl->refCount == 2 && Hand(Atom("outside")).impl == held.impl);
+
+    buffer.target = &held;
+    errno = ErrnoBefore;
+    operation.run(held);
+    RequireFreedOnce(buffer, is8Bit, held);
+    Require(Read(held) == operation.result);
+    RequireNewAtom("outside", buffer.freed);
+}
+
+void TestEqualAtomsOfTwoThreads(const Operation& operation) {
+    const String held = Atom("outside");
+    std::thread([&] {
+        JscString own = Hand(Atom("outside"));
+        Require(reinterpret_cast<const StringImpl*>(own.impl) != held.impl);
+        operation.run(own);
+        Require(Read(own) == operation.result && !ListedAtom("outside"));
+    }).join();
+    Require(held.impl->refCount == 2 && EqualsLiteral(held.impl, "outside") && ListedAtom("outside") == held.impl);
+}
+
+void TestAtomOfAnotherThread(const Operation& operation) {
+    JscString string = Hand(Atom("outside"));
+    const auto* atom = reinterpret_cast<const StringImpl*>(string.impl);
+    std::thread([&] {
+        const String own = Atom("outside");
+        operation.run(string);
+        Require(Read(string) == operation.result);
+        Require(own.impl != atom && own.impl->refCount == 2 && ListedAtom("outside") == own.impl);
+    }).join();
+    Require(!atom->refCount);
+    const String again = Atom("outside");
+    Require(again.impl == atom && atom->refCount == 2 && EqualsLiteral(atom, "outside"));
+}
+
+void TestManyAtoms() {
+    constexpr int Count = 5000;
+    std::vector<JscString> atoms;
+    for (int index = 0; index < Count; ++index) atoms.push_back(Hand(Atom("atom " + std::to_string(index))));
+    for (int index = 1; index < Count; index += 2) _ZN3WTF6String6appendEh(&atoms[index], '!');
+    for (int index = 0; index < Count; ++index) {
+        const StringImpl* listed = ListedAtom("atom " + std::to_string(index));
+        Require(listed == (index % 2 ? nullptr : reinterpret_cast<const StringImpl*>(atoms[index].impl)));
+    }
+    for (int index = 0; index < Count; index += 2) _ZN3WTF6String6appendEh(&atoms[index], '!');
+    for (int index = 0; index < Count; ++index) Require(!ListedAtom("atom " + std::to_string(index)) && Read(atoms[index]) == "atom " + std::to_string(index) + "!");
+}
+
 struct Program {
     std::uint32_t version;
     bool holdsReferences;
@@ -258,8 +336,14 @@ int main() {
             TestSymbol(operation, false);
             TestRegisteredSymbol(operation, program.holdsReferences);
             TestSymbolAfterItsRegistry(operation);
+            TestAtom(operation, true);
+            TestAtom(operation, false);
+            TestEqualAtomsOfTwoThreads(operation);
+            TestAtomOfAnotherThread(operation);
         }
         if (!program.holdsReferences) TestShrinkingRegistry();
+        TestManyAtoms();
     }
+    ProgramSdk::Use(Programs[0].version);
     return 0;
 }

@@ -237,12 +237,12 @@ int CondOperations::LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& 
     return handle ? 0 : SCE_KERNEL_ERROR_EINVAL;
 }
 
-std::size_t CondOperations::WaiterCount(const PthreadCond* cond) {
+std::size_t CondOperations::WaiterCount(PthreadCond* cond) {
     if (!cond) return 0;
     std::shared_ptr<TimedWait::Condition> condition;
     {
         std::lock_guard lock(InitializationMutex());
-        const auto current = std::atomic_ref<const PthreadCond>(*cond).load(std::memory_order_acquire);
+        const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
         if (!current || current == destroyedCond()) return 0;
         condition = current->_cv;
     }

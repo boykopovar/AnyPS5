@@ -34,6 +34,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -268,11 +269,11 @@ void Copy(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlo
     Run(device, CopyCode, userData);
 }
 
-void StoreImage(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint64_t keys = 0, std::span<const std::uint32_t> code = StoreCode) {
+void StoreImage(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint64_t keys = 0, std::span<const std::uint32_t> code = StoreCode, std::uint32_t side = ImageSide) {
     std::vector<std::uint32_t> userData(16, 0u);
     userData[8] = static_cast<std::uint32_t>(address >> 8u);
-    userData[9] = static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((ImageSide - 1u) & 3u) << 30u);
-    userData[10] = ((ImageSide - 1u) >> 2u) | ((ImageSide - 1u) << 14u);
+    userData[9] = static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((side - 1u) & 3u) << 30u);
+    userData[10] = ((side - 1u) >> 2u) | ((side - 1u) << 14u);
     userData[11] = 0xfacu | (TileR64KBX << 20u) | (Type2D << 28u);
     if (keys != 0) {
         userData[14] = (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>((keys >> 8u) & 0xffu) << 24u);
@@ -584,6 +585,25 @@ void StorageImageTests(AgcDriver::VulkanDevice& device, bool published, bool cop
         Require(after.published > before.published && after.reasons[index] == before.reasons[index] && heap.Load(ImageOffset) == 0u, mode + "a DCC image whose keys read uncompressed was not published into the heap mirror (" + std::to_string(after.published - before.published) + " publishes, " + std::to_string(after.reasons[index] - before.reasons[index]) + " DCC key fallbacks, raw guest word " + Hex(heap.Load(ImageOffset)) + ")");
         Require(ReadGuest(heap, ImageOffset) == Stored, mode + "a CPU read through the hook after the DCC image publish read " + Hex(ReadGuest(heap, ImageOffset)));
     }
+}
+
+void PublishedImageGuestStoreTests(AgcDriver::VulkanDevice& device) {
+    const auto name = std::string("CPU store over a published storage image: ");
+    GuestHeap heap(true);
+    GuestHeap written(true);
+    std::memset(heap.Data(), 0, HeapBytes);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, heap, written, output);
+    StoreImage(device, heap.Address());
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[0] == Stored && heap.Load(0) == 0u, name + "the image was not published into the heap mirror: the build read " + Hex(output.Data()[0]) + ", guest memory holds " + Hex(heap.Load(0)));
+    heap.Store(0, 0u);
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[0] == 0u, name + "the CPU stored the bytes that guest memory still held, and the next build read " + Hex(output.Data()[0]) + ", expected 0x0");
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[0] == 0u, name + "the second build after the CPU store read " + Hex(output.Data()[0]) + ", expected 0x0");
+    Require(ReadGuest(heap, 0) == 0u, name + "the image covered the CPU store in guest memory: " + Hex(ReadGuest(heap, 0)));
 }
 
 struct AddressSpaceLimit {
@@ -1290,6 +1310,100 @@ void PublishSharedBlockLayerTests(AgcDriver::VulkanDevice& device) {
     Require(output.Data()[LayerBytes / ThreadStride] == Stored, name + "an address-based read of array layer 1 texel 0,0 returned " + Hex(output.Data()[LayerBytes / ThreadStride]) + " at heap offset " + Hex(LayerBytes) + ", expected the stored " + Hex(Stored));
 }
 
+const GuestHeap* publishedHeap = nullptr;
+std::uint32_t storesBesidePublish = 0;
+constexpr std::uint64_t StoredBeforePick = 3 * Block;
+constexpr std::uint64_t StoredAfterPick = Block;
+
+void StoreBesidePublish(bool picked) {
+    publishedHeap->Store(picked ? StoredAfterPick : StoredBeforePick, CpuWord);
+    if (!picked) ++storesBesidePublish;
+}
+
+void PublishLateStoreTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    const auto name = std::string("CPU store beside a heap mirror publish: ");
+    static_assert(StoredBeforePick < static_cast<std::uint64_t>(ImageSide) * ImageSide * sizeof(std::uint32_t));
+    GuestHeap heap(true);
+    GuestHeap written(true);
+    std::memset(heap.Data(), 0, HeapBytes);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, heap, written, output);
+    StoreImage(device, heap.Address());
+    const auto before = StorageTexture::MirrorPublishTotals();
+    publishedHeap = &heap;
+    storesBesidePublish = 0;
+    AgcDriver::Graphics::SetMirrorPublishHookForTests(&StoreBesidePublish);
+    try {
+        Dispatch(device, heap, written, output);
+    } catch (...) {
+        AgcDriver::Graphics::SetMirrorPublishHookForTests(nullptr);
+        throw;
+    }
+    AgcDriver::Graphics::SetMirrorPublishHookForTests(nullptr);
+    const auto after = StorageTexture::MirrorPublishTotals();
+    Require(storesBesidePublish == 1, name + "the build picked blocks for " + std::to_string(storesBesidePublish) + " publishes, expected one");
+    Require(after.published > before.published && after.refreshed > before.refreshed, name + "the build published " + std::to_string(after.published - before.published) + " times and refreshed the mirror " + std::to_string(after.refreshed - before.refreshed) + " times; the test needs both");
+    const auto check = [&](const std::string& read) {
+        for (const auto& [offset, expected] : {std::pair{std::uint64_t{0}, Stored}, std::pair{StoredBeforePick, CpuWord}, std::pair{StoredAfterPick, CpuWord}}) {
+            const auto actual = output.Data()[offset / ThreadStride];
+            Require(actual == expected, name + read + " returned " + Hex(actual) + " at heap offset " + Hex(offset) + ", expected " + Hex(expected));
+        }
+    };
+    check("the address-based read of that build");
+    Dispatch(device, heap, written, output);
+    check("the next address-based read");
+}
+
+constexpr std::uint32_t LargeImageSide = 512;
+constexpr std::uint32_t LargeImageBlocks = static_cast<std::uint32_t>(static_cast<std::uint64_t>(LargeImageSide) * LargeImageSide * sizeof(std::uint32_t) / Block);
+
+void StoreAtEveryPick(bool) {
+    const auto block = LargeImageBlocks - 1 - storesBesidePublish++ % (LargeImageBlocks - 1);
+    publishedHeap->Store(block * Block, CpuWord + block);
+}
+
+void PublishUnsettledTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    const auto name = std::string("CPU stores at every pick of a heap mirror publish: ");
+    static_assert(LargeImageBlocks * Block == Threads * ThreadStride);
+    GuestHeap heap(true);
+    GuestHeap written(true);
+    std::memset(heap.Data(), 0, HeapBytes);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, heap, written, output);
+    StoreImage(device, heap.Address(), 0, StoreCode, LargeImageSide);
+    const auto before = StorageTexture::MirrorPublishTotals();
+    publishedHeap = &heap;
+    storesBesidePublish = 0;
+    AgcDriver::Graphics::SetMirrorPublishHookForTests(&StoreAtEveryPick);
+    try {
+        Dispatch(device, heap, written, output);
+    } catch (...) {
+        AgcDriver::Graphics::SetMirrorPublishHookForTests(nullptr);
+        throw;
+    }
+    AgcDriver::Graphics::SetMirrorPublishHookForTests(nullptr);
+    const auto stores = storesBesidePublish;
+    const auto after = StorageTexture::MirrorPublishTotals();
+    const auto unsettled = static_cast<std::size_t>(StorageTexture::MirrorFallback::Unsettled);
+    Require(after.reasons[unsettled] == before.reasons[unsettled] + 1 && after.published == before.published, name + "the build gave up on " + std::to_string(after.reasons[unsettled] - before.reasons[unsettled]) + " publishes and made " + std::to_string(after.published - before.published) + " after " + std::to_string(stores) + " stores, expected one and none");
+    Require(stores < LargeImageBlocks - 1, name + "the build picked until the CPU had written every block but the first (" + std::to_string(stores) + " stores)");
+    const auto check = [&](const std::string& read) {
+        for (std::uint32_t block = 0; block < LargeImageBlocks; ++block) {
+            const auto expected = block == 0 ? Stored : block + stores >= LargeImageBlocks ? CpuWord + block : 0u;
+            const auto actual = output.Data()[block * Block / ThreadStride];
+            Require(actual == expected, name + read + " returned " + Hex(actual) + " at heap offset " + Hex(block * Block) + ", expected " + Hex(expected));
+        }
+    };
+    check("the address-based read of that build");
+    Require(heap.Load(0) == Stored, name + "the build that gave up left " + Hex(heap.Load(0)) + " in guest memory, expected the stored " + Hex(Stored));
+    Dispatch(device, heap, written, output);
+    check("the next address-based read");
+}
+
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
@@ -1330,12 +1444,15 @@ int main() {
             ReusedBuildPublishTests(*device);
             PublishKeptBytesTests(*device);
             PublishSharedBlockLayerTests(*device);
+            PublishLateStoreTests(*device);
+            PublishUnsettledTests(*device);
         }
         {
             const AddressSpaceLimit limit(1);
             StorageImageTests(*device, false, true);
         }
         StorageImageZeroStoreTests(*device);
+        if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) PublishedImageGuestStoreTests(*device);
         for (const bool copied : {false, true}) {
             if (!copied && !sparse) continue;
             for (const bool readFirst : {false, true}) PartialImportTests(*device, copied, readFirst);

@@ -113,6 +113,7 @@ static_assert(sizeof(StringViewWithUnderlyingString616) == 24);
 static_assert(offsetof(StringViewWithUnderlyingString616, underlyingString) == 0);
 static_assert(offsetof(StringViewWithUnderlyingString616, view) == 8);
 
+unsigned HashIgnoringASCIICase(const StringImpl& string);
 StringImpl* EmptyStringImpl();
 StringImpl* CreateUninitialized(unsigned length, bool is8Bit, void*& characters);
 StringImpl* TryCreateUninitialized(unsigned length, bool is8Bit, void*& characters);
@@ -133,7 +134,8 @@ struct StringVector {
 
 struct CString {
     CStringBuffer* buffer;
-    explicit CString(CStringBuffer* value = nullptr) : buffer(value) {}
+    CString() : buffer(nullptr) {}
+    explicit CString(CStringBuffer* value) : buffer(value) {}
     CString(const CString& other) : buffer(other.buffer) { if (buffer) ++buffer->refCount; }
     CString(CString&& other) noexcept : buffer(std::exchange(other.buffer, nullptr)) {}
     ~CString() { Release(buffer); }

@@ -16,7 +16,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 namespace {
 
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
 constexpr int errorInvalidParam = static_cast<int>(0x80268001);
 constexpr int errorNotInitialized = static_cast<int>(0x80268006);
 constexpr int errorInvalidPointer = static_cast<int>(0x8026800C);

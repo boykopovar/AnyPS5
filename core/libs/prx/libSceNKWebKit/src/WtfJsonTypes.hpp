@@ -78,7 +78,9 @@ template<typename T>
 struct RefPtr {
     T* ptr;
 
-    explicit RefPtr(T* value = nullptr) : ptr(value) {
+    RefPtr() : ptr(nullptr) {}
+
+    explicit RefPtr(T* value) : ptr(value) {
         if (ptr) ++ptr->refCount;
     }
 

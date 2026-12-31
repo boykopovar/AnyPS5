@@ -25,6 +25,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/buffer.h>
 #include <libswscale/swscale.h>
 }
 
@@ -62,6 +63,11 @@ struct Geometry {
     std::uint32_t frameBufferSize;
 };
 
+struct PictureTimestamps {
+    std::int64_t pts;
+    std::int64_t dts;
+};
+
 struct Command {
     enum class Type {
         Packet,
@@ -83,9 +89,6 @@ struct Decoder {
     std::vector<void*> frameBufferSlots;
     std::uint32_t currentSlot = 0;
     std::vector<std::uint8_t> fallbackFrameBuffer;
-    std::int64_t lastPts = VdecCorePtsInvalid;
-    std::int64_t lastDts = VdecCorePtsInvalid;
-    std::uint64_t lastUserData = 0;
     std::mutex mutex;
     std::mutex outputMutex;
     std::condition_variable inputReady;
@@ -155,8 +158,12 @@ bool TryFrameGeometry(const VdecCoreConfigInfo& config, Geometry& geometry) {
     geometry.dpb = config.maxDpbFrameCount > 0 && config.maxDpbFrameCount <= MaxDpbFrameCount ? static_cast<std::uint32_t>(config.maxDpbFrameCount) : MaxDpbFrameCount;
     geometry.horizontalAlign = config.horizontalAlign > 0 ? static_cast<std::uint32_t>(config.horizontalAlign) : DefaultHorizontalAlign;
     std::uint64_t pitch = 0;
+    std::uint64_t outputPitch = 0;
     std::uint64_t height = 0;
-    if (!AlignUp64(geometry.width, geometry.horizontalAlign, pitch) || !AlignUp64(geometry.height, FrameHeightAlign, height)) return false;
+    if (!AlignUp64(geometry.width, geometry.horizontalAlign, pitch) ||
+        !AlignUp64(geometry.width, OutputPitchAlign, outputPitch) ||
+        !AlignUp64(geometry.height, FrameHeightAlign, height)) return false;
+    pitch = std::max(pitch, outputPitch);
     if (pitch > std::numeric_limits<std::uint32_t>::max() || height > std::numeric_limits<std::uint32_t>::max()) return false;
     if (height != 0 && pitch > std::numeric_limits<std::uint64_t>::max() / height) return false;
     const std::uint64_t pixels = pitch * height;
@@ -271,9 +278,6 @@ AVFrame* ConvertNv12(Decoder& decoder, const AVFrame& frame) {
     converted->format = AV_PIX_FMT_NV12;
     converted->width = frame.width;
     converted->height = frame.height;
-    converted->pts = frame.pts;
-    converted->pkt_dts = frame.pkt_dts;
-    converted->opaque = frame.opaque;
     converted->sample_aspect_ratio = frame.sample_aspect_ratio;
     converted->color_range = frame.color_range;
     if (av_frame_get_buffer(converted, 0) < 0) {
@@ -304,6 +308,8 @@ bool CopyNv12(std::uint8_t* destination, const AVFrame& frame, bool guestDestina
     const auto height = static_cast<std::uint32_t>(frame.height);
     const std::size_t pitch = AlignUp(width, OutputPitchAlign);
     const std::size_t alignedHeight = AlignUp(height, FrameHeightAlign);
+    const std::size_t chromaBytes = AlignUp(width, 2);
+    const std::size_t chromaRows = (height + 1) / 2;
     std::uint8_t* luma = destination;
     std::uint8_t* chroma = destination + pitch * alignedHeight;
     const auto lumaRow = [&](std::size_t row) { return frame.data[0] + static_cast<std::ptrdiff_t>(row) * frame.linesize[0]; };
@@ -318,20 +324,16 @@ bool CopyNv12(std::uint8_t* destination, const AVFrame& frame, bool guestDestina
     for (std::size_t row = 0; row < height; ++row) {
         if (!writeRow(luma + row * pitch, lumaRow(row), width)) return false;
     }
-    for (std::size_t row = 0; row < height / 2; ++row) {
-        if (!writeRow(chroma + row * pitch, chromaRow(row), width)) return false;
+    for (std::size_t row = 0; row < chromaRows; ++row) {
+        if (!writeRow(chroma + row * pitch, chromaRow(row), chromaBytes)) return false;
     }
     for (std::size_t row = height; row < alignedHeight && height > 0; ++row) {
         if (!writeRow(luma + row * pitch, lumaRow(height - 1), width)) return false;
     }
-    for (std::size_t row = height / 2; row < alignedHeight / 2 && height / 2 > 0; ++row) {
-        if (!writeRow(chroma + row * pitch, chromaRow(height / 2 - 1), width)) return false;
+    for (std::size_t row = chromaRows; row < alignedHeight / 2 && chromaRows > 0; ++row) {
+        if (!writeRow(chroma + row * pitch, chromaRow(chromaRows - 1), chromaBytes)) return false;
     }
     return true;
-}
-
-std::uint64_t PictureTime(std::int64_t decoded, std::int64_t last) {
-    return static_cast<std::uint64_t>(decoded != AV_NOPTS_VALUE ? decoded : last);
 }
 
 }
@@ -489,6 +491,16 @@ int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* fra
         ~Release() { av_frame_free(&frame); }
     } release{frame};
     if (frame->width <= 0 || frame->height <= 0) return VdecCoreErrorFatal;
+    PictureTimestamps timestamps{
+        frame->pts == AV_NOPTS_VALUE ? VdecCorePtsInvalid : frame->pts,
+        frame->pkt_dts == AV_NOPTS_VALUE ? VdecCorePtsInvalid : frame->pkt_dts,
+    };
+    if (frame->opaque_ref != nullptr && frame->opaque_ref->size == sizeof(timestamps)) {
+        std::memcpy(&timestamps, frame->opaque_ref->data, sizeof(timestamps));
+    }
+    const auto pts = static_cast<std::uint64_t>(timestamps.pts);
+    const auto dts = static_cast<std::uint64_t>(timestamps.dts);
+    const auto userData = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(frame->opaque));
     if (frame->format != AV_PIX_FMT_NV12) {
         AVFrame* converted = ConvertNv12(*target, *frame);
         av_frame_free(&frame);
@@ -520,13 +532,9 @@ int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* fra
     const std::uint32_t sarHeight = frame->sample_aspect_ratio.den > 0 ? static_cast<std::uint32_t>(frame->sample_aspect_ratio.den) : 1;
     std::uint8_t* destination = nullptr;
     std::uint64_t capacity = 0;
-    std::int64_t lastPts = 0;
-    std::int64_t lastDts = 0;
     bool guestDestination = false;
     {
         std::lock_guard lock(target->mutex);
-        lastPts = target->lastPts;
-        lastDts = target->lastDts;
         if (frameBuffer != nullptr && localFrameBuffer.frameBuffer != nullptr) {
             destination = static_cast<std::uint8_t*>(localFrameBuffer.frameBuffer);
             capacity = localFrameBuffer.frameBufferSize > 0 ? localFrameBuffer.frameBufferSize : target->geometry.frameBufferSize;
@@ -545,9 +553,6 @@ int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* fra
     }
     if (pictureSize > capacity) throw std::runtime_error("VdecCore: a decoded picture is larger than its frame buffer");
     if (!CopyNv12(destination, *frame, guestDestination)) return VdecCoreErrorInvalidArgument;
-    const std::uint64_t pts = PictureTime(frame->pts, lastPts);
-    const std::uint64_t dts = PictureTime(frame->pkt_dts, lastDts);
-    const auto userData = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(frame->opaque));
     if (capacity - pictureSize >= sizeof(VdecCoreHwPictureInfo)) {
         VdecCoreHwPictureInfo hwInfo{};
         hwInfo.codecType = target->codecType == CodecHevc ? 1 : 0;
@@ -734,6 +739,13 @@ int APS5_VABI sceVdecCoreSetDecodeInput(void* decoder, const VdecCoreInputData* 
         av_packet_free(&packet);
         return VdecCoreErrorInvalidArgument;
     }
+    const PictureTimestamps timestamps{localInput.pts, localInput.dts};
+    packet->opaque_ref = av_buffer_alloc(sizeof(timestamps));
+    if (packet->opaque_ref == nullptr) {
+        av_packet_free(&packet);
+        return VdecCoreErrorFatal;
+    }
+    std::memcpy(packet->opaque_ref->data, &timestamps, sizeof(timestamps));
     packet->pts = pts;
     packet->dts = dts;
     packet->opaque = reinterpret_cast<void*>(static_cast<std::uintptr_t>(localInput.userData));
@@ -743,9 +755,6 @@ int APS5_VABI sceVdecCoreSetDecodeInput(void* decoder, const VdecCoreInputData* 
             av_packet_free(&packet);
             return VdecCoreErrorInvalidArgument;
         }
-        target->lastPts = localInput.pts;
-        target->lastDts = localInput.dts;
-        target->lastUserData = localInput.userData;
         target->commands.push_back({Command::Type::Packet, packet, nullptr});
         target->busy = true;
     }
