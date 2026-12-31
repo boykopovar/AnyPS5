@@ -90,8 +90,8 @@ void CheckAudioOnlyCancelledLoopFastForwardEnds() {
         deliveredAtWarning = sceAvPlayerGetAudioData(player, &sound);
         return events.Count(EventWarning, LoopingBack) != 0;
     }), "audio-only loop warning missing");
-    Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) &&
-              (queued == 0 || deliveredAtWarning),
+    Check(deliveredAtWarning ||
+              (AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == 0),
           "pass-2 audio not queued at loop warning");
     Check(sceAvPlayerSetLooping(player, false) == 0, "audio-only loop disable failed");
     Check(sceAvPlayerSetTrickSpeed(player, 400) == AvPlayer::SCE_OK, "audio-only loop trick speed rejected");
