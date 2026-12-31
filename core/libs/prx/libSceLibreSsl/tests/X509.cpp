@@ -2,6 +2,8 @@
 #include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -408,6 +410,38 @@ std::vector<std::uint64_t> Codes(std::initializer_list<int> reasons) {
     return codes;
 }
 
+void InaccessibleOutputs() {
+    const auto faults = [](LibreSslX509* certificate, int nid, int* critical, int* index) {
+        try {
+            Lookup(certificate, nid, critical, index);
+        } catch (const GuestFaultError&) {
+            return true;
+        }
+        return false;
+    };
+    auto* const unmapped = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    const Bytes name = Extension(SubjectAltName, 1, Tlv(0x30, Tlv(0x82, Text("one"))));
+    int critical = 7;
+    int index = -1;
+    LibreSslX509* certificate = WithExtensions(name);
+    Require(faults(certificate, 85, &critical, unmapped) && critical == 7, "an unreadable index faults before the search");
+    Require(faults(certificate, 85, unmapped, nullptr), "an unwritable critical flag faults");
+    Require(faults(certificate, 13, unmapped, nullptr), "an unwritable critical flag faults when nothing is found");
+    GuardedBuffer pages;
+    int* const fixedIndex = pages.At<int>(1);
+    *fixedIndex = -1;
+    pages.ReadOnly();
+    Require(faults(certificate, 85, &critical, fixedIndex) && *fixedIndex == -1 && critical == 7, "a read-only index faults");
+    X509_free_nid_postfix(certificate);
+    certificate = WithExtensions(Cat({name, name}));
+    Require(faults(certificate, 85, unmapped, nullptr), "an unwritable critical flag faults for a repeated extension");
+    X509_free_nid_postfix(certificate);
+    certificate = Decode(Signed(VersionOne("One")));
+    Require(faults(certificate, 85, &critical, unmapped) && critical == 7, "an unwritable index faults without extensions");
+    Require(faults(certificate, 85, unmapped, &index) && index == -1, "an unwritable critical flag faults without extensions");
+    X509_free_nid_postfix(certificate);
+}
+
 void ExtensionFailures() {
     const Bytes unknown = Tlv(0x30, Tlv(0x89, {0x01}));
     const Bytes longer = {0x30, 0x04, 0x82, 0x05, 'a', 'b'};
@@ -532,5 +566,6 @@ int main(int argc, char**) {
     GeneralNames();
     Constraints();
     Positions();
+    InaccessibleOutputs();
     ExtensionFailures();
 }

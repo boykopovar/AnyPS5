@@ -2311,6 +2311,10 @@ Value ExtensionDecode(const LibreSslX509Extension* extension) {
     return nullptr;
 }
 
+void StoreInteger(int* destination, int value, const char* function) {
+    if (destination && !GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+}
+
 LibreSslX509CertInfo CertInfo(const LibreSslX509* certificate, const char* function) {
     if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
     void* infoPtr = nullptr;
@@ -2439,11 +2443,13 @@ void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, in
     if (!certificate || !certificate->certificateInfo) throw std::invalid_argument(std::string(__func__) + ": null certificate");
     const LibreSslStack* extensions = certificate->certificateInfo->extensions;
     if (!extensions) {
-        if (index) *index = -1;
-        if (critical) *critical = -1;
+        StoreInteger(index, -1, __func__);
+        StoreInteger(critical, -1, __func__);
         return nullptr;
     }
-    const std::int64_t start = index ? static_cast<std::int64_t>(*index) + 1 : 0;
+    int previous = -1;
+    if (index && !GuestCopyIn_nid_no_patch(&previous, index, sizeof(previous))) GuestFault_nid_no_patch(__func__);
+    const std::int64_t start = static_cast<std::int64_t>(previous) + 1;
     const LibreSslX509Extension* found = nullptr;
     std::int64_t foundPosition = -1;
     for (std::int64_t position = std::max<std::int64_t>(start, 0); position < extensions->num; ++position) {
@@ -2456,20 +2462,19 @@ void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, in
             break;
         }
         if (found) {
-            if (critical) *critical = -2;
+            StoreInteger(critical, -2, __func__);
             return nullptr;
         }
         found = extension;
     }
     if (!found) {
-        if (index) *index = -1;
-        if (critical) *critical = -1;
+        StoreInteger(index, -1, __func__);
+        StoreInteger(critical, -1, __func__);
         return nullptr;
     }
-    void* value = ExtensionDecode(found);
-    if (index) *index = static_cast<int>(foundPosition);
-    if (critical) *critical = found->critical > 0 ? 1 : 0;
-    return value;
+    StoreInteger(index, static_cast<int>(foundPosition), __func__);
+    StoreInteger(critical, found->critical > 0 ? 1 : 0, __func__);
+    return ExtensionDecode(found);
 }
 
 void* APS5_VABI X509_get_issuer_name_nid_postfix(const LibreSslX509* certificate) {
