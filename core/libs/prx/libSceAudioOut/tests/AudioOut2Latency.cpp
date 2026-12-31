@@ -70,6 +70,12 @@ void TestSet3DLatency() {
 }
 
 void TestMasteringBeforeInitialize() {
+    constexpr int legacyNotInitialized = static_cast<int>(0x80260203);
+    Require(sceAudioOutMasteringTerm() == legacyNotInitialized, "legacy mastering starts inactive");
+    Require(sceAudioOutMasteringInit(0) == static_cast<int>(0x8026000f), "legacy mastering needs audio output initialization");
+    Require(sceAudioOutMasteringTerm() == legacyNotInitialized, "a failed legacy initialization leaves mastering inactive");
+    Require(sceAudioOutMasteringTerm() == legacyNotInitialized, "legacy mastering stays inactive after a second termination");
+
     const AudioOut2MasteringParamsHeader params{1u};
     AudioOut2MasteringStates storage{};
     storage.states_header.states_id = 1u;

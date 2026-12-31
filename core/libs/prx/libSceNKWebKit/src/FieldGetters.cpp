@@ -1,7 +1,19 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
+#include "prx/libSceNKWebKit/src/InspectorCallStackAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+
 #include <cstdint>
+#include <type_traits>
+
+namespace {
+
+bool IsBuiltAgainstWebKit616() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -52,22 +64,6 @@ void* APS5_VABI _ZNK7WebCore26ISOProtectionSchemeInfoBox17originalFormatBoxEv(co
     return const_cast<char*>(static_cast<const char*>(self)) + 0x28;
 }
 
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase15failureResponseEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x70;
-}
-
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase15protectionSpaceEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x8;
-}
-
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase18proposedCredentialEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x50;
-}
-
-void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase5errorEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x180;
-}
-
 void* APS5_VABI _ZNK7WebCore6Path2D4pathEv(const void* self) {
     return const_cast<char*>(static_cast<const char*>(self)) + 0x8;
 }
@@ -89,7 +85,9 @@ void* APS5_VABI _ZNK9Inspector15ScriptCallFrame9sourceURLEv(const void* self) {
 }
 
 void* APS5_VABI _ZNK9Inspector18InjectedScriptBase20injectedScriptObjectEv(const void* self) {
-    return const_cast<char*>(static_cast<const char*>(self)) + 0x10;
+    if (!IsBuiltAgainstWebKit616()) return const_cast<char*>(static_cast<const char*>(self)) + 0x10;
+    void* const* slot = *reinterpret_cast<void* const* const*>(static_cast<const char*>(self) + 0x18);
+    return slot ? *slot : nullptr;
 }
 
 void* APS5_VABI _ZNK9Inspector18InjectedScriptBase4nameEv(const void* self) {
@@ -364,7 +362,7 @@ std::uint64_t APS5_VABI _ZNK9Inspector15RemoteInspector6clientEv(const void* sel
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector18InjectedScriptBase12globalObjectEv(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x18);
+    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + (IsBuiltAgainstWebKit616() ? 0x10 : 0x18));
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector18InjectedScriptBase20inspectorEnvironmentEv(const void* self) {
@@ -449,16 +447,8 @@ std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation1yEv(const void* 
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x14);
 }
 
-std::uint32_t APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase20previousFailureCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x68);
-}
-
 std::uint32_t APS5_VABI _ZNK7WebCore4Page20renderingUpdateCountEv(const void* self) {
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x348);
-}
-
-std::uint32_t APS5_VABI _ZNK7WebCore8Document16styleRecalcCountEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x898);
 }
 
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry4sizeEv(const void* self) {
@@ -486,15 +476,15 @@ std::uint32_t APS5_VABI _ZNK9Inspector15ScriptArguments13argumentCountEv(const v
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallFrame10lineNumberEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x1c);
+    return NKWebKit::InspectorAbi::WithScriptCallFrameLayout([self]<typename Frame>(std::type_identity<Frame>) { return static_cast<const Frame*>(self)->lineNumber; });
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallFrame12columnNumberEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x20);
+    return NKWebKit::InspectorAbi::WithScriptCallFrameLayout([self]<typename Frame>(std::type_identity<Frame>) { return static_cast<const Frame*>(self)->column; });
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallFrame8sourceIDEv(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x18);
+    return NKWebKit::InspectorAbi::WithScriptCallFrameLayout([self]<typename Frame>(std::type_identity<Frame>) { return static_cast<std::uint32_t>(static_cast<const Frame*>(self)->sourceID); });
 }
 
 std::uint32_t APS5_VABI _ZNK9Inspector15ScriptCallStack4sizeEv(const void* self) {

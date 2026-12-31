@@ -1126,6 +1126,17 @@ int ChmodNative_nid_no_patch(const std::filesystem::path& native, int mode) {
     return ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode); }, true);
 }
 
+int ChmodNativeLink_nid_no_patch(const std::filesystem::path& native, int mode) {
+    FileStat status{};
+    if (!File::FillLinkStat(native, &status)) return -1;
+    if ((status.st_mode & 0170000) != 0120000) return ChmodNative_nid_no_patch(native, mode);
+#ifdef __APPLE__
+    return ::fchmodat(AT_FDCWD, native.c_str(), static_cast<mode_t>(mode), AT_SYMLINK_NOFOLLOW);
+#else
+    return File::SetLinkMode(native, static_cast<std::uint16_t>(mode)) ? 0 : -1;
+#endif
+}
+
 int ChangeFileFlags_nid_no_patch(const char* function, const char* path, std::uint64_t flags, bool follow) {
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
@@ -2542,6 +2553,20 @@ int APS5_VABI sceKernelChmod_nid_postfix(const char* path, std::uint16_t mode) {
     return File::RunKernelFileCall([&] { return KernelChmod(path, mode); });
 }
 
+static int KernelLchmod(const char* path, std::uint16_t mode) {
+    std::string copy;
+    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
+    if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
+    std::filesystem::path native;
+    if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native)) return SceKernelError(error);
+    if (ChmodNativeLink_nid_no_patch(native, mode & 0777) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
+    return 0;
+}
+
+int APS5_VABI KernelLchmod_nid_no_patch(const char* path, std::uint16_t mode) {
+    return File::RunKernelFileCall([&] { return KernelLchmod(path, mode); });
+}
+
 static int KernelFchmod(int d, std::uint16_t mode) {
     if (File::IsVirtualDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d)) return SceErrorFromErrno(GUEST_EINVAL);
@@ -2671,7 +2696,13 @@ int APS5_VABI lutimes_nid_postfix(const char* path, const KernelTimeval* times) 
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
-    if (NativeUtimes(native, times, false) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
+    const auto change = [&] { return NativeUtimes(native, times, false); };
+#if defined(_WIN32) || defined(__APPLE__)
+    const int result = change();
+#else
+    const int result = File::KeepLinkMode(native, change);
+#endif
+    if (result != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     return 0;
 }
 

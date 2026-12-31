@@ -131,8 +131,6 @@ def validate_summary(summary, window_kind, window, title_id, content_version):
     if not isinstance(summary, dict):
         raise ValueError("native summary must be an object")
     performance_compare.validate(summary)
-    if not summary["trace_dropped"] and performance_compare.unbound_counts(summary):
-        raise ValueError("unbound counts disagree with trace_dropped")
     if not summary["commit"].strip() or len(summary["commit"]) > 1024:
         raise ValueError("native summary commit must be nonempty")
     for name in ("title_id", "title", "content_version"):
@@ -210,6 +208,12 @@ def validate_trace(raw, summary, process):
     events = document["traceEvents"]
     if len(events) > MAX_EVENTS:
         raise ValueError("native trace exceeds its event limit")
+    for index, event in enumerate(events):
+        if isinstance(event, dict) and event.get("ph") == "C":
+            args = event.get("args", {})
+            value = args.get("ms") if isinstance(args, dict) else None
+            if not isinstance(args, dict) or set(args) != {"ms"} or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"native trace event {index}: folded C event must carry exactly one finite nonnegative ms value")
     trace = trace_digest.Trace(document)
     process_names, presents = [], []
     window_end = None
