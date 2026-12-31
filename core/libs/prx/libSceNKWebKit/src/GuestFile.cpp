@@ -120,7 +120,7 @@ bool StaysInGuestFolder(const std::string& path) {
     const auto guest = WithSlashes(path);
     if (!IsGuestPath(guest)) return false;
     std::filesystem::path host;
-    if (ResolvePathError_nid_no_patch(guest.c_str(), host) != 0) return false;
+    if (ResolvePathError_nid_no_patch(guest.c_str(), host, true, true) != 0) return false;
     if (IsMissing(host)) return true;
     const auto mount = MountOf(NamesOf(guest));
     const auto file = WithoutLinks(host), folder = mount ? WithoutLinks(*mount) : std::nullopt;

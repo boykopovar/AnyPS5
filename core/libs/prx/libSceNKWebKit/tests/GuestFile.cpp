@@ -60,6 +60,7 @@ public:
         for (const auto& folder : {root / "mount", outside}) {
             std::filesystem::create_directories(folder);
             std::ofstream(folder / "a.txt") << "a";
+            std::ofstream(folder / "module.txt.guest.prx") << "a";
             const auto file = folder.string() + DeepFile();
             for (auto end = file.find('/', folder.string().size() + 1); end != std::string::npos; end = file.find('/', end + 1)) std::filesystem::create_directory(LongForm(file.substr(0, end)));
             std::ofstream(LongForm(file)) << "a";
@@ -131,9 +132,9 @@ private:
 };
 
 void TestGuestPaths() {
-    for (const auto* path : {"/mount/a.txt", "/mount/./deep/../a.txt", "/mount/../mount/a.txt", "\\mount\\a.txt", "/mount/missing.txt", "/linked/a.txt", "/mount/deep/a.txt", "/nkwebkit-guest-link/a.txt"})
+    for (const auto* path : {"/mount/a.txt", "/mount/./deep/../a.txt", "/mount/../mount/a.txt", "\\mount\\a.txt", "/mount/missing.txt", "/mount/module.txt", "/linked/module.txt", "/linked/a.txt", "/mount/deep/a.txt", "/nkwebkit-guest-link/a.txt"})
         Require(StaysInGuestFolder(path));
-    for (const auto* path : {"", "a.txt", "mount/a.txt", "../mount/a.txt", "//mount/a.txt", "\\\\mount\\a.txt", "/mount/link/a.txt"}) Require(!StaysInGuestFolder(path));
+    for (const auto* path : {"", "a.txt", "mount/a.txt", "../mount/a.txt", "//mount/a.txt", "\\\\mount\\a.txt", "/mount/link/a.txt", "/mount/link/module.txt", "/mount/link/MODULE.TXT"}) Require(!StaysInGuestFolder(path));
 }
 
 void TestOtherFormsOfAFolder(const Folders& folders) {

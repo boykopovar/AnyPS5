@@ -346,6 +346,14 @@ inline std::string StateOf(Scene& scene) {
     return scene.Take();
 }
 
+inline void Link(const std::filesystem::path& link, const std::filesystem::path& target) {
+#ifdef _WIN32
+    Require(_wsystem((L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul").c_str()) == 0);
+#else
+    std::filesystem::create_directory_symlink(target, link);
+#endif
+}
+
 class Folder {
 public:
     Folder() {

@@ -115,6 +115,28 @@ void TestFilesOutsideTheGuestFolders() {
     RequireText(BodyWith("page/a.html"), "42");
 }
 
+void TestFilesBehindALink() {
+    const Folder folder;
+    const std::filesystem::path other = folder.root.string() + "-other", link = folder.root / "out";
+    std::filesystem::create_directories(other);
+    Link(link, other);
+    for (const auto& path : {other, folder.root / "in"}) std::ofstream(path / "module.html.guest.prx") << "<title>Module</title>";
+    std::ofstream(other / "a.html") << "<title>Other</title>";
+    const auto titleOf = [](const std::string& path) {
+        ShortListScene scene("file://" + path);
+        const auto events = scene.Go(-1);
+        return TitleOf(scene) + (events.find("\nfail CurlErrorDomain 37 ") == std::string::npos ? "" : " 37");
+    };
+    for (const std::string path : {"/page/out/a.html", "/page/out/module.html", "/page/out/module.html.guest.prx"}) {
+        RequireText(BodyWith(path), "42");
+        RequireText(titleOf(path), "Network Error 37");
+    }
+    RequireText(BodyWith("/page/in/module.html"), "x<title>Module</title>y");
+    RequireText(titleOf("/page/in/module.html"), "Module");
+    std::filesystem::remove(link);
+    std::filesystem::remove_all(other);
+}
+
 void TestDevicesInForms() {
     std::vector<std::string> paths{"/dev/urandom", "/page/../dev/null"};
 #ifndef _WIN32
@@ -137,5 +159,5 @@ void TestDevicesInForms() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFormsWithFiles, &TestSavedFormsWithFiles, &TestFilesThatCannotBeSent, &TestImpossibleLengths, &TestCopiedStatesWithFiles, &TestFilesOutsideTheGuestFolders, &TestDevicesInForms});
+    RunNetworkTests({&TestFormsWithFiles, &TestSavedFormsWithFiles, &TestFilesThatCannotBeSent, &TestImpossibleLengths, &TestCopiedStatesWithFiles, &TestFilesOutsideTheGuestFolders, &TestFilesBehindALink, &TestDevicesInForms});
 }

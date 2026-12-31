@@ -67,18 +67,12 @@ void TestFilesThatCannotBeRead() {
         "\ncommit | empty.html - empty.html - 0.10\nparsed | empty.html - empty.html - 0.10\nfinish | empty.html - empty.html - 1.00");
 }
 
-void Link(const std::filesystem::path& link, const std::filesystem::path& target) {
-#ifdef _WIN32
-    Require(_wsystem((L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul").c_str()) == 0);
-#else
-    std::filesystem::create_directory_symlink(target, link);
-#endif
-}
-
 void TestLinks(const Folder& folder) {
     const auto other = folder.root.string() + "-other", linked = folder.root.string() + "-linked", separated = folder.root.string() + "/";
     std::filesystem::create_directories(other);
     std::ofstream(std::filesystem::path(other) / "a.html") << "<title>Other</title>";
+    std::ofstream(std::filesystem::path(other) / "module.html.guest.prx") << "<title>Module</title>";
+    std::ofstream(folder.root / "in" / "module.html.guest.prx") << "<title>Module</title>";
     const std::vector<std::filesystem::path> links{folder.root / "out", folder.root / "within", linked};
     Link(links[0], other);
     Link(links[1], folder.root / "in");
@@ -92,6 +86,9 @@ void TestLinks(const Folder& folder) {
     };
     RequireText(titleOf("file:///page/out/a.html"), "Network Error 37");
     RequireText(titleOf("file:///separated/out/a.html"), "Network Error 37");
+    for (const std::string name : {"module.html", "MODULE.HTML", "module.html.guest.prx"}) RequireText(titleOf("file:///page/out/" + name), "Network Error 37");
+    RequireText(titleOf("file:///page/in/module.html"), "Module");
+    RequireText(titleOf("file:///linked/module.html"), "Module");
     for (const std::string start : {"file:////", "file://///", "file:///%2F", "file:///%5C", "file:///%5C%5C/"}) {
         RequireText(titleOf(start + "page/a.html"), "A");
         RequireText(titleOf(start + "page/out/a.html"), "Network Error 37");
@@ -106,6 +103,7 @@ void TestLinks(const Folder& folder) {
     RemovePathAlias_nid_no_patch("/linked");
     RemovePathAlias_nid_no_patch("/separated");
     for (const auto& link : links) std::filesystem::remove(link);
+    std::filesystem::remove(folder.root / "in" / "module.html.guest.prx");
     std::filesystem::remove_all(other);
 }
 
