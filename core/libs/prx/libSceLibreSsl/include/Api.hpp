@@ -1200,7 +1200,7 @@ void APS5_VABI CRYPTO_free_nid_postfix(void* pointer);
 int APS5_VABI CRYPTO_set_mem_functions_nid_postfix(void*, void*, void*);
 
 void* APS5_VABI NCONF_new_nid_no_patch(const void* method);
-int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, long* eline);
+int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, std::int64_t* eline);
 void APS5_VABI NCONF_free_nid_no_patch(void* conf);
 void* APS5_VABI NCONF_get_section_nid_no_patch(void* conf, const char* section);
 const char* APS5_VABI NCONF_get_string_nid_no_patch(const void* conf, const char* section, const char* name);
