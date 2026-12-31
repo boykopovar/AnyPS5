@@ -1012,10 +1012,6 @@ void TestDocumentsThatStop() {
         {"<video><track kind=metadata default src=x></video>", "the element track"},
         {"<audio><track><track kind='' default src='#a'></audio>", "the element track"},
         {"<input type=IMAGE src=x>", "the element input"},
-        {"<form><input></form>", "the element form"},
-        {"<form><button></button></form>", "the element form"},
-        {"<form><textarea></textarea></form>", "the element form"},
-        {"<select></select><form></form>", "the element form"},
         {"<html manifest=x>", "the attribute manifest"},
         {"<body onload='x()'>", "the attribute onload"},
         {"<p onanything=x>", "the attribute onanything"},
@@ -1087,6 +1083,9 @@ void TestDocumentsThatNeedNothing() {
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
         "<form><input type=hidden><p></form>",
+        "<form><input></form>",
+        "<form action=x method=post><input autofocus required><input type=password><button>a</button><select><option>b</select><textarea>c</textarea></form>",
+        "<select></select><form id=a></form><input form=a>",
     };
     for (const auto* html : documents) {
         Scene scene(html);
@@ -1122,6 +1121,7 @@ void TestNeedsThatDifferByVersion() {
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
         {"<svg><path><set attributeName=cursor to='url(#a), auto'/></path></svg>", webKit610, "the style text url("},
         {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
+        {"<form action=x><input type=hidden></form>", none, nullptr},
     };
     for (const auto version : {webKit610, webKit613, webKit616}) {
         const ProgramOf program(version);
@@ -1148,6 +1148,87 @@ void TestNeedsThatDifferByVersion() {
         scene.Load(("<title>yes</title><table><tr><td><" + parent + "><template shadowrootmode=open></template>").c_str());
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+    }
+}
+
+void TestFormControlsOutsideWebKit613() {
+    for (const std::uint32_t version : {0x05500000, 0x09000000}) {
+        const ProgramOf program(version);
+        for (const auto* html : {"<form><input></form>", "<form><button></button></form>", "<form><textarea></textarea></form>", "<select></select><form></form>"}) {
+            Scene scene(html);
+            ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with the element form not implemented", __LINE__);
+        }
+    }
+}
+
+std::string EventsOfParsing(Scene& scene) {
+    scene.hooks[Commit] = [](Scene& at) { at.TakeEvents(); };
+    scene.Turn();
+    const auto events = scene.TakeEvents();
+    return events.substr(0, events.find("\nparsed"));
+}
+
+void TestInsecureFormActions() {
+    constexpr const char* https = "https://example.test/a";
+    enum Security { Secure, Insecure, Uncertain };
+    struct Form {
+        const char* html;
+        const char* address;
+        Security security;
+    };
+    constexpr Form forms[] = {
+        {"<form action=http://a.test/></form>", https, Insecure},
+        {"<form action='\t\n HTTP://a.test/x '><input></form>", https, Insecure},
+        {"<table><form action=http://a.test/><tr></table>", https, Insecure},
+        {"<form action=mailto:a@b.test></form>", https, Insecure},
+        {"<form action=ws://a.test/></form>", https, Insecure},
+        {"<form action=xhttps://a.test/></form>", https, Insecure},
+        {"<form action=file:///a></form>", https, Insecure},
+        {"<form action=blob:http://a.test/1></form>", https, Uncertain},
+        {"<base href=http://a.test/><form action=x></form>", https, Insecure},
+        {"<base href=http://a.test/><form action='?'></form>", https, Insecure},
+        {"<meta http-equiv=content-security-policy content=x><base href=https://a.test/><form action=x></form>", https, Uncertain},
+        {"<base href=http://a.test/><form action=//b.test/x></form>", https, Insecure},
+        {"<form action=http://a.test/></form>", "blob:https://example.test/1", Uncertain},
+        {"<form action=http://a.test/></form>", "HTTPS://example.test:1234", Insecure},
+        {"<form action=http://a.test/></form><form action=x></form>", https, Insecure},
+        {"<form action=http://localhost/></form>", https, Insecure},
+        {"<form action=http://127.0.0.1/></form>", https, Insecure},
+        {"<form action=https://a.test/></form>", "blob:https://example.test/1", Secure},
+        {"<form action=http://a.test/></form>", "http://example.test/a", Secure},
+        {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", "http://example.test/a", Secure},
+        {"<form action=http://a.test/></form>", "file:///a", Secure},
+        {"<form action=http://a.test/></form>", nullptr, Secure},
+        {"<form action=https://a.test/></form><form action=x><input></form><form action=//a.test/></form>", https, Secure},
+        {"<form action=about:blank></form><form action=data:,x></form><form action=wss://a.test/></form>", https, Secure},
+        {"<form action=' JavaScript:x()'></form><form action=http://></form><form action='http://a b/'></form>", https, Secure},
+        {"<form action></form><form action=' \t'></form><form></form>", https, Secure},
+        {"<base href=http://a.test/><form></form><form action=' '></form><form action=https:x></form>", https, Secure},
+        {"<form action=x></form><base href=http://a.test/>", https, Secure},
+        {"<base href=http://a.test/><form action=https://b.test/></form>", https, Secure},
+        {"<meta http-equiv=content-security-policy content=x><form action=x></form>", https, Secure},
+        {"<template><form action=http://a.test/></form></template>", https, Secure},
+        {"<form><form action=http://a.test/></form></form>", https, Secure},
+        {"<svg><form action=http://a.test/></form></svg><div action=http://a.test/></div>", https, Secure},
+        {"<form data-action=http://a.test/><button formaction=http://a.test/></button><input type=submit formaction=http://a.test/></form>", https, Secure},
+    };
+    for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        for (const auto& form : forms) {
+            const bool hasControl = std::string_view(form.html).find("<input") != std::string_view::npos;
+            if (hasControl && version != 0x08600000) continue;
+            Scene scene(form.html);
+            const auto load = [&] { scene.Load((std::string(form.html) + "<title>yes</title>").c_str(), form.address); };
+            if (form.security == Uncertain) {
+                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented", __LINE__);
+                continue;
+            }
+            load();
+            const bool usesNetwork = form.address && !std::string_view(form.address).starts_with("file:") && !std::string_view(form.address).starts_with("blob:");
+            const std::string states = std::string(form.security == Insecure ? " wSec dSec" : "") + (version == 0x05500000 ? " wTitle dTitle" : "") + (usesNetwork ? " wNet dNet" : "");
+            ExpectEvents(EventsOfParsing(scene), states.empty() ? states : "\n." + states, __LINE__);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+        }
     }
 }
 
@@ -2173,6 +2254,111 @@ void TestDocumentsAProgramCanFind() {
         return std::string();
     };
     Require(encodingOf("utf-8") == "UTF-8" && encodingOf("latin1") == "windows-1252");
+}
+
+void TestInsecureContentOfAPage() {
+    constexpr const char* insecure = "<title>x</title><form action=http://a.test/></form>";
+    for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        const std::string title = version == 0x05500000 ? "wTitle dTitle " : "";
+        const std::string commit = version == 0x09000000 ? "\ncommit\n. " : " wCert dCert\ncommit\n. ";
+        const std::string end = "\nparsed\n. wProg dProg wLoad dLoad\nfinish" + std::string(title.empty() ? "\n. wTitle dTitle" : "");
+        const auto load = [&](Scene& scene, const char* html, const char* address) {
+            scene.Load(html, address);
+            scene.Turn();
+            return scene.TakeEvents();
+        };
+        Scene scene("insecure content of one page after another");
+        ExpectEvents(load(scene, insecure, "https://example.test/1"), kLoadCall + ("\n. wSec dSec\nstart\n. wNet dNet" + commit) + title + "wSec dSec wNet dNet" + end, __LINE__);
+        const auto next = [&](const char* html, const char* address, const std::string& beforeStart, const std::string& atCommit, const std::string& whileParsing, int line) {
+            const std::string certificate = version == 0x09000000 ? "" : "wCert ", certificateEnd = version == 0x09000000 ? "" : "dCert ";
+            const std::string changes = "wTitle " + std::string(atCommit.empty() ? "" : "wSec ") + certificate + certificateEnd + (atCommit.empty() ? "" : "dSec ") + "dTitle";
+            ExpectEvents(load(scene, html, address), kNextLoadCall + beforeStart + "\nstart\n. wNet dNet " + changes + "\ncommit\n. " + whileParsing + "wNet dNet" + end, line);
+        };
+        next(insecure, "https://example.test/2", "", "secure", title + "wSec dSec ", __LINE__);
+        next("<form action=http://a.test/></form><title>x</title><form action=http://a.test/></form>", "https://example.test/3", "", "secure", "wSec dSec " + title, __LINE__);
+        next("<title>x</title><form action=x></form>", "https://example.test/4", "", "secure", title, __LINE__);
+        next("<title>x</title><form action=http://a.test/></form><frameset></frameset>", "https://example.test/5", "", "", title + "wSec dSec ", __LINE__);
+        next(insecure, "http://example.test/6", "", "", title, __LINE__);
+        next("<title>x</title>", "https://example.test/7", "\n. wSec dSec", "", title, __LINE__);
+    }
+    {
+        const ProgramOf program(0x08600000);
+        const std::pair<const char*, const char*> documents[] = {{"<form action=http://a.test/></form>", "\n. wNet dNet wSec dSec"}, {"<meta charset=utf-8><form action=http://a.test/></form>", "\n. wSec dSec wNet dNet"}};
+        for (const auto& [document, events] : documents) {
+            Scene scene(document);
+            LoadBytes(scene, document, "text/html", nullptr);
+            ExpectEvents(EventsOfParsing(scene), events, __LINE__);
+        }
+    }
+    {
+        const ProgramOf program(0x08600000);
+        const auto load = [](Scene& scene, const char* html, const char* address) {
+            scene.Load(html, address);
+            scene.Turn();
+            return scene.TakeEvents();
+        };
+        const std::string end = "\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+        Scene terminated("a new process after an insecure page");
+        load(terminated, insecure, "https://example.test/1");
+        WKPageTerminate(terminated.page);
+        RequireEvents(terminated, "\nterminated\n. wTitle wAct wProg dProg dAct dTitle");
+        ExpectEvents(load(terminated, "<title>x</title>", "https://example.test/2"), kLoadCall + ("\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet" + end), __LINE__);
+
+        Scene cancelled("a load that is cancelled on an insecure page");
+        load(cancelled, insecure, "https://example.test/1");
+        cancelled.ListenToNavigation(true);
+        cancelled.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        ExpectEvents(load(cancelled, "<title>x</title>", "https://example.test/2"), kNextLoadCall + std::string("\npolicy\nstart\n. wNet dNet wNet dNet wLoad wAct dAct dLoad\nfail 'WebKitErrorDomain' 302 'Load request cancelled' 'H/2'\n. wProg dProg"), __LINE__);
+        cancelled.ListenToNavigation();
+        ExpectEvents(load(cancelled, "<title>x</title>", "https://example.test/3"), kNextLoadCall + ("\nstart\n. wNet dNet wTitle wSec wCert dCert dSec dTitle\ncommit\n. wNet dNet" + end), __LINE__);
+    }
+    {
+        const ProgramOf program(0x05500000);
+        for (const auto* titles : {"<title></title>", "<title></title><title>x</title>"}) {
+            Scene scene("insecure content after an empty title that loses its place");
+            scene.Load((std::string("<table><tr><td>") + titles + "<form action=http://a.test/></form></td></tr><title>y</title></table>").c_str());
+            ExpectEvents(EventsOfParsing(scene), "\n. wSec dSec wTitle dTitle wNet dNet", __LINE__);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'y'");
+        }
+    }
+    {
+        const ProgramOf program(0x08600000);
+        Scene scene("a scheme that the program calls secure before the commit");
+        scene.Load("<form action=secured:x></form><form action=other:x></form>");
+        ExpectEvents(EventsOfParsing(scene), "\n. wSec dSec wNet dNet", __LINE__);
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("other").Get());
+        scene.Load("<form action=secured:x></form><form action=other:x></form>", "https://example.test/2");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Secured").Get());
+        ExpectEvents(EventsOfParsing(scene), "\n. wNet dNet", __LINE__);
+    }
+    {
+        const ProgramOf program(0x08600000);
+        for (const std::u16string action : {u"http://1.2.3.4.5/", u"http://a.xn--a/", u"http://a.test/"}) {
+            Scene scene("hosts that the parser may refuse");
+            scene.Load(("<form action=" + std::string(action.begin(), action.end()) + "></form>").c_str());
+            const bool isValid = NKWebKit::Dom::IsValid(NKWebKit::Dom::CompleteUrl(*AllDocuments().front(), NKWebKit::WtfAbi::MakeString(action), false));
+            ExpectEvents(EventsOfParsing(scene), isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
+        }
+    }
+}
+
+void TestFormAProgramCanRead() {
+    const ProgramOf program(0x06000000);
+    Scene scene("the form of a loaded page");
+    scene.Load("<form id=form action=x><label id=label for=name>n</label><input id=name size=7><select id=list><option>a<option>b</select><textarea id=text>c</textarea></form>");
+    scene.Turn();
+    Require(AllDocuments().size() == 1);
+    const auto& scope = AllDocuments().front()->scope;
+    const auto elementNamed = [&](const char16_t* id) {
+        const auto name = NKWebKit::WtfAbi::MakeString(id);
+        return _ZNK7WebCore9TreeScope14getElementByIdERKN3WTF6StringE(&scope, &name);
+    };
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore15HTMLFormElement6actionEv(elementNamed(u"form")).impl, "https://example.test/x"));
+    Require(_ZNK7WebCore16HTMLLabelElement7controlEv(elementNamed(u"label")).Get() == elementNamed(u"name"));
+    Require(_ZNK7WebCore16HTMLInputElement4sizeEv(elementNamed(u"name")) == 7);
+    Require(_ZNK7WebCore17HTMLSelectElement6lengthEv(elementNamed(u"list")) == 2);
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore19HTMLTextAreaElement12defaultValueEv(elementNamed(u"text")).impl, "c"));
 }
 
 void TestOriginOfALocalPage() {
@@ -6328,6 +6514,8 @@ int main() {
     TestTitles();
     TestDocumentsThatStop();
     TestNeedsThatDifferByVersion();
+    TestFormControlsOutsideWebKit613();
+    TestInsecureFormActions();
     TestPreferencesDecideWhatStops();
     TestData();
     TestDeclaredEncodings();
@@ -6355,6 +6543,8 @@ int main() {
     TestDocumentOfAClosedPage();
     TestLoadsOfAClosedPage();
     TestDocumentsAProgramCanFind();
+    TestInsecureContentOfAPage();
+    TestFormAProgramCanRead();
     TestOriginOfALocalPage();
     TestContentsOfPlainText();
     TestElementsThatExportsRead();

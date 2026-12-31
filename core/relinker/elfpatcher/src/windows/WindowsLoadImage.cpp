@@ -194,8 +194,14 @@ std::vector<Domain::GuestRelroRange> WindowsLoadImage::CollectRelroRanges(const 
     return ranges;
 }
 
-std::vector<PeSection> WindowsLoadImage::BuildSections() const {
+std::vector<PeSection> WindowsLoadImage::TakeSections() {
+    struct Slice {
+        Block* Source;
+        std::size_t Offset;
+        std::size_t Length;
+    };
     std::vector<PeSection> sections;
+    std::vector<Slice> slices;
     auto block = blocks.begin();
     for (std::size_t first = 0; first < pageFlags.size();) {
         while (block != blocks.end() && block->Offset + block->Bytes.size() <= first * SectionAlignment)
@@ -209,13 +215,26 @@ std::vector<PeSection> WindowsLoadImage::BuildSections() const {
             ++last;
         const auto characteristics = pageFlags[first] | ((pageFlags[first] & SectionExecute) != 0 ? 0x20u : 0x40u);
         PeSection section{".elf" + std::to_string(sections.size()), CheckedRva(LoadRva + first * SectionAlignment), characteristics, {}, CheckedRva((last - first) * SectionAlignment)};
-        if (backed) {
-            const auto begin = block->Bytes.begin() + static_cast<std::ptrdiff_t>(first * SectionAlignment - block->Offset);
-            section.Data.assign(begin, begin + static_cast<std::ptrdiff_t>((std::min(last, dataEnd) - first) * SectionAlignment));
-        }
+        if (backed)
+            slices.push_back({&*block, static_cast<std::size_t>(first * SectionAlignment - block->Offset), (std::min(last, dataEnd) - first) * SectionAlignment});
+        else
+            slices.push_back({nullptr, 0, 0});
         sections.push_back(std::move(section));
         first = last;
     }
+    for (auto index = sections.size(); index-- > 0;) {
+        const auto& slice = slices[index];
+        if (slice.Source == nullptr) continue;
+        auto& bytes = slice.Source->Bytes;
+        if (slice.Offset == 0) {
+            bytes.resize(slice.Length);
+            sections[index].Data = std::move(bytes);
+            continue;
+        }
+        const auto begin = bytes.begin() + static_cast<std::ptrdiff_t>(slice.Offset);
+        sections[index].Data.assign(begin, begin + static_cast<std::ptrdiff_t>(slice.Length));
+    }
+    blocks.clear();
     return sections;
 }
 }

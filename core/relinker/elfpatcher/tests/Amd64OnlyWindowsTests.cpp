@@ -729,7 +729,7 @@ void peBuilder() {
     const auto converted = Codegen::MakeAmd64OnlyConverter()->Convert(source, {headers[0]});
     require(converted.Trampolines.size() == 1, "PE fixture conversion did not produce one stub");
     const WindowsLoadImage image(converted.Bytes, headers);
-    auto sections = image.BuildSections();
+    auto sections = WindowsLoadImage(image).TakeSections();
     auto nextRva = image.GetEndRva();
     const auto stubSectionRva = nextRva;
     WindowsTrampolineBuilder().Build(converted.Trampolines, image, sections, nextRva);
@@ -751,18 +751,18 @@ void peBuilder() {
     altered[0x205] = 0xDC;
     requireFailure([&] {
         const WindowsLoadImage alteredImage(altered, headers);
-        auto alteredSections = alteredImage.BuildSections();
+        auto alteredSections = WindowsLoadImage(alteredImage).TakeSections();
         auto rva = alteredImage.GetEndRva();
         WindowsTrampolineBuilder().Build(converted.Trampolines, alteredImage, alteredSections, rva);
     }, "Changed PE site bytes were accepted");
     requireFailure([&] {
         auto unmapped = converted.Trampolines;
         unmapped[0].Address = 0x5000;
-        auto freshSections = image.BuildSections();
+        auto freshSections = WindowsLoadImage(image).TakeSections();
         auto rva = image.GetEndRva();
         WindowsTrampolineBuilder().Build(unmapped, image, freshSections, rva);
     }, "Unmapped PE site was accepted");
-    auto untouched = image.BuildSections();
+    auto untouched = WindowsLoadImage(image).TakeSections();
     auto untouchedRva = image.GetEndRva();
     WindowsTrampolineBuilder().Build({}, image, untouched, untouchedRva);
     require(untouched.size() == 2 && untouchedRva == image.GetEndRva(), "Empty site list changed the image");

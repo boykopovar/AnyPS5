@@ -761,27 +761,49 @@ static void TestFormFileThatDoesNotResolve(const std::string& name) {
 static void TestFormFileInArchiveOnly() {
     const std::string name = "/app0/packed.txt";
     const auto reported = NotImplementedCalls_nid_no_patch();
-    TestFormFileThatDoesNotResolve(name);
-    Require(NotImplementedCalls_nid_no_patch() == reported + 4);
-
-    auto* mime = curl_mime_init_nid_postfix(nullptr);
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    auto* mime = curl_mime_init_nid_postfix(easy);
     Require(mime != nullptr);
     auto* part = curl_mime_addpart_nid_postfix(mime);
     Require(part != nullptr);
-    bool thrown = false;
-    try {
-        curl_mime_filedata_nid_postfix(part, name.c_str());
-    } catch (const std::runtime_error& error) {
-        thrown = std::string(error.what()).find("not implemented") != std::string::npos;
+    Require(curl_mime_name_nid_postfix(part, "file") == CURLE_OK);
+    Require(curl_mime_filedata_nid_postfix(part, name.c_str()) == CURLE_OK);
+    ConfigureLoopbackMimeEasy(easy, mime);
+    const std::string payload("\r\n\r\nz\0r\r\n--", 11);
+    for (int i = 0; i < 2; ++i) {
+        const auto request = PerformLoopbackMimeUpload(easy);
+        Require(request.find("filename=\"packed.txt\"") != std::string::npos);
+        Require(request.find(payload) != std::string::npos);
     }
-    Require(thrown);
+    Require(curl_mime_filedata_nid_postfix(part, "/app0/empty.bin") == CURLE_OK);
+    const auto empty = PerformLoopbackMimeUpload(easy);
+    Require(empty.find("filename=\"empty.bin\"") != std::string::npos);
+    Require(empty.find("\r\n\r\n\r\n--") != std::string::npos);
+    Require(curl_mime_filedata_nid_postfix(part, "/app0/Folder") == CURLE_READ_ERROR);
+    curl_easy_cleanup_nid_postfix(easy);
     curl_mime_free_nid_postfix(mime);
+    for (const auto option : {CURLFORM_FILE, CURLFORM_FILECONTENT}) {
+        easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        guest_curl_httppost* form = nullptr;
+        guest_curl_httppost* last = nullptr;
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "file", option, name.c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+        Require(curl_formget_nid_postfix(form, nullptr, DiscardForm) == CURLE_OK);
+        Server server;
+        ConfigureLoopbackForm(easy, form, "http://127.0.0.1:" + std::to_string(server.port) + "/");
+        Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+        Require(server.Request().find(payload) != std::string::npos);
+        curl_easy_cleanup_nid_postfix(easy);
+        curl_formfree_nid_postfix(form);
+    }
+    Require(NotImplementedCalls_nid_no_patch() == reported);
 }
 
 int main() {
     const auto start = std::filesystem::current_path();
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-curl-form-files");
-    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"packed.txt", {'z', 'a', 'r'}}});
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"packed.txt", {'z', 0, 'r'}}, {"empty.bin", {}}}, {"Folder"});
 #ifdef _WIN32
     WSADATA data;
     Require(WSAStartup(MAKEWORD(2, 2), &data) == 0);
