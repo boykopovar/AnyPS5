@@ -157,6 +157,9 @@ class Commits(unittest.TestCase):
         self.project("checkout", "-q", "main")
         self.project("branch", "-q", "-D", "topic")
         self.project("commit", "-q", "--allow-empty", "-m", "later")
+        limit = mock.patch.object(performance_pair, "WINDOWS_SOURCE_LIMIT", 1000)
+        limit.start()
+        self.addCleanup(limit.stop)
         self.clone = root / "clone"
         repository(self.clone)("remote", "add", "upstream", str(root / "project"))
 
