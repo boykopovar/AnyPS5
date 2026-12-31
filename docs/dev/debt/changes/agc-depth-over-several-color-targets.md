@@ -2,7 +2,7 @@
 
 ## change [Native D32S8 publication over a colour alias]
 
-- [Native D32S8 publication over a colour alias](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) retires the colour targets after publishing over them, without writing the published bytes into their host samples, so a later colour use of the memory starts a new target. It is taken only for the depth-plane aliases the import or the last depth clear accepted, or the R8 stencil-plane alias whose content the owner took at import or from its last plane fill, and only if none of them has cleared, drawn or taken a fill over the plane since and no other colour target covers it; that the owner's writes are then newer than their samples is inferred from that order, not measured on the console.
+- [Native D32S8 publication over a colour alias](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) retires the colour targets after publishing over them, without writing the published bytes into their host samples, so a later colour use of the memory starts a new target. It is taken only for the depth-plane aliases as they stand at the last depth clear or, while no depth write waits to be published, at the last bind or sample, or the R8 stencil-plane alias whose content the owner took at import or from its last plane fill, and only if none of them has cleared, drawn or taken a fill over the plane since and no other colour target covers it; that the owner's writes are then newer than their samples is inferred from that order, not measured on the console.
 
 ## change [Native multisampled depth sampling under a colour target]
 

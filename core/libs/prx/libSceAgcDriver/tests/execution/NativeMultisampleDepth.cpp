@@ -5528,7 +5528,6 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
     const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
     Require(depthBytes == block, "the depth plane does not take one block of its colour targets");
     TargetMemory memory(4u * block, true), metadata(block, true);
-    std::fill_n(reinterpret_cast<std::uint32_t*>(metadata.Address()), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u);
     DepthTarget target{memory.Address() + block, 0u, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0u, metadata.Address(), false, samples};
     target.depthSwizzle = 24u;
     target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
@@ -5568,9 +5567,12 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
         }
         AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::fill_n(reinterpret_cast<std::uint32_t*>(target.htileAddress), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u); });
     };
-    enum class Step { Whole, Before, After, Over, Other, ClearByFill, ClearByDispatch, Sample, Draw };
-    const auto run = [&](std::initializer_list<Step> steps, bool kept, const char* what) {
+    enum class Step { Whole, Before, After, Over, Other, ClearByFill, ClearByDispatch, Sample, Draw, Depth };
+    std::optional<float> drawn;
+    const auto start = [&](std::initializer_list<Step> steps, const char* what) {
         cleared();
+        drawn.reset();
+        std::fill_n(reinterpret_cast<std::uint32_t*>(metadata.Address()), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u);
         for (const auto& color : colors) MaterializeMultisampleTargetClear(context, color);
         NoteColorMetadataFill(memory.Address(), 4u * block, 0u);
         for (const auto& color : colors) MaterializeMultisampleTargetClear(context, color);
@@ -5583,13 +5585,45 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
             if (step == Step::Before) NoteColorMetadataFill(memory.Address(), block, 7u);
             else if (step == Step::After) NoteColorMetadataFill(memory.Address() + 2u * block, block / 2u, 7u);
             else if (step == Step::Over) NoteColorMetadataFill(memory.Address() + block + block / 2u, block, 0u);
-            else if (step == Step::ClearByFill || step == Step::ClearByDispatch) clearDepth(step == Step::ClearByDispatch);
-            else if (step == Step::Sample) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane at the first use after its clear or replaced its view");
+            else if (step == Step::ClearByFill || step == Step::ClearByDispatch) {
+                clearDepth(step == Step::ClearByDispatch);
+                drawn.reset();
+            } else if (step == Step::Depth) {
+                drawn = drawn.value_or(0.125f) + 0.125f;
+                const DepthRaster raster(context, target, DepthSurfaceView(context, target));
+                recorder.Sync();
+                CommandBatch batch(context);
+                raster.Run(batch.Handle(), *drawn);
+                batch.SubmitAndWait();
+                NoteDepthSurfaceWrite(context, target);
+            } else if (step == Step::Sample) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane at the first use after its clear or replaced its view");
             else if (step == Step::Draw) MultisampleTargetView(context, colors.front());
             else NoteColorMetadataFill(memory.Address(), 4u * block, step == Step::Whole ? 0u : 7u);
         }
+        return texture;
+    };
+    const auto run = [&](std::initializer_list<Step> steps, bool kept, const char* what) {
+        const auto texture = start(steps, what);
         if (kept) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane or replaced its view");
         else TargetRefuses([&] { CachedSampledTexture(context, words); }, depthAliasRefusal);
+    };
+    const auto publish = [&](std::initializer_list<Step> steps, bool published, const char* what) {
+        start(steps, what);
+        std::array<std::byte, 4> probe{};
+        const auto readPlane = [&] { AgcDriver::GuestMemory::Read(target.address, probe); };
+        if (!published) return TargetRefuses(readPlane, "native multisample depth publication over a resident colour target is not implemented");
+        readPlane();
+        const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u);
+        for (std::uint32_t y = 0u; y < extent.height; ++y) {
+            for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                    float stored = 0.0f;
+                    std::memcpy(&stored, reinterpret_cast<const std::byte*>(target.address) + layout.Offset(x, y, 0u, sample), sizeof(stored));
+                    Require(stored == (drawn ? *drawn + static_cast<float>(sample + 1u) / 16.0f : 1.0f), std::string(what) + " published other samples than the depth plane holds");
+                }
+            }
+        }
+        Require(*reinterpret_cast<const std::uint32_t*>(target.htileAddress) == 0xfffc000fu && MultisampleColorTargetsOver(target.address, depthBytes).empty(), std::string(what) + " did not expand the HTILE or kept a colour target the depth plane replaced");
     };
     for (const auto beside : {Step::Before, Step::After}) {
         run({Step::Whole, beside}, true, "a fill beside the plane after a fill that repeats the clear of both colour targets");
@@ -5609,7 +5643,22 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
         run({clear, Step::Whole, Step::Sample, Step::Draw}, false, "a draw to a colour target after a fill between a depth clear and the check that proves it");
         run({clear, Step::Whole, Step::Sample, Step::Other}, false, "a fill of another value after a fill between a depth clear and the check that proves it");
         run({clear, Step::Other}, false, "a fill of another value between a depth clear and the check that proves it");
+        publish({clear, Step::Sample, Step::Depth}, true, "a depth draw after a proven depth clear");
+        publish({Step::Whole, clear, Step::Sample, Step::Depth}, true, "a depth draw after a fill of both colour targets and a proven depth clear");
+        publish({Step::Whole, clear, Step::Depth}, true, "a depth draw that proves the depth clear after a fill of both colour targets");
+        publish({clear, Step::Whole, Step::Sample, Step::Depth}, true, "a depth draw after a fill of both colour targets between a depth clear and the sample that proves it");
+        publish({clear, Step::Whole, Step::Depth}, true, "a fill of both colour targets between a depth clear and the depth draw that proves it");
+        publish({clear, Step::Sample, Step::Whole, Step::Depth}, true, "a depth draw after a proven depth clear and a fill of both colour targets");
+        publish({clear, Step::Depth, Step::Whole, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a fill over the drawn plane");
+        publish({clear, Step::Depth, Step::Whole, clear}, true, "a second depth clear behind a fill over the drawn plane");
+        publish({clear, Step::Sample, Step::Draw, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a draw to a colour target");
+        publish({clear, Step::Sample, Step::Draw, clear, Step::Depth}, true, "a depth draw that proves a second depth clear behind a draw to a colour target");
+        publish({clear, Step::Depth, Step::Whole}, false, "a fill of both colour targets after a depth draw");
+        publish({clear, Step::Depth, Step::Whole, Step::Depth}, false, "a fill of both colour targets between two depth draws");
+        publish({clear, Step::Depth, Step::Draw}, false, "a draw to a colour target after a depth draw");
     }
+    publish({Step::Whole, Step::Depth}, true, "a depth draw after the import and a fill of both colour targets");
+    publish({Step::Depth, Step::Whole, Step::Depth}, false, "a fill of both colour targets between two depth draws after the import");
     run({Step::Before, Step::Over, Step::After, Step::Whole}, false, "a fill over part of the plane between fills on both its sides");
     run({Step::Over, Step::Whole}, false, "a fill over part of the plane before a fill of both colour targets");
     run({Step::Whole, Step::Over, Step::Whole}, false, "a fill over part of the plane between fills of both colour targets");
@@ -5631,7 +5680,7 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
     Require(MultisampledColorFillAbsorbs(memory.Address(), 4096u, 0u), "the small colour target does not absorb a fill of its footprint");
     NoteColorMetadataFill(memory.Address(), 4096u, 0u);
     Require(!storedOver(), "a fill the colour target absorbs, which never reaches guest memory, counts as stored");
-    std::printf("Native depth samples=%u under two cleared colour targets: fills on either side of the plane kept it, fills over it refused it, stored coverage follows the guarded range and leaves out an absorbed fill\n", samples);
+    std::printf("Native depth samples=%u under two cleared colour targets: fills on either side of the plane kept it, fills over it refused it, publication took them only before the depth draws, stored coverage follows the guarded range and leaves out an absorbed fill\n", samples);
 }
 
 void CheckPlainDepthUnderColorTargets(Context context, std::uint32_t samples, bool stencilPlane) {
