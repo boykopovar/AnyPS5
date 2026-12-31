@@ -393,18 +393,20 @@ void TestPlainTextWithoutItsEncoding() {
         SetEncoding(scene, encoding, usesDetector);
         scene.LoadURL("plain");
         scene.RunUntil({"\ncommit"});
-        const auto requireText = [&](const std::string& expected) {
+        const auto contentsOf = [](const NetworkScene& shown) {
             std::string contents;
-            WKPageGetContentsAsString(scene.page, &contents, &TakeContents);
+            WKPageGetContentsAsString(shown.page, &contents, &TakeContents);
             RunUntilIdle();
-            RequireText(contents, expected);
+            return contents;
+        };
+        const auto requireText = [&](const std::string& expected) {
+            const auto end = std::chrono::steady_clock::now() + kLongestWait;
+            while (contentsOf(scene) != expected && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+            RequireText(contentsOf(scene), expected);
             RequireText(AnswersOf(scene).substr(0, expected.size() + 10), "source '" + expected + "' ");
         };
         requireText(text);
-        const double progress = WKPageGetEstimatedProgress(scene.page);
         server->SendRest();
-        const auto end = std::chrono::steady_clock::now() + kLongestWait;
-        while (WKPageGetEstimatedProgress(scene.page) == progress && std::chrono::steady_clock::now() < end) RunUntilIdle();
         requireText(text + rest);
         WKPageStopLoading(scene.page);
         RunUntilIdle();
