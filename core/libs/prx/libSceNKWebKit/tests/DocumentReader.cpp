@@ -137,6 +137,8 @@ void TestTreeWhileReading() {
     held.End();
     Require(!held.reader.Document().bParsing && held.reader.Document().readyState == WebCoreAbi::ReadyStateComplete);
 
+    Require(Page("utf-8", false).End().Tree() == "quirks html(head body)");
+
     Page marked("utf-8");
     marked.Add("\xef\xbb").End("\xbf<p>x");
     Require(marked.Tree() == "quirks html(head body('\\ufeff' p('x')))");
