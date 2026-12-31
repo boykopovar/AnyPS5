@@ -6232,13 +6232,16 @@ bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint6
     }
     const auto resource = mirrorResource(surface.target);
     const auto planeBytes = surface.MirrorBytes();
+    const bool clearing = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    if (clearing) std::tie(begin, end) = stalePlaneRange(surface);
     auto overlap = surface.StaleUnitsIn(planeBytes, begin, end);
     if (!anyUnit(overlap)) return false;
     std::uint64_t generation = 0;
-    const auto [overlapBegin, overlapEnd] = surface.UnitHull(overlap, planeBytes);
+    const auto [overlapBegin, overlapEnd] = clearing ? stalePlaneRange(surface) : surface.UnitHull(overlap, planeBytes);
     GuestMemory::CollectWritesUncached(overlapBegin, static_cast<std::size_t>(overlapEnd - overlapBegin));
     const auto written = surface.WrittenUnits(resource, generation);
-    auto units = storableUnits(surface, overlap, written);
+    auto units = storableUnits(surface, written);
+    if (!clearing) std::transform(units.begin(), units.end(), overlap.begin(), units.begin(), std::logical_and<>());
     std::shared_ptr<StorageTexture> mirror;
     if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.MirrorForStore(resource)))) mirror = surface.StoreDepthPlane(resource, units);
     surface.ClearStale(overlap);

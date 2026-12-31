@@ -85,7 +85,8 @@ std::byte* AllocateWatched(std::size_t bytes) {
 class SharedPlane {
 public:
     SharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format)
-        : device(device), shaders(shaders), format(format), memory(AllocateWatched(Units * Unit)), stencils{AllocateWatched(Units * Unit), AllocateWatched(Units * Unit)}, expected(Units * Unit) {
+        : device(device), shaders(shaders), format(format), memory(AllocateWatched(Units * Unit)), stencils{AllocateWatched(Units * Unit), AllocateWatched(Units * Unit)}, htile(AllocateWatched(DepthFastClearHarness::HtileBytes)), expected(Units * Unit) {
+        std::memset(htile, 0xff, DepthFastClearHarness::HtileBytes);
         Write(Start);
     }
 
@@ -96,14 +97,20 @@ public:
         AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(memory), Units * Unit, pattern);
     }
 
+    void ClearHtile() {
+        const auto texel = format.Encode(1.0f);
+        for (std::size_t at = 0; at < expected.size(); at += format.bytes) std::memcpy(expected.data() + at, texel.data(), format.bytes);
+        AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(htile), DepthFastClearHarness::HtileBytes, 0u);
+    }
+
     const std::string& Name() const { return format.name; }
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(memory); }
     VkDevice Device() const { return device.Device(); }
 
     VkExtent2D Blocks(std::uint32_t across, std::uint32_t down) const { return {format.block.width * across, format.block.height * down}; }
 
-    void Draw(VkExtent2D extent, const VkRect2D& rect, float depth, std::size_t stencil = 0) {
-        const auto covered = Submit(extent, stencil, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth, .scissor = rect});
+    void Draw(VkExtent2D extent, const VkRect2D& rect, float depth, std::size_t stencil = 0, bool useHtile = false) {
+        const auto covered = Submit(extent, stencil, useHtile, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth, .scissor = rect});
         Require(covered == rect.extent.width * rect.extent.height, "a draw into the " + format.name + " plane did not cover its rectangle");
         const auto layout = Layout(extent);
         auto texels = Texels(extent);
@@ -118,7 +125,7 @@ public:
         const auto texels = Texels(extent);
         std::uint32_t behind = 0;
         for (std::size_t at = 0; at < texels.size(); at += format.bytes) behind += format.Decode(texels.data() + at) > 0.5f ? 1u : 0u;
-        const auto passed = Submit(extent, stencil, {});
+        const auto passed = Submit(extent, stencil, false, {});
         Require(passed == behind, std::to_string(passed) + " texels of the " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " target of the " + format.name + " plane lie behind depth 0.5 " + when + ", expected " + std::to_string(behind));
     }
 
@@ -148,8 +155,8 @@ private:
         return texels;
     }
 
-    std::uint32_t Submit(VkExtent2D extent, std::size_t stencil, const DepthFastClearHarness::DrawOptions& options) {
-        const Surface surface{reinterpret_cast<std::uintptr_t>(memory), stencil == 0 ? 0 : reinterpret_cast<std::uintptr_t>(stencils.at(stencil - 1)), 0, false, stencil == 0 ? format.format : format.withStencil, 0, 0, 24u};
+    std::uint32_t Submit(VkExtent2D extent, std::size_t stencil, bool useHtile, const DepthFastClearHarness::DrawOptions& options) {
+        const Surface surface{reinterpret_cast<std::uintptr_t>(memory), stencil == 0 ? 0 : reinterpret_cast<std::uintptr_t>(stencils.at(stencil - 1)), useHtile ? reinterpret_cast<std::uintptr_t>(htile) : 0, false, stencil == 0 ? format.format : format.withStencil, 0, 0, 24u};
         return DepthFastClearHarness::Draw(device, shaders, surface, options, extent, std::span(Pixels).first(static_cast<std::size_t>(extent.width) * extent.height * 4u));
     }
 
@@ -158,6 +165,7 @@ private:
     const PlaneFormat& format;
     std::byte* memory;
     std::array<std::byte*, 2> stencils;
+    std::byte* htile;
     std::vector<std::byte> expected;
 };
 
@@ -236,6 +244,17 @@ void TestFillBetweenSizes(SharedPlane plane) {
     plane.ExpectStored("after a fill of the plane and draws into two targets");
 }
 
+void TestHtileClearAfterPartialStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format, std::size_t unit) {
+    SharedPlane plane{device, shaders, format};
+    const auto large = plane.Blocks(2, 2);
+    const auto small = plane.Blocks(1, 1);
+    plane.Draw(large, All(large), Near, 0, true);
+    AgcDriver::Graphics::FlushDepthPlanes(plane.Address() + unit * Unit, Unit);
+    plane.ClearHtile();
+    plane.Draw(small, All(small), Between, 0, false);
+    plane.ExpectStored("after storing unit " + std::to_string(unit) + ", clearing through HTILE, and drawing a smaller target");
+}
+
 void TestDisplacedExtentAndRelease(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
     SharedPlane plane{device, shaders, format};
     const auto large = plane.Blocks(2, 2);
@@ -270,6 +289,8 @@ int main() {
             TestLargerOverSmaller({*device, shaders, format});
             TestBackAndForth({*device, shaders, format});
             TestFillBetweenSizes({*device, shaders, format});
+            TestHtileClearAfterPartialStore(*device, shaders, format, 3u);
+            TestHtileClearAfterPartialStore(*device, shaders, format, 0u);
             TestDisplacedExtentAndRelease(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");
