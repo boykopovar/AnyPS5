@@ -431,7 +431,7 @@ public:
             return memory.State == MEM_COMMIT && writable(memory.Protect & 0xffu);
         }
         const auto written = subpagesOf(base, address, address + 1);
-        if ((view.readTrapped & written) != 0) return false;
+        if ((view.readTrapped & written) != 0) return true;
         invalidate(*view.page, written);
         if (OwnStores::Get() == 0) {
             for (std::size_t sub = 0; sub < subpages; ++sub) {

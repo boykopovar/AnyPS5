@@ -481,21 +481,28 @@ void CheckMultiGranule() {
     base[0] = 0x33;
     base[Block] = 0x44;
     Require(base[0] == 0x33 && base[Block] == 0x44, "released granules are not writable");
+    Require(GuestWriteWatchTrapReads_nid_postfix(addr, 2 * Block), "re-trapping a two-granule private range failed");
+    std::uint8_t readVal = 0;
+    std::thread reader([&] { readVal = static_cast<volatile std::uint8_t*>(base)[Block + 7]; });
+    reader.join();
+    Require(readVal == Stored && resolved.load() == 1, "reading a trapped two-granule range did not resolve once");
+    Require(Protection(base) == PAGE_READWRITE && Protection(base + Block) == PAGE_READWRITE, "resolving a two-granule trap left a granule PAGE_NOACCESS");
+    Require(base[0] == Stored && base[Block] == Stored, "resolving a two-granule trap did not store both granules");
     GuestArena::GuestArenaReset_nid_postfix(base, 2 * Block);
     GuestArena::GuestArenaRelease_nid_postfix(base, 2 * Block);
 }
 
 void CheckSharedPartialReset() {
-    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(Block), nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(2 * Block), nullptr);
     Require(section != nullptr, "cannot create shared section");
-    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
     Require(base != nullptr, "cannot reserve guest memory");
-    GuestArena::GuestArenaMap_nid_postfix(base, Block, section, 0, PAGE_READWRITE);
-    std::memset(base, 0x11, Block);
-    std::array<void*, 16> pages{};
+    GuestArena::GuestArenaMap_nid_postfix(base, 2 * Block, section, 0, PAGE_READWRITE);
+    std::memset(base, 0x11, 2 * Block);
+    std::array<void*, 32> pages{};
     std::size_t count = pages.size();
     const auto addr = reinterpret_cast<std::uintptr_t>(base);
-    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(addr, Block, pages.data(), &count, true), "cannot arm shared mapping subpages");
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(addr, 2 * Block, pages.data(), &count, true), "cannot arm shared mapping subpages");
     Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap first subpage of nonresident shared mapping");
     std::atomic<bool> done{false};
     std::thread watchdog([&] {
@@ -509,13 +516,13 @@ void CheckSharedPartialReset() {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     });
-    GuestArena::GuestArenaReset_nid_postfix(base + Block - 4 * Page, 4 * Page);
+    GuestArena::GuestArenaReset_nid_postfix(base + Block, Block);
     done.store(true, std::memory_order_release);
     watchdog.join();
     Require(resolved.load() == 1, "partial reset did not resolve the trapped subpage outside the reset range");
     Require(base[0] == Stored, "partial reset did not leave the resolved bytes in the surviving subpage");
-    GuestArena::GuestArenaReset_nid_postfix(base, Block - 4 * Page);
-    GuestArena::GuestArenaRelease_nid_postfix(base, Block);
+    GuestArena::GuestArenaReset_nid_postfix(base, Block);
+    GuestArena::GuestArenaRelease_nid_postfix(base, 2 * Block);
     GuestArena::GuestArenaForgetSection_nid_postfix(section);
     CloseHandle(section);
 }
@@ -560,10 +567,14 @@ void CheckSharedBypassCollect() {
     std::array<void*, 16> pages{};
     std::size_t count = pages.size();
     Require(GuestArena::GuestArenaCollectWrites_nid_postfix(addr, Page, pages.data(), &count, true), "clearing collect over bypass-open subpage failed");
+    base[0] = 0x66;
+    count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(addr, Page, pages.data(), &count, true), "follow-up collect while trap is held failed");
+    Require(count != 0, "a store after clearing collect on a bypass-open shared subpage while the trap is still held was missed");
     GuestWriteWatchReleaseReads_nid_postfix(addr, Page);
     base[0] = 0x77;
     count = pages.size();
-    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(addr, Page, pages.data(), &count, true), "follow-up collect failed");
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(addr, Page, pages.data(), &count, true), "follow-up collect after release failed");
     Require(count != 0, "a store after clearing collect on a bypass-open shared subpage and ReleaseReads was missed");
     GuestArena::GuestArenaReset_nid_postfix(base, Block);
     GuestArena::GuestArenaRelease_nid_postfix(base, Block);
