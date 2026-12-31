@@ -1,6 +1,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/Returned.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,40 +38,68 @@ bool NearColor(const WebCore::SRGBA<float>& color, float red, float green, float
     return Near(color.red, red) && Near(color.green, green) && Near(color.blue, blue) && Near(color.alpha, alpha);
 }
 
-struct Outsets {
-    std::int32_t sides[4];
-};
+using Outsets = std::array<int, 4>;
 
-struct FilterOperationVtable {
+template<typename TContext>
+struct FilterOperationSlots {
     void (APS5_VABI* completeDestructor)(void*);
     void (APS5_VABI* deletingDestructor)(void*);
     WTF::Ref<WebCore::FilterOperation> (APS5_VABI* clone)(const void*);
     bool (APS5_VABI* equals)(const void*, const WebCore::FilterOperation&);
-    WTF::RefPtr<WebCore::FilterOperation> (APS5_VABI* blend)(void*, const WebCore::FilterOperation*, double, bool);
+    WTF::RefPtr<WebCore::FilterOperation> (APS5_VABI* blend)(void*, const WebCore::FilterOperation*, TContext, bool);
     bool (APS5_VABI* transformColor)(const void*, WebCore::SRGBA<float>&);
     bool (APS5_VABI* inverseTransformColor)(const void*, WebCore::SRGBA<float>&);
-    bool (APS5_VABI* isIdentity)(const void*);
-    Outsets (APS5_VABI* outsets)(const void*);
+};
+
+struct FilterOperationQueries {
     bool (APS5_VABI* affectsOpacity)(const void*);
     bool (APS5_VABI* movesPixels)(const void*);
     bool (APS5_VABI* shouldBeRestrictedBySecurityOrigin)(const void*);
 };
 
-const FilterOperationVtable& VtableOf(const void* object) {
-    return **reinterpret_cast<const FilterOperationVtable* const*>(object);
+struct Table610 : FilterOperationSlots<double>, FilterOperationQueries {
+    static constexpr std::uint32_t Version = 0x05000000;
+    static constexpr double Halfway = 0.5;
+    static constexpr float Lightest = 1.25f;
+};
+
+struct Table613 : FilterOperationSlots<const NKWebKit::Transforms::BlendingContext&>, FilterOperationQueries {
+    static constexpr std::uint32_t Version = 0x08000000;
+    static constexpr NKWebKit::Transforms::BlendingContext Halfway{0.5};
+    static constexpr float Lightest = 1.0f;
+};
+
+struct IdentityQueries {
+    bool (APS5_VABI* isIdentity)(const void*);
+    Outsets (APS5_VABI* outsets)(const void*);
+};
+
+struct Table616 : FilterOperationSlots<const NKWebKit::Transforms::BlendingContext616&>, IdentityQueries, FilterOperationQueries {
+    static constexpr std::uint32_t Version = 0x09000000;
+    static constexpr NKWebKit::Transforms::BlendingContext616 Halfway{0.5};
+    static constexpr float Lightest = 1.0f;
+};
+
+static_assert(sizeof(Table610) == 10 * sizeof(void*));
+static_assert(sizeof(Table613) == 10 * sizeof(void*));
+static_assert(sizeof(Table616) == 12 * sizeof(void*));
+
+template<typename TTable>
+const TTable& VtableOf(const void* object) {
+    return **reinterpret_cast<const TTable* const*>(object);
 }
 
-template<typename Function> bool ThrowsNotImplemented(Function function) {
-    try {
-        function();
-    } catch (const std::runtime_error&) {
-        return true;
+template<typename TTable>
+void RequireNoIdentity(const TTable& vtable, const void* object) {
+    if constexpr (requires { vtable.isIdentity; }) {
+        Require(!vtable.isIdentity(object));
+        Require(vtable.outsets(object) == Outsets{});
     }
-    return false;
 }
 
+template<typename TTable>
 void TestDefaultCreate() {
-    auto operation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(
+    auto operation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE,
         static_cast<std::uint32_t>(WebCore::FilterOperationType::Blur));
     auto* blur = operation.get();
     Require(blur != nullptr);
@@ -77,21 +109,20 @@ void TestDefaultCreate() {
     Require(blur->m_refCount.load() == 1);
     Require(blur->m_vptr != nullptr);
 
-    const auto& vtable = VtableOf(blur);
+    const auto& vtable = VtableOf<TTable>(blur);
     WebCore::SRGBA<float> color{0.25f, 0.5f, 0.75f, 0.5f};
     Require(!vtable.transformColor(blur, color));
     Require(color.red == 0.25f && color.green == 0.5f && color.blue == 0.75f && color.alpha == 0.5f);
     Require(!vtable.inverseTransformColor(blur, color));
     Require(color.red == 0.25f && color.green == 0.5f && color.blue == 0.75f && color.alpha == 0.5f);
-    Require(!vtable.isIdentity(blur));
+    RequireNoIdentity(vtable, blur);
     Require(!vtable.affectsOpacity(blur));
     Require(!vtable.movesPixels(blur));
     Require(!vtable.shouldBeRestrictedBySecurityOrigin(blur));
-    Outsets outsets = vtable.outsets(blur);
-    Require(outsets.sides[0] == 0 && outsets.sides[1] == 0 && outsets.sides[2] == 0 && outsets.sides[3] == 0);
-    Require(!vtable.blend(blur, nullptr, 0.5, false).get());
-    Require(ThrowsNotImplemented([&] { vtable.clone(blur); }));
-    Require(ThrowsNotImplemented([&] { vtable.equals(blur, *blur); }));
+    Require(!vtable.blend(blur, nullptr, TTable::Halfway, false).get());
+    const auto clone = vtable.clone(blur);
+    Require(clone->m_vptr == blur->m_vptr && clone->m_refCount.load() == 1);
+    Require(vtable.equals(blur, *clone.get()));
 }
 
 void TestDefaultRepresentedTypes() {
@@ -103,7 +134,7 @@ void TestDefaultRepresentedTypes() {
         300,
     };
     for (std::uint32_t type : types) {
-        auto operation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(type);
+        auto operation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, type);
         auto* operationPtr = operation.get();
         Require(operationPtr != nullptr);
         Require(_ZNK7WebCore22DefaultFilterOperation15representedTypeEv(operationPtr) == type);
@@ -122,7 +153,7 @@ void TestDefaultConstructors() {
     Require(baseObject->m_type == WebCore::FilterOperationType::Default);
     Require(baseObject->m_refCount.load() == 1);
     WebCore::SRGBA<float> untouched{};
-    Require(VtableOf(baseObject).transformColor(baseObject, untouched) == false);
+    Require(VtableOf<Table613>(baseObject).transformColor(baseObject, untouched) == false);
 
     alignas(8) std::byte complete[24];
     auto* completeObject = reinterpret_cast<WebCore::DefaultFilterOperation*>(complete);
@@ -133,7 +164,7 @@ void TestDefaultConstructors() {
     Require(completeObject->m_type == WebCore::FilterOperationType::Default);
     Require(completeObject->m_refCount.load() == 1);
     WebCore::SRGBA<float> completeUntouched{};
-    Require(VtableOf(completeObject).transformColor(completeObject, completeUntouched) == false);
+    Require(VtableOf<Table613>(completeObject).transformColor(completeObject, completeUntouched) == false);
 
     bool threw = false;
     try {
@@ -160,13 +191,13 @@ WebCore::InvertLightnessFilterOperation* FakeInvertLightness() {
 
 void TestInvertLightnessBlend() {
     auto* self = FakeInvertLightness();
-    auto defaultOperation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(
+    auto defaultOperation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE,
         static_cast<std::uint32_t>(WebCore::FilterOperationType::Grayscale));
     auto* defaultOperationPtr = defaultOperation.get();
     auto* other = FakeInvertLightness();
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, nullptr, 0.5, false);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, nullptr, 0.5, false);
         Require(blended.get() != nullptr);
         Require(blended.get() != self);
         Require(blended->m_type == WebCore::FilterOperationType::AppleInvertLightness);
@@ -174,7 +205,7 @@ void TestInvertLightnessBlend() {
     }
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, self, 0.0, true);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, self, 0.0, true);
         Require(blended.get() != nullptr);
         Require(blended.get() != self);
         Require(blended->m_type == WebCore::FilterOperationType::AppleInvertLightness);
@@ -182,7 +213,7 @@ void TestInvertLightnessBlend() {
     }
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, other, 1.0, false);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, other, 1.0, false);
         Require(blended.get() != nullptr);
         Require(blended.get() != self);
         Require(blended->m_type == WebCore::FilterOperationType::AppleInvertLightness);
@@ -190,7 +221,7 @@ void TestInvertLightnessBlend() {
     }
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, defaultOperationPtr, 0.25, true);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, defaultOperationPtr, 0.25, true);
         Require(blended.get() == self);
         Require(self->m_refCount.load() == 2);
     }
@@ -198,14 +229,14 @@ void TestInvertLightnessBlend() {
 
     bool threw = false;
     try {
-        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(nullptr, nullptr, 0.0, false);
+        Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, nullptr, nullptr, 0.0, false);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
     Require(threw);
     threw = false;
     try {
-        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(
+        Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb,
             reinterpret_cast<WebCore::InvertLightnessFilterOperation*>(std::uintptr_t{0x10}), nullptr, 0.0, false);
     } catch (const std::invalid_argument&) {
         threw = true;
@@ -213,7 +244,7 @@ void TestInvertLightnessBlend() {
     Require(threw);
     threw = false;
     try {
-        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(
+        Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb,
             self, reinterpret_cast<const WebCore::FilterOperation*>(std::uintptr_t{0x10}), 0.0, false);
     } catch (const std::invalid_argument&) {
         threw = true;
@@ -306,62 +337,73 @@ void TestInvertLightnessInverseTransformColor() {
     Require(threw);
 }
 
+template<typename TTable>
 void TestInvertLightnessVtable() {
     auto* self = FakeInvertLightness();
-    auto blendedHolder = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, nullptr, 0.5, false);
+    auto blendedHolder = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, nullptr, 0.5, false);
     auto* blended = blendedHolder.get();
     Require(blended != nullptr);
     Require(blended->m_vptr != nullptr);
 
-    const auto& vtable = VtableOf(blended);
+    const auto& vtable = VtableOf<TTable>(blended);
     WebCore::SRGBA<float> white{1.0f, 1.0f, 1.0f, 1.0f};
     Require(vtable.transformColor(blended, white));
     Require(NearColor(white, 0.2f, 0.2f, 0.199f, 1.0f));
 
     WebCore::SRGBA<float> black{0.0f, 0.0f, 0.0f, 1.0f};
     Require(vtable.inverseTransformColor(blended, black));
-    Require(NearColor(black, 1.25f, 1.25f, 1.25f, 1.0f));
+    Require(NearColor(black, TTable::Lightest, TTable::Lightest, TTable::Lightest, 1.0f));
 
-    Require(!vtable.isIdentity(blended));
+    RequireNoIdentity(vtable, blended);
     Require(!vtable.affectsOpacity(blended));
     Require(!vtable.movesPixels(blended));
     Require(!vtable.shouldBeRestrictedBySecurityOrigin(blended));
-    Outsets outsets = vtable.outsets(blended);
-    Require(outsets.sides[0] == 0 && outsets.sides[1] == 0 && outsets.sides[2] == 0 && outsets.sides[3] == 0);
     {
-        auto fromSameType = vtable.blend(blended, self, 0.5, false);
+        auto fromSameType = vtable.blend(blended, self, TTable::Halfway, false);
         Require(fromSameType.get() != nullptr);
         Require(fromSameType.get() != blended);
         Require(fromSameType->m_refCount.load() == 1);
     }
     {
-        auto fromNull = vtable.blend(blended, nullptr, 0.5, false);
+        auto fromNull = vtable.blend(blended, nullptr, TTable::Halfway, false);
         Require(fromNull.get() != nullptr);
         Require(fromNull.get() != blended);
         Require(fromNull->m_refCount.load() == 1);
     }
     {
-        auto defaultOperation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(0);
-        auto returnedThis = vtable.blend(blended, defaultOperation.get(), 0.5, false);
+        auto defaultOperation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, 0);
+        auto returnedThis = vtable.blend(blended, defaultOperation.get(), TTable::Halfway, false);
         Require(returnedThis.get() == blended);
         Require(blended->m_refCount.load() == 2);
     }
     Require(blended->m_refCount.load() == 1);
-    Require(ThrowsNotImplemented([&] { vtable.clone(blended); }));
-    Require(ThrowsNotImplemented([&] { vtable.equals(blended, *blended); }));
+    const auto clone = vtable.clone(blended);
+    Require(clone->m_vptr == blended->m_vptr && clone->m_refCount.load() == 1);
+    Require(vtable.equals(blended, *clone.get()));
 
     delete self;
 }
 
 }
 
+template<typename TTable>
+void TestVersion() {
+    ProgramSdkVersion::Set(TTable::Version);
+    TestDefaultCreate<TTable>();
+    TestInvertLightnessVtable<TTable>();
+}
+
 int main() {
-    TestDefaultCreate();
+    ProgramSdkVersion::Set(0x08000000);
+    TestDefaultCreate<Table613>();
     TestDefaultRepresentedTypes();
     TestDefaultConstructors();
     TestInvertLightnessBlend();
     TestInvertLightnessTransformColor();
     TestInvertLightnessInverseTransformColor();
-    TestInvertLightnessVtable();
+    TestInvertLightnessVtable<Table613>();
+    TestVersion<Table610>();
+    TestVersion<Table613>();
+    TestVersion<Table616>();
     return 0;
 }

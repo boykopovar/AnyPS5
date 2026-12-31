@@ -176,7 +176,7 @@ bool KernelEqueuePrivate::PollEvents(std::optional<std::uintptr_t> only) {
 }
 
 void KernelEqueuePrivate::NoteActivated(KernelEqueueEvent& event) {
-    if (m_watched.load()) {
+    if (event.event.filter == EVFILT_USER || m_watched.load()) {
         if (event.queued) {
             return;
         }
@@ -186,9 +186,12 @@ void KernelEqueuePrivate::NoteActivated(KernelEqueueEvent& event) {
 }
 
 bool KernelEqueuePrivate::ReportsOnceQueued(KernelEqueueEvent& event) {
-    if (!std::exchange(event.queued, false) || !event.enabled || (event.event.flags & EV_ONESHOT) == 0) {
+    if (!std::exchange(event.queued, false)) return false;
+    if (!event.enabled) {
+        if (event.event.filter == EVFILT_USER) event.userActiveWhileDisabled = true;
         return false;
     }
+    if ((event.event.flags & EV_ONESHOT) == 0) return false;
     if (event.event.filter == EVFILT_READ && !event.filter.watched && !event.filter.repoll && !GuestSockets::IsOpen(static_cast<int>(event.event.ident))) {
         event.event.data = 0;
     }
@@ -212,7 +215,7 @@ void KernelEqueuePrivate::MarkWatched() {
     }
     g_watchedKqueues.fetch_add(1);
     for (auto& event : m_events) {
-        event.queued = event.enabled && event.triggered;
+        if (event.event.filter != EVFILT_USER) event.queued = event.enabled && event.triggered;
     }
 }
 
@@ -512,7 +515,10 @@ KernelEqueuePrivate::TriggeredSnapshot KernelEqueuePrivate::SnapshotTriggered() 
     }
     TriggerExpiredTimers(MonotonicNs());
     PollEvents();
-    const auto count = static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [watched = m_watched.load()](const KernelEqueueEvent& event) { return watched ? event.queued : event.enabled && event.triggered; }));
+    const auto count = static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [watched = m_watched.load()](const KernelEqueueEvent& event) {
+        if (watched || event.event.filter == EVFILT_USER) return event.queued;
+        return event.enabled && event.triggered;
+    }));
     return {count, m_activations};
 }
 
@@ -674,8 +680,8 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
         it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
     }
     if (!was && it->triggered && it->enabled) {
+        if (filter == EVFILT_USER && !it->queued) m_events.splice(m_events.end(), m_events, it);
         NoteActivated(*it);
-        if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
     }
     m_cond.NotifyAll();
     WakePollers();
@@ -711,11 +717,13 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
         bool wasEnabled;
         bool wasTriggered;
         ~Activation() {
-            if (event->enabled && event->triggered && !(wasEnabled && wasTriggered)) {
-                queue.NoteActivated(*event);
-                if (!wasEnabled && event->event.filter == EVFILT_USER) {
+            if (!event->enabled) return;
+            const bool reactivate = !wasEnabled && std::exchange(event->userActiveWhileDisabled, false);
+            if (reactivate || (event->triggered && !(wasEnabled && wasTriggered))) {
+                if (event->event.filter == EVFILT_USER && !event->queued) {
                     queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
                 }
+                queue.NoteActivated(*event);
             }
         }
     } activation{*this, it, it->enabled, it->triggered};
@@ -859,6 +867,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
             GuestCopyOut_nid_no_patch(out, &zero, sizeof(zero));
             errno = savedErrno;
         }
+        if (error != SCE_KERNEL_ERROR_EINVAL) *__error_nid_postfix() = error & 0xffff;
         return error;
     };
     if (num < 1) {

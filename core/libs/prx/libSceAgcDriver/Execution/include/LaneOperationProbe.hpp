@@ -24,6 +24,7 @@ struct LaneOperationProbeResult {
     std::uint32_t compared = 0;
     std::vector<LaneOperationMismatch> wrong;
     std::vector<std::string> unchecked;
+    bool incomplete = false;
 };
 
 LaneOperationProbeResult ProbeLaneOperations(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& wave32, const ShaderRecompiler::SpirvTarget& wave64);

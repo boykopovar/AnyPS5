@@ -4,16 +4,25 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "BatchHold.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -33,7 +42,8 @@ alignas(256) constexpr std::array<std::uint32_t, 23> Code{
 constexpr std::uint32_t Dwords = 1024;
 constexpr std::size_t KeyBytes = Dwords * 4;
 constexpr std::uint64_t SurfaceBytes = KeyBytes * 256;
-alignas(256) std::array<std::uint32_t, Dwords> Keys{};
+alignas(256) std::array<std::uint32_t, Dwords> CopiedKeys{};
+std::span<std::uint32_t, Dwords> Keys = CopiedKeys;
 
 using Pattern = std::array<std::uint32_t, 4>;
 
@@ -180,16 +190,22 @@ void Settle() {
     AgcDriver::GuestMemory::FlushGpuWrites(KeysAddress(), KeyBytes);
 }
 
-KeyRead ReadHeld(FillHold& hold, std::uint64_t surfaceBytes, std::chrono::steady_clock::time_point deadline) {
+KeyRead ReadHeld(FillHold& hold, std::uint64_t surfaceBytes, bool known, std::chrono::steady_clock::time_point deadline, FillHold* earlier) {
     for (;;) {
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
             auto* recorder = AgcDriver::Graphics::Recorder::Active();
             if (const auto noted = recorder != nullptr ? recorder->NewestWriteNote(KeysAddress(), KeyBytes) : 0; noted > lastNote) {
                 lastNote = noted;
-                hold.Release();
+                if (earlier != nullptr) {
+                    earlier->Release();
+                    while (!recorder->FinishedWriteOverlaps(KeysAddress(), KeyBytes)) Require(std::chrono::steady_clock::now() < deadline, "the fill before the held one never finished");
+                }
+                if (!known) hold.Release();
                 const auto keys = AgcDriver::Graphics::CurrentDccKeys(KeysAddress(), surfaceBytes);
-                return {keys, !recorder->PendingWriteOverlaps(KeysAddress(), KeyBytes)};
+                const bool waited = !recorder->PendingWriteOverlaps(KeysAddress(), KeyBytes);
+                if (known) hold.Release();
+                return {keys, waited};
             }
         }
         Require(std::chrono::steady_clock::now() < deadline, "the held dispatch never became a pending write over the keys");
@@ -209,13 +225,31 @@ void AwaitSubmitted(std::chrono::steady_clock::time_point deadline) {
     }
 }
 
-KeyRead SubmitAndRead(FillHold& hold, const std::vector<std::uint32_t>& data, std::uint32_t groups, std::uint64_t surfaceBytes = SurfaceBytes) {
+KeyRead SubmitAndRead(FillHold& hold, const std::vector<std::uint32_t>& data, std::uint32_t groups, bool known, std::uint64_t surfaceBytes = SurfaceBytes, FillHold* earlier = nullptr) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     hold.Arm();
     Submit(data, groups);
-    const auto read = ReadHeld(hold, surfaceBytes, deadline);
+    const auto read = ReadHeld(hold, surfaceBytes, known, deadline, earlier);
     AwaitSubmitted(deadline);
     return read;
+}
+
+void SubmitHeld(FillHold& hold, const std::vector<std::uint32_t>& data, std::uint32_t groups) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    hold.Arm();
+    Submit(data, groups);
+    for (;;) {
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            if (recorder != nullptr && recorder->PendingWriteOverlaps(KeysAddress(), KeyBytes) && !recorder->OpenWriteOverlaps(KeysAddress(), KeyBytes)) {
+                lastNote = recorder->NewestWriteNote(KeysAddress(), KeyBytes);
+                return;
+            }
+        }
+        Require(std::chrono::steady_clock::now() < deadline, "the held fill was never submitted to the GPU");
+        std::this_thread::yield();
+    }
 }
 
 void RequireStored(std::uint32_t count, const Pattern& pattern, std::uint32_t before, const std::string& what) {
@@ -236,7 +270,7 @@ void ExecuteTests() {
     const std::array<std::pair<std::uint8_t, DccKeys>, 6> codes{{{0x00, DccKeys::Clear0000}, {0x40, DccKeys::Clear0001}, {0x80, DccKeys::Clear1110}, {0xc0, DccKeys::Clear1111}, {0x20, DccKeys::ClearRegister}, {0xff, DccKeys::Uncompressed}}};
     for (const auto& [key, keys] : codes) {
         Settle();
-        const auto read = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(key)), Dwords / 64);
+        const auto read = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(key)), Dwords / 64, true);
         Require(read.keys == keys && !read.waited, Describe("a pending key code fill by the kernel", read));
         RequireStored(Dwords, Uniform(key), 0, "the kernel's key code fill");
     }
@@ -244,33 +278,55 @@ void ExecuteTests() {
     Settle();
     Submit(UserData(Dwords, Dwords, Uniform(0x40)), Dwords / 64);
     Settle();
-    const auto again = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x40)), Dwords / 64);
+    const auto again = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x40)), Dwords / 64, true);
     Require(again.keys == DccKeys::Clear0001 && !again.waited, Describe("a pending 0001 fill submitted again after the same fill retired", again));
     RequireStored(Dwords, Uniform(0x40), 0, "the 0001 fill submitted again");
 
-    const auto other = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x5a)), Dwords / 64);
+    const auto other = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x5a)), Dwords / 64, false);
     Require(other.keys == DccKeys::Mixed && other.waited, Describe("a pending fill of a byte that is not a key code", other));
     RequireStored(Dwords, Uniform(0x5a), 0, "the kernel's fill of another byte");
 
     const Pattern several{0x40404040u, 0x40404040u, 0x40404040u, 0x80808080u};
-    const auto mixed = SubmitAndRead(hold, UserData(Dwords, Dwords, several), Dwords / 64);
+    const auto mixed = SubmitAndRead(hold, UserData(Dwords, Dwords, several), Dwords / 64, false);
     Require(mixed.keys == DccKeys::Mixed && mixed.waited, Describe("a pending fill of several key codes", mixed));
     RequireStored(Dwords, several, 0, "the kernel's fill of several key codes");
 
-    const auto first = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x40)), Dwords / 64);
+    const auto first = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x40)), Dwords / 64, true);
     Require(first.keys == DccKeys::Clear0001 && !first.waited, Describe("a pending 0001 fill by the kernel", first));
-    const auto later = SubmitAndRead(hold, UserData(Dwords, Dwords / 2, Uniform(0x5a)), Dwords / 64);
+    const auto later = SubmitAndRead(hold, UserData(Dwords, Dwords / 2, Uniform(0x5a)), Dwords / 64, false);
     Require(later.keys == DccKeys::Mixed && later.waited, Describe("a later writer over half of a pending 0001 fill", later));
     Settle();
     for (std::uint32_t i = 0; i < Dwords; ++i) Require(Keys[i] == (i < Dwords / 2 ? 0x5a5a5a5au : 0x40404040u), "the later writer over the 0001 fill: dword " + std::to_string(i) + " holds " + std::to_string(Keys[i]));
 
-    const auto half = SubmitAndRead(hold, UserData(Dwords, Dwords / 2, Uniform(0xc0)), Dwords / 64);
+    const auto half = SubmitAndRead(hold, UserData(Dwords, Dwords / 2, Uniform(0xc0)), Dwords / 64, false);
     Require(half.keys == DccKeys::Mixed, Describe("a pending 1111 fill of half the keys over 0001 keys", half));
     Settle();
-    const auto inside = SubmitAndRead(hold, UserData(Dwords, Dwords / 2, Uniform(0xc0)), Dwords / 64, SurfaceBytes / 2);
+    const auto inside = SubmitAndRead(hold, UserData(Dwords, Dwords / 2, Uniform(0xc0)), Dwords / 64, false, SurfaceBytes / 2);
     Require(inside.keys == DccKeys::Clear1111, Describe("the half of the keys a pending 1111 fill covers", inside));
     Settle();
     for (std::uint32_t i = 0; i < Dwords; ++i) Require(Keys[i] == (i < Dwords / 2 ? 0xc0c0c0c0u : 0x40404040u), "the 1111 fill of half the keys: dword " + std::to_string(i) + " holds " + std::to_string(Keys[i]));
+}
+
+std::span<std::uint32_t, Dwords> ImportableKeys() {
+    constexpr std::size_t blockBytes = 65536;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, blockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(blockBytes, blockBytes);
+#endif
+    Require(block != nullptr, "cannot allocate a block for the keys");
+    GuestAllocations::Mutation().Add(block, blockBytes, true, true, true);
+    return std::span<std::uint32_t, Dwords>(static_cast<std::uint32_t*>(block), Dwords);
+}
+
+void ExecuteAfterFinishedFill() {
+    Settle();
+    FillHold hold;
+    FillHold earlier;
+    SubmitHeld(earlier, UserData(Dwords, Dwords, Uniform(0xff)), Dwords / 64);
+    const auto read = SubmitAndRead(hold, UserData(Dwords, Dwords, Uniform(0x40)), Dwords / 64, true, SurfaceBytes, &earlier);
+    Require(read.keys == DccKeys::Clear0001 && !read.waited, Describe("a pending 0001 fill after a finished 0xff fill", read));
+    RequireStored(Dwords, Uniform(0x40), 0, "the 0001 fill after a finished 0xff fill");
 }
 
 }
@@ -278,12 +334,20 @@ void ExecuteTests() {
 int main() {
     try {
         MatchTests();
+        const auto importable = ImportableKeys();
+        bool imported = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            imported = device->FillBuffer(reinterpret_cast<std::uintptr_t>(importable.data()), KeyBytes, Uniform(0xff));
         }
         ExecuteTests();
+        Keys = importable;
+        if (imported) ExecuteAfterFinishedFill();
+        else std::puts("the case of a finished fill is left out, the device does not import guest memory");
         AgcDriverShutdown_nid_postfix();
+        if (!imported) return VulkanTestSkipped;
         std::puts("SGPR pattern fill key tests passed");
         return 0;
     } catch (const std::exception& error) {

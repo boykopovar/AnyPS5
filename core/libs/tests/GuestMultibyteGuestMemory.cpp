@@ -213,6 +213,49 @@ void CheckWcstombs() {
     Require(wcstombs_nid_postfix(static_cast<char*>(Inaccessible()), wide, 0) == 0, "wcstombs writes nothing at zero capacity");
 }
 
+void CheckWcsrtombsS() {
+    GuardedPages pages;
+    std::uint16_t* wide = pages.Last<std::uint16_t>(3);
+    wide[0] = 'a';
+    wide[1] = 0xe9;
+    wide[2] = 0;
+    char output[8];
+    std::uint64_t state[2] = {};
+    std::size_t result = 0;
+    const std::uint16_t* source = wide;
+    std::memset(output, 'x', sizeof(output));
+    Require(wcsrtombs_s_nid_postfix(&result, output, sizeof(output), &source, sizeof(output), state) == 0 && result == 3 && source == nullptr && std::memcmp(output, "a\xc3\xa9\0x", 5) == 0, "wcsrtombs_s reads a string that ends at a guard page");
+    source = wide;
+    Require(wcsrtombs_s_nid_postfix(&result, nullptr, 0, &source, 0, state) == 0 && result == 3 && source == wide, "wcsrtombs_s measures a string that ends at a guard page");
+    Require(wcstombs_s_nid_postfix(&result, output, sizeof(output), wide, sizeof(output)) == 0 && result == 3, "wcstombs_s reads a string that ends at a guard page");
+
+    wide[2] = 'b';
+    source = wide;
+    RequireInvalid([&] { wcsrtombs_s_nid_postfix(&result, output, sizeof(output), &source, sizeof(output), state); }, "wcsrtombs_s: unreadable source");
+    RequireInvalid([&] { wcsrtombs_s_nid_postfix(&result, nullptr, 0, &source, 0, state); }, "wcsrtombs_s: unreadable source");
+    RequireInvalid([&] { wcsrtombs_s_nid_postfix(&result, output, sizeof(output), static_cast<const std::uint16_t**>(Inaccessible()), 1, state); }, "wcsrtombs_s: unreadable source");
+    RequireInvalid([&] { wcstombs_s_nid_postfix(&result, output, sizeof(output), static_cast<const std::uint16_t*>(Inaccessible()), 1); }, "wcstombs_s: unreadable source");
+    Require(wcsrtombs_s_nid_postfix(&result, output, sizeof(output), &source, 3, state) == 0 && result == 3 && source == wide + 2 && output[3] == '\0', "wcsrtombs_s stops at its limit before a guard page");
+    wide[2] = 0;
+
+    GuardedPages outputPages;
+    char* destination = outputPages.Last<char>(4);
+    source = wide;
+    Require(wcsrtombs_s_nid_postfix(&result, destination, Oversized, &source, Oversized, state) == 0 && result == 3 && std::memcmp(destination, "a\xc3\xa9", 4) == 0, "wcsrtombs_s writes up to a guard page");
+    source = wide;
+    RequireInvalid([&] { wcsrtombs_s_nid_postfix(&result, destination + 1, Oversized, &source, Oversized, state); }, "wcsrtombs_s: unwritable destination");
+    RequireInvalid([&] { wcstombs_s_nid_postfix(&result, destination + 1, Oversized, wide, Oversized); }, "wcstombs_s: unwritable destination");
+    RequireInvalid([&] { wcsrtombs_s_nid_postfix(static_cast<std::size_t*>(Inaccessible()), output, sizeof(output), &source, 1, state); }, "wcsrtombs_s: unwritable result");
+    RequireInvalid([&] { wcstombs_s_nid_postfix(static_cast<std::size_t*>(Inaccessible()), nullptr, 0, wide, 0); }, "wcstombs_s: unwritable result");
+
+    GuardedPages pointerPages;
+    auto** stored = pointerPages.Last<const std::uint16_t*>(1);
+    *stored = wide;
+    pointerPages.ReadOnly();
+    Require(wcsrtombs_s_nid_postfix(&result, nullptr, 0, stored, 0, state) == 0 && result == 3, "wcsrtombs_s measures through a read-only source pointer");
+    RequireInvalid([&] { wcsrtombs_s_nid_postfix(&result, output, sizeof(output), stored, sizeof(output), state); }, "wcsrtombs_s: unwritable source pointer");
+}
+
 void CheckLongStrings() {
     std::vector<std::uint16_t> wide;
     std::string expected;
@@ -229,6 +272,13 @@ void CheckLongStrings() {
     std::fill(output.begin(), output.end(), 'x');
     Require(wcstombs_nid_postfix(output.data(), wide.data(), expected.size() - 1) == expected.size() - 1, "wcstombs fills a long capacity");
     Require(std::memcmp(output.data(), expected.data(), expected.size() - 1) == 0 && output[expected.size() - 1] == 'x', "wcstombs writes exactly its capacity of a long string");
+    std::uint64_t state[2] = {};
+    std::size_t result = 0;
+    std::fill(output.begin(), output.end(), 'x');
+    source = wide.data();
+    Require(wcsrtombs_s_nid_postfix(&result, output.data(), output.size(), &source, output.size(), state) == 0 && result == expected.size() && source == nullptr, "wcsrtombs_s converts a string longer than its buffers");
+    Require(std::memcmp(output.data(), expected.c_str(), expected.size() + 1) == 0 && output.back() == 'x', "wcsrtombs_s writes every byte of a long string");
+    Require(wcstombs_s_nid_postfix(&result, nullptr, 0, wide.data(), 0) == 0 && result == expected.size(), "wcstombs_s measures a long string");
 }
 
 void WarmUpHostExceptionRuntime() {
@@ -245,6 +295,7 @@ int main() {
     CheckMbrtoc();
     CheckWcsrtombs();
     CheckWcstombs();
+    CheckWcsrtombsS();
     CheckLongStrings();
     std::puts("multibyte guest memory checks passed");
     return 0;

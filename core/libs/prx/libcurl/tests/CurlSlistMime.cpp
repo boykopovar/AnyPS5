@@ -78,16 +78,6 @@ static bool Faults(Call call) {
     return false;
 }
 
-template <typename Call>
-static bool Throws(Call call) {
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 class GuardedPage {
 public:
     GuardedPage() {
@@ -328,10 +318,34 @@ int main() {
         Require(curl_formget_nid_postfix(form, &serialized, AppendForm) == CURLE_BAD_FUNCTION_ARGUMENT);
         tail->more = nullptr;
         tail->next = reinterpret_cast<guest_curl_httppost*>(~std::uintptr_t{0xFFF});
-        Require(Throws([&] { curl_formget_nid_postfix(form, &serialized, AppendForm); }));
-        Require(Throws([&] { curl_formget_nid_postfix(tail->next, &serialized, AppendForm); }));
+        Require(Faults([&] { curl_formget_nid_postfix(form, &serialized, AppendForm); }));
+        Require(Faults([&] { curl_formget_nid_postfix(tail->next, &serialized, AppendForm); }));
         tail->next = nullptr;
         FreeGuestForms(form);
+    }
+    for (const std::size_t length : {1023, 1024, 5000}) {
+        const std::string longName(length, 'n');
+        for (const auto option : {CURLFORM_FILE, CURLFORM_FILECONTENT}) {
+            guest_curl_httppost* head = nullptr;
+            guest_curl_httppost* tail = nullptr;
+            Require(curl_formadd_nid_postfix(&head, &tail, CURLFORM_COPYNAME, "file", option, ("/app0/" + longName).c_str(), CURLFORM_END) == CURL_FORMADD_OK);
+            std::string unread;
+            Require(curl_formget_nid_postfix(head, &unread, AppendForm) == CURLE_READ_ERROR);
+            Require(unread.empty());
+            curl_formfree_nid_postfix(head);
+        }
+        auto* const mime = curl_mime_init_nid_postfix(nullptr);
+        Require(mime != nullptr);
+        auto* const part = curl_mime_addpart_nid_postfix(mime);
+        Require(part != nullptr);
+        bool rejected = false;
+        try {
+            Require(curl_mime_filedata_nid_postfix(part, longName.c_str()) == CURLE_READ_ERROR);
+        } catch (const std::length_error&) {
+            rejected = true;
+        }
+        Require(rejected == (length >= 1024));
+        curl_mime_free_nid_postfix(mime);
     }
     {
         guest_curl_httppost* head = nullptr;

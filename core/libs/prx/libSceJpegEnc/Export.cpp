@@ -1,4 +1,5 @@
 #include "prx/libSceJpegEnc/include/Api.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -199,17 +200,22 @@ std::optional<std::vector<std::uint8_t>> encodeYuyv(const JpegEncEncodeParam& pa
     const auto planes = std::make_unique_for_overwrite<std::uint8_t[]>(size);
     const std::size_t rowBytes = lumaStride * 2;
     const auto* image = static_cast<const std::uint8_t*>(param.image);
-    const bool contiguous = param.image_pitch == rowBytes;
-    const auto packedInput = std::make_unique_for_overwrite<std::uint8_t[]>(contiguous ? rowBytes * height : rowBytes);
-    if (contiguous && !GuestCopyIn_nid_no_patch(packedInput.get(), image, rowBytes * height)) return std::nullopt;
-    for (std::size_t y = 0; y < height; ++y) {
-        const std::uint8_t* sourceRow = contiguous ? packedInput.get() + y * rowBytes : packedInput.get();
-        if (!contiguous && !GuestCopyIn_nid_no_patch(packedInput.get(), image + y * param.image_pitch, rowBytes)) return std::nullopt;
-        auto* luma = planes.get() + y * lumaStride;
-        auto* cb = planes.get() + lumaSize + (halfChromaHeight ? y / 2 : y) * chromaStride;
-        auto* cr = cb + chromaSize;
-        packYuyvRow(sourceRow, width, halfChromaHeight && (y & 1), luma, cb, cr);
+    constexpr std::size_t maxPackedBytes = 1024 * 1024;
+    static_assert(((MAX_IMAGE_DIMENSION + 1u) / 2u) * 4u <= maxPackedBytes);
+    const std::size_t rowsPerBatch = param.image_pitch == rowBytes ? std::min(height, maxPackedBytes / rowBytes) : 1;
+    auto packedInput = std::make_unique_for_overwrite<std::uint8_t[]>(rowsPerBatch * rowBytes);
+    for (std::size_t first = 0; first < height; first += rowsPerBatch) {
+        const auto rows = std::min(rowsPerBatch, height - first);
+        if (!GuestCopyIn_nid_no_patch(packedInput.get(), image + first * param.image_pitch, rows * rowBytes)) return std::nullopt;
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto y = first + row;
+            auto* luma = planes.get() + y * lumaStride;
+            auto* cb = planes.get() + lumaSize + (halfChromaHeight ? y / 2 : y) * chromaStride;
+            auto* cr = cb + chromaSize;
+            packYuyvRow(packedInput.get() + row * rowBytes, width, halfChromaHeight && (y & 1), luma, cb, cr);
+        }
     }
+    packedInput.reset();
     if (lumaRows != height) {
         std::memcpy(planes.get() + height * lumaStride, planes.get() + (height - 1) * lumaStride, lumaStride);
     }

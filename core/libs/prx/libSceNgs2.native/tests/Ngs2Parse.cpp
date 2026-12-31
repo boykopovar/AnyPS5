@@ -368,10 +368,13 @@ static void TestParseUser() {
 
 static void TestParseGuestErrors() {
     const auto wave = PcmFile(1, 22050, 16, 64);
+    Ngs2WaveformInfo info{};
     auto* const unmapped = reinterpret_cast<Ngs2WaveformInfo*>(0x10);
     errno = 0x5566;
     Require(sceNgs2ParseWaveformData(wave.data(), wave.size(), unmapped) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
     Require(sceNgs2ParseWaveformData(nullptr, 0, unmapped) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+    Require(sceNgs2ParseWaveformData(reinterpret_cast<const void*>(0x10), 16, &info) == SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA);
+    Require(sceNgs2ParseWaveformData(reinterpret_cast<const void*>(0x10), 2, &info) == SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA);
     Require(sceNgs2ParseWaveformFile(nullptr, 0, unmapped) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
     Require(sceNgs2ParseWaveformUser(reinterpret_cast<std::uintptr_t>(&ReadUserWaveform), reinterpret_cast<std::uintptr_t>(&wave), unmapped) ==
         SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);

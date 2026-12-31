@@ -70,6 +70,10 @@ VkFormat uintStorageViewFormat(VkFormat format) {
     }
 }
 
+VkFormat guestStorageForm(const Context& context, VkFormat format) {
+    return HostStorageFormat(context, format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && context.imageViewFormatReinterpretation ? VK_FORMAT_R32_UINT : format);
+}
+
 std::uint32_t MultisampledBlockLog2(ColorTileMode mode) {
     switch (mode) {
         case ColorTileMode::Standard4KB: return 12u;
@@ -273,7 +277,7 @@ public:
         if (sampleable) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         Check(context.imageFormatProperties(context.physical, target.format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, orderFlags, &supported), "vkGetPhysicalDeviceImageFormatProperties multisampled target");
         Require((supported.sampleCounts & samples) != 0 && target.extent.width <= supported.maxExtent.width && target.extent.height <= supported.maxExtent.height, "multisampled render target exceeds device image limits");
-        storageFormat = HostStorageFormat(context, target.format);
+        storageFormat = guestStorageForm(context, target.format);
         const auto uintFormat = uintStorageViewFormat(storageFormat);
         storageFlags = storageFormat != target.format || (uintFormat != VK_FORMAT_UNDEFINED && uintFormat != target.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u;
         const auto storageSupports = [&](VkFormat format, VkImageUsageFlags formatUsage, VkImageCreateFlags flags) {
@@ -497,8 +501,7 @@ public:
         view = storable.view;
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         allocationBytes += storable.bytes;
-        recorder.Keep(shared_from_this(), static_cast<std::size_t>(storable.bytes));
-        chargedBytes = static_cast<std::size_t>(allocationBytes) + guestColorBaseline.size();
+        Keep();
     }
 
     std::shared_ptr<Texture> FmaskSampled(const GuestTextureResource& resource, VkComponentMapping components) {
@@ -850,10 +853,11 @@ public:
         return {shared_from_this(), texture.get()};
     }
 
-    FirstSampleCopy& PackedResolve() {
-        Require(sampleable, "the device cannot sample the multisampled 11_11_10 float color target a CB resolve averages");
-        if (packedResolve == nullptr) packedResolve = std::make_unique<FirstSampleCopy>(context, target.format, target.extent, true);
-        return *packedResolve;
+    FirstSampleCopy& PackedResolve(PackedAverage average) {
+        Require(sampleable, "the device cannot sample the multisampled packed color target a CB resolve averages");
+        auto& resolve = packedResolves[static_cast<std::size_t>(average)];
+        if (resolve == nullptr) resolve = std::make_unique<FirstSampleCopy>(context, target.format, target.extent, average);
+        return *resolve;
     }
 
     const Allocation& ResolveCopy(VkFormat format) {
@@ -1061,7 +1065,7 @@ private:
     std::map<std::array<std::uint32_t, 5>, std::shared_ptr<Texture>> textures;
     std::vector<std::shared_ptr<Texture>> retiredTextures;
     std::unique_ptr<FirstSampleCopy> firstSampleCopy;
-    std::unique_ptr<FirstSampleCopy> packedResolve;
+    std::array<std::unique_ptr<FirstSampleCopy>, 4> packedResolves;
     std::map<std::array<std::uint32_t, 4>, std::shared_ptr<Texture>> firstSampleTextures;
     struct ReinterpretCopy {
         Allocation allocation;
@@ -1334,7 +1338,7 @@ private:
         retiredTextures.clear();
         firstSampleTextures.clear();
         firstSampleCopy.reset();
-        packedResolve.reset();
+        for (auto& resolve : packedResolves) resolve.reset();
         for (auto& [format, copy] : reinterpretCopies) {
             copy.textures.clear();
             destroy(copy.allocation);
@@ -1366,7 +1370,7 @@ struct GuardedRange {
     std::weak_ptr<MultisampleTarget> dccOwner;
 };
 
-std::shared_mutex& guardedMutex() {
+PrimedSharedMutex& guardedMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
@@ -2264,8 +2268,8 @@ VkComponentMapping swapRedBlue(VkComponentMapping components) {
 
 bool sameStorageForm(const Context& context, VkFormat rendered, VkFormat requested) {
     if (rendered == requested) return true;
-    const auto storage = HostStorageFormat(context, rendered);
-    return storage != VK_FORMAT_UNDEFINED && storage == HostStorageFormat(context, requested);
+    const auto storage = guestStorageForm(context, rendered);
+    return storage != VK_FORMAT_UNDEFINED && storage == guestStorageForm(context, requested);
 }
 
 VkFormat sampledFormat(const Context& context, std::uint32_t guestFormat) {
@@ -2676,15 +2680,20 @@ bool resolveFollowsView(const Context& context, VkFormat viewFormat, VkFormat im
 
 void ResolveMultisampleTarget(const Context& context, const ColorTarget& source, StorageTexture& destination, VkFormat format, std::uint32_t mip, std::uint32_t depthSlice) {
     storeEarlierStorageResults(source);
-    const bool packed = source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10;
+    const auto average = source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? PackedAverage::Float11_11_10
+        : source.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? PackedAverage::Unorm4_4_4_4
+        : source.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated ? PackedAverage::Unorm4_4_4_4Truncated
+        : PackedAverage::None;
+    const bool packed = average != PackedAverage::None;
     const auto imageFormat = destination.ImageFormat();
-    const bool stage = !packed && (depthSlice != 0 || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
+    const bool moltenVolume = context.driverId == VK_DRIVER_ID_MOLTENVK && destination.Descriptor().dimension == TextureDimension::k3D;
+    const bool stage = !packed && (depthSlice != 0 || moltenVolume || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
     {
         const DccPublication publication(source);
         TargetsLock lock;
         auto& target = acquire(context, source);
         target.Keep();
-        auto* averaging = packed ? &target.PackedResolve() : nullptr;
+        auto* averaging = packed ? &target.PackedResolve(average) : nullptr;
         const auto* staged = stage ? &target.ResolveCopy(source.format) : nullptr;
         const auto destinationView = staged != nullptr ? staged->view : destination.AttachmentView(format, mip, depthSlice);
         const std::array<VkImageView, 2> views{target.View(source.format), destinationView};
@@ -2857,17 +2866,26 @@ bool MultisampleColorTargetOverlaps(std::uint64_t address, std::uint64_t bytes) 
     return std::ranges::any_of(guarded(), [&](const auto& range) { return !range.fmask && address < range.address + range.bytes && range.address < address + bytes; });
 }
 
-void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes) {
+void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes, std::vector<std::shared_ptr<std::atomic<bool>>>* taken) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire)) return;
     std::shared_lock lock(guardedMutex());
     bool claimed = false;
     for (const auto& range : guarded()) {
         if (range.fmask || address >= range.address + range.bytes || range.address >= address + bytes || range.use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
         claimed = true;
+        if (taken != nullptr) taken->emplace_back(range.use, &range.use->claimed);
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a single-sample storage image store to 0x%llx+0x%llx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), range.samples);
     }
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
+void MultisampleStoreClaims::release() noexcept {
+    for (const auto& claim : claims) {
+        claimsReleased().fetch_add(1, std::memory_order_seq_cst);
+        claim->store(false, std::memory_order_seq_cst);
+    }
+    guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 void GuardOneFragmentFmask(const Context& context, const ColorTarget& target) {
@@ -3097,6 +3115,54 @@ void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_
     });
     guardedGeneration().fetch_add(1, std::memory_order_release);
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
+}
+
+void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || owner->CanPublishColor()) continue;
+        if (address >= target.address + guardedColorBytes(target) || target.address >= address + bytes || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a fill of 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
+static bool overlapsColorPlane(const ColorTarget& target, std::uint64_t address, std::size_t bytes) {
+    return address < target.address + guardedColorBytes(target) && target.address < address + bytes;
+}
+
+bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || targetsMutexHeld || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return false;
+    const auto& attachments = drawAttachments();
+    bool claims = false;
+    TargetsLock lock;
+    std::shared_lock guardLock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (address >= range.address + range.bytes || range.address >= address + bytes || guardRetires(range, address, bytes)) continue;
+        const auto owner = std::ranges::find_if(targets(), [&](const auto& target) { return target->active == range.active; });
+        if (owner == targets().end() || std::ranges::find(attachments, range.active.get()) != attachments.end() || !overlapsColorPlane((*owner)->target, address, bytes)) return false;
+        claims = true;
+    }
+    return claims;
+}
+
+void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || !overlapsColorPlane(target, address, bytes) || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a shader store to the buffer 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostOnlySampleRanges(std::uint64_t address, std::size_t bytes) {
