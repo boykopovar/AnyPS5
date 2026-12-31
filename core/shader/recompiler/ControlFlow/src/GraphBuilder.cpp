@@ -3341,20 +3341,44 @@ bool TableCallSitesMergeable(const RdnaProgram& program, std::span<const TableCa
     return true;
 }
 
+namespace {
+
+struct MergedCalleeRegisters {
+    SplitRegisters used;
+    bool readsScc = false;
+};
+
+MergedCalleeRegisters mergedCalleeRegisters(const TableCallee& callee) {
+    MergedCalleeRegisters result;
+    RdnaProgram program{callee.code, {}};
+    for (std::uint32_t word = 0; word < callee.code.size();) {
+        program.instructions.push_back(DecodeRdnaInstruction(word * 4u, callee.code, word));
+        const auto& instruction = program.instructions.back();
+        result.used |= splitReads(instruction, 64u) | splitWrites(instruction);
+        word += std::max(instruction.wordCount, 1u);
+    }
+    result.readsScc = !program.instructions.empty() && splitLiveIn(program, 64u)[0][SplitScc];
+    return result;
+}
+
+}
+
 std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal) {
     const auto refuse = [&](std::string reason) -> std::optional<MergedTableCalls> {
         refusal = std::move(reason);
         return std::nullopt;
     };
     if (!TableCallSitesMergeable(program, calls, refusal)) return std::nullopt;
-    const bool calleeReadsScc = std::any_of(callees.begin(), callees.end(), [](const TableCallee& callee) {
-        RdnaProgram calleeProgram{callee.code, {}};
-        for (std::uint32_t word = 0; word < callee.code.size();) {
-            calleeProgram.instructions.push_back(DecodeRdnaInstruction(word * 4u, callee.code, word));
-            word += std::max(calleeProgram.instructions.back().wordCount, 1u);
+    bool calleeReadsScc = false;
+    SplitRegisters used;
+    {
+        SplitCalleeAnalyses<MergedCalleeRegisters> analyses({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size()});
+        for (const auto& callee : callees) {
+            const auto& registers = analyses.Get(callee, [&] { return mergedCalleeRegisters(callee); });
+            calleeReadsScc |= registers.readsScc;
+            used |= registers.used;
         }
-        return !calleeProgram.instructions.empty() && splitLiveIn(calleeProgram, 64u)[0][SplitScc];
-    });
+    }
     if (calleeReadsScc) {
         std::vector<std::uint32_t> callIndices;
         for (const auto& call : calls) callIndices.push_back(instructionIndexOfProgramCounter(program, call.programCounter));
@@ -3366,15 +3390,7 @@ std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std:
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     std::vector<std::uint32_t> sites;
     for (const auto& call : calls) sites.push_back(call.programCounter / 4u);
-    SplitRegisters used;
     for (const auto& instruction : program.instructions) used |= splitReads(instruction, 64u) | splitWrites(instruction);
-    for (const auto& callee : callees) {
-        for (std::uint32_t word = 0; word < callee.code.size();) {
-            const auto instruction = DecodeRdnaInstruction(word * 4u, callee.code, word);
-            used |= splitReads(instruction, 64u) | splitWrites(instruction);
-            word += std::max(instruction.wordCount, 1u);
-        }
-    }
     std::optional<std::uint32_t> selector;
     for (std::uint32_t reg = 0; reg < SplitStateAbi::ScalarRegisters && !selector; ++reg) {
         if (!used[reg]) selector = reg;
