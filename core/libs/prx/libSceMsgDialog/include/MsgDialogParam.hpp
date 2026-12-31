@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEMSGDIALOG_INCLUDE_MSGDIALOGPARAM_HPP
 
 #include "prx/libc/include/General.hpp"
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +94,8 @@ inline ParsedParam ParseParam(const void* param) {
         if (!ReadGuest(&character, reinterpret_cast<const void*>(address + i), sizeof(character))) break;
         parsed.hasText = true;
         if (character == '\0') break;
+        const auto leadingOnes = std::countl_one(static_cast<unsigned char>(character));
+        if (i + leadingOnes > MaxMessageBytes) break;
         parsed.text.push_back(character);
     }
     if (parsed.hasText && buttonType == ButtonTypeTwoButtons) {

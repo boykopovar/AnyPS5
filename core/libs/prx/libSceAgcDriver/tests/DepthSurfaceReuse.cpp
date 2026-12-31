@@ -1422,6 +1422,12 @@ void TestHtileClearFollowsBinding(const Context& context) {
     }
 
     start(first);
+    NoteHtileDepthClear(first.htileAddress, bytes);
+    DepthSurfaceView(context, sharer, false);
+    DepthSurfaceView(context, sharer);
+    Require(!clears(first), "a shader clear that a new surface had taken at a read-only bind was still taken by another surface after a draw into the HTILE");
+
+    start(first);
     const auto sharerCreated = createdImages.size();
     DepthSurfaceView(context, sharer);
     Require(createdImages.size() > sharerCreated, "a second depth surface was not created");

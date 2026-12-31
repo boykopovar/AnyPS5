@@ -129,10 +129,6 @@ int APS5_VABI sceAudioOut2LoContextPush(AudioOut2ContextHandle ctx, uint32_t blo
     return sceAudioOut2ContextPush(ctx, blocking);
 }
 
-int APS5_VABI sceAudioOut2LoContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
-    return sceAudioOut2ContextGetQueueLevel(ctx, queue_level, available_queue);
-}
-
 int APS5_VABI sceAudioOut2LoPortCreate(AudioOut2ContextHandle ctx, const AudioOut2PortParam* params, AudioOut2PortHandle* port) {
     return sceAudioOut2PortCreate(ctx, params, port);
 }

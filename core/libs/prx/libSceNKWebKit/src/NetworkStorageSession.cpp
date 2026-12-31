@@ -205,7 +205,7 @@ bool BlocksCookies(const Session& session, const URL& firstPartyURL, const URL& 
 }
 
 const URL& FirstPartyOf(const LegacyResourceRequestBase& request) {
-    request.resourceRequestUpdated = true;
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
     return request.firstPartyForCookies;
 }
 
