@@ -11089,15 +11089,21 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
     std::transform(unsaved.begin(), unsaved.end(), merged.begin(), unsaved.begin(), std::greater<>{});
+    auto needed = keep;
+    for (const auto& range : under) needed.emplace_back(range.bytes.first / block * block, (range.bytes.second + block - 1) / block * block);
+    std::sort(needed.begin(), needed.end());
     for (const auto& [begin, end] : unitRuns(unsaved)) {
-        if (drawn.rect || !under.empty()) {
+        if (drawn.rect) {
             GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
             continue;
         }
-        for (const auto& [from, to] : keep) {
-            const auto first = std::max(descriptor.baseAddress + begin, from);
+        auto next = descriptor.baseAddress + begin;
+        for (const auto& [from, to] : needed) {
+            const auto first = std::max(next, from);
             const auto last = std::min(descriptor.baseAddress + end, to);
-            if (first < last) GuestMemory::ReadCommitted(first, std::span(original).subspan(static_cast<std::size_t>(first - descriptor.baseAddress), static_cast<std::size_t>(last - first)));
+            if (first >= last) continue;
+            GuestMemory::ReadCommitted(first, std::span(original).subspan(static_cast<std::size_t>(first - descriptor.baseAddress), static_cast<std::size_t>(last - first)));
+            next = last;
         }
     }
     GuestRanges leftToGuest;
