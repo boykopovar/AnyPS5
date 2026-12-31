@@ -1330,6 +1330,21 @@ static void TestBufferedCustomFilter() {
     });
 }
 
+static void TestBufferedCustomReverb() {
+    RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_REVERB, [](std::uintptr_t voice, bool first) {
+        Ngs2ReverbI3DL2Param room{};
+        room.wet = first ? 0.75f : 0.25f;
+        room.dry = first ? 0.5f : 0.125f;
+        room.decay_time = 1.5f;
+        room.decay_hf_ratio = 0.8f;
+        room.reflections_delay = 0.001f;
+        room.reverb_delay = 0.002f;
+        room.diffusion = room.density = 100.0f;
+        room.hf_reference = 5000.0f;
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB, Ngs2ReverbVoiceI3DL2Param{{}, room});
+    });
+}
+
 static void TestBufferedExitLoop() {
     static const auto pcm = [] {
         std::array<std::int16_t, 192> values{};
@@ -1476,7 +1491,8 @@ int main(int argc, char** argv) {
     TestBufferedPortDelay();
     TestBufferedCustomChannelMixer();
     TestBufferedCustomFilter();
-    cases += 11;
+    TestBufferedCustomReverb();
+    cases += 12;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
     return 0;
 }

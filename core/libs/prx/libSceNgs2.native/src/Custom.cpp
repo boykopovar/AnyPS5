@@ -455,6 +455,18 @@ Ngs2SamplerVoiceFilterParam Ngs2CustomFilterParam(const Ngs2Voice& voice, const 
     return filter;
 }
 
+const Ngs2ReverbI3DL2Param& Ngs2CustomReverbParam(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    const auto rackId = voice.rack->rackId;
+    if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+        throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
+    }
+    const auto index = param.id & 0x1f;
+    if (index >= voice.customReverb.size() || !voice.customReverb[index]) APS5_INVALID_ARG_EX;
+    const auto& params = ParamAs<Ngs2ReverbVoiceI3DL2Param>(param).i3dl2;
+    Ngs2CheckReverbParams(params);
+    return params;
+}
+
 static void RefreshHasSamples(Ngs2Voice& voice) {
     voice.hasSamples = std::any_of(voice.samples.begin(), voice.samples.end(), [](float sample) { return sample != 0.0f; });
     for (const auto& buffer : voice.customBuffers) {
@@ -936,12 +948,8 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB) {
-        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
-            throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
-        }
-        const auto index = param.id & 0x1f;
-        if (index >= voice.customReverb.size() || !voice.customReverb[index]) APS5_INVALID_ARG_EX;
-        Ngs2SetCustomReverbParams(voice.customReverb[index], ParamAs<Ngs2ReverbVoiceI3DL2Param>(param).i3dl2);
+        const auto& params = Ngs2CustomReverbParam(voice, param);
+        Ngs2SetCustomReverbParams(voice.customReverb[param.id & 0x1f], params);
         return;
     }
     if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2) {

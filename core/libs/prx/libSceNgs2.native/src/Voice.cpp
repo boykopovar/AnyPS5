@@ -920,6 +920,10 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         if (!Ngs2IsCustomModuleFilter(voice, filter.index)) CheckFilter(voice, filter);
         return CopyParam(param);
     }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB) {
+        Ngs2CustomReverbParam(voice, param);
+        return CopyParam(param);
+    }
     throw std::runtime_error("NGS2: this buffered voice parameter is not implemented");
 }
 
