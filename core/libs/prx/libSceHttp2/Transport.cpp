@@ -19,6 +19,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <nghttp2/nghttp2.h>
 #include <algorithm>
@@ -260,7 +261,7 @@ struct Lookup {
     std::string host;
     std::uint16_t port;
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     bool complete = false;
     int error = 0;
     std::vector<Address> addresses;
@@ -342,7 +343,7 @@ private:
                 std::lock_guard lock(job->mutex);
                 job->complete = true;
             }
-            job->changed.notify_all();
+            job->changed.NotifyAll();
         }
     }
     std::mutex mutex;
@@ -665,6 +666,7 @@ struct Request::State {
             }
             Require(result >= 0, "sceHttp2: host poll failed");
             if (result > 0) { Check(deadline); return; }
+            KernelReapRaisedDeliveries_nid_no_patch();
         }
     }
 
@@ -757,7 +759,7 @@ struct Request::State {
             std::unique_lock lock(job->mutex);
             while (!job->complete) {
                 Check(deadline);
-                job->changed.wait_for(lock, std::chrono::milliseconds(5));
+                job->changed.WaitUntil(lock, TimedWait::DeadlineNanos(5000));
             }
             Check(deadline);
             if (!job->failure && !job->error) break;
@@ -1587,7 +1589,8 @@ void Request::Stop(bool terminated) {
     state->stopped.store(terminated);
     state->deleted.store(true);
     Cancel();
-    std::lock_guard lock(state->mutex);
+    std::unique_lock lock(state->mutex, std::defer_lock);
+    while (!lock.try_lock()) TimedWait::SleepNanos(1000000);
     state->Close();
 }
 
