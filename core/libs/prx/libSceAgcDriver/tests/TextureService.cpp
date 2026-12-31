@@ -817,7 +817,7 @@ public:
         if (exhaustedPool != nullptr && image == failImage) {
             ++poolFailures;
             VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            allocation.allocationSize = 1u << 20u;
+            allocation.allocationSize = poolBytes;
             static_cast<void>(exhaustedPool->AllocateMemory(allocation, "injected image memory"));
         }
         if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
@@ -901,6 +901,7 @@ public:
     std::uint32_t failImage = 0;
     AgcDriver::Graphics::BufferPool* exhaustedPool = nullptr;
     std::uint64_t poolFailures = 0;
+    VkDeviceSize poolBytes = 1u << 20u;
     bool remapDuringCommit = false;
     std::function<void()> onCommit;
     std::function<void(const DeviceImageKeys::Key&)> onPrepare;
@@ -3838,9 +3839,20 @@ void exhaustedMemoryTests(const Device& device) {
     fixture.resolver->exhaustedPool = nullptr;
     service.Serve(served, recorder);
     Require(resident(0u), "a changed texture was not created again after device memory became free");
+    fixture.resolver->failImage = fixture.records[2].image;
+    fixture.resolver->exhaustedPool = &pool;
+    fixture.resolver->poolFailures = 0;
+    fixture.resolver->poolBytes = exhausted.memory.memoryHeaps[exhausted.memory.memoryTypes[0].heapIndex].size + 1u;
+    const std::array<std::uint64_t, 1> oversized{service.Register(fixture.Registration(2u, 1u))};
+    for (unsigned frame = 0; frame != 40u; ++frame) {
+        service.AfterPresentWait(recorder, 0u);
+        service.Serve(oversized, recorder);
+    }
+    const auto refused = service.Find(fixture.Key(2u));
+    Require(refused.has_value() && refused->fault != 0u && fixture.resolver->poolFailures == 1u, "a texture larger than its memory heap was not refused once: " + std::to_string(fixture.resolver->poolFailures) + " tries in 40 frames");
     recorder.Sync();
     recorder.FlushDeferredReleases();
-    std::cout << "exhausted device memory: 10 tries in 97 frames, resident " << waited << " frames after memory became free\n";
+    std::cout << "exhausted device memory: 10 tries in 97 frames, resident " << waited << " frames after memory became free, one try for a texture larger than the heap\n";
 }
 
 void splitDeferredImageTests(const Device& device) {
