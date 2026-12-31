@@ -96,6 +96,16 @@ class HeadingAnchorTests(unittest.TestCase):
                          {"guide-and-code", "guide-and-code-1", "guide-and-code-2", "guide-and-code-3",
                           "guide-and-_code_", "array0-and-x"})
 
+    def test_a_destination_without_a_link_label_keeps_its_markup_rules(self):
+        self.assertEqual(feature("heading_anchors")("## a](_x_)\n\n## [b] c](_y_)\n"), {"ax", "b-cy"})
+
+    def test_a_code_span_after_an_escaped_backtick(self):
+        self.assertEqual(feature("heading_anchors")("## \\``_foo_`\n"), {"_foo_"})
+
+    def test_spaces_left_inside_the_rendered_heading_are_kept(self):
+        text = '## ` a`\n\n## `b `\n\n## &#32;c\n\n## <a id="d"></a> d\n\n## e <br>\n'
+        self.assertEqual(feature("heading_anchors")(text), {"-a", "b-", "-c", "-d", "e-"})
+
     def test_formatting_does_not_make_a_repeated_heading_different(self):
         self.assertEqual(feature("heading_anchors")("## _Notes_\n\n## Notes\n"), {"notes", "notes-1"})
 
@@ -106,7 +116,7 @@ class HeadingAnchorTests(unittest.TestCase):
         text = ("## Press <kbd>Enter</kbd> now\n\n## change [ctype<char> widen]\n\n## `vector<int>` &amp; `&amp;`\n\n"
                 "## a < b > c\n\n## <https://example.test/a>\n\n## <a id=\"x\"></a> Setup\n")
         self.assertEqual(feature("heading_anchors")(text),
-                         {"press-enter-now", "change-ctype-widen", "vectorint--amp", "a--b--c", "httpsexampletesta", "setup"})
+                         {"press-enter-now", "change-ctype-widen", "vectorint--amp", "a--b--c", "httpsexampletesta", "-setup"})
 
     def test_heading_code_padding(self):
         text = ("## Use ` foo_bar ` now\n\n## Use `foo_bar` now\n\n## Use `` `key` `` now\n\n"

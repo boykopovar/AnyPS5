@@ -995,11 +995,14 @@ HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 HEADING_LITERAL = re.compile(r"(?<=\]\()(?P<destination>[ \t]*(?:<[^<>\r\n]*>|(?:\\.|[^\s()\\]|\([^()]*\))+)"
                              r"""(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?)(?=[ \t]*\))"""
-                             r"|\\(?P<escaped>[!-/:-@\[-`{-~])|(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)"
+                             r"|\\(?P<escaped>[!-/:-@\[-`{-~])|(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)|(?P<unpaired>`+)"
                              r"|<(?P<autolink>[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>"
                              r"|(?P<tag></[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*"
                              r"(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*\s*/?>)"
                              r"|(?P<marker>[\ue000\ue001])|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
+
+
+LINK_LABEL = re.compile(r"\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\](?:\([^()]*\))?)*\]\($")
 
 
 def drop_emphasis(text):
@@ -1046,6 +1049,10 @@ def heading_text(title):
         return f"\ue000{len(literals) - 1}\ue001"
 
     def literal(match):
+        if match["unpaired"]:
+            return match[0]
+        if match["destination"] is not None and not LINK_LABEL.search(match.string, 0, match.start()):
+            return HEADING_LITERAL.sub(literal, match[0])
         code = match["code"]
         if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):
             code = code[1:-1]
@@ -1057,8 +1064,8 @@ def heading_text(title):
     def render_heading_text(text):
         return re.sub("\ue000(\\d+)\ue001", lambda match: literals[int(match[1])], drop_emphasis(text))
 
-    title = MARKDOWN_LINK.sub(lambda match: protect(render_heading_text(match[1])), HEADING_LITERAL.sub(literal, title))
-    return render_heading_text(title).strip(" \t")
+    title = MARKDOWN_LINK.sub(lambda match: protect(render_heading_text(match[1])), HEADING_LITERAL.sub(literal, title.strip(" \t")))
+    return render_heading_text(title)
 
 
 def heading_anchors(text):
