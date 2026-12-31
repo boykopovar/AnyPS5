@@ -192,23 +192,31 @@ bool TranslationContext::sScratch(const RdnaInstruction& inst, bool store) {
     const std::uint32_t components = inst.dataDwordCount == 0u ? 1u : inst.dataDwordCount;
     const IrU32 lane(ir.Emit(IrOpcode::LaneId, IrOpcodeType(IrOpcode::LaneId), {}));
     const IrU32 laneBytes(ir.IMul(lane.Value(), ir.Constant(program.Info().scratchDwords * 4u)));
-    IrU32 offset(ir.ISub(readU32(inst.source1).Value(), laneBytes.Value()));
+    const std::array<IrU32, 2> base = readU32Pair(inst.source0);
+    const IrU32 soffset = readU32(inst.source1);
+    const IrU32 scaledLow(ir.ShiftLeftLogical(soffset.Value(), ir.Constant(6u)));
+    const IrU32 scaledHigh(ir.ShiftRightLogical(soffset.Value(), ir.Constant(26u)));
+    IrValue& baseAdd = ir.Emit(IrOpcode::IAddCarry32, IrType::U32x2, {&base[0].Value(), &scaledLow.Value()});
+    const IrU32 sumLow(ir.Emit(IrOpcode::CompositeExtractU32x2, IrType::U32, {&baseAdd, &ir.Constant(0u)}));
+    const IrU32 carry(ir.Emit(IrOpcode::CompositeExtractU32x2, IrType::U32, {&baseAdd, &ir.Constant(1u)}));
+    const IrU32 sumHigh(ir.IAdd(ir.IAdd(base[1].Value(), carry.Value()), scaledHigh.Value()));
+    const IrU32 offset(ir.ISub(sumLow.Value(), laneBytes.Value()));
     IrValue* resource = &ir.Emit(IrOpcode::GetScratchResource, IrOpcodeType(IrOpcode::GetScratchResource), {});
     IrValue& uniform = ir.ConstantBool(true);
     for (std::uint32_t component = 0u; component < components; ++component) {
-        if (component != 0u) offset = IrU32(ir.IAdd(offset.Value(), ir.Constant(4u)));
         MemoryInfo memory{};
         memory.kind = ResourceKind::Scratch;
-        memory.offset = inst.memoryOffset;
+        memory.offset = inst.memoryOffset + component * 4u;
         memory.dataDwords = 1u;
-        memory.componentCount = 1u;
+        memory.componentCount = components;
+        memory.componentIndex = component;
         const MemoryFlags flags = addMemoryInfo(memory, inst.programCounter);
         if (store) {
             const IrU32 data = readU32(scalarDestinationOperand(inst.destination, component));
-            (void)ir.Emit(IrOpcode::StoreAddressU32, IrOpcodeType(IrOpcode::StoreAddressU32), {resource, &offset.Value(), &ir.Constant(0u), &data.Value(), &uniform}, flags);
+            (void)ir.Emit(IrOpcode::StoreAddressU32, IrOpcodeType(IrOpcode::StoreAddressU32), {resource, &offset.Value(), &sumHigh.Value(), &data.Value(), &uniform}, flags);
             continue;
         }
-        IrValue& loaded = ir.Emit(IrOpcode::LoadAddressU32, IrOpcodeType(IrOpcode::LoadAddressU32), {resource, &offset.Value(), &ir.Constant(0u), &uniform}, flags);
+        IrValue& loaded = ir.Emit(IrOpcode::LoadAddressU32, IrOpcodeType(IrOpcode::LoadAddressU32), {resource, &offset.Value(), &sumHigh.Value(), &uniform}, flags);
         IrValue& value = ir.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&loaded, &uniform});
         writeOperand(scalarDestinationOperand(inst.destination, component), &value);
     }
