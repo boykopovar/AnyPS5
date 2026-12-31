@@ -6960,6 +6960,14 @@ void TestSchemesOfTheProcessThatALoadStarts() {
     const Owned first(WKViewCreate(configuration.Get())), second(WKViewCreate(configuration.Get()));
     WKPageLoadPlainTextString(WKViewGetPage(first.Get()), Text("x").Get());
     RunUntilIdle();
+    Scene restarted("a page whose process starts again before the registration");
+    Scene waiting("a page that joins the process of its related page again", false, restarted.page);
+    restarted.Load("<title>x</title>");
+    restarted.Turn();
+    WKPageTerminate(restarted.page);
+    restarted.Turn();
+    restarted.Load("<title>x</title>");
+    restarted.Turn();
 
     Scene registering("a context that calls blob secure");
     WKContextRegisterURLSchemeAsSecure(WKPageGetContext(registering.page), Text("blob").Get());
@@ -6967,6 +6975,7 @@ void TestSchemesOfTheProcessThatALoadStarts() {
     Scene related("a page that joins the older process", false, running.page);
     ExpectEvents(Stopped([&] { related.Load(form); }), stop, __LINE__);
     ExpectEvents(Stopped([&] { WKPageLoadHTMLString(WKViewGetPage(second.Get()), Text(form).Get(), Address("https://example.test/a").Get()); }), stop, __LINE__);
+    ExpectEvents(Stopped([&] { waiting.Load(form); }), stop, __LINE__);
     Scene starting("a page whose process starts after the registration");
     starting.Load(form);
     ExpectEvents(EventsOfParsing(starting), "\n. wNet dNet", __LINE__);
