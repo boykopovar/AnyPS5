@@ -26,6 +26,7 @@ function(add_jpeg_decoder target runtimeTarget)
             set(jpeg_turbo_library "${jpeg_turbo_prefix}/lib/libturbojpeg.a")
         endif()
         file(MAKE_DIRECTORY "${jpeg_turbo_prefix}/include")
+        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../cmake/FloatContraction.cmake" "${jpeg_turbo_prefix}/FloatContraction.cmake" COPYONLY)
         set(jpeg_turbo_platform_args)
         if(CMAKE_TOOLCHAIN_FILE)
             list(APPEND jpeg_turbo_platform_args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
@@ -57,7 +58,7 @@ function(add_jpeg_decoder target runtimeTarget)
                 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
                 -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                 -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
-                "-DCMAKE_PROJECT_INCLUDE=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../cmake/FloatContraction.cmake"
+                "-DCMAKE_PROJECT_INCLUDE=${jpeg_turbo_prefix}/FloatContraction.cmake"
                 "-DCMAKE_C_COMPILER_LAUNCHER=${jpeg_turbo_c_launcher}"
                 "-DCMAKE_CXX_COMPILER_LAUNCHER=${jpeg_turbo_cxx_launcher}"
                 ${jpeg_turbo_platform_args}
