@@ -30,12 +30,17 @@ _PATH_SPLIT = re.compile(r"[\\/]")
 _YAML_SEQUENCE = re.compile(r"-\s+")
 _YAML_KEY = re.compile(r"(['\"]?)([A-Za-z_][\w.-]*)\1\s*:(?:\s+(.*)|$)")
 _YAML_INDENT = re.compile(r"[1-9]")
+_YAML_SCALAR = re.compile(r'''(?:"((?:\\.|[^"\\])*)"|'((?:''|[^'])*)')(?:\s+#.*)?\s*''')
+_YAML_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
+_YAML_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+                 "e": "\x1b", " ": " ", "\t": "\t", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0",
+                 "L": "\u2028", "P": "\u2029"}
 _HASH_COMMENT = re.compile(r"\s#")
-_SHELL_WORD = r'''(?:\\.|"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()<>"'\\])+'''
+_SHELL_WORD = r'''(?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^\s;&|()<>"'\\])+'''
 _SHELL_BOUNDARY = re.compile(
-    r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|'''
+    r'''\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|'''
     rf"(?P<redirection>(?:(?:(?<![\w./-])\d+)?(?:>>?|<)[&|]?|&>>?)\s*{_SHELL_WORD})"
-    r"|(?P<separator>[;&|()]+)|(?P<comment>(?<!\S)#)")
+    r"|(?P<separator>[;&|()\n]+)|(?P<comment>(?<!\S)#[^\n]*)")
 _TEST_SCRIPT_NAME = re.compile(r"^test_\w+\.py$")
 
 KNOWN_UNRUN = set()
@@ -585,13 +590,17 @@ def workflow_run_lines(content):
                     explicit = _YAML_INDENT.search(value.split()[0])
                     content_indent = key_indent + int(explicit[0]) if explicit else None
             elif value:
-                if value.startswith(("'", '"')):
+                scalar = _YAML_SCALAR.fullmatch(value)
+                if scalar is not None and scalar[1] is not None:
                     try:
-                        scalar = shlex.split(value, comments=True)
-                    except ValueError:
-                        scalar = []
-                    if len(scalar) == 1:
-                        value = scalar[0]
+                        value = _YAML_ESCAPE.sub(lambda match: _YAML_ESCAPES[match[1]] if len(match[1]) == 1
+                                                 else chr(int(match[1][1:], 16)), scalar[1])
+                    except (ValueError, KeyError):
+                        continue
+                elif scalar is not None:
+                    value = scalar[2].replace("''", "'")
+                elif value.startswith(("'", '"')):
+                    continue
                 run_lines.append((run_scope, value))
         parents.append((key_indent, key))
     if folded is not None:
@@ -639,23 +648,30 @@ def workflow_commands(line):
             continue
         yield " ".join(parts)
         parts.clear()
-        if match.lastgroup == "comment":
+        if match.lastgroup == "comment" and match.end() == len(line):
             return
     yield " ".join([*parts, line[start:]])
 
 
 def workflow_script_invocations(line):
     for command in workflow_commands(line):
+        command = re.sub(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""",
+                         lambda match: match[0] if match[0].startswith("'") else re.sub(
+                             r"\\[\s\S]", lambda escape: "" if escape[0] == "\\\n" else escape[0], match[0]), command)
         if "python" not in command:
             continue
         try:
-            arguments = iter(shlex.split(command))
+            lexer = shlex.shlex(command, posix=True)
+            lexer.whitespace = " \t\n"
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            arguments = iter(list(lexer))
         except ValueError:
             continue
         executable = next(arguments, "")
         while executable:
             wrapper = _PATH_SPLIT.split(executable)[-1]
-            if _ENV_ASSIGN.match(executable) or executable in {"exec", "if", "then", "else", "do", "!"}:
+            if _ENV_ASSIGN.match(executable) or executable in {"exec", "if", "then", "else", "do", "!", "{", "while", "until", "elif"}:
                 executable = next(arguments, "")
             elif wrapper in {"env", "time", "timeout"}:
                 option = next(arguments, "")
@@ -702,9 +718,9 @@ def workflow_script_invocations(line):
                     if not positional and token == "--":
                         positional = True
                         continue
-                    if not positional and runner == "unittest" and token.startswith("-k"):
-                        value = token[2:] or next(arguments, "")
-                        if not value:
+                    if not positional and token.startswith("-k"):
+                        value = next(arguments, None) if token == "-k" else token[2:].removeprefix("=")
+                        if value is None:
                             break
                         filters.extend(["-k", value])
                         continue
@@ -721,7 +737,7 @@ def workflow_script_invocations(line):
                     paths.append([path.removeprefix("./"), *([".".join(selectors)] if selectors else [])])
                 else:
                     for path in paths:
-                        yield [*path, *filters]
+                        yield ["-m", runner, *path, *filters]
                 break
             if re.fullmatch(r"-[bBdEiIOPqRsSuvx]+|-[WX].+|--", argument):
                 continue
@@ -826,7 +842,7 @@ def run_scripts(root, files, invocations=None):
         elif name.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
             for line in workflow_run_lines(source_path(root_path, name).read_text(encoding="utf-8", errors="replace")):
                 for invocation in workflow_script_invocations(line):
-                    run.add(invocation[0])
+                    run.add(next(argument for argument in invocation if SCRIPT.fullmatch(argument)))
                     if invocations is not None:
                         invocations.append(invocation)
     return {name for name in run if SCRIPT.fullmatch(name)}
@@ -926,8 +942,9 @@ def _unselected_classes_from(root, files, invocations):
     for arguments in invocations:
         for index, argument in enumerate(arguments):
             if SCRIPT.fullmatch(argument):
-                selections[argument].append(
-                    list(itertools.takewhile(lambda token: token not in {"&&", "||", ";", "|"}, arguments[index + 1:])))
+                runner = next((module for flag, module in zip(arguments[:index], arguments[1:index]) if flag == "-m"), None)
+                selections[argument].append((runner,
+                    list(itertools.takewhile(lambda token: token not in {"&&", "||", ";", "|"}, arguments[index + 1:]))))
     by_base = defaultdict(list)
     for path, found in selections.items():
         by_base[path.rpartition("/")[2]].append((path, found))
@@ -940,12 +957,13 @@ def _unselected_classes_from(root, files, invocations):
         candidates = by_base.get(base)
         if not candidates:
             continue
-        runs = [(path, names) for path, found in candidates if name == path or name.endswith("/" + path) for names in found]
+        runs = [(path, runner, names) for path, found in candidates if name == path or name.endswith("/" + path)
+                for runner, names in found]
         if not runs:
             continue
         classes = unittest_classes(source_path(root_path, name))
         selected = set()
-        for path, names in runs:
+        for path, runner, names in runs:
             arguments = iter(names)
             selectors = []
             filters = []
@@ -957,8 +975,13 @@ def _unselected_classes_from(root, files, invocations):
                     selectors.append(argument)
             scoped = any(argument.partition(".")[0] in classes for argument in selectors)
             if filters:
-                module = path.removesuffix(".py").replace("/", ".")
+                if runner == "pytest":
+                    continue
+                module = path.removesuffix(".py").replace("/", ".") if runner == "unittest" else "__main__"
                 for cls, methods in classes.items():
+                    if (not scoped or cls in selectors) and any(
+                            pattern.endswith("*") and fnmatch.fnmatchcase(f"{module}.{cls}.", pattern) for pattern in filters):
+                        selected.add(cls)
                     for method in methods or ():
                         selector = f"{cls}.{method}"
                         if (not scoped or cls in selectors or selector in selectors) and any(
