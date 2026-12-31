@@ -1357,6 +1357,7 @@ private:
     std::uint64_t submissions = 0;
     std::size_t inFlightKeptBytes = 0;
     std::uint64_t writeNoteCount = 0;
+    std::size_t readsExpected = 0;
     std::shared_ptr<Buffer> drawUpload;
     std::shared_ptr<Buffer> captureItems;
     std::size_t captureItemBytes = 0;

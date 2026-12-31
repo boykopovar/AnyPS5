@@ -220,6 +220,37 @@ void CheckDriverStoredOver() {
     if (!Watched(outside, unwatched.size())) Require(DriverStoredOver(outside, unwatched.size(), TrackerGeneration()), "a range outside the write watch reads as not stored over by the driver");
 }
 
+void CheckDriverStoreOverBlocks() {
+    constexpr std::size_t Blocks = 200;
+    void* memory = AllocateWatched(Blocks * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, Blocks * Block);
+    const auto synced = CollectWrites(base, Blocks * Block);
+    Require(synced != 0, "the driver-store blocks fixture is not collected");
+    const std::pair<std::uint64_t, std::uint64_t> inside{base + 70 * Block, base + 71 * Block};
+    const std::pair<std::uint64_t, std::uint64_t> beside{base + 190 * Block, base + 191 * Block};
+    const auto watching = SubscribeWrites(std::span(&inside, 1));
+    const auto idle = SubscribeWrites(std::span(&beside, 1));
+    const auto before = SubscriptionGeneration(*watching);
+    const auto idleBefore = SubscriptionGeneration(*idle);
+    const auto first = base + 2 * Block + 0x100;
+    const auto last = base + 150 * Block + 0x80;
+    const auto stamped = MarkWritten(first, last - first);
+    Require(stamped > synced, "a driver store over many blocks has no new generation");
+    for (std::size_t block = 0; block < Blocks; ++block) {
+        const auto from = base + block * Block;
+        const bool touched = block >= 2 && block <= 150;
+        Require(WrittenSince(from, Block, synced) == touched, "a driver store over many blocks stamps the wrong blocks");
+        Require(!WrittenSince(from, Block, stamped), "a driver store over many blocks stamps past its own generation");
+        const bool whole = block > 2 && block < 150;
+        if (whole) Require(DriverStoredOver(from, Block, synced), "a block inside a driver store is not stored over by the driver");
+    }
+    Require(!DriverStoredOver(first - 0x80, 0x80, synced) && DriverStoredOver(first, 0x80, synced), "the first block of a driver store has the wrong start");
+    Require(DriverStoredOver(last - 0x80, 0x80, synced) && !DriverStoredOver(last, 0x80, synced), "the last block of a driver store has the wrong end");
+    Require(SubscriptionGeneration(*watching) == before + 1, "a driver store over a subscribed block does not count once for it");
+    Require(SubscriptionGeneration(*idle) == idleBefore, "a driver store counts for a block beside it");
+}
+
 void CheckStoredOverUsesPageEvidence() {
     constexpr std::size_t Page = 4096;
     auto* memory = static_cast<std::uint8_t*>(AllocateWatched(2 * Block));
@@ -4057,6 +4088,7 @@ int main(int argc, char** argv) {
         CheckSharedBlock();
         CheckStoredOverUsesPageEvidence();
         CheckDriverStoredOver();
+        CheckDriverStoreOverBlocks();
 #ifdef _WIN32
         CheckStoredOverSeesWriteBesideDriverStore();
 #endif

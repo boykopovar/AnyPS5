@@ -11256,6 +11256,7 @@ AddressStoreTally& AddressStoreTallies() {
 
 void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     if (!uploaded || committed) return;
+    if (writes.empty() && std::none_of(regions.begin(), regions.end(), [](const Region& region) { return region.gpuCopy && !region.copiedBack; })) return;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     // The written ranges, merged: a V# bound twice would otherwise copy the same bytes twice.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;

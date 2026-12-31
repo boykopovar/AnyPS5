@@ -10724,7 +10724,10 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     } else if (drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease()) {
         recorder.NotePendingReads(readsLeftInPlace(*drawBindings), kind);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* readsSlot = nullptr;
+        auto& reads = ShaderRecompiler::ThreadOwned(readsSlot);
+        guestMemory.InPlaceReads(reads);
+        recorder.NotePendingReads(reads, kind);
     }
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;

@@ -2365,6 +2365,19 @@ struct WriteTracker {
         else leaf.driverBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
     }
+
+    void stampDriverRange(std::uint64_t first, std::uint64_t last, std::uint64_t stampGeneration) {
+        for (auto block = first; block <= last;) {
+            auto& leaf = leafFor(block);
+            const auto from = block % LeafBlocks;
+            const auto to = static_cast<std::size_t>(std::min<std::uint64_t>(LeafBlocks - 1, from + (last - block)));
+            std::fill(leaf.blocks.begin() + from, leaf.blocks.begin() + to + 1, stampGeneration);
+            std::fill(leaf.driverBlocks.begin() + from, leaf.driverBlocks.begin() + to + 1, stampGeneration);
+            for (auto group = from / CoarseBlocks; group <= to / CoarseBlocks; ++group) leaf.coarseBlocks[group] = std::max(leaf.coarseBlocks[group], stampGeneration);
+            block += to - from + 1;
+        }
+        bumpSubscriptions(blockBegin(first), (last - first + 1) * WriteBlockBytes, WriteBumpSource::Driver);
+    }
 };
 
 WriteTracker& Tracker() {
@@ -4298,11 +4311,9 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
     noteWriter(WriterSource::Gpu, address, bytes);
     const auto first = tracker.blockOf(address);
     const auto last = tracker.blockOf(address + bytes - 1);
-    for (auto block = first; block <= last; ++block) {
-        tracker.stamp(block, tracker.generation, StampKind::Driver);
-        tracker.noteDriverStore(block, address, address + bytes, tracker.generation, complete);
-    }
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
+    tracker.stampDriverRange(first, last, generation);
+    for (auto block = first; block <= last; ++block) tracker.noteDriverStore(block, address, address + bytes, generation, complete);
     if (order != nullptr) *order = generation;
     return generation;
 }

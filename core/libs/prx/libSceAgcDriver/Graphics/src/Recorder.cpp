@@ -5925,9 +5925,11 @@ void Recorder::NoteGpuCopyAliases(std::uint64_t serial) {
 void Recorder::NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind) {
     if (ranges.empty() || !ReadTrackingEnabled()) return;
     ensureOpen();
+    auto& noted = open->reads;
+    if (const auto needed = noted.size() + ranges.size(); needed > noted.capacity()) noted.reserve(std::max({needed, 2 * noted.capacity(), readsExpected}));
     for (const auto& [begin, end] : ranges) {
         CaptureTrace::Log("buffer-read batch=%llu address=%llx bytes=%llu kind=%d", static_cast<unsigned long long>(submissions + 1), static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), static_cast<int>(kind));
-        if (end > begin) open->reads.push_back({begin, end, kind});
+        if (end > begin) noted.push_back({begin, end, kind});
     }
     readsNoted.Add(ranges.size());
 }
@@ -6456,6 +6458,7 @@ void Recorder::Submit() {
         // it) fails UnchangedSince at the presenter's check (VulkanDevice RetirePresents).
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
+    readsExpected = open->reads.size();
     auto batch = std::move(open);
     setWriteOnlyHazards(false);
     struct DiscardUnsubmitted {
