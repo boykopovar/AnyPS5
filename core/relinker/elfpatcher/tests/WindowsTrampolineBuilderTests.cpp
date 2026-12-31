@@ -80,7 +80,7 @@ void run() {
     const WindowsLoadImage image(Source, elfHeaders());
     const auto endRva = image.GetEndRva();
 
-    auto sections = image.BuildSections();
+    auto sections = WindowsLoadImage(image).TakeSections();
     auto nextRva = endRva;
     WindowsTrampolineBuilder().Build({site(0x1002), site(0x1010)}, image, sections, nextRva);
     require(sections.size() == 3 && sections.back().Name == ".amdstub" && sections.back().Rva == endRva, "Stub section was not appended");
@@ -88,7 +88,7 @@ void run() {
     require(sections[0].Data[2] == 0xE9 && sections[0].Data[7] == 0x90 && sections[0].Data[0x10] == 0xE9 && sections[0].Data[0x15] == 0x90, "Sites were not replaced by jumps");
     require(sections.back().Data.size() < Codegen::SharedStubData().size(), "Shared stub data was placed for stubs that do not use it");
 
-    auto sharedSections = image.BuildSections();
+    auto sharedSections = WindowsLoadImage(image).TakeSections();
     auto sharedRva = endRva;
     auto shared = site(0x1002);
     shared.Body = {0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0xE9, 0x00, 0x00, 0x00, 0x00};
@@ -104,7 +104,7 @@ void run() {
     std::memcpy(&displacement, stubs.data() + stubOffset + 3, sizeof(displacement));
     require(static_cast<std::int64_t>(stubOffset) + 7 + displacement == static_cast<std::int64_t>(constant), "Shared stub relocation does not point at its constant");
 
-    const auto fresh = image.BuildSections();
+    const auto fresh = WindowsLoadImage(image).TakeSections();
     requireRejected(image, {site(0x1002), site(0x1004)}, fresh, endRva, "Overlapping AMD-only trampoline sites");
     requireRejected(image, {site(0x1004), site(0x1002)}, fresh, endRva, "Overlapping AMD-only trampoline sites");
     requireRejected(image, {site(0x1002), site(0x1002)}, fresh, endRva, "Overlapping AMD-only trampoline sites");
@@ -119,7 +119,7 @@ void run() {
     requireRejected(image, {site(0x1002)}, fresh, endRva - SectionAlignment, "Windows trampoline section overlaps preceding section");
     requireRejected(image, {site(0x1002)}, sections, nextRva, "Duplicate Windows trampoline section");
 
-    auto untouched = image.BuildSections();
+    auto untouched = WindowsLoadImage(image).TakeSections();
     auto untouchedRva = endRva;
     WindowsTrampolineBuilder().Build({}, image, untouched, untouchedRva);
     require(untouched.size() == fresh.size() && untouchedRva == endRva, "Empty site list changed the image");
