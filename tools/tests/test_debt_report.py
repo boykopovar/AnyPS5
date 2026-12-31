@@ -234,6 +234,42 @@ class LabelTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(debt_report.closer(text), expected)
 
+    def test_labels_distinguish_completed_reference_checks_from_required_checks(self):
+        cases = {
+            "the host implementation reproduces the existing results that have been verified on a PS5.": "code",
+            "the host implementation reproduces the existing results that have already been verified on a PS5.": "code",
+            "the host matches results that have been verified on a PS5.": "code",
+            "the host matches results that have already been verified on a PS5.": "code",
+            "the host matches a value that has been checked against the console.": "code",
+            "the host reproduces saved outputs which have been confirmed with a retail PS5.": "code",
+            "the host matches results that were verified on a PS5.": "code",
+            "the host matches results that have been verified on a PS5 and the host tests pass.": "code",
+            "the existing results have been verified on a PS5.": "console",
+            "new results that have been verified on a PS5.": "console",
+            "the result has been checked against the console.": "console",
+            "the host matches results that have not been verified on a PS5.": "console",
+            "the host matches results that have been verified on a PS5 and the new output is checked on a console.": "console",
+            "the host matches results that have been verified on a PS5 and tested on a console.": "console",
+            "the host matches results that have been verified on a PS5 but timing is unverified on a console.": "console",
+        }
+        cases.update({
+            f"{subject} {verb} results that have {already}been verified on a PS5.": expected
+            for subject, expected in (
+                ("a console test", "console"),
+                ("the PS5", "console"),
+                ("a console test of the host implementation", "console"),
+                ("the host implementation", "code"),
+                ("the host path", "code"),
+                ("a host test", "code"),
+            )
+            for verb in ("matches", "reproduces")
+            for already in (("", "already ") if expected == "code" else ("",))
+        })
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(debt_report.closer(f"Closes when: {text}"), expected)
+                self.assertEqual(debt_report._entry_labels(f"Closes when: {text}", Path("."), set()), ([expected], None))
+
     def test_closer_reads_past_periods_inside_a_sentence(self):
         cases = {
             "measured with the [hardware oracle](../HW_ORACLE.md) on RDNA2, not on the console's gfx1013": "console",
