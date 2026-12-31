@@ -371,6 +371,7 @@ public:
     static void InstallUnwatchHook();
     static void SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     static bool UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static void AgeTrafficReportForTest(std::chrono::steady_clock::duration age);
     static void SetPublishHookForTest(void (*hook)());
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
@@ -400,6 +401,7 @@ public:
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
+    bool StoresThroughImport() const;
     static bool AnyPendingInside(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -537,7 +539,7 @@ public:
     // The pending image whose surface starts at `address` and covers at least `bytes` (a mip chain
     // contains a descriptor of its first mips), if any; the caller decides whether the geometry fits
     // (Texture::CanCopyFrom, ResidentPresentable).
-    static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes);
+    static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes, bool newest = false);
     bool PendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
     bool IsPendingAlias(const StorageTexture& pending) const;
     VkDevice Device() const;

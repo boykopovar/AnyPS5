@@ -1392,7 +1392,7 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     PendingLookup lookup;
     lookup.depthCopy = depthCompare && guestBytes >= DepthCopyMinBytes() && Texture::DepthCopyFormat(ResolveTextureFormat(resource.format)) != VK_FORMAT_UNDEFINED && resource.dimension != TextureDimension::k3D;
     lookup.srgbExpand = !depthCompare && SrgbExpandsToRgba8(context, resource.format);
-    lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes);
+    lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes, true);
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
     const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
@@ -2370,6 +2370,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = viewed.baseAddress == whole.baseAddress ? wholeBytes : SurfaceGuestBytes(viewed);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(whole.baseAddress, static_cast<std::size_t>(wholeBytes));
     RequireNoMultisampleTarget(whole.baseAddress, static_cast<std::size_t>(wholeBytes), "a storage image access", DepthReadCause::Reuse);
     if (auto depth = DepthSurfaceStorage(context, words, whole, mip)) return depth;
     if (viewedBytes >= (1ull << 30u)) {
@@ -3144,6 +3145,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     const auto viewed = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = SurfaceGuestBytes(viewed);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(viewed.baseAddress, static_cast<std::size_t>(viewedBytes));
     RequireNoMultisampleTarget(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), "a storage image access", DepthReadCause::Reuse);
     if (DepthSurfaceStorage(context, {}, viewed, 0) != nullptr) return nullptr;
     if (DepthPlanesStale()) static_cast<void>(FlushDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), DepthPlaneScope::Overlapped, PublishScope::None));
@@ -5594,7 +5596,7 @@ bool ShaderResources::fastRevalidateEach() {
         // A view made under fast-clear keys stays one only while its image still has results pending
         // over the surface (the lookup prefers them to the clear); once they are flushed the clear
         // the image cannot see wins and the lookup makes a snapshot (cachedTexture's hit rule).
-        if (surface.source != nullptr && surface.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, surface.bytes).get() != surface.source) return false;
+        if (surface.source != nullptr && surface.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, surface.bytes, true).get() != surface.source) return false;
     }
     for (std::size_t i = 0; i < storageTextures.size(); ++i) {
         if (storageTextures[i] != nullptr && (i >= storageKeys.size() || (storageKeys[i].address != 0 && storageKeys[i].address != storageTextures[i]->Descriptor().dccAddress))) return false;
@@ -8148,7 +8150,12 @@ void ShaderResources::addImageBinding(const ShaderRecompiler::DescriptorBinding&
             std::array<std::uint32_t, 4> normalizedWords{};
             if (element < binding.samplerCoordinatesIgnored.size() && binding.samplerCoordinatesIgnored[element]) {
                 std::copy(guestWords.begin(), guestWords.end(), normalizedWords.begin());
-                normalizedWords[0] &= ~(1u << 15u);
+                normalizedWords[0] &= ~((7u << 9u) | (1u << 15u) | (3u << 29u));
+                normalizedWords[2] &= ~(0x3fffu | (3u << 26u));
+                for (const std::uint32_t shift : {0u, 3u, 6u}) {
+                    const auto clamp = (normalizedWords[0] >> shift) & 7u;
+                    if (!context.samplerMirrorClampToEdge && clamp >= 3u && (clamp & 1u) != 0u) normalizedWords[0] = (normalizedWords[0] & ~(7u << shift)) | (2u << shift);
+                }
                 guestWords = normalizedWords;
             }
             if (element < binding.samplerAnisotropyScaled.size() && binding.samplerAnisotropyScaled[element]) {
@@ -8311,7 +8318,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
         if (record.resource.dccAddress != 0 && IsDccClear(record.source->FilledKeys())) return nullptr;
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
-        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
+        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes, true) != record.source) return nullptr;
     } else if ((keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
         return nullptr;
     }

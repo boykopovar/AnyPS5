@@ -16,14 +16,14 @@ const scopedSources = sources => controllerScopes.flatMap(scope => sources.map(s
 const controllerButtonSources = scopedSources(sdlControllerButtons);
 const controllerAxisSources = scopedSources(sdlControllerAxes);
 const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
-const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
-const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
-const axisRemapValue = axis => axisRemaps.find(remap => remap.axis === axis)?.destination ?? '';
-const mappingSnapshot = () => JSON.stringify([
-    actions.flatMap(action => entries.filter(entry => entry.action === action)),
-    settingDefinitions.map(({name}) => settingValue(name)),
-    controllerButtonSources.map(controllerRemapValue),
-    controllerAxisSources.map(axisRemapValue)
+const settingValue = (name, values = settings) => values.find(setting => setting.name === name)?.value ?? '';
+const controllerRemapValue = (button, remaps = controllerRemaps) => remaps.find(remap => remap.button === button)?.destination ?? '';
+const axisRemapValue = (axis, remaps = axisRemaps) => remaps.find(remap => remap.axis === axis)?.destination ?? '';
+const mappingSnapshot = (source = {entries, settings, controllerRemaps, axisRemaps}) => JSON.stringify([
+    actions.flatMap(action => source.entries.filter(entry => entry.action === action)),
+    settingDefinitions.map(({name}) => settingValue(name, source.settings)),
+    controllerButtonSources.map(button => controllerRemapValue(button, source.controllerRemaps)),
+    controllerAxisSources.map(axis => axisRemapValue(axis, source.axisRemaps))
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -44,6 +44,7 @@ let locale = initialLocale();
 let languageControl;
 const bindingControls = new WeakMap();
 const settingControls = new Map();
+const unfinishedSearches = new Map();
 let activeView = ['controls', 'configuration', 'help'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'controls';
 let currentStatus;
 let saveRequest = 0;
@@ -119,7 +120,7 @@ function renderImportReport() {
         report.append(list);
     }
     if (importReport.errors.length) report.append(element('p', t('preserved'), 'error'));
-    report.hidden = false;
+    report.hidden = activeView === 'help';
 }
 
 function applyLocale() {
@@ -152,9 +153,10 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty(includeTitleId = true) {
-    return mappingSnapshot() !== savedConfiguration.mapping ||
-        (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
+function isDirty(replacement = {}) {
+    const {mapping, titleId} = snapshot();
+    return (mapping !== savedConfiguration.mapping && mapping !== replacement.mapping) ||
+        (titleId !== savedConfiguration.titleId && titleId !== replacement.titleId);
 }
 
 function readDraft() {
@@ -186,18 +188,32 @@ function storeDraft() {
     const {mapping, titleId} = snapshot();
     const mappingDirty = mapping !== savedConfiguration.mapping;
     const titleDirty = titleId !== savedConfiguration.titleId;
-    try {
-        if (mappingDirty || titleDirty) {
-            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty});
-            if (raw !== storedDraft && raw.length <= maximumDraftLength) {
-                sessionStorage.setItem(recoveryKey, raw);
-                storedDraft = raw;
-            }
-        } else if (storedDraft !== undefined) {
+    if (!mappingDirty && !titleDirty) {
+        if (storedDraft === undefined) return;
+        try {
             sessionStorage.removeItem(recoveryKey);
             storedDraft = undefined;
+        } catch {}
+        return;
+    }
+    const draft = {version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty};
+    const withSavedValues = {
+        ...draft,
+        savedMapping: mappingDirty ? savedConfiguration.mapping : undefined,
+        savedTitleId: titleDirty ? savedConfiguration.titleId : undefined
+    };
+    for (const candidate of [withSavedValues, draft]) {
+        const raw = JSON.stringify(candidate);
+        if (raw === storedDraft) return;
+        if (raw.length > maximumDraftLength) continue;
+        try {
+            sessionStorage.setItem(recoveryKey, raw);
+            storedDraft = raw;
+            return;
+        } catch (error) {
+            if (error.name !== 'QuotaExceededError') return;
         }
-    } catch {}
+    }
 }
 
 function resolveDraft(restore) {
@@ -212,8 +228,8 @@ function resolveDraft(restore) {
         axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
         byId('profile-title-id').value = draft.titleId;
         savedConfiguration = {
-            mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
-            titleId: draft.titleDirty ? undefined : draft.titleId
+            mapping: draft.mappingDirty ? draft.savedMapping : mappingSnapshot(),
+            titleId: draft.titleDirty ? draft.savedTitleId : draft.titleId
         };
         renderControllerRemaps();
         renderInputSettings();
@@ -492,6 +508,7 @@ function renderInputSettings() {
 
 function render(focusEntry) {
     const container = byId('mappings');
+    if (container.querySelector('[aria-expanded="true"]')) byId('picker-dialog').close();
     container.replaceChildren();
     for (const group of groups) {
         const section = element('section', undefined, 'group');
@@ -536,9 +553,10 @@ function filterActions() {
     const focused = document.activeElement;
     const focusedAction = focused?.closest('.action');
     const inputActions = actionsForInput(search, entries);
-    if (focused?.closest('.binding')?.querySelector('[aria-invalid="true"]') || focused?.closest('.chord-picker')?.open) {
-        inputActions.add(focusedAction.dataset.action);
+    if (search && focused?.closest('.binding')?.querySelector('[aria-invalid="true"]')) {
+        unfinishedSearches.set(focusedAction.dataset.action, search);
     }
+    if (focused?.closest('.chord-picker')?.open) inputActions.add(focusedAction.dataset.action);
     if (activeView === 'controls') byId('group-title').textContent = search ? t('search') : groupLabel(selectedGroup);
     for (const category of byId('categories').children) {
         category.setAttribute('aria-pressed', String(!search && category.dataset.group === selectedGroup));
@@ -547,8 +565,11 @@ function filterActions() {
     for (const section of document.querySelectorAll('.group')) {
         let matches = 0;
         for (const action of section.querySelectorAll('.action')) {
-            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${action.dataset.action}`.toLowerCase();
-            action.hidden = search ? !label.includes(search) && !inputActions.has(action.dataset.action) : section.dataset.group !== selectedGroup;
+            const name = action.dataset.action;
+            if (unfinishedSearches.get(name) === search && action.querySelector('[aria-invalid="true"]')) inputActions.add(name);
+            else unfinishedSearches.delete(name);
+            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${name}`.toLowerCase();
+            action.hidden = search ? !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
             if (!action.hidden) matches++;
         }
         section.hidden = matches === 0;
@@ -683,8 +704,8 @@ byId('file').addEventListener('change', async event => {
             return;
         }
         const titleId = inputTitleId(file.name);
-        const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
-        if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
+        const replacement = {mapping: mappingSnapshot(result), titleId: titleId ?? byId('profile-title-id').value};
+        if (!await confirmReplacement(isDirty(replacement)) || request !== replacementRequest) return;
         if (captureTarget) cancelCapture();
         importReport = result;
         saveRequest++;
@@ -694,7 +715,7 @@ byId('file').addEventListener('change', async event => {
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
         axisRemaps = result.axisRemaps;
-        savedConfiguration.mapping = mappingSnapshot();
+        savedConfiguration.mapping = replacement.mapping;
         if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
         renderInputSettings();

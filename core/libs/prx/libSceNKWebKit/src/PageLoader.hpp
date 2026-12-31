@@ -306,6 +306,7 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
+    void didDisplayInsecureContent();
     void endPresentation();
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(bool cancelled);

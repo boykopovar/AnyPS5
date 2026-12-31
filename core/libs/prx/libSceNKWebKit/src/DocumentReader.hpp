@@ -24,6 +24,7 @@ struct LoadedDocument {
     DecodedDocument decoded;
     Dom::Ref<Dom::Document> document;
     std::optional<std::u16string> title;
+    Dom::InsecureContent insecureContent{};
 };
 
 LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller);

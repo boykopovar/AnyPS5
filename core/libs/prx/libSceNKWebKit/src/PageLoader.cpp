@@ -913,7 +913,8 @@ DocumentSettings PageLoader::documentSettings() const {
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
-            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))}};
+            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))},
+        PoolOf(page).secureSchemes};
 }
 
 void PageLoader::startSettings() {
@@ -1457,6 +1458,12 @@ void PageLoader::didFinishLoad(const Load& load) {
     if (!tellsClientInTransaction) tellClient();
 }
 
+void PageLoader::didDisplayInsecureContent() {
+    const PageLoadState::Transaction transaction(pageLoadState);
+    pageLoadState.DidDisplayInsecureContent();
+    pageLoadState.CommitChanges();
+}
+
 void PageLoader::logDiagnosticMessage(std::u16string_view message, std::u16string_view description) {
     const auto client = diagnosticLoggingClient;
     if (!client.logDiagnosticMessage) return;
@@ -1637,10 +1644,16 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     if (!load->reloadsCurrentItem && !load->targetItem) webPageSetPageScaleFactor(1.0);
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
+    const auto tellWhatParsingFinds = [&] {
+        const auto insecureContent = load->content.insecureContent;
+        if (insecureContent == Dom::InsecureContent::ShownBeforeTitle) post(&PageLoader::didDisplayInsecureContent);
+        if (load->content.title && tellsTitleWhileParsing) webPageUpdateTitle(load);
+        if (insecureContent == Dom::InsecureContent::ShownAfterTitle) post(&PageLoader::didDisplayInsecureContent);
+    };
     const bool isReadAtEnd = load->content.decoded.isReadAtEnd;
-    if (load->content.title && tellsTitleWhileParsing && !isReadAtEnd) webPageUpdateTitle(load);
+    if (!isReadAtEnd) tellWhatParsingFinds();
     if (load->usesNetwork && !load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
-    if (load->content.title && tellsTitleWhileParsing && isReadAtEnd) webPageUpdateTitle(load);
+    if (isReadAtEnd) tellWhatParsingFinds();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
     if (load->targetItem) post([scale = webPageScaleFactor](PageLoader& loader) { loader.page.pageScaleFactor = scale; });

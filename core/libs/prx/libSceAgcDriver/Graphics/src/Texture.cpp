@@ -4839,6 +4839,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     const auto cpuLayers = uploadedKeys == DccKeys::Uncompressed && layers != nullptr ? cpuUploadLayers(*layers) : std::vector<bool>{};
     const bool selectedCpu = !cpuLayers.empty();
     std::uint64_t uploadedBytes = guestBytes;
+    for (const auto& [begin, end] : unitRuns(selectedCpu ? *layers : std::vector<bool>(trackedLayers, true))) GuestMemory::FlushGpuWrites(descriptor.baseAddress + begin, static_cast<std::size_t>(end - begin));
+    now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (selectedCpu) {
         captureGuestBytes(layers);
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
@@ -5134,6 +5136,10 @@ StorageTexture::PaddingSeeds StorageTexture::paddingSeeds(std::span<const Import
         merged.importReads.insert(merged.importReads.end(), seeds.importReads.begin(), seeds.importReads.end());
     }
     return merged;
+}
+
+bool StorageTexture::StoresThroughImport() const {
+    return HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr || (descriptor.tileMode != TextureTileMode::kLinear && !importSegments().empty());
 }
 
 std::vector<StorageTexture::ImportSegment> StorageTexture::importSegments() const {
@@ -6229,7 +6235,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     const auto recorded = NextRecordOrder();
     if (first < layerRecorded.size()) {
         const auto units = std::min<std::size_t>(count, layerRecorded.size() - first);
-        std::fill_n(layerRecorded.begin() + first, units, recorded);
+        for (std::size_t unit = 0; unit < units; ++unit) std::atomic_ref(layerRecorded[first + unit]).store(recorded, std::memory_order_relaxed);
         std::fill_n(layerStored.begin() + first, units, false);
     }
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
@@ -6298,6 +6304,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
         for (std::uint32_t layer = first; layer < first + count; ++layer) layerBeneath[layer] = layerBeneath[layer] && layerPending[layer];
         layerPending.SetRange(first, count, true);
     }
+    if (count != 0) GuestMemory::NoteGpuWrite(layerBegin(first), static_cast<std::size_t>(layerBegin(first + count - 1) + layerBytes(first + count - 1) - layerBegin(first)));
     const auto pendingSince = GuestMemory::TrackerGeneration();
     StampUnkeptUnits(keptAtUnwatch, {descriptor.baseAddress, trackedLayerBytes, guestBytes}, layerGeneration, layerPendingSince, first, count, pendingSince);
     if (layerResultsSince.size() != trackedLayers) layerResultsSince.assign(trackedLayers, 0);
@@ -7006,9 +7013,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
         const auto last = end > top - block ? end : (end + block - 1) / block * block;
         return active.PendingLeaseSerial(first, static_cast<std::size_t>(last - first)) == 0;
     };
-    const auto hasBacking = [](const std::shared_ptr<StorageTexture>& texture) {
-        return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr || (texture->descriptor.tileMode != TextureTileMode::kLinear && !texture->importSegments().empty());
-    };
+    const auto hasBacking = [](const std::shared_ptr<StorageTexture>& texture) { return texture->StoresThroughImport(); };
     const bool orderedSkip = GpuOrderedFlush() && orderedRecorder != nullptr && !Recorder::InCompletion() && !flush.empty() && std::all_of(flush.begin(), flush.end(), [orderedRecorder, &hasBacking](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device() && hasBacking(texture); }) && publishesNothing(*orderedRecorder);
     if (trace) {
         const char* why = orderedSkip ? "skipped" : !GpuOrderedFlush() ? "ordered flush off" : orderedRecorder == nullptr ? "no recorder" : Recorder::InCompletion() ? "in completion" : flush.empty() ? "nothing to flush" : !std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); }) ? "other device" : !std::all_of(flush.begin(), flush.end(), hasBacking) ? "no host import" : scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty() ? "live shadowed ranges" : "pending lease writer";
@@ -7171,6 +7176,12 @@ bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, c
 
 bool StorageTexture::hashedAtUnwatch(std::uint64_t address, std::size_t bytes) const {
     return (guestBytes > GenerationBaselineBytes || anyBaselineDue.load(std::memory_order_relaxed)) && overlapsLive(address, bytes);
+}
+
+void StorageTexture::AgeTrafficReportForTest(std::chrono::steady_clock::duration age) {
+    auto& traffic = Traffic();
+    std::lock_guard lock(traffic.mutex);
+    traffic.lastReport -= age;
 }
 
 void StorageTexture::SetPublishHookForTest(void (*hook)()) {
@@ -7958,18 +7969,31 @@ std::uint64_t StorageTexture::EightBitWrites() {
     return eightBitWrites().load(std::memory_order_acquire);
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes) {
+std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes, bool newest) {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
+    StorageTexture* exact = nullptr;
     StorageTexture* containing = nullptr;
+    const auto recorded = [](StorageTexture& texture) {
+        std::uint64_t latest = 0;
+        for (std::uint32_t unit = 0; unit < texture.layerRecorded.size(); ++unit) {
+            if (texture.layerPending[unit]) latest = std::max(latest, std::atomic_ref(texture.layerRecorded[unit]).load(std::memory_order_relaxed));
+        }
+        return latest;
+    };
     for (auto* texture : pending.textures) {
         if (texture->descriptor.baseAddress != address || texture->guestBytes < bytes) continue;
         if (!texture->pendingOverlapsRange(address, static_cast<std::size_t>(bytes))) continue;
-        if (texture->guestBytes == bytes) return texture->weak_from_this().lock();
+        if (texture->guestBytes == bytes) {
+            if (!newest) return texture->weak_from_this().lock();
+            if (exact == nullptr || recorded(*exact) <= recorded(*texture)) exact = texture;
+            continue;
+        }
         // Containment, not equality: a descriptor of a chain's first mips (its own guestBytes are
         // shorter) is served by the chain's image; CanCopyFrom then checks the geometry.
         if (containing == nullptr) containing = texture;
     }
+    if (exact != nullptr) return exact->weak_from_this().lock();
     return containing != nullptr ? containing->weak_from_this().lock() : nullptr;
 }
 
@@ -11014,7 +11038,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         }
     }
     const std::array wholeSurface{std::pair{descriptor.baseAddress, descriptor.baseAddress + guestBytes}};
-    const bool registered = std::all_of(stores.begin(), stores.end(), [](const auto& range) { return RegisteredReadableCovers(range.first, static_cast<std::size_t>(range.second - range.first)); }) || RegisteredAroundUnreadable(stores) || (leftPending && RegisteredAroundUnreadable(wholeSurface));
+    const bool registered = std::all_of(stores.begin(), stores.end(), [](const auto& range) { return RegisteredReadableCovers(range.first, static_cast<std::size_t>(range.second - range.first)); }) || RegisteredAroundUnreadable(stores) || ((leftPending || besideCpuWrites) && RegisteredAroundUnreadable(wholeSurface));
     if (unregisteredDrop && !overhang && !registered) {
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx+0x%llx: memory no longer registered; %zu pending ranges dropped\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), stores.size());
