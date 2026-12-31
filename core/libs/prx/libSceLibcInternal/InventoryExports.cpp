@@ -346,11 +346,6 @@ void APS5_VABI _ZNSt8ios_base4InitD2Ev_nid_postfix(void*) {
     ReleaseStandardStreamInit(narrowStreamInitCount);
 }
 
-int APS5_VABI _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("QXJCcrXoqpU", _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch);
-
 void APS5_VABI _ZNSt8messagesIcE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo) {
     (void)self;
     (void)locinfo;
