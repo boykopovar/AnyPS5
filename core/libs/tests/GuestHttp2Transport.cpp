@@ -3118,6 +3118,16 @@ void AfterFailedSend(const Client& client, int expected) {
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == expected, "another send repeats the failure");
 }
 
+void IgnoredSslOptions(int ssl) {
+    Server server(Mode::Normal);
+    Client client(ssl);
+    Require(sceHttp2SslEnableOption(client.tmpl, 0x2182u) == 0, "accept unmodelled SSL options");
+    client.Create(server.Url());
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "handshake with unmodelled SSL options");
+    Response(client, 200);
+    server.Join();
+}
+
 void Handshake(int ssl, Mode mode, int expected, std::uint32_t enable = 0) {
     std::fprintf(stderr, "HTTP2 handshake failure scenario %d\n", static_cast<int>(mode));
     Server server(mode);
@@ -4522,6 +4532,7 @@ int main(int argc, char** argv) {
     } else {
         Require(argc == 1, "test arguments");
         for (const auto mode : {Mode::Normal, Mode::Large, Mode::NoLength, Mode::Head, Mode::NotFound, Mode::Redirect, Mode::Auth, Mode::Informational, Mode::Trailers}) Success(ssl, mode);
+        IgnoredSslOptions(ssl);
         Gzip(ssl);
         GzipSplit(ssl);
         GzipLengthDeadline(ssl);
