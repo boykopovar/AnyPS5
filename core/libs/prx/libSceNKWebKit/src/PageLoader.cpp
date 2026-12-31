@@ -1963,7 +1963,9 @@ void PageLoader::webPageReceiveFile(const Load& load, const std::optional<LoadEr
     if (provisionalLoad != load) return;
     if (error) return webPageEndProvisionalLoad(*error);
     RequireShownType(*load);
-    if (!load->source.bytes.empty()) post([progress = load->progress.Receive(LoadProgress::kDocument, load->source.bytes.size())](PageLoader& loader) { loader.didChangeProgress(*progress); });
+    if (!load->source.bytes.empty()) {
+        if (const auto progress = load->progress.Receive(LoadProgress::kDocument, load->source.bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
+    }
     webPageShowDocument(load);
 }
 
