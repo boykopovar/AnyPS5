@@ -23,12 +23,6 @@ char NarrowWide(std::uint16_t character, char fallback) {
     return narrowed == -1 ? fallback : static_cast<char>(narrowed);
 }
 
-template <typename TCharacter, typename TConvert>
-const TCharacter* ConvertRange(TCharacter* first, const TCharacter* last, TConvert convert) {
-    for (; first != last; ++first) *first = convert(*first);
-    return last;
-}
-
 template <typename TSource, typename TTarget, typename TConvert>
 void ConvertRangeOut(const char* function, const TSource* first, const TSource* last, TTarget* destination, TConvert convert) {
     const auto start = reinterpret_cast<std::uintptr_t>(first);
@@ -57,7 +51,8 @@ std::uint16_t APS5_VABI _ZNKSt5ctypeIwE10do_tolowerEw_nid_postfix(const GuestLoc
 }
 
 const std::uint16_t* APS5_VABI _ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(const GuestLocale::Facet*, std::uint16_t* first, const std::uint16_t* last) {
-    return ConvertRange(first, last, LowerWide);
+    ConvertRangeOut(__func__, first, last, first, LowerWide);
+    return last;
 }
 
 std::uint16_t APS5_VABI _ZNKSt5ctypeIwE8do_widenEc_nid_postfix(const GuestLocale::Facet*, char character) {
