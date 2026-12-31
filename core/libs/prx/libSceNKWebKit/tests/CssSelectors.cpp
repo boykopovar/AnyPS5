@@ -295,12 +295,18 @@ void TestCounting() {
 void TestCopies() {
     const auto original = Parse("DIV.a > :is(#b, .c)::part(x y), [q=\"1\"]");
     const auto parts = Describe(original);
-    const auto* name = original.First()->Tag().m_localName;
+    const auto nameOfTag = [&original] {
+        const auto* selector = original.First();
+        while (selector->Match() != MatchType::Tag) selector = selector->Next();
+        return selector->Tag().m_localName;
+    };
+    const auto* name = nameOfTag();
+    Check(WtfAbi::EqualsLiteral(name, "DIV"), "the tag of a selector with a part");
     auto copy = std::make_unique<SelectorList>(original);
     Check(Describe(*copy) == parts, "a copy is the same", Describe(*copy));
     const auto moved = std::move(*copy);
     copy.reset();
-    Check(Describe(moved) == parts && Describe(original) == parts && original.First()->Tag().m_localName == name, "a copy outlives its source", Describe(moved));
+    Check(Describe(moved) == parts && Describe(original) == parts && nameOfTag() == name, "a copy outlives its source", Describe(moved));
     Check(SelectorList(SelectorList()).IsEmpty(), "an empty list");
 }
 
