@@ -113,11 +113,66 @@ void TestFailedFormIsSentAgain() {
     RequireText(TakeText(), request + request);
 }
 
-void TestFormsWithFilesStop() {
-    for (const auto kind : {SessionFormElement::Kind::File, SessionFormElement::Kind::Blob}) {
-        FormScene scene("a.html", EntryOf({}, SessionForm{SavedText(kFormType), {{.kind = kind}}}));
-        const auto* const item = WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1);
-        Require(Stopped([&] { WKPageGoToBackForwardListItem(scene.page, item); }) == "NKWebKit page load: an item whose form data has a file or a blob not implemented");
+SessionFormElement FileOf(const std::string& name, std::int64_t start = 0, std::optional<std::int64_t> length = std::nullopt) {
+    return {.kind = SessionFormElement::Kind::File, .filePath = SavedText("/page/" + name), .fileStart = start, .fileLength = length, .fileModificationTime = 1.5};
+}
+
+SessionItem PostWith(std::vector<SessionFormElement> elements) { return EntryOf({}, SessionForm{SavedText(kFormType), std::move(elements)}); }
+
+std::string PostTextWith(const std::string& body) {
+    return "POST /a.html HTTP/1.1\n" + TypeAndOrigin("null") + "User-Agent\nContent-Length: " + std::to_string(body.size()) + "\n[" + body + "]\n";
+}
+
+void TestFormsWithFiles() {
+    const Folder folder;
+    const std::string file = "<title>A</title><p>a", large = "<p>" + std::string(200'000, 'x') + "<title>End</title>";
+    const bool is616 = ProgramWebKitVersion() == WebKitVersion::V616;
+    const SessionFormElement blob{.kind = SessionFormElement::Kind::Blob, .blobURL = SavedText("blob:null/1")};
+    struct Case {
+        std::vector<SessionFormElement> elements;
+        std::string body;
+    };
+    for (const auto& entry : {
+             Case{{DataOf("x"), FileOf("a.html"), DataOf("y")}, "x" + file + "y"},
+             Case{{DataOf("x"), FileOf("a.html", 3, 4), DataOf("y")}, "x" + file.substr(0, 5)},
+             Case{{DataOf("x"), FileOf("a.html", 3), DataOf("y")}, "x" + file + "y"},
+             Case{{FileOf("a.html"), FileOf("a.html")}, file + file},
+             Case{{DataOf("x"), FileOf("long.html"), DataOf("y")}, "x" + large + "y"},
+             Case{{DataOf("x"), FileOf("empty.html"), DataOf("y")}, "xy"},
+             Case{{FileOf("a.html")}, is616 ? file : ""},
+             Case{{DataOf("x"), blob, DataOf("y")}, "xy"},
+             Case{{blob}, ""},
+         }) {
+        FormScene scene("a.html", PostWith(entry.elements));
+        RequireText(scene.Send(), PostTextWith(entry.body));
+        RequireText(scene.ReloadAgain(), PostTextWith(entry.body));
+    }
+}
+
+void TestSavedFormsWithFiles() {
+    const Folder folder;
+    const auto kindOf = [](const FormScene& scene) { return scene.SavedEntry().mainFrame.form->elements.at(1).kind; };
+    FormScene scene("a.html", PostWith({DataOf("x"), FileOf("a.html", 3, 4)}));
+    Require(kindOf(scene) == SessionFormElement::Kind::File);
+    scene.Send();
+    Require(kindOf(scene) == (ProgramWebKitVersion() == WebKitVersion::V616 ? SessionFormElement::Kind::File : SessionFormElement::Kind::Data));
+    const auto file = scene.SavedEntry().mainFrame.form->elements.at(1);
+    RequireText(TextOf(file.filePath), "/page/a.html");
+    Require(file.fileStart == 3 && file.fileLength == 4 && file.fileModificationTime == 1.5);
+}
+
+void TestFilesThatCannotBeSent() {
+    const Folder folder;
+    struct Case {
+        SessionFormElement file;
+        std::string error;
+    };
+    for (const auto& entry : {Case{FileOf("missing.html"), "42"}, Case{FileOf("in"), "42"}, Case{FileOf("a.html", 0, 100), "26"}}) {
+        FormScene scene("a.html", PostWith({DataOf("x"), entry.file, DataOf("y")}));
+        WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+        scene.RunUntil({"\nfail CurlErrorDomain "});
+        RequirePart(scene.Take(), "\nfail CurlErrorDomain " + entry.error + " ");
+        TakeText();
     }
 }
 
@@ -286,5 +341,5 @@ void TestRedirectedForms() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormsWithFilesStop, &TestFurtherRedirects, &TestRestoreThatLoads, &TestReferrerPoliciesOfRedirects, &TestSitesOfRequests, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer, &TestRedirectedForms});
+    RunNetworkTests({&TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormsWithFiles, &TestSavedFormsWithFiles, &TestFilesThatCannotBeSent, &TestFurtherRedirects, &TestRestoreThatLoads, &TestReferrerPoliciesOfRedirects, &TestSitesOfRequests, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer, &TestRedirectedForms});
 }

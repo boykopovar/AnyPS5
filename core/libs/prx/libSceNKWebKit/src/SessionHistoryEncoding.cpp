@@ -148,7 +148,11 @@ private:
 
     void Write(const SessionForm& form) {
         Write(form.contentType);
-        WriteList(form.elements);
+        auto elements = form.elements;
+        if (form.isOfLoad && version != WebKitVersion::V616) {
+            for (auto& element : elements) element.kind = SessionFormElement::Kind::Data;
+        }
+        WriteList(elements);
     }
 
     void Write(const SessionFrame& frame) {

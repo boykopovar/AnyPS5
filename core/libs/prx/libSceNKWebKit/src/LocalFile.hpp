@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -13,6 +14,22 @@ namespace NKWebKit {
 struct LocalFile {
     std::vector<std::uint8_t> bytes;
     std::optional<LoadError> error;
+};
+
+class OpenFile {
+public:
+    explicit OpenFile(const WtfAbi::String& path);
+    OpenFile(const OpenFile&) = delete;
+    OpenFile& operator=(const OpenFile&) = delete;
+    ~OpenFile();
+
+    bool IsOpen() const;
+    bool IsDevice() const;
+    std::optional<std::size_t> Read(void* buffer, std::size_t size) const;
+    std::vector<std::uint8_t> ReadAll() const;
+
+private:
+    int handle;
 };
 
 bool IsLocalFile(const WtfAbi::URL& url);

@@ -92,6 +92,7 @@
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginFromStringExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/FormData.hpp"
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -101,6 +102,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -109,6 +111,8 @@ namespace NKWebKit {
 namespace {
 
 constexpr const char* kUniqueOrigin = "null";
+constexpr std::int64_t kToEndOfFile = -1;
+constexpr std::uint32_t kFileElement = 1;
 
 WtfAbi::String StringOf(std::u16string_view text) {
     const auto encoded = EncodeUtf8(std::u16string(text));
@@ -165,10 +169,8 @@ SessionForm WithJoinedData(const SessionForm& saved) {
         if (isData && !form.elements.empty() && form.elements.back().kind == element.kind) {
             auto& bytes = form.elements.back().data;
             bytes.insert(bytes.end(), element.data.begin(), element.data.end());
-        } else if (isData) {
-            form.elements.push_back({.data = element.data});
         } else {
-            NotImplemented_nid_no_patch("NKWebKit page load: an item whose form data has a file or a blob");
+            form.elements.push_back(element);
         }
     }
     return form;
@@ -191,8 +193,10 @@ std::vector<std::string> RequestForm::LastHeaders() const {
 
 void RequestForm::SaveIn(SessionFrame& frame) const {
     frame.referrer = referrer ? SessionText(*referrer) : SessionText();
-    if (data) frame.form = *data;
-    else frame.form.reset();
+    frame.form.reset();
+    if (!data) return;
+    frame.form = *data;
+    frame.form->isOfLoad = true;
 }
 
 RequestForm FormOfItem(const SessionFrame& frame) {
@@ -245,8 +249,22 @@ RequestForm FormAfterRedirect(const RequestForm& first, const RequestForm& previ
 
 std::shared_ptr<const RequestBody> RequestForm::Body() const {
     if (!data) return nullptr;
+    const auto formData = _ZN7WebCore8FormData6createEv();
+    for (const auto& element : data->elements) {
+        if (element.kind == SessionFormElement::Kind::Data) {
+            _ZN7WebCore8FormData10appendDataEPKvm(formData.m_ptr, element.data.data(), element.data.size());
+        } else if (element.kind == SessionFormElement::Kind::File) {
+            AppendFileRange(*formData.m_ptr, StringOf(CharactersOf(element.filePath)).impl, element.fileStart, element.fileLength.value_or(kToEndOfFile), element.fileModificationTime);
+        }
+    }
     RequestBody body;
-    for (const auto& element : data->elements) body.bytes.insert(body.bytes.end(), element.data.begin(), element.data.end());
+    for (const auto& element : std::span(formData.m_ptr->elements.buffer, formData.m_ptr->elements.size)) {
+        auto& part = body.parts.emplace_back();
+        if ((element.index & 0xFF) == kFileElement) part.filePath = Text(WtfAbi::ViewOf(element.storage.file.filename));
+        else part.bytes.assign(element.storage.bytes.buffer, element.storage.bytes.buffer + element.storage.bytes.size);
+    }
+    body.isStream = body.parts.size() > 1 || (ProgramWebKitVersion() == WebKitVersion::V616 && !body.parts.empty());
+    if (body.isStream) body.length = _ZNK7WebCore8FormData13lengthInBytesEv(formData.m_ptr);
     return std::make_shared<const RequestBody>(std::move(body));
 }
 

@@ -28,6 +28,7 @@ struct SessionFormElement {
 struct SessionForm {
     SessionText contentType;
     std::vector<SessionFormElement> elements;
+    bool isOfLoad = false;
 };
 
 struct SessionFrame {
