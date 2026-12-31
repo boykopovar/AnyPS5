@@ -373,13 +373,15 @@ static void RequireOnlySyncedCopiesOpenTrappedPages() {
         const long page = sysconf(_SC_PAGESIZE);
         auto* pages = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         if (pages == MAP_FAILED) _exit(2);
+        const int stored = 0x5a5a5a5a;
+        std::memcpy(pages, &stored, sizeof(stored));
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages, page);
         if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountTrapResolve)) _exit(3);
         if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), page)) _exit(4);
         int value = 0;
         if (GuestCopyInUnsynced_nid_no_patch(&value, pages, sizeof(value))) _exit(5);
         if (g_trapResolves.load() != 0) _exit(6);
-        if (!GuestCopyIn_nid_no_patch(&value, pages, sizeof(value))) _exit(7);
+        if (!GuestCopyIn_nid_no_patch(&value, pages, sizeof(value)) || value != stored) _exit(7);
         if (g_trapResolves.load() != 1) _exit(8);
         if (!GuestCopyInUnsynced_nid_no_patch(&value, pages, sizeof(value))) _exit(9);
         _exit(0);
