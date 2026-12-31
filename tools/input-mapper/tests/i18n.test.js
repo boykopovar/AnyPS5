@@ -9,6 +9,10 @@ test('every selectable language supplies the primary interface and English fallb
     assert.equal(locales[0].code, 'ar-EG');
     assert.equal(new Set(locales.map(item => item.code)).size, locales.length);
     const required = ['controls', 'configuration', 'help', 'settings', 'language', 'close', 'intro', 'search', 'import', 'reset', 'select', 'add', 'capture', 'remove', 'download', 'copy', 'backControls', 'helpIntro', 'configIntro', 'controllerButtons', 'noOverride', 'inputSettings', 'inputSettingsHelp', 'inheritSetting'];
+    required.push('replaceTitle', 'replaceHelp', 'keepEditing', 'discard', 'draftTitle', 'draftHelp', 'restoreDraft', 'draftRestored');
+    required.push('profileTitleId', 'profileTitleIdHelp', 'profileTitleIdError');
+    required.push('importRejected', 'importRead', 'line', 'preserved', 'imported', 'importFailed', 'fileTooLarge', 'invalidUtf8');
+    required.push('downloaded', 'copied', 'clipboardFailed');
     for (let index = 0; index < 6; index++) required.push(`group${index}`);
     for (let index = 0; index < 4; index++) required.push(`faq${index}Question`, `faq${index}Answer`);
     for (const [key, message] of Object.entries(messages.en)) {
@@ -415,13 +419,33 @@ test('Spanish, Portuguese and German translate the per-game profile field', () =
     }
 });
 
+for (const key of ['replaceHelp', 'faq3Answer']) {
+    test(`${key} distinguishes a profile download from copied INI text`, () => {
+        assert.match(messages.en[key], /Title ID.*filename/u);
+        assert.match(messages.en[key], /only the INI text/u);
+        assert.match(messages.en[key], /fix any errors/iu);
+        if (key === 'faq3Answer') assert.match(messages.en[key], /after closing this tab/u);
+        for (const {code} of locales) {
+            const help = translate(code, key);
+            for (const button of ['download', 'copy']) {
+                assert.ok(help.includes(translate(code, button)), `${code} ${key}: ${button}`);
+            }
+        }
+    });
+}
+
+test('the discard dialog fallback matches the English guidance', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const fallback = /<p\b[^>]*\bdata-i18n="replaceHelp"[^>]*>([^<]*)<\/p>/u.exec(html);
+    assert.equal(fallback?.[1], messages.en.replaceHelp);
+});
+
 test('every translated title ID error states the native title ID length limit', () => {
     const source = readFileSync(new URL('../../../core/libs/prx/libScePad/include/InputMapping.hpp', import.meta.url), 'utf8');
     const [, limit] = source.match(/MaxTitleIdLength = (\d+);/u);
-    for (const locale of [{code: 'en'}, ...locales]) {
-        const message = messages[locale.code]?.profileTitleIdError;
-        if (message === undefined) continue;
-        const spellings = [limit, new Intl.NumberFormat(locale.code).format(Number(limit))];
-        assert.ok(spellings.some(spelling => message.includes(spelling)), `${locale.code}: ${message}`);
+    for (const {code} of locales) {
+        const message = messages[code].profileTitleIdError;
+        const spellings = [limit, new Intl.NumberFormat(code).format(Number(limit))];
+        assert.ok(spellings.some(spelling => message.includes(spelling)), `${code}: ${message}`);
     }
 });

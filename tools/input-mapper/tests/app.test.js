@@ -852,8 +852,14 @@ test('a late clipboard failure leaves focus on a newer import report', async t =
     assert.equal(app.get('status').textContent, status);
 });
 
+test('the import limit includes a file of exactly 1 MiB', async t => {
+    const app = await setup(t, 'import-size-limit');
+    await app.importFile('limit.ini', 'Cross = KEY:F\n'.padEnd(1024 * 1024));
+    assert.equal(app.get('status').textContent, 'Imported limit.ini.');
+});
+
 for (const [failure, detail, size, read] of [
-    ['size', 'INI file must be smaller than 1 MiB.', 1024 * 1024 + 1, () => assert.fail('Unexpected file read')],
+    ['size', 'INI files can be up to 1 MiB.', 1024 * 1024 + 1, () => assert.fail('Unexpected file read')],
     ['read', 'The file could not be read.', 1, () => { throw new Error('The file could not be read.'); }],
     ['encoding', 'The file must be valid UTF-8 text.', 1, () => Uint8Array.of(0xff).buffer]
 ]) {
