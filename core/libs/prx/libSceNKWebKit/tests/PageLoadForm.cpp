@@ -123,6 +123,20 @@ std::string PostTextWith(const std::string& body) {
     return "POST /a.html HTTP/1.1\n" + TypeAndOrigin("null") + "User-Agent\nContent-Length: " + std::to_string(body.size()) + "\n[" + body + "]\n";
 }
 
+void TestFormWhoseAnswerBreaksOff() {
+    server->Serve("half", {PartOf("<title>Half</title>", false)});
+    FormScene scene("half", PostOf());
+    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+    scene.RunUntil({"\nbroken "});
+    RequirePart(scene.Take(), "\nbroken WebKitErrorDomain 302 'Load request cancelled' half");
+    const auto request = PostText("half", TypeAndOrigin("null"));
+    RequireText(TakeText(), request);
+    WKPageReload(scene.page);
+    scene.RunUntil({"\nbroken "});
+    RequirePart(scene.Take(), "\nbroken CurlErrorDomain 18 ");
+    RequireText(TakeText(), request);
+}
+
 void TestFormsWithFiles() {
     const Folder folder;
     const std::string file = "<title>A</title><p>a", large = "<p>" + std::string(200'000, 'x') + "<title>End</title>";
@@ -256,7 +270,7 @@ void TestSavedReferrer() {
     RequireText(page.Send(), GetText("a.html", "Referer: " + referrer + "\n"));
     const std::string site = "http://site.test/";
     FormScene lengthy("a.html", EntryOf(SavedText(site + std::string(4096, 'x')), std::nullopt));
-    RequirePart(lengthy.Send(), "Referer: http://site.test");
+    RequireText(lengthy.Send(), GetText("a.html", "Referer: " + (ProgramWebKitVersion() == WebKitVersion::V610 ? site.substr(0, site.size() - 1) : site) + "\n"));
 }
 
 void TestReferrerPoliciesOfRedirects() {
@@ -291,6 +305,14 @@ void TestReferrerPoliciesOfRedirects() {
     }
 }
 
+void TestPolicyOfAnEarlierRedirect() {
+    const auto referrer = server->root + "form.html", header = "Referer: " + referrer + "\n";
+    server->Serve("send", {PageOf("", "Location: /again\r\nReferrer-Policy: same-origin\r\n", "302 Found")});
+    server->Serve("again", {PageOf("", "Location: " + AddressOnLocalhost("a.html") + "\r\n", "302 Found")});
+    FormScene scene("send", EntryOf(SavedText(referrer), std::nullopt));
+    RequireText(scene.Send(), GetText("send", header) + GetText("again", header) + GetText("a.html"));
+}
+
 void TestSitesOfRequests() {
     const auto sites = [] {
         constexpr std::string_view kName = "\r\nSec-Fetch-Site: ";
@@ -312,11 +334,14 @@ void TestSitesOfRequests() {
     redirectTo("away", other + "a.html");
     redirectTo("round", other + "home");
     redirectTo("home", server->root + "a.html");
+    redirectTo("further", other + "there");
+    redirectTo("there", other + "a.html");
     expect("a.html", "", "none ");
     expect("a.html", "http://site.test/", "same-origin ");
     expect("near", "http://site.test/", "same-origin same-origin ");
     expect("away", "http://site.test/", "same-origin cross-site ");
     expect("round", "http://site.test/", "same-origin cross-site cross-site ");
+    expect("further", "http://site.test/", "same-origin cross-site cross-site ");
     expect("round", "", "none none none ");
     expect("near", "https://site.test/", "same-origin none ");
 }
@@ -341,5 +366,5 @@ void TestRedirectedForms() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormsWithFiles, &TestSavedFormsWithFiles, &TestFilesThatCannotBeSent, &TestFurtherRedirects, &TestRestoreThatLoads, &TestReferrerPoliciesOfRedirects, &TestSitesOfRequests, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer, &TestRedirectedForms});
+    RunNetworkTests({&TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormWhoseAnswerBreaksOff, &TestFormsWithFiles, &TestSavedFormsWithFiles, &TestFilesThatCannotBeSent, &TestFurtherRedirects, &TestRestoreThatLoads, &TestReferrerPoliciesOfRedirects, &TestPolicyOfAnEarlierRedirect, &TestSitesOfRequests, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer, &TestRedirectedForms});
 }

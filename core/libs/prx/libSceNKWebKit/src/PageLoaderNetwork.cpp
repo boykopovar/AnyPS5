@@ -398,6 +398,7 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
         webPageCommitArrivingDocument(load);
     }
     if (arrivingLoad != load) return;
+    if (error && load->looksForCachedAnswer) return webPageCancelArrivingLoad();
     arrivingLoad = nullptr;
     webPageReadArrived(load);
     if (error) {
