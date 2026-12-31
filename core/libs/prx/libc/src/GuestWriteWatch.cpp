@@ -2873,7 +2873,7 @@ public:
             const std::lock_guard lock(_lock);
             if (held()) return true;
         }
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return false;
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first)) return false;
         Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::lock_guard lock(_lock);
         if (held()) return true;
@@ -3277,10 +3277,27 @@ private:
     }
 
     void restore(const Trap& removed) {
+        std::uintptr_t runStart = 0;
+        std::uintptr_t runEnd = 0;
+        bool runReopen = false;
+        const auto flush = [&] {
+            if (runEnd > runStart) GuestArena::WindowsMappings::Get().EndReadTrap(runStart, runEnd, runReopen);
+            runStart = runEnd = 0;
+        };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            if (closed(page)) continue;
-            GuestArena::WindowsMappings::Get().EndReadTrap(page, page + PageBytes, removed.open[(page - removed.first) / PageBytes] == 0);
+            if (closed(page)) {
+                flush();
+                continue;
+            }
+            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0;
+            if (runEnd != page || runReopen != reopen) {
+                flush();
+                runStart = page;
+                runReopen = reopen;
+            }
+            runEnd = page + PageBytes;
         }
+        flush();
         ++_generation;
     }
 
