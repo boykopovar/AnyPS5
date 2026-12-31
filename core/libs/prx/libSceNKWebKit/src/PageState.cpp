@@ -80,7 +80,10 @@ void APS5_VABI WKPageSetCustomTextEncodingName(const void* pageRef, const void* 
 }
 
 void APS5_VABI WKPageSetBackgroundExtendsBeyondPage(const void* pageRef, bool backgroundExtendsBeyondPage) {
-    NKWebKit::MutablePage(pageRef, __func__)->backgroundExtendsBeyondPage = backgroundExtendsBeyondPage;
+    auto* page = NKWebKit::MutablePage(pageRef, __func__);
+    if (page->backgroundExtendsBeyondPage == backgroundExtendsBeyondPage) return;
+    page->backgroundExtendsBeyondPage = backgroundExtendsBeyondPage;
+    if (page->loader) page->loader->BackgroundExtendsBeyondPageDidChange();
 }
 
 bool APS5_VABI WKPageBackgroundExtendsBeyondPage(const void* pageRef) {

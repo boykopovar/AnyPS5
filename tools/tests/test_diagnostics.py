@@ -145,6 +145,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["artifacts"][0]["artifact"], self.trace.name)
         self.assertEqual(report["errors"][0]["artifact"], broken.name)
 
+    def test_run_directory_with_recipe(self):
+        directory = self.folder / "run"
+        directory.mkdir()
+        report = directory / "anyps5-report.json"
+        report.write_bytes((FIXTURES / "stop-none.json").read_bytes())
+        recipe = directory / "anyps5-recipe.json"
+        run_id = json.loads(report.read_bytes())["run"]["id"]
+        recipe.write_text(json.dumps({"format": "anyps5-recipe", "version": 1, "run": {"id": run_id}}), encoding="utf8")
+        self.assertEqual(self.cli("analyze", directory), self.cli("analyze", report))
+        self.cli("analyze", recipe, code=3)
+
     def test_worker_totals(self):
         threads = [{"thread": "worker", "busy_ms_per_frame": i, "wait_ms_per_frame": i + 1} for i in (1, 3)]
         for area in ("cpu", "gpu"):
@@ -545,6 +556,16 @@ class DiagnosticsTests(unittest.TestCase):
         item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
         self.assertEqual(item["gpu"], {"descriptors": []})
 
+    def test_unrecorded_milestones_are_not_zero_presents(self):
+        uncovered = FIXTURES / "missing-metadata-gpu.json"
+        measured = FIXTURES / "zero-present.json"
+        item = self.cli("summary", uncovered)["artifacts"][0]
+        self.assertIsNone(item["outcome"]["framesPresented"])
+        self.assertIn("Milestone data was not collected", item["quality"]["unavailable"])
+        self.assertNotIn("startup", self.cli("guide", "--input", uncovered)["suggested_topics"])
+        self.assertEqual(self.cli("summary", measured)["artifacts"][0]["outcome"]["framesPresented"], 0)
+        self.assertIn("startup", self.cli("guide", "--input", measured)["suggested_topics"])
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
@@ -620,6 +641,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
             "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
         self.assertEqual(summary["omitted"], {"/findings": 3})
+        guide = self.cli("guide", "--input", path, "--top", "3")
+        self.assertEqual([row["id"] for row in guide["findings"]], [row["id"] for row in summary["findings"]])
+        self.assertEqual(guide["findings_omitted"], 3)
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
@@ -647,6 +671,15 @@ class DiagnosticsTests(unittest.TestCase):
         result = self.cli("timeline", self.trace, "--thread", "presenter", "--output", filtered)
         self.assertEqual(result["status"], "complete")
         self.assertIn("0 recorded lost events", filtered.read_text(encoding="utf8"))
+
+    def test_timeline_preserves_fractional_slice_ends(self):
+        events = [{"ph": "X", "tid": 1, "name": "last", "ts": 20000.1, "dur": 1.1}]
+        self.trace.write_bytes(gzip.compress(json.dumps(events).encode()))
+        output = self.folder / "fractional.html"
+        self.assertEqual(self.cli("timeline", self.trace, "--output", output)["bars"], 1)
+        page = output.read_text(encoding="utf8")
+        self.assertIn("<title>last (", page)
+        self.assertNotIn("clipped", page)
 
     def test_timeline(self):
         output = self.folder / "page.html"
@@ -1063,6 +1096,112 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         with mock.patch.object(window, "start") as start:
             window.summary()
             start.assert_called_once_with("summary", str(self.trace))
+
+
+@unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
+class DiagnosticsTableTests(unittest.TestCase):
+    def setUp(self):
+        import diagnostics_gui as gui
+        root = gui.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with mock.patch.object(gui.Window, "start"):
+            self.window = gui.Window(root)
+        root.update_idletasks()
+
+    def test_gui_sort_full_values(self):
+        window = self.window
+        window.report = {"findings": [dict(subject=name, evidence={"detail": "x" * 500 + name})
+                                      for name in ("Bravo", "Alpha")]}
+        window.populate()
+        tree = window.table
+        first, second = tree.get_children()
+        self.assertEqual(tree.set(first, "evidence"), tree.set(second, "evidence"))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (second, first))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (first, second))
+
+    def test_gui_filter_text(self):
+        window = self.window
+        window.tools = [dict(name="Inspector", description=r'Samples\Résumé "One"', status="available")]
+        window.report = {"findings": [dict(id="hidden", subject="paint", evidence={"calls": 42})]}
+        for query, tree in ((r"samples\résumé", window.extra), ('Résumé "one"', window.extra),
+                            ("'calls': 42", window.table), ("hidden", window.table)):
+            with self.subTest(query=query):
+                window.filter.set(query)
+                self.assertEqual(len(tree.get_children()), 1)
+        window.filter.set("unmatched")
+        self.assertFalse(window.table.get_children() or window.extra.get_children())
+
+    def test_gui_filter_keeps_sort(self):
+        window = self.window
+        names = ["item B", "item C", "item A", "other"]
+        window.report = {"findings": [dict(subject=name) for name in names]}
+        window.tools = [dict(name=name, status="available") for name in names]
+        window.populate()
+        window.sort(window.table, "subject")
+        window.sort(window.extra, "name")
+        window.sort(window.extra, "name")
+        for query in ("item", ""):
+            window.filter.set(query)
+            expected = sorted(name for name in names if query in name)
+            self.assertEqual([window.table.set(k, "subject") for k in window.table.get_children()], expected)
+            self.assertEqual([window.extra.set(k, "name") for k in window.extra.get_children()], expected[::-1])
+
+    def test_gui_filter_keeps_selection(self):
+        window = self.window
+        rows = [dict(subject=name, id=i) for i, name in enumerate(("paint", "resize", "paint"))]
+        window.report = {"findings": rows}
+        window.populate()
+        window.tabs.select(1)
+        tree = window.table
+        _, hidden, chosen = tree.get_children()
+        tree.selection_set(hidden, chosen)
+        tree.focus(chosen)
+        window.filter.set("paint")
+        self.assertEqual(window.selection(), [rows[2]])
+        self.assertIs(tree.data[tree.focus()], rows[2])
+        window.filter.set("")
+        self.assertEqual(window.selection(), [rows[2]])
+        window.report = {"findings": [row.copy() for row in rows]}
+        window.populate()
+        self.assertEqual(window.selection(), [])
+        self.assertFalse(tree.focus())
+
+    def test_gui_row_details(self):
+        window = self.window
+        window.tools = [dict(name=name, status="available") for name in ("first", "second")]
+        window.populate()
+        tree = window.extra
+        first, second = tree.get_children()
+        for i, region in enumerate(("heading", "nothing", "cell"), 1):
+            with self.subTest(region=region), mock.patch.object(tree, "identify_region", return_value=region), \
+                    mock.patch.object(tree, "identify_row", return_value=second if region == "cell" else ""):
+                window.tabs.select(3)
+                tree.selection_set(first)
+                for stamp in (i * 1000, i * 1000 + 100):
+                    tree.event_generate("<ButtonPress-1>", x=5, y=5, time=stamp)
+                    tree.event_generate("<ButtonRelease-1>", x=5, y=5, time=stamp + 20)
+                self.assertEqual(window.tabs.index("current"), 2 if region == "cell" else 3)
+                if region == "cell":
+                    self.assertEqual(json.loads(window.details.get("1.0", "end")), [window.tools[1]])
+
+    def test_gui_reports_shortened_details(self):
+        window = self.window
+        row = dict(name="sample", status="output", value="")
+        padding = 250000 - len(json.dumps([row], indent=2))
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                row["value"] = "é" * (padding + extra)
+                window.tools = [row]
+                window.populate()
+                window.tabs.select(3)
+                window.extra.selection_set(window.extra.get_children())
+                window.show_selection()
+                full = json.dumps([row], indent=2, ensure_ascii=False)
+                notice = "Showing the first 250,000 of 250,001 characters.\n\n" if extra else ""
+                self.assertEqual(window.details.get("1.0", "end-1c"), notice + full[:250000])
 
 
 if __name__ == "__main__":
