@@ -490,6 +490,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags);
     if (descriptor >= 0) {
         File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec);
         errno = savedError;
         return descriptor;
     }
@@ -1122,7 +1123,7 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
     const int descriptor = CreateAnonymousFile();
     if (descriptor >= 0) {
 #ifdef _WIN32
-        File::RememberDescriptor(descriptor, flags, true);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
 #endif
         return descriptor;
     }
