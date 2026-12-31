@@ -46,6 +46,8 @@ constexpr std::uint32_t DrawIndexOffset2Header = 0xc0033500u;
 
 constexpr std::size_t Block = 65536;
 constexpr std::size_t PoolBytes = 2 * Block;
+constexpr std::size_t LargeBytes = 24 * Block;
+constexpr std::size_t BlockTexels = Block / sizeof(std::uint32_t);
 constexpr std::size_t ColorBytes = Width * Height * 4;
 constexpr std::uint32_t FormatRgba16Float = 71;
 constexpr std::uint32_t Type2D = 9;
@@ -66,6 +68,7 @@ constexpr std::uint32_t StoredWord = 0x5ca1ab1eu;
 constexpr std::uint32_t RawBounds = 0x30000000u;
 constexpr std::uint32_t DrawnWord = 0xffffffffu;
 
+std::byte* LargeMemory = nullptr;
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
 std::byte* Copied = nullptr;
@@ -91,6 +94,10 @@ alignas(256) constexpr std::array<std::uint32_t, 7> PixelStoreCode{
 alignas(256) constexpr std::array<std::uint32_t, 11> ImageWriteCode{
     0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u,
     0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 8> BufferCopyCode{
+    0x8f098608, 0x4a020009, 0xe0302000, 0x80000201, 0xbf8c3f70, 0xe0702000, 0x80010201, 0xbf810000,
 };
 
 struct Vertex {
@@ -410,6 +417,24 @@ void DrawOverEarlierImage(const RegisteredShader& pixel, std::uint32_t word, con
     AgcDriverWaitIdle_nid_postfix();
 }
 
+std::vector<std::uint32_t> DispatchCopy(const void* from, const void* to, std::uint32_t count, std::size_t sourceBytes = 0) {
+    std::vector<std::uint32_t> words;
+    const auto registers = [&](std::uint32_t first, std::initializer_list<std::uint32_t> values) {
+        words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
+        words.push_back(first);
+        words.insert(words.end(), values);
+    };
+    const auto code = reinterpret_cast<std::uintptr_t>(BufferCopyCode.data());
+    const auto source = BufferDescriptor(from, sizeof(std::uint32_t), std::max(count, static_cast<std::uint32_t>(sourceBytes / sizeof(std::uint32_t))));
+    const auto target = BufferDescriptor(to, sizeof(std::uint32_t), count);
+    registers(0x207, {64u, 1u, 1u});
+    registers(0x20c, {static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u)});
+    registers(0x213, {(8u << 1u) | (1u << 7u)});
+    registers(0x240, {source[0], source[1], source[2], source[3], target[0], target[1], target[2], target[3]});
+    words.insert(words.end(), {0xc0031500u, count / 64u, 1u, 1u, 0x41u});
+    return words;
+}
+
 std::vector<std::uint32_t> FlushColorCaches() {
     return {0xc0004600u, 0x410u, 0xc0065800u, 0x06007fc0u, 0xffffffffu, 0xffu, 0u, 0u, 10u, 0xc3b0u};
 }
@@ -435,6 +460,51 @@ void DrawOverEarlierTarget(std::uint32_t earlierDraws, const char* phase) {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void SubmitBehind(std::vector<std::uint32_t> first, const std::vector<std::uint32_t>& second, bool queued, const char* phase) {
+    if (!queued) {
+        Submit(first, phase);
+        AgcDriverWaitIdle_nid_postfix();
+        Submit(second, phase);
+    } else {
+        first.insert(first.end(), second.begin(), second.end());
+        GateOpen = false;
+        GateUntilQueued();
+        Submit(first, phase);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (AgcDriver::DriverDetail::DrawPipeline::QueuedItems() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const bool held = AgcDriver::DriverDetail::DrawPipeline::QueuedItems() >= 2;
+        GateOpen = true;
+        Require(held && !GateExpired.load(), std::string("queued index read: no draw was held back for ") + phase);
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+std::size_t DrawnTexelsInDispatch(std::byte* plane, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& depth, std::size_t offset, std::size_t bytes, bool queued) {
+    std::memset(plane, Sentinel, PoolBytes);
+    ResetPool();
+    Submit(DispatchCopy(plane, Copied, 64, bytes), "a dispatch that reads a depth plane before its draw");
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+    std::memset(Copied, 0, PoolBytes);
+    SubmitBehind(Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, depth), DispatchCopy(plane + offset, Copied, BlockTexels, bytes - offset), queued, "a dispatch that reads a drawn depth plane as a buffer");
+    std::vector<float> copied(BlockTexels);
+    AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Copied)), std::as_writable_bytes(std::span(copied)));
+    return static_cast<std::size_t>(std::count(copied.begin(), copied.end(), DrawnDepth));
+}
+
+std::size_t DrawnTexelsInDraw(std::byte* plane, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& depth, std::byte* color, bool queued) {
+    std::memset(plane, Sentinel, PoolBytes);
+    ResetPool();
+    std::fill_n(ColorMemory, ColorBytes, std::byte{0});
+    const auto buffer = BufferDescriptor(plane, 0u, static_cast<std::uint32_t>(PoolBytes));
+    const std::array<std::uint32_t, 5> data{buffer[0], buffer[1], buffer[2], buffer[3] | RawBounds, std::bit_cast<std::uint32_t>(DrawnDepth)};
+    SubmitBehind(Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, color, depth), Draw(Vertices.data(), Vertices.size(), Pool, PixelLoadShader, data, ColorMemory), queued, "a draw that reads a drawn depth plane as a buffer");
+    return WrittenPixels();
+}
+
 void CopyPendingImage(std::size_t bytes, const char* phase) {
     const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
     ResetPool();
@@ -453,14 +523,49 @@ void CopyPendingImage(std::size_t bytes, const char* phase) {
     RequireCopiedImage(bytes, phase);
 }
 
-std::vector<std::pair<std::uint32_t, std::uint32_t>> DepthRegisters() {
-    const auto address = reinterpret_cast<std::uintptr_t>(DepthPlane);
+std::vector<std::pair<std::uint32_t, std::uint32_t>> DepthRegisters(const std::byte* plane = DepthPlane) {
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
     const auto low = static_cast<std::uint32_t>(address >> 8u);
     const auto high = static_cast<std::uint32_t>(address >> 40u);
     return {
         {0x000, 0}, {0x002, 0}, {0x005, 0}, {0x007, ((Height - 1u) << 16u) | (Width - 1u)}, {0x00a, 0}, {0x00b, 0},
         {0x010, DepthInfo32Float}, {0x011, 0}, {0x012, low}, {0x014, low}, {0x01a, high}, {0x01c, high}, {0x01e, 0}, {0x200, DepthTestAlwaysAndWrite},
     };
+}
+
+std::string DrawnTexelsOnTwoQueues() {
+    constexpr std::uint32_t Rounds = 32;
+    static std::uint32_t started = 0;
+    std::string unseen;
+    for (std::uint32_t round = 1; round <= Rounds; ++round) {
+        std::memset(DepthPlane, Sentinel, PoolBytes);
+        ResetPool();
+        std::memset(Copied, 0, PoolBytes);
+        Submit(Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, DepthRegisters()), "a draw into a depth plane that two queues read");
+        WaitForCommits();
+        AgcDriverWaitIdle_nid_postfix();
+        const auto wait = WaitRegMem(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&started)), round);
+        std::array<std::vector<std::uint32_t>, 2> words{wait, wait};
+        for (std::size_t queue = 0; queue < words.size(); ++queue) {
+            const auto copy = DispatchCopy(DepthPlane, Copied + queue * Block, BlockTexels);
+            words[queue].insert(words[queue].end(), copy.begin(), copy.end());
+        }
+        Packet packet{words[1].data(), static_cast<std::uint32_t>(words[1].size()), 0, {}};
+        AgcDriver::Submit(&packet, ComputeQueue);
+        Submit(words[0], "a dispatch that reads a drawn depth plane beside another queue");
+        std::atomic_ref(started).store(round);
+        AgcDriverWaitIdle_nid_postfix();
+        WaitForCommits();
+        AgcDriverWaitIdle_nid_postfix();
+        std::vector<float> copied(2 * BlockTexels);
+        AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Copied)), std::as_writable_bytes(std::span(copied)));
+        for (std::size_t queue = 0; queue < words.size(); ++queue) {
+            const auto first = copied.begin() + static_cast<std::ptrdiff_t>(queue * BlockTexels);
+            const auto seen = static_cast<std::size_t>(std::count(first, first + static_cast<std::ptrdiff_t>(BlockTexels), DrawnDepth));
+            if (seen != BlockTexels) unseen += "\n  round " + std::to_string(round) + (queue == 0 ? ", graphics queue: " : ", compute queue: ") + std::to_string(seen) + " of " + std::to_string(BlockTexels);
+        }
+    }
+    return unseen;
 }
 
 void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
@@ -498,6 +603,8 @@ int main() {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
+        LargeMemory = AllocateWatched(LargeBytes);
+        GuestAllocations::Mutation().Add(LargeMemory, LargeBytes, true, true, true);
         ColorMemory = AllocateWatched(2 * Block);
         Pool = AllocateWatched(PoolBytes);
         Copied = AllocateWatched(PoolBytes);
@@ -582,6 +689,18 @@ int main() {
         Require(!VerticesIntact(), "queued index read: the image's results never reached the memory the wait covered");
         LandPool();
         StoreBetweenTwoReaders();
+        std::string unseen;
+        for (const bool queued : {false, true}) {
+            const auto see = [&](const char* reader, std::size_t seen, std::size_t drawn) {
+                if (seen != drawn) unseen += std::string("\n  ") + reader + (queued ? " behind a queued draw: " : " in the next submission: ") + std::to_string(seen) + " of " + std::to_string(drawn);
+            };
+            see("a dispatch", DrawnTexelsInDispatch(DepthPlane, DepthRegisters(), 0, Block, queued), BlockTexels);
+            see("a dispatch with a misaligned range of over 1 MiB", DrawnTexelsInDispatch(LargeMemory, DepthRegisters(LargeMemory), sizeof(std::uint32_t), LargeBytes, queued), BlockTexels);
+            see("a draw", DrawnTexelsInDraw(DepthPlane, DepthRegisters(), LargeMemory, queued), Width * Height);
+        }
+        Require(unseen.empty(), "queued index read: drawn texels that a buffer over a depth plane sees" + unseen);
+        const auto unseenBeside = DrawnTexelsOnTwoQueues();
+        Require(unseenBeside.empty(), "queued index read: drawn texels that dispatches of two queues see at the same time" + unseenBeside);
         CopyPendingImage(4096, "the queued copy of the image");
         DrawOverEarlierImage(PixelLoadShader, ConstantTexelValue, "the draw that loads the earlier image's results through a buffer");
         DrawOverEarlierImage(PixelStoreShader, StoredWord, "the draw that stores into the earlier image's memory");
