@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/Api.hpp"
 
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -227,12 +228,56 @@ void TestGuestPointers() {
     Require(ThrowsNotImplemented([&] {
         _ZNK3JSC6DOMJIT9HeapRange4dumpERN3WTF11PrintStreamE(&range, reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badVtableStream));
     }, kRangeSymbol));
+
+    const NKWebKit::JscDumpAbi::FreeList list{
+        reinterpret_cast<char*>(std::uintptr_t{0x1000}),
+        reinterpret_cast<char*>(std::uintptr_t{0x2000}),
+        reinterpret_cast<void*>(std::uintptr_t{0x3000}),
+        85ULL,
+        128U,
+        32U,
+    };
+    constexpr const char* kFreeListSymbol = "_ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE";
+    Require(Throws([&] { _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(nullptr, streams.Out()); }));
+    Require(Throws([&] { _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(&list, nullptr); }));
+    Require(ThrowsNotImplemented([&] { _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(reinterpret_cast<const NKWebKit::JscDumpAbi::FreeList*>(pages.Guard()), streams.Out()); }, kFreeListSymbol));
+    Require(ThrowsNotImplemented([&] { _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(reinterpret_cast<const NKWebKit::JscDumpAbi::FreeList*>(pages.Guard() - 8), streams.Out()); }, kFreeListSymbol));
+    Require(ThrowsNotImplemented([&] { _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(&list, reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(pages.Guard())); }, kFreeListSymbol));
+    Require(ThrowsNotImplemented([&] {
+        _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(&list, reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badVtableStream));
+    }, kFreeListSymbol));
+    Require(ThrowsNotImplemented([&] {
+        _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(&list, reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badInnerStream));
+    }, kFreeListSymbol));
+}
+
+void TestFreeList() {
+    Streams streams;
+    const NKWebKit::JscDumpAbi::FreeList empty{};
+    constexpr const char* kFmt = "{nextInterval = %p, secret = %" PRIu64 ", intervalStart = %p, intervalEnd = %p, originalSize = %u}";
+    const std::string expectedEmpty = std::string("<A[B") + kFmt + ":{nextInterval = 0, secret = 0, intervalStart = 0, intervalEnd = 0, originalSize = 0}]A>";
+    _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(&empty, streams.Out());
+    Require(streams.log == expectedEmpty);
+
+    streams.log.clear();
+    const NKWebKit::JscDumpAbi::FreeList list{
+        reinterpret_cast<char*>(std::uintptr_t{0x1000}),
+        reinterpret_cast<char*>(std::uintptr_t{0x2000}),
+        reinterpret_cast<void*>(std::uintptr_t{0x3000}),
+        85ULL,
+        128U,
+        32U,
+    };
+    const std::string expectedList = std::string("<A[B") + kFmt + ":{nextInterval = 3000, secret = 85, intervalStart = 1000, intervalEnd = 2000, originalSize = 128}]A>";
+    _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(&list, streams.Out());
+    Require(streams.log == expectedList);
 }
 
 }
 
 int main() {
     TestCellAttributes();
+    TestFreeList();
     TestHeapRange();
     TestNullArguments();
     TestGuestPointers();

@@ -2,6 +2,7 @@
 // Derived from Source/JavaScriptCore/heap/DestructionMode.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from Source/JavaScriptCore/heap/HeapCell.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from Source/JavaScriptCore/domjit/DOMJITHeapRange.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from Source/JavaScriptCore/heap/FreeList.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 /*
  * Copyright (C) 2016-2018 Apple Inc. All rights reserved.
  *
@@ -107,6 +108,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/JscDumpExports.hpp"
 
+#include <cinttypes>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -117,6 +119,7 @@
 namespace {
 
 using NKWebKit::JscDumpAbi::CellAttributes;
+using NKWebKit::JscDumpAbi::FreeList;
 using NKWebKit::JscDumpAbi::HeapRange;
 using NKWebKit::WtfDumpAbi::PrintStream;
 
@@ -126,6 +129,7 @@ using EndFunction = void (APS5_VABI*)(PrintStream*);
 
 static_assert(std::is_trivially_copyable_v<CellAttributes>);
 static_assert(std::is_trivially_copyable_v<HeapRange>);
+static_assert(std::is_trivially_copyable_v<FreeList>);
 
 void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char* function) {
     if (!size) return;
@@ -245,6 +249,28 @@ void APS5_VABI _ZNK3JSC6DOMJIT9HeapRange4dumpERN3WTF11PrintStreamE(const HeapRan
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const auto vprintfFn = ReadSlot<VprintfFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamVprintf, __func__);
     JscDumpPrintf_nid_no_patch(out, vprintfFn, "0x%x-0x%x", static_cast<unsigned>(local.begin), static_cast<unsigned>(local.end));
+}
+
+void APS5_VABI _ZNK3JSC8FreeList4dumpERN3WTF11PrintStreamE(const FreeList* self, PrintStream* out) {
+    if (!self) throw std::invalid_argument("null JSC::FreeList");
+    RequireReadableGuestBytes(self, sizeof(FreeList), __func__);
+    FreeList local{};
+    if (!GuestCopyIn_nid_no_patch(&local, self, sizeof(local)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const auto beginFn = ReadSlot<BeginFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamBegin, __func__);
+    const auto endFn = ReadSlot<EndFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamEnd, __func__);
+    PrintStream* stream = beginFn(out);
+    const PrintStreamScope scope{out, endFn};
+    const auto vprintfFn = ReadSlot<VprintfFunction>(stream, NKWebKit::WtfDumpAbi::PrintStreamVprintf, __func__);
+    JscDumpPrintf_nid_no_patch(
+        stream,
+        vprintfFn,
+        "{nextInterval = %p, secret = %" PRIu64 ", intervalStart = %p, intervalEnd = %p, originalSize = %u}",
+        local.nextInterval,
+        local.secret,
+        local.intervalStart,
+        local.intervalEnd,
+        local.originalSize);
 }
 
 }
