@@ -14,6 +14,9 @@
 
 namespace XmlDom {
 
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function);
+bool AppendGuestBuffer(std::string& destination, XmlString source);
+
 namespace {
 
 constexpr int ErrorNoMemory = static_cast<int>(0x80850001);
@@ -80,7 +83,8 @@ bool SameOptions(const ParseOptions& a, const ParseOptions& b) {
 
 }
 
-int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer, const char* function) {
+int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer) {
+    constexpr const char* InitializeFunction = "_ZN3sce3Xml3Dom15DocumentBuilder10initializeEPKNS0_11InitializerE";
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::DocumentBuilder::initialize: null object");
     if (LoadHandleImpl(self, "sce::Xml::Dom::DocumentBuilder::initialize") != nullptr) return AlreadyInitialized;
     if (initializer == nullptr) return ErrorNotInitialized;
@@ -100,7 +104,7 @@ int BuilderInitialize(XmlHandle* self, const XmlHandle* initializer, const char*
             state->blocks[block] = state->allocator->vtable->allocate(state->allocator, BlockSizes[block], state->userData);
             if (state->blocks[block] != nullptr) continue;
             if (block == 0) return ErrorNoMemory;
-            if (block == 1 || block == 8) GuestFault_nid_no_patch(function);
+            if (block == 1 || block == 8) GuestFault_nid_no_patch(InitializeFunction);
             if (block < FirstLateBlock) {
                 throw std::logic_error("sce::Xml::Dom::DocumentBuilder::initialize: 13.42 keeps a partial engine when allocation " +
                         std::to_string(block + 1) + " fails");

@@ -6,7 +6,6 @@
 #include <string>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace XmlDom {
 
@@ -48,11 +47,6 @@ private:
     using Node = std::decay_t<decltype(std::declval<const TTree&>().Root())>;
 
     void Siblings(Node node) {
-        struct Parent {
-            Node node;
-            const char* closeName;
-        };
-        std::vector<Parent> parents;
         const char* closeName = nullptr;
         while (node != Node{}) {
             switch (tree.NodeType(node)) {
@@ -99,31 +93,20 @@ private:
                 }
                 break;
             }
-            const Node child = tree.FirstChild(node);
-            if (child != Node{}) {
-                parents.push_back({node, closeName});
-                node = child;
-                closeName = nullptr;
-                continue;
-            }
-            for (;;) {
-                node = tree.Sibling(node);
-                if (closeName != nullptr) {
-                    if (startTagOpen) {
-                        out += "/>";
-                        startTagOpen = false;
-                    } else {
-                        out += "</";
-                        out += closeName;
-                        out += '>';
-                        closeName = nullptr;
-                    }
+            Siblings(tree.FirstChild(node));
+            const Node next = tree.Sibling(node);
+            if (closeName != nullptr) {
+                if (startTagOpen) {
+                    out += "/>";
+                    startTagOpen = false;
+                } else {
+                    out += "</";
+                    out += closeName;
+                    out += '>';
+                    closeName = nullptr;
                 }
-                if (node != Node{} || parents.empty()) break;
-                node = parents.back().node;
-                closeName = parents.back().closeName;
-                parents.pop_back();
             }
+            node = next;
         }
     }
 

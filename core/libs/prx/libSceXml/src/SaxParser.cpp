@@ -1,7 +1,6 @@
 #include "prx/libSceXml/src/SaxParser.hpp"
 
 #include "prx/libSceXml/src/AttributeList.hpp"
-#include "prx/libSceXml/src/Document.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
@@ -15,6 +14,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace XmlDom {
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function);
+}
 
 namespace XmlSax {
 
@@ -169,7 +172,7 @@ int Fail(ParserState* state, int status) {
 
 struct Tag {
     std::string name;
-    std::vector<XmlDom::Attribute> attributes;
+    std::vector<std::pair<std::string, std::string>> attributes;
     bool selfClosing = false;
 };
 
@@ -365,7 +368,7 @@ std::size_t ReadStartTag(std::string_view in, std::size_t at, bool resolveEntity
             decodedValue.assign(rawValue);
         }
         for (const auto& existing : tag.attributes) {
-            if (existing.name == attributeName) {
+            if (existing.first == attributeName) {
                 status = ErrorDuplicateAttribute;
                 return close + 1;
             }
@@ -385,11 +388,18 @@ bool CallReference(ParserState* state, int kind, std::string_view text) {
     return Vtable(state).reference(state->handler, state->userData, kind, &string) != 0;
 }
 
-bool CallStartElement(ParserState* state, Tag& tag) {
+bool CallStartElement(ParserState* state, const Tag& tag) {
     XmlHandle list{nullptr};
-    XmlDom::ContainerInitialize(&list, state->initializer, std::move(tag.attributes));
-    int result;
+    const int status = XmlDom::ContainerInitialize(&list, state->initializer);
+    int result = 0;
     try {
+        if (status == 0) {
+            for (const auto& attribute : tag.attributes) {
+                const XmlString name = Make(attribute.first);
+                const XmlString value = Make(attribute.second);
+                XmlDom::ContainerAddAttribute(&list, &name, &value);
+            }
+        }
         const XmlString name = Make(tag.name);
         result = Vtable(state).startElement(state->handler, state->userData, &name, &list);
     } catch (...) {
@@ -554,7 +564,6 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
         combined.append(in);
         in = combined;
     }
-
     if (!doc.started) {
         const bool partialBom1 = in.size() == 1 && static_cast<unsigned char>(in[0]) == 0xef;
         const bool partialBom2 = in.size() == 2 && static_cast<unsigned char>(in[0]) == 0xef &&
