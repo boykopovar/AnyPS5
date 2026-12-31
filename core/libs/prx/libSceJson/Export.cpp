@@ -1848,12 +1848,8 @@ const Value* APS5_VABI _ZNK3sce4Json5Value7getRootEv_nid_no_patch(const Value* s
 }
 APS5_EXPORT("47s0O9-6E-0", _ZNK3sce4Json5Value7getRootEv_nid_no_patch);
 
-void RequireValue(Value* value, const char* function) {
-    if (!value || !GuestReadable_nid_no_patch(value, sizeof(Value)) || !GuestWritable_nid_no_patch(value, sizeof(Value))) GuestFault_nid_no_patch(function);
-}
-
 void APS5_VABI _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(Value* self, const Value* parent) {
-    RequireValue(self, __func__);
+    RequireGuestObject(self, __func__);
     SetParent(*self, parent);
 }
 APS5_EXPORT("M-tWavI4cgg", _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch);
