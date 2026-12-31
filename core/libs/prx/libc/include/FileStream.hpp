@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -143,10 +144,12 @@ struct FileStreamGate {
     std::FILE* pushbackHandle = nullptr;
     std::string pushedBackBytes;
 #ifdef __GLIBC__
-    bool positionedForWrite = false;
-    const char* positionedReadBase = nullptr;
-    const char* positionedReadPtr = nullptr;
-    const char* positionedReadEnd = nullptr;
+    struct PositionedRead {
+        const char* base = nullptr;
+        const char* pointer = nullptr;
+        const char* end = nullptr;
+    };
+    std::map<std::FILE*, PositionedRead> positionedReads;
 #endif
 };
 
@@ -275,36 +278,30 @@ public:
     bool PushbackLive() const { return !PushedBackBytes().empty(); }
     void ClearPushback() { ClearPushbackFor(LoadHandleAtomic_nid_no_patch()); }
 #ifdef __GLIBC__
-    void ClearPositioned() {
-        if (!_gate_nid_no_patch) return;
-        auto& gate = *_gate_nid_no_patch;
-        gate.positionedForWrite = false;
-        gate.positionedReadBase = nullptr;
-        gate.positionedReadPtr = nullptr;
-        gate.positionedReadEnd = nullptr;
+    void ClearPositionedFor(std::FILE* native) {
+        if (!_gate_nid_no_patch || !native) return;
+        _gate_nid_no_patch->positionedReads.erase(native);
     }
+    void ClearPositioned() { ClearPositionedFor(LoadHandleAtomic_nid_no_patch()); }
     void NotePositioned() {
-        if (!_gate_nid_no_patch) return;
-        auto& gate = *_gate_nid_no_patch;
         auto* native = LoadHandleAtomic_nid_no_patch();
-        if (native && !::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr) {
-            gate.positionedForWrite = true;
-            gate.positionedReadBase = native->_IO_read_base;
-            gate.positionedReadPtr = native->_IO_read_ptr;
-            gate.positionedReadEnd = native->_IO_read_end;
+        if (!native || !_gate_nid_no_patch) return;
+        if (!::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr) {
+            _gate_nid_no_patch->positionedReads[native] = {native->_IO_read_base, native->_IO_read_ptr, native->_IO_read_end};
         } else {
-            ClearPositioned();
+            ClearPositionedFor(native);
         }
     }
     bool PositionedSinceReadUnlocked(std::FILE* native) const {
-        if (!_gate_nid_no_patch) return false;
-        const auto& gate = *_gate_nid_no_patch;
-        return gate.positionedForWrite &&
-            (native->_flags & 0x100) == 0 &&
+        if (!native || !_gate_nid_no_patch) return false;
+        const auto& positionedReads = _gate_nid_no_patch->positionedReads;
+        const auto entry = positionedReads.find(native);
+        if (entry == positionedReads.end()) return false;
+        return (native->_flags & 0x100) == 0 &&
             native->_IO_save_base == nullptr &&
-            native->_IO_read_base == gate.positionedReadBase &&
-            native->_IO_read_ptr == gate.positionedReadPtr &&
-            native->_IO_read_end == gate.positionedReadEnd;
+            native->_IO_read_base == entry->second.base &&
+            native->_IO_read_ptr == entry->second.pointer &&
+            native->_IO_read_end == entry->second.end;
     }
 #endif
 
@@ -492,7 +489,8 @@ public:
         _guest = {};
         ClearPushback();
 #ifdef __GLIBC__
-        ClearPositioned();
+        ClearPositionedFor(LoadHandleAtomic_nid_no_patch());
+        ClearPositionedFor(handle);
 #endif
         guestError = false;
         randomDevice = false;
@@ -680,6 +678,9 @@ public:
         if (kept >= 0) ::flockfile(previous);
         const bool standardNative = previous == stdin || previous == stdout || previous == stderr;
         const std::uint32_t explicitLocks = standardNative ? 0 : SuspendExplicitNativeLocks_nid_no_patch(previous);
+#ifdef __GLIBC__
+        ClearPositionedFor(previous);
+#endif
         StoreHandleAtomic_nid_no_patch(std::freopen(filename.c_str(), mode, previous));
         if (auto* const reopened = LoadHandleAtomic_nid_no_patch()) ResumeExplicitNativeLocks_nid_no_patch(reopened, explicitLocks);
         else if (standardNative) ReleaseExplicitNativeLocks_nid_no_patch(previous);

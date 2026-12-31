@@ -2994,6 +2994,41 @@ static void CheckAliasPositionedWriteAfterRead(const std::string& base) {
 #endif
 }
 
+static void CheckClosedAliasesKeepPositionedWriteAcrossReopen(const std::string& base) {
+#ifdef __GLIBC__
+    const std::string first = base + ".closed-alias-positioned.first";
+    const std::string second = base + ".closed-alias-positioned.second";
+    auto seed = [](const std::string& path, const char* text) {
+        FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
+        Require(stream != nullptr && fputs_nid_postfix(text, stream) >= 0 && fclose_nid_postfix(stream) == 0,
+            "Seeding a closed-alias positioned-write file");
+    };
+    seed(first, "0123456789");
+    seed(second, "abcdefghij");
+    std::FILE* const native = std::tmpfile();
+    Require(native != nullptr, "Creating a shared native stream for closed aliases");
+    FileStream a(native);
+    FileStream b(native);
+    Require(fclose_nid_postfix(&a) == 0 && !a.IsOpen() && !b.IsOpen(), "Closing the shared stream must detach both aliases");
+    Require(freopen_nid_postfix(first.c_str(), "r+b", &a) == &a, "Reopening the first closed alias");
+    Require(fgetc_nid_postfix(&a) == '0' && fseek_nid_postfix(&a, 2, SEEK_SET) == 0,
+        "Positioning the first reopened alias");
+    Require(freopen_nid_postfix(second.c_str(), "r+b", &b) == &b, "Reopening the second closed alias");
+    Require(fgetc_nid_postfix(&b) == 'a' && fseek_nid_postfix(&b, 3, SEEK_SET) == 0,
+        "Positioning the second reopened alias");
+    Require(fputs_nid_postfix("XY", &a) >= 0, "Writing through the first reopened alias");
+    Require(fclose_nid_postfix(&a) == 0, "Closing the first reopened alias");
+    Require(fputs_nid_postfix("ZW", &b) >= 0, "Writing through the second reopened alias after closing the first");
+    Require(fclose_nid_postfix(&b) == 0, "Closing the second reopened alias");
+    Require(ReadWhole(first) == "01XY456789", "Reopening a sibling alias moved its positioned write");
+    Require(ReadWhole(second) == "abcZWfghij", "Reopening a sibling alias lost its own positioned write");
+    Require(std::remove(first.c_str()) == 0 && std::remove(second.c_str()) == 0,
+        "Removing the closed-alias positioned-write files");
+#else
+    static_cast<void>(base);
+#endif
+}
+
 static void CheckAliasSynchronizationSkipsLaterRegistrations() {
     FileStream stream(std::tmpfile());
     FileStream alias(stream.GetHandle());
@@ -3283,6 +3318,7 @@ int main(int argc, char** argv) {
     CheckWideStateAfterAliasReopen(argv[1]);
     CheckPushbackStateAfterAliasReopen();
     CheckAliasPositionedWriteAfterRead(argv[1]);
+    CheckClosedAliasesKeepPositionedWriteAcrossReopen(argv[1]);
     CheckAliasSynchronizationSkipsLaterRegistrations();
     CheckUpdateStreamReadsAfterWrites(argv[1]);
     CheckUnbufferedStreamReadsAfterWrites(argv[1]);
