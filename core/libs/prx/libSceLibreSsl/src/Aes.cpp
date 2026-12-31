@@ -236,6 +236,18 @@ int APS5_VABI AES_set_decrypt_key_nid_postfix(const unsigned char* userKey, int 
     return SetKey(userKey, bits, key, true, __func__);
 }
 
+void APS5_VABI AesEncryptBlock_nid_no_patch(const unsigned char* in, unsigned char* out, const AesKey* key) {
+    const auto& k = RequireKey(key, __func__);
+    RequireBlocks(in, out, BlockSize, __func__);
+    EncryptBlock(in, out, k);
+}
+
+void APS5_VABI AesDecryptBlock_nid_no_patch(const unsigned char* in, unsigned char* out, const AesKey* key) {
+    const auto& k = RequireKey(key, __func__);
+    RequireBlocks(in, out, BlockSize, __func__);
+    DecryptBlock(in, out, k);
+}
+
 void APS5_VABI AES_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key) {
     const auto k = ReadKey(key, __func__);
     RequireBlocks(in, out, BlockSize, __func__);
