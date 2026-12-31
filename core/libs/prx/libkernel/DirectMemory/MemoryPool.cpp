@@ -2,6 +2,7 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include "prx/libkernel/KernelErrors.hpp"
@@ -60,17 +62,31 @@ struct WaitStateLock {
     std::optional<TimedWait::DeliveryDeferral> deferral{};
 #endif
 
-    void lock() {
+    void adopt() {
 #ifndef _WIN32
         deferral.emplace();
 #endif
+    }
+
+    void lock() {
+#ifdef _WIN32
         mutex.lock();
+#else
+        for (;;) {
+            deferral.emplace();
+            if (mutex.try_lock()) return;
+            deferral.reset();
+            TimedWait::DeliverDeferred();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+#endif
     }
 
     void unlock() {
         mutex.unlock();
 #ifndef _WIN32
         deferral.reset();
+        TimedWait::DeliverDeferred();
 #endif
     }
 };
@@ -93,8 +109,7 @@ struct PhysicalMemoryPool {
         uint64_t cur;
         if (start >= end || !RoundUp(start, align, cur)) return SCE_KERNEL_ERROR_EAGAIN;
 
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         const size_t pageCount = static_cast<size_t>(alignedLen / kPage);
 
         while (cur <= end && alignedLen <= end - cur) {
@@ -122,8 +137,7 @@ struct PhysicalMemoryPool {
     DirectMemoryReleaseClaim TryClaimRelease(uint64_t start, size_t len, bool requireAllocated) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return DirectMemoryReleaseClaim::Refused;
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
         if (!_claimed(lo, hi) && DirectMemoryTryAddReleaseClaim(lo, hi)) return DirectMemoryReleaseClaim::Claimed;
         return DirectMemoryReleaseClaim::Busy;
@@ -132,47 +146,47 @@ struct PhysicalMemoryPool {
     DirectMemoryReleaseClaim AwaitReleaseClaim(uint64_t start, size_t len, bool requireAllocated) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return DirectMemoryReleaseClaim::Refused;
-#ifndef _WIN32
-        struct DeliverAfterUnlock {
-            ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
-        } deliverAfterUnlock;
-#endif
-        WaitStateLock stateLock{_mutex};
-        std::unique_lock<WaitStateLock> lock(stateLock);
-        if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
-        if (!_claimed(lo, hi) && !DirectMemoryMapHeld(lo, hi)) return DirectMemoryReleaseClaim::Busy;
-        ++_releaseWaiters;
-        bool active = true;
-        ReleaseWaiterExit exitContext{this, &active};
-        TimedWait::ThreadExitCleanup exitCleanup;
-        exitCleanup.Register(ReleaseClaimWaiterOnThreadExit, &exitContext);
-        _claimFinished.Wait(lock);
-        exitCleanup.Unregister();
-        if (active) {
-            active = false;
-            --_releaseWaiters;
+        {
+            std::unique_lock<std::mutex> normalLock(_mutex);
+            if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
+            if (!_claimed(lo, hi) && !DirectMemoryMapHeld(lo, hi)) return DirectMemoryReleaseClaim::Busy;
+            WaitStateLock stateLock{_mutex};
+            stateLock.adopt();
+            std::unique_lock<WaitStateLock> lock(stateLock, std::adopt_lock);
+            normalLock.release();
+            ++_releaseWaiters;
+            bool active = true;
+            ReleaseWaiterExit exitContext{this, &active};
+            TimedWait::ThreadExitCleanup exitCleanup;
+            exitCleanup.Register(ReleaseClaimWaiterOnThreadExit, &exitContext);
+            _claimFinished.Wait(lock);
+            exitCleanup.Unregister();
+            if (active) {
+                active = false;
+                --_releaseWaiters;
+            }
         }
-        if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
+        if (requireAllocated) {
+            std::lock_guard<std::mutex> normalLock(_mutex);
+            if (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi)) return DirectMemoryReleaseClaim::Refused;
+        }
         return DirectMemoryReleaseClaim::Busy;
     }
 
     size_t ReleaseWaiters() {
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         return _releaseWaiters;
     }
 
     void WakeReleaseClaims() {
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         _claimFinished.NotifyAll();
     }
 
     void FinishRelease(uint64_t start, size_t len) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return;
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         try {
             (void)_releaseLocked(lo, hi, false);
         } catch (...) {
@@ -187,8 +201,7 @@ struct PhysicalMemoryPool {
     void AbandonRelease(uint64_t start, size_t len) noexcept {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return;
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         DirectMemoryRemoveReleaseClaim(lo);
         _claimFinished.NotifyAll();
     }
@@ -200,8 +213,7 @@ struct PhysicalMemoryPool {
     }
 
     bool FindTypeRun(uint64_t offset, uint64_t low, uint64_t high, int64_t* start, int64_t* end, int* memoryType) {
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         BlockMap::const_iterator next = _blocks.upper_bound(offset);
         if (next == _blocks.begin() || std::prev(next)->second.end <= offset) return false;
         BlockMap::const_iterator first = std::prev(next);
@@ -216,8 +228,7 @@ struct PhysicalMemoryPool {
 
     bool Find(uint64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType) {
         if (!start || !end || !memoryType || offset >= kPoolBytes) return false;
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         BlockMap::const_iterator it = _blocks.upper_bound(offset);
         if (it != _blocks.begin() && std::prev(it)->second.end > offset) --it;
         else if (!findNext || it == _blocks.end()) return false;
@@ -229,8 +240,7 @@ struct PhysicalMemoryPool {
     }
 
     bool Retype(uint64_t start, size_t len, int memoryType, DirectMemoryBlocks* spares = nullptr) {
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         return _retypeLocked(start, len, memoryType, spares);
     }
 
@@ -245,8 +255,7 @@ struct PhysicalMemoryPool {
         uint64_t cur = searchStart > 0 ? std::min<uint64_t>(static_cast<uint64_t>(searchStart) & ~(kPage - 1), kPoolBytes) : 0;
         const uint64_t limit = searchEnd > 0 ? std::min<uint64_t>((static_cast<uint64_t>(searchEnd) + kPage - 1) & ~(kPage - 1), kPoolBytes) : 0;
 
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         uint64_t bestStart = 0;
         uint64_t bestSize = 0;
 
@@ -279,8 +288,7 @@ struct PhysicalMemoryPool {
         const uint64_t lim = std::min<uint64_t>(limit, kPoolBytes);
         if (offset >= lim) return 0;
 
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         uint64_t cur = offset & ~(kPage - 1);
         size_t run = 0;
         while (cur <= lim && kPage <= lim - cur && !_used[cur / kPage]) {
@@ -374,8 +382,7 @@ private:
     bool _release(uint64_t start, size_t len, bool requireAllocated) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return false;
-        WaitStateLock stateLock{_mutex};
-        std::lock_guard<WaitStateLock> lock(stateLock);
+        std::lock_guard<std::mutex> lock(_mutex);
         return _releaseLocked(lo, hi, requireAllocated);
     }
 

@@ -14,7 +14,10 @@
 namespace {
 
 constexpr int SigUsr1 = 30;
+constexpr int ProtectReadWrite = 3;
+constexpr int RaiseRounds = 500;
 constexpr auto Limit = std::chrono::seconds(5);
+constexpr auto RaiseLimit = std::chrono::seconds(3);
 constexpr auto Settle = std::chrono::milliseconds(50);
 
 void Check(bool value, const char* what) {
@@ -35,6 +38,17 @@ struct Worker {
 
 std::atomic<bool> handlerEntered{false};
 std::atomic<bool> handlerMayExit{false};
+std::atomic<int> deliveries{0};
+std::atomic<bool> stopLoops{false};
+std::atomic<unsigned long long> allocRounds{0};
+std::atomic<unsigned long long> retypeRounds{0};
+
+struct LoopContext {
+    int64_t size = 0;
+    std::size_t page = 0;
+    int64_t mappedPhys = -1;
+    void* mappedAddr = nullptr;
+};
 
 void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
@@ -56,6 +70,48 @@ void APS5_VABI ExitingHandler(int, void*) {
     handlerEntered.store(true);
     while (!handlerMayExit.load()) std::this_thread::yield();
     scePthreadExit(nullptr);
+}
+
+void APS5_VABI ReturningHandler(int, void*) {
+    deliveries.fetch_add(1);
+}
+
+void* APS5_VABI AllocLoop(void* opaque) {
+    const auto& ctx = *static_cast<const LoopContext*>(opaque);
+    while (!stopLoops.load()) {
+        int64_t phys = -1;
+        Check(sceKernelAllocateDirectMemory(0, ctx.size, ctx.page, ctx.page, 0, &phys) == 0, "alloc loop");
+        Check(sceKernelReleaseDirectMemory(phys, ctx.page) == 0, "release loop");
+        allocRounds.fetch_add(1);
+    }
+    return nullptr;
+}
+
+void* APS5_VABI RetypeLoop(void* opaque) {
+    const auto& ctx = *static_cast<const LoopContext*>(opaque);
+    unsigned long long round = 0;
+    while (!stopLoops.load()) {
+        const int type = (round & 1ULL) != 0 ? 3 : 0;
+        Check(sceKernelMtypeprotect(ctx.mappedAddr, ctx.page, type, ProtectReadWrite) == 0, "mtypeprotect loop");
+        ++round;
+        retypeRounds.fetch_add(1);
+    }
+    return nullptr;
+}
+
+void RaiseRepeatedly(Pthread target, int round) {
+    const int before = deliveries.load();
+    Check(sceKernelRaiseException(target, SigUsr1) == 0, "raise");
+    const auto deadline = std::chrono::steady_clock::now() + RaiseLimit;
+    while (deliveries.load() == before) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "failed: raise %d was not delivered within 3s (alloc=%llu retype=%llu)\n",
+                round, allocRounds.load(), retypeRounds.load());
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
+        std::this_thread::yield();
+    }
 }
 
 void* APS5_VABI Releaser(void* opaque) {
@@ -153,14 +209,85 @@ void ClaimWaitExitWithLiveWaiter() {
     CheckPoolUsable(size, page);
 }
 
+void RaiseDuringAllocLoop() {
+    constexpr std::size_t page = PS5_PAGE_SIZE;
+    const auto size = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+    LoopContext ctx{size, page, -1, nullptr};
+    deliveries.store(0);
+    stopLoops.store(false);
+    allocRounds.store(0);
+    retypeRounds.store(0);
+
+    Pthread allocator = nullptr;
+    Check(scePthreadCreate(&allocator, nullptr, AllocLoop, &ctx, "alloc_loop") == 0, "create allocator");
+    const auto startDeadline = std::chrono::steady_clock::now() + Limit;
+    while (allocRounds.load() == 0) {
+        Check(std::chrono::steady_clock::now() < startDeadline, "allocator did not start");
+        std::this_thread::yield();
+    }
+
+    for (int round = 0; round < RaiseRounds; ++round) RaiseRepeatedly(allocator, round);
+
+    stopLoops.store(true);
+    Check(scePthreadJoin(allocator, nullptr) == 0, "join allocator");
+    Check(sceKernelRemoveExceptionHandler(SigUsr1) == 0, "remove handler");
+    CheckPoolUsable(size, page);
+}
+
+void RaiseDuringAllocAndMtypeprotect() {
+    constexpr std::size_t page = PS5_PAGE_SIZE;
+    const auto size = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+    int64_t mappedPhys = -1;
+    void* mappedAddr = nullptr;
+    Check(sceKernelAllocateDirectMemory(0, size, page, page, 0, &mappedPhys) == 0, "alloc mapped page");
+    Check(sceKernelMapDirectMemory(&mappedAddr, page, ProtectReadWrite, 0, mappedPhys, 0) == 0, "map direct page");
+
+    LoopContext ctx{size, page, mappedPhys, mappedAddr};
+    deliveries.store(0);
+    stopLoops.store(false);
+    allocRounds.store(0);
+    retypeRounds.store(0);
+
+    Pthread allocator = nullptr;
+    Pthread retyper = nullptr;
+    Check(scePthreadCreate(&allocator, nullptr, AllocLoop, &ctx, "alloc_loop") == 0, "create allocator");
+    Check(scePthreadCreate(&retyper, nullptr, RetypeLoop, &ctx, "retype_loop") == 0, "create retyper");
+    const auto startDeadline = std::chrono::steady_clock::now() + Limit;
+    while (allocRounds.load() == 0 || retypeRounds.load() == 0) {
+        Check(std::chrono::steady_clock::now() < startDeadline, "loop threads did not start");
+        std::this_thread::yield();
+    }
+
+    for (int round = 0; round < RaiseRounds; ++round) {
+        RaiseRepeatedly((round & 1) == 0 ? allocator : retyper, round);
+    }
+
+    stopLoops.store(true);
+    Check(scePthreadJoin(allocator, nullptr) == 0, "join allocator");
+    Check(scePthreadJoin(retyper, nullptr) == 0, "join retyper");
+    Check(sceKernelRemoveExceptionHandler(SigUsr1) == 0, "remove handler");
+    Check(sceKernelMunmap(reinterpret_cast<uint64_t>(mappedAddr), page) == 0, "unmap direct page");
+    Check(sceKernelReleaseDirectMemory(mappedPhys, page) == 0, "release mapped page");
+    CheckPoolUsable(size, page);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Check(argc == 2, "expected one test case name");
-    Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
     const std::string_view testCase(argv[1]);
-    if (testCase == "claim_wait_exit") ClaimWaitExit();
-    else if (testCase == "claim_wait_exit_with_live_waiter") ClaimWaitExitWithLiveWaiter();
-    else Check(false, "unknown test case");
+    if (testCase == "claim_wait_exit") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
+        ClaimWaitExit();
+    } else if (testCase == "claim_wait_exit_with_live_waiter") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
+        ClaimWaitExitWithLiveWaiter();
+    } else if (testCase == "raise_during_alloc_loop") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ReturningHandler)) == 0, "install handler");
+        RaiseDuringAllocLoop();
+    } else if (testCase == "raise_during_alloc_and_mtypeprotect") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ReturningHandler)) == 0, "install handler");
+        RaiseDuringAllocAndMtypeprotect();
+    } else Check(false, "unknown test case");
     return 0;
 }
