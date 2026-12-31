@@ -816,6 +816,50 @@ void DccSrgbClearTests(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     }
 }
 
+void Dcc565ClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    constexpr std::uint32_t Color565Info = 0x9040u;
+    std::vector<std::unique_ptr<Block>> blocks;
+    struct ClearTargets {
+        AgcDriver::VulkanDevice& device;
+        ~ClearTargets() {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            device.SubmitRecorded(true);
+            device.WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
+            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        }
+    } clearTargets{device};
+    for (const auto samples : {2u, 4u, 8u}) {
+        if (selectedSamples != 0 && samples != selectedSamples) continue;
+        for (const auto& [key, expected] : {std::pair{std::uint8_t{0x00}, std::uint16_t{0x0000u}}, std::pair{std::uint8_t{0xc0}, std::uint16_t{0xffffu}}}) {
+            blocks.push_back(std::make_unique<Block>(layout.Bytes() * samples));
+            auto& source = *blocks.back();
+            std::memset(source.data, 0x5a, source.bytes);
+            blocks.push_back(std::make_unique<Block>(BlockBytes));
+            auto& metadata = *blocks.back();
+            std::memset(metadata.data, key, metadata.bytes);
+            auto target = DecodeTargetInfo(source.Address(), samples, Color565Info);
+            target.dccAddress = metadata.Address();
+            target.dccPipeAligned = true;
+            Draw(device, target, false, Float32Export, Program(Color{0.25f, 0.5f, 0.75f, 0.125f}, Float32Export, 0u), false, true);
+            blocks.push_back(std::make_unique<Block>(layout.Bytes()));
+            auto& resolved = *blocks.back();
+            std::memset(resolved.data, 0xa5, resolved.bytes);
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+            pass.source = target;
+            pass.targets = {DecodeTargetInfo(resolved.Address(), 1u, Color565Info)};
+            device.ColorMetadataPass(pass);
+            const auto stored = ReadBack(device, resolved);
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) Require(stored[layout.Offset(x, y) / 2u] == expected, "a multisampled 5_6_5 DCC clear did not resolve to its clear color");
+            }
+            programCount = 0;
+        }
+    }
+}
+
 void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     const auto expectRange = [](std::string_view message, const char* plane, std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
@@ -1903,6 +1947,7 @@ int main(int argc, char** argv) {
             const auto samples = argc == 2 ? 0u : std::string_view(argv[2]) == "2" ? 2u : std::string_view(argv[2]) == "4" ? 4u : std::string_view(argv[2]) == "8" ? 8u : 0u;
             Require(argc == 2 || samples != 0, "unknown DCC test sample count");
             try {
+                Dcc565ClearTests(*device, samples);
                 DccFastClearTests(*device, samples);
                 DccRefillTests(*device, samples);
                 DccReplacementTests(*device, samples);

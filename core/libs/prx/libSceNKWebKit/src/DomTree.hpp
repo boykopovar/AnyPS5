@@ -98,6 +98,7 @@ struct LoadedPage {
     String encoding;
     OriginSettings originSettings;
     bool isHttpEquivEnabled{true};
+    std::vector<std::string> secureSchemes{};
 };
 
 struct ParserEnvironment {
@@ -109,11 +110,15 @@ struct ParserEnvironment {
     std::function<void(const Document& document)> willRemoveBody{};
 };
 
+enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };
+
 struct UnsupportedState {
     bool hasContentSecurityPolicy{};
     bool isBaseUrlUnknown{};
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
+    bool hasUncertainFormAction{};
+    InsecureContent insecureContent{};
 };
 
 NodeType TypeOf(const Node& node);
