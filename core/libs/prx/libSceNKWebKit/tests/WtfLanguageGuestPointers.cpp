@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,7 +12,20 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
 
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
@@ -43,10 +57,10 @@ static bool Throws(Function function) {
 
 static unsigned char* MapPages() {
 #ifdef _WIN32
-    void* pages = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* pages = VirtualAlloc(nullptr, HostPageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(pages != nullptr);
 #else
-    void* pages = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* pages = mmap(nullptr, HostPageSize() * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(pages != MAP_FAILED);
 #endif
     return static_cast<unsigned char*>(pages);
@@ -55,9 +69,9 @@ static unsigned char* MapPages() {
 static void Protect(unsigned char* page, bool readable) {
 #ifdef _WIN32
     DWORD previous = 0;
-    Require(VirtualProtect(page, 4096, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(page, HostPageSize(), readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
 #else
-    Require(mprotect(page, 4096, readable ? PROT_READ : PROT_NONE) == 0);
+    Require(mprotect(page, HostPageSize(), readable ? PROT_READ : PROT_NONE) == 0);
 #endif
 }
 
@@ -65,7 +79,7 @@ static void UnmapPages(unsigned char* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
@@ -94,8 +108,9 @@ int main() {
     const String fr = Make("fr");
     const String de = Make("de_DE");
     unsigned char* pages = MapPages();
-    Protect(pages + 4096, false);
-    const auto* crossing = reinterpret_cast<const StringVector*>(pages + 4096 - 8);
+    const std::size_t pageSize = HostPageSize();
+    Protect(pages + pageSize, false);
+    const auto* crossing = reinterpret_cast<const StringVector*>(pages + pageSize - 8);
     Require(Throws([&] { override(crossing); return 0; }));
     Require(Throws([&] { return best(&english, crossing, &exact); }));
 
@@ -108,7 +123,7 @@ int main() {
     Require(OverrideSize() == 0 && exact);
 
     auto* strings = reinterpret_cast<StringImpl**>(pages + 64);
-    std::memset(pages + 16, 0, 4096 - 16);
+    std::memset(pages + 16, 0, pageSize - 16);
     strings[0] = us.impl;
     strings[1] = fr.impl;
     strings[2] = de.impl;

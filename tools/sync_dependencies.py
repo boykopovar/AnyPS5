@@ -170,7 +170,8 @@ def linked_operations(rows):
             if not math.isfinite(gap):
                 raise ValueError(f"operation {index} has a nonfinite synchronization gap")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
-            if index not in previous or costs[source] > costs[previous[index]]:
+            if (index not in previous or costs[source] > costs[previous[index]] or
+                    (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]
@@ -282,8 +283,12 @@ def main():
                 result["hotspots"] = hotspots(source)
         serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.dot:
-            with args.dot.open("x", encoding="utf-8") as dot_output:
-                dot_output.write(dot(result))
+            try:
+                dot_bytes = dot(result).encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(f"{args.dot}: DOT output cannot be encoded as UTF-8: {error}") from error
+            with args.dot.open("xb") as dot_output:
+                dot_output.write(dot_bytes)
         write_stdout(serialized)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))

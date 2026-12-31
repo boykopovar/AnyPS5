@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -64,6 +65,47 @@ bool ReadGuestDomainString(const char* src, std::array<char, 256>& stackBuf, std
     outPtr = fallback.c_str();
     outLen = fallback.size();
     return true;
+}
+
+void RequireGuestCString(const char* source, const char* caller) {
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    for (;;) {
+        if (address > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), pageRemain)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        if (std::memchr(chunk.data(), '\0', pageRemain) != nullptr) {
+            errno = savedErrno;
+            return;
+        }
+        if (pageRemain > std::numeric_limits<std::size_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += pageRemain;
+    }
+}
+
+void RequireGuestWritableBytes(void* destination, std::size_t bytes, const char* caller) {
+    if (bytes == 0) return;
+    const int savedErrno = errno;
+    std::array<char, sizeof(char*)> current{};
+    if (bytes > current.size()
+        || !GuestCopyIn_nid_no_patch(current.data(), destination, bytes)
+        || !GuestWritable_nid_no_patch(destination, bytes)) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(caller);
+    }
+    errno = savedErrno;
 }
 
 bool IsIpAddress(const char* hostname, std::size_t hostLength) {
@@ -156,10 +198,12 @@ int APS5_VABI psl_is_cookie_domain_acceptable_nid_postfix(const NKWebKit::GuestP
 }
 
 int APS5_VABI psl_is_public_suffix_nid_postfix(const NKWebKit::GuestPslCtx* psl, const char* domain) {
+    if (domain) RequireGuestCString(domain, __func__);
     return psl_is_public_suffix(reinterpret_cast<const psl_ctx_t*>(psl), domain);
 }
 
 int APS5_VABI psl_is_public_suffix2_nid_postfix(const NKWebKit::GuestPslCtx* psl, const char* domain, int type) {
+    if (domain) RequireGuestCString(domain, __func__);
     return psl_is_public_suffix2(reinterpret_cast<const psl_ctx_t*>(psl), domain, type);
 }
 
@@ -215,10 +259,13 @@ NKWebKit::GuestPslCtx* APS5_VABI psl_load_fp_nid_postfix(FileStream* fp) {
 }
 
 const char* APS5_VABI psl_registrable_domain_nid_postfix(const NKWebKit::GuestPslCtx* psl, const char* domain) {
+    if (domain) RequireGuestCString(domain, __func__);
     return psl_registrable_domain(reinterpret_cast<const psl_ctx_t*>(psl), domain);
 }
 
 int APS5_VABI psl_str_to_utf8lower_nid_postfix(const char* str, const char* encoding, const char* locale, char** lower) {
+    if (str) RequireGuestCString(str, __func__);
+    if (lower) RequireGuestWritableBytes(lower, sizeof(*lower), __func__);
     return psl_str_to_utf8lower(str, encoding, locale, lower);
 }
 
@@ -235,6 +282,7 @@ int APS5_VABI psl_suffix_wildcard_count_nid_postfix(const NKWebKit::GuestPslCtx*
 }
 
 const char* APS5_VABI psl_unregistrable_domain_nid_postfix(const NKWebKit::GuestPslCtx* psl, const char* domain) {
+    if (domain) RequireGuestCString(domain, __func__);
     return psl_unregistrable_domain(reinterpret_cast<const psl_ctx_t*>(psl), domain);
 }
 

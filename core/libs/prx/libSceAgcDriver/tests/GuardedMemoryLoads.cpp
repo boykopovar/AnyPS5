@@ -2,6 +2,7 @@
 #include <spirv/unified1/spirv.hpp>
 #undef SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/GLSL.std.450.h>
+#include "RuntimeAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
 #include "SpirvBackend/SpirvEmitter.hpp"
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -45,8 +47,10 @@ struct LoadCase {
     bool written = false;
     bool store = false;
     bool atomic = false;
+    std::optional<std::uint32_t> liftedComponent = std::nullopt;
 };
 
+constexpr std::uint32_t LiftedOffsetDword = 1u;
 constexpr std::uint32_t FixtureBufferWord3 = 0x30001000u;
 
 using Coordinates = std::array<std::uint32_t, 3>;
@@ -94,6 +98,12 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
     memory.dataBits = test.bits;
     memory.dataDwords = test.components;
     memory.componentCount = test.components;
+    if (test.liftedComponent) {
+        memory.liftedOffsetSlot = 0;
+        memory.componentIndex = *test.liftedComponent;
+        memory.componentCount = 2;
+        memory.offset = 0x1000u;
+    }
     program.Resources().memoryInfo.push_back(memory);
     if (test.kind == ResourceKind::Scratch) {
         program.Info().scratchDwords = 16;
@@ -107,6 +117,8 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Buffers, {0}});
         program.Metadata().bindings.pushDataStartDword = 0;
         program.Metadata().bindings.memoryOffsetCount = 1;
+        program.Metadata().bindings.liftedOffsetCount = test.liftedComponent ? 1u : 0u;
+        require(program.Metadata().bindings.LiftedOffsetDword() == LiftedOffsetDword, "the lifted offset is not the second shader data word");
         auto& size = constant(records);
         auto& base = constant(valid ? 0x100u + misalignment : 0u);
         auto& format = constant(FixtureBufferWord3);
@@ -118,7 +130,7 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         }
         if (test.kind == ResourceKind::ScalarBuffer) emit(test.opcode, test.type, {&handle, byteOffset});
         else if (test.store || test.atomic) emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &constant(0x12345678u), &enabled});
-        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
+        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
@@ -153,8 +165,8 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
 
 class AccessTrace {
 public:
-    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0, const Invocation* invocation = nullptr, std::uint32_t bufferLength = BufferDwords, std::uint32_t descriptorOffset = 0)
-        : words(module), misalignment(misalignment), invocation(invocation), bufferLength(bufferLength), descriptorOffset(descriptorOffset) {
+    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0, const Invocation* invocation = nullptr, std::uint32_t bufferLength = BufferDwords, std::uint32_t descriptorOffset = 0, std::optional<std::uint32_t> liftedOffset = std::nullopt)
+        : words(module), misalignment(misalignment), invocation(invocation), bufferLength(bufferLength), descriptorOffset(descriptorOffset), liftedOffset(liftedOffset) {
         require(words.size() >= 5, "SPIR-V module header is missing");
         for (std::size_t offset = 5; offset < words.size();) {
             const auto count = words[offset] >> 16;
@@ -318,7 +330,7 @@ private:
             require(isGuestPointer(instruction[3]), "unknown array length in access fixture");
             if (invocation && rootName(instruction[3]).starts_with("buffers")) return SplitLoadDwords;
             if (rootName(instruction[3]).starts_with("buffers")) return bufferLength;
-            return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : 16;
+            return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : rootName(instruction[3]) == "gds" ? 16 + RuntimeAbi::GdsMetadataDwords : 16;
         case spv::OpUMod: return argument(3) % argument(4);
         case spv::OpUDiv: return argument(3) / argument(4);
         case spv::OpAtomicIDecrement: return 0;
@@ -326,12 +338,13 @@ private:
             if (invocation) {
                 const auto name = rootName(instruction[3]);
                 if (name == "gl_WorkGroupID") return invocation->hostGroup.at(value(definition(instruction[3]).back()));
+                if (name == "gl_LocalInvocationIndex") return invocation->lane;
                 if (name == "gl_SubgroupID") return invocation->lane / 32u;
                 if (name == "gl_SubgroupInvocationID") return invocation->lane % 32u;
             }
             require(!isGuestPointer(instruction[3]), "guest data unexpectedly controls a fixture access");
             require(rootName(instruction[3]) == "vsharp" || rootName(instruction[3]) == "scratch_pool_slot" || rootName(instruction[3]) == "gl_LocalInvocationIndex" || rootName(instruction[3]).find("subgroup") != std::string::npos, "unknown input to access condition");
-            if (rootName(instruction[3]) == "vsharp") return descriptorOffset;
+            if (rootName(instruction[3]) == "vsharp") return liftedOffset && value(definition(instruction[3]).back()) == LiftedOffsetDword ? *liftedOffset : descriptorOffset;
             return 0;
         default: throw std::runtime_error("unsupported opcode in access condition: " + std::to_string(opcode));
         }
@@ -342,6 +355,7 @@ private:
     const Invocation* invocation;
     std::uint32_t bufferLength;
     std::uint32_t descriptorOffset;
+    std::optional<std::uint32_t> liftedOffset;
     std::uint32_t entryFunction = 0;
     std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
     std::map<std::uint32_t, std::string> names;
@@ -475,6 +489,33 @@ int main() {
             expectRead(robust, false, 28, 0, 8, 0, 7);
             expectRead(robust, false, 32, 0, 8, 0, Unreachable);
             expectRead(robust, false, 16, 1, 4, 0, Unreachable);
+        }
+    });
+    run("scalar buffer bounds with a lifted offset", [] {
+        constexpr std::uint32_t records = 32u;
+        const auto expectRead = [&](bool robust, bool exact, std::uint32_t offset, std::uint32_t lifted, std::uint32_t component, std::uint32_t misalignment, std::uint32_t length, std::uint32_t viewOffset, std::uint32_t expected) {
+            LoadCase test{ResourceKind::ScalarBuffer, IrOpcode::ReadConstBuffer, IrType::U32};
+            test.liftedComponent = component;
+            const auto module = emitLoad(test, true, offset, records, robust, exact, true, misalignment);
+            const auto actual = AccessTrace(module, misalignment, nullptr, length, viewOffset, lifted).Run();
+            const auto reads = expected == Unreachable && !robust ? std::vector<std::uint32_t>{} : std::vector<std::uint32_t>{expected};
+            require(actual == reads, "scalar read at offset " + std::to_string(offset) + " plus lifted " + std::to_string(lifted) + ", component " + std::to_string(component) + " of " + std::to_string(records) + " bytes, base " + std::to_string(misalignment) + " modulo 4, binding of " + std::to_string(length) + " dwords from " + std::to_string(viewOffset) + ", robust " + std::to_string(robust) + ", exact " + std::to_string(exact) + ": read " + (actual.empty() ? "nothing" : std::to_string(actual.front())));
+        };
+        for (const auto& [robust, exact] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+            for (const std::uint32_t viewOffset : {0u, 16u}) {
+                const auto first = viewOffset / 4u;
+                expectRead(robust, exact, 12, 16, 0, 1, BufferDwords, viewOffset, first + 7u);
+                expectRead(robust, exact, 12, 12, 1, 1, BufferDwords, viewOffset, first + 7u);
+                expectRead(robust, exact, 12, 20, 0, 1, BufferDwords, viewOffset, Unreachable);
+                expectRead(robust, exact, 12, 16, 1, 1, BufferDwords, viewOffset, Unreachable);
+                expectRead(robust, exact, 12, 0xfffffffcu, 0, 1, BufferDwords, viewOffset, Unreachable);
+                expectRead(robust, exact, 4, 0xfffffffcu, 1, 1, BufferDwords, viewOffset, first + 1u);
+            }
+        }
+        for (const bool robust : {false, true}) {
+            expectRead(robust, false, 12, 16, 0, 0, 8, 0, 7);
+            expectRead(robust, false, 12, 16, 1, 0, 8, 0, Unreachable);
+            expectRead(robust, false, 12, 4, 0, 1, 4, 0, Unreachable);
         }
     });
     run("coherent buffer high word", [] {

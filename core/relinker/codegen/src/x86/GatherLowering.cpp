@@ -1,5 +1,6 @@
 #include <codegen/x86/GatherLowering.hpp>
 #include <codegen/x86/VexEncoding.hpp>
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <string>
@@ -44,15 +45,26 @@ void _address(StubBodyBuilder& body, const GatherOperands& operands, const std::
         throw CodegenException(std::string(operands.Name) + " stack displacement does not fit after spilling");
     const std::uint8_t base = operands.Base ? *operands.Base : 5;
     const std::uint8_t scale = operands.Scale == 8 ? 3 : operands.Scale == 4 ? 2 : operands.Scale == 2 ? 1 : 0;
-    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(0x48 | ((address & 8) >> 1) | ((address & 8) >> 2) | ((base & 8) >> 3)), 0x8D,
+    const bool address32 = std::find(operands.Memory.Prefixes.begin(), operands.Memory.Prefixes.end(), 0x67) != operands.Memory.Prefixes.end();
+    const auto rex = static_cast<std::uint8_t>(((address & 8) >> 1) | ((address & 8) >> 2) | ((base & 8) >> 3));
+    std::vector<std::uint8_t> bytes;
+    if (address32) {
+        bytes.push_back(0x67);
+        if (rex != 0) bytes.push_back(static_cast<std::uint8_t>(0x40 | rex));
+    } else {
+        bytes.push_back(static_cast<std::uint8_t>(0x48 | rex));
+    }
+    bytes.insert(bytes.end(), {0x8D,
         static_cast<std::uint8_t>((operands.Base ? 0x80 : 0x00) | ((address & 7) << 3) | 4),
-        static_cast<std::uint8_t>((scale << 6) | ((address & 7) << 3) | (base & 7))};
+        static_cast<std::uint8_t>((scale << 6) | ((address & 7) << 3) | (base & 7))});
     Append32(bytes, static_cast<std::int32_t>(displacement));
     body.Raw(bytes);
 }
 
 void _maskLoad(StubBodyBuilder& body, const GatherOperands& operands, const std::uint8_t destination, const std::uint8_t mask, const std::uint8_t address) {
-    std::vector<std::uint8_t> bytes = operands.Memory.Prefixes;
+    std::vector<std::uint8_t> bytes;
+    for (const auto prefix : operands.Memory.Prefixes)
+        if (prefix != 0x67) bytes.push_back(prefix);
     const auto header = Header(operands.DataBytes == 8 ? kMaskLoadDoubles : kMaskLoadSingles, destination, mask, false, (address & 8) != 0);
     bytes.insert(bytes.end(), header.begin(), header.end());
     bytes.push_back(static_cast<std::uint8_t>(((destination & 7) << 3) | (address & 7)));
@@ -100,8 +112,6 @@ std::optional<GatherOperands> DecodeGather(const std::uint8_t* data, const std::
     const auto index = static_cast<std::uint8_t>(((memory.Sib >> 3) & 7) | ((memory.RexIndexBase & 2) << 2));
     if (instruction->Reg == instruction->Vvvv || instruction->Reg == index || instruction->Vvvv == index) return std::nullopt;
     if (instruction->End != length) throw CodegenException(std::string(name) + " has trailing bytes");
-    for (const auto prefix : memory.Prefixes)
-        if (prefix == 0x67) throw CodegenException(std::string(name) + " with 32-bit addressing is not lowered");
     const bool noBase = memory.Mod == 0 && (memory.Sib & 7) == 5;
     std::optional<std::uint8_t> base;
     if (!noBase) base = static_cast<std::uint8_t>((memory.Sib & 7) | ((memory.RexIndexBase & 1) << 3));

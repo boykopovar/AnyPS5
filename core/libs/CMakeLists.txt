@@ -33,6 +33,7 @@ target_include_directories(nid_patcher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nid/i
 target_compile_features(nid_patcher PRIVATE cxx_std_20)
 
 if(MINGW)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mno-red-zone>)
     target_link_options(nid_patcher PRIVATE -municode -static -static-libgcc -static-libstdc++)
     include(CheckCXXSourceCompiles)
     set(CMAKE_REQUIRED_FLAGS -fno-asynchronous-unwind-tables)
@@ -705,13 +706,16 @@ if(BUILD_TESTING)
         endif()
         set(public_header_manifest "${CMAKE_CURRENT_BINARY_DIR}/public_headers.json")
         add_test(NAME public_headers COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --audit-only --manifest "${public_header_manifest}")
-        set_tests_properties(public_headers PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE FIXTURES_SETUP public_headers_manifest)
-        foreach(batch RANGE 0 255)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --audit-only
+            --compiler ${CMAKE_CXX_COMPILER} ${public_header_compiler_args} --manifest "${public_header_manifest}")
+        set_tests_properties(public_headers PROPERTIES TIMEOUT 300 FIXTURES_SETUP public_headers_manifest)
+        set(public_header_batch_count 64)
+        math(EXPR public_header_last_batch "${public_header_batch_count} - 1")
+        foreach(batch RANGE 0 ${public_header_last_batch})
             add_test(NAME public_headers_compile_${batch} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --compiler ${CMAKE_CXX_COMPILER} ${public_header_compiler_args}
-                --manifest "${public_header_manifest}" --batch-index ${batch} --batch-count 256)
-            set_tests_properties(public_headers_compile_${batch} PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED public_headers_manifest)
+                --manifest "${public_header_manifest}" --batch-index ${batch} --batch-count ${public_header_batch_count})
+            set_tests_properties(public_headers_compile_${batch} PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED public_headers_manifest)
         endforeach()
         add_test(NAME nid_gnu_hash COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/nid/tests/test_gnu_hash.py $<TARGET_FILE:nid_patcher>)
@@ -1061,6 +1065,9 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
     endif()
     if(WIN32)
+        add_test_executable(windows_library_red_zone_tests tests/WindowsLibraryRedZone.cpp)
+        target_include_directories(windows_library_red_zone_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME windows_library_red_zone COMMAND windows_library_red_zone_tests)
         add_test_executable(windows_write_watch_tests tests/WindowsWriteWatch.cpp)
         target_include_directories(windows_write_watch_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(windows_write_watch_tests PRIVATE _WIN32_WINNT=0x0A00 APS5_COUNT_MAPPING_QUERIES=1)
@@ -1242,6 +1249,17 @@ if(BUILD_TESTING)
     add_test(NAME guest_gnm_neo_retail COMMAND guest_gnm_neo_retail_tests)
     if(WIN32)
         set_tests_properties(guest_gnm_neo_retail PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGnmDriverForNeoMode>")
+    endif()
+
+    add_test_executable(guest_gnm_neo_submit_pointers_tests tests/GuestGnmNeoSubmitPointers.cpp)
+    target_include_directories(guest_gnm_neo_submit_pointers_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_gnm_neo_submit_pointers_tests PRIVATE libSceGnmDriverForNeoMode libc)
+    configure_windows_unwind(guest_gnm_neo_submit_pointers_tests)
+    add_test(NAME guest_gnm_neo_submit_pointers COMMAND guest_gnm_neo_submit_pointers_tests)
+    set_tests_properties(guest_gnm_neo_submit_pointers PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_gnm_neo_submit_pointers PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGnmDriverForNeoMode>")
     endif()
 

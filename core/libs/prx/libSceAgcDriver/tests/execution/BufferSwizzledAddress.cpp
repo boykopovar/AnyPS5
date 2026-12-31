@@ -26,6 +26,7 @@ constexpr std::uint32_t GcnFormat = 0x000a4facu;
 constexpr std::uint32_t AddTid = 1u << 23u;
 constexpr std::uint32_t SourceBytes = 8192u;
 constexpr std::size_t LowBytes = 65536u;
+constexpr std::uintptr_t GcnAddressLimit = std::uintptr_t{1} << 44u;
 alignas(256) std::array<std::uint8_t, SourceBytes> Source{};
 alignas(256) std::array<std::uint8_t, SourceBytes> Target{};
 alignas(256) std::array<std::uint32_t, Threads * 4u> Output{};
@@ -61,6 +62,8 @@ struct Case {
     bool addTid;
     bool swizzle;
     bool gcn = false;
+    std::uint32_t records = Records;
+    std::uint32_t oobSelect = 0u;
 };
 
 Case Load(Op op, bool idxen, bool offen, std::uint32_t offset, std::uint32_t stride, std::uint32_t indexStride, bool addTid = false, std::uint32_t immediate = 0u, bool swizzle = true) {
@@ -156,6 +159,13 @@ std::uint8_t* LowBlock() {
     return block;
 }
 
+bool GcnAddressable() {
+    if (reinterpret_cast<std::uintptr_t>(LowBlock()) + LowBytes <= GcnAddressLimit) return true;
+    Require(GuestArena::GuestAddressOffset != 0, "swizzled buffer: the guest arena block lies above the 44-bit GCN V# address range");
+    std::puts("GCN cases left out, the ASan guest arena offset places the block above the 44-bit GCN V# address range");
+    return false;
+}
+
 void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t wave) {
     const auto program = Program(test);
     Require(program.size() <= Code.size(), "swizzled buffer program is too long");
@@ -170,7 +180,8 @@ void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t w
         memoryUnderTest = LowBlock();
         results = LowBlock() + SourceBytes;
     }
-    const auto tested = Descriptor(memoryUnderTest, Records, test.stride, test.swizzle ? 0x80000000u : 0u, (test.gcn ? GcnFormat : (StructuredFormat & ~0x7ffffu) | selectors | (test.op.format << 12u)) | (test.indexStride << 21u) | (test.addTid ? AddTid : 0u));
+    const auto format = (test.gcn ? GcnFormat : (StructuredFormat & ~0x7ffffu) | selectors | (test.op.format << 12u)) | (test.indexStride << 21u) | (test.addTid ? AddTid : 0u) | (test.oobSelect << 28u);
+    const auto tested = Descriptor(memoryUnderTest, test.records, test.stride, test.swizzle ? 0x80000000u : 0u, format);
     const auto output = Descriptor(results, Threads * 16u, 0u, 0u, test.gcn ? GcnFormat : RawFormat);
     std::copy(tested.begin(), tested.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4u);
@@ -195,10 +206,19 @@ void Report(const Case& test, std::uint32_t wave, std::uint32_t position, std::u
                  wave, test.store, test.store ? test.op.store : test.op.load, test.idxen, test.offen, test.offset, test.immediate, test.stride, test.indexStride, test.addTid, test.swizzle, position, actual, expected);
 }
 
+bool InBounds(const Case& test, std::uint32_t thread, std::uint32_t wave, std::uint32_t component) {
+    if (test.records == 0u) return false;
+    const auto index = Index(test, thread, wave);
+    const auto offset = (test.offen ? test.offset : 0u) + test.immediate;
+    const auto componentOffset = offset + (!test.idxen && test.swizzle ? component * 4u : 0u);
+    const auto elementBytes = test.op.bytes;
+    return index < test.records && componentOffset + elementBytes <= test.stride;
+}
+
 void VerifyLoad(const Case& test, std::uint32_t wave) {
     for (std::uint32_t thread = 0u; thread < Threads; ++thread) {
         for (std::uint32_t component = 0u; component < test.op.components; ++component) {
-            const auto expected = Wide(Address(test, thread, wave, component), test.op.bytes);
+            const auto expected = InBounds(test, thread, wave, component) ? Wide(Address(test, thread, wave, component), test.op.bytes) : 0u;
             const auto actual = Output[thread * 4u + component];
             if (actual != expected) Report(test, wave, thread * 4u + component, actual, expected);
         }
@@ -213,6 +233,7 @@ void VerifyStore(const Case& test, std::uint32_t wave) {
     expected.fill(Fill);
     for (std::uint32_t thread = 0u; thread < Threads; ++thread) {
         for (std::uint32_t component = 0u; component < test.op.components; ++component) {
+            if (!InBounds(test, thread, wave, component)) continue;
             const std::uint32_t value = 0x70000000u + component * 0x01000000u + thread;
             const auto address = Address(test, thread, wave, component);
             for (std::uint32_t byte = 0u; byte < test.op.bytes; ++byte) expected[address + byte] = static_cast<std::uint8_t>(value >> (8u * byte));
@@ -291,6 +312,24 @@ std::vector<Case> Cases() {
     cases.push_back(Gcn(Load(Dword, true, true, 4u, 16u, 0u, true)));
     cases.push_back(Gcn(Load(Dwordx2, true, true, 4u, 16u, 0u)));
     cases.push_back(Gcn(Load(Dword, false, true, 4u, 16u, 0u)));
+    for (const auto records : {4u, 16u}) {
+        for (const auto oobSelect : {0u, 3u}) {
+            for (std::uint32_t indexStride = 0u; indexStride < 4u; ++indexStride) {
+                auto loadCase = Load(Dword, true, true, 8u, 16u, indexStride);
+                loadCase.records = records;
+                loadCase.oobSelect = oobSelect;
+                cases.push_back(loadCase);
+                auto vecLoad = Load(FormatXyzw, true, true, 0u, 16u, indexStride);
+                vecLoad.records = records;
+                vecLoad.oobSelect = oobSelect;
+                cases.push_back(vecLoad);
+                auto storeCase = Store(Dword, 8u, 16u, indexStride);
+                storeCase.records = records;
+                storeCase.oobSelect = oobSelect;
+                cases.push_back(storeCase);
+            }
+        }
+    }
     return cases;
 }
 }
@@ -300,9 +339,10 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto cases = Cases();
+        const auto gcnAddressable = GcnAddressable();
         for (const auto wave : {32u, 64u}) {
             for (const auto& test : cases) {
-                if (!test.gcn || wave == 64u) Run(*device, test, wave);
+                if (!test.gcn || (wave == 64u && gcnAddressable)) Run(*device, test, wave);
             }
         }
         Require(Failures == 0u, "swizzled buffer addresses differ from the expected layout");

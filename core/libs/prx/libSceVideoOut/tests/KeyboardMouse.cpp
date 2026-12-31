@@ -517,6 +517,40 @@ void testTurboBindings() {
     check((mixedMouse.Compose(PadInputState{}).buttons & cross) == 0, "a turbo key does not toggle the latch of a listed action");
 }
 
+void testTurboPhaseBoundaries() {
+    const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto turboKey = Pad::InputBinding{SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo};
+    for (int rate = 1; rate <= Pad::MaxTurboRateHz; ++rate) {
+        auto configuration = defaults();
+        configuration.settings.turboRateHz = rate;
+        configuration.bindings.push_back(turboKey);
+        Pad::KeyboardMouse keyboardMouse(configuration);
+        keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+        for (int elapsedMs = 0; elapsedMs <= 1000; ++elapsedMs) {
+            keyboardMouse.Advance(start + std::chrono::milliseconds(elapsedMs));
+            const auto phase = (elapsedMs * rate) % 1000;
+            const bool expected = phase < 500;
+            check(((keyboardMouse.Compose(PadInputState{}).buttons & cross) != 0) == expected,
+                  "turbo phase follows integer cycle boundaries at every supported rate");
+        }
+    }
+
+    auto configuration = defaults();
+    configuration.bindings.push_back(turboKey);
+    Pad::KeyboardMouse keyboardMouse(configuration);
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(37));
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start + std::chrono::milliseconds(37));
+    keyboardMouse.Advance(start + std::chrono::milliseconds(38));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) != 0, "re-pressing turbo restarts its phase in the on half");
+    keyboardMouse.Advance(start + std::chrono::milliseconds(87));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) == 0, "re-pressed turbo turns off at its restarted half-cycle boundary");
+    keyboardMouse.HandleEvent(PadSimulation::FocusLostEvent(), start + std::chrono::milliseconds(90));
+    keyboardMouse.Advance(start + std::chrono::milliseconds(100));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) == 0, "focus loss stops a turbo pulse");
+}
+
 void testToggleActions() {
     const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     const auto circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
@@ -570,6 +604,7 @@ void testShake() {
     const auto& first = samples[1].state;
     const auto& second = samples[6].state;
     check(first.hasMotion && second.hasMotion, "a held shake key reports motion");
+    check(first.gyroSource == PadGyroSource::Simulated && second.gyroSource == PadGyroSource::Simulated, "the shake replaces the controller's gyro");
     check(std::fabs(first.accel[0]) == Pad::ShakeAcceleration && second.accel[0] == -first.accel[0], "the shake acceleration flips every half period");
     check(second.gyro[2] == -first.gyro[2] && std::fabs(first.gyro[2]) == Pad::ShakeAngularVelocity, "the shake angular velocity flips with it");
     check(!samples[25].state.hasMotion && samples[25].state.accel == PadInputState{}.accel, "releasing the shake key stops the motion");
@@ -995,13 +1030,55 @@ void testMouseGyro() {
     PadInputState controller;
     controller.hasMotion = true;
     controller.gyro = {0.25f, -0.5f, 0.75f};
-    check(turned(drag(10, -5, 40, controller), 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    check(keyboard.Compose(PadInputState{}).gyroSource == PadGyroSource::Simulated, "a mouse drag without controller motion is all simulated");
+    const auto added = drag(10, -5, 40, controller);
+    check(turned(added, 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    check(added.gyroSource == PadGyroSource::ControllerAndSimulated, "a mouse drag keeps the controller's share of the gyro");
+    PadInputState shaken = controller;
+    shaken.gyroSource = PadGyroSource::Simulated;
+    check(keyboard.Compose(shaken).gyroSource == PadGyroSource::Simulated, "a mouse drag over simulated motion stays all simulated");
     keyboard.Advance(start + std::chrono::milliseconds(50));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "a still mouse leaves the gyro idle");
     keyboard.SetMouseGyro(false);
     keyboard.HandleEvent(motion, start);
     keyboard.Advance(start + std::chrono::milliseconds(60));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "the gyro option off leaves the mouse off the gyro");
+
+    motion.motion.xrel = 10;
+    motion.motion.yrel = 0;
+    Pad::KeyboardMouse pending(defaults());
+    pending.SetMouseGyro(true);
+    pending.SetMouseMode(true);
+    pending.Advance(start);
+    pending.HandleEvent(motion, start + std::chrono::milliseconds(1));
+    pending.SetMouseMode(false);
+    pending.SetMouseMode(true);
+    check(!pending.Compose(PadInputState{}).hasMotion, "leaving capture discards pending mouse gyro counts");
+    PadInputState physical;
+    physical.hasMotion = true;
+    physical.gyro = {0.25f, -0.5f, 0.75f};
+    const auto handedBack = pending.Compose(physical);
+    check(handedBack.hasMotion && handedBack.gyroSource == PadGyroSource::Controller && handedBack.gyro == physical.gyro, "discarding mouse motion leaves physical controller gyro data unchanged");
+
+    Pad::KeyboardMouse sampled(defaults());
+    sampled.SetMouseGyro(true);
+    sampled.SetMouseMode(true);
+    sampled.Advance(start);
+    sampled.HandleEvent(motion, start);
+    sampled.Advance(start + std::chrono::milliseconds(10));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "a sampled mouse rate is active before capture ends");
+    sampled.SetMouseMode(false);
+    sampled.SetMouseMode(true);
+    check(!sampled.Compose(PadInputState{}).hasMotion, "leaving capture discards the previously sampled mouse gyro rate");
+    sampled.HandleEvent(motion, start + std::chrono::milliseconds(10));
+    sampled.Advance(start + std::chrono::milliseconds(20));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "fresh mouse counts contribute again after recapture");
+
+    sampled.HandleEvent(PadSimulation::FocusLostEvent(), start + std::chrono::milliseconds(21));
+    check(!sampled.Compose(PadInputState{}).hasMotion, "focus loss discards the sampled mouse gyro rate");
+    sampled.HandleEvent(motion, start + std::chrono::milliseconds(21));
+    sampled.Advance(start + std::chrono::milliseconds(30));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "fresh motion after focus loss is measured from the next sample interval");
 }
 
 int main() {
@@ -1033,6 +1110,7 @@ int main() {
             {"toggle latch", testToggleLatch},
             {"toggle actions", testToggleActions},
             {"turbo bindings", testTurboBindings},
+            {"turbo phase boundaries", testTurboPhaseBoundaries},
             {"shake", testShake},
             {"toggle requests", testToggleRequests},
             {"mouse mode shortcut", testMouseModeShortcut},

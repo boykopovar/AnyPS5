@@ -182,10 +182,17 @@ int main() {
     std::memcpy(straddling + offsetof(CommonDialogBaseParam, magic), &wrongMagic, sizeof(wrongMagic));
     errno = 71;
     Require(libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(straddling) == COMMON_DIALOG_ERROR_INVALID_ARGUMENT && errno == 71);
+    const std::uint32_t goodMagic = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(straddling)) - 1060003575u;
+    std::memcpy(straddling + offsetof(CommonDialogBaseParam, magic), &goodMagic, sizeof(goodMagic));
     errno = 71;
-    Require(ThrowsInvalidArgument([] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(nullptr); }) && errno == 71);
+    Require(Faults("libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch", [&] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(straddling); }));
+    Require(errno == 71);
     errno = 71;
-    Require(ThrowsInvalidArgument([] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }) && errno == 71);
+    Require(Faults("libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch", [] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(nullptr); }));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults("libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch", [] { libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(reinterpret_cast<const void*>(std::uintptr_t{0x10})); }));
+    Require(errno == 71);
 
     Require(libSceCommonDialogUnknown_D_minus_V35OhFeIM_nid_no_patch() == 0);
     Require(libSceCommonDialogUnknown_p9TTq4bLdFU_nid_no_patch() == 0);

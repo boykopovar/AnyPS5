@@ -144,6 +144,39 @@ class DependencyTests(unittest.TestCase):
             self.assertEqual(result["synchronization"]["path_work_us"], 2e100)
             self.assertTrue(dot.is_file())
 
+    def test_dot_encoding_failure_leaves_output_path_available(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            sidecar = root / "operations.json"
+            output = root / "report.dot"
+            command = [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                       "--dot", str(output)]
+
+            sidecar.write_text(json.dumps([
+                dict(name="bad\ud800", lane="cpu", start_us=0, end_us=1)]), encoding="utf-8")
+            invalid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(invalid.returncode, 2, invalid.stderr)
+            self.assertIn(str(output), invalid.stderr)
+            self.assertIn("UTF-8", invalid.stderr)
+            self.assertNotIn("Traceback", invalid.stderr)
+            self.assertFalse(output.exists())
+
+            sidecar.write_text(json.dumps([
+                dict(name="café", lane="cpu", start_us=0, end_us=1)]), encoding="utf-8")
+            valid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            graph = output.read_bytes()
+            self.assertIn("café".encode("utf-8"), graph)
+
+            existing = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(existing.returncode, 2, existing.stderr)
+            self.assertEqual(output.read_bytes(), graph)
+
     def test_truncated_and_corrupt_gzip_traces_fail_cleanly(self):
         import gzip
         import subprocess
@@ -309,6 +342,18 @@ class ClosedPipeTests(unittest.TestCase):
             subject.sys.stdout.flush()
         finally:
             subject.sys.stdout = original
+
+    def test_equal_cost_predecessors_use_lowest_operation_index_independent_of_wait_order(self):
+        first = dict(name="first", lane="cpu", start_us=0, end_us=3, signals=["first"])
+        second = dict(name="second", lane="cpu", start_us=0, end_us=3, signals=["second"])
+        consumer = dict(name="consumer", lane="gpu", start_us=4, end_us=6)
+        graphs = [subject.linked_operations([first, second, dict(consumer, waits=tokens)])
+                  for tokens in (["first", "second"], ["second", "first"])]
+        for graph, tokens in zip(graphs, (["first", "second"], ["second", "first"])):
+            self.assertEqual(graph["critical_path"], [0, 2])
+            self.assertEqual(graph["path_work_us"], 5)
+            self.assertEqual([link["token"] for link in graph["links"]], tokens)
+        self.assertEqual(graphs[0]["critical_path"], graphs[1]["critical_path"])
 
 
 if __name__ == "__main__":

@@ -865,8 +865,10 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                     for (std::uint32_t channel = 0; channel < 4; ++channel) initial[channel] = channel == (alphaOnMsb ? 3u : 0u) ? static_cast<float>(alphaOne) : static_cast<float>(colorOne);
                     if (code == 0x20u) initial = {0.125f, 0.5f, 0.75f, 1.0f};
                     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
-                    if (cmaskMode != 0) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+                    const auto decompress = cmaskMode != 0 ? AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress : AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress;
+                    device.ColorMetadataPass({decompress, {target}});
                     Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    if (cmaskMode == 0) device.ColorMetadataPass({decompress, {target}});
                     if (cmaskMode != 0) {
                         auto recolored = target;
                         recolored.clearWords = {0x3c003c00u, 0x3c003c00u};
@@ -1671,7 +1673,6 @@ void ResolvePublicationOrderTests(AgcDriver::VulkanDevice& device) {
     cleanup.Finish();
 }
 
-#ifndef _WIN32
 const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (context.hostImportAlignment == 0) return "skipped, the device imports no host memory, so no multisampled DCC plane lies in a compared host import";
@@ -1685,7 +1686,7 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     } restore{context, decided};
     const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
     const bool watchedImportsHold = probe.failure == nullptr && probe.writtenAtImport == 0 && probe.writtenAfterSubmit == 0;
-    if (!watchedImportsHold) std::cout << "the watched-import control case is skipped: the device reports watched host memory written when it imports or reads it\n";
+    if (!watchedImportsHold) std::cout << "the watched-import control case is skipped: " << (probe.failure != nullptr ? "the write-watch probe failed at " + std::string(probe.failure) : "the device reports watched host memory written when it imports or reads it") << '\n';
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
@@ -1698,10 +1699,25 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
             AgcDriver::Graphics::ClearCachedTextures(device.Device());
         }
     } clearTargets{device};
+#ifdef _WIN32
+    blocks.push_back(std::make_unique<Block>(BlockBytes));
+    {
+        const auto& settled = *blocks.back();
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::HostImportFor(context, settled.Address(), settled.bytes) != nullptr, "the host import of the settle check failed");
+        if (AgcDriver::Graphics::WatchedAfterSettle(context, settled.Address(), settled.bytes)) return "skipped, the device reports settled host imports that return to the write watch, so none of them stays compared";
+    }
+#endif
     const auto expectRange = [](std::string_view message, const char* plane, std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
         char detail[160];
         std::snprintf(detail, sizeof(detail), "(%s range 0x%llx+0x%zx, %u samples)", plane, static_cast<unsigned long long>(address), bytes, samples);
         Require(message.find(detail) != std::string_view::npos, "a refusal over a compared host import did not identify the affected plane, range and sample count");
+    };
+    const auto importAlone = [&](const Block& block) {
+        AgcDriver::Graphics::SetHostImportMaxBytes(block.bytes);
+        const auto* import = AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes);
+        AgcDriver::Graphics::SetHostImportMaxBytes(0);
+        return import;
     };
     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
     const Color initial{0.0f, 0.0f, 0.0f, 1.0f};
@@ -1746,12 +1762,12 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                 for (std::size_t plane = 0; plane < planes.size(); ++plane) {
                     if ((mode == 6 && plane != 1) || mode == 8) continue;
-                    const auto* import = AgcDriver::Graphics::HostImportFor(context, planes[plane].first->Address(), planes[plane].first->bytes);
+                    const auto* import = importAlone(*planes[plane].first);
                     Require(import != nullptr, "the host import of a multisampled DCC plane failed");
                     Require(import->unwatched != watchedImports && AgcDriver::GuestMemory::Watched(planes[plane].first->Address(), planes[plane].second) == watchedImports, "a host import of a multisampled DCC plane did not take the write-watch mode the test set");
                 }
                 if (fmask != nullptr) {
-                    const auto* import = AgcDriver::Graphics::HostImportFor(context, fmask->Address(), fmask->bytes);
+                    const auto* import = importAlone(*fmask);
                     Require(import != nullptr && import->unwatched && !AgcDriver::GuestMemory::Watched(fmask->Address(), fmask->bytes), "the host import of the FMASK plane was not compared");
                 }
                 if (mode == 8) {
@@ -1833,7 +1849,6 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     }
     return nullptr;
 }
-#endif
 
 int main(int argc, char** argv) {
     try {
@@ -1903,10 +1918,6 @@ int main(int argc, char** argv) {
         if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--dcc-compared-import") {
             const auto samples = argc == 2 ? 0u : std::string_view(argv[2]) == "2" ? 2u : std::string_view(argv[2]) == "4" ? 4u : std::string_view(argv[2]) == "8" ? 8u : 0u;
             Require(argc == 2 || samples != 0, "unknown DCC test sample count");
-#ifdef _WIN32
-            std::puts("skipped, Linux comparison mode only: Windows host imports settle on a second queue or keep their write watch");
-            return VulkanTestSkipped;
-#else
             const char* skipped = nullptr;
             try {
                 skipped = DccComparedImportTests(*device, samples);
@@ -1921,7 +1932,6 @@ int main(int argc, char** argv) {
             }
             std::cout << "Multisampled DCC compared host import tests passed\n";
             return 0;
-#endif
         }
         if (argc == 2) {
             const std::string_view arg(argv[1]);

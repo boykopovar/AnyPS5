@@ -102,8 +102,11 @@ std::size_t AddressFromText(unsigned char* out, const char* text) {
 }
 
 LibreSslX509VerifyParamId* Identity(LibreSslX509VerifyParam* param, const char* function) {
-    if (!param || !param->id) throw std::invalid_argument(std::string(function) + ": null verify parameters");
-    return param->id;
+    if (!param) throw std::invalid_argument(std::string(function) + ": null verify parameters");
+    LibreSslX509VerifyParamId* id = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&id, &param->id, sizeof(id))) GuestFault_nid_no_patch(function);
+    if (!id) throw std::invalid_argument(std::string(function) + ": null verify parameters");
+    return id;
 }
 
 } // namespace
@@ -111,7 +114,8 @@ LibreSslX509VerifyParamId* Identity(LibreSslX509VerifyParam* param, const char* 
 extern "C" {
 
 void APS5_VABI X509_VERIFY_PARAM_set_hostflags_nid_postfix(LibreSslX509VerifyParam* param, std::uint32_t flags) {
-    Identity(param, __func__)->hostFlags = flags;
+    auto* id = Identity(param, __func__);
+    if (!GuestCopyOut_nid_no_patch(&id->hostFlags, &flags, sizeof(flags))) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(LibreSslX509VerifyParam* param, const char* text) {
@@ -122,12 +126,17 @@ int APS5_VABI X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(LibreSslX509VerifyParam*
     const std::size_t length = AddressFromText(address, copied.c_str());
     if (length == 0) return 0;
     auto* id = Identity(param, __func__);
+    unsigned char* previous = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&previous, &id->ip, sizeof(previous))) GuestFault_nid_no_patch(__func__);
     auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(length));
     if (!copy) return 0;
     std::memcpy(copy, address, length);
-    free_nid_postfix(id->ip);
-    id->ip = copy;
-    id->ipLength = length;
+    if (!GuestCopyOut_nid_no_patch(&id->ip, &copy, sizeof(copy)) ||
+        !GuestCopyOut_nid_no_patch(&id->ipLength, &length, sizeof(length))) {
+        free_nid_postfix(copy);
+        GuestFault_nid_no_patch(__func__);
+    }
+    free_nid_postfix(previous);
     return 1;
 }
 

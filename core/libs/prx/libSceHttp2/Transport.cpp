@@ -61,6 +61,7 @@ constexpr int GoawayReceived = static_cast<int>(0x817b120a);
 constexpr int StreamReset = static_cast<int>(0x817b122a);
 constexpr std::uint32_t MeasuredStreamErrors = 13;
 constexpr int NetworkError = static_cast<int>(0x80431063);
+constexpr int UnsupportedScheme = static_cast<int>(0x817B1061);
 constexpr std::array<int, 7> HandshakeFailures{
     static_cast<int>(0x8095f00b), static_cast<int>(0x8095f00c), static_cast<int>(0x8095f00d), static_cast<int>(0x8095f010),
     static_cast<int>(0x8095170d), static_cast<int>(0x80951d78), static_cast<int>(0x80410136)};
@@ -150,9 +151,21 @@ struct Url {
     bool secure = true;
 };
 
+bool Secure(std::string_view url) {
+    return url.size() >= 8 && Lower(std::string(url.substr(0, 8))) == "https://";
+}
+
+bool Plain(std::string_view url) {
+    return url.size() >= 7 && Lower(std::string(url.substr(0, 7))) == "http://";
+}
+
+bool SupportedScheme(std::string_view url) {
+    return Secure(url) || Plain(url);
+}
+
 Url Parse(std::string_view text) {
-    const bool secure = text.size() >= 8 && Lower(std::string(text.substr(0, 8))) == "https://";
-    Require(secure || (text.size() >= 7 && Lower(std::string(text.substr(0, 7))) == "http://"), "sceHttp2: unsupported URL scheme");
+    const bool secure = Secure(text);
+    Require(secure || Plain(text), "sceHttp2: unsupported URL scheme");
     for (const unsigned char c : text) Require(c > 0x20 && c != 0x7f, "sceHttp2: invalid URL character");
     text.remove_prefix(secure ? 8 : 7);
     const auto end = text.find_first_of("/?#");
@@ -255,11 +268,6 @@ struct Lookup {
 
 class Resolver {
 public:
-    Resolver() {
-        try {
-            for (auto& thread : workers) thread = std::thread([this] { Work(); });
-        } catch (...) { Stop(); throw; }
-    }
     ~Resolver() { Stop(); }
     std::shared_ptr<Lookup> Submit(const Url& url) {
         auto job = std::make_shared<Lookup>();
@@ -267,7 +275,7 @@ public:
         job->port = url.port;
         {
             std::lock_guard lock(mutex);
-            Require(queue.size() < 8, "sceHttp2: host DNS worker queue exhausted");
+            if (!stopping && idle <= queue.size()) workers.emplace_back([this] { Work(); });
             queue.push_back(job);
         }
         changed.notify_one();
@@ -287,7 +295,9 @@ private:
             std::shared_ptr<Lookup> job;
             {
                 std::unique_lock lock(mutex);
+                ++idle;
                 changed.wait(lock, [&] { return stopping || !queue.empty(); });
+                --idle;
                 if (stopping) return;
                 job = std::move(queue.front());
                 queue.pop_front();
@@ -338,7 +348,8 @@ private:
     std::condition_variable changed;
     std::deque<std::shared_ptr<Lookup>> queue;
     bool stopping = false;
-    std::array<std::thread, 2> workers;
+    std::size_t idle = 0;
+    std::vector<std::thread> workers;
 };
 
 Resolver& Dns() {
@@ -381,6 +392,7 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
 
 struct Request::State {
     const int id;
+    const bool supportedScheme;
     Url url;
     const int version;
     bool useHttp2 = false;
@@ -446,7 +458,7 @@ struct Request::State {
     bool ignoresTotalTimeout = false;
 
     State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target, bool ignoresOverallTimeout)
-        : id(id), url(Parse(target)), version(version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
+        : id(id), supportedScheme(SupportedScheme(target)), url(supportedScheme ? Parse(target) : Url{}), version(version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
         Require(!method.empty() && nghttp2_check_method(reinterpret_cast<const std::uint8_t*>(method.data()), method.size()),
             "sceHttp2CreateRequestWithURL: invalid method");
         Require(version >= 1 && version <= 3, "sceHttp2: unsupported version");
@@ -746,7 +758,7 @@ struct Request::State {
             return WantWrite;
         }
         if (count == WantRead || count == WantWrite) errno = savedErrno;
-        if (!url.secure && (count == ConnectionReset || count == BrokenPipe)) Raise(ConnectionReset, "sceHttp2: connection reset during write");
+        if (count == ConnectionReset || count == BrokenPipe) Raise(!url.secure ? ConnectionReset : ready ? 0 : ConnectionEnded, "sceHttp2: TLS reset after the response headers; console error mapping is unknown");
         Require((count > 0 && static_cast<std::uint64_t>(count) <= size) || count == WantRead || count == WantWrite,
             "sceHttp2: write failed; console error mapping is unknown");
         return static_cast<int>(count);
@@ -1250,18 +1262,27 @@ Request::Request(int id, int version, int context, std::shared_ptr<Capacity> cap
 Request::~Request() = default;
 
 int Request::Send(const void* data, std::size_t size) {
+    std::vector<std::uint8_t> nativeBody;
+    return SendImpl(data, size, nativeBody);
+}
+
+int Request::SendOwned(std::vector<std::uint8_t> body) {
+    return SendImpl(body.data(), body.size(), body);
+}
+
+int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8_t>& nativeBody) {
     auto lock = state->Lock();
     if (state->started && state->networkResult) return state->networkResult;
     if (state->started && state->ended) return AlreadySent;
     Require(!state->started, "sceHttp2SendRequest: request reuse is not implemented");
     Require(data || size == 0, "sceHttp2SendRequest: null body");
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
-    const bool declared = !disconnected && !state->settings.noContentLength && !state->cancelled.load();
+    const bool offline = disconnected || !state->supportedScheme;
+    const bool declared = !offline && !state->settings.noContentLength && !state->cancelled.load();
     const std::size_t collected = state->partialBody.size();
     Require(!declared || (collected <= state->settings.contentLength && size <= state->settings.contentLength - collected), "sceHttp2SendRequest: body length mismatch");
-    Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
-    std::vector<std::uint8_t> nativeBody;
-    if (size) {
+    Require(offline || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
+    if (size && nativeBody.empty()) {
         std::array<std::uint8_t, 16384> staging;
         try {
             for (std::size_t done = 0; done < size;) {
@@ -1290,6 +1311,7 @@ int Request::Send(const void* data, std::size_t size) {
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
+        if (!state->supportedScheme) state->Raise(UnsupportedScheme, "sceHttp2: unsupported URL scheme");
         if (disconnected) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
@@ -1297,6 +1319,7 @@ int Request::Send(const void* data, std::size_t size) {
         const void* payload = nativeBody.empty() ? data : nativeBody.data();
         std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;; ++redirects) {
+            if (state->cancelled.load()) state->Check(state->Total());
             const int active = state->capacity->active.fetch_add(1);
             state->acquired = true;
             Require(active < state->capacity->maximum, "sceHttp2: connection slot waiting is not implemented");
@@ -1347,7 +1370,7 @@ int Request::Send(const void* data, std::size_t size) {
             const bool dropBody = (retrieve || method != state->method) && (method == "GET" || method == "HEAD");
             std::erase_if(state->settings.headers, [&](const auto& header) {
                 const auto& key = header.first;
-                return (differentOrigin && (key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
+                return (differentOrigin && (key == "host" || key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
                     (dropBody && (key.starts_with("content-") || key == "digest" || key == "last-modified"));
             });
             if (dropBody) { payload = nullptr; payloadSize = 0; }
