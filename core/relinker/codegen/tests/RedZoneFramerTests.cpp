@@ -677,6 +677,27 @@ void refusesRelocatingSwitchDispatches() {
     require(sites.empty() && report.Relocated == 0, "a leaf jumping through an indexed table was relocated, leaving its cases in the original code");
 }
 
+void refusesRelocatingSwitchesDispatchedFarFromTheirTableRead() {
+    const std::vector<std::uint8_t> tableRead{0x48, 0x8d, 0x15, 0x00, 0x00, 0x00, 0x00, 0x48, 0x63, 0x0c, 0xb2, 0x48, 0x01, 0xd1};
+    const std::vector<std::uint8_t> jumpThroughRcx{0xff, 0xe1};
+    const std::vector<std::uint8_t> padding{0x66, 0x90, 0x0f, 0x1f, 0x40, 0x00, 0xcc, 0x0f, 0x0b};
+    std::vector<std::uint8_t> body = StoreBelowRsp;
+    append(body, tableRead);
+    for (int copy = 0; copy < 8; ++copy) append(body, {0x48, 0x89, 0xf0});
+    append(body, LoadBelowRsp);
+    append(body, jumpThroughRcx);
+    append(body, padding);
+    const auto relocate = [](const Image& input, Codegen::RedZoneFrameReport& report) {
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        return Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true).size();
+    };
+    Codegen::RedZoneFrameReport padded;
+    require(relocate(image({framelessLeaf({}, body, {})}), padded) == 1 && padded.Relocated == 1, "a leaf with only padding after its indirect jump was not relocated");
+    append(body, LoadBelowRsp);
+    Codegen::RedZoneFrameReport cases;
+    require(relocate(image({framelessLeaf({}, body, Ret)}), cases) == 0 && cases.Relocated == 0 && cases.NotRelocated.at("switch dispatch, whose cases would run in the original code unframed") == 1, "a leaf with cases only its indirect jump reaches was relocated, leaving them in the original code");
+}
+
 void refusesRelocatingLeavesWithCodeAfterData() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -2907,6 +2928,7 @@ int main() {
         readsAhAsAByteRegisterNotRsp();
         refusesRelocatingIndirectJumpsAfterPushesAndAllocations();
         refusesRelocatingSwitchDispatches();
+    refusesRelocatingSwitchesDispatchedFarFromTheirTableRead();
         refusesRelocatingLeavesWithCodeAfterData();
         refusesRelocatingLeavesEnteredMidwayFromElsewhere();
         refusesRelocatingSixteenBitPushesAndPops();
