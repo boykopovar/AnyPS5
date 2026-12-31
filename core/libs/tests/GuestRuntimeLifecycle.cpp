@@ -11,7 +11,7 @@
 #include <dlfcn.h>
 #include <thread>
 #include <source_location>
-#include <pthread.h>
+#include <semaphore.h>
 
 namespace {
 struct Event { std::size_t args; const void* argp; };
@@ -31,12 +31,12 @@ void Require(bool ok, const std::source_location& where = std::source_location::
 }
 }
 
-extern "C" int pthread_cond_wait(pthread_cond_t* condition, pthread_mutex_t* mutex) {
-    using Wait = int (*)(pthread_cond_t*, pthread_mutex_t*);
-    static const auto actual = reinterpret_cast<Wait>(::dlsym(RTLD_NEXT, "pthread_cond_wait"));
+extern "C" int sem_wait(sem_t* semaphore) {
+    using Wait = int (*)(sem_t*);
+    static const auto actual = reinterpret_cast<Wait>(::dlsym(RTLD_NEXT, "sem_wait"));
     Require(actual != nullptr);
     if (isLifecycleWaiter) waiterObserved.store(true, std::memory_order_release);
-    const int result = actual(condition, mutex);
+    const int result = actual(semaphore);
     if (isLifecycleWaiter) waiterReturns.fetch_add(1, std::memory_order_relaxed);
     return result;
 }

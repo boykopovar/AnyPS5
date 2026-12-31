@@ -2,9 +2,10 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libkernel/Module/ModuleArgs.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <nid/NidCompute.hpp>
 #include <algorithm>
-#include <condition_variable>
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -45,6 +47,30 @@ extern "C" void RefreshRaiseImages_nid_no_patch();
 #endif
 
 namespace {
+#if defined(__linux__) || defined(_WIN32)
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
+#endif
+
 struct LoaderErrorTag;
 std::string& LoaderError() {
     return HostThreadLocal<std::string, LoaderErrorTag>();
@@ -247,6 +273,23 @@ char* APS5_VABI dlerror_nid_postfix() {
     return LoaderError().data();
 }
 #ifdef __linux__
+struct LinuxInitContext {
+    std::uint64_t* table;
+    std::mutex* lock;
+    TimedWait::Condition* changed;
+};
+
+static void APS5_VABI ResetLinuxInit(void* raw) {
+    auto* context = static_cast<LinuxInitContext*>(raw);
+    TimedWait::DeliveryDeferral deferral;
+    {
+        std::lock_guard guard(*context->lock);
+        context->table[6] = 3;
+        context->table[7] = 0;
+    }
+    context->changed->NotifyAll();
+}
+
 static std::vector<std::string> LinuxDeferredDependencies(const std::uint64_t* table) {
     constexpr std::uint32_t dependenciesMagic = 0x44504541;
     constexpr std::uint32_t maximumDependencies = 4096;
@@ -280,9 +323,10 @@ static void InitializeLinuxGuestModule(void* native) {
     auto& resolving = HostThreadLocal<std::vector<const std::uint64_t*>, ResolvingStorage>();
     if (std::find(resolving.begin(), resolving.end(), table) != resolving.end()) return;
     static std::mutex initializedLock;
-    static std::condition_variable initializedChanged;
+    static TimedWait::Condition initializedChanged;
     {
-        std::lock_guard started(initializedLock);
+        WaitStateLock stateLock{initializedLock};
+        std::lock_guard started(stateLock);
         if (table[6] == 2) return;
     }
     if (const auto names = LinuxDeferredDependencies(table); !names.empty()) {
@@ -314,16 +358,34 @@ static void InitializeLinuxGuestModule(void* native) {
         __aps5_set_module_init_result_nid_no_patch(0);
     }
     const auto thread = static_cast<std::uint64_t>(::gettid());
-    std::unique_lock lock(initializedLock);
+    WaitStateLock stateLock{initializedLock};
+    std::unique_lock lock(stateLock);
     while (table[6] == 1) {
         if (table[7] == thread) return;
-        initializedChanged.wait(lock);
+        initializedChanged.Wait(lock);
     }
     if (table[6] == 2) return;
     if (table[6] != 0) throw std::runtime_error("dlopen: deferred guest initialization failed or finalized");
     table[6] = 1;
     table[7] = thread;
+    LinuxInitContext initContext{table, &initializedLock, &initializedChanged};
+    CleanupHandler cleanup{};
+    void* const mark = ThreadCancel::CleanupMark();
+    __pthread_cleanup_push_imp_nid_postfix(ResetLinuxInit, &initContext, &cleanup);
     lock.unlock();
+    const auto finish = [&](std::uint64_t state) {
+        {
+            TimedWait::DeliveryDeferral deferral;
+            ThreadCancel::CleanupRestore(mark);
+            {
+                std::lock_guard guard(initializedLock);
+                table[6] = state;
+                table[7] = 0;
+            }
+            initializedChanged.NotifyAll();
+        }
+        TimedWait::DeliverDeferred();
+    };
     try {
         const auto pending = *static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch());
         const int result = table[2] == 0 ? 0 : reinterpret_cast<Entry>(table[2])(pending.args, pending.argp, nullptr);
@@ -332,24 +394,49 @@ static void InitializeLinuxGuestModule(void* native) {
             if (initializer) initializer(0, nullptr, nullptr);
         }
         __aps5_set_module_init_result_nid_no_patch(result);
-        lock.lock();
-        table[6] = 2;
-        table[7] = 0;
-        lock.unlock();
-        initializedChanged.notify_all();
     } catch (...) {
-        lock.lock();
-        table[6] = 3;
-        table[7] = 0;
-        lock.unlock();
-        initializedChanged.notify_all();
+        finish(3);
         throw;
     }
+    finish(2);
 }
 #endif
 #ifdef _WIN32
 static std::mutex initializedLock;
-static std::condition_variable initializedChanged;
+static TimedWait::Condition initializedChanged;
+
+struct WindowsSweepContext {
+    int* state;
+    DWORD* owner;
+};
+
+static void APS5_VABI ResetWindowsSweep(void* raw) {
+    auto* context = static_cast<WindowsSweepContext*>(raw);
+    {
+        std::lock_guard lock(initializedLock);
+        *context->state = 0;
+        *context->owner = 0;
+    }
+    initializedChanged.NotifyAll();
+}
+
+struct WindowsInitContext {
+    std::uint32_t* table;
+    DWORD protection;
+    std::uint32_t initializing;
+};
+
+static void APS5_VABI ResetWindowsInit(void* raw) {
+    auto* context = static_cast<WindowsInitContext*>(raw);
+    {
+        std::lock_guard lock(initializedLock);
+        context->table[0] = 0;
+        context->table[1] = context->initializing;
+        DWORD previous = 0;
+        VirtualProtect(context->table, 2 * sizeof(*context->table), context->protection, &previous);
+    }
+    initializedChanged.NotifyAll();
+}
 
 static void InitializeDeferredModule(HMODULE native, const std::string& reason = {});
 
@@ -446,23 +533,31 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
         std::lock_guard lock(initializedLock);
         if (sweepState == 0) lists.sweep = skippedSweep;
     }
+    WindowsSweepContext sweepContext{&sweepState, &sweepOwner};
+    CleanupHandler sweepCleanup{};
+    void* sweepMark = nullptr;
     bool sweeping = false;
     if (reason.empty() && !lists.sweep.empty() && initiating.argp != nullptr) {
         const auto thread = GetCurrentThreadId();
         std::unique_lock lock(initializedLock);
-        while (sweepState == 1 && sweepOwner != thread) initializedChanged.wait(lock);
+        while (sweepState == 1 && sweepOwner != thread) initializedChanged.Wait(lock);
         if (sweepState == 0) {
             sweepState = 1;
             sweepOwner = thread;
             sweeping = true;
+            sweepMark = ThreadCancel::CleanupMark();
+            __pthread_cleanup_push_imp_nid_postfix(ResetWindowsSweep, &sweepContext, &sweepCleanup);
         }
     }
     if (sweeping) {
         const auto finishSweep = [&](const int state) {
-            std::lock_guard lock(initializedLock);
-            sweepState = state;
-            sweepOwner = 0;
-            initializedChanged.notify_all();
+            ThreadCancel::CleanupRestore(sweepMark);
+            {
+                std::lock_guard lock(initializedLock);
+                sweepState = state;
+                sweepOwner = 0;
+            }
+            initializedChanged.NotifyAll();
         };
         try {
             std::string listed;
@@ -482,7 +577,7 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
     while (table[1] == initializing) {
         if (table[0] == 0) throw std::runtime_error("dlopen: deferred module initialization failed");
         if (table[0] == owner) return;
-        initializedChanged.wait(lock);
+        initializedChanged.Wait(lock);
     }
     const auto entry = table[0];
     const auto count = table[1];
@@ -500,17 +595,25 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
         throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open deferred module initialization metadata");
     table[0] = owner;
     table[1] = initializing;
+    WindowsInitContext initContext{table, protection, initializing};
+    CleanupHandler initCleanup{};
+    void* const initMark = ThreadCancel::CleanupMark();
+    __pthread_cleanup_push_imp_nid_postfix(ResetWindowsInit, &initContext, &initCleanup);
     lock.unlock();
     const auto finish = [&](bool succeeded) {
-        lock.lock();
-        table[0] = 0;
-        table[1] = succeeded ? 0 : initializing;
-        DWORD previous = 0;
-        const bool restored = VirtualProtect(table, 2 * sizeof(*table), protection, &previous);
-        const auto error = restored ? ERROR_SUCCESS : GetLastError();
-        if (!restored) table[1] = initializing;
-        lock.unlock();
-        initializedChanged.notify_all();
+        ThreadCancel::CleanupRestore(initMark);
+        DWORD error = ERROR_SUCCESS;
+        bool restored = false;
+        {
+            std::lock_guard guard(initializedLock);
+            table[0] = 0;
+            table[1] = succeeded ? 0 : initializing;
+            DWORD previous = 0;
+            restored = VirtualProtect(table, 2 * sizeof(*table), protection, &previous) != 0;
+            error = restored ? ERROR_SUCCESS : GetLastError();
+            if (!restored) table[1] = initializing;
+        }
+        initializedChanged.NotifyAll();
         if (!restored) throw std::system_error(static_cast<int>(error), std::system_category(), "restore deferred module initialization metadata");
     };
     try {
