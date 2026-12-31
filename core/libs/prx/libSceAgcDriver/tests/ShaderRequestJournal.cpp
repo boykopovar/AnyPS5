@@ -366,6 +366,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(writer.Record(vsReq), "vertex instance step rate variant was not recorded");
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
+    const std::vector<std::uint32_t> csTargetLiterals{0x10u, 0x20000018u};
+    csReq.context.splitTargetLiterals = csTargetLiterals;
+    Require(writer.Record(csReq), "split target literal variant was not recorded");
 
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
@@ -373,9 +376,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 8u, "unexpected request record count");
+    Require(stats.requestRecords == 9u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 8u, "unexpected loaded request count");
+    Require(loaded.size() == 9u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -385,6 +388,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(cs.linkedCallFallbacks == csFallbacks && cs.splitState == csSplitState, "fallback/splitState mismatch");
     Require(cs.convertedSamples && cs.layerRowSamples, "sample flags mismatch");
     Require(cs.liftedOffsets == csLiftedOffsets, "compute lifted offsets mismatch");
+    const auto& targeted = loaded[8];
+    Require(cs.splitTargetLiterals.empty() && targeted.splitTargetLiterals == csTargetLiterals && targeted.requestId != cs.requestId, "split target literals mismatch");
+    Require(targeted.codeId == cs.codeId && targeted.splitState == csSplitState && targeted.liftedOffsets == csLiftedOffsets, "split target literal variant fields mismatch");
 
     const auto& ps = loaded[1];
     Require(ps.stage == ShaderStage::Fragment && ps.pixel.has_value(), "pixel stage missing");

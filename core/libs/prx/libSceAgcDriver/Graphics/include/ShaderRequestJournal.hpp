@@ -44,6 +44,7 @@ struct JournaledShaderRequest {
     std::optional<ShaderRecompiler::ShaderFloatMode> floatMode;
     std::vector<std::uint32_t> linkedCallFallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> splitTargetLiterals;
     std::vector<std::uint32_t> liftedOffsets;
     bool convertedSamples = false;
     bool layerRowSamples = false;
