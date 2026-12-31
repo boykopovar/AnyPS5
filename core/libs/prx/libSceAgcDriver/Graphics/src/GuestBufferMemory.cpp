@@ -2025,7 +2025,7 @@ bool writableProtection(std::uint32_t protection) {
 
 bool committedPages(std::uint64_t address, MEMORY_BASIC_INFORMATION& info) {
     if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) return false;
-    if (info.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &info));
+    if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &info));
     return info.State == MEM_COMMIT;
 }
 
