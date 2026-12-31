@@ -306,6 +306,11 @@ FRAME_TIMING_INTERVAL_FIELD = re.compile(r"\bflip_interval_ms=(\S*)")
 INTERVAL_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
+def is_frame_timing_record(line):
+    item = line.strip()
+    return "[FrameTiming]" in item and not item.startswith(("#", "{"))
+
+
 def load_frame_intervals(path):
     text = Path(path).read_text(encoding="utf-8-sig")
     stripped = text.strip()
@@ -349,7 +354,8 @@ def load_frame_intervals(path):
         if not text.endswith("\n"):
             physical = text.splitlines()
             tail = physical[-1].strip()
-            if tail and not tail.startswith("{") and ("[FrameTiming]" in tail or ("[FrameTiming]".startswith(tail) and any("[FrameTiming]" in line for line in lines))):
+            cut_marker = tail and "[FrameTiming]".startswith(tail) and any(map(is_frame_timing_record, lines))
+            if is_frame_timing_record(tail) or cut_marker:
                 print(f"warning: {path}:{len(physical)}: skipped unterminated frame timing record", file=sys.stderr)
                 lines.pop()
         for line_number, line in enumerate(lines, 1):

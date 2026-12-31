@@ -1079,7 +1079,8 @@ class FrameIntervalSummaryTests(unittest.TestCase):
     def test_terminated_and_json_records_are_kept_with_an_unterminated_end(self):
         cases = (("[FrameTiming] flip_interval_ms=16.667\n  ", [16.667], None),
                  ('{"frame_ms": 16}\n{"frame_ms": 99, "log": "[FrameTiming] x"}', [16.0, 99.0], None),
-                 ("\n\n[FrameTiming] flip_interval_ms=16.667\n[FrameTiming] flip_interval_ms=1", [16.667], 4))
+                 ("\n\n[FrameTiming] flip_interval_ms=16.667\n[FrameTiming] flip_interval_ms=1", [16.667], 4),
+                 ("16\n# [FrameTiming] end", [16.0], None))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "frame-timing.log"
             for text, intervals, skipped in cases:
@@ -1089,6 +1090,14 @@ class FrameIntervalSummaryTests(unittest.TestCase):
                     self.assertEqual(performance_compare.load_frame_intervals(path), intervals)
                     expected = f"warning: {path}:{skipped}: skipped unterminated frame timing record\n" if skipped else ""
                     self.assertEqual(errors.getvalue(), expected)
+
+    def test_marker_mentioned_outside_a_timing_record_does_not_hide_a_broken_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame-timing.log"
+            for first in ('{"frame_ms": 16, "log": "[FrameTiming] x"}', "# [FrameTiming] x\n16"):
+                path.write_text(first + "\n[", encoding="utf-8")
+                with self.subTest(first=first), self.assertRaisesRegex(ValueError, r"invalid number '\['"):
+                    performance_compare.load_frame_intervals(path)
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
