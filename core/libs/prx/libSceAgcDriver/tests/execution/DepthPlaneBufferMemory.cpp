@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <string>
@@ -74,6 +75,12 @@ alignas(256) constexpr std::array<std::uint32_t, 11> StoreSecondStencilCode{
 };
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreSecondDepthCode{
     0x7e02020du, 0x7e04020cu, 0x7e0602f0u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreHalfInRow64Code{
+    0x7e0202c0u, 0x7e04020cu, 0x7e0602f0u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreHalfInRow300Code{
+    0x7e0202ffu, 300u, 0x7e04020cu, 0x7e0602f0u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
 constexpr std::uint32_t LoadThreads = 32;
 constexpr std::size_t ColorBytes = static_cast<std::size_t>(Width) * Height * 4u;
@@ -934,6 +941,74 @@ bool StencilStoreBehindQueuedRead(AgcDriver::VulkanDevice& device, const DepthFa
     return true;
 }
 
+struct OverlappingStores {
+    std::array<std::uint32_t, 2> heights;
+    std::uint32_t row = 0;
+    std::size_t cpuOffset = 0;
+    bool cpuBetween = false;
+};
+
+constexpr std::array OverlappingStoreOrders{
+    OverlappingStores{{256, 128}},
+    OverlappingStores{{128, 256}},
+    OverlappingStores{{256, 128}, 0, Block + 0x9000, true},
+    OverlappingStores{{256, 128}, 0, Block + 0x9000},
+    OverlappingStores{{128, 256}, 0, Block + 0x9000},
+    OverlappingStores{{256, 128}, 0, 0x9000},
+    OverlappingStores{{256, 128}, 64},
+    OverlappingStores{{128, 256}, 64},
+    OverlappingStores{{256, 128}, 300},
+    OverlappingStores{{128, 256}, 300},
+};
+
+void StoreTwoImagesBehindQueuedRead(AgcDriver::VulkanDevice& device, const OverlappingStores& stores) {
+    constexpr std::uint32_t swizzle = 27;
+    constexpr std::uint32_t width = 256;
+    constexpr std::size_t bytes = 4u * Block;
+    constexpr float cpuValue = 0.25f;
+    const auto run = [&](bool together) {
+        auto* memory = static_cast<float*>(AllocateWatched(bytes));
+        std::fill_n(memory, bytes / sizeof(float), 0.0f);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
+        const auto flush = [&] {
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, bytes));
+            device.WaitIdle();
+        };
+        const auto writeFromCpu = [&] {
+            *reinterpret_cast<volatile float*>(address + stores.cpuOffset) = cpuValue;
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+        };
+        {
+            std::optional<QueuedRead> read;
+            if (together) read.emplace(address, bytes);
+            static_cast<void>(RunRow(device, StoreDepthCode, address, width, stores.heights[0], swizzle, 22u, 0u));
+            if (!together) flush();
+            if (stores.cpuOffset != 0 && stores.cpuBetween) writeFromCpu();
+            const std::span<const std::uint32_t> second = stores.row == 0u ? StoreSecondDepthCode : stores.row == 64u ? StoreHalfInRow64Code : StoreHalfInRow300Code;
+            static_cast<void>(RunRow(device, second, address, width, stores.heights[1], swizzle, 22u, 0u));
+            if (!together) flush();
+            if (stores.cpuOffset != 0 && !stores.cpuBetween) writeFromCpu();
+        }
+        flush();
+        return std::vector<float>(memory, memory + bytes / sizeof(float));
+    };
+    const auto apart = run(false);
+    const auto together = run(true);
+    const auto name = " of images of " + std::to_string(stores.heights[0]) + " and " + std::to_string(stores.heights[1]) + " rows, the second store in row " + std::to_string(stores.row) + (stores.cpuOffset == 0 ? "" : std::string(", a CPU write at ") + std::to_string(stores.cpuOffset) + (stores.cpuBetween ? " between them" : " after them"));
+    const auto count = [](const std::vector<float>& texels, float value) { return static_cast<std::uint32_t>(std::ranges::count(texels, value)); };
+    const bool writes = stores.row < stores.heights[1];
+    Require(count(apart, 0.5f) == (writes ? LoadThreads : 0u) && count(apart, 1.0f) == (writes && stores.row == 0u ? 0u : LoadThreads), "two stores that each went to memory on their own do not hold the expected texels" + name);
+    const bool cpuInSharedBlock = stores.cpuOffset != 0 && stores.cpuOffset < Block;
+    if (cpuInSharedBlock) std::puts("two pending images and a CPU write in the block of their texels: the texels are not checked, only the CPU write and the rest");
+    std::size_t wrong = 0;
+    for (std::size_t texel = 0; texel < apart.size(); ++texel) {
+        if (cpuInSharedBlock && apart[texel] == 0.5f) continue;
+        wrong += together[texel] != apart[texel] ? 1u : 0u;
+    }
+    Require(wrong == 0u, std::to_string(wrong) + " texels in memory do not hold the newest write after one flush" + name);
+}
+
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
     constexpr VkExtent2D extent{256, 256};
     constexpr VkExtent2D narrower{255, 256};
@@ -1241,6 +1316,7 @@ int main(int argc, char** argv) {
             for (const std::uint32_t slice : {0u, 1u}) {
                 for (const std::uint32_t reads : {0u, 1u, 2u}) Require(StencilStoreBehindQueuedRead(*device, shaders, depth, slice, reads), "no CPU store came before read " + std::to_string(reads) + " of the stencil plane of slice " + std::to_string(slice));
             }
+            for (const auto& stores : OverlappingStoreOrders) StoreTwoImagesBehindQueuedRead(*device, stores);
             for (const auto& extents : StoresOverDraw) {
                 for (const auto load : {LoadBehindDraw::None, LoadBehindDraw::Drawn, LoadBehindDraw::StoredAfterQueuedFlush}) StoreOverHeldDraw(*device, shaders, depth, extents, load);
             }
