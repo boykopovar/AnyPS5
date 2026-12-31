@@ -2880,10 +2880,10 @@ public:
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
-        if (!readWrite(first, last)) return false;
+        if (!GuestArena::WindowsMappings::Get().BeginReadTrap(first, last)) return false;
         _trapping.store(true, std::memory_order_release);
         if (!protect(first, last, PAGE_NOACCESS)) {
-            protect(first, last, PAGE_READWRITE);
+            GuestArena::WindowsMappings::Get().EndReadTrap(first, last, true);
             ++_generation;
             return false;
         }
@@ -2929,6 +2929,7 @@ public:
                         _openedTraps.fetch_add(1, std::memory_order_release);
                     }
                 }
+                GuestArena::WindowsMappings::Get().NoteReadTrapBypass(page);
                 const bool opened = protect(page, page + PageBytes, PAGE_READWRITE);
                 ++_generation;
                 return opened;
@@ -3276,25 +3277,10 @@ private:
     }
 
     void restore(const Trap& removed) {
-        std::uintptr_t runStart = 0;
-        std::uintptr_t runEnd = 0;
-        const auto flush = [&] {
-            if (runEnd > runStart) protect(runStart, runEnd, PAGE_READWRITE);
-            runStart = runEnd = 0;
-        };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0 && !closed(page);
-            if (!reopen) {
-                flush();
-                continue;
-            }
-            if (runEnd != page) {
-                flush();
-                runStart = page;
-            }
-            runEnd = page + PageBytes;
+            if (closed(page)) continue;
+            GuestArena::WindowsMappings::Get().EndReadTrap(page, page + PageBytes, removed.open[(page - removed.first) / PageBytes] == 0);
         }
-        flush();
         ++_generation;
     }
 

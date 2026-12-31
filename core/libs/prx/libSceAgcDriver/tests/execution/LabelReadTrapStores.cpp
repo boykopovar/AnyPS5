@@ -251,8 +251,8 @@ void DirectMemoryStoresAtLabel(std::size_t expected) {
     {
         DirectSurface fenced(false, false);
         StoreThenLabel(fenced.Texels(), "direct memory imported through an alias");
-        Require(Untrapped(fenced.Texels()), "a label trapped a small storage image in direct memory imported through an alias instead of storing it");
-        Require(StoredAt(Read(fenced.Texels())).size() == expected, "the label store of an image in direct memory imported through an alias did not publish the dispatch's results");
+        Require(Trapped(fenced.Texels()), "a label did not trap a small storage image in direct memory imported through an alias");
+        Require(StoredAt(Read(fenced.Texels())).size() == expected, "a read of a trapped image in direct memory imported through an alias did not see the dispatch's results");
     }
     DirectSurface twice(true, false);
     StoreThenLabel(twice.Texels(), "direct memory mapped twice");
