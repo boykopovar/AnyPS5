@@ -263,6 +263,7 @@ struct WKPageStateClientV0 {
 };
 
 using WKPagePostPresentationUpdateFunction = void (APS5_VABI*)(const void* error, void* context);
+using WKPageSessionStateFilterCallback = bool (APS5_VABI*)(const void* pageRef, const void* valueType, const void* value, void* context);
 
 extern "C" {
 
@@ -277,6 +278,7 @@ std::int32_t APS5_VABI WKErrorGetErrorCode(const void* errorRef);
 const void* APS5_VABI WKFrameGetCertificateInfo(const void* frameRef);
 const void* APS5_VABI WKInspectorGetPage(const void* inspectorRef);
 void APS5_VABI WKPageCallAfterNextPresentationUpdate(const void* pageRef, void* context, WKPagePostPresentationUpdateFunction callback);
+const void* APS5_VABI WKPageCopySessionState(const void* pageRef, void* context, WKPageSessionStateFilterCallback filter);
 const void* APS5_VABI WKPageGetBackForwardList(const void* pageRef);
 const void* APS5_VABI WKPageGetContext(const void* pageRef);
 const void* APS5_VABI WKPageGetFocusedFrame(const void* pageRef);
@@ -292,6 +294,7 @@ void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringR
 void APS5_VABI WKPageLoadHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadPlainTextString(const void* pageRef, const void* plainTextStringRef);
 void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const void* plainTextStringRef, const void* userDataRef);
+void APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation(const void* pageRef, const void* sessionStateRef);
 void APS5_VABI WKPageSetPageDiagnosticLoggingClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageClientBase* client);

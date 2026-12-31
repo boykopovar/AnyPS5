@@ -62,6 +62,7 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     destination.maxImageArrayLayers = 256;
     destination.subgroupSize = 32;
     destination.shaderImageMinLod = true;
+    destination.sharedInt64Atomics = true;
     const auto rebased = DecodePipelineInputForTarget(exact, destination);
     Require(rebased.request.target.maxImageArrayLayers == 256 && rebased.request.target.subgroupSize == 32 &&
             rebased.request.target.shaderImageMinLod && rebased.request.target.supportedCapabilities.data() == capabilities.data() &&
@@ -75,10 +76,10 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     exactAtomics.id = PipelineRequestInputId(exactAtomics);
     Require(exactAtomics.id != exact.id && RequestSerializer{}.Deserialize(exactAtomics.request).request.target.sharedInt64Atomics,
         "a stored request lost the shared 64-bit atomics of its target");
-    auto atomicsDestination = destination;
-    atomicsDestination.sharedInt64Atomics = true;
-    Require(!DecodePipelineInputForTarget(exactAtomics, destination).request.target.sharedInt64Atomics &&
-            DecodePipelineInputForTarget(exact, atomicsDestination).request.target.sharedInt64Atomics,
+    auto withoutAtomics = destination;
+    withoutAtomics.sharedInt64Atomics = false;
+    Require(!DecodePipelineInputForTarget(exactAtomics, withoutAtomics).request.target.sharedInt64Atomics &&
+            DecodePipelineInputForTarget(exact, destination).request.target.sharedInt64Atomics,
         "shared 64-bit atomics do not follow the local target");
 
     const auto encoded = MakePortableComputeInput(request, origin, expected, true, false);
@@ -109,10 +110,11 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             resolved.request->request.shader.headerAddress == relocated.headerAddress &&
             resolved.request->request.shader.code.data() == code.data() &&
             resolved.request->request.shader.header.data() == headerBytes.data() &&
-            resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers,
+            resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers &&
+            !stripped.request.target.sharedInt64Atomics && resolved.request->request.target.sharedInt64Atomics,
         "resolved compute shader did not relocate or inject local target");
-    const auto resolvedAtomics = ResolvePortableComputeInput(portable, &localShader, atomicsDestination, false);
-    Require(resolvedAtomics.Ok() && resolvedAtomics.request->request.target.sharedInt64Atomics && !resolved.request->request.target.sharedInt64Atomics,
+    const auto resolvedWithoutAtomics = ResolvePortableComputeInput(portable, &localShader, withoutAtomics, false);
+    Require(resolvedWithoutAtomics.Ok() && !resolvedWithoutAtomics.request->request.target.sharedInt64Atomics && resolved.request->request.target.sharedInt64Atomics,
         "a resolved compute shader does not take shared 64-bit atomics from the local target");
 
     Require(ResolvePortableComputeInput(portable, nullptr, destination, false).status == PortableResolveStatus::MissingShader,
@@ -1156,6 +1158,58 @@ void CheckPortableCarry(const std::filesystem::path& directory) {
     Require(UpgradePipelineInputs(target) && FileBytes(target) == intact && !UpgradePipelineInputs(target), "the target store was not upgraded once");
 }
 
+void CheckTargetFlagInputs(const std::filesystem::path& path) {
+    using namespace ShaderRecompiler;
+    for (const auto stage : {ShaderStage::Compute, ShaderStage::Fragment}) {
+        std::vector<PipelineInputRequest> inputs;
+        std::vector<std::vector<std::byte>> records;
+        const auto record = [&](const SpirvTarget& target) {
+            RecompileRequest request{};
+            request.shader.stage = stage;
+            request.context.waveSize = 64;
+            if (stage == ShaderStage::Compute) {
+                request.context.compute.emplace();
+            } else {
+                request.context.pixel.emplace();
+                request.graphics.emplace();
+                request.graphics->specializedImageSelectors = true;
+            }
+            request.target = target;
+            PipelineInputRequest input{};
+            input.stage = stage;
+            input.request = RequestSerializer{}.Serialize(request);
+            input.id = PipelineRequestInputId(input);
+            Require(RequestSerializer::Version(input.request) == GraphicsFieldsRequestVersion || (stage == ShaderStage::Compute && !PipelineSpecialization::RuntimeGraphicsFields(false)),
+                "a rebuilt graphics stage was not recorded in the graphics fields request version");
+            Require(std::ranges::find(inputs, input.id, &PipelineInputRequest::id) == inputs.end(), "a target flag did not change the ID of a recorded input");
+            records.push_back(EncodePipelineInputRequest(input));
+            inputs.push_back(std::move(input));
+        };
+        record({});
+        for (const auto& flag : GraphicsFieldsTargetFlags) {
+            SpirvTarget target{};
+            target.*flag.member = true;
+            record(target);
+        }
+        WriteRecords(path, records);
+        const auto contents = ReadPipelineInputs(path);
+        Require(contents.headerValid && contents.recordErrors == 0 && contents.requests.size() == inputs.size(), "the recorded inputs with target flags were not read");
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
+            const auto stored = std::ranges::find(contents.requests, inputs[index].id, &PipelineInputRequest::id);
+            Require(stored != contents.requests.end() && stored->request == inputs[index].request, "a recorded input with a target flag changed");
+            const auto decoded = RequestSerializer{}.Deserialize(stored->request);
+            Require(stage == ShaderStage::Compute || decoded.request.graphics->specializedImageSelectors, "a rebuilt graphics stage lost its specialized selectors");
+            for (std::size_t position = 0; position < GraphicsFieldsTargetFlags.size(); ++position) {
+                const auto member = GraphicsFieldsTargetFlags[position].member;
+                const bool set = position + 1u == index;
+                Require(decoded.request.target.*member == set, "a recorded input changed a flag of its target");
+                SpirvTarget local{};
+                local.*member = !set;
+                Require(DecodePipelineInputForTarget(*stored, local).request.target.*member == !set, "a retargeted input kept a target flag of its origin");
+            }
+        }
+    }
+}
 }
 
 void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler::SpirvTarget::*member) {
@@ -1215,6 +1269,7 @@ int main() try {
             std::filesystem::remove_all(root, error);
         }
     } cleanup{root};
+    CheckTargetFlagInputs(root / "target-flag-inputs");
     const auto file = root / "pipeline-inputs";
     PipelineInputRequest request{};
     request.request = "translation request fixture";

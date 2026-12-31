@@ -8,6 +8,7 @@
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "tests/VideoOutTestEnvironment.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -16,7 +17,9 @@
 #include <filesystem>
 #include <fstream>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #undef main
@@ -229,7 +232,7 @@ std::uint32_t TitleButtons(bool useRead) {
 void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& window, const std::filesystem::path& commandPath, std::uint64_t sequence, bool useRead) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t Intercepted = 0x80000000;
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    PadAdvanceClockForTests_nid_postfix(500000);
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogSetPresenter_nid_postfix(true);
@@ -241,6 +244,13 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     Require(TitleButtons(useRead) == Intercepted);
     std::ofstream(commandPath) << "APS5_PAD_TIMELINE 1 " << sequence << " 2\n0 1500 16384\n2000 1000 16384\n";
     const auto written = std::chrono::steady_clock::now();
+    std::chrono::microseconds advanced{0};
+    const auto advanceTo = [&](std::chrono::microseconds target) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - written) + advanced;
+        if (elapsed >= target) return;
+        PadAdvanceClockForTests_nid_postfix(static_cast<std::uint64_t>((target - elapsed).count()));
+        advanced += target - elapsed;
+    };
     std::size_t chosen = 9;
     ModalDialogState state = ModalDialogState::Showing;
     for (int frame = 0; frame < 30 && state == ModalDialogState::Showing; ++frame) {
@@ -252,10 +262,10 @@ void InjectedPressAfterUnreadRelease(PadInput& padInput, const DisplayWindow& wi
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     Require(std::chrono::steady_clock::now() - written < std::chrono::milliseconds(1500));
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(2500));
+    advanceTo(std::chrono::milliseconds(2500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == Cross);
-    std::this_thread::sleep_until(written + std::chrono::milliseconds(3500));
+    advanceTo(std::chrono::milliseconds(3500));
     padInput.Update(window);
     Require(TitleButtons(useRead) == 0);
     ModalDialogReset_nid_postfix();
@@ -503,6 +513,30 @@ void ControllerRemapping(PadInput& padInput, DisplayWindow& window, int device, 
         Require(config.good());
     };
 
+    writeConfig("SDLButton:back = TouchLeft\n"
+                "SDLButton:start = TouchLeft\n"
+                "SDLButton:P1:start = TouchRight\n"
+                "ReloadInputMapping = KEY:F1\n");
+    reload();
+    const auto requireTouch = [&](SDL_GameControllerButton which, int x, std::source_location where = std::source_location::current()) {
+        button(which, true);
+        const auto held = Pad::ReadState(0);
+        Require(held.buttons == TouchPad && held.touch_data_touch_num == 1, where);
+        Require(held.touch_data_touch0_x == x && held.touch_data_touch0_y == kTouchPadHeight / 2, where);
+        button(which, false);
+        const auto released = Pad::ReadState(0);
+        Require(released.buttons == 0 && released.touch_data_touch_num == 0, where);
+    };
+    requireTouch(SDL_CONTROLLER_BUTTON_BACK, kTouchPadWidth / 4);
+    requireTouch(SDL_CONTROLLER_BUTTON_START, kTouchPadWidth * 3 / 4);
+    button(SDL_CONTROLLER_BUTTON_START, true);
+    button(SDL_CONTROLLER_BUTTON_BACK, true);
+    Require(Pad::ReadState(0).touch_data_touch0_x == kTouchPadWidth * 3 / 4);
+    button(SDL_CONTROLLER_BUTTON_START, false);
+    Require(Pad::ReadState(0).touch_data_touch0_x == kTouchPadWidth / 4);
+    button(SDL_CONTROLLER_BUTTON_BACK, false);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+
     button(SDL_CONTROLLER_BUTTON_A, true);
     Require(Pad::ReadState(0).buttons == Cross);
     writeConfig("SDLButton:a = Circle\n"
@@ -666,6 +700,18 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     const auto half = Pad::ReadState(0);
     Require(half.buttons == L2 && half.analog_buttons_l2 >= 127 && half.analog_buttons_l2 <= 128 && half.analog_buttons_r2 == 0);
     move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Low);
+
+    apply("SDLAxis:lefttrigger = TouchRight\n");
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, High / 2);
+    requireTriggers(TouchPad, 0, 0);
+    const auto right = Pad::ReadState(0);
+    Require(right.touch_data_touch_num == 1 && right.touch_data_touch0_x == kTouchPadWidth * 3 / 4 && right.touch_data_touch0_y == kTouchPadHeight / 2);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
 
     apply("SDLAxis:lefttrigger = Cross\nSDLAxis:righttrigger = TouchPad\n");
     move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
@@ -1004,9 +1050,61 @@ void MuteButtonMutesTheMicrophone(PadInput& padInput, DisplayWindow& window, con
     disconnect(device);
 }
 
+int MouseTouchRelease() {
+    VideoOutTestEnvironment environment;
+    const bool displayRequired = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        Require(!displayRequired);
+        std::printf("skipped, no display: %s\n", SDL_GetError());
+        return 77;
+    }
+    DisplayWindow window;
+    try {
+        window.Ensure(960, 540);
+    } catch (const std::runtime_error& error) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        if (displayRequired) throw;
+        std::printf("skipped, no display or Vulkan device: %s\n", error.what());
+        return 77;
+    }
+    int height = 0;
+    SDL_GetWindowSize(window.Handle(), nullptr, &height);
+    Require(height > 1);
+    Pad::Initialize();
+    {
+        PadInput input;
+        std::array<PadData, 8> samples{};
+        input.Update(window);
+        Pad::Read(samples.data(), 8, 0);
+        SDL_Event button{};
+        button.type = SDL_MOUSEBUTTONDOWN;
+        button.button.button = SDL_BUTTON_LEFT;
+        input.HandleEvent(button, window);
+        SDL_Event move{};
+        move.type = SDL_MOUSEMOTION;
+        move.motion.y = height / 2;
+        input.HandleEvent(move, window);
+        move.motion.y = height - 1;
+        input.HandleEvent(move, window);
+        button.type = SDL_MOUSEBUTTONUP;
+        button.button.y = move.motion.y;
+        input.HandleEvent(button, window);
+        input.Update(window);
+        Require(Pad::Read(samples.data(), 8, 0) == 3);
+        Require(samples[0].touch_data_touch_num == 1 && samples[0].touch_data_touch0_y == 0);
+        Require(samples[1].touch_data_touch_num == 1 && samples[1].touch_data_touch0_y == (height - 1) * kTouchPadHeight / height);
+        Require(samples[1].touch_data_touch0_id == samples[0].touch_data_touch0_id);
+        Require(samples[2].touch_data_touch_num == 0 && Pad::ReadState(0).touch_data_touch_num == 0);
+    }
+    window.Destroy();
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return 0;
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "touch-release") return MouseTouchRelease();
     ConfiguredControllerUsesItsPlayerSlot();
     AutomaticControllersSkipReservedPlayerSlots();
     ConnectedSerialCannotClaimAnotherPlayerSlot();
