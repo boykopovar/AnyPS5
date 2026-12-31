@@ -335,9 +335,11 @@ void RunGuestLeaseWaitTests() {
 }
 
 void RunGuestPinWaiterTests() {
-    const auto limit = std::chrono::ceil<std::chrono::milliseconds>(GuestAllocations::GuestAllocationsPinDeadline_nid_postfix() - std::chrono::steady_clock::now());
+    const auto before = std::chrono::steady_clock::now();
+    const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+    const auto leastLimit = deadline - std::chrono::steady_clock::now();
     const auto shortRound = std::chrono::milliseconds(0);
-    const auto longRound = limit + std::chrono::milliseconds(50);
+    const auto longRound = std::chrono::ceil<std::chrono::milliseconds>(deadline - before) + std::chrono::milliseconds(50);
     std::array<std::byte, 64> memory{};
     struct Restore {
         ~Restore() { GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr); }
@@ -362,7 +364,7 @@ void RunGuestPinWaiterTests() {
     Require(removed(longRound, 2), "a wait counted the rounds of an earlier wait of its mutation");
     const auto started = std::chrono::steady_clock::now();
     Require(!removed(shortRound, 0), "a wait for a lease the driver never drops did not fail");
-    Require(std::chrono::steady_clock::now() - started >= limit - std::chrono::milliseconds(1), "a wait for a lease the driver never drops failed before its limit");
+    Require(std::chrono::steady_clock::now() - started >= leastLimit, "a wait for a lease the driver never drops failed before its limit");
 }
 
 void RunGuestAllocationTests() {
