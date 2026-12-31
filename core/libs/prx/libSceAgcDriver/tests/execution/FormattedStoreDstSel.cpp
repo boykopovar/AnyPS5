@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "TestPart.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -321,8 +322,13 @@ void RunRuntimeFormat(AgcDriver::VulkanDevice& device, GuestBlock& guest, const 
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string only = argc > 1 ? argv[1] : "";
+        constexpr std::array<std::string_view, 5> sections{"fixed_untyped", "fixed_d16", "fixed_typed", "runtime_untyped", "runtime_d16"};
+        Require(only.empty() || std::ranges::find(sections, only) != sections.end(), "formatted store dst_sel: unknown section " + only);
+        const auto part = argc > 2 ? ParseTestPart(argv[2]) : TestPart{};
+        const auto selected = [&only](std::string_view section) { return only.empty() || only == section; };
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
@@ -332,20 +338,22 @@ int main() {
             HalfInput[tid * 4u] = Input[tid * 4u] | (Input[tid * 4u + 1u] << 16u);
             HalfInput[tid * 4u + 1u] = Input[tid * 4u + 2u] | (Input[tid * 4u + 3u] << 16u);
         }
-        for (const auto kind : {StoreKind::Untyped, StoreKind::D16, StoreKind::Typed}) {
+        for (const auto& [kind, section] : {std::pair{StoreKind::Untyped, "fixed_untyped"}, std::pair{StoreKind::D16, "fixed_d16"}, std::pair{StoreKind::Typed, "fixed_typed"}}) {
+            if (!selected(section)) continue;
             for (const auto& format : Formats) {
-                if (!Covers(format, kind)) continue;
+                if (!part.Holds(static_cast<std::size_t>(&format - Formats.data())) || !Covers(format, kind)) continue;
                 RunFormat(*device, format, kind);
                 CheckFormat(format, kind, Scratch.data());
             }
         }
         GuestBlock guest;
-        for (const auto kind : {StoreKind::Untyped, StoreKind::D16}) {
+        for (const auto& [kind, section] : {std::pair{StoreKind::Untyped, "runtime_untyped"}, std::pair{StoreKind::D16, "runtime_d16"}}) {
+            if (!selected(section)) continue;
             std::vector<ShaderRecompiler::RecompileResult> shaders;
             const std::uint32_t first = kind == StoreKind::D16 ? 4u : 1u;
             for (std::uint32_t components = first; components <= 4u; ++components) shaders.push_back(CompileRuntime(*device, guest, kind, components));
             for (const auto& format : Formats) {
-                if (Covers(format, kind)) RunRuntimeFormat(*device, guest, format, kind, shaders);
+                if (part.Holds(static_cast<std::size_t>(&format - Formats.data())) && Covers(format, kind)) RunRuntimeFormat(*device, guest, format, kind, shaders);
             }
         }
         std::puts("formatted store dst_sel tests passed");
