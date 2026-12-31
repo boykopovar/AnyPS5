@@ -1368,7 +1368,15 @@ void SettleResolvedAbis() {
     while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0}) std::this_thread::yield();
 }
 
-void RegisteredPixelScratch() {
+std::size_t PixelRegistrationEntries(const ShaderRecompiler::SpirvTarget& target) {
+    std::array<std::uint32_t, 1> code{0xbf810000u};
+    std::array<std::uint32_t, 4> users{};
+    const auto pixel = AgcDriver::Graphics::DecodePixelStageInfo({}, {}, true);
+    const ShaderRecompiler::RecompileRequest request{{ShaderRecompiler::ShaderStage::Fragment, 0x10000u, code, 0, {}}, {32, 0, users, {}, pixel, {}, {}}, target, {0, 0, 128, 128}};
+    return AgcDriver::DriverDetail::RegistrationRequests(request).size();
+}
+
+void RegisteredPixelScratch(std::size_t pixelEntries) {
     alignas(256) std::array<std::uint32_t, 9> code{0xbe840300u, 0xbe850301u, 0xbe8603c1u, 0xbe8703ffu, 0x31e16000u, 0x7e000200u, 0xe0701010u, 0x03010000u, 0xbf810000u};
     struct Header {
         Shader shader{};
@@ -1391,7 +1399,7 @@ void RegisteredPixelScratch() {
     const std::array<ShaderRegister, 1> context{{{0x1ba, (3u << 12u) | 0x40u}}};
     AgcDriverResolveShaderAbi_nid_postfix(&header.shader, context, {});
     SettleResolvedAbis();
-    Require(driver.PreparedEntries(&header.shader) == 2, "a pixel shader with scratch was not prepared for its scratch size");
+    Require(driver.PreparedEntries(&header.shader) == pixelEntries, "a pixel shader with scratch was not prepared for its scratch size");
 }
 
 std::size_t Deferrals(const std::string& log) {
@@ -2559,13 +2567,14 @@ int main(int argc, char** argv) {
         ReferencedRegistrationPreparation();
         Require(argc != 2 || std::string_view(argv[1]) != "--fail-before-registration", "injected failure before registration");
         PrepareMultisampledStorage(*device);
+        const auto pixelEntries = PixelRegistrationEntries(device->Target());
         device.reset();
         SharedCodeHeaders();
         RelocatedHeaders();
         CommittedAbis();
         UnprovenProgramsAtSubmit();
         RegistrationRetry();
-        RegisteredPixelScratch();
+        RegisteredPixelScratch(pixelEntries);
         RegistrationWithoutSpecials();
         FetchShaderRegistration();
         Registration(argc == 2);
