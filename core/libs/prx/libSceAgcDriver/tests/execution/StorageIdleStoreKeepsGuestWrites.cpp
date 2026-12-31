@@ -1178,7 +1178,7 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
         PendingPair{"an older image that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, false, false, false, false, 8},
         PendingPair{"an older image over a whole unit with a guest write behind the stored bytes", UnitBytes, Width, whole, false, false, false, true},
         PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
-        PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the older one's bytes", UnitBytes, Width, whole, false, true, false, true, 0, false, false, true},
+        PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the older one's bytes", UnitBytes, Width, whole, false, true, false, true, 0, false, false, 0x2000, false, true},
     };
     if (!imported) {
         for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}, QueuedRead{"stored ahead of it by a drawn rectangle", false, false, false, false, false, Width + 8u}, QueuedRead{"stored while it ends between two blocks", false, false, true, true, true}}) {
