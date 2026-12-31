@@ -545,7 +545,13 @@ int APS5_VABI sceAppContentGetAddcontDownloadProgress(uint32_t service_label, co
     if (!progress) return SCE_APP_CONTENT_ERROR_PARAMETER;
     const auto label = CopyEntitlementLabel(entitlement_label);
     if (!label || !validEntitlementLabel(*label, 0x03500000)) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    std::lock_guard lock(addcontMutex);
+    if (!FindAddon(label->data)) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    const std::uint64_t complete[2]{1, 1};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(progress, complete, sizeof(complete));
+    errno = savedErrno;
+    return copied ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 int APS5_VABI sceAppContentAddcontEnqueueDownloadByEntitlemetId(const char* entitlementId) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;

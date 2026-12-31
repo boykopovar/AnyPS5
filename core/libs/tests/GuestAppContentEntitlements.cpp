@@ -530,6 +530,17 @@ int main(int argc, char** argv) {
     Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", reinterpret_cast<AppContentMountPoint*>(std::uintptr_t{0x10})) == ErrorParameter);
     Require(errno == EBUSY);
 
+    std::uint64_t progress[2]{};
+    Require(sceAppContentGetAddcontDownloadProgress(0, &label1, progress) == 0);
+    Require(progress[0] == 1 && progress[1] == 1);
+    progress[0] = 7;
+    progress[1] = 3;
+    Require(sceAppContentGetAddcontDownloadProgress(0, &unlisted, progress) == ErrorNotFound);
+    Require(progress[0] == 7 && progress[1] == 3);
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontDownloadProgress(0, &label1, reinterpret_cast<void*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
     Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-PPSA00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
 
     AppContentAddcontInfo byId{};
