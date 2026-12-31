@@ -710,6 +710,8 @@ void TestWritableNodeMutations() {
     _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&attrRefRes, &root, bId, attrId);
     Require(IdIsNull(attrRefRes), "insertBefore attribute refChild fails");
     Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "attribute refChild sets DomNodeNotFound");
+    _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(&attrRefRes, &root, attrId);
+    Require(IdIsNull(attrRefRes) && _ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "removeChild rejects an attribute without detaching it");
     Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after failed attribute refChild");
     Require(AsString(xml) == "<items k=\"v\"><a/><b>42</b><c/></items>", "failed attribute refChild leaves child attached");
 
