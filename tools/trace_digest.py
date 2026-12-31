@@ -1133,13 +1133,17 @@ def batch_delays(trace, frames, top):
     duplicates = set()
     starts = [frame[1] for frame in frames]
     for tid, ts, duration, name, batch in trace.batched:
-        if trace.name(tid) != "gpu":
-            if batch not in recorded or ts + duration > recorded[batch][0]:
-                recorded[batch] = (ts + duration, tid, name, ts)
-        elif name == "batch":
+        gpu = trace.name(tid) == "gpu"
+        if gpu and name != "batch":
+            continue
+        finish = float(decimal.Decimal(str(ts)) + decimal.Decimal(str(duration)))
+        if not gpu:
+            if batch not in recorded or finish > recorded[batch][0]:
+                recorded[batch] = (finish, tid, name, ts)
+        else:
             if batch in batches:
                 duplicates.add(batch)
-            batches[batch] = (ts, ts + duration)
+            batches[batch] = (ts, finish)
     gaps = []
     negative = []
     unmatched = 0
