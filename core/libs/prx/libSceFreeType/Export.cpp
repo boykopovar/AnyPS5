@@ -187,26 +187,33 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
+template<typename TField>
+void* GuestLibraryField(GuestLibrary* library, TField GuestLibrary::* field) {
+    static const GuestLibrary layoutSample{};
+    const auto offset = reinterpret_cast<std::uintptr_t>(&(layoutSample.*field)) - reinterpret_cast<std::uintptr_t>(&layoutSample);
+    return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(library) + offset);
+}
+
 FT_Library ReadGuestLibraryHost(GuestLibrary* library, const char* function) {
     FT_Library host = nullptr;
-    if (!CopyGuestIn(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(function);
+    if (!CopyGuestIn(&host, GuestLibraryField(library, &GuestLibrary::host), sizeof(host))) GuestFault_nid_no_patch(function);
     return host;
 }
 
 std::uint64_t ReadGuestLibraryReferences(GuestLibrary* library, const char* function) {
     std::uint64_t references = 0;
-    if (!CopyGuestIn(&references, &library->references, sizeof(references))) GuestFault_nid_no_patch(function);
+    if (!CopyGuestIn(&references, GuestLibraryField(library, &GuestLibrary::references), sizeof(references))) GuestFault_nid_no_patch(function);
     return references;
 }
 
 GuestMemoryRec* ReadGuestLibraryMemory(GuestLibrary* library, const char* function) {
     GuestMemoryRec* guestMemory = nullptr;
-    if (!CopyGuestIn(&guestMemory, &library->guestMemory, sizeof(guestMemory))) GuestFault_nid_no_patch(function);
+    if (!CopyGuestIn(&guestMemory, GuestLibraryField(library, &GuestLibrary::guestMemory), sizeof(guestMemory))) GuestFault_nid_no_patch(function);
     return guestMemory;
 }
 
 void WriteGuestLibraryReferences(GuestLibrary* library, std::uint64_t references, const char* function) {
-    if (!CopyGuestOut(&library->references, &references, sizeof(references))) GuestFault_nid_no_patch(function);
+    if (!CopyGuestOut(GuestLibraryField(library, &GuestLibrary::references), &references, sizeof(references))) GuestFault_nid_no_patch(function);
 }
 
 void RequireGuestWritable(void* pointer, std::size_t size, const char* function) {
@@ -308,7 +315,7 @@ int APS5_VABI FreeTypeReferenceLibrary_nid_no_patch(GuestLibrary* library) {
     if (!library) return FT_Reference_Library(nullptr);
     const FT_Library host = ReadGuestLibraryHost(library, "FT_Reference_Library");
     std::uint64_t references = ReadGuestLibraryReferences(library, "FT_Reference_Library");
-    RequireGuestWritable(&library->references, sizeof(references), "FT_Reference_Library");
+    RequireGuestWritable(GuestLibraryField(library, &GuestLibrary::references), sizeof(references), "FT_Reference_Library");
     const FT_Error error = FT_Reference_Library(host);
     if (error == 0) {
         ++references;
@@ -322,7 +329,7 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
     const FT_Library host = ReadGuestLibraryHost(library, "FT_Done_FreeType");
     std::uint64_t references = ReadGuestLibraryReferences(library, "FT_Done_FreeType");
     if (references > 1) {
-        RequireGuestWritable(&library->references, sizeof(references), "FT_Done_FreeType");
+        RequireGuestWritable(GuestLibraryField(library, &GuestLibrary::references), sizeof(references), "FT_Done_FreeType");
         const FT_Error error = FT_Done_Library(host);
         if (error == 0) {
             --references;
