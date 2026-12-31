@@ -356,7 +356,7 @@ void Pad::KeyboardMouse::setMouseTouch(std::optional<PadTouchPoint> next) {
     mouseTouch = next;
 }
 
-Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock::time_point now) {
+Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock::time_point now, bool allowPadToggles) {
     InputRequests requests;
     if (event.type == SDL_WINDOWEVENT) {
         if (event.window.event != SDL_WINDOWEVENT_FOCUS_LOST && event.window.event != SDL_WINDOWEVENT_CLOSE) return requests;
@@ -409,7 +409,7 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
             ? binding.key != SDL_SCANCODE_UNKNOWN && binding.key == event.key.keysym.scancode
             : binding.mouseButton != MouseButton::None && binding.mouseButton == static_cast<MouseButton>(event.button.button);
         if (!matches) continue;
-        if (down && !pressed[index] && isToggleBinding(binding)) toggles.Toggle(static_cast<std::uint32_t>(binding.button));
+        if (allowPadToggles && down && !pressed[index] && isToggleBinding(binding)) toggles.Toggle(static_cast<std::uint32_t>(binding.button));
         if (binding.control == InputControl::ToggleFullscreen && keyboard && down && !pressed[index]) requests.toggleFullscreen = true;
         if (binding.control == InputControl::ToggleBorderless && keyboard && down && !pressed[index]) requests.toggleBorderless = true;
         if (binding.control == InputControl::TogglePerformanceOverlay && keyboard && down && !pressed[index]) requests.togglePerformanceOverlay = true;
@@ -476,6 +476,7 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
                 state.hasMotion = true;
                 state.accel = {sign * ShakeAcceleration, 9.80665f, 0.0f};
                 state.gyro = {0.0f, 0.0f, sign * ShakeAngularVelocity};
+                state.gyroSource = PadGyroSource::Simulated;
                 break;
             }
             case InputControl::ToggleMouse: break;
@@ -506,6 +507,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
         state.analogButtonsR2 = std::max(state.analogButtonsR2, triggerByte(triggerAxes[1]));
     }
     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
+        const bool measured = state.hasMotion && state.gyroSource != PadGyroSource::Simulated;
+        state.gyroSource = measured ? PadGyroSource::ControllerAndSimulated : PadGyroSource::Simulated;
         state.hasMotion = true;
         state.gyro[0] -= static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
         state.gyro[1] -= static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);

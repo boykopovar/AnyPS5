@@ -27,6 +27,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -51,6 +52,7 @@ constexpr std::uint32_t guestPointToPoint = 0x10;
 constexpr std::uint32_t guestRunning = 0x40;
 constexpr std::uint32_t guestMulticast = 0x8000;
 constexpr std::size_t guestNameCapacity = 16;
+constexpr int guestNoDevice = 6;
 
 struct Entry {
     std::string name;
@@ -119,8 +121,9 @@ std::vector<std::uint8_t> BroadcastAddress(const std::vector<std::uint8_t>& addr
     return broadcast;
 }
 
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 constexpr std::uint8_t guestLinkFamily = 18;
+
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 constexpr std::size_t guestLinkNameArea = 8 + 16;
 constexpr std::size_t guestLinkMinimum = 54;
 constexpr std::uint8_t guestTypeOther = 0x1;
@@ -427,6 +430,37 @@ int HostEntries(std::vector<Entry>& entries) {
     return 0;
 }
 #endif
+
+template <typename TMatch>
+std::optional<Entry> FindLink(TMatch matches) {
+    const int savedErrno = *__error_nid_postfix();
+    std::vector<Entry> entries;
+    if (HostEntries(entries) != 0) return std::nullopt;
+    const auto found = std::find_if(entries.begin(), entries.end(), [&](const Entry& entry) { return entry.address[1] == guestLinkFamily && matches(entry); });
+    if (found != entries.end()) {
+        *__error_nid_postfix() = savedErrno;
+        return std::move(*found);
+    }
+    *__error_nid_postfix() = guestNoDevice;
+    return std::nullopt;
+}
+
+std::uint16_t LinkIndex(const Entry& link) {
+    std::uint16_t index = 0;
+    std::memcpy(&index, link.address.data() + 2, sizeof(index));
+    return index;
+}
+
+std::string RequestedName(const char* name, const char* caller) {
+    std::string requested;
+    for (; requested.size() < guestNameCapacity - 1; ++name) {
+        char character = 0;
+        if (!GuestCopyIn_nid_no_patch(&character, name, sizeof(character))) GuestFault_nid_no_patch(caller);
+        if (character == 0) break;
+        requested += character;
+    }
+    return requested;
+}
 }
 
 extern "C" {
@@ -489,6 +523,26 @@ int APS5_VABI getifaddrs_nid_postfix(GuestInterfaceAddress** list) {
 
 void APS5_VABI freeifaddrs_nid_postfix(GuestInterfaceAddress* list) {
     ApplicationHeapFree_nid_no_patch(list);
+}
+
+std::uint32_t APS5_VABI if_nametoindex_nid_postfix(const char* name) {
+    const auto requested = RequestedName(name, __func__);
+    try {
+        const auto link = FindLink([&](const Entry& entry) { return entry.name == requested; });
+        return link ? LinkIndex(*link) : 0;
+    } catch (const std::bad_alloc&) { *__error_nid_postfix() = 12; return 0; }
+}
+
+char* APS5_VABI if_indextoname_nid_postfix(std::uint32_t index, char* name) {
+    try {
+        const auto link = FindLink([&](const Entry& entry) { return LinkIndex(entry) == index; });
+        if (!link) return nullptr;
+        std::array<char, guestNameCapacity> padded{};
+        std::copy(link->name.begin(), link->name.end(), padded.begin());
+        if (!GuestCopyOut_nid_no_patch(name, padded.data(), padded.size())) GuestFault_nid_no_patch(__func__);
+        *__error_nid_postfix() = 0;
+        return name;
+    } catch (const std::bad_alloc&) { *__error_nid_postfix() = 12; return nullptr; }
 }
 
 }

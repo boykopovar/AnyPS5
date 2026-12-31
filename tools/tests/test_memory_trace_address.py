@@ -61,6 +61,12 @@ class ParseTests(FeatureRequired):
                          ["remap fixed", "map direct", "map file", "map shared", "reserve", "unmap"])
         self.assertEqual(events[0].detail, "remap fixed 0x10+0x20 prot=0x3")
 
+    def test_parses_tab_separated_address_ranges(self):
+        for operation in ("protect", "unmap released view"):
+            with self.subTest(operation=operation):
+                events = trace.parse_events([f"[memory] {operation}\t0x1000+0x10\n"])
+                self.assertEqual([(e.operation, e.address, e.size) for e in events], [(operation, 0x1000, 0x10)])
+
     def test_parses_a_reservation_refined_within_an_existing_reservation(self):
         events = trace.parse_events([
             "[memory] reserve 0x10000+0x10000 flags=0x0 align=0x0\n",

@@ -358,11 +358,17 @@ def audit():
     return umbrellas, sorted(headers), len(exports)
 
 
-def compile_headers(compiler, compiler_args, groups, workers=4):
+def compiler_warning_flags(compiler, compiler_args):
     macros = subprocess.run([compiler, *compiler_args, "-dM", "-E", "-x", "c++", "-"], input="", text=True, capture_output=True, check=True).stdout
     warnings = ["-Werror"]
     if re.search(r"^#define __clang__\b", macros, re.M):
         warnings.append("-Wno-return-type-c-linkage")
+    return warnings
+
+
+def compile_headers(compiler, compiler_args, groups, workers=4, warnings=None):
+    if warnings is None:
+        warnings = compiler_warning_flags(compiler, compiler_args)
 
     def compile_one(group):
         includes = "".join(f'#include "{header.relative_to(LIBS).as_posix()}"\n' for header in group)
@@ -410,20 +416,44 @@ def main():
     if args.batch_index is not None:
         if not args.manifest or not 0 <= args.batch_index < args.batch_count:
             parser.error("a batch requires --manifest and an index within --batch-count")
-        groups = [[LIBS / name for name in group] for group in json.loads(args.manifest.read_text(encoding="utf-8"))]
+        payload = json.loads(args.manifest.read_text(encoding="utf-8"))
+        warnings = None
+        if isinstance(payload, dict):
+            raw_groups = payload["groups"]
+            cached_warnings = payload.get("warnings")
+            if (
+                payload.get("compiler") == [args.compiler, *args.compiler_arg]
+                and isinstance(cached_warnings, list)
+                and all(isinstance(flag, str) for flag in cached_warnings)
+            ):
+                warnings = cached_warnings
+        else:
+            raw_groups = payload
+        groups = [[LIBS / name for name in group] for group in raw_groups]
         selected = groups[args.batch_index::args.batch_count]
         if not selected:
             raise RuntimeError("Header compilation batch is empty")
-        compile_headers(args.compiler, args.compiler_arg, selected, workers=1)
+        compile_headers(args.compiler, args.compiler_arg, selected, workers=1, warnings=warnings)
         print(f"Batch {args.batch_index}: {len(selected)} header compilation units verified")
         return
     umbrellas, headers, count = audit()
     groups = [[header] for header in headers] + [umbrellas]
+    cached_warnings = None
     if args.manifest:
-        args.manifest.write_text(json.dumps([[header.relative_to(LIBS).as_posix() for header in group] for group in groups]), encoding="utf-8")
+        encoded_groups = [[header.relative_to(LIBS).as_posix() for header in group] for group in groups]
+        if args.compiler:
+            cached_warnings = compiler_warning_flags(args.compiler, args.compiler_arg)
+            payload = {
+                "groups": encoded_groups,
+                "compiler": [args.compiler, *args.compiler_arg],
+                "warnings": cached_warnings,
+            }
+        else:
+            payload = encoded_groups
+        args.manifest.write_text(json.dumps(payload), encoding="utf-8")
     print(f"{len(umbrellas)} libraries, {count} exports: unique declarations and umbrella coverage verified", flush=True)
     if not args.audit_only:
-        compile_headers(args.compiler, args.compiler_arg, groups)
+        compile_headers(args.compiler, args.compiler_arg, groups, warnings=cached_warnings)
         print("Standalone headers verified")
 
 

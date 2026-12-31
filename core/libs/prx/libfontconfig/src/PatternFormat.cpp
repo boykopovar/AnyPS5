@@ -138,6 +138,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -249,7 +250,7 @@ FcBool AddFormatValue(FcPattern* pat, const char* name, FcValue value) {
     case FcTypeMatrix: return FcPatternAddMatrix(pat, name, value.u.m);
     case FcTypeCharSet: return FcPatternAddCharSet(pat, name, value.u.c);
     case FcTypeLangSet: return FcPatternAddLangSet(pat, name, value.u.l);
-    default: NotImplemented_nid_no_patch(__func__);
+    default: throw std::logic_error("Fontconfig pattern holds a value of type " + std::to_string(value.type));
     }
 }
 
@@ -342,7 +343,7 @@ FcBool UnparseValue(FcStrBuf* buf, FcValue value, const char* escape) {
         if (last != first) { FcStrBufChar(buf, '-'); number(last); }
         return !buf->failed;
     }
-    default: NotImplemented_nid_no_patch(__func__);
+    default: throw std::logic_error("Fontconfig pattern holds a value of type " + std::to_string(value.type));
     }
     if (formattedLength >= 0 && static_cast<std::size_t>(formattedLength) < sizeof(temp)) {
         return FcStrBufData(buf, reinterpret_cast<const FcChar8*>(temp), formattedLength);

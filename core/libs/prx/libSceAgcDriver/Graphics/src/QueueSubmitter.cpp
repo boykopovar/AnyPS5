@@ -242,7 +242,18 @@ void QueueSubmitter::fail(const Job& job, std::uint64_t position, VkResult resul
     returned.notify_all();
 }
 
+namespace {
+
+std::atomic<void (*)(VkQueue)> queueAccessHook{nullptr};
+
+}
+
+void SetQueueAccessHookForTest(void (*hook)(VkQueue)) {
+    queueAccessHook.store(hook, std::memory_order_release);
+}
+
 QueueAccess::QueueAccess(VkQueue queue) : submitter(QueueSubmitter::Existing(queue)) {
+    if (const auto hook = queueAccessHook.load(std::memory_order_acquire)) hook(queue);
     if (submitter == nullptr) return;
     submitter->Drain();
     submitter->QueueMutex().lock();

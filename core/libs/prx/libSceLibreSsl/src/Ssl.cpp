@@ -55,6 +55,32 @@ namespace {
 constexpr int TlsextNametypeHostName = 0;
 constexpr std::size_t SessionTlsextHostnameOffset = 192;
 
+template <typename TObject, typename TField>
+TField ReadGuestField(const TObject* object, TField TObject::* field, const char* function) {
+    TField value{};
+    const auto* const source = reinterpret_cast<const std::byte*>(object) + (reinterpret_cast<const std::byte*>(&(static_cast<const TObject*>(nullptr)->*field)) - static_cast<const std::byte*>(nullptr));
+    const int savedErrno = errno;
+    const bool ok = object && GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+template <typename TObject, typename TField>
+void WriteGuestField(TObject* object, TField TObject::* field, const std::type_identity_t<TField>& value, const char* function) {
+    auto* const destination = reinterpret_cast<std::byte*>(object) + (reinterpret_cast<const std::byte*>(&(static_cast<const TObject*>(nullptr)->*field)) - static_cast<const std::byte*>(nullptr));
+    const int savedErrno = errno;
+    const bool ok = object && GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+LibreSslSslInternal* GuestInternalPointer(const LibreSslSsl* ssl, const char* function) {
+    auto* const internal = ReadGuestField(ssl, &LibreSslSsl::internal, function);
+    if (!internal) GuestFault_nid_no_patch(function);
+    return internal;
+}
+
 const LibreSslSsl& Connection(const LibreSslSsl* ssl, const char* function) {
     if (!ssl) GuestFault_nid_no_patch(function);
     return *ssl;
@@ -358,16 +384,25 @@ int APS5_VABI SSL_want_nid_postfix(const LibreSslSsl* ssl) {
 }
 
 void APS5_VABI SSL_set_verify_nid_postfix(LibreSslSsl* ssl, int mode, void* callback) {
-    LibreSslSsl& connection = Connection(ssl, __func__);
-    if (callback) Internal(ssl, __func__).verifyCallback = callback;
-    connection.verifyMode = mode;
+    if (!ssl) GuestFault_nid_no_patch(__func__);
+    if (!GuestWritable_nid_no_patch(reinterpret_cast<std::byte*>(ssl) + offsetof(LibreSslSsl, verifyMode), sizeof(mode))) GuestFault_nid_no_patch(__func__);
+    if (callback) {
+        LibreSslSslInternal* const internal = GuestInternalPointer(ssl, __func__);
+        WriteGuestField(internal, &LibreSslSslInternal::verifyCallback, callback, __func__);
+    }
+    WriteGuestField(ssl, &LibreSslSsl::verifyMode, mode, __func__);
 }
 
 void APS5_VABI SSL_get0_alpn_selected_nid_postfix(const LibreSslSsl* ssl, const unsigned char** data, unsigned int* length) {
     if (!data || !length) throw std::invalid_argument(std::string(__func__) + ": null output");
-    const Ssl3StateInternal* state = Ssl3Internal(Connection(ssl, __func__), __func__);
-    const unsigned char* const selected = state ? state->alpnSelected : nullptr;
-    const unsigned int selectedLength = state ? state->alpnSelectedLength : 0;
+    const auto* const s3 = static_cast<const Ssl3State*>(ReadGuestField(ssl, &LibreSslSsl::s3, __func__));
+    const Ssl3StateInternal* state = nullptr;
+    if (s3) {
+        state = ReadGuestField(s3, &Ssl3State::internal, __func__);
+        if (!state) throw std::invalid_argument(std::string(__func__) + ": null SSL3 state");
+    }
+    const unsigned char* const selected = state ? ReadGuestField(state, &Ssl3StateInternal::alpnSelected, __func__) : nullptr;
+    const unsigned int selectedLength = state ? ReadGuestField(state, &Ssl3StateInternal::alpnSelectedLength, __func__) : 0;
     const int savedErrno = errno;
     const bool written = GuestWritable_nid_no_patch(data, sizeof(*data)) && GuestWritable_nid_no_patch(length, sizeof(*length))
         && GuestCopyOut_nid_no_patch(data, &selected, sizeof(selected)) && GuestCopyOut_nid_no_patch(length, &selectedLength, sizeof(selectedLength));

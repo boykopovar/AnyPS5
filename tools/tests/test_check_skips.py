@@ -322,6 +322,40 @@ class CtestSkipPolicyTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(f"error: guest_probe skipped: {expected}", result.stdout)
 
+    def test_device_creation_log_lines_do_not_hide_the_reason(self):
+        lines = (
+            "[features] ANYPS5_COMPILE_SLOTS=<set> unknown",
+            '[features] ANYPS5_REQUIRE_VULKAN="1"',
+            "[features] known=958 set=5 unknown=2 known_hash=1d074a66 revision=ae7e5d7d79dd dirty=0 shader_cache_build_source_version=1c24d1d7d66acb69 shader_cache_source_version=none",
+            "[barycentrics] fragment barycentric built-ins: native (alone, 0 of 64 perspective and 0 of 64 linear probe results differ, 3 ms)",
+            "[image-lod] T# MIN_LOD in the image view (0 of 16 image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, 4 ms)",
+            "[lane-operations] not checked: subgroups of 8 lanes do not hold half a wave64",
+        )
+        reason = "the test wrote this"
+        refresh = "current display does not provide 120 Hz"
+        for line in (*lines, "\n".join(lines)):
+            with self.subTest(line=line):
+                self.assertEqual(check_skips.skip_summary(f"{line}\n{reason}"),
+                                 f"the test stated no reason; its output starts with: {reason}")
+                self.assertTrue(check_skips.high_refresh_limitation(f"{line}\n{refresh}"))
+                self.assertFalse(check_skips.high_refresh_limitation(f"{line}\n{reason}\n{refresh}"))
+                self.assertFalse(check_skips.high_refresh_limitation(line))
+                self.assertFalse(check_skips.device_limitations(line, (check_skips.DEVICE_LIMITATION,)))
+
+    def test_device_creation_failures_stay_visible(self):
+        refresh = "current display does not provide 120 Hz"
+        for line in (
+            "[features] manifest failed: unknown error",
+            "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: ErrorDeviceLost (4 ms)",
+            "[features] skipped, flaky",
+            "[lane-operations] skipped, flaky",
+            "[features]unexpected failure detail",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, check_skips.skip_summary(f"{line}\nthe test wrote this"))
+                self.assertFalse(check_skips.high_refresh_limitation(f"{line}\n{refresh}"))
+                self.assertFalse(check_skips.no_reserved_core("agc_worker_affinity", f"{line}\n{check_skips.NO_RESERVED_CORE}"))
+
     def test_worker_affinity_without_a_reserved_core_is_expected_on_linux(self):
         banner = "[src/HostCpu.cpp:220 operator()] host CPU AMD Ryzen 9 7950X3D 16-Core Processor: has SSE, SSE2, AVX2; lacks none"
         cases = (

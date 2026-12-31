@@ -54,8 +54,8 @@ class VertexBufferFormats;
 
 class PipelineCacheSynchronization {
 public:
-    using PipelineUseLock = std::shared_lock<std::shared_mutex>;
-    using SnapshotLock = std::unique_lock<std::shared_mutex>;
+    using PipelineUseLock = std::shared_lock<PrimedSharedMutex>;
+    using SnapshotLock = std::unique_lock<PrimedSharedMutex>;
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
@@ -145,6 +145,11 @@ public:
 
 private:
     VkResult result;
+};
+
+class SamplerCreationError : public VulkanCallError {
+public:
+    using VulkanCallError::VulkanCallError;
 };
 
 inline void Check(VkResult result, const char* operation) {
@@ -312,8 +317,10 @@ struct Context {
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
+    bool residencyNonResidentStrict = false;
     PFN_vkGetPhysicalDeviceSparseImageFormatProperties sparseImageFormatProperties = nullptr;
     std::uint32_t queueFamily = 0;
+    bool queueTimestamps = true;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     VkQueue sparseQueue = VK_NULL_HANDLE;
     std::mutex* sparseQueueMutex = nullptr;
@@ -346,8 +353,10 @@ struct Context {
     bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool samplerFilterMinmax = false;
     bool samplerFilterMinmaxAcrossMips = false;
+    bool speculatesPointerLoads = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
     bool borderColorSwizzle = false;
@@ -414,6 +423,7 @@ struct Context {
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
     bool staticSampleMaskStopsShading = true;
     bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
     bool imageViewMinLodExtension = false;
@@ -455,6 +465,7 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    VkDeviceSize maxMemoryAllocationSize = VK_WHOLE_SIZE;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {

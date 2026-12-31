@@ -276,7 +276,7 @@ def parse_bundle_junit(raw):
     try:
         parser.feed(raw)
         root = parser.close()
-    except (ET.ParseError, RecursionError) as error:
+    except (ET.ParseError, LookupError, RecursionError) as error:
         raise ValueError(f"malformed JUnit: {error}") from error
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit testsuite or testsuites root")

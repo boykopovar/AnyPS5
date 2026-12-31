@@ -87,23 +87,30 @@
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/LegacyResourceRequestAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace {
 
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::WebCoreAbi::CookieRequestHeaderFieldValueFunction;
 using NKWebKit::WebCoreAbi::LegacyCookieJar;
 using NKWebKit::WebCoreAbi::LegacyCookieRequestHeaderFieldValue;
 using NKWebKit::WebCoreAbi::LegacyOptionalIdentifier;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::LegacySameSiteInfo;
 using NKWebKit::WebCoreAbi::LegacyVaryingRequestHeader;
+using NKWebKit::WebCoreAbi::OptionalFrameIdentifier616;
+using NKWebKit::WebCoreAbi::OptionalIdentifier613;
+using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
@@ -112,9 +119,17 @@ using NKWebKit::WtfAbi::Vector;
 constexpr std::int32_t kWhiteSpaceNeutral = 9;
 constexpr std::uint8_t kSameSiteDispositionSameSite = 1;
 
+template<typename Operation>
+decltype(auto) WithRequest(const void* request, Operation operation) {
+    if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
+    return NKWebKit::WithProgramLayout<LegacyResourceRequestBase, LegacyResourceRequestBase, ResourceRequestBase>([&]<typename Layout>(std::type_identity<Layout>) -> decltype(auto) {
+        return operation(*static_cast<const Layout*>(request));
+    });
+}
+
 bool IsSpaceOrNewline(char16_t c) {
     if (c <= 0xFF) return c == u' ' || (c <= 0xD && c >= 0x9);
-    return u_charDirection_nid_postfix(c) == kWhiteSpaceNeutral;
+    return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616 && u_charDirection_nid_postfix(c) == kWhiteSpaceNeutral;
 }
 
 String StripWhiteSpace(const String& text) {
@@ -165,29 +180,41 @@ bool IsSafeMethod(const String& method) {
     return false;
 }
 
-LegacySameSiteInfo SameSiteInfoOf(const LegacyResourceRequestBase& request) {
-    request.resourceRequestUpdated = true;
+LegacySameSiteInfo SameSiteInfoOf(const auto& request) {
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
     return {request.sameSiteDisposition == kSameSiteDispositionSameSite, request.isTopSite, IsSafeMethod(request.httpMethod)};
 }
 
-String CookieRequestHeaderFieldValue(const LegacyCookieJar* cookieJar, const LegacyResourceRequestBase& request) {
+template<typename Frame, typename Page>
+LegacyCookieRequestHeaderFieldValue AskCookieJar(const LegacyCookieJar* cookieJar, const auto& request, Frame frame, Page page) {
+    const LegacySameSiteInfo sameSiteInfo = SameSiteInfoOf(request);
+    const auto function = reinterpret_cast<CookieRequestHeaderFieldValueFunction<Frame, Page>>(cookieJar->vptr->cookieRequestHeaderFieldValue);
+    return function(cookieJar, &request.firstPartyForCookies, &sameSiteInfo, &request.url, frame, page, _ZNK3WTF3URL10protocolIsEPKc(&request.url, "https"));
+}
+
+String CookieRequestHeaderFieldValue(const LegacyCookieJar* cookieJar, const auto& request) {
     if (!cookieJar) return String();
     if (!cookieJar->vptr || !cookieJar->vptr->cookieRequestHeaderFieldValue)
         throw std::invalid_argument("WebCore::CookieJar without a virtual table");
-    const LegacySameSiteInfo sameSiteInfo = SameSiteInfoOf(request);
-    const LegacyOptionalIdentifier frame{};
-    const LegacyOptionalIdentifier page{};
-    LegacyCookieRequestHeaderFieldValue result = cookieJar->vptr->cookieRequestHeaderFieldValue(
-        cookieJar, &request.firstPartyForCookies, &sameSiteInfo, &request.url, &frame, &page, _ZNK3WTF3URL10protocolIsEPKc(&request.url, "https"));
-    return std::move(result.value);
+    switch (NKWebKit::ProgramWebKitVersion()) {
+        case NKWebKit::WebKitVersion::V610: {
+            const LegacyOptionalIdentifier frame{};
+            const LegacyOptionalIdentifier page{};
+            return AskCookieJar(cookieJar, request, &frame, &page).value;
+        }
+        case NKWebKit::WebKitVersion::V616:
+            return AskCookieJar(cookieJar, request, OptionalFrameIdentifier616{}, OptionalIdentifier613{}).value;
+        default:
+            return AskCookieJar(cookieJar, request, OptionalIdentifier613{}, OptionalIdentifier613{}).value;
+    }
 }
 
-String RequestHeaderField(const LegacyResourceRequestBase& request, const String& name) {
-    request.resourceRequestUpdated = true;
+String RequestHeaderField(const auto& request, const String& name) {
+    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
     return _ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(reinterpret_cast<const HTTPHeaderMap*>(&request.httpHeaderFields), name);
 }
 
-String HeaderValueForVary(const LegacyCookieJar* cookieJar, const LegacyResourceRequestBase& request, const String& headerName) {
+String HeaderValueForVary(const LegacyCookieJar* cookieJar, const auto& request, const String& headerName) {
     if (Equals(headerName, "Cookie")) return CookieRequestHeaderFieldValue(cookieJar, request);
     return RequestHeaderField(request, headerName);
 }
@@ -195,35 +222,36 @@ String HeaderValueForVary(const LegacyCookieJar* cookieJar, const LegacyResource
 }  // namespace
 
 extern "C" Vector<LegacyVaryingRequestHeader> APS5_VABI _ZN7WebCore28collectVaryingRequestHeadersEPKNS_9CookieJarERKNS_15ResourceRequestERKNS_16ResourceResponseE(
-    const LegacyCookieJar* cookieJar, const LegacyResourceRequestBase* request, const ResourceResponseBase* response) {
-    if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
-    const String varyValue = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(response, HTTPHeaderName::Vary);
-    const Vector<String> varyingHeaderNames = _ZNK3WTF6String5splitEDs(&varyValue, u',');
-    Vector<LegacyVaryingRequestHeader> varyingRequestHeaders(varyingHeaderNames.size);
-    for (unsigned index = 0; index < varyingHeaderNames.size; ++index) {
-        const String headerName = StripWhiteSpace(varyingHeaderNames.buffer[index]);
-        const String headerValue = HeaderValueForVary(cookieJar, *request, headerName);
-        varyingRequestHeaders.append(LegacyVaryingRequestHeader{headerName, headerValue});
-    }
-    return varyingRequestHeaders;
+    const LegacyCookieJar* cookieJar, const void* request, const ResourceResponseBase* response) {
+    return WithRequest(request, [&](const auto& current) {
+        const String varyValue = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(response, HTTPHeaderName::Vary);
+        const Vector<String> varyingHeaderNames = _ZNK3WTF6String5splitEDs(&varyValue, u',');
+        Vector<LegacyVaryingRequestHeader> varyingRequestHeaders(varyingHeaderNames.size);
+        for (unsigned index = 0; index < varyingHeaderNames.size; ++index) {
+            const String headerName = StripWhiteSpace(varyingHeaderNames.buffer[index]);
+            const String headerValue = HeaderValueForVary(cookieJar, current, headerName);
+            varyingRequestHeaders.append(LegacyVaryingRequestHeader{headerName, headerValue});
+        }
+        return varyingRequestHeaders;
+    });
 }
 
 extern "C" bool APS5_VABI _ZN7WebCore27verifyVaryingRequestHeadersEPKNS_9CookieJarERKN3WTF6VectorISt4pairINS3_6StringES6_ELm0ENS3_15CrashOnOverflowELm16ENS3_10FastMallocEEERKNS_15ResourceRequestE(
-    const LegacyCookieJar* cookieJar, const Vector<LegacyVaryingRequestHeader>* varyingRequestHeaders, const LegacyResourceRequestBase* request) {
+    const LegacyCookieJar* cookieJar, const Vector<LegacyVaryingRequestHeader>* varyingRequestHeaders, const void* request) {
     if (!varyingRequestHeaders) throw std::invalid_argument("null WTF::Vector of varying request headers");
-    if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (varyingRequestHeaders->size > varyingRequestHeaders->capacity) throw std::invalid_argument("invalid WTF::Vector size of varying request headers");
     if (varyingRequestHeaders->size && !varyingRequestHeaders->buffer) throw std::invalid_argument("null WTF::Vector storage of varying request headers");
-    for (unsigned index = 0; index < varyingRequestHeaders->size; ++index) {
-        const LegacyVaryingRequestHeader& header = varyingRequestHeaders->buffer[index];
-        if (Equals(header.name, "*")) return false;
-        const String headerValue = HeaderValueForVary(cookieJar, *request, header.name);
-        if (!_ZN3WTF5equalEPKNS_10StringImplES2_(headerValue.impl, header.value.impl)) return false;
-    }
-    return true;
+    return WithRequest(request, [&](const auto& current) {
+        for (unsigned index = 0; index < varyingRequestHeaders->size; ++index) {
+            const LegacyVaryingRequestHeader& header = varyingRequestHeaders->buffer[index];
+            if (Equals(header.name, "*")) return false;
+            const String headerValue = HeaderValueForVary(cookieJar, current, header.name);
+            if (!_ZN3WTF5equalEPKNS_10StringImplES2_(headerValue.impl, header.value.impl)) return false;
+        }
+        return true;
+    });
 }
 
-extern "C" LegacySameSiteInfo APS5_VABI _ZN7WebCore12SameSiteInfo6createERKNS_15ResourceRequestE(const LegacyResourceRequestBase* request) {
-    if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
-    return SameSiteInfoOf(*request);
+extern "C" LegacySameSiteInfo APS5_VABI _ZN7WebCore12SameSiteInfo6createERKNS_15ResourceRequestE(const void* request) {
+    return WithRequest(request, [](const auto& current) { return SameSiteInfoOf(current); });
 }

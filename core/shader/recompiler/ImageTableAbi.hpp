@@ -135,6 +135,10 @@ constexpr std::uint32_t TableHeader(std::uint32_t table) {
     return HeaderWords + TableWords * table;
 }
 
+constexpr std::uint64_t ScalarBufferBase(std::uint64_t base) {
+    return base & ~std::uint64_t{3u};
+}
+
 constexpr std::optional<std::uint32_t> ScalarBufferDword(std::uint32_t offset, std::uint32_t immediate, std::uint64_t size) {
     const std::uint64_t address = static_cast<std::uint64_t>(offset & ~3u) + (immediate & ~3u);
     if (address > 0xffffffffull) return std::nullopt;

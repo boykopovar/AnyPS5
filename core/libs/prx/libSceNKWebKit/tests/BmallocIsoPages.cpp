@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -178,6 +179,29 @@ void TestPerProcessDataWithoutName() {
 
 }
 
+void TestPerProcessDataUnreadableNames() {
+    const unsigned hash = 424242u;
+    PerProcessData* data = _ZN7bmalloc17getPerProcessDataEjPKcmm(hash, "stable-name", 24, 8);
+    Require(data != nullptr && std::string(data->disambiguator) == "stable-name");
+    const std::string copy = "stable-name";
+    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(hash, copy.c_str(), 24, 8) == data);
+    auto* const page = static_cast<std::byte*>(mmap_nid_postfix(nullptr, PageSize, 3, 0x1002, -1, 0));
+    Require(page != reinterpret_cast<std::byte*>(-1));
+    Require(mprotect_nid_postfix(page, PageSize, 0) == 0);
+    Require(Faults([&] { _ZN7bmalloc17getPerProcessDataEjPKcmm(hash, reinterpret_cast<const char*>(page), 24, 8); }));
+    Require(munmap_nid_postfix(page, PageSize) == 0);
+
+    auto* const stored = static_cast<std::byte*>(mmap_nid_postfix(nullptr, PageSize, 3, 0x1002, -1, 0));
+    Require(stored != reinterpret_cast<std::byte*>(-1));
+    std::memcpy(stored, "stored-name", 12);
+    const unsigned storedHash = 424343u;
+    Require(_ZN7bmalloc17getPerProcessDataEjPKcmm(storedHash, reinterpret_cast<const char*>(stored), 24, 8) != nullptr);
+    Require(mprotect_nid_postfix(stored, PageSize, 0) == 0);
+    const std::string storedCopy = "stored-name";
+    Require(Faults([&] { _ZN7bmalloc17getPerProcessDataEjPKcmm(storedHash, storedCopy.c_str(), 24, 8); }));
+    Require(munmap_nid_postfix(stored, PageSize) == 0);
+}
+
 int main() {
     ProgramSdk::Install();
     TestPages();
@@ -187,6 +211,7 @@ int main() {
     TestPerProcessData(ProgramSdk::Sdk900, 95, 5, 6);
     TestPerProcessDataAcrossThreads();
     TestPerProcessDataWithoutName();
+    TestPerProcessDataUnreadableNames();
     std::printf("bmalloc iso page tests passed\n");
     return 0;
 }

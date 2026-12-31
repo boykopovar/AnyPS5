@@ -1,8 +1,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,9 +16,14 @@
 #include <vector>
 #include <type_traits>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -433,6 +440,149 @@ void CheckRemainingWideMoneyConstruction() {
     Require(!written.failed && area[0] == 0x20ac && area[1] == 0x20ac && area[2] == 0 && stream.overflowed.size() == 1 && stream.overflowed[0] == 0x20ac, "_Rep writes the element count times");
 }
 
+class WritablePagePair {
+    unsigned char* allocation = nullptr;
+    std::size_t page = 0;
+
+public:
+    WritablePagePair() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        allocation = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr, "writable page pair");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0, "page size");
+        page = static_cast<std::size_t>(size);
+        allocation = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(allocation != MAP_FAILED, "writable page pair");
+#endif
+        std::memset(allocation, 0xa5, page * 2);
+    }
+    ~WritablePagePair() {
+#ifdef _WIN32
+        Require(VirtualFree(allocation, 0, MEM_RELEASE) != 0, "writable page pair release");
+#else
+        Require(munmap(allocation, page * 2) == 0, "writable page pair release");
+#endif
+    }
+    WritablePagePair(const WritablePagePair&) = delete;
+    WritablePagePair& operator=(const WritablePagePair&) = delete;
+    unsigned char* Straddle() { return allocation + page - sizeof(GuestLocale::Facet) / 2; }
+};
+
+template<typename TCall>
+void RequireGuestFault(TCall call, const char* name, const char* message) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        const std::string text = error.what();
+        Require(text.find(name) != std::string::npos, message);
+        Require(text.find("called with an input the console module faults on") != std::string::npos, message);
+        return;
+    }
+    Require(false, message);
+}
+
+void CheckWideMoneyConstructorPointers() {
+    using Constructor = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+    using LocinfoConstructor = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    struct RefsCase {
+        const char* symbol;
+        const char* name;
+    };
+    struct LocinfoCase {
+        const char* symbol;
+        const char* name;
+    };
+    const RefsCase refsCases[] = {
+        {"_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix", "_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix"},
+        {"_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix", "_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix"},
+        {"_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix", "_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix"},
+        {"_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix", "_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix"},
+    };
+    const LocinfoCase locinfoCases[] = {
+        {"_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix", "_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix"},
+        {"_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix", "_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix"},
+        {"_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix", "_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix"},
+        {"_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix", "_ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix"},
+    };
+    const GuestLocale::LocinfoStorage info{};
+    auto* unmapped = reinterpret_cast<GuestLocale::Facet*>(std::uintptr_t{0x10});
+
+    for (const RefsCase& entry : refsCases) {
+        const auto construct = Export<Constructor>(entry.symbol);
+        bool threw = false;
+        try {
+            construct(nullptr, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "wide money refs constructor rejects a null object");
+        RequireGuestFault([&] { construct(unmapped, 1); }, entry.name, "wide money refs constructor faults on an unmapped object");
+        GuardedBuffer pages;
+        auto* object = pages.Front<GuestLocale::Facet>();
+        std::memset(object, 0xa5, sizeof(*object));
+        construct(object, 3);
+        Require(object->vtable != nullptr && object->references == 3 && object->reserved == 0, "wide money refs constructor writes a mapped object");
+        std::memset(object, 0xa5, sizeof(*object));
+        pages.ReadOnly();
+        unsigned char before[sizeof(GuestLocale::Facet)];
+        std::memcpy(before, object, sizeof(before));
+        RequireGuestFault([&] { construct(object, 1); }, entry.name, "wide money refs constructor faults on a read-only object");
+        Require(std::memcmp(before, object, sizeof(before)) == 0, "wide money refs constructor leaves a read-only object intact");
+        GuardedBuffer straddlePages;
+        auto* straddling = reinterpret_cast<GuestLocale::Facet*>(straddlePages.At<unsigned char>(sizeof(GuestLocale::Facet) / 2));
+        std::memset(straddling, 0xa5, sizeof(GuestLocale::Facet) / 2);
+        unsigned char straddlingBefore[sizeof(GuestLocale::Facet) / 2];
+        std::memcpy(straddlingBefore, straddling, sizeof(straddlingBefore));
+        RequireGuestFault([&] { construct(straddling, 1); }, entry.name, "wide money refs constructor faults on a page-straddling object");
+        Require(std::memcmp(straddlingBefore, straddling, sizeof(straddlingBefore)) == 0, "wide money refs constructor leaves a straddling object intact");
+        WritablePagePair writable;
+        auto* split = reinterpret_cast<GuestLocale::Facet*>(writable.Straddle());
+        std::memset(split, 0xa5, sizeof(*split));
+        construct(split, 3);
+        Require(split->vtable != nullptr && split->references == 3 && split->reserved == 0, "wide money refs constructor writes a page-straddling mapped object");
+    }
+
+    for (const LocinfoCase& entry : locinfoCases) {
+        const auto construct = Export<LocinfoConstructor>(entry.symbol);
+        bool threw = false;
+        try {
+            construct(nullptr, &info, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "wide money _Locinfo constructor rejects a null object");
+        RequireGuestFault([&] { construct(unmapped, &info, 1); }, entry.name, "wide money _Locinfo constructor faults on an unmapped object");
+        GuardedBuffer pages;
+        auto* object = pages.Front<GuestLocale::Facet>();
+        std::memset(object, 0xa5, sizeof(*object));
+        construct(object, &info, 4);
+        Require(object->vtable != nullptr && object->references == 4 && object->reserved == 0, "wide money _Locinfo constructor writes a mapped object");
+        std::memset(object, 0xa5, sizeof(*object));
+        pages.ReadOnly();
+        unsigned char before[sizeof(GuestLocale::Facet)];
+        std::memcpy(before, object, sizeof(before));
+        RequireGuestFault([&] { construct(object, &info, 1); }, entry.name, "wide money _Locinfo constructor faults on a read-only object");
+        Require(std::memcmp(before, object, sizeof(before)) == 0, "wide money _Locinfo constructor leaves a read-only object intact");
+        GuardedBuffer straddlePages;
+        auto* straddling = reinterpret_cast<GuestLocale::Facet*>(straddlePages.At<unsigned char>(sizeof(GuestLocale::Facet) / 2));
+        std::memset(straddling, 0xa5, sizeof(GuestLocale::Facet) / 2);
+        unsigned char straddlingBefore[sizeof(GuestLocale::Facet) / 2];
+        std::memcpy(straddlingBefore, straddling, sizeof(straddlingBefore));
+        RequireGuestFault([&] { construct(straddling, &info, 1); }, entry.name, "wide money _Locinfo constructor faults on a page-straddling object");
+        Require(std::memcmp(straddlingBefore, straddling, sizeof(straddlingBefore)) == 0, "wide money _Locinfo constructor leaves a straddling object intact");
+        WritablePagePair writable;
+        auto* split = reinterpret_cast<GuestLocale::Facet*>(writable.Straddle());
+        std::memset(split, 0xa5, sizeof(*split));
+        construct(split, &info, 4);
+        Require(split->vtable != nullptr && split->references == 4 && split->reserved == 0, "wide money _Locinfo constructor writes a page-straddling mapped object");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -467,6 +617,7 @@ int main(int argc, char** argv) {
     CheckWideMoneyGetConstruction();
     CheckWideMoneyPutConstruction();
     CheckRemainingWideMoneyConstruction();
+    CheckWideMoneyConstructorPointers();
 
     std::puts("libc internal money_get and money_put checks passed");
     return 0;

@@ -47,13 +47,15 @@ void TestProbeOrder() {
     for (int name = 1; name <= 5; ++name) Require(table.Find({name, 1})->name == name && !table.Add({name, 1}).isNewEntry);
     Require(!table.Find({6, 1}) && !table.Find({6, 7}));
 
-    Require(table.Add({6, 1}).entry == table.table + 11);
+    const Item* const sixth = table.Add({6, 1}).entry;
+    Require(sixth == table.table + 11);
     Require(Names(table) == std::vector{3, 4, 0, 0, 0, 5, 1, 0, 0, 0, 2, 6, 0, 0, 0, 0});
 
     table.Remove(table.Find({1, 1}));
     table.Remove(table.Find({3, 1}));
     Require(table.KeyCount() == 4 && table.DeletedCount() == 2 && table.Find({2, 1})->name == 2);
-    Require(table.Add({7, 1}).entry == table.table && table.DeletedCount() == 1);
+    const Item* const seventh = table.Add({7, 1}).entry;
+    Require(seventh == table.table && table.DeletedCount() == 1);
     table.Destroy();
 }
 

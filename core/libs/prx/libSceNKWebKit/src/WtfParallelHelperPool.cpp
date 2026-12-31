@@ -196,7 +196,7 @@ const AutomaticThreadVtableStorage helperVtable = {
         &WorkHelper_nid_no_patch,
         reinterpret_cast<decltype(AutomaticThreadVtable::threadDidStart)>(&_ZN3WTF15AutomaticThread14threadDidStartEv),
         reinterpret_cast<decltype(AutomaticThreadVtable::threadIsStopping)>(&_ZN3WTF15AutomaticThread16threadIsStoppingERKNS_14AbstractLockerE),
-        reinterpret_cast<decltype(AutomaticThreadVtable::shouldSleep)>(reinterpret_cast<const void*>(&_ZN3WTF15AutomaticThread11shouldSleepERKNS_14AbstractLockerE)),
+        reinterpret_cast<decltype(AutomaticThreadVtable::shouldSleep)>(reinterpret_cast<void*>(&_ZN3WTF15AutomaticThread11shouldSleepERKNS_14AbstractLockerE)),
     },
 };
 

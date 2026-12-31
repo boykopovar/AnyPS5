@@ -506,7 +506,12 @@ int SetMulticastInterface(NativeHandle handle, SocketOptionState& state, const v
     std::memcpy(&host.imr_address, &source, sizeof(source));
     host.imr_ifindex = static_cast<int>(selected);
 #endif
-    if (::setsockopt(handle, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<NativeOptionValue>(&host), sizeof(host))) return HostError();
+#ifdef __APPLE__
+    const socklen_t hostLength = selected != 0 ? sizeof(host) : sizeof(in_addr);
+#else
+    const socklen_t hostLength = sizeof(host);
+#endif
+    if (::setsockopt(handle, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<NativeOptionValue>(&host), hostLength)) return HostError();
     state.multicastInterfaceIndex = selected;
     return 0;
 }
