@@ -22,7 +22,7 @@ constexpr int ErrNotInitialized = static_cast<int>(0x80B80003u);
 constexpr int ErrAlreadyInitialized = static_cast<int>(0x80B80004u);
 constexpr int ErrNotFinished = static_cast<int>(0x80B80005u);
 constexpr int ErrInvalidState = static_cast<int>(0x80B80006u);
-constexpr int ErrParam = static_cast<int>(0x80B80001u);
+constexpr int ErrParam = static_cast<int>(0x80B8000Au);
 constexpr int ErrNotRunning = static_cast<int>(0x80B8000Bu);
 constexpr int ErrArgNull = static_cast<int>(0x80B8000Du);
 

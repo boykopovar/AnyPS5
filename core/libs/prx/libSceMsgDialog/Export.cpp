@@ -27,7 +27,7 @@ constexpr int kErrNotInitialized = static_cast<int>(0x80B80003u);
 constexpr int kErrAlreadyInitialized = static_cast<int>(0x80B80004u);
 constexpr int kErrInvalidState = static_cast<int>(0x80B80006u);
 constexpr int kErrNotRunning = static_cast<int>(0x80B8000Bu);
-constexpr int kErrParam = static_cast<int>(0x80B80001u);
+constexpr int kErrParam = static_cast<int>(0x80B8000Au);
 constexpr int kErrArgNull = static_cast<int>(0x80B8000Du);
 
 constexpr int kModeUserMsg = MsgDialog::ModeUserMsg;
