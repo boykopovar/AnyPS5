@@ -85,6 +85,38 @@ void TestAnswers() {
     RequireText(importsOfOther(SheetOf(sheet, "Cross-Origin-Resource-Policy: same-origin\r\n"), ""), "sheet.css");
 }
 
+void TestFilesInParts() {
+    ServeFiles();
+    struct Row {
+        std::string first;
+        std::string rest;
+        std::string files;
+    };
+    const Row rows[] = {
+        {"<img src=a.png>", "<img src=b.png>", "a.png b.png"},
+        {"<table><tr><td>x</td></tr>", "<img src=a.png><tr><td><img src=b.png>", "a.png b.png"},
+        {"<b><p>x</p><p>y", "<img src=a.png></b><img src=b.png>", "a.png b.png"},
+        {"<b><p><img src=a.png>", "</b><img src=b.png>", "a.png b.png"},
+        {"<picture><source srcset=a.png><img src=b.png>", "<img src=c.png><source srcset=d.png><img src=e.png></picture><img src=f.png>", "a.png f.png"},
+        {"<style>@import 'b", ".css';</style><img src=a.png>", "a.png b.css"},
+        {"<table><style>@import 'b", ".css';</style><link rel=stylesheet href=c.css>", "b.css c.css"},
+        {"<body><p>x", "<body background=a.png><p>y", "a.png"},
+        {"<template><img src=a.png>", "<img src=b.png></template><img src=c.png>", "c.png"},
+    };
+    for (const auto& [first, rest, files] : rows) {
+        const auto start = "<!doctype html><meta charset=utf-8><title>T</title>" + first;
+        server->Serve("parts.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(start.size() + rest.size()) + "\r\n\r\n" + start, false, rest}});
+        server->TakeRequests();
+        NetworkScene scene;
+        scene.LoadURL("parts.html");
+        scene.RunUntil({"\ncommit"});
+        Require(scene.events.find("\nparsed") == std::string::npos);
+        server->Release();
+        scene.RunUntil({"\nfinish"});
+        RequireText(Sorted(server->TakeRequests()), files + " parts.html");
+    }
+}
+
 void TestPolicies() {
     ServeFiles();
     const auto withPolicy = [](std::string_view body, const std::string& policy) { return FilesOf(body, "Content-Type: text/html\r\nContent-Security-Policy: " + policy + "\r\n"); };
@@ -141,5 +173,5 @@ void TestProgressOfEndedFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestPolicies, &TestInsecureFiles, &TestProgressOfEndedFiles});
+    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestProgressOfEndedFiles});
 }

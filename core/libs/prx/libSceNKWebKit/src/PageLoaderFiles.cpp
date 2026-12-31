@@ -317,7 +317,7 @@ void PageLoader::webPageFindFiles(const Load& load) {
     auto& files = *load->files;
     if (files.isFinished) return;
     auto found = std::exchange(files.namedInHeader, {});
-    std::ranges::move(files.finder.FindNew(load->content->Document()), std::back_inserter(found));
+    std::ranges::move(files.finder.FindNew(load->content->TakePlacedElements()), std::back_inserter(found));
     for (auto& request : found) {
         SheetUse use{{}, request.integrity, request.isInactive};
         if (request.kind != FileKind::StyleText) {

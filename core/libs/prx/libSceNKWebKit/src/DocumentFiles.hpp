@@ -36,7 +36,7 @@ public:
     DocumentFiles(std::string caller, float deviceScale) : caller(std::move(caller)), deviceScale(deviceScale) {}
 
     std::vector<DocumentFile> ReadHeaders(Dom::Document& document, std::string_view referrerPolicies, std::u16string_view links);
-    std::vector<DocumentFile> FindNew(Dom::Document& document);
+    std::vector<DocumentFile> FindNew(std::vector<Dom::Ref<Dom::Element>> placed);
     RequestReferrerPolicy ReferrerPolicy() const { return referrerPolicy; }
 
 private:
@@ -58,6 +58,7 @@ private:
     std::string caller;
     float deviceScale;
     std::unordered_set<const Dom::Element*> knownElements;
+    std::vector<Dom::Ref<Dom::Element>> openStyles;
     std::vector<DocumentFile> found;
     const Dom::Element* imageInPicture = nullptr;
     std::optional<std::u16string> pictureAddress;

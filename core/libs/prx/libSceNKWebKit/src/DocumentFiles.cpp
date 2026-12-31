@@ -234,13 +234,18 @@ std::vector<DocumentFile> DocumentFiles::ReadHeaders(Dom::Document& document, st
     return files;
 }
 
-std::vector<DocumentFile> DocumentFiles::FindNew(Dom::Document& document) {
-    for (const Dom::Node* node = document.firstChild; node; node = Dom::NextInTree(*node, nullptr)) {
-        const auto* element = Dom::As<Element>(node);
-        if (!element || knownElements.contains(element)) continue;
+std::vector<DocumentFile> DocumentFiles::FindNew(std::vector<Dom::Ref<Element>> placed) {
+    auto elements = std::exchange(openStyles, {});
+    std::ranges::move(placed, std::back_inserter(elements));
+    for (auto& element : elements) {
+        if (!Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsConnected)) continue;
         const bool isStyle = Dom::HasElementName(*element, ElementName::HTML_style) || Dom::HasElementName(*element, ElementName::SVG_style);
-        if (isStyle && !Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsParsingChildrenFinished)) continue;
-        knownElements.insert(element);
+        if (isStyle && !Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsParsingChildrenFinished)) {
+            openStyles.push_back(std::move(element));
+            continue;
+        }
+        const bool isNew = knownElements.insert(element.Get()).second;
+        if (!isNew && !Dom::HasElementName(*element, ElementName::HTML_body)) continue;
         readStyleAttribute(*element);
         readElement(*element);
     }

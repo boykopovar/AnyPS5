@@ -47,6 +47,7 @@ public:
     const DocumentEncoding& KnownEncoding() const { return decoder.KnownEncoding(); }
     bool HoldsText() const { return !decoder.HasDecided(); }
     bool IsReading() const { return static_cast<bool>(parser); }
+    std::vector<Dom::Ref<Dom::Element>> TakePlacedElements() { return std::exchange(*placed, {}); }
 
 private:
     void noteTitle();
@@ -56,6 +57,7 @@ private:
     DocumentDecoder decoder;
     bool isMarkup;
     std::shared_ptr<UncheckedElements> unchecked = std::make_shared<UncheckedElements>();
+    std::shared_ptr<std::vector<Dom::Ref<Dom::Element>>> placed = std::make_shared<std::vector<Dom::Ref<Dom::Element>>>();
     Dom::Ref<Dom::Document> document;
     std::unique_ptr<Html::DocumentParser> parser;
     DocumentTitle lastTitle;

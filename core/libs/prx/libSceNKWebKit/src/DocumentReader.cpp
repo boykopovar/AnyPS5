@@ -65,7 +65,7 @@ std::optional<std::u16string> TitleOf(const Dom::Document& document) {
     return text;
 }
 
-Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller, const std::shared_ptr<UncheckedElements>& unchecked) {
+Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller, const std::shared_ptr<UncheckedElements>& unchecked, const std::shared_ptr<std::vector<Dom::Ref<Dom::Element>>>& placed) {
     const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), {}, settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
         source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), WtfAbi::MakeString(source.policy), WtfAbi::MakeString(source.reportOnlyPolicy), settings.policyBypassingSchemes, source.lastModified};
     if (!source.isMarkup) return Html::CreateTextDocument({true, false, caller, page, pageSettings}, source.url);
@@ -73,8 +73,9 @@ Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const Doc
     const auto willRemoveBody = [settings, caller, known](const Dom::Document& document) {
         if (const auto elements = known.lock()) CheckDocument(document, *elements, settings, caller);
     };
-    const auto didPlaceElement = [known](Dom::Element& element) {
+    const auto didPlaceElement = [known, placedElements = std::weak_ptr(placed)](Dom::Element& element) {
         if (const auto elements = known.lock()) elements->elements.emplace_back(&element);
+        if (const auto elements = placedElements.lock()) elements->emplace_back(&element);
     };
     return Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, willRemoveBody, didPlaceElement}, source.url);
 }
@@ -83,7 +84,7 @@ Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const Doc
 
 DocumentReader::DocumentReader(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, std::string callerName)
     : settings(settings), caller(std::move(callerName)), decoder(source.encoding, settings.defaultEncoding, source.isMarkup), isMarkup(source.isMarkup),
-      document(CreateDocumentOf(source, settings, pageSettings, caller, unchecked)), parser(std::make_unique<Html::DocumentParser>(*document)) {
+      document(CreateDocumentOf(source, settings, pageSettings, caller, unchecked, placed)), parser(std::make_unique<Html::DocumentParser>(*document)) {
     document->bParsing = true;
     document->readyState = WebCoreAbi::ReadyStateLoading;
     Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
