@@ -477,6 +477,11 @@ std::string_view WithoutFragment(std::string_view url) {
     return url.substr(0, url.find('#'));
 }
 
+bool ShowsSameDocument(const SessionFrame& frame, const SessionFrame& shown) {
+    if (frame.stateObject || shown.stateObject) return frame.documentSequenceNumber == shown.documentSequenceNumber;
+    return HasSameDocuments(frame, shown);
+}
+
 Retained<URL> UnreachableURLOf(const DocumentLoad& load) {
     return load.unreachableURL ? Make<URL>(*load.unreachableURL) : nullptr;
 }
@@ -2016,7 +2021,7 @@ void PageLoader::webPageMoveList(const Retained<BackForwardListItem>& item, Mess
 }
 
 bool PageLoader::webPageShowsCopyOf(const BackForwardListItem& item) const {
-    return currentItem && link->document && currentItem.Get() != &item && HasSameDocuments(currentItem->state.mainFrame, item.state.mainFrame);
+    return currentItem && link->document && currentItem.Get() != &item && ShowsSameDocument(item.state.mainFrame, currentItem->state.mainFrame);
 }
 
 void PageLoader::webPageShowCopy(const Load& load) {

@@ -168,6 +168,15 @@ void TestCopyOfAnErrorPage() {
     Require(server->TakeRequests().empty());
 }
 
+void TestCopyWithAStateObjectAndAChild() {
+    CopyScene scene({"a.html", "b.html"});
+    auto history = SavedListOf(scene);
+    history.items[1].mainFrame.children.emplace_back();
+    history.items[1].mainFrame.stateObject.emplace();
+    RequireText(scene.RestoreAndLoad(NKWebKit::EncodeSessionState(history).Get()), StayedOn("b.html", "3 of a navigation"));
+    Require(server->TakeRequests().empty());
+}
+
 void TestCopiesThatAreNoCopies() {
     CopyScene scene({"a.html", "b.html"});
     const auto history = SavedListOf(scene);
@@ -187,5 +196,5 @@ void TestCopiesThatAreNoCopies() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCopyOfTheShownPage, &TestCopyWithoutALoad, &TestSameStateTwiceInAnotherPage, &TestCopyOfAForm, &TestScaleOfACopy, &TestCopyWhileAnotherLoadWaits, &TestCopyBeforeAnotherLoadFinishes, &TestCopyWhileAQuestionIsOpen, &TestCopyOfAnErrorPage, &TestCopiesThatAreNoCopies});
+    RunNetworkTests({&TestCopyOfTheShownPage, &TestCopyWithoutALoad, &TestSameStateTwiceInAnotherPage, &TestCopyOfAForm, &TestScaleOfACopy, &TestCopyWhileAnotherLoadWaits, &TestCopyBeforeAnotherLoadFinishes, &TestCopyWhileAQuestionIsOpen, &TestCopyOfAnErrorPage, &TestCopyWithAStateObjectAndAChild, &TestCopiesThatAreNoCopies});
 }
