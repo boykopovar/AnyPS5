@@ -3450,9 +3450,20 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         case NET_SO_SCE_CONNECTTIMEO: value = socket.native->connectTimeout; break;
         case NET_SO_ONESBCAST: value = socket.onesbcast; break;
         case NET_SO_USECRYPTO:
+            if (IsPeerSocket(socket)) value = socket.useCrypto ? 1 : 0;
+            break;
         case NET_SO_USESIGNATURE:
             if (!IsPeerSocket(socket)) return fail(NET_EOPNOTSUPP);
-            value = (optname == NET_SO_USECRYPTO ? socket.useCrypto : socket.useSignature) ? 1 : 0;
+            value = socket.useSignature ? 1 : 0;
+            break;
+        case NET_SO_OPTION_1017:
+        case NET_SO_OPTION_1108:
+        case NET_SO_POLICY:
+        case NET_SO_OPTION_1203:
+        case 0x1011:
+        case 0x1012:
+        case 0x1013:
+        case 0x1107:
             break;
         case NET_SO_ERROR: {
             if (!writable(sizeof(int))) return fail(NET_EFAULT);
