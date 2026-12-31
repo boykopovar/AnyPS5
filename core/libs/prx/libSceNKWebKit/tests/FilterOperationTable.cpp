@@ -410,7 +410,9 @@ static void TestCalculatedBlur(std::uint32_t version) {
 static void TestTableBefore6() {
     TestBlurOfVersion(0x05000000);
     Filter* const blur = CreateProgramBlur(4);
-    Require(Stops([blur] { BlendThroughSlot(blur, 0.5); }) && Read<std::uint32_t>(blur, 8) == 1);
+    Filter* const half = BlendThroughSlot(blur, 0.5);
+    Require(IsFilter(half, FilterOperationType::Blur) && Read<float>(half, 16) == 2 && Read<std::uint32_t>(blur, 8) == 1);
+    half->Deref();
     blur->Deref();
     Require(Stops([] { CreateShadow(5, -7, 4, InlineColor(0)); }));
 }
@@ -458,6 +460,15 @@ static void TestBlurBlend610Export() {
     Filter* const self = CreateProgramBlur(4);
     Filter* const from = CreateProgramBlur(2);
     WebCore::FilterOperation* result = nullptr;
+
+    for (const std::uint32_t version : {0x08000000U, 0x09000000U}) {
+        ProgramSdkVersion::Set(version);
+        Require(Stops([self] {
+            WebCore::FilterOperation* out = nullptr;
+            _ZN7WebCore19BlurFilterOperation5blendEPKNS_15FilterOperationEdb(&out, Guest(self), nullptr, 0.5, false);
+        }));
+    }
+    ProgramSdkVersion::Set(0x05000000);
 
     FillFreedMemory();
     Require(_ZN7WebCore19BlurFilterOperation5blendEPKNS_15FilterOperationEdb(&result, Guest(self), nullptr, 0.5, false) == &result);
@@ -518,7 +529,17 @@ static void TestBlurBlend610Export() {
         _ZN7WebCore19BlurFilterOperation5blendEPKNS_15FilterOperationEdb(nullptr, Guest(self), nullptr, 0.5, false);
     }));
 
-    for (Filter* item : {self, from, fromNull, negative, unclamped, passthrough, passthroughUnclamped}) item->Deref();
+    Filter* const vtableBlur = BlendThroughSlot(self, 0.5, from);
+    Require(IsFilter(vtableBlur, FilterOperationType::Blur) && Read<float>(vtableBlur, 16) == 3.0f);
+
+    alignas(8) std::byte unalignedBlur[sizeof(WebCore::FilterOperation) + sizeof(WebCore::Length) + 1]{};
+    std::memcpy(unalignedBlur + 1, self, sizeof(WebCore::FilterOperation) + sizeof(WebCore::Length));
+    Require(Stops([&unalignedBlur, &otherType] {
+        WebCore::FilterOperation* out = nullptr;
+        _ZN7WebCore19BlurFilterOperation5blendEPKNS_15FilterOperationEdb(&out, reinterpret_cast<WebCore::FilterOperation*>(unalignedBlur + 1), otherType.get(), 0.5, false);
+    }));
+
+    for (Filter* item : {self, from, fromNull, negative, unclamped, passthrough, passthroughUnclamped, vtableBlur}) item->Deref();
 }
 
 static constexpr std::uint64_t InlineColor610(std::uint32_t rgba, bool semantic = false) {
@@ -591,11 +612,41 @@ static void TestDropShadowBlend610Export() {
     Require(IsShadow610(fromExtended, 0, -4, -7, InlineColor610(0x92006E70)) && ext->refCount == 1);
     _ZN3WTF8fastFreeEPv(ext);
 
+    auto* const extLinear = new (_ZN3WTF10fastMallocEm(sizeof(WebCore::StoredColor610))) WebCore::StoredColor610{{1, {1.0f, 0.0f, 0.0f, 1.0f}}, static_cast<std::uint8_t>(WebCore::ColorSpace610::LinearRGB)};
+    auto* const extP3 = new (_ZN3WTF10fastMallocEm(sizeof(WebCore::StoredColor610))) WebCore::StoredColor610{{1, {0.0f, 0.0f, 1.0f, 1.0f}}, static_cast<std::uint8_t>(WebCore::ColorSpace610::DisplayP3)};
+    FakeDropShadow610 linearFrom{nullptr, 1, static_cast<std::uint32_t>(FilterOperationType::DropShadow), 0, 0, 0, 0, reinterpret_cast<std::uintptr_t>(extLinear)};
+    FakeDropShadow610 p3Self{nullptr, 1, static_cast<std::uint32_t>(FilterOperationType::DropShadow), 0, 0, 0, 0, reinterpret_cast<std::uintptr_t>(extP3)};
+    result = nullptr;
+    Require(_ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(&result, reinterpret_cast<WebCore::FilterOperation*>(&p3Self), reinterpret_cast<const WebCore::FilterOperation*>(&linearFrom), 0.5, false) == &result);
+    auto* const fromSpaces = reinterpret_cast<Filter*>(result);
+    Require(IsFilter(fromSpaces, FilterOperationType::DropShadow) && extLinear->refCount == 1 && extP3->refCount == 1);
+    fromSpaces->Deref();
+    _ZN3WTF8fastFreeEPv(extP3);
+    _ZN3WTF8fastFreeEPv(extLinear);
+
     auto otherType = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, 0);
     result = nullptr;
     Require(_ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(&result, reinterpret_cast<WebCore::FilterOperation*>(&self), otherType.get(), 0.5, false) == &result);
     Require(result == reinterpret_cast<WebCore::FilterOperation*>(&self) && self.refCount == 2);
     self.refCount = 1;
+
+    alignas(8) std::byte unalignedStorage[sizeof(FakeDropShadow610) + 1]{};
+    std::memcpy(unalignedStorage + 1, &self, sizeof(self));
+    Require(Stops([&unalignedStorage, &otherType] {
+        WebCore::FilterOperation* out = nullptr;
+        _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(&out, reinterpret_cast<WebCore::FilterOperation*>(unalignedStorage + 1), otherType.get(), 0.5, false);
+    }));
+    Require(!std::memcmp(unalignedStorage + 1, &self, sizeof(self)));
+    alignas(8) std::byte fourAlignedStorage[sizeof(FakeDropShadow610) + 4]{};
+    std::memcpy(fourAlignedStorage + 4, &self, sizeof(self));
+    Require(Stops([&fourAlignedStorage, &otherType] {
+        WebCore::FilterOperation* out = nullptr;
+        _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(&out, reinterpret_cast<WebCore::FilterOperation*>(fourAlignedStorage + 4), otherType.get(), 0.5, false);
+    }));
+    Require(!std::memcmp(fourAlignedStorage + 4, &self, sizeof(self)));
+    Require(Stops([&self, &otherType] {
+        _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(nullptr, reinterpret_cast<WebCore::FilterOperation*>(&self), otherType.get(), 0.5, false);
+    }) && self.refCount == 1);
 
     Require(Answer(mixed, 7) && Answer(mixed, 8) && !Answer(mixed, 9));
     WebCore::SRGBA<float> untouched{0.25f, 0.5f, 0.75f, 1.0f};
@@ -606,6 +657,11 @@ static void TestDropShadowBlend610Export() {
     Require(IsShadow610(vtableBlend, 0, -2, -2, InlineColor610(0xCF003678)));
 
     FakeDropShadow610 badExt{nullptr, 1, static_cast<std::uint32_t>(FilterOperationType::DropShadow), 0, 0, 0, 0, 0x10ULL};
+    FakeDropShadow610 large{nullptr, 1, static_cast<std::uint32_t>(FilterOperationType::DropShadow), 1500000000, 0, 0, 0, InlineColor610(0)};
+    Require(Stops([&large] {
+        WebCore::FilterOperation* out = nullptr;
+        _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(&out, reinterpret_cast<WebCore::FilterOperation*>(&large), nullptr, 2.0, false);
+    }));
     Require(Stops([&self, &badExt] {
         WebCore::FilterOperation* out = nullptr;
         _ZN7WebCore25DropShadowFilterOperation5blendEPKNS_15FilterOperationEdb(&out, reinterpret_cast<WebCore::FilterOperation*>(&self), reinterpret_cast<const WebCore::FilterOperation*>(&badExt), 0.5, false);
