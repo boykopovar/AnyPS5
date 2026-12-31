@@ -1,7 +1,10 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -134,6 +137,35 @@ void TestBuffers() {
     ExpectThrow<std::invalid_argument>([&] { u_strToTitle_nid_postfix(buffer, 8, u"a", -1, nullptr, "", nullptr); }, "u_strToTitle null error");
 }
 
+void TestGuestPointers() {
+    auto* const unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    const auto* const unmappedLocale = reinterpret_cast<const char*>(unmapped);
+    char16_t buffer[8] = {};
+    std::int32_t error = Success;
+    const auto faults = [](auto call, const char* what) { ExpectThrow<GuestFaultError>(call, what); };
+    faults([&] { u_strToTitle_nid_postfix(buffer, 8, u"a", 1, nullptr, "", unmapped); }, "u_strToTitle status");
+    faults([&] { u_strToTitle_nid_postfix(buffer, 8, u"a", 1, nullptr, unmappedLocale, &error); }, "u_strToTitle locale");
+    ExpectInt(error, Success, "faults leave the status");
+    error = BufferOverflow;
+    ExpectInt(u_strToTitle_nid_postfix(buffer, 8, u"a", 1, nullptr, unmappedLocale, &error), 0, "u_strToTitle failed input, unmapped locale");
+    ExpectInt(error, BufferOverflow, "u_strToTitle failed input, unmapped locale status");
+
+    GuardedBuffer names;
+    auto* const name = names.At<char>(6);
+    std::memcpy(name, "nl_NL", 6);
+    ExpectTitle(u"ijssel", nullptr, name, u"IJssel", "u_strToTitle with a locale before a guard page");
+    name[5] = 'x';
+    error = Success;
+    faults([&] { u_strToTitle_nid_postfix(buffer, 8, u"a", 1, nullptr, name, &error); }, "u_strToTitle locale reaching a guard page");
+
+    GuardedBuffer control;
+    auto* const status = control.At<std::int32_t>(1);
+    *status = Success;
+    control.ReadOnly();
+    ExpectInt(u_strToTitle_nid_postfix(buffer, 8, u"a", 1, nullptr, "", status), 1, "an unchanged status is not written");
+    faults([&] { u_strToTitle_nid_postfix(buffer, 1, u"ab", 2, nullptr, "", status); }, "a changed read-only status");
+}
+
 }
 
 int main() {
@@ -141,5 +173,6 @@ int main() {
     TestIterator();
     TestDefaultLocale();
     TestBuffers();
+    TestGuestPointers();
     std::puts("ICU titlecase tests passed");
 }
