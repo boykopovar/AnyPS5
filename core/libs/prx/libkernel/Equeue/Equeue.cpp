@@ -305,7 +305,6 @@ void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock, std::
         measuring.Activate();
         lock.unlock();
     }
-    TimedWait::DeliverDeferred();
     for (const auto& [file, owner] : files) {
         measured.push_back(UnreadFileBytes(file));
     }
@@ -594,6 +593,11 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
 }
 
 int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+#endif
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
@@ -649,6 +653,11 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
 }
 
 int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint64_t deadline) {
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+#endif
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
