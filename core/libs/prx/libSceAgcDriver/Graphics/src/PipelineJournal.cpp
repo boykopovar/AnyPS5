@@ -878,7 +878,8 @@ public:
         if (inputJobs == 0) return;
         try {
             if (!use) use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
-            std::packaged_task<std::size_t()> publish([this, inputs = PipelineInputsPath(), use = std::move(use)]() -> std::size_t {
+            std::packaged_task<std::size_t()> publish([this, inputs = PipelineInputsPath(), use = std::move(use)]() mutable -> std::size_t {
+                const auto held = std::move(use);
                 std::size_t jobs = 0;
                 bool unresolvedGeneration = false;
                 std::set<std::uint64_t> generations;
