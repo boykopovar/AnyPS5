@@ -83,9 +83,12 @@ def compare(baseline, current):
             group = "missing_failures" if new is None else "recovered" if new["outcome"] == "passed" else "skipped_failures"
         if group:
             context = new if new and new["outcome"] == "failed" else old
-            groups[group].append({"name": name, "before": old["outcome"] if old else None,
-                                  "after": new["outcome"] if new else None,
-                                  "known_reason": context["known_reason"], "report": context["report"]})
+            row = {"name": name, "before": old["outcome"] if old else None,
+                   "after": new["outcome"] if new else None,
+                   "known_reason": context["known_reason"], "report": context["report"]}
+            if context is old and old["unexpected"] and old["known_reason"] is not None:
+                row["baseline_not_run"] = True
+            groups[group].append(row)
     for rows in groups.values():
         rows.sort(key=lambda row: row["name"])
     return {"format": 1, "baseline": previous_title, "current": current_title,
@@ -106,7 +109,9 @@ def markdown(comparison):
             continue
         lines += [f"#### {label}", "", "| Test | Before | After | Details |", "| - | - | - | - |"]
         for test in comparison[key]:
-            if key in ("new_unexpected", "persistent_unexpected") and test["known_reason"] is not None:
+            if test.get("baseline_not_run"):
+                details = f"Baseline not run: {test['report']}" if test["report"] else "Baseline not run"
+            elif key in ("new_unexpected", "persistent_unexpected") and test["known_reason"] is not None:
                 details = f"Not run: {test['report']}" if test["report"] else "Not run"
             else:
                 details = test["known_reason"] or test["report"] or ""

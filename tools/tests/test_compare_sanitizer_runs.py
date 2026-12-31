@@ -115,6 +115,33 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result["missing_failures"][0]["known_reason"], "old issue")
         self.assertEqual(result["skipped_failures"][0]["known_reason"], "device")
 
+    def test_baseline_not_run_is_not_attributed_to_a_known_failure(self):
+        known = self.root / "known.txt"
+        names = ("passed", "skipped", "absent", "ran")
+        known.write_text("".join(f"{name} address old timeout\n" for name in names), encoding="utf-8")
+        suite = ET.Element("testsuite")
+        for name in ("passed", "skipped", "absent"):
+            case = ET.SubElement(suite, "testcase", name=name, status="notrun")
+            ET.SubElement(case, "skipped", message="Unable to find executable")
+        ET.SubElement(ET.SubElement(suite, "testcase", name="ran", status="fail"), "failure")
+        xml = self.root / "baseline.xml"
+        ET.ElementTree(suite).write(xml, encoding="utf-8")
+        produced = subprocess.run([sys.executable, str(TOOLS / "sanitizer_report.py"), str(xml), "--json",
+                                   "--known", str(known), "--sanitizer", "address"],
+                                  capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(produced.returncode, 1, produced.stderr)
+        baseline = self.write(json.loads(produced.stdout), "baseline.json")
+        current = self.write(report(entry("passed"), entry("skipped", "skipped"), entry("ran")))
+        result = self.cli(baseline, current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("passed", "skipped", "absent"):
+            self.assertIn(f"| {name} | failed | {name} | Baseline not run |", result.stdout)
+        self.assertIn("| ran | failed | passed | old timeout |", result.stdout)
+        data = json.loads(self.cli(baseline, current, "--json").stdout)
+        for group in ("recovered", "skipped_failures", "missing_failures"):
+            self.assertTrue(data[group][0]["baseline_not_run"])
+            self.assertEqual(data[group][0]["known_reason"], "old timeout")
+
     def test_clean_runs_and_new_passing_tests_do_not_produce_failure_tables(self):
         baseline = self.write(report(entry("same")), "before.json")
         current = self.write(report(entry("same"), entry("added")))
