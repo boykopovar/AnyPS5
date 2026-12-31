@@ -962,6 +962,13 @@ int APS5_VABI scePadLastLotusButtonData(std::int32_t handle, std::uint32_t param
 
 int APS5_VABI scePadReadStateExt(std::int32_t handle, PadDataExtended* data) {
     if (data == nullptr) return PAD_ERROR_INVALID_ARG;
+    const PadData empty{};
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(data, &empty, sizeof(empty))) {
+        errno = savedErrno;
+        return PAD_ERROR_INVALID_ARG;
+    }
+    errno = savedErrno;
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);

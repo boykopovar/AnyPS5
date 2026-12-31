@@ -1,0 +1,5 @@
+# libScePad
+
+## change [scePadReadStateExt and scePadGetDeviceId]
+
+- [scePadReadStateExt and scePadGetDeviceId](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - per the same [reading](https://github.com/boykopovar/AnyPS5/issues/15087#issuecomment-6580925450), `ReadStateExt` is `scePadReadState` with an extension flag: like the module it checks a null output, zeroes the record (a checked guest copy; an unwritable non-null output returns `PAD_ERROR_INVALID_ARG` with caller errno preserved as a host-safety fallback), then checks initialisation and the handle, then throws, since what the flag changes isn't known. `scePadReadState` follows the same order and writes the module's defaults (zeros, sticks 0x80, `orientation_w` and `acceleration_y` 1.0) before the initialisation check, so an error leaves them in the output. `GetDeviceId(handle, int32*)` writes -1, then refuses an unknown handle with 0x80920003; the console then copies an id from the handle's slot (+0x18) whose source isn't known, so a known handle throws.
