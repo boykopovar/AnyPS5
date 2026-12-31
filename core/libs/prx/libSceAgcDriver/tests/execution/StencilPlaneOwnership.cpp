@@ -499,6 +499,30 @@ void DebtWaitsForImport(Fixture& fixture) {
     Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see the CPU store loaded beside a map-time import");
 }
 
+void StoredThenCleared(Fixture& fixture, bool otherSwizzle) {
+    auto surface = fixture.Surface(0u);
+    surface.htile = fixture.Stencil(3u);
+    surface.htileStencil = true;
+    surface.clearStencil = 90u;
+    std::memset(reinterpret_cast<void*>(surface.htile), 0xff, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(fixture.Draw(surface, Fixture::Options(203u, true)) == Texels, "source stencil draw did not cover the plane");
+    std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+    std::memset(reinterpret_cast<void*>(surface.htile), 0, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, Block, 0u);
+    if (otherSwizzle) {
+        auto other = fixture.Surface(1u);
+        other.swizzle = 0u;
+        const auto tested = fixture.Draw(other, Fixture::Options(90u, false));
+        Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples of a surface with another swizzle see an HTILE clear that followed a CPU store");
+    }
+    for (const auto* bind : {"first", "second"}) {
+        const auto tested = fixture.Draw(surface, Fixture::Options(90u, false));
+        Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see an HTILE clear that followed a CPU store at the " + bind + " bind after it");
+    }
+}
+
 void LeavesWatch(Fixture& fixture, std::string_view mode) {
     if (mode == "leaves_watch_copy_clean") {
         static_cast<void>(fixture.Draw(fixture.Surface(0u), Fixture::Options(0u, false)));
@@ -705,6 +729,7 @@ int main(int argc, char** argv) {
             }
             TakenFromOtherSwizzle(fixture, mode);
         } else if (mode == "drawn_waits_for_import") DrawnPlaneWaitsForImport(fixture);
+        else if (mode == "cpu_cleared" || mode == "unwatched_cpu_cleared" || mode == "unwatched_cpu_cleared_other_swizzle") StoredThenCleared(fixture, mode.ends_with("_other_swizzle"));
         else if (mode == "clear") PendingClear(fixture);
         else if (mode == "independent") {
             Independent(fixture);

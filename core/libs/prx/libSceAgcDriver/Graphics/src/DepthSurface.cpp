@@ -2723,7 +2723,7 @@ public:
         const auto previousGeneration = stencilGeneration;
         stencilGeneration = generation;
         if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
-            if (!watched && stencilBaseline.size() != bytes) TakeStencilBaseline();
+            if (!watched && (changed || stencilBaseline.size() != bytes)) TakeStencilBaseline();
             return false;
         }
         auto previousBaseline = std::move(stencilBaseline);
