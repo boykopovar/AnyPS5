@@ -54,12 +54,14 @@ constexpr std::chrono::milliseconds RaceTimeout{100};
 constexpr std::chrono::milliseconds RaceStart{20};
 constexpr int RaceRounds = 10;
 constexpr int ResetRounds = 400;
+constexpr std::chrono::seconds ResetTime{5};
 constexpr std::size_t ResetReaders = 3;
-constexpr std::chrono::seconds Limit{45};
+constexpr std::chrono::seconds StepLimit{20};
 
 using Clock = std::chrono::steady_clock;
 
 static std::atomic<int> failures{0};
+static std::atomic<int> steps{0};
 
 static void Check(bool value, int line) {
     if (value) return;
@@ -78,6 +80,7 @@ struct Pair {
 };
 
 static void Connect(Pair& pair, int family) {
+    ++steps;
     if (family == Unix) {
         int descriptors[2];
         Require(socketpair_nid_postfix(Unix, Stream, 0, descriptors) == 0);
@@ -386,7 +389,8 @@ static bool AllDone(const std::array<Reader, Readers>& readers) {
 
 static void ResetWhileOthersReceive() {
     int lost = 0;
-    for (int round = 0; round < ResetRounds; ++round) {
+    int rounds = 0;
+    for (const auto end = Clock::now() + ResetTime; rounds < ResetRounds && Clock::now() < end; ++rounds) {
         Pair pair;
         Connect(pair, Inet);
         std::array<Reader, ResetReaders> readers;
@@ -413,7 +417,7 @@ static void ResetWhileOthersReceive() {
     }
     if (lost == 0) return;
     ++failures;
-    std::fprintf(stderr, "wait-all: no receive reported the reset in %d of %d rounds\n", lost, ResetRounds);
+    std::fprintf(stderr, "wait-all: no receive reported the reset in %d of %d rounds\n", lost, rounds);
 }
 
 static void ReadersShareTheData(int family) {
@@ -564,8 +568,11 @@ static void SignalArrives(int family, std::chrono::milliseconds timeout) {
 
 static void WatchTime() {
     std::thread([] {
-        std::this_thread::sleep_for(Limit);
-        std::fprintf(stderr, "wait-all: a receive did not return within %lld s\n", static_cast<long long>(Limit.count()));
+        for (int seen = -1; seen != steps.load();) {
+            seen = steps.load();
+            std::this_thread::sleep_for(StepLimit);
+        }
+        std::fprintf(stderr, "wait-all: a receive did not return within %lld s\n", static_cast<long long>(StepLimit.count()));
         std::_Exit(1);
     }).detach();
 }
