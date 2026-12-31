@@ -229,7 +229,9 @@ void Archive() {
     Require(sqlite3_close(db) == SQLITE_OK, "close logged source");
     const auto logged = ReadDatabase("source.db");
     Require(logged[18] == 2 && logged[19] == 2, "source uses write-ahead logging");
-    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"data.db", bytes}, {"logged.db", logged}, {"shadow.db", bytes}});
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"data.db", bytes}, {"logged.db", logged}, {"shadow.db", bytes},
+        {"pending.db", logged}, {"pending.db-wal", {'w'}}, {"rolled.db", bytes}, {"rolled.db-journal", {'j'}}, {"beside.db", logged}, {"empty.db", logged}, {"empty.db-wal", {}}});
+    { std::ofstream log("app0/beside.db-wal", std::ios::binary); log << "w"; }
     std::filesystem::rename("source.db", "app0/shadow.db");
     for (const auto& [path, flags] : {std::pair{"/app0/data.db", SQLITE_OPEN_READONLY},
              std::pair{"/app0/data.db", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE}, std::pair{"/app0/logged.db", SQLITE_OPEN_READONLY}}) {
@@ -245,6 +247,12 @@ void Archive() {
         Require(!std::filesystem::exists("app0/data.db"), "no loose copy");
         Require(!std::filesystem::exists("app0/logged.db") && !std::filesystem::exists("app0/logged.db-wal"), "no loose log");
     }
+    for (const char* path : {"/app0/pending.db", "/app0/rolled.db", "/app0/beside.db"}) {
+        Require(sqlite3_open_v2_nid_postfix(path, &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_CANTOPEN, "refuse a database with pending changes beside it");
+        Require(sqlite3_close(db) == SQLITE_OK, "close refused database");
+    }
+    Require(sqlite3_open_v2_nid_postfix("/app0/empty.db", &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK, "open a database with an empty log");
+    Require(sqlite3_close(db) == SQLITE_OK, "close the database with an empty log");
     Require(sqlite3_open_v2_nid_postfix("/app0/shadow.db", &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "open loose override");
     Require(sqlite3_exec(db, "DELETE FROM t", nullptr, nullptr, nullptr) == SQLITE_OK, "loose override remains writable");
     Require(sqlite3_close(db) == SQLITE_OK, "close override");

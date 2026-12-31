@@ -14,6 +14,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -86,6 +87,15 @@ const sqlite3_io_methods ArchiveMethods{
     [](sqlite3_file*) { return SQLITE_IOCAP_IMMUTABLE; },
 };
 
+bool PendingSidecar(std::filesystem::path sidecar, const char* suffix) {
+    sidecar += suffix;
+    AppArchiveNode node{};
+    if (AppArchiveOnly_nid_no_patch(sidecar)) return AppArchiveLookup_nid_no_patch(sidecar, &node) && node.Size != 0;
+    std::error_code error;
+    const auto size = std::filesystem::file_size(sidecar, error);
+    return !error && size != 0;
+}
+
 int GuestFileOpen(sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* file, int flags, int* outFlags) {
     auto* native = NativeVfs(vfs);
     int openedFlags = 0;
@@ -97,6 +107,7 @@ int GuestFileOpen(sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* file, i
                 AppArchiveNode node{};
                 if (!AppArchiveLookup_nid_no_patch(host, &node) || node.Directory ||
                     node.Size > std::numeric_limits<sqlite3_int64>::max()) return SQLITE_CANTOPEN;
+                if (PendingSidecar(host, "-wal") || PendingSidecar(host, "-journal")) return SQLITE_CANTOPEN;
                 new (file) ArchiveFile{{&ArchiveMethods}, node};
                 *actualFlags = (flags & ~(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_READONLY;
                 return SQLITE_OK;
