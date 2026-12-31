@@ -1183,6 +1183,7 @@ const char* createDmaBufImport(const Context& context, HostImport& entry, int fi
 
 #ifndef _WIN32
 constexpr std::uint64_t ImportChunkBytes = std::uint64_t{64} << 20u;
+constexpr std::uint64_t ChunkWindowSideBytes = std::uint64_t{1} << 20u;
 constexpr VkBufferUsageFlags ChunkImportUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
 constexpr std::uint64_t SparseBlockBytes = 65536;
 
@@ -1191,6 +1192,7 @@ struct ImportChunk {
     PFN_vkFreeMemory freeMemory = nullptr;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     std::uint32_t memoryType = 0;
+    std::uint64_t start = 0;
     ImportChunk() = default;
     ImportChunk(const ImportChunk&) = delete;
     ImportChunk& operator=(const ImportChunk&) = delete;
@@ -1202,7 +1204,7 @@ struct ImportChunk {
 struct ImportChunks {
     AgcDriver::Mutex mutex;
     VkDevice device = VK_NULL_HANDLE;
-    std::map<std::tuple<dev_t, ino_t, std::uint64_t>, std::weak_ptr<ImportChunk>> chunks;
+    std::map<std::tuple<dev_t, ino_t, std::uint64_t, std::uint64_t>, std::weak_ptr<ImportChunk>> chunks;
 };
 
 ImportChunks& Chunks() {
@@ -1210,7 +1212,23 @@ ImportChunks& Chunks() {
     return chunks;
 }
 
-std::shared_ptr<ImportChunk> importChunk(const Context& context, int file, std::uint64_t start, std::uint32_t bufferTypes, const char*& step, VkResult& failure) {
+struct ChunkWindow {
+    std::uint64_t start = 0;
+    std::uint64_t bytes = 0;
+};
+
+std::optional<ChunkWindow> chunkWindowFor(std::uint64_t offset, std::uint64_t bytes) {
+    const auto start = offset / ImportChunkBytes * ImportChunkBytes;
+    const auto boundary = start + ImportChunkBytes;
+    if (bytes == 0 || bytes > ImportChunkBytes) return std::nullopt;
+    if (offset + bytes <= boundary) return ChunkWindow{start, ImportChunkBytes};
+    const auto below = std::max(std::bit_ceil(boundary - offset), ChunkWindowSideBytes);
+    const auto above = std::max(std::bit_ceil(offset + bytes - boundary), ChunkWindowSideBytes);
+    if (below > ImportChunkBytes / 2 || above > ImportChunkBytes / 2) return std::nullopt;
+    return ChunkWindow{boundary - below, below + above};
+}
+
+std::shared_ptr<ImportChunk> importChunk(const Context& context, int file, const ChunkWindow& window, std::uint32_t bufferTypes, const char*& step, VkResult& failure) {
     struct stat info {};
     if (fstat(file, &info) != 0) {
         failure = VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -1223,12 +1241,12 @@ std::shared_ptr<ImportChunk> importChunk(const Context& context, int file, std::
         chunks.chunks.clear();
         chunks.device = context.device;
     }
-    const auto key = std::make_tuple(info.st_dev, info.st_ino, start);
-    if (const auto found = chunks.chunks.find(key); found != chunks.chunks.end()) {
-        if (auto chunk = found->second.lock()) return chunk;
-        chunks.chunks.erase(found);
+    for (const auto& [held, value] : chunks.chunks) {
+        const auto& [heldDevice, heldFile, heldStart, heldBytes] = held;
+        if (heldDevice != info.st_dev || heldFile != info.st_ino || heldStart > window.start || heldStart + heldBytes < window.start + window.bytes) continue;
+        if (auto chunk = value.lock()) return chunk;
     }
-    if (static_cast<std::uint64_t>(info.st_size) < start + ImportChunkBytes) {
+    if (static_cast<std::uint64_t>(info.st_size) < window.start + window.bytes) {
         failure = VK_ERROR_INVALID_EXTERNAL_HANDLE;
         step = "a chunk past the end of the shared backing";
         return nullptr;
@@ -1236,8 +1254,8 @@ std::shared_ptr<ImportChunk> importChunk(const Context& context, int file, std::
     udmabuf_create request{};
     request.memfd = static_cast<std::uint32_t>(file);
     request.flags = UDMABUF_FLAGS_CLOEXEC;
-    request.offset = start;
-    request.size = ImportChunkBytes;
+    request.offset = window.start;
+    request.size = window.bytes;
     const int device = udmabufDevice();
     const int buffer = device < 0 ? -1 : ioctl(device, UDMABUF_CREATE, &request);
     if (buffer < 0) {
@@ -1262,7 +1280,7 @@ std::shared_ptr<ImportChunk> importChunk(const Context& context, int file, std::
     const VkImportMemoryFdInfoKHR import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, buffer};
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &import, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
-    allocation.allocationSize = ImportChunkBytes;
+    allocation.allocationSize = window.bytes;
     allocation.memoryTypeIndex = static_cast<std::uint32_t>(std::countr_zero(types));
     auto chunk = std::make_shared<ImportChunk>();
     if (const auto result = MemoryAccounting::Allocate(context, allocation, "dma-buf import", &chunk->memory); result != VK_SUCCESS) {
@@ -1274,16 +1292,14 @@ std::shared_ptr<ImportChunk> importChunk(const Context& context, int file, std::
     chunk->device = context.device;
     chunk->freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     chunk->memoryType = allocation.memoryTypeIndex;
+    chunk->start = window.start;
     for (auto it = chunks.chunks.begin(); it != chunks.chunks.end();) it = it->second.expired() ? chunks.chunks.erase(it) : std::next(it);
-    chunks.chunks[key] = chunk;
+    chunks.chunks[std::make_tuple(info.st_dev, info.st_ino, window.start, window.bytes)] = chunk;
     return chunk;
 }
 
 const char* createChunkedDmaBufImport(const Context& context, HostImport& entry, int file, std::uint64_t offset, bool& fits, VkResult& failure) {
-    auto start = offset / ImportChunkBytes * ImportChunkBytes;
-    if (offset - start + entry.bytes > ImportChunkBytes && offset >= ImportChunkBytes / 2) start = (offset - ImportChunkBytes / 2) / ImportChunkBytes * ImportChunkBytes + ImportChunkBytes / 2;
-    const auto within = offset - start;
-    fits = entry.bytes != 0 && within + entry.bytes <= ImportChunkBytes;
+    fits = chunkWindowFor(offset, entry.bytes).has_value();
     if (!fits) return nullptr;
     const VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
@@ -1299,13 +1315,14 @@ const char* createChunkedDmaBufImport(const Context& context, HostImport& entry,
     const auto destroy = [&] { context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr); };
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
-    if (requirements.alignment == 0 || within % requirements.alignment != 0 || within + requirements.size > ImportChunkBytes) {
+    const auto window = chunkWindowFor(offset, requirements.size);
+    if (!window || requirements.alignment == 0 || offset % requirements.alignment != 0 || window->start % requirements.alignment != 0) {
         destroy();
         fits = false;
         return nullptr;
     }
     const char* step = nullptr;
-    auto chunk = importChunk(context, file, start, requirements.memoryTypeBits, step, failure);
+    auto chunk = importChunk(context, file, *window, requirements.memoryTypeBits, step, failure);
     if (chunk == nullptr) {
         destroy();
         return step;
@@ -1315,7 +1332,7 @@ const char* createChunkedDmaBufImport(const Context& context, HostImport& entry,
         fits = false;
         return nullptr;
     }
-    if (const auto result = context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, buffer, chunk->memory, within); result != VK_SUCCESS) {
+    if (const auto result = context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, buffer, chunk->memory, offset - chunk->start); result != VK_SUCCESS) {
         destroy();
         failure = result;
         return "vkBindBufferMemory";
@@ -1404,7 +1421,7 @@ bool createSparseDmaBufImport(const Context& context, HostImport& entry, int fil
             const auto size = std::min<VkDeviceSize>(ImportChunkBytes - within, piece.bytes - done);
             const char* step = nullptr;
             VkResult failure = VK_SUCCESS;
-            auto chunk = importChunk(context, file, index * ImportChunkBytes, requirements.memoryTypeBits, step, failure);
+            auto chunk = importChunk(context, file, {index * ImportChunkBytes, ImportChunkBytes}, requirements.memoryTypeBits, step, failure);
             if (chunk == nullptr) fail(step, failure);
             if (((requirements.memoryTypeBits >> chunk->memoryType) & 1u) == 0) fail("the memory type of a chunk import", VK_ERROR_FORMAT_NOT_SUPPORTED);
             binds.push_back({piece.resource + done, size, chunk->memory, within, 0});
