@@ -6,4 +6,4 @@
 
 ## change [sceNetGetSockInfo](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a socket made with
 
-- [sceNetGetSockInfo](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a socket made with `socket()` is described from the libkernel table and listed, as on that console; its buffer sizes are the host's, and the other sceNet calls apart from `sceNetGetSockInfo6` still answer `EBADF` for it (not measured on a console).
+- [sceNetGetSockInfo](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a socket made with `socket()` is described from the libkernel table and listed, as on that console; its buffer sizes are the host's, and `sceNetSocketAbort` still answers `EBADF` for it. The bind, listen, accept, connect, send, receive, shutdown and name calls forward to libkernel, a send without raising `SIGPIPE`; their results on such a socket are not measured on a console.

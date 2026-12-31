@@ -1,6 +1,9 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -474,6 +477,185 @@ void Refusals() {
     Require(heap.live.empty() && heap.unknownReleases == 0, "every block is released once");
 }
 
+template<class TCall>
+void RequireGuestFault(TCall call, const char* name) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        Require(std::string(error.what()).find(name) != std::string::npos, "guest fault names the export");
+        Require(errno == 71, "guest fault preserves errno");
+        return;
+    }
+    Require(false, "unreadable or unwritable pointer did not fault");
+}
+
+UHashtable* PlaceTable(GuardedBuffer& pages, const UHashtable& table) {
+    auto* destination = pages.At<UHashtable>(1);
+    std::memcpy(destination, &table, sizeof(table));
+    return destination;
+}
+
+void GuestPointers() {
+    UHashtable* hash = Open(uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, uhash_compareLong_nid_postfix);
+    const UHashFunction hasher = hash->keyHasher;
+    const UKeyComparator keys = hash->keyComparator;
+    const UValueComparator values = hash->valueComparator;
+    Require(uhash_setKeyHasher_nid_postfix(hash, hasher) == hasher, "setKeyHasher returns the previous hasher");
+    Require(uhash_setKeyComparator_nid_postfix(hash, keys) == keys, "setKeyComparator returns the previous comparator");
+    Require(uhash_setValueComparator_nid_postfix(hash, values) == values, "setValueComparator returns the previous comparator");
+    Require(uhash_setKeyDeleter_nid_postfix(hash, nullptr) == nullptr, "setKeyDeleter returns the previous deleter");
+    Require(uhash_setValueDeleter_nid_postfix(hash, nullptr) == nullptr, "setValueDeleter returns the previous deleter");
+    uhash_setResizePolicy_nid_postfix(hash, Grow);
+    std::int32_t position = -1;
+    Require(uhash_nextElement_nid_postfix(hash, &position) == nullptr && position == -1, "nextElement of an empty table");
+
+    Require(Throws([&] { uhash_setKeyHasher_nid_postfix(nullptr, hasher); }), "setKeyHasher of a null table");
+    Require(Throws([&] { uhash_setKeyComparator_nid_postfix(nullptr, keys); }), "setKeyComparator of a null table");
+    Require(Throws([&] { uhash_setValueComparator_nid_postfix(nullptr, values); }), "setValueComparator of a null table");
+    Require(Throws([&] { uhash_setKeyDeleter_nid_postfix(nullptr, nullptr); }), "setKeyDeleter of a null table");
+    Require(Throws([&] { uhash_setValueDeleter_nid_postfix(nullptr, nullptr); }), "setValueDeleter of a null table");
+    Require(Throws([&] { uhash_setResizePolicy_nid_postfix(nullptr, Grow); }), "setResizePolicy of a null table");
+    Require(Throws([&] { uhash_nextElement_nid_postfix(nullptr, &position); }), "nextElement of a null table");
+    Require(Throws([&] { uhash_nextElement_nid_postfix(hash, nullptr); }), "nextElement of a null position");
+
+    auto* unmappedHash = reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16));
+    auto* unmappedPosition = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(16));
+    RequireGuestFault([] { uhash_setKeyHasher_nid_postfix(reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16)), nullptr); },
+                      "uhash_setKeyHasher_nid_postfix");
+    RequireGuestFault([] { uhash_setKeyComparator_nid_postfix(reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16)), nullptr); },
+                      "uhash_setKeyComparator_nid_postfix");
+    RequireGuestFault([] { uhash_setValueComparator_nid_postfix(reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16)), nullptr); },
+                      "uhash_setValueComparator_nid_postfix");
+    RequireGuestFault([] { uhash_setKeyDeleter_nid_postfix(reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16)), nullptr); },
+                      "uhash_setKeyDeleter_nid_postfix");
+    RequireGuestFault([] { uhash_setValueDeleter_nid_postfix(reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16)), nullptr); },
+                      "uhash_setValueDeleter_nid_postfix");
+    RequireGuestFault([] { uhash_setResizePolicy_nid_postfix(reinterpret_cast<UHashtable*>(static_cast<std::uintptr_t>(16)), Grow); },
+                      "uhash_setResizePolicy_nid_postfix");
+    position = -1;
+    RequireGuestFault([] { uhash_nextElement_nid_postfix(reinterpret_cast<const UHashtable*>(static_cast<std::uintptr_t>(16)),
+                                                        reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(32))); },
+                      "uhash_nextElement_nid_postfix");
+    RequireGuestFault([&] { uhash_nextElement_nid_postfix(hash, unmappedPosition); }, "uhash_nextElement_nid_postfix");
+    (void)unmappedHash;
+
+    GuardedBuffer readOnlyHash;
+    UHashtable* mapped = PlaceTable(readOnlyHash, *hash);
+    const UHashtable before = *mapped;
+    readOnlyHash.ReadOnly();
+    RequireGuestFault([&] { uhash_setKeyHasher_nid_postfix(mapped, hasher); }, "uhash_setKeyHasher_nid_postfix");
+    RequireGuestFault([&] { uhash_setKeyComparator_nid_postfix(mapped, keys); }, "uhash_setKeyComparator_nid_postfix");
+    RequireGuestFault([&] { uhash_setValueComparator_nid_postfix(mapped, values); }, "uhash_setValueComparator_nid_postfix");
+    RequireGuestFault([&] { uhash_setKeyDeleter_nid_postfix(mapped, nullptr); }, "uhash_setKeyDeleter_nid_postfix");
+    RequireGuestFault([&] { uhash_setValueDeleter_nid_postfix(mapped, nullptr); }, "uhash_setValueDeleter_nid_postfix");
+    RequireGuestFault([&] { uhash_setResizePolicy_nid_postfix(mapped, GrowAndShrink); }, "uhash_setResizePolicy_nid_postfix");
+    Require(std::memcmp(&before, mapped, sizeof(before)) == 0, "rejected setter writes leave the table intact");
+    position = -1;
+    Require(uhash_nextElement_nid_postfix(mapped, &position) == nullptr, "nextElement reads a read-only table");
+
+    GuardedBuffer readOnlyPosition;
+    auto* guardedPosition = readOnlyPosition.At<std::int32_t>(1);
+    *guardedPosition = -1;
+    std::int32_t status = Success;
+    Require(uhash_iputi_nid_postfix(hash, 1, 2, &status) == 0 && status == Success, "put for nextElement");
+    readOnlyPosition.ReadOnly();
+    RequireGuestFault([&] { uhash_nextElement_nid_postfix(hash, guardedPosition); }, "uhash_nextElement_nid_postfix");
+    Require(*guardedPosition == -1, "rejected nextElement leaves the position intact");
+
+    GuardedBuffer straddlingHash;
+    auto* splitHash = reinterpret_cast<UHashtable*>(straddlingHash.At<unsigned char>(1));
+    std::memcpy(splitHash, hash, 1);
+    unsigned char splitHashByte = 0;
+    std::memcpy(&splitHashByte, splitHash, 1);
+    RequireGuestFault([&] { uhash_setKeyHasher_nid_postfix(splitHash, hasher); }, "uhash_setKeyHasher_nid_postfix");
+    RequireGuestFault([&] { uhash_setKeyComparator_nid_postfix(splitHash, keys); }, "uhash_setKeyComparator_nid_postfix");
+    RequireGuestFault([&] { uhash_setValueComparator_nid_postfix(splitHash, values); }, "uhash_setValueComparator_nid_postfix");
+    RequireGuestFault([&] { uhash_setKeyDeleter_nid_postfix(splitHash, nullptr); }, "uhash_setKeyDeleter_nid_postfix");
+    RequireGuestFault([&] { uhash_setValueDeleter_nid_postfix(splitHash, nullptr); }, "uhash_setValueDeleter_nid_postfix");
+    RequireGuestFault([&] { uhash_setResizePolicy_nid_postfix(splitHash, Grow); }, "uhash_setResizePolicy_nid_postfix");
+    position = -1;
+    RequireGuestFault([&] { uhash_nextElement_nid_postfix(splitHash, &position); }, "uhash_nextElement_nid_postfix");
+    unsigned char observedHashByte = 0;
+    std::memcpy(&observedHashByte, splitHash, 1);
+    Require(observedHashByte == splitHashByte, "straddling table writes leave the mapped prefix intact");
+
+    GuardedBuffer straddlingPosition;
+    auto* splitPosition = reinterpret_cast<std::int32_t*>(straddlingPosition.At<unsigned char>(1));
+    const std::int32_t start = -1;
+    std::memcpy(splitPosition, &start, 1);
+    unsigned char splitPositionByte = 0;
+    std::memcpy(&splitPositionByte, splitPosition, 1);
+    RequireGuestFault([&] { uhash_nextElement_nid_postfix(hash, splitPosition); }, "uhash_nextElement_nid_postfix");
+    unsigned char observedPositionByte = 0;
+    std::memcpy(&observedPositionByte, splitPosition, 1);
+    Require(observedPositionByte == splitPositionByte, "straddling position writes leave the mapped prefix intact");
+
+    uhash_close_nid_postfix(hash);
+}
+
+UHashtable* resizingTable = nullptr;
+GuestUObjectDeleter resizingDeleter = nullptr;
+bool resizingComparatorCalled = false;
+bool resizingReleaseCalled = false;
+
+std::int8_t APS5_VABI ResizeComparator_nid_no_patch(UHashTok left, UHashTok right) {
+    resizingComparatorCalled = true;
+    if (resizingTable) uhash_setValueDeleter_nid_postfix(resizingTable, resizingDeleter);
+    return uhash_compareLong_nid_postfix(left, right);
+}
+
+void* APS5_VABI ResizeAllocate_nid_no_patch(const void* context, std::size_t size) {
+    return Allocate_nid_no_patch(context, size);
+}
+
+void* APS5_VABI ResizeReallocate_nid_no_patch(const void*, void*, std::size_t) {
+    std::abort();
+}
+
+void APS5_VABI ResizeRelease_nid_no_patch(const void* context, void* block) {
+    resizingReleaseCalled = true;
+    if (resizingTable) uhash_setValueDeleter_nid_postfix(resizingTable, resizingDeleter);
+    Release_nid_no_patch(context, block);
+}
+
+void ResizePolicyKeepsCallbackChanges() {
+    std::int32_t status = Success;
+    UHashtable* hash = uhash_open_nid_postfix(ConstantHash_nid_no_patch, ResizeComparator_nid_no_patch, nullptr, &status);
+    Require(hash != nullptr && status == Success, "a table opens for the resize callback");
+    for (std::int32_t key = 0; key < 5; ++key) {
+        Require(uhash_iputi_nid_postfix(hash, key, key + 1, &status) == 0 && status == Success, "put before shrink");
+    }
+    resizingTable = hash;
+    resizingDeleter = DeleteValue_nid_no_patch;
+    resizingComparatorCalled = false;
+    uhash_setResizePolicy_nid_postfix(hash, GrowAndShrink);
+    Require(resizingComparatorCalled, "shrink compares keys");
+    Require(hash->valueDeleter == DeleteValue_nid_no_patch, "a comparator that sets the value deleter during shrink is kept");
+    uhash_setValueDeleter_nid_postfix(hash, nullptr);
+    resizingTable = nullptr;
+    uhash_close_nid_postfix(hash);
+
+    u_setMemoryFunctions_nid_postfix(nullptr, ResizeAllocate_nid_no_patch, ResizeReallocate_nid_no_patch, ResizeRelease_nid_no_patch, &status);
+    Require(status == Success, "the resize memory functions are installed");
+    hash = uhash_open_nid_postfix(uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, &status);
+    Require(hash != nullptr && status == Success, "a table opens for the resize free callback");
+    for (std::int32_t key = 0; key < 5; ++key) {
+        Require(uhash_iputi_nid_postfix(hash, key, key + 1, &status) == 0 && status == Success, "put before free shrink");
+    }
+    resizingTable = hash;
+    resizingDeleter = DeleteValue_nid_no_patch;
+    resizingReleaseCalled = false;
+    uhash_setResizePolicy_nid_postfix(hash, GrowAndShrink);
+    Require(resizingReleaseCalled, "shrink releases the old elements");
+    Require(hash->valueDeleter == DeleteValue_nid_no_patch, "a free function that sets the value deleter during shrink is kept");
+    resizingTable = nullptr;
+    uhash_close_nid_postfix(hash);
+    u_setMemoryFunctions_nid_postfix(nullptr, Allocate_nid_no_patch, Reallocate_nid_no_patch, Release_nid_no_patch, &status);
+    Require(status == Success, "the tracking allocator is restored");
+    Require(heap.live.empty() && heap.unknownReleases == 0, "resize callback tables are released");
+}
+
 }
 
 int main() {
@@ -494,6 +676,8 @@ int main() {
     CallerStorage();
     Equality();
     Refusals();
+    GuestPointers();
+    ResizePolicyKeepsCallbackChanges();
     u_cleanup_nid_postfix();
     std::puts("ICU hash tests passed");
     return 0;

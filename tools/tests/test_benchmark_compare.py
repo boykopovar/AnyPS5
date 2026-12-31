@@ -36,6 +36,17 @@ def benchmark_capture(intervals=None, commit=BASE):
             "intervals": intervals if intervals is not None else [benchmark_interval([10000] * 100)]}
 
 
+def benchmark_comparison(*attempts):
+    runs, captures = [], []
+    for index, (name, arm, pair, intervals) in enumerate(attempts, 1):
+        runs.append({"id": name, "arm": arm, "pair": pair, "capture": f"{index}.json"})
+        capture = benchmark_capture(intervals, BASE if arm == "baseline" else CHANGE)
+        captures.append((capture, {"_identity": (1, index), "sha256": f"{index:064x}"}))
+    series = {"format": "aps5-bench-series/1", "runs": runs}
+    with patch.object(benchmark_compare, "read_benchmark_json", side_effect=[(series, {"sha256": "0" * 64}), *captures]):
+        return benchmark_compare.compare_benchmark_runs("series.json")
+
+
 class BenchmarkCompareTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -139,6 +150,18 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["mean_frame_ms"], 100)
         self.assertTrue(result["warnings"])
 
+    def test_equal_spans_have_equal_fps(self):
+        runs = []
+        for arm, commit, start, end in (("baseline", BASE, 1.002, 2.002), ("candidate", CHANGE, 1.003, 2.003)):
+            intervals = [benchmark_interval([round(start * 1e6)], end=start),
+                         benchmark_interval([10000] * 100, start=start, end=end, first=1)]
+            path = self.write_capture(arm + ".json.gz", benchmark_capture(intervals, commit))
+            runs.append({"id": arm, "arm": arm, "pair": "1", "capture": path.name, "intervals": [1, 1]})
+        report = benchmark_compare.compare_benchmark_runs(self.write_series(runs), require_matching_context=True)
+        self.assertEqual(report["pairs"][0]["metrics"]["fps"],
+                         {"baseline": 100, "candidate": 100, "change": 0, "change_pct": 0})
+        self.assertEqual(report["aggregate"]["metrics"]["fps"]["mean_change_pct"], 0)
+
     def test_selected_complete_intervals_exclude_startup_and_keep_ordinals(self):
         data = benchmark_capture([benchmark_interval([1000000] * 2, end=2),
                                   benchmark_interval([10000] * 100, start=2, end=3, first=2),
@@ -206,6 +229,24 @@ class BenchmarkCompareTests(unittest.TestCase):
         result = self.summarize(benchmark_capture([benchmark_interval([])]))
         self.assertTrue(any("no recorded frame intervals" in warning for warning in result["warnings"]))
         self.assertFalse(any("serialization precision" in warning for warning in result["warnings"]))
+
+    def test_raw_duration_warning_respects_microsecond_truncation(self):
+        for excess_us, warn in ((999, False), (1001, True), (-1099, False), (-1101, True)):
+            with self.subTest(excess_us=excess_us):
+                frames = [12000] * 99 + [12000 + excess_us]
+                interval = benchmark_interval(frames, start=2.4, end=3.6, first=200)
+                result = self.summarize(benchmark_capture([interval]))
+                self.assertEqual(any("serialization precision" in warning for warning in result["warnings"]), warn)
+
+    def test_pooled_duration_warning_uses_shared_boundaries(self):
+        first = benchmark_interval([12006] * 100, start=2.4, end=3.6, first=200)
+        second = benchmark_interval([12006] * 100, start=3.6, end=4.8, first=300)
+        capture = benchmark_capture([first, second])
+        for selected in ((0, 1), (1, 1)):
+            self.assertFalse(self.summarize(capture, selected)["warnings"])
+        self.assertTrue(any("serialization precision" in warning for warning in self.summarize(capture)["warnings"]))
+        second["frame_us"] = [11994] * 100
+        self.assertFalse(self.summarize(capture)["warnings"])
 
     def test_zero_microsecond_frames_are_legal_without_infinite_throughput(self):
         metrics = self.summarize(benchmark_capture([benchmark_interval([0, 0], end=0.001)]))["metrics"]
@@ -319,6 +360,59 @@ class BenchmarkCompareTests(unittest.TestCase):
                          {"mean_change_pct": 62.5, "min_change_pct": 25, "max_change_pct": 100, "n": 2})
         self.assertEqual(report["recipe"]["scene"], "stationary menu")
         self.assertEqual(report["manifest"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_opposite_frame_changes_cancel(self):
+        frames = [16666, 16667, 16667] * 20
+        report = benchmark_comparison(
+            ("A1", "baseline", "1", [benchmark_interval(frames)]),
+            ("B1", "candidate", "1", [benchmark_interval([v + 1 for v in frames])]),
+            ("B2", "candidate", "2", [benchmark_interval([v - 1 for v in frames])]),
+            ("A2", "baseline", "2", [benchmark_interval(frames, first=60)]))
+        for key in ("mean_frame_ms", "frame_ms.p50", "frame_ms.p90", "frame_ms.p99", "frame_ms.max"):
+            with self.subTest(metric=key):
+                effect = 0.006 if key == "mean_frame_ms" else 100 / 16667
+                self.assertEqual(report["aggregate"]["metrics"][key],
+                                 {"n": 2, "mean_change_pct": 0, "min_change_pct": -effect, "max_change_pct": effect})
+                self.assertEqual([p["metrics"][key]["change"] for p in report["pairs"]], [0.001, -0.001])
+        json.dumps(report, allow_nan=False)
+
+    def test_opposite_fps_changes_cancel(self):
+        report = benchmark_comparison(
+            ("A1", "baseline", "1", [benchmark_interval([30000] * 100, end=3)]),
+            ("B1", "candidate", "1", [benchmark_interval([29703] * 101, end=3)]),
+            ("A2", "baseline", "2", [benchmark_interval([30000] * 100, end=3, first=100)]),
+            ("B2", "candidate", "2", [benchmark_interval([30303] * 99, end=3)]))
+        self.assertEqual(report["aggregate"]["metrics"]["fps"],
+                         {"n": 2, "mean_change_pct": 0, "min_change_pct": -1, "max_change_pct": 1})
+        self.assertEqual([p["metrics"]["fps"]["change"] for p in report["pairs"]], [1 / 3, -1 / 3])
+
+    def test_paired_fps_use_frame_counts(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "1", [benchmark_interval([20000] * 55, end=1.1)]),
+            ("B", "candidate", "1", [benchmark_interval([20000] * 60, end=1.2)]))
+        self.assertEqual([run["summary"]["metrics"]["fps"] for run in report["runs"]], [50, 50])
+        self.assertEqual(report["pairs"][0]["metrics"]["fps"],
+                         {"baseline": 50, "candidate": 50, "change": 0, "change_pct": 0})
+
+    def test_paired_changes_use_frame_totals(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "1", [benchmark_interval([16666] * 58 + [16667] * 2)]),
+            ("B", "candidate", "1", [benchmark_interval([16666] * 57 + [16667] * 3)]))
+        change = report["pairs"][0]["metrics"]["mean_frame_ms"]
+        self.assertEqual(change, {"baseline": 999962 / 60000, "candidate": 999963 / 60000,
+                                  "change": 1 / 60000, "change_pct": 100 / 999962})
+        self.assertEqual(report["runs"][0]["summary"]["metrics"]["mean_frame_ms"], change["baseline"])
+
+    def test_percentage_means_use_recorded_frames(self):
+        attempts = []
+        for pair, micros in enumerate((30000, 10000, 5000), 1):
+            baseline = benchmark_interval([15000] * 100, end=1.5, first=pair * 100)
+            candidate = benchmark_interval([micros] * 100, end=micros / 10000)
+            attempts.extend([(f"A{pair}", "baseline", str(pair), [baseline]),
+                             (f"B{pair}", "candidate", str(pair), [candidate])])
+        report = benchmark_comparison(*attempts)
+        self.assertEqual(report["aggregate"]["metrics"]["mean_frame_ms"],
+                         {"n": 3, "mean_change_pct": 0, "min_change_pct": -200 / 3, "max_change_pct": 100})
 
     def test_failed_and_excluded_attempts_are_retained_without_invented_pairs(self):
         runs = self.abba()[:2] + [{"id": "B2", "arm": "candidate", "pair": "2", "status": "failed", "reason": "no capture"},
@@ -579,6 +673,58 @@ class BenchmarkCompareTests(unittest.TestCase):
         result = self.cli("summarize", capture, "--output", capture)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(capture.read_bytes(), before[capture])
+
+    def test_benchmark_markdown_preserves_run_and_pair_labels(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "warm", [benchmark_interval([10000] * 100)]),
+            ("B", "candidate", "warm", [benchmark_interval([20000] * 50)]),
+            ("*A*", "baseline", "_warm_", [benchmark_interval([10000] * 100, first=100)]),
+            ("[B](2)", "candidate", "_warm_", [benchmark_interval([20000] * 50, first=50)]))
+        text = benchmark_compare.benchmark_report(report)
+        self.assertIn("| warm | A | B | True |", text)
+        self.assertIn(r"| \_warm\_ | \*A\* | \[B\](2) | True |", text)
+        self.assertIn(r"| 3 | \*A\* | baseline | \_warm\_ |", text)
+        self.assertIn(r"| 4 | \[B\](2) | candidate | \_warm\_ |", text)
+        self.assertIn(r"- \*A\*: 3.json", text)
+        self.assertIn(r"| \[B\](2) | GPU |", text)
+
+    def test_empty_selection_has_no_wall_span(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "1", []),
+            ("B", "candidate", "1", [benchmark_interval([], start=2, end=3)]))
+        comparison = benchmark_compare.benchmark_report(report)
+        empty, recorded = [benchmark_compare.benchmark_report(run["summary"]) for run in report["runs"]]
+        for text in (comparison, empty):
+            self.assertIn("wall span n/a", text)
+            self.assertNotIn("None to None", text)
+        for text in (comparison, recorded):
+            self.assertIn("wall span 2 to 3 s", text)
+        self.assertIn("| 1 | A | B | False | n/a | n/a |", comparison)
+
+    def test_benchmark_markdown_preserves_recorded_microseconds(self):
+        report = benchmark_comparison(
+            ("A", "baseline", "1", [benchmark_interval([1000000])]),
+            ("B", "candidate", "1", [benchmark_interval([1000001])]))
+        text = benchmark_compare.benchmark_report(report)
+        self.assertIn("| A | baseline | 1 | included | 1 | 1 | 1000 | 1000 |", text)
+        self.assertIn("| B | candidate | 1 | included | 1 | 1 | 1000.001 | 1000.001 |", text)
+        summary = benchmark_compare.benchmark_report(report["runs"][1]["summary"])
+        self.assertIn("raw p50/p90/p99: 1000.001 / 1000.001 / 1000.001 ms", summary)
+        self.assertIn("Raw mean/max: 1000.001 / 1000.001 ms", summary)
+        self.assertIn("| 1920x1080 | 1 | 1000.001 |", summary)
+
+    def test_benchmark_markdown_preserves_percentages_near_minus_100(self):
+        baseline = [0] * 99 + [2500000, 2500000]
+        report = benchmark_comparison(
+            ("A1", "baseline", "1", [benchmark_interval(baseline, end=5)]),
+            ("B1", "candidate", "1", [benchmark_interval([1] * 100 + [2499900], end=2.5)]),
+            ("A2", "baseline", "2", [benchmark_interval(baseline, end=5, first=101)]),
+            ("B2", "candidate", "2", [benchmark_interval([0] * 100 + [2500000], end=2.5)]))
+        text = benchmark_compare.benchmark_report(report)
+        self.assertIn("| 1 | A1 | B1 | True | 100 | -99.99996 |", text)
+        self.assertIn("| 2 | A2 | B2 | True | 100 | -100 |", text)
+        self.assertIn("| frame_ms.p99 | 2 | -99.99998 | -100 | -99.99996 |", text)
+        self.assertIn("| frame_ms.p50 | 0 | n/a | n/a | n/a |", text)
 
     def test_comparison_markdown_retains_recorded_identity_and_attempts(self):
         runs = self.abba()[:2]

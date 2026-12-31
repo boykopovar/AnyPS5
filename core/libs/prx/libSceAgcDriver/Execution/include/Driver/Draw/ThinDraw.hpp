@@ -41,7 +41,6 @@ struct ThinShape {
 
 struct ThinDrawEntry {
     std::shared_ptr<const DrawRecipe> recipe;
-    std::shared_ptr<Graphics::ThinRecordMemo> memo = std::make_shared<Graphics::ThinRecordMemo>();
     Graphics::State state;
     std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>> programs;
     std::vector<std::shared_ptr<const std::vector<ShaderRecompiler::RegisteredImageView>>> views;

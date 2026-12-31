@@ -3206,6 +3206,7 @@ int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
         if (::shutdown(socket->value, how) && !unconnected && !AlreadyShut(socket->value, how)) return Fail(NativeError());
         if (how != 1) socket->receiveShut = true;
         if (how != 0) socket->sendShut = true;
+        socket->shutdownFlags.fetch_or((how != 1 ? KernelSocketPoll::ReceiveShut : 0) | (how != 0 ? KernelSocketPoll::SendShut : 0));
     }
     if (how != 1) {
         for (const int alias : DescriptorsOf(socket)) {

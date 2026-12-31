@@ -2724,6 +2724,50 @@ void CheckHtileRouting(Context context, VkFormat format, std::uint32_t fragments
     std::printf("Native depth format=%u samples=%u: binds over the owner's HTILE left its words alone\n", static_cast<std::uint32_t>(format), fragments);
 }
 
+void CheckSampleBesideHtileOwner(Context context, VkFormat format, std::uint32_t fragments) {
+    const VkExtent2D extent{5u, 3u};
+    const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, format == VK_FORMAT_D16_UNORM ? 2u : 4u, fragments));
+    TargetMemory memory(bytes), metadata(65536u), single(65536u);
+    std::memset(metadata.Data(), 0xff, HtileMetadataBytes(extent));
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+    } cleanup{recorder, context};
+    DepthTarget sampled{single.Address(), 0u, extent, format, 1.0f, 0u, metadata.Address(), false, 1u};
+    sampled.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    sampled.htilePipeAligned = true;
+    Require(DepthSurfaceView(context, sampled) != VK_NULL_HANDLE, "the single-sample target beside a native owner could not be bound");
+    std::memset(metadata.Data(), 0, HtileMetadataBytes(extent));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthTarget owner{memory.Address(), 0u, extent, format, 0.0f, 0u, metadata.Address(), false, fragments};
+    owner.depthSwizzle = 24u;
+    owner.iterate256 = owner.htilePipeAligned = true;
+    Require(DepthSurfaceView(context, owner) != VK_NULL_HANDLE, "a native depth target with another target's HTILE could not be bound");
+    NoteDepthSurfaceWrite(context, owner);
+    Require(HasResidentDepthGuards_nid_no_patch(), "the native depth owner with another target's HTILE installed no guest guard");
+    GuestTextureResource resource{};
+    resource.baseAddress = sampled.address;
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = format == VK_FORMAT_D16_UNORM ? 7u : 22u;
+    resource.dimension = TextureDimension::k2D;
+    resource.tileMode = TextureTileMode::kZ64KBX;
+    resource.mipCount = resource.allocatedMipCount = 1u;
+    resource.dccAddress = sampled.htileAddress;
+    resource.dccPipeAligned = true;
+    resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
+    const std::array<std::uint32_t, 8> descriptor{};
+    Require(DepthSurfaceTexture(context, descriptor, resource, {}) != nullptr, "a depth surface whose HTILE a native depth target uses could not be sampled");
+    const std::span words(reinterpret_cast<const std::uint32_t*>(metadata.Data()), HtileMetadataBytes(extent) / sizeof(std::uint32_t));
+    Require(HasResidentDepthGuards_nid_no_patch() && std::ranges::all_of(words, [](std::uint32_t word) { return word == 0u; }), "sampling a depth surface published the native depth owner that has its HTILE");
+    std::printf("Native depth format=%u samples=%u: a sample beside the owner left its guard and its HTILE alone\n", static_cast<std::uint32_t>(format), fragments);
+}
+
 enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear, HtileWord, HtileNeighbour };
 
 void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool filling, StencilFault fault = StencilFault::None, bool pipeAligned = true) {
@@ -8216,6 +8260,7 @@ int main(int argc, char** argv) {
                     for (const bool iterate256 : {true, false}) { CheckDepthTarget(context, format, samples, one, false, std::nullopt, ClearFault::None, ClearSource::HtileDispatch, lock, iterate256); ++checked; }
                 }
                 CheckHtileRouting(context, format, samples);
+                CheckSampleBesideHtileOwner(context, format, samples);
                 CheckUnwrittenGuestAccess(context, format, samples);
             }
         }

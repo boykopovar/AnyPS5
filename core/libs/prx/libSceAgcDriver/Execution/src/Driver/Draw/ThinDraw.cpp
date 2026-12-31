@@ -939,7 +939,7 @@ void Driver::commitThinDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint
     const auto shaderData = spans(job.shaderData);
     const auto flat = spans(job.flat);
     const auto buffers = spans(job.buffers);
-    const Graphics::ThinDrawWords words{userData, shaderData, flat, entry.memo.get(), buffers};
+    const Graphics::ThinDrawWords words{userData, shaderData, flat, buffers};
     Graphics::SetThinDrawWords(&words);
     NoteCommitWrap(3);
     RecipeOutcome outcome = RecipeOutcome::Rebuild;
