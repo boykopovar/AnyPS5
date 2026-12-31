@@ -3572,7 +3572,6 @@ int APS5_VABI _ZNK3WTF8Collator11collateUTF8EPKcS2_();
 int APS5_VABI _ZNK3WTF8Collator7collateENS_10StringViewES1_();
 int APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv();
 int APS5_VABI _ZNK7WebCore10FontRanges16fontForCharacterEi();
-int APS5_VABI _ZNK7WebCore10FontRanges17fontForFirstRangeEv();
 int APS5_VABI _ZNK7WebCore10FontRanges21glyphDataForCharacterEiNS_30ExternalResourceDownloadPolicyE();
 int APS5_VABI _ZNK7WebCore10MouseEvent11fromElementEv();
 int APS5_VABI _ZNK7WebCore10MouseEvent9toElementEv();

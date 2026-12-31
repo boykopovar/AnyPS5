@@ -19624,10 +19624,6 @@ int APS5_VABI _ZNK7WebCore10FontRanges16fontForCharacterEi() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore10FontRanges17fontForFirstRangeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore10FontRanges21glyphDataForCharacterEiNS_30ExternalResourceDownloadPolicyE() {
     NotImplemented_nid_no_patch(__func__);
 }
