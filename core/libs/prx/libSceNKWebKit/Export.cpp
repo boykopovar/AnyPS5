@@ -14958,14 +14958,6 @@ int APS5_VABI _ZN7WebCore19JSHTMLSelectElementD2Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore19MediaElementSession25updateMediaUsageIfChangedEv() {
     NotImplemented_nid_no_patch(__func__);
 }

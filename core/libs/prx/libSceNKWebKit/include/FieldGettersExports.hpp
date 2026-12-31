@@ -102,6 +102,8 @@ std::uint32_t APS5_VABI _ZNK7WebCore16HTMLMediaElement12networkStateEv(const voi
 std::uint32_t APS5_VABI _ZNK7WebCore16ISOSchemeTypeBox10schemeTypeEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore16ISOSchemeTypeBox13schemeVersionEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore19MediaElementSession20behaviorRestrictionsEv(const void* self);
+void APS5_VABI _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj(void* self, std::uint32_t restrictions);
+void APS5_VABI _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj(void* self, std::uint32_t restriction);
 std::uint32_t APS5_VABI _ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore22DefaultFilterOperation15representedTypeEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation12stdDeviationEv(const void* self);

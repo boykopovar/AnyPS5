@@ -1,3 +1,5 @@
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
@@ -5,12 +7,33 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace {
 
 bool IsBuiltAgainstWebKit616() {
     return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+}
+
+void UpdateBehaviorRestrictions(void* self, std::uint32_t mask, bool add, const char* function) {
+    if (!self) throw std::invalid_argument(std::string(function) + ": null object");
+    const auto address = reinterpret_cast<std::uintptr_t>(self);
+    constexpr std::size_t offset = 0x38;
+    if (address > std::numeric_limits<std::uintptr_t>::max() - offset)
+        throw std::invalid_argument(std::string(function) + ": invalid address");
+    auto* const field = reinterpret_cast<std::uint32_t*>(address + offset);
+    std::uint32_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, field, sizeof(value)))
+        throw std::invalid_argument(std::string(function) + ": unreadable object");
+    const GuestArena::HostWrite guard(field, sizeof(value));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(field, sizeof(value)))
+        throw std::invalid_argument(std::string(function) + ": unwritable object");
+    value = add ? (value | mask) : (value & ~mask);
+    if (!GuestCopyOut_nid_no_patch(field, &value, sizeof(value)))
+        throw std::invalid_argument(std::string(function) + ": unwritable object");
 }
 
 }  // namespace
@@ -424,6 +447,18 @@ std::uint32_t APS5_VABI _ZNK7WebCore16ISOSchemeTypeBox13schemeVersionEv(const vo
 
 std::uint32_t APS5_VABI _ZNK7WebCore19MediaElementSession20behaviorRestrictionsEv(const void* self) {
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x38);
+}
+
+void APS5_VABI _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj(void* self, std::uint32_t restrictions) {
+    constexpr std::uint32_t overrideUserGestureForMainContent = 1u << 12;
+    if (restrictions & overrideUserGestureForMainContent) NotImplemented_nid_no_patch(__func__);
+    UpdateBehaviorRestrictions(self, restrictions, true, __func__);
+}
+
+void APS5_VABI _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj(void* self, std::uint32_t restriction) {
+    constexpr std::uint32_t requireUserGestureToControlControlsManager = 1u << 13;
+    if (restriction & requireUserGestureToControlControlsManager) NotImplemented_nid_no_patch(__func__);
+    UpdateBehaviorRestrictions(self, restriction, false, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(const void* self) {

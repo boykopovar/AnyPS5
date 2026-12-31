@@ -2184,8 +2184,6 @@ int APS5_VABI _ZN7WebCore19JSHTMLSelectElementC1ERKS0_();
 int APS5_VABI _ZN7WebCore19JSHTMLSelectElementC2ERKS0_();
 int APS5_VABI _ZN7WebCore19JSHTMLSelectElementD1Ev();
 int APS5_VABI _ZN7WebCore19JSHTMLSelectElementD2Ev();
-int APS5_VABI _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj();
-int APS5_VABI _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj();
 int APS5_VABI _ZN7WebCore19MediaElementSession25updateMediaUsageIfChangedEv();
 int APS5_VABI _ZN7WebCore19MediaResourceLoader25recordResponsesForTestingEv();
 int APS5_VABI _ZN7WebCore19MediaResourceLoaderD0Ev();

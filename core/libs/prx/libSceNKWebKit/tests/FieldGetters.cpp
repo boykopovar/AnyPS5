@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 
 static void Check(bool value, int line) {
@@ -289,6 +290,24 @@ int main() {
     const std::uint32_t word102 = 0x89abcdefu;
     std::memcpy(object + 56, &word102, sizeof(word102));
     Require(_ZNK7WebCore19MediaElementSession20behaviorRestrictionsEv(object) == word102);
+    const std::uint32_t initialRestrictions = 0x5u;
+    std::memcpy(object + 56, &initialRestrictions, sizeof(initialRestrictions));
+    _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj(object, 0xau);
+    Require(_ZNK7WebCore19MediaElementSession20behaviorRestrictionsEv(object) == 0xfu);
+    _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj(object, 0x3u);
+    Require(_ZNK7WebCore19MediaElementSession20behaviorRestrictionsEv(object) == 0xcu);
+    bool threwSession = false;
+    try { _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj(object, 1u << 12); } catch (const std::exception&) { threwSession = true; }
+    Require(threwSession);
+    threwSession = false;
+    try { _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj(object, 1u << 13); } catch (const std::exception&) { threwSession = true; }
+    Require(threwSession);
+    threwSession = false;
+    try { _ZN7WebCore19MediaElementSession22addBehaviorRestrictionEj(nullptr, 1u); } catch (const std::exception&) { threwSession = true; }
+    Require(threwSession);
+    threwSession = false;
+    try { _ZN7WebCore19MediaElementSession25removeBehaviorRestrictionEj(nullptr, 1u); } catch (const std::exception&) { threwSession = true; }
+    Require(threwSession);
     const std::uint32_t word103 = 0x89abcdefu;
     std::memcpy(object + 40, &word103, sizeof(word103));
     Require(_ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(object) == word103);
