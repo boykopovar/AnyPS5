@@ -1697,8 +1697,7 @@ void APS5_VABI RSA_free_nid_postfix(LibreSslRsa* rsa) {
 }
 
 int LibreSslRsaPublicEncrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) GuestFault_nid_no_patch("RSA_public_encrypt_nid_postfix");
-    const auto encrypt = Operation<RsaCrypt>(*rsa->meth, OperationPublicEncrypt);
+    const auto encrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_public_encrypt_nid_postfix"), OperationPublicEncrypt);
     if (!encrypt) GuestFault_nid_no_patch("RSA_public_encrypt_nid_postfix");
     return encrypt(length, from, to, rsa, padding);
 }
@@ -1708,8 +1707,7 @@ int APS5_VABI RSA_public_encrypt_nid_postfix(int length, const unsigned char* fr
 }
 
 int LibreSslRsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) GuestFault_nid_no_patch("RSA_public_decrypt_nid_postfix");
-    const auto decrypt = Operation<RsaCrypt>(*rsa->meth, OperationPublicDecrypt);
+    const auto decrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_public_decrypt_nid_postfix"), OperationPublicDecrypt);
     if (!decrypt) GuestFault_nid_no_patch("RSA_public_decrypt_nid_postfix");
     return decrypt(length, from, to, rsa, padding);
 }
