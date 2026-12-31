@@ -235,13 +235,18 @@ inline void Scene::Listen() {
     WKPageSetPageNavigationClient(page, &client.base);
 }
 
+inline std::string OtherMethodOf(const void* request) {
+    const auto method = TextOf(Owned(WKURLRequestCopyHTTPMethod(request)));
+    return method == "GET" ? "" : " by " + method;
+}
+
 inline std::string ResponseText(Scene& scene, const void* frame, const void* response, const void* request) {
     Require(frame == WKPageGetMainFrame(scene.page));
     Require(WKGetTypeID(response) == WKURLResponseGetTypeID() && WKGetTypeID(request) == WKURLRequestGetTypeID());
     scene.response = std::to_string(WKURLResponseHTTPStatusCode(response)) + " " + std::to_string(WKURLResponseGetExpectedContentLength(response))
         + (WKURLResponseIsAttachment(response) ? " attachment '" : " '") + TextOf(Owned(WKURLResponseCopySuggestedFilename(response))) + "'";
     return AddressOf(Owned(WKURLResponseCopyURL(response))) + " " + TextOf(Owned(WKURLResponseCopyMIMEType(response))) + " for " + AddressOf(Owned(WKURLRequestCopyURL(request)))
-        + " of " + AddressOf(Owned(WKURLRequestCopyFirstPartyForCookies(request)));
+        + " of " + AddressOf(Owned(WKURLRequestCopyFirstPartyForCookies(request))) + OtherMethodOf(request);
 }
 
 inline void APS5_VABI DecideResponseV0(const void*, const void* frame, const void* response, const void* request, const void* listener, const void* userData, const void* clientInfo) {

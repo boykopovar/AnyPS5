@@ -134,8 +134,24 @@ void TestRedirectedForms() {
     }
 }
 
+void TestMethodInTheQuestionAboutTheResponse() {
+    const auto expect = [](const std::string& path, bool isPost, bool hasV0) {
+        const auto question = std::string(hasV0 ? "v0 " : "v1 ") + "a.html text/html for a.html of a.html" + (isPost ? " by POST" : "") + (hasV0 ? " |" : " shown |");
+        FormScene scene(path, PostOf());
+        scene.ListenToPolicy(hasV0, !hasV0);
+        RequirePart(scene.Go(-1), question);
+        RequirePart(scene.Reload(), question);
+    };
+    expect("a.html", true, true);
+    expect("a.html", true, false);
+    for (const int status : {302, 307}) {
+        server->Serve("send", {MovedTo("/a.html", status)});
+        expect("send", status == 307, status == 307);
+    }
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFormAfterAPageAtTheSameAddress, &TestFurtherRedirects, &TestReferrerPoliciesOfRedirects, &TestPolicyOfAnEarlierRedirect, &TestSitesOfRequests, &TestRedirectedForms});
+    RunNetworkTests({&TestFormAfterAPageAtTheSameAddress, &TestFurtherRedirects, &TestReferrerPoliciesOfRedirects, &TestPolicyOfAnEarlierRedirect, &TestSitesOfRequests, &TestRedirectedForms, &TestMethodInTheQuestionAboutTheResponse});
 }

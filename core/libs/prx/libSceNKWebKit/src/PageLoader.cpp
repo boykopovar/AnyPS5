@@ -1583,17 +1583,18 @@ void PageLoader::receivedResponsePolicyDecision(const PolicyQuestion& question, 
     postToWebPage([load = question.load, use](PageLoader& loader) { loader.webPageReceivedResponsePolicyDecision(load, use); });
 }
 
+static Retained<URLRequest> RequestFor(const std::string& address, const std::string& firstParty, const RequestForm& form) {
+    auto request = Make<URLRequest>(Make<URL>(address));
+    if (form.IsPost()) request->httpMethod = "POST";
+    request->firstPartyForCookies = Make<URL>(firstParty);
+    return request;
+}
+
 void PageLoader::askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const {
     const auto client = *policyClient;
     const auto frame = page.mainFrame;
-    const auto requestOf = [](const std::string& address, const std::string& firstParty, const RequestForm& form) {
-        auto request = Make<URLRequest>(Make<URL>(address));
-        if (form.IsPost()) request->httpMethod = "POST";
-        request->firstPartyForCookies = Make<URL>(firstParty);
-        return request;
-    };
-    const auto request = requestOf(load->CurrentURL(), load->fields.firstPartyURL, load->fields.form);
-    const auto originalRequest = load->isFirstPageOfProcess ? requestOf(load->CurrentURL(), load->fields.firstPartyURL, load->fields.form) : requestOf(load->originalURL, load->originalFirstPartyURL, load->firstForm);
+    const auto request = RequestFor(load->CurrentURL(), load->fields.firstPartyURL, load->fields.form);
+    const auto originalRequest = load->isFirstPageOfProcess ? RequestFor(load->CurrentURL(), load->fields.firstPartyURL, load->fields.form) : RequestFor(load->originalURL, load->originalFirstPartyURL, load->firstForm);
     const auto type = load->sendsFormAgain || (IsReload(load->type) && load->firstForm.IsPost()) ? kNavigationTypeFormResubmitted
                     : IsReload(load->type)                            ? kNavigationTypeReload
                     : load->targetItem && !load->isFirstPageOfProcess ? kNavigationTypeBackForward
@@ -1661,8 +1662,7 @@ void PageLoader::decidePolicyForResponse(const Load& load) {
     const auto filename = load->response.SuggestedFilename();
     const auto response = Make<URLResponse>(Make<URL>(WithoutSignIn(load->requestURL)), String::FromUtf8(load->mimeType.c_str()), load->response.statusCode,
         filename ? Make<String>(*filename) : nullptr, load->response.IsAttachment(), load->response.expectedLength);
-    const auto request = Make<URLRequest>(Make<URL>(load->requestURL));
-    request->firstPartyForCookies = Make<URL>(load->CurrentURL());
+    const auto request = RequestFor(load->requestURL, load->CurrentURL(), load->fields.form);
     if (client.decidePolicyForResponse_deprecatedForUseWithV0)
         client.decidePolicyForResponse_deprecatedForUseWithV0(&page, frame.Get(), response.Get(), request.Get(), listener.Get(), nullptr, client.base.clientInfo);
     else if (client.decidePolicyForResponse)
