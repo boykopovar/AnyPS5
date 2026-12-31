@@ -614,6 +614,28 @@ class DiagnosticsTests(unittest.TestCase):
                            ({"new": ["audio/a", 1], "no_longer_observed": None}, {"new": ["audio[redacted]", 1], "no_longer_observed": None})):
             self.assertEqual(engine.sanitize({"comparisons": [row]}), {"comparisons": [clean]})
 
+    def test_sanitize_keeps_repository_links(self):
+        links = {"debt": "docs/dev/debt/libSceUserService.md",
+                 "declaration": "core/libs/prx/libSceUserService/Export.cpp:12"}
+        for value in (*links.values(), "docs/dev/debt/libSceNet.md", "docs/dev/debt/libSceAjm.native.md",
+                      "core/libs/prx/libSceAjm.native/Export.cpp:7",
+                      "core/libs/prx/libkernel/SysExports.Mapper.cpp:9", "core/libs/prx/libSceHttp2/Cookies.cpp:3"):
+            self.assertEqual(engine.sanitize(value), value)
+        for value in ("core/libs/prx/libSceUserService/private.cpp", "docs/dev/debt/user_alice.md"):
+            self.assertEqual(engine.sanitize(value), "[redacted]")
+        for value in ("core/../private.cpp", "core/.private/file.cpp", "docs/private/alice.md",
+                      "docs/dev/debt/../private.md", "/home/private/docs/dev/debt/libSceNet.md"):
+            self.assertNotIn("private", engine.sanitize(value))
+            self.assertIn("[redacted]", engine.sanitize(value))
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["missing"]["functions"] = [dict(library="libSceUserService", name="sceUserServiceGetEvent", calls=1)]
+        report = self.folder / "report.json"
+        report.write_text(json.dumps(data), encoding="utf8")
+        plain, clean = (self.cli("aggregate", report, "--full", *flags)["evidence"][0]["finding"]["evidence"]["links"]
+                        for flags in ((), ("--sanitize",)))
+        self.assertEqual(plain["debt"], links["debt"])
+        self.assertEqual(clean, plain)
+
     def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
         def compared(finding):
             return engine.sanitize({"comparisons": [{"comparability": "unverified", "new": [finding],

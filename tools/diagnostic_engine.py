@@ -848,6 +848,8 @@ GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
 PUBLIC = re.compile(
     rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
     rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+REPOSITORY_LINK = re.compile(r"((?:core|relinker|tools)/(?:[\w-]+(?:\.[\w-]+)*/)*[\w-]+(?:\.[\w-]+)*\.(?:cpp|hpp|c|h|py)"
+                             r"|docs/dev/debt/[\w-]+(?:\.[\w-]+)*\.md)(?::[0-9]+)?")
 FINDING_LISTS = {"comparisons": ("new", "no_longer_observed"),
                  "transitions": ("first_observed", "persistent", "seen_again", "unconfirmed", "no_longer_observed")}
 
@@ -875,10 +877,11 @@ def sanitize_row(row, names, labels):
 
 
 def sanitize_text(value):
+    link = REPOSITORY_LINK.fullmatch(value)
+    if link and (not SENSITIVE.search(value) or os.path.isfile(ROOT.parent / link[1])):
+        return value
     if SENSITIVE.search(value):
         return "[redacted]"
-    if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
-        return value
     return PRIVATE.sub("[redacted]", value)
 
 
