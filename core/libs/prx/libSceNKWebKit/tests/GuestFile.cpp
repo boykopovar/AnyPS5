@@ -39,6 +39,20 @@ std::string ProcessNumber() {
 #endif
 }
 
+std::filesystem::path LongForm(std::filesystem::path path) {
+#ifdef _WIN32
+    return L"\\\\?\\" + path.make_preferred().wstring();
+#else
+    return path;
+#endif
+}
+
+std::string DeepFile() {
+    std::string path;
+    for (int i = 0; i < 10; ++i) path += "/" + std::string(30, 'd');
+    return path + "/a.txt";
+}
+
 class Folders {
 public:
     Folders() {
@@ -46,6 +60,10 @@ public:
         for (const auto& folder : {root / "mount", outside}) {
             std::filesystem::create_directories(folder);
             std::ofstream(folder / "a.txt") << "a";
+            const auto file = folder.string() + DeepFile();
+            for (auto end = file.find('/', folder.string().size() + 1); end != std::string::npos; end = file.find('/', end + 1)) std::filesystem::create_directory(LongForm(file.substr(0, end)));
+            std::ofstream(LongForm(file)) << "a";
+            Require(std::filesystem::exists(LongForm(file)));
         }
         Link(root / "mount" / "link", outside);
         Link(root / "linked", outside);
@@ -96,6 +114,9 @@ private:
         std::filesystem::remove(root / "mount" / "link", error);
         std::filesystem::remove(root / "linked", error);
         std::filesystem::remove(linkInRoot, error);
+        for (const auto& folder : {root / "mount", outside}) {
+            for (auto file = folder.string() + DeepFile(); file.size() > folder.string().size(); file.resize(file.rfind('/'))) std::filesystem::remove(LongForm(file), error);
+        }
         std::filesystem::remove_all(root, error);
         std::filesystem::remove_all(outside, error);
     }
@@ -125,6 +146,24 @@ void TestOtherFormsOfAFolder(const Folders& folders) {
     Require(areRight);
 }
 
+void TestLongPaths() {
+    Require(StaysInGuestFolder("/mount" + DeepFile()));
+    Require(!StaysInGuestFolder("/mount/link" + DeepFile()));
+}
+
+void TestWholeDrive([[maybe_unused]] const Folders& folders) {
+#ifdef _WIN32
+    const auto drive = folders.root.root_name().string();
+    const auto path = "/drive/" + (folders.root / "mount" / "a.txt").relative_path().generic_string();
+    for (const auto* separator : {"/", "\\"}) {
+        AddPathAlias_nid_no_patch("/drive", (drive + separator).c_str());
+        const bool isInside = StaysInGuestFolder(path);
+        RemovePathAlias_nid_no_patch("/drive");
+        Require(isInside);
+    }
+#endif
+}
+
 void TestHostPaths([[maybe_unused]] const Folders& folders) {
 #ifdef _WIN32
     const auto host = (folders.root / "mount" / "a.txt").generic_string();
@@ -146,6 +185,8 @@ int main() {
     const Folders folders;
     TestGuestPaths();
     TestOtherFormsOfAFolder(folders);
+    TestLongPaths();
+    TestWholeDrive(folders);
     TestHostPaths(folders);
     TestDevices();
     return 0;

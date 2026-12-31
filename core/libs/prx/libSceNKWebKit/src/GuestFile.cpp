@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -43,6 +44,17 @@ std::vector<std::string> NamesOf(std::string_view path) {
         path.remove_prefix(std::min(end + 1, path.size()));
     }
     return names;
+}
+
+bool IsMissing(const std::filesystem::path& path) {
+    std::error_code error;
+#ifdef _WIN32
+    const auto native = NativeVerbatimPath_nid_no_patch(path, error);
+    if (error) return false;
+#else
+    const auto& native = path;
+#endif
+    return std::filesystem::symlink_status(native, error).type() == std::filesystem::file_type::not_found;
 }
 
 #ifdef _WIN32
@@ -89,7 +101,9 @@ std::optional<std::filesystem::path> MountOf(const std::vector<std::string>& nam
 }
 
 bool IsInside(const std::filesystem::path& file, const std::filesystem::path& folder) {
-    return std::ranges::mismatch(folder, file).in1 == folder.end();
+    auto end = folder.end();
+    if (end != folder.begin() && std::prev(end)->empty()) --end;
+    return std::ranges::mismatch(folder.begin(), end, file.begin(), file.end()).in1 == end;
 }
 
 }  // namespace
@@ -106,8 +120,7 @@ bool StaysInGuestFolder(const std::string& path) {
     if (!IsGuestPath(guest)) return false;
     std::filesystem::path host;
     if (ResolvePathError_nid_no_patch(guest.c_str(), host) != 0) return false;
-    std::error_code error;
-    if (!std::filesystem::exists(std::filesystem::symlink_status(host, error))) return true;
+    if (IsMissing(host)) return true;
     const auto mount = MountOf(NamesOf(guest));
     const auto file = WithoutLinks(host), folder = mount ? WithoutLinks(*mount) : std::nullopt;
     return file && folder && IsInside(*file, *folder);
