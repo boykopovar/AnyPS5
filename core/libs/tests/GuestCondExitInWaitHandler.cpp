@@ -37,6 +37,11 @@ struct Waiter {
 
 std::atomic<bool> handlerEntered{false};
 std::atomic<bool> handlerMayExit{false};
+std::atomic<bool> nonExitingHandlerRan{false};
+
+void APS5_VABI FlagOnlyHandler(int, void*) {
+    nonExitingHandlerRan.store(true);
+}
 
 void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
@@ -178,15 +183,61 @@ void LiveSignaltoStillWorks() {
     Check(scePthreadCondDestroy(&cond) == 0, "cond destroy");
 }
 
+void RaiseWhileMutexHeld(bool recursive) {
+    PthreadCond cond = nullptr;
+    PthreadMutex mutex = nullptr;
+    PthreadMutexattr attr = nullptr;
+    Check(scePthreadCondInit(&cond, nullptr, "cond_held") == 0, "cond init");
+    Check(scePthreadMutexattrInit(&attr) == 0, "mutex attr init");
+    if (recursive) Check(scePthreadMutexattrSettype(&attr, 2) == 0, "set recursive");
+    Check(scePthreadMutexInit(&mutex, &attr, "mutex_held") == 0, "mutex init");
+    Check(scePthreadMutexattrDestroy(&attr) == 0, "mutex attr destroy");
+
+    Waiter waiter;
+    waiter.cond = &cond;
+    waiter.mutex = &mutex;
+    waiter.recursive = recursive;
+    Check(scePthreadCreate(&waiter.thread, nullptr, CondWaiter, &waiter, "cond_held_waiter") == 0, "create waiter");
+    Await(waiter.waiting, "waiter did not prepare to wait");
+    Check(scePthreadMutexLock(&mutex) == 0, "holder lock");
+    if (recursive) Check(scePthreadMutexLock(&mutex) == 0, "holder recursive lock");
+    std::this_thread::sleep_for(Settle);
+    Check(CondOperations::WaiterCount(&cond) == 1, "waiter was not registered before signal");
+    nonExitingHandlerRan.store(false);
+    Check(scePthreadCondSignal(&cond) == 0, "signal while holding mutex");
+    std::this_thread::sleep_for(Settle);
+    Check(sceKernelRaiseException(waiter.thread, SigUsr1) == 0, "raise while holder owns mutex");
+    Await(nonExitingHandlerRan, "handler did not run on signalled waiter while mutex was held");
+    Check(!waiter.done.load(), "waiter returned while holder still owned mutex");
+    if (recursive) Check(scePthreadMutexUnlock(&mutex) == 0, "holder recursive unlock");
+    Check(scePthreadMutexUnlock(&mutex) == 0, "holder unlock");
+    Await(waiter.done, "waiter did not finish after holder unlocked");
+    Check(waiter.result.load() == 0, "waiter returned unexpected error");
+    Check(scePthreadJoin(waiter.thread, nullptr) == 0, "join waiter");
+    Check(scePthreadMutexDestroy(&mutex) == 0, "mutex destroy");
+    Check(scePthreadCondDestroy(&cond) == 0, "cond destroy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Check(argc == 2, "expected one test case name");
-    Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
     const std::string_view testCase(argv[1]);
-    if (testCase == "normal_mutex") RunCase(false);
-    else if (testCase == "recursive_mutex") RunCase(true);
-    else if (testCase == "live_signalto") LiveSignaltoStillWorks();
-    else Check(false, "unknown test case");
+    if (testCase == "normal_mutex") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
+        RunCase(false);
+    } else if (testCase == "recursive_mutex") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
+        RunCase(true);
+    } else if (testCase == "live_signalto") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(ExitingHandler)) == 0, "install handler");
+        LiveSignaltoStillWorks();
+    } else if (testCase == "raise_while_held_normal") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(FlagOnlyHandler)) == 0, "install flag handler");
+        RaiseWhileMutexHeld(false);
+    } else if (testCase == "raise_while_held_recursive") {
+        Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(FlagOnlyHandler)) == 0, "install flag handler");
+        RaiseWhileMutexHeld(true);
+    } else Check(false, "unknown test case");
     return 0;
 }
