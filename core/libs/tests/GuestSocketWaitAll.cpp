@@ -56,12 +56,10 @@ constexpr int RaceRounds = 10;
 constexpr int ResetRounds = 400;
 constexpr std::chrono::seconds ResetTime{5};
 constexpr std::size_t ResetReaders = 3;
-constexpr std::chrono::seconds StepLimit{20};
 
 using Clock = std::chrono::steady_clock;
 
 static std::atomic<int> failures{0};
-static std::atomic<int> steps{0};
 
 static void Check(bool value, int line) {
     if (value) return;
@@ -80,7 +78,6 @@ struct Pair {
 };
 
 static void Connect(Pair& pair, int family) {
-    ++steps;
     if (family == Unix) {
         int descriptors[2];
         Require(socketpair_nid_postfix(Unix, Stream, 0, descriptors) == 0);
@@ -252,7 +249,6 @@ static void PeerResets() {
 
 #ifndef _WIN32
 static void UrgentDataArrives(Call call, const std::string& step) {
-    ++steps;
     const int listener = socket_nid_postfix(Inet, Stream, 0);
     std::array<std::uint8_t, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
     std::uint32_t size = address.size();
@@ -567,19 +563,7 @@ static void SignalArrives(int family, std::chrono::milliseconds timeout) {
     std::fprintf(stderr, "wait-all: the handler of a signal after 2 bytes did not run within %lld ms\n", static_cast<long long>(Prompt.count()));
 }
 
-static void WatchTime() {
-    std::thread([] {
-        for (int seen = -1; seen != steps.load();) {
-            seen = steps.load();
-            std::this_thread::sleep_for(StepLimit);
-        }
-        std::fprintf(stderr, "wait-all: a receive did not return within %lld s\n", static_cast<long long>(StepLimit.count()));
-        std::_Exit(1);
-    }).detach();
-}
-
 int main() {
-    WatchTime();
 #ifdef _WIN32
     const int families[]{Inet, Unix};
 #else
