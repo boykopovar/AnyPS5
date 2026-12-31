@@ -26,9 +26,9 @@ constexpr unsigned allocationLimitRounds = 16;
 std::atomic<std::uint64_t> imageQuarantineOverflows{0};
 std::atomic<std::uint64_t> imageQuarantineReleases{0};
 
-class MemoryAllocationError : public std::runtime_error {
+class MemoryAllocationError : public VulkanCallError {
 public:
-    MemoryAllocationError(VkResult result, const char* details) : std::runtime_error(std::string("AGC graphics: ") + details + ": Vulkan result " + std::to_string(result)), result(result) {}
+    MemoryAllocationError(VkResult result, const char* details) : VulkanCallError(result, details), result(result) {}
     VkResult result;
 };
 
