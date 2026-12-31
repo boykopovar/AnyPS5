@@ -377,7 +377,6 @@ bool ProgramHasWebP() {
 }
 
 static const char* const kImageTypes[] = {
-    "image/apng",
     "image/bmp",
     "image/gif",
     "image/jpeg",
@@ -417,6 +416,7 @@ bool IsSupportedImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (const char* t : kImageTypes) {
         if (EqualIgnoringASCIICase(impl, t)) return true;
     }
+    if (EqualIgnoringASCIICase(impl, "image/apng")) return !NKWebKit::ProgramBuiltBefore(0x03000000);
     return ProgramHasWebP() && EqualIgnoringASCIICase(impl, "image/webp");
 }
 
@@ -1006,7 +1006,7 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(co
     if (HasJavaScriptTypeLetters(impl)) return IsSupportedJavaScriptMIMEType(impl) || StartsWithLettersIgnoringASCIICase(impl, "text/");
     if (IsSupportedJSONMIMEType(impl)) return true;
     if (StartsWithLettersIgnoringASCIICase(impl, "text/")) return !IsUnsupportedTextMIMEType(impl);
-    if (NormalizeImageMIMEType(impl)[0] != '\0' || EqualIgnoringASCIICase(impl, "image/webp")) return false;
+    if (NormalizeImageMIMEType(impl)[0] != '\0' || EqualIgnoringASCIICase(impl, "image/webp") || EqualIgnoringASCIICase(impl, "image/apng")) return false;
     NotImplemented_nid_no_patch(__func__);
 }
 

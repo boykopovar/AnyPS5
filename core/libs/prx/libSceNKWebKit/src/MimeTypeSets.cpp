@@ -215,11 +215,23 @@ bool ContainsMimeType(const CaseInsensitiveStringSet& set, const StringImpl& key
 }
 
 const CaseInsensitiveStringSet& PdfMimeTypeSet() {
-    static const CaseInsensitiveStringSet set = MakeMimeTypeSet({"application/pdf", "text/pdf"});
+    static constexpr std::initializer_list<const char*> names = {"application/pdf", "text/pdf"};
+    if (ProgramBuiltBefore(0x03000000)) {
+        static const auto legacy = MakeMimeTypeSet608(names);
+        return legacy.keys;
+    }
+    static const auto set = MakeMimeTypeSet(names);
     return set;
 }
 
 const CaseInsensitiveStringSet& SupportedImageMimeTypeSet() {
+    if (ProgramBuiltBefore(0x03000000)) {
+        static const auto legacy = MakeMimeTypeSet608({
+            "image/jpeg", "image/png", "image/gif", "image/bmp", "image/vnd.microsoft.icon",
+            "image/x-icon", "image/x-xbitmap",
+        });
+        return legacy.keys;
+    }
     static const CaseInsensitiveStringSet setWithWebP = MakeMimeTypeSet({
         "image/jpeg", "image/png", "image/gif", "image/bmp", "image/vnd.microsoft.icon",
         "image/x-icon", "image/x-xbitmap", "image/apng", "image/webp",
@@ -232,11 +244,16 @@ const CaseInsensitiveStringSet& SupportedImageMimeTypeSet() {
 }
 
 const CaseInsensitiveStringSet& UnsupportedTextMimeTypeSet() {
-    static const CaseInsensitiveStringSet set = MakeMimeTypeSet({
+    static constexpr std::initializer_list<const char*> names = {
         "text/calendar", "text/x-calendar", "text/x-vcalendar", "text/vcalendar", "text/vcard",
         "text/x-vcard", "text/directory", "text/ldif", "text/qif", "text/x-qif",
         "text/x-csv", "text/x-vcf", "text/rtf",
-    });
+    };
+    if (ProgramBuiltBefore(0x03000000)) {
+        static const auto legacy = MakeMimeTypeSet608(names);
+        return legacy.keys;
+    }
+    static const auto set = MakeMimeTypeSet(names);
     return set;
 }
 
