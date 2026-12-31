@@ -1140,6 +1140,7 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
         cur->randomDevice = source->randomDevice;
         cur->_orientation.store(source->_orientation.load(std::memory_order_relaxed), std::memory_order_relaxed);
         cur->directory = source->directory;
+        cur->archivedDirectory = source->archivedDirectory;
         cur->lowSurrogate = source->lowSurrogate;
         cur->pushedBack = source->pushedBack;
         cur->seekableCache = source->seekableCache;
