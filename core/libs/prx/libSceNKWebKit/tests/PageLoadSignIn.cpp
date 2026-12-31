@@ -382,6 +382,39 @@ void TestFailuresOfNamedAddresses() {
     }
 }
 
+void TestNetworkActivity() {
+    const Store store;
+    SignInScene scene(store.Get());
+    scene.ListenToState();
+    const auto next = [&] { return NamesOf(scene.RunURL("a.html")); };
+    const std::string shown = "loading start network response loading finish network ";
+    RequireText(next(), shown);
+    const auto visit = [&](const std::string& address, std::deque<SignInAnswer> answers = {}) {
+        scene.answers = std::move(answers);
+        return NamesOf(scene.RunURL(address));
+    };
+    const std::string errorPage = "loading start network loading finish ";
+    const std::string cancelled = Program() == ProgramSdk::Sdk900 ? "loading fail network " : "loading fail " + errorPage;
+    server->Serve("k/a.html", {Refusal(BasicOf("k"))});
+    RequireText(visit("k/a.html", {&Cancel}), "loading start network sign " + cancelled);
+    RequireText(next(), shown);
+    RequireText(visit("k/a.html", {Use("name", "wrong"), &Cancel}), "loading start network sign sign " + cancelled);
+    RequireText(next(), shown);
+    server->Serve("nowhere", {RedirectTo("")});
+    RequireText(visit("nowhere"), "loading start network network loading fail ");
+    RequireText(next(), shown);
+    server->Serve("ftp", {RedirectTo("ftp://127.0.0.1/a")});
+    RequireText(visit("ftp"), "loading start network " + std::string(Program() < 0x06000000 ? "redirect " : "") + "loading fail " + errorPage);
+    RequireText(next(), shown);
+    scene.answers = {nullptr};
+    scene.LoadURL("k/a.html");
+    scene.RunUntil({"\nsign "});
+    WKPageStopLoading(scene.page);
+    RunUntilIdle();
+    RequireText(NamesOf(scene.Take()), "loading start network sign network loading fail ");
+    RequireText(next(), shown);
+}
+
 void TestMethods() {
     const Store store;
     SignInScene scene(store.Get());
@@ -523,5 +556,5 @@ void TestExit() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestKeptLogin, &TestAnswers, &TestOpenQuestion, &TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestFailuresOfNamedAddresses, &TestMethods, &TestRealms, &TestRedirects, &TestCookies, &TestClear, &TestProxy, &TestExit});
+    RunNetworkTests({&TestKeptLogin, &TestAnswers, &TestOpenQuestion, &TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestFailuresOfNamedAddresses, &TestNetworkActivity, &TestMethods, &TestRealms, &TestRedirects, &TestCookies, &TestClear, &TestProxy, &TestExit});
 }

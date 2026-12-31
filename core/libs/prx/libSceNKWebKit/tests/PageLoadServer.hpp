@@ -287,6 +287,16 @@ inline std::string FailedWith(const std::string& error, const std::string& addre
     return "\nfail " + error + " " + address + " | - - - - 0.10\nstart | " + address + " " + address + " - - 0.10" + ShownAs(address, "0.10");
 }
 
+inline std::string NamesOf(const std::string& events) {
+    std::string names;
+    for (std::size_t at = 0; at < events.size();) {
+        const auto end = std::min(events.find('\n', at + 1), events.size());
+        names += events.substr(at + 1, std::min(events.find(' ', at), end) - at - 1) + " ";
+        at = end;
+    }
+    return names;
+}
+
 inline std::string LineOf(const std::string& request, const std::string& name) {
     const auto start = request.find("\r\n" + name + ": ");
     if (start == std::string::npos) return "-";

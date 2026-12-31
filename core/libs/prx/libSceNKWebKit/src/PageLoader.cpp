@@ -1905,12 +1905,12 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     load->transfer = nullptr;
     if (load->usesNetwork && !isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
-    if (reason.ShowsPage()) return webPageLoadErrorPage(*load, reason);
+    if (reason.ShowsPage()) return webPageLoadErrorPage(*load, reason, isNetworkFailure);
     post(&PageLoader::didFinishProgress);
     if (isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
 }
 
-void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason) {
+void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason, bool isNetworkFailure) {
     const auto& address = reason.address ? *reason.address : failed.requestURL;
     const auto request = ParseURL(address.empty() ? "about:blank" : address);
     const auto load = MakeLoad();
@@ -1921,7 +1921,7 @@ void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadErro
     load->settings = documentSettings();
     load->pageSettings = failed.pageSettings;
     ReadContent(*load, kPageLoad);
-    load->usesNetwork = IsOfNetwork(request);
+    load->usesNetwork = isNetworkFailure || IsOfNetwork(request);
     load->isErrorPage = true;
     webPageLoad(load);
 }

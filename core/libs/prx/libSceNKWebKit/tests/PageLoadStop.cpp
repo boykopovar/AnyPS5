@@ -113,15 +113,6 @@ void TestStateChanges() {
     server->Serve("cut", {PartOf("<title>Cut</title>x", false)});
     server->Serve("slow", {PartOf("<title>Slow</title>", true)});
     server->Serve("file", {RedirectTo("file:///page/a.html")});
-    const auto namesOf = [](const std::string& events) {
-        std::string names;
-        for (std::size_t at = 0; at < events.size();) {
-            const auto end = std::min(events.find('\n', at + 1), events.size());
-            names += events.substr(at + 1, std::min(events.find(' ', at), end) - at - 1) + " ";
-            at = end;
-        }
-        return names;
-    };
     const auto refused = UnusedAddress();
     for (const auto& [address, expected] : {std::pair{refused, "loading action start network loading fail loading start commit network parsed loading finish "},
              std::pair{std::string("cut"), "loading action start network response commit loading broken network "},
@@ -131,7 +122,7 @@ void TestStateChanges() {
         NetworkScene scene;
         scene.ListenToState();
         const auto events = scene.RunURL(address);
-        RequireText(namesOf(events), expected);
+        RequireText(NamesOf(events), expected);
         if (address != refused) continue;
         RequirePart(events, FailedWith("CurlErrorDomain 7 'Couldn't connect to server'", refused).substr(0, 60));
         RequirePart(SourceOf(scene), "ERROR: 0x00000007<BR>");
@@ -142,7 +133,7 @@ void TestStateChanges() {
     scene.RunUntil({"\ncommit"});
     WKPageStopLoading(scene.page);
     RunUntilIdle();
-    RequireText(namesOf(scene.Take()), "loading action start network response commit parsed network loading broken ");
+    RequireText(NamesOf(scene.Take()), "loading action start network response commit parsed network loading broken ");
 }
 
 void WaitForRequest() {

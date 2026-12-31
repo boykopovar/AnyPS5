@@ -424,7 +424,7 @@ private:
     void webPageCancelProvisionalLoad();
     void webPageCancelArrivingLoad();
     void webPageEndProvisionalLoad(const LoadError& reason, bool isNetworkFailure = false);
-    void webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason);
+    void webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason, bool isNetworkFailure);
     void webPageReceivedPolicyDecision(const Load& load, bool use);
     void webPageReceiveRedirect(const Load& load, const std::string& address);
     void webPageReceivedRedirectPolicyDecision(const Load& load, bool use);
