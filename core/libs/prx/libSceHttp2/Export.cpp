@@ -8,6 +8,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include "GuestAccess.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
@@ -267,7 +268,8 @@ static std::string WebSocketTarget(const std::string& url) {
     return (scheme == 2 ? "http" : "https") + url.substr(scheme);
 }
 
-static thread_local bool g_reportingWebSocketError = false;
+struct WebSocketErrorReportTag;
+using ReportingWebSocketError = HostThreadSlot<bool, WebSocketErrorReportTag>;
 
 static void ReportWebSocketError(const std::shared_ptr<Http2AsyncState>& state, const Http2WebSocket& webSocket, int request, int error) {
     {
@@ -277,9 +279,9 @@ static void ReportWebSocketError(const std::shared_ptr<Http2AsyncState>& state, 
     }
     struct Report {
         Http2AsyncState& state;
-        explicit Report(Http2AsyncState& state) : state(state) { g_reportingWebSocketError = true; }
+        explicit Report(Http2AsyncState& state) : state(state) { ReportingWebSocketError::Set(true); }
         ~Report() {
-            g_reportingWebSocketError = false;
+            ReportingWebSocketError::Set(false);
             {
                 std::lock_guard lock(state.mutex);
                 state.reporting = false;
@@ -291,7 +293,7 @@ static void ReportWebSocketError(const std::shared_ptr<Http2AsyncState>& state, 
 }
 
 static void AwaitWebSocketReport(const std::shared_ptr<Http2AsyncState>& state) {
-    if (g_reportingWebSocketError) return;
+    if (ReportingWebSocketError::Get()) return;
     std::unique_lock lock(state->mutex);
     state->changed.wait(lock, [&] { return !state->reporting; });
 }
