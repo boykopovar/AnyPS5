@@ -1648,6 +1648,37 @@ void testWriteChangedCommittedDuringCpuWrites() {
     }
 }
 
+void testWriteChangedCommittedStopsAtUnchangedWord(std::size_t unchanged) {
+    constexpr std::uint64_t Old = 1, New = 2, Cpu = 3;
+    alignas(4096) static std::array<std::uint64_t, 512> guest;
+    std::vector<std::uint64_t> original(guest.size(), Old), current(guest.size(), New);
+    const std::size_t begin = guest.size() - 2 * unchanged;
+    std::fill_n(current.begin() + static_cast<std::ptrdiff_t>(begin), unchanged, Old);
+    const std::size_t written = begin + unchanged / 2;
+    unsigned ahead = 0;
+    for (int round = 0; round < 2000; ++round) {
+        guest.fill(Old);
+        std::atomic<bool> started{false};
+        bool writtenFirst = false;
+        std::thread cpu([&] {
+            started.store(true, std::memory_order_release);
+            while (std::atomic_ref(guest[0]).load() == Old) {}
+            static_cast<void>(std::atomic_ref(guest[written]).exchange(Cpu));
+            writtenFirst = std::atomic_ref(guest[begin - 1]).load() == Old;
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
+        const auto left = AgcDriver::GuestMemory::WriteChangedCommitted(address, std::as_bytes(std::span(current)), std::as_bytes(std::span(original)));
+        cpu.join();
+        check(guest[written] == Cpu, "an image write-back replaced a word the GPU did not change");
+        if (!writtenFirst) continue;
+        ++ahead;
+        check(guest[begin + unchanged] == Old, "an image write-back went on after a word the CPU changed and the GPU did not");
+        check(left.size() == 1 && left.front() == std::pair<std::uint64_t, std::uint64_t>{address, address + sizeof(guest)}, "an image write-back did not name a page in which the CPU changed a word the GPU did not");
+    }
+    std::printf("image write-back: the CPU wrote one of %zu unchanged words ahead of the store in %u of 2000 rounds\n", unchanged, ahead);
+}
+
 void testWriteChangedChunksOfEveryDensity() {
     alignas(64) static std::uint8_t guest[128];
     constexpr std::size_t Tail = 5;
@@ -4408,6 +4439,7 @@ int main(int argc, char** argv) {
         testWriteChangedKeepingGuestKeepsCpuWrites();
         testWriteChangedCommittedLeavesCpuPages();
         testWriteChangedCommittedDuringCpuWrites();
+        for (const std::size_t unchanged : {1u, 8u}) testWriteChangedCommittedStopsAtUnchangedWord(unchanged);
         testRegisters();
         testValidationMessages();
         testContextRegRmw();
