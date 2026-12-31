@@ -723,6 +723,36 @@ class ScriptRegistrationTests(unittest.TestCase):
             ".github/workflows/web.yml": "on:\n  pull_request:\n    paths:\n      - tools/test_paths.py\n",
             "tools/test_web.py": "", "tools/test_paths.py": ""}), ["tools/test_paths.py"])
 
+    def test_workflow_mentions_do_not_register_a_script(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"echo python3 {script}", f'echo "ok && python3 {script}"',
+                        f'echo "&&" python3 {script}', f"echo ok # ignored; python3 {script}",
+                        f"python3 helper.py {script}", f"python3 -m py_compile {script}",
+                        f"python3 -m pytest --ignore {script}", f'python3 "{script}',
+                        f'''python3 -c "print('{script}')"''', f"python3 --version && cat {script}",
+                        f"python3 tools/tests/test_b.py --input {script}"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {command}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
+
+    def test_workflow_python_commands_keep_their_own_arguments(self):
+        workflow = ("jobs:\n  t:\n    steps:\n"
+                    "      - run: '\"$RUNNER_TEMP/venv/bin/python\" tools/test_a.py'\n"
+                    "      - run: |\n"
+                    "          echo ready && PYTHONPATH=. python3 -B ./tools/test_b.py;python3 tools/test_c.py\n"
+                    "          env MODE=ci /usr/bin/python3.12 -X dev \\\n"
+                    "            \"tools/test_d.py\"\n")
+        self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, "tools/test_a.py": "",
+                                    "tools/test_b.py": "", "tools/test_c.py": "", "tools/test_d.py": ""}), [])
+
+    def test_workflow_test_runners_register_explicit_script_paths(self):
+        for runner in ("unittest", "pytest"):
+            with self.subTest(runner=runner):
+                workflow = ("jobs:\n  t:\n    steps:\n"
+                            f"      - run: python3 -m {runner} -v tools/test_a.py ./tools/test_b.py\n")
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow,
+                                            "tools/test_a.py": "", "tools/test_b.py": ""}), [])
+
     def test_workflow_script_inside_a_longer_name_does_not_run(self):
         self.assertEqual(self.unrun({
             ".github/workflows/build.yml": "jobs:\n  t:\n    steps:\n      - run: python3 tools/check_test_registration.py build\n"
@@ -1274,6 +1304,15 @@ class ScriptClassSelectionTests(unittest.TestCase):
         self.assertEqual(self.unselected({
             ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: python3 \"./tools/tests/test_a.py\" ATests && echo BTests\n",
             "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["BTests"]})
+
+    def test_workflow_mentions_do_not_mask_unselected_classes(self):
+        script = "tools/tests/test_a.py"
+        for other in (f"echo python3 {script}", f"python3 helper.py {script}",
+                      f"python3 test_b.py --input {script}", "echo BTests"):
+            with self.subTest(other=other):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 {script} ATests; {other}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: ["BTests"]})
 
     def test_folded_workflow_class_selection_is_checked(self):
         self.assertEqual(self.unselected({

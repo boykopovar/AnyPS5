@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import symtable
 import sys
@@ -29,6 +30,7 @@ _YAML_SEQUENCE = re.compile(r"-\s+")
 _YAML_KEY = re.compile(r"(['\"]?)([A-Za-z_][\w.-]*)\1\s*:(?:\s+(.*)|$)")
 _YAML_INDENT = re.compile(r"[1-9]")
 _HASH_COMMENT = re.compile(r"\s#")
+_SHELL_BOUNDARY = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?P<separator>[;&|()]+)|(?P<comment>(?<!\S)#)''')
 _TEST_SCRIPT_NAME = re.compile(r"^test_\w+\.py$")
 
 KNOWN_UNRUN = set()
@@ -578,6 +580,13 @@ def workflow_run_lines(content):
                     explicit = _YAML_INDENT.search(value.split()[0])
                     content_indent = key_indent + int(explicit[0]) if explicit else None
             elif value:
+                if value.startswith(("'", '"')):
+                    try:
+                        scalar = shlex.split(value, comments=True)
+                    except ValueError:
+                        scalar = []
+                    if len(scalar) == 1:
+                        value = scalar[0]
                 run_lines.append((run_scope, value))
         parents.append((key_indent, key))
     if folded is not None:
@@ -611,6 +620,48 @@ def _join_run_continuations(run_lines):
             pending = None
     if pending is not None:
         yield pending
+
+
+def workflow_commands(line):
+    start = 0
+    for match in _SHELL_BOUNDARY.finditer(line):
+        if match.lastgroup is None:
+            continue
+        yield line[start:match.start()]
+        if match.lastgroup == "comment":
+            return
+        start = match.end()
+    yield line[start:]
+
+
+def workflow_script_invocations(line):
+    for command in workflow_commands(line):
+        if "python" not in command:
+            continue
+        try:
+            arguments = iter(shlex.split(command))
+        except ValueError:
+            continue
+        executable = next((arg for arg in arguments if not _ENV_ASSIGN.match(arg)
+                           and arg not in {"env", "/usr/bin/env", "exec", "time", "if", "then", "do", "!"}), "")
+        if not re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", _PATH_SPLIT.split(executable)[-1]):
+            continue
+        for argument in arguments:
+            if argument in {"-X", "-W", "--check-hash-based-pycs"}:
+                next(arguments, None)
+                continue
+            if argument == "-m" and next(arguments, None) in {"unittest", "pytest"}:
+                for path in arguments:
+                    if SCRIPT.fullmatch(path):
+                        yield [path.removeprefix("./")]
+                    elif path not in {"-q", "-v", "-vv", "--quiet", "--verbose", "--"}:
+                        break
+                break
+            if re.fullmatch(r"-[bBdEiIOPqRsSuvx]+|-[WX].+|--", argument):
+                continue
+            if SCRIPT.fullmatch(argument):
+                yield [argument.removeprefix("./"), *(arg for arg in arguments if not SCRIPT.fullmatch(arg))]
+            break
 
 
 def disabled_properties(command, arguments):
@@ -708,14 +759,10 @@ def run_scripts(root, files, invocations=None):
                                                 .rpartition("}")[2].lstrip("/") for argument in arguments])
         elif name.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
             for line in workflow_run_lines(source_path(root_path, name).read_text(encoding="utf-8", errors="replace")):
-                if line.lstrip().startswith("#"):
-                    continue
-                line = _HASH_COMMENT.split(line, 1)[0]
-                if "python" in line:
-                    run.update(token[2:] if token.startswith("./") else token for token in SCRIPT.findall(line))
+                for invocation in workflow_script_invocations(line):
+                    run.add(invocation[0])
                     if invocations is not None:
-                        tokens = [token.strip("'\"") for token in line.split()]
-                        invocations.append([token[2:] if token.startswith("./") else token for token in tokens])
+                        invocations.append(invocation)
     return {name for name in run if SCRIPT.fullmatch(name)}
 
 
