@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <thread>
 #include <vector>
@@ -127,12 +128,14 @@ int main(int argc, char** argv) {
 #else
     ClearVariable("APS5_NO_COMMITTER_CORE");
     ClearVariable("APS5_NO_FINISHER_CORE");
+    ClearVariable("APS5_NO_GRAPHICS_QUEUE_CORE");
     ClearVariable("APS5_WORKER_AFFINITY_MASK");
     SetVariable("APS5_NO_WORKER_AFFINITY", "1");
-    if (argc > 1) SetVariable("APS5_COMMITTER_CPU", argv[1]);
+    const bool graphicsFirst = argc > 1 && std::strcmp(argv[1], "--graphics-first") == 0;
+    const char* requested = argc > 1 && !graphicsFirst ? argv[1] : nullptr;
+    if (requested != nullptr) SetVariable("APS5_COMMITTER_CPU", requested);
     else ClearVariable("APS5_COMMITTER_CPU");
     const auto sets = Sets();
-    const char* requested = argc > 1 ? argv[1] : nullptr;
     const auto expected = CpuTopology::ChooseReservedCore(sets, {}, requested != nullptr ? std::optional<unsigned>(static_cast<unsigned>(std::strtoul(requested, nullptr, 10))) : std::nullopt);
     if (!expected.has_value()) {
         std::puts("this host reserves no committer core");
@@ -143,24 +146,69 @@ int main(int argc, char** argv) {
     std::vector<int> committerAfterFinisher;
     std::promise<void> reserved;
     std::promise<void> finisherReserved;
-    std::thread thread([&] {
-        AgcDriver::DriverDetail::ReserveCommitterCore();
-        committer = ReservedThreadSelection();
-        reserved.set_value();
-        finisherReserved.get_future().wait();
-        committerAfterFinisher = ReservedThreadSelection();
-    });
-    reserved.get_future().wait();
-    const auto after = Allowed();
+    std::thread thread;
+    const auto reserveCommitter = [&] {
+        thread = std::thread([&] {
+            AgcDriver::DriverDetail::ReserveCommitterCore();
+            committer = ReservedThreadSelection();
+            reserved.set_value();
+            finisherReserved.get_future().wait();
+            committerAfterFinisher = ReservedThreadSelection();
+        });
+        reserved.get_future().wait();
+    };
     std::vector<int> finisher;
-    std::thread finisherThread([&] {
-        AgcDriver::DriverDetail::ReserveFinisherCore();
-        finisher = ReservedThreadSelection();
-    });
-    finisherThread.join();
-    const auto afterFinisher = Allowed();
+    std::promise<void> finisherDone;
+    std::promise<void> finisherRelease;
+    std::thread finisherThread;
+    const auto reserveFinisher = [&] {
+        finisherThread = std::thread([&] {
+            AgcDriver::DriverDetail::ReserveFinisherCore();
+            finisher = ReservedThreadSelection();
+            finisherDone.set_value();
+            finisherRelease.get_future().wait();
+        });
+        finisherDone.get_future().wait();
+    };
+    std::vector<int> graphics;
+    std::vector<int> graphicsFinal;
+    std::promise<void> graphicsReserved;
+    std::promise<void> graphicsRelease;
+    std::thread graphicsThread;
+    const auto reserveGraphics = [&] {
+        graphicsThread = std::thread([&] {
+            AgcDriver::DriverDetail::ReserveGraphicsQueueCore();
+            graphics = ReservedThreadSelection();
+            graphicsReserved.set_value();
+            graphicsRelease.get_future().wait();
+            graphicsFinal = ReservedThreadSelection();
+        });
+        graphicsReserved.get_future().wait();
+    };
+    std::vector<int> after;
+    std::vector<int> afterFinisher;
+    std::vector<int> afterGraphics;
+    if (graphicsFirst) {
+        reserveGraphics();
+        afterGraphics = Allowed();
+        reserveCommitter();
+        after = Allowed();
+        reserveFinisher();
+        afterFinisher = Allowed();
+    } else {
+        reserveCommitter();
+        after = Allowed();
+        reserveFinisher();
+        afterFinisher = Allowed();
+        reserveGraphics();
+        afterGraphics = Allowed();
+    }
     finisherReserved.set_value();
     thread.join();
+    graphicsRelease.set_value();
+    graphicsThread.join();
+    finisherRelease.set_value();
+    finisherThread.join();
 #ifdef _WIN32
     static_cast<void>(before);
     if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
@@ -171,8 +219,8 @@ int main(int argc, char** argv) {
     const int chosen = committer.front();
     const auto committerCore = std::ranges::find(sets, static_cast<std::uint32_t>(chosen), &CpuTopology::CpuSet::id);
     Require(committerCore != sets.end(), "the committer selects an unknown CPU set");
-    if (requested != nullptr)
-        Require(chosen == static_cast<int>(expected->chosen.id), "an explicit APS5_COMMITTER_CPU did not select the requested CPU set");
+    if (requested != nullptr) Require(chosen == static_cast<int>(expected->chosen.id), "an explicit APS5_COMMITTER_CPU did not select the requested CPU set");
+    else Require(committerCore->group == expected->chosen.group && committerCore->efficiencyClass == expected->chosen.efficiencyClass, "the committer did not reserve a core of the expected efficiency class");
     Require(committerAfterFinisher == committer, "the finisher reservation changed the committer's CPU set selection");
 #else
     const int chosen = static_cast<int>(expected->chosen.id);
@@ -189,15 +237,48 @@ int main(int argc, char** argv) {
         return std::ranges::any_of(sets, [&](const auto& set) { return set.group == reservedSet.group && set.core == reservedSet.core && Contains(ids, static_cast<int>(set.id)); });
     };
     Require(!onCoreOf(after, *committerCore), "another thread of the process kept a processor of the committer's core");
-    const auto second = CpuTopology::ChooseReservedCore(Sets(), {*committerCore}, std::nullopt);
+    const auto unparked = [&] {
+        auto copy = sets;
+        for (auto& set : copy) set.parked = false;
+        return copy;
+    }();
+    const auto anyParked = [](const std::vector<CpuTopology::CpuSet>& list) {
+        return std::ranges::any_of(list, [](const auto& set) { return set.parked; });
+    };
+    const auto second = CpuTopology::ChooseReservedCore(unparked, {*committerCore}, std::nullopt);
+    if (finisher.empty() && (anyParked(sets) || anyParked(Sets()))) return 77;
     if (second.has_value() || !finisher.empty()) {
         const auto own = std::ranges::find_if(finisher, [&](int id) { return !Contains(afterFinisher, id); });
         Require(own != finisher.end(), "the finisher does not select a CPU set of its own");
         const int finisherChosen = *own;
         const auto finisherCore = std::ranges::find(sets, static_cast<std::uint32_t>(finisherChosen), &CpuTopology::CpuSet::id);
         Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
+        Require(second.has_value() && finisherCore->group == second->chosen.group && finisherCore->efficiencyClass == second->chosen.efficiencyClass, "the finisher did not reserve a core of the expected efficiency class");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
+        const auto third = CpuTopology::ChooseReservedCore(unparked, {*committerCore, *finisherCore}, std::nullopt);
+        if (graphics.empty() && (anyParked(sets) || anyParked(Sets()))) return 77;
+        if (third.has_value() || !graphics.empty()) {
+            const auto graphicsOwn = std::ranges::find_if(graphics, [&](int id) { return !Contains(afterGraphics, id); });
+            Require(graphicsOwn != graphics.end(), "the graphics queue worker does not select a CPU set of its own");
+            const int graphicsChosen = *graphicsOwn;
+            const auto graphicsCore = std::ranges::find(sets, static_cast<std::uint32_t>(graphicsChosen), &CpuTopology::CpuSet::id);
+            Require(graphicsCore != sets.end(), "the graphics queue worker selects an unknown CPU set");
+            Require(third.has_value() && graphicsCore->group == third->chosen.group && graphicsCore->efficiencyClass == third->chosen.efficiencyClass, "the graphics queue worker did not reserve a core of the expected efficiency class");
+            Require(Contains(graphicsFinal, graphicsChosen), "the graphics queue worker lost its reserved CPU set after later reservations");
+            Require(!onCoreOf(graphicsFinal, *committerCore), "the graphics queue worker kept the committer's physical core");
+            Require(!onCoreOf(graphicsFinal, *finisherCore), "the graphics queue worker kept the finisher's physical core");
+            for (const auto& set : sets) {
+                const bool reserved = (set.group == committerCore->group && set.core == committerCore->core) || (set.group == finisherCore->group && set.core == finisherCore->core);
+                if (reserved) Require(!Contains(graphicsFinal, static_cast<int>(set.id)), "the graphics queue worker may not use a reserved committer or finisher processor");
+                else Require(Contains(graphicsFinal, static_cast<int>(set.id)), "the graphics queue worker may use its own core and the unreserved processors");
+            }
+            Require(!onCoreOf(afterGraphics, *graphicsCore), "another thread of the process kept a processor of the graphics queue worker's core");
+            if (graphicsFirst) {
+                Require(Contains(afterGraphics, chosen), "the graphics queue worker reservation moved another thread off the committer's future core");
+                Require(Contains(afterGraphics, finisherChosen), "the graphics queue worker reservation moved another thread off the finisher's future core");
+            }
+        }
 #else
     const auto second = CpuTopology::ChooseReservedCore(sets, {expected->chosen}, std::nullopt);
     if (second.has_value()) {
@@ -205,6 +286,18 @@ int main(int argc, char** argv) {
         Require(Contains(finisher, finisherChosen) && !Contains(finisher, chosen), "the finisher is not allowed its own reserved processor alone among the reserved ones");
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
+        const auto third = CpuTopology::ChooseReservedCore(sets, {expected->chosen, second->chosen}, std::nullopt);
+        if (third.has_value()) {
+            const int graphicsChosen = static_cast<int>(third->chosen.id);
+            Require(!Contains(afterGraphics, graphicsChosen), "the graphics queue worker reserved no core: another thread of the process kept its processor");
+            Require(Contains(graphics, graphicsChosen), "the graphics queue worker was not allowed its reserved processor");
+            Require(Contains(graphicsFinal, graphicsChosen) && !Contains(graphicsFinal, chosen) && !Contains(graphicsFinal, finisherChosen), "a later reservation left the graphics queue worker without its own reserved processor alone");
+            if (graphicsFirst) {
+                Require(Contains(afterGraphics, chosen), "the graphics queue worker reservation moved another thread off the committer's future core");
+                Require(Contains(afterGraphics, finisherChosen), "the graphics queue worker reservation moved another thread off the finisher's future core");
+            }
+            std::printf("graphics queue worker reserved %d, allowed %zu\n", graphicsChosen, graphicsFinal.size());
+        }
 #endif
         Require(!Contains(afterFinisher, finisherChosen), "the finisher reserved no core: another thread of the process kept its processor");
         std::printf("committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());
