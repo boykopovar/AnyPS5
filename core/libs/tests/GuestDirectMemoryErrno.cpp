@@ -138,7 +138,7 @@ void CheckQueries() {
 
 void CheckDmemAliasing() {
     *__error_nid_postfix() = Preset;
-    Check("enable aliasing", sceKernelEnableDmemAliasing(), SCE_KERNEL_ERROR_EPERM, Preset);
+    Check("enable aliasing", sceKernelEnableDmemAliasing(), 0, Preset);
     const auto end = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
     std::int64_t physical = -1;
     Check("allocate aliased memory", sceKernelAllocateDirectMemory(0, end, Page, 0, 0, &physical), 0, Preset);
