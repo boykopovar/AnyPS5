@@ -3110,7 +3110,19 @@ private:
     static LONG CALLBACK fault(EXCEPTION_POINTERS* info) {
         const auto* record = info->ExceptionRecord;
         if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-        return Get().HandleFault(static_cast<std::uintptr_t>(record->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+        const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
+        const bool handled = (record->ExceptionInformation[0] == 1 && Get().handleWatchedWrite(address)) || Get().HandleFault(address);
+        return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    bool handleWatchedWrite(std::uintptr_t address) {
+        if (!_trapping.load(std::memory_order_acquire)) return false;
+        const KeepErrors keep;
+        {
+            const std::lock_guard lock(_lock);
+            if (closed(pageStart(address))) return false;
+        }
+        return GuestArena::GuestArenaHandleWrite_nid_postfix(address);
     }
 
     void resolveLoop() {
