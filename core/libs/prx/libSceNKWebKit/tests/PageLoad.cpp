@@ -958,14 +958,8 @@ std::string StoppedWhileShown(TLoad&& load) {
 void TestDocumentsThatStop() {
     constexpr std::pair<const char*, const char*> documents[] = {
         {"<title>a</title><script>document.title='b'</script>", "the element script"},
-        {"<p>a<IMG src=x>", "the element img"},
-        {"<img srcset='x 1x'>", "the element img"},
-        {"<picture><source srcset=x><img></picture>", "the element img"},
-        {"<picture><source srcset=x><p><picture><source srcset=y></picture></p><img></picture>", "the element img"},
         {"<svg><script>x()</script></svg>", "the element script"},
         {"<script src='' onerror='x()'></script>", "the attribute onerror"},
-        {"<svg><image href=x /></svg>", "the element image"},
-        {"<svg><image href='#a'/></svg>", "the element image"},
         {"<svg><use xlink:href='x#a' /></svg>", "the element use"},
         {"<svg><feImage href=x /></svg>", "the element feImage"},
         {"<svg><feImage href='#'/></svg>", "the element feImage"},
@@ -1007,10 +1001,6 @@ void TestDocumentsThatStop() {
         {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text url("},
         {"<svg><path mask='image-set(\"x\" 1x)'/></svg>", "the style text image-set("},
         {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text url("},
-        {"<link rel=stylesheet href=x>", "the element link"},
-        {"<link rel='alternate\nStyleSheet' type='text/css; a=b' href=x>", "the element link"},
-        {"<link rel=preload href=x as=image>", "the element link"},
-        {"<link rel=preload imagesrcset='x 1x' as=image>", "the element link"},
         {"<link rel=prefetch href=x>", "the element link"},
         {"<iframe></iframe>", "the element iframe"},
         {"<frameset><frame></frameset>", "the element frame"},
@@ -1025,42 +1015,12 @@ void TestDocumentsThatStop() {
         {"<audio><source src=x></audio>", "the element audio"},
         {"<video><track kind=metadata default src=x></video>", "the element track"},
         {"<audio><track><track kind='' default src='#a'></audio>", "the element track"},
-        {"<input type=IMAGE src=x>", "the element input"},
         {"<html manifest=x>", "the attribute manifest"},
         {"<body onload='x()'>", "the attribute onload"},
         {"<p onanything=x>", "the attribute onanything"},
-        {"<body background=x>", "the attribute background"},
-        {"<table background=x></table>", "the attribute background"},
-        {"<table><colgroup background=x></table>", "the attribute background"},
-        {"<table><col background=x></table>", "the attribute background"},
-        {"<table><thead background=x></table>", "the attribute background"},
-        {"<table><tbody background=x></table>", "the attribute background"},
-        {"<table><tfoot background=x></table>", "the attribute background"},
-        {"<table><tr background=x></table>", "the attribute background"},
-        {"<table><tr><td background=x></table>", "the attribute background"},
-        {"<table><tr><th background=x></table>", "the attribute background"},
         {"<meta http-equiv=Refresh content=0>", "the http-equiv refresh"},
-        {"<p style='background: URL(x)'>", "the style text url("},
-        {"<p style='background: url&#40;x)'>", "the style text url("},
-        {"<p style='background: \\75 r\\6c(x)'>", "the style text url("},
-        {"<p style='background: url( \"x\" )'>", "the style text url("},
-        {"<p style='background: url()'>", "the style text url("},
-        {"<p style='background: url(\"\")'>", "the style text url("},
-        {"<p style='background: image-set(x)'>", "the style text image-set("},
-        {"<p style='background: -webkit-Image-Set(x)'>", "the style text image-set("},
-        {"<p style='background: -Apple-image-set(\"x\" 1x)'>", "the style text image-set("},
-        {"<style>@import 'x';</style>", "the style text @import"},
-        {"<style type=''>@import 'x';</style>", "the style text @import"},
-        {"<style type='Text&#15;css'>@import 'x';</style>", "the style text @import"},
-        {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
-        {"<style>a {} @IMPORT 'x';</style>", "the style text @import"},
-        {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
-        {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
         {"<p><meta http-equiv=refresh content='0;url=x'><frameset></frameset>", "the http-equiv refresh"},
-        {"<div><style>@import 'x';</style></div><frameset></frameset>", "the style text @import"},
-        {"<p><link rel=stylesheet href=x><frameset></frameset>", "the element link"},
         {"<b><p><audio src=x></audio></b> <frameset></frameset>", "the element audio"},
-        {"<p><svg><image href=x /></svg><frameset></frameset>", "the element image"},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
@@ -1141,15 +1101,10 @@ void TestNeedsThatDifferByVersion() {
         {"<video src></video>", webKit613, "the element video"},
         {"<audio src=' '></audio>", webKit613, "the element audio"},
         {"<template><video src=''></video></template><svg><audio src=''/></svg>", none, nullptr},
-        {"<p style='background: url(#a)'>", webKit610, "the style text url("},
-        {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
         {"<svg><path><set attributeName=cursor to='url(#a), auto'/></path></svg>", webKit610, "the style text url("},
         {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
         {"<svg><path><animate attributeName=cursor values='/*;url(#a),auto'/></path></svg>", webKit610, "the style text url("},
-        {"<style>a { b: u+furl(/*) } body { background: url(/z) }</style>", webKit610, "the style text url("},
-        {"<style>a { b: U+furl(a\") } body { background: url(/z) }</style>", webKit610, "the style text url("},
-        {"<p style='b: u+furl(/*); background: url(/z)'>", webKit610, "the style text url("},
         {"<form action=x><input type=hidden></form>", none, nullptr},
     };
     for (const auto version : {webKit610, webKit613, webKit616}) {
@@ -6487,7 +6442,7 @@ void TestListClearedByAnotherThread() {
 
 void TestStopsOfAnotherThread() {
     const Scene::Hook calls[] = {
-        [](Scene& scene) { scene.Load("<img src=a>"); },
+        [](Scene& scene) { scene.Load("<embed src=a>"); },
         [](Scene& scene) { LoadBytes(scene, "<p>x", "text/html", "shift_jis"); },
     };
     for (const auto& call : calls) {
@@ -6621,7 +6576,7 @@ struct StateClientOfAnotherThread {
 };
 
 void TestStateClientOfAnotherThread() {
-    for (const auto& [nested, stops] : {std::pair{"<title>x</title>", 0}, std::pair{"<img src=a>", 1}}) {
+    for (const auto& [nested, stops] : {std::pair{"<title>x</title>", 0}, std::pair{"<embed src=a>", 1}}) {
         Scene scene("state client of another thread");
         StateClientOfAnotherThread client(scene, nested);
         Require(client.StopsDuring([&] { scene.Load("<title>x</title>", nullptr); }) == stops);

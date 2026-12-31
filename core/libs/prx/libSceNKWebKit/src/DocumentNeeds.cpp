@@ -6,6 +6,7 @@
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/UnitText.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 #include "prx/libc/include/General.hpp"
@@ -13,7 +14,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
-#include <unordered_set>
 #include <vector>
 
 namespace NKWebKit {
@@ -32,28 +32,12 @@ constexpr std::u16string_view kSvgAttributesWithAddress[] = {u"clip-path", u"cur
 constexpr ElementName kShadowHosts[] = {ElementName::HTML_article, ElementName::HTML_aside, ElementName::HTML_blockquote, ElementName::HTML_body, ElementName::HTML_div, ElementName::HTML_footer,
     ElementName::HTML_h1, ElementName::HTML_h2, ElementName::HTML_h3, ElementName::HTML_h4, ElementName::HTML_h5, ElementName::HTML_h6, ElementName::HTML_header, ElementName::HTML_main,
     ElementName::HTML_nav, ElementName::HTML_p, ElementName::HTML_section, ElementName::HTML_span};
+constexpr std::u16string_view kOtherPreloads[] = {u"fetch", u"font", u"script", u"track"};
 constexpr std::u16string_view kAnimationValues[] = {u"by", u"from", u"to", u"values"};
 constexpr std::int32_t kWhiteSpaceNeutral = 9;
 
-bool IsSpace(char16_t character) {
-    return character == u' ' || (character >= u'\t' && character <= u'\r' && character != u'\v');
-}
-
 bool IsSpaceOrNewline(char16_t character) {
-    return character > 0xff ? u_charDirection_nid_postfix(character) == kWhiteSpaceNeutral : IsSpace(character) || character == u'\v';
-}
-
-std::u16string_view Trimmed(std::u16string_view text, bool (*isRemoved)(char16_t) = IsSpace) {
-    while (!text.empty() && isRemoved(text.front())) text.remove_prefix(1);
-    while (!text.empty() && isRemoved(text.back())) text.remove_suffix(1);
-    return text;
-}
-
-std::u16string Lowered(std::u16string_view text) {
-    std::u16string lowered(text);
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-        [](char16_t character) { return character >= u'A' && character <= u'Z' ? static_cast<char16_t>(character + (u'a' - u'A')) : character; });
-    return lowered;
+    return character > 0xff ? u_charDirection_nid_postfix(character) == kWhiteSpaceNeutral : IsSpaceUnit(character) || character == u'\v';
 }
 
 bool IsNamed(const Css::Token& token, std::string_view name) { return Css::EqualsIgnoringAsciiCase(token.Value(), name); }
@@ -169,8 +153,7 @@ private:
             const auto name = Dom::UnitsOf(attribute.name->m_localName);
             const auto value = Dom::UnitsOf(attribute.value);
             if (isScriptingEnabled && name.starts_with(u"on")) stop(u"the attribute " + name);
-            if (name == u"style") CheckStyle(value, caller + ": a document");
-            else if (isSvg && TakesStyleAddress(name)) checkSvgStyle(name, value);
+            if (isSvg && TakesStyleAddress(name)) checkSvgStyle(name, value);
             else if (isSvg && name == u"attributeName" && namesAddress(element, value) && setsAddressToLoad(element)) stopAt(element);
         }
     }
@@ -185,12 +168,6 @@ private:
         case ElementName::HTML_iframe:
         case ElementName::HTML_frame:
             stopAt(element);
-        case ElementName::HTML_img:
-            if (has(element, NodeName::srcAttr) || has(element, NodeName::srcsetAttr) || picturesWithSource.contains(element.parentNode)) stopAt(element);
-            return;
-        case ElementName::HTML_source:
-            if (isInPicture(element) && has(element, NodeName::srcsetAttr)) picturesWithSource.insert(element.parentNode);
-            return;
         case ElementName::HTML_audio:
         case ElementName::HTML_video:
             if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source) || showsFailedLoad(element)) stopAt(element);
@@ -210,33 +187,17 @@ private:
         case ElementName::HTML_meta:
             checkMeta(element);
             return;
-        case ElementName::HTML_style:
-        case ElementName::SVG_style:
-            checkStyleElement(element);
-            return;
         case ElementName::HTML_html:
             if (has(element, NodeName::manifestAttr)) stop(u"the attribute manifest");
             return;
         case ElementName::HTML_template_:
             if (makesShadowRoot(element)) stop(u"the attribute shadowrootmode");
             return;
-        case ElementName::HTML_body:
-        case ElementName::HTML_table:
-        case ElementName::HTML_colgroup:
-        case ElementName::HTML_col:
-        case ElementName::HTML_thead:
-        case ElementName::HTML_tbody:
-        case ElementName::HTML_tfoot:
-        case ElementName::HTML_tr:
-        case ElementName::HTML_td:
-        case ElementName::HTML_th:
-            if (has(element, NodeName::backgroundAttr)) stop(u"the attribute background");
-            return;
         case ElementName::HTML_form:
             hasForm = true;
             return;
         case ElementName::HTML_input:
-            checkInput(element);
+            hasControl = hasControl || Lowered(valueOf(element, NodeName::typeAttr)) != u"hidden";
             return;
         case ElementName::HTML_button:
         case ElementName::HTML_select:
@@ -245,9 +206,6 @@ private:
             return;
         case ElementName::SVG_use:
             if (NamesAnotherDocument(Dom::UnitsOf(addressOf(element)))) stopAt(element);
-            return;
-        case ElementName::SVG_image:
-            if (!Trimmed(Dom::UnitsOf(addressOf(element))).empty()) stopAt(element);
             return;
         case ElementName::SVG_feImage:
             if (addressOf(element) && !HasFragment(Dom::UnitsOf(addressOf(element)))) stopAt(element);
@@ -264,10 +222,6 @@ private:
         for (const Node* child = element.firstChild; child; child = child->next)
             if (Dom::HasElementName(*child, name)) return true;
         return false;
-    }
-
-    static bool isInPicture(const Element& element) {
-        return element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_picture);
     }
 
     static bool showsFailedLoad(const Element& media) {
@@ -329,25 +283,18 @@ private:
         return std::ranges::any_of(ListedValues(values), [](std::u16string_view address) { return !Trimmed(address).empty() && !NamesOwnElement(address); });
     }
 
-    static bool isPreloadOfScript(const Element& link) {
-        const auto destination = valueOf(link, NodeName::asAttr);
+    static bool isPreloadOfScript(const std::u16string& destination) {
         return destination != u"font" && destination != u"image" && destination != u"style" && destination != u"track" && Lowered(destination) != u"fetch";
     }
 
     void checkLink(const Element& element) const {
         const auto relation = Lowered(valueOf(element, NodeName::relAttr));
         const bool hasAddress = has(element, NodeName::hrefAttr);
-        const bool isPreload = relation == u"preload" && (hasAddress || has(element, NodeName::imagesrcsetAttr));
+        const auto destination = valueOf(element, NodeName::asAttr);
+        const bool isPreload = relation == u"preload" && hasAddress && std::ranges::find(kOtherPreloads, Lowered(destination)) != std::end(kOtherPreloads);
         const bool isPrefetch = relation == u"prefetch" && hasAddress;
-        const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616 && isPreloadOfScript(element);
-        if (isPreload || isPrefetch || isModulePreload || (hasAddress && isStyleSheet(element, relation) && !Dom::IsStyleRefused(element, Dom::StyleSource::Element))) stopAt(element);
-    }
-
-    static bool isStyleSheet(const Element& link, std::u16string relation) {
-        std::replace(relation.begin(), relation.end(), u'\n', u' ');
-        if ((u' ' + relation + u' ').find(u" stylesheet ") == kNotFound || Dom::AttributeValue(link, NodeName::disabledAttr)) return false;
-        const auto type = Lowered(valueOf(link, NodeName::typeAttr));
-        return !Dom::AttributeValue(link, NodeName::typeAttr) || Trimmed(std::u16string_view(type).substr(0, type.find(u';'))) == u"text/css";
+        const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616 && isPreloadOfScript(destination);
+        if (isPreload || isPrefetch || isModulePreload) stopAt(element);
     }
 
     void checkMeta(const Element& element) const {
@@ -355,22 +302,8 @@ private:
             stop(u"the http-equiv refresh");
     }
 
-    void checkStyleElement(const Element& element) const {
-        if (!Dom::HasFlag(element, WebCoreAbi::NodeFlagIsParsingChildrenFinished) || Dom::IsStyleRefused(element, Dom::StyleSource::Element)) return;
-        const auto* type = Dom::AttributeValue(element, NodeName::typeAttr);
-        const auto equals = Dom::NamespaceOf(element) == Namespace::HTML ? WtfAbi::EqualsLettersIgnoringAsciiCase : WtfAbi::EqualsLiteral;
-        if (!type || !type->length || equals(type, "text/css")) CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");
-    }
-
-    void checkInput(const Element& element) {
-        const auto type = Lowered(valueOf(element, NodeName::typeAttr));
-        if (type == u"image" && has(element, NodeName::srcAttr)) stopAt(element);
-        if (type != u"hidden") hasControl = true;
-    }
-
     const DocumentSettings& settings;
     const std::string& caller;
-    std::unordered_set<const Node*> picturesWithSource;
     bool hasForm = false;
     bool hasControl = false;
 };

@@ -67,6 +67,7 @@
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
+#include "prx/libSceNKWebKit/src/PageFiles.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
@@ -156,9 +157,9 @@ public:
     void Expect(Item item, std::int64_t length);
     std::optional<double> Receive(Item item, std::size_t length);
     void Complete(Item item);
-    void AddRequest() { ++requests; }
-    void RemoveRequest() { --requests; }
+    void SetRequests(std::size_t count) { requests = static_cast<std::int64_t>(count); }
     void EndFirstLayout() { isFirstLayoutDone = true; }
+    void ContinueFrom(const LoadProgress& previous, bool isFirstLayoutAhead);
 
 private:
     struct Part {
@@ -210,6 +211,7 @@ struct DocumentLoad {
     bool isErrorPage = false;
     HttpResponse response;
     LoadProgress progress;
+    std::unique_ptr<PageFiles> files;
     std::unique_ptr<NetworkTransfer> transfer;
     int redirects = 0;
     bool isRedirecting = false;
@@ -269,6 +271,8 @@ public:
     bool HasReadableWebPage() const;
     const DocumentLoad* ShownDocument() const { return link->document.get(); }
     bool HasUserStyle() const;
+    void AskForLoadedDomains(std::function<void(const std::vector<std::string>&)> answer, const char* function);
+    void ClearLoadedDomains();
     void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
@@ -291,6 +295,7 @@ public:
 
 private:
     using Load = std::shared_ptr<DocumentLoad>;
+    using File = PageFiles::File;
     using Message = std::function<void(PageLoader&)>;
 
     struct Link {
@@ -442,6 +447,26 @@ private:
     void webPageFinishDocument(const Load& load);
     void webPageShowFirstLayout(const Load& load);
     void webPageFinishLoad(const Load& load);
+    void webPageCheckFiles(const Load& load);
+    void webPageReadLinkHeader(DocumentLoad& load, Dom::Document& document);
+    void webPageFindFiles(const Load& load);
+    void webPageRequestFile(const Load& load, DocumentFile request, SheetUse use);
+    void webPageUseFile(const Load& load, const File& file, SheetUse use);
+    bool webPageMayRequestFile(const Load& load, const DocumentFile& request, const WtfAbi::URL& url, bool isRedirected);
+    void webPageClearDomains();
+    void webPageAddDomain(const Load& load, const WtfAbi::URL& url);
+    void webPageStartFile(const Load& load, const File& file);
+    void webPageReceiveFileResponse(const Load& load, const File& file, HttpResponse response);
+    void webPageRedirectFile(const Load& load, const File& file, const HttpResponse& response);
+    void webPageReceiveFileData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);
+    void webPageReceiveMultipartData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);
+    void webPageEndFile(const Load& load, const File& file, bool hasFailed);
+    void webPageReadSheet(const Load& load, const PageFile& file, SheetUse use);
+    void webPageReadSheetText(const Load& load, const std::u16string& text, const WtfAbi::URL& base, const std::u16string& charset, const SheetUse& use);
+    void webPageStopBrokenDocument();
+    void webPageCancelFiles(const Load& load);
+    void webPageLeaveOpenLoad(const Load& load, DocumentLoad& next);
+    void webPageTellNetworkRequests();
     void webPageTellWhatParsingFinds(const Load& load, const DocumentFindings& found);
     void webPageChangeTitle(const Load& load, const DocumentTitle& title);
     void webPageSetPageScaleFactor(double scale);
@@ -451,7 +476,10 @@ private:
     void networkStartTransfer(const Load& load);
     void networkReceiveResponse(const Load& load, HttpResponse response);
     void networkFinishTransfer(const Load& load, std::optional<LoadError> error);
+    void networkStartFile(const Load& load, const File& file);
+    void networkReceiveFileResponse(const Load& load, const File& file, HttpResponse response);
     void networkRequireNoChallenge(const std::string& subject) const;
+    static std::chrono::seconds networkTimeout();
     std::function<std::string(const std::string& address)> userAgentOfPage() const;
 
     Page& page;

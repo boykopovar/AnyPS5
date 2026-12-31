@@ -589,6 +589,7 @@ WebCoreAbi::Settings& LaunchSettings::Started() {
 }
 
 void PageLoader::Link::Show(Load load) {
+    if (document && document->files) document->files->Close();
     if (document) LeavePage(*document);
     document = std::move(load);
 }
@@ -1882,7 +1883,7 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     if (!load) return;
     Drop(provisionalLoad);
     load->transfer = nullptr;
-    if (load->usesNetwork && !isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    if (load->usesNetwork && !isNetworkFailure) webPageTellNetworkRequests();
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
     if (reason.ShowsPage()) webPageLoadErrorPage(*load, reason);
     else post(&PageLoader::didFinishProgress);
@@ -1907,12 +1908,16 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     if (policyLoad != load) return;
     if (!use) return webPageIgnorePolicyLoad([](PageLoader&) {});
     if (load->targetItem && !load->IsAlternate()) NotImplemented_nid_no_patch("NKWebKit page load: the address of a back-forward list item");
-    webPageCancelArrivingLoad();
+    const bool isReplacingOpenLoad = !arrivingLoad && link->document && link->document->files && !link->document->files->isFinished;
+    if (isReplacingOpenLoad) webPageStopBrokenDocument();
+    if (isReplacingOpenLoad) webPageLeaveOpenLoad(link->document, *load);
+    else webPageCancelArrivingLoad();
     policyLoad = nullptr;
     provisionalLoad = load;
     webPageReloads = static_cast<bool>(load->targetItem);
-    if (!load->isErrorPage) post(&PageLoader::didStartProgress);
+    if (!load->isErrorPage && !isReplacingOpenLoad) post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
+    if (isReplacingOpenLoad && link->document->files->isDocumentRead && !link->document->files->hasShownLayout) webPageShowFirstLayout(link->document);
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(true); });
     if (!load->readsAddress) return postToWebPage([load](PageLoader& loader) { loader.webPageShowDocument(load); });
     if (!ParseURL(load->requestURL).isValid) return webPageEndProvisionalLoad(CannotShowURLError());
@@ -1972,6 +1977,8 @@ std::pair<DocumentFindings, DocumentFindings> PageLoader::webPageCommitDocument(
     }
     load->settings = documentSettings();
     auto content = std::make_unique<DocumentReader>(load->source, load->settings, load->pageSettings ? &load->pageSettings->Started() : nullptr, kPageLoad);
+    load->files = std::make_unique<PageFiles>(kPageLoad, page.customDeviceScaleFactor.value_or(1.0f));
+    webPageReadLinkHeader(*load, content->Document());
     auto found = content->Read(load->source.bytes, false);
     auto foundAtEnd = isComplete ? content->Read(load->source.bytes, true) : DocumentFindings();
     load->content = std::move(content);
@@ -1979,6 +1986,7 @@ std::pair<DocumentFindings, DocumentFindings> PageLoader::webPageCommitDocument(
     if (currentItem && showsOwnPage) currentItem->processWithCachedPage = process;
     if (!showsOwnPage || load->reloadsCurrentItem || load->targetItem) webPageSavePolicyOfItem();
     provisionalLoad = nullptr;
+    webPageClearDomains();
     link->Show(load);
     if (load->targetItem) {
         currentItem = load->targetItem;
@@ -1998,7 +2006,7 @@ std::pair<DocumentFindings, DocumentFindings> PageLoader::webPageCommitDocument(
         post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
         if (load->readsAddress && load->url != load->requestURL) post([load](PageLoader& loader) { loader.didPerformServerRedirect(load); });
     }
-    if (load->usesNetwork && !load->readsAddress && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    if (load->usesNetwork && !load->readsAddress && load->source.bytes.empty()) webPageTellNetworkRequests();
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     if (!load->reloadsCurrentItem && !load->targetItem) webPageSetPageScaleFactor(1.0);
     return {std::move(found), std::move(foundAtEnd)};
@@ -2020,15 +2028,16 @@ void PageLoader::webPageShowDocument(const Load& load) {
     if (provisionalLoad != load) return;
     const auto [found, foundAtEnd] = webPageCommitDocument(load, true);
     webPageTellWhatParsingFinds(load, found);
-    if (load->usesNetwork && !load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    if (load->usesNetwork && !load->source.bytes.empty()) webPageTellNetworkRequests();
     webPageTellWhatParsingFinds(load, foundAtEnd);
     webPageFinishDocument(load);
 }
 
 void PageLoader::webPageFinishDocument(const Load& load) {
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
-    webPageShowFirstLayout(load);
-    webPageFinishLoad(load);
+    webPageFindFiles(load);
+    load->files->isDocumentRead = true;
+    webPageCheckFiles(load);
 }
 
 void PageLoader::webPageShowFirstLayout(const Load& load) {
@@ -2046,6 +2055,7 @@ void PageLoader::webPageTellWhatParsingFinds(const Load& load, const DocumentFin
     if (found.insecureContent == Dom::InsecureContent::ShownBeforeTitle) post(&PageLoader::didDisplayInsecureContent);
     for (const auto& title : found.titles) webPageChangeTitle(load, title);
     if (found.insecureContent == Dom::InsecureContent::ShownAfterTitle) post(&PageLoader::didDisplayInsecureContent);
+    webPageFindFiles(load);
 }
 
 void PageLoader::webPageChangeTitle(const Load& load, const DocumentTitle& title) {

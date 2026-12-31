@@ -187,12 +187,10 @@ void TestStops() {
         }
         return "";
     };
-    Require(stop("<img src").empty());
-    Require(stop("<img src=x>") == "Document reader tests: a document with the element img not implemented");
-    Require(stop("<style>@import 'x';").empty());
-    Require(stop("<style>@import 'x';</style>") == "Document reader tests: a document with the style text @import not implemented");
+    Require(stop("<embed src").empty());
+    Require(stop("<embed src=x>") == "Document reader tests: a document with the element embed not implemented");
     Require(stop("x", "shift_jis") == "Document reader tests: the encoding \"shift_jis\" not implemented");
-    Require(stop("<p><img src=x></p><frameset></frameset>") == "Document reader tests: a document with the element img not implemented");
+    Require(stop("<p><embed src=x></p><frameset></frameset>") == "Document reader tests: a document with the element embed not implemented");
 }
 
 }  // namespace

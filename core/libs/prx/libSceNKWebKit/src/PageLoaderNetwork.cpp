@@ -201,11 +201,6 @@ bool HasSignIn(const WtfAbi::URL& url) {
     return !TextOf(_ZNK3WTF3URL4userEv(&url)).empty() || !TextOf(_ZNK3WTF3URL8passwordEv(&url)).empty();
 }
 
-std::chrono::seconds Timeout() {
-    const double seconds = _ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv();
-    return std::chrono::seconds(static_cast<std::int64_t>(std::ceil(seconds > 0 ? std::min(seconds, kLongestTimeout) : kDefaultTimeout)));
-}
-
 std::string TargetOf(DocumentLoad& load, const std::string& location) {
     const auto target = ParseURL(EncodeUtf8(Latin1Text(location)), ParseURL(load.requestURL).url);
     load.hasSignIn = load.hasSignIn || HasSignIn(target.url);
@@ -220,6 +215,13 @@ void LoadProgress::Expect(Item item, std::int64_t length) {
     const auto expected = length < 0 ? kDefaultExpectedLength : length;
     parts[item] = {expected, 0};
     total += expected;
+}
+
+void LoadProgress::ContinueFrom(const LoadProgress& previous, bool isFirstLayoutAhead) {
+    *this = previous;
+    parts.clear();
+    requests = 0;
+    isFirstLayoutDone = isFirstLayoutAhead;
 }
 
 void LoadProgress::Complete(Item item) {
@@ -244,6 +246,11 @@ std::optional<double> LoadProgress::Receive(Item item, std::size_t length) {
     if (lastNotice && now - *lastNotice < kProgressNoticeInterval) return std::nullopt;
     lastNotice = now;
     return value;
+}
+
+std::chrono::seconds PageLoader::networkTimeout() {
+    const double seconds = _ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv();
+    return std::chrono::seconds(static_cast<std::int64_t>(std::ceil(seconds > 0 ? std::min(seconds, kLongestTimeout) : kDefaultTimeout)));
 }
 
 void PageLoader::networkStartTransfer(const Load& load) {
@@ -274,7 +281,7 @@ void PageLoader::networkStartTransfer(const Load& load) {
         forward([&error](PageLoader& loader, const Load& current) { loader.networkFinishTransfer(current, std::move(error)); });
     };
     load->hasSignIn = load->hasSignIn || HasSignIn(address.url);
-    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), Timeout()}, std::move(client));
+    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), networkTimeout()}, std::move(client));
 }
 
 void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response) {
@@ -392,27 +399,34 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
         load->content->Break();
         load->hasLostData = true;
         load->isStillParsing = true;
-        post(&PageLoader::didFinishProgress);
-        post([load, reason = *error](PageLoader& loader) { loader.didFailLoad(load, reason); });
+        webPageFindFiles(load);
+        load->files->documentError = *error;
+        webPageCheckFiles(load);
     } else {
         webPageTellWhatParsingFinds(load, load->content->Read(load->source.bytes, true));
         webPageFinishDocument(load);
     }
-    post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    webPageTellNetworkRequests();
 }
 
-void PageLoader::webPageCancelArrivingLoad() {
+void PageLoader::webPageStopBrokenDocument() {
     if (const auto shown = link->document; shown && std::exchange(shown->isStillParsing, false)) {
         shown->content->Stop();
         post([shown](PageLoader& loader) { loader.didFinishDocumentLoad(shown); });
     }
+}
+
+void PageLoader::webPageCancelArrivingLoad() {
+    webPageStopBrokenDocument();
     const auto load = std::exchange(arrivingLoad, nullptr);
-    if (!load) return;
+    if (!load) return webPageCancelFiles(link->document);
+    load->files->isFinished = true;
+    load->files->Close();
     load->transfer = nullptr;
     load->hasLostData = true;
     load->content->Stop();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
-    post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    webPageTellNetworkRequests();
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, CancelledError()); });
 }

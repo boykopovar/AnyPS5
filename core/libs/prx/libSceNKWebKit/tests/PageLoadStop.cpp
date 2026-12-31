@@ -280,21 +280,18 @@ void TestNeedsInParts() {
         bool usesDetector = false;
     };
     constexpr const char* kNoEncoding = "Content-Type: text/html\r\n";
-    const std::string fragment = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? "a document with the style text url(" : "";
     const std::vector<Case> cases{
-        {"<style>a{fill:url(", "#b)}</style>x", fragment},
-        {"<svg><style>a{fill:url(&#3", "5;b)}</style></svg>x", fragment},
+        {"<style>a{fill:url(", "#b)}</style>x", ""},
+        {"<svg><style>a{fill:url(&#3", "5;b)}</style></svg>x", ""},
         {"<!-- <img src=x>", "-->x", ""},
         {"<p title='<img src=x>", "'>x", ""},
         {"<p>x", "<meta charset=utf-8>", "", kNoEncoding, "shift_jis"},
         {"<p>x", "<meta charset=utf-8>", "", kNoEncoding, "windows-1252", true},
         {"<p>x", "<p>y", "the encoding \"shift_jis\"", kNoEncoding, "shift_jis"},
         {"<p>x", "<p>y", "the encoding detector", kNoEncoding, "windows-1252", true},
-        {"<style>@import ", "'x';</style>", "a document with the style text @import"},
-        {"<style>a{fill:url(", "x)}", "a document with the style text url("},
-        {"<img alt='>' src", "=x>", "a document with the element img"},
+        {"<object da", "ta=x>", "a document with the element object"},
+        {"<embed alt='>' src", "=x>", "a document with the element embed"},
         {"<meta http-equiv=refresh conte", "nt=0>", "a document with the http-equiv refresh"},
-        {"<svg><style>@import 'x';", "", "a document with the style text @import"},
         {"<p>x", "", "the encoding \"shift_jis\"", kNoEncoding, "shift_jis"},
     };
     std::deque<NetworkScene> scenes;
@@ -322,7 +319,7 @@ void TestNeedsInParts() {
     Require(stops == expected);
     for (std::size_t index = 0; index < cases.size(); ++index) Require(isFinished(scenes[index]) == cases[index].stop.empty() && scenes[index].events.find("\ncommit") != std::string::npos);
 
-    server->Serve("import", {PartOf("<style>@import 'x';</style>", true)});
+    server->Serve("object", {PartOf("<object data=x></object>", true)});
     server->Serve("named", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=shift_jis\r\nContent-Length: 100\r\n\r\n<p>x", true}});
     server->Serve("importcut", {PartOf("<style>@import 'x';", false)});
     server->Serve("importopen", {PartOf("<style>@import 'x';", true)});
@@ -334,7 +331,7 @@ void TestNeedsInParts() {
     scene.RunUntil({"\ncommit"});
     WKPageStopLoading(scene.page);
     scene.RunUntil({"\nbroken"});
-    for (const auto& [path, reason] : {std::pair{"import", "a document with the style text @import"}, {"named", "the encoding \"shift_jis\""}}) {
+    for (const auto& [path, reason] : {std::pair{"object", "a document with the element object"}, {"named", "the encoding \"shift_jis\""}}) {
         NetworkScene next;
         next.LoadURL(path);
         RequireText(NetworkScene::NextStop(), "NKWebKit page load: " + std::string(reason) + " not implemented");

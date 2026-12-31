@@ -232,7 +232,7 @@ void TestUserAgent() {
 
 void TestSecurityPolicies() {
     const std::string type = "Content-Type: text/html\r\n", header = "Content-Security-Policy: ", reportOnly = "Content-Security-Policy-Report-Only: ";
-    const std::string script = "NKWebKit page load: a document with the element script not implemented", link = "NKWebKit page load: a document with the element link not implemented";
+    const std::string script = "NKWebKit page load: a document with the element script not implemented";
     const auto loadsIn = [](NetworkScene& scene, std::string_view body, const std::string& headers) {
         server->Serve("policy", {PageOf(body, headers)});
         scene.Take();
@@ -255,7 +255,7 @@ void TestSecurityPolicies() {
         return loadsIn(scene, body, headers);
     };
     constexpr std::string_view scripts = "<title>Shown</title><script>1</script><script src=/a.js></script>";
-    const std::string number = std::to_string(Program() >> 24), sheet = "<title>Shown</title><link rel=stylesheet href=", stars = type + header + "style-src *\r\n";
+    const std::string number = std::to_string(Program() >> 24), opening = "<title>Shown</title><script src=", stars = type + header + "script-src *\r\n";
     RequireText(loads(scripts, type), script);
     RequireText(loads(scripts, type + header + "script-src 'none'\r\n"), "Shown");
     RequireText(loads(scripts, type + header + "script-src *\r\n"), script);
@@ -268,25 +268,25 @@ void TestSecurityPolicies() {
     RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "script-src 'self'\r\n"), "Shown");
     RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "sandbox\r\n"), "Shown");
     RequireText(loads("<title>Shown</title><style>@import 'x'</style><p style='background:url(x)'>", type + header + "style-src 'self'\r\n"), "Shown");
-    RequireText(loads(sheet + "own" + number + ":x>", type), link);
-    RequireText(loads(sheet + "own" + number + ":x>", stars), "Shown");
-    RequireText(loads(sheet + "own" + number + ":x>", stars, "own" + number), link);
-    RequireText(loads(sheet + "cap" + number + ":x>", stars, "Cap" + number), Program() < ProgramSdk::Sdk900 ? link : "Shown");
+    RequireText(loads(opening + "own" + number + ":x></script>", type), script);
+    RequireText(loads(opening + "own" + number + ":x></script>", stars), "Shown");
+    RequireText(loads(opening + "own" + number + ":x></script>", stars, "own" + number), script);
+    RequireText(loads(opening + "cap" + number + ":x></script>", stars, "Cap" + number), Program() < ProgramSdk::Sdk900 ? script : "Shown");
 
-    const std::string ofAnother = sheet + "another" + number + ":x>", late = sheet + "late" + number + ":x>";
+    const std::string ofAnother = opening + "another" + number + ":x></script>", late = opening + "late" + number + ":x></script>";
     NetworkScene registering;
     {
         NetworkScene running;
         RequireText(loadsIn(running, ofAnother, stars), "Shown");
         bypass(registering, "another" + number);
         RequireText(loadsIn(running, ofAnother, stars), "Shown");
-        RequireText(loads(ofAnother, stars), link);
+        RequireText(loads(ofAnother, stars), script);
         WKPageTerminate(running.page);
-        RequireText(loadsIn(running, ofAnother, stars), link);
+        RequireText(loadsIn(running, ofAnother, stars), script);
     }
     RequireText(loadsIn(registering, late, stars), "Shown");
     bypass(registering, "late" + number);
-    RequireText(loadsIn(registering, late, stars), link);
+    RequireText(loadsIn(registering, late, stars), script);
 }
 
 }  // namespace
