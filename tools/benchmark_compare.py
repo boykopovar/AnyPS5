@@ -1,5 +1,6 @@
 import argparse
 import bisect
+from decimal import Decimal
 import errno
 import gzip
 import hashlib
@@ -24,6 +25,7 @@ MAX_FRAMES = 2_000_000
 MAX_TOTAL_FRAMES = 8_000_000
 MAX_INTERVALS = 240
 MAX_RUNS = 64
+TIMESTAMP_ROUNDING_US = 500
 UINT32_MAX = 2**32 - 1
 UINT64_MAX = 2**64 - 1
 IDENTITY_STRINGS = ("cpu", "title_id", "title", "content_version")
@@ -177,7 +179,8 @@ def load_benchmark(path):
 def benchmark_metrics(intervals):
     frames = sorted(frame for interval in intervals for frame in interval["frame_us"])
     count = len(frames)
-    elapsed = math.fsum(interval["end_s"] - interval["start_s"] for interval in intervals)
+    elapsed = float(sum(Decimal(str(interval["end_s"])) - Decimal(str(interval["start_s"]))
+                        for interval in intervals))
     fps = count / elapsed if count and elapsed > 0 else None
     if fps is not None and not math.isfinite(fps):
         raise ValueError("selected wall span yields a non-finite FPS")
@@ -242,12 +245,23 @@ def summarize_benchmark(loaded, intervals=None):
     if len(resolutions) > 1:
         warnings.append("Recorded closing-present resolution changes within the selection; pooled timings cover multiple resolutions.")
     rows = []
+    earliest_us = latest_us = None
     for index, interval in enumerate(selected, start):
         current = benchmark_metrics([interval])
-        raw_seconds = sum(interval["frame_us"]) / 1e6
-        tolerance = (len(interval["frame_us"]) + 2000) / 1e6
-        if current["frames"] and not current["saturated_frames"] and abs(raw_seconds - current["elapsed_s"]) > tolerance:
-            warnings.append(f"Retained interval {index}: raw durations and wall span differ beyond serialization precision.")
+        if not current["frames"] or current["saturated_frames"]:
+            earliest_us = latest_us = None
+        else:
+            if earliest_us is None:
+                start_us = Decimal(str(interval["start_s"])) * 1_000_000
+                earliest_us = start_us - TIMESTAMP_ROUNDING_US
+                latest_us = start_us + TIMESTAMP_ROUNDING_US
+            end_us = Decimal(str(interval["end_s"])) * 1_000_000
+            raw_us = sum(interval["frame_us"])
+            earliest_us = max(end_us - TIMESTAMP_ROUNDING_US, earliest_us + raw_us)
+            latest_us = min(end_us + TIMESTAMP_ROUNDING_US, latest_us + raw_us + current["frames"])
+            if earliest_us > latest_us:
+                warnings.append(f"Through retained interval {index}, raw durations and wall span differ beyond serialization precision.")
+                earliest_us = latest_us = None
         rows.append({
             "index": index,
             "ordinal": data["intervals_dropped"] + index,
@@ -363,6 +377,19 @@ def benchmark_metric_value(summary, key):
     return value
 
 
+def benchmark_capture_digest(data):
+    intervals = []
+    for interval in data["intervals"]:
+        normalized = interval.copy()
+        for field in ("start_s", "end_s", "gpu_busy_ms"):
+            value = interval[field]
+            if isinstance(value, float) and value.is_integer():
+                normalized[field] = int(value)
+        intervals.append(normalized)
+    canonical = json.dumps({**data, "intervals": intervals}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).digest()
+
+
 def compare_benchmark_runs(path, require_matching_context=False):
     loaded_series = load_benchmark_series(path)
     data = loaded_series["data"]
@@ -388,8 +415,7 @@ def compare_benchmark_runs(path, require_matching_context=False):
             if "sha256" in attempt and source["sha256"] != attempt["sha256"].lower():
                 raise ValueError(f"{attempt['id']}: SHA-256 does not match original capture bytes")
             identity = source["_identity"]
-            canonical = json.dumps(loaded["data"], sort_keys=True, separators=(",", ":"))
-            capture_hash = hashlib.sha256(canonical.encode("ascii")).digest()
+            capture_hash = benchmark_capture_digest(loaded["data"])
             if identity in seen_files or capture_hash in seen_captures:
                 raise ValueError(f"{attempt['id']}: duplicate capture evidence cannot count as another run")
             if identity[1]:

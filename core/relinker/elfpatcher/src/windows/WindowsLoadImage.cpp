@@ -1,4 +1,6 @@
+#include <elfpatcher/general/ElfConstants.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
+#include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <limits>
@@ -165,8 +167,41 @@ void WindowsLoadImage::RequireWritable(const std::uint64_t address, const std::u
     }
 }
 
-std::vector<PeSection> WindowsLoadImage::BuildSections() const {
+std::vector<Domain::GuestRelroRange> WindowsLoadImage::CollectRelroRanges(const std::vector<Domain::ProgramHeader>& headers) const {
+    std::vector<Domain::GuestRelroRange> ranges;
+    constexpr auto pageMask = static_cast<std::uint64_t>(SectionAlignment - 1);
+    for (const auto& header : headers) {
+        if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
+        if (!HasWritableLoadCoverage(headers, header)) continue;
+        if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
+            throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
+        if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - pageMask) continue;
+        const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
+        const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
+        if (relroEnd <= relroStart) continue;
+        for (const auto& load : headers) {
+            if (load.Type != PT_LOAD || load.MemorySize == 0 || (load.Flags & PF_W) == 0) continue;
+            if (load.MemorySize > std::numeric_limits<std::uint64_t>::max() - pageMask - load.MappedAddress) continue;
+            const auto loadStart = load.MappedAddress & ~pageMask;
+            const auto loadEnd = (load.MappedAddress + load.MemorySize + pageMask) & ~pageMask;
+            const auto start = std::max(relroStart, loadStart);
+            const auto end = std::min(relroEnd, loadEnd);
+            if (end <= start) continue;
+            const auto mapped = std::max(start, load.MappedAddress);
+            ranges.push_back({CheckedRva(GetRva(mapped) - (mapped - start)), CheckedRva(end - start)});
+        }
+    }
+    return ranges;
+}
+
+std::vector<PeSection> WindowsLoadImage::TakeSections() {
+    struct Slice {
+        Block* Source;
+        std::size_t Offset;
+        std::size_t Length;
+    };
     std::vector<PeSection> sections;
+    std::vector<Slice> slices;
     auto block = blocks.begin();
     for (std::size_t first = 0; first < pageFlags.size();) {
         while (block != blocks.end() && block->Offset + block->Bytes.size() <= first * SectionAlignment)
@@ -180,13 +215,26 @@ std::vector<PeSection> WindowsLoadImage::BuildSections() const {
             ++last;
         const auto characteristics = pageFlags[first] | ((pageFlags[first] & SectionExecute) != 0 ? 0x20u : 0x40u);
         PeSection section{".elf" + std::to_string(sections.size()), CheckedRva(LoadRva + first * SectionAlignment), characteristics, {}, CheckedRva((last - first) * SectionAlignment)};
-        if (backed) {
-            const auto begin = block->Bytes.begin() + static_cast<std::ptrdiff_t>(first * SectionAlignment - block->Offset);
-            section.Data.assign(begin, begin + static_cast<std::ptrdiff_t>((std::min(last, dataEnd) - first) * SectionAlignment));
-        }
+        if (backed)
+            slices.push_back({&*block, static_cast<std::size_t>(first * SectionAlignment - block->Offset), (std::min(last, dataEnd) - first) * SectionAlignment});
+        else
+            slices.push_back({nullptr, 0, 0});
         sections.push_back(std::move(section));
         first = last;
     }
+    for (auto index = sections.size(); index-- > 0;) {
+        const auto& slice = slices[index];
+        if (slice.Source == nullptr) continue;
+        auto& bytes = slice.Source->Bytes;
+        if (slice.Offset == 0) {
+            bytes.resize(slice.Length);
+            sections[index].Data = std::move(bytes);
+            continue;
+        }
+        const auto begin = bytes.begin() + static_cast<std::ptrdiff_t>(slice.Offset);
+        sections[index].Data.assign(begin, begin + static_cast<std::ptrdiff_t>(slice.Length));
+    }
+    blocks.clear();
     return sections;
 }
 }

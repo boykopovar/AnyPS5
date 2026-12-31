@@ -1,7 +1,10 @@
 #include "prx/libSceLibcInternal/include/Ctype.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -171,7 +174,7 @@ void CheckClassicTables() {
 
 class GuardedPage {
 public:
-    GuardedPage() {
+    explicit GuardedPage(bool guardFirst = false) {
 #ifdef _WIN32
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
@@ -179,14 +182,14 @@ public:
         memory = static_cast<char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         Require(memory != nullptr);
         DWORD previous;
-        Require(VirtualProtect(memory + size, size, PAGE_NOACCESS, &previous) != 0);
+        Require(VirtualProtect(guardFirst ? memory : memory + size, size, PAGE_NOACCESS, &previous) != 0);
 #else
         const long pageSize = sysconf(_SC_PAGESIZE);
         Require(pageSize > 0);
         size = static_cast<std::size_t>(pageSize);
         memory = static_cast<char*>(mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         Require(memory != MAP_FAILED);
-        Require(mprotect(memory + size, size, PROT_NONE) == 0);
+        Require(mprotect(guardFirst ? memory : memory + size, size, PROT_NONE) == 0);
 #endif
         Require(size >= 4096);
     }
@@ -323,6 +326,67 @@ std::int16_t* ArrayTable() {
     return static_cast<std::int16_t*>(_Znam_nid_postfix(256 * sizeof(std::int16_t)));
 }
 
+void CheckWideDestructors() {
+    const auto before = NotImplementedCalls_nid_no_patch();
+    const Tables tables;
+    const Destructors methods{_ZNSt5ctypeIwED1Ev_nid_postfix, _ZNSt5ctypeIwED0Ev_nid_no_patch};
+    GuardedPage trailing;
+    GuardedPage leading(true);
+    constexpr auto flagOffset = offsetof(Facet, deleteTable);
+    auto* hiddenTable = reinterpret_cast<Facet*>(leading.End() - flagOffset);
+    for (const auto destroy : {methods.destroy, methods.deleteObject}) {
+        const bool deleting = destroy == methods.deleteObject;
+        for (const std::int32_t flag : {0, 1, 2, -1, INT32_MIN}) {
+            Facet local{};
+            auto* facet = deleting ? static_cast<Facet*>(_Znwm_nid_postfix(sizeof(Facet))) : &local;
+            *facet = tables.MakeFacet();
+            facet->base.references = 3;
+            facet->reserved = UINT32_MAX;
+            auto* table = MallocTable();
+            facet->classification = table;
+            facet->deleteTable = flag;
+            releasedCount = 0;
+            destroy(facet);
+            const std::size_t tableReleases = flag != 0 ? 1 : 0;
+            Require(releasedCount == tableReleases + (deleting ? 1 : 0));
+            if (flag != 0) Require(released[0] == table);
+            if (deleting) Require(released[tableReleases] == facet);
+            if (flag == 0) free_nid_postfix(table);
+        }
+
+        Facet local{};
+        auto* facet = deleting ? static_cast<Facet*>(_Znwm_nid_postfix(sizeof(Facet))) : &local;
+        *facet = {};
+        facet->deleteTable = 1;
+        releasedCount = 0;
+        destroy(facet);
+        Require(releasedCount == (deleting ? 1u : 0u));
+        if (deleting) Require(released[0] == facet);
+
+        const std::int32_t owned = 1;
+        std::memcpy(leading.End(), &owned, sizeof(owned));
+        const std::array<Facet*, 4> invalid = {
+            nullptr, reinterpret_cast<Facet*>(UINTPTR_MAX - flagOffset + 1),
+            reinterpret_cast<Facet*>(trailing.End() - flagOffset), hiddenTable
+        };
+        for (auto* invalidFacet : invalid) {
+            releasedCount = 0;
+            bool faulted = false;
+            try {
+                destroy(invalidFacet);
+            } catch (const GuestFaultError&) {
+                faulted = true;
+            }
+            Require(faulted && releasedCount == 0);
+        }
+    }
+    const std::int32_t borrowed = 0;
+    std::memcpy(leading.End(), &borrowed, sizeof(borrowed));
+    methods.destroy(hiddenTable);
+    Require(releasedCount == 0);
+    Require(NotImplementedCalls_nid_no_patch() == before);
+}
+
 void CheckDestructors() {
     const Tables tables;
     const std::array<Destructors, 3> destructors{{
@@ -406,4 +470,5 @@ int main() {
     CheckMappedReads();
     CheckTablePointerReload();
     CheckDestructors();
+    CheckWideDestructors();
 }

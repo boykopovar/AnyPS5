@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -259,6 +260,11 @@ std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuant
     return {quantized ? 1u : 0u, std::bit_cast<std::uint32_t>(scale), std::bit_cast<std::uint32_t>(reciprocal), quantized && snorm ? 1u : 0u};
 }
 
+std::uint32_t FormattedSelector(IrBufferFormat format, std::uint32_t output, std::uint32_t selector) {
+    const bool ownChannel = selector == 2u && !GcnGuestShaders() && format <= IrBufferFormat::Format32_32_32_32Float && output < GetFormatInfo(format).componentCount;
+    return ownChannel ? 4u + output : selector;
+}
+
 SpirvFormattedSource ResolveFormattedSource(const SpirvBufferFormatInfo& info, std::uint32_t selector) {
     if (selector == 0u) {
         return {SpirvFormattedSourceKind::Zero, 0u};
@@ -294,6 +300,31 @@ std::uint32_t GetFormatComponentByteOffset(const SpirvBufferFormatInfo& info, st
         throw std::runtime_error("GetFormatComponentByteOffset: component " + std::to_string(component) + " is out of range");
     }
     return info.packedBitfield ? 0u : info.componentBitOffset[component] / 8u;
+}
+
+std::uint32_t StoreChannelClass(std::uint32_t code) {
+    if (code < 1u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return 0u;
+    const auto info = GetFormatInfo(static_cast<IrBufferFormat>(code));
+    if (info.packedBitfield || (info.componentCount != 1u && info.componentCount != 2u && info.componentCount != 4u)) return 0u;
+    const auto bits = info.componentBits[0];
+    if (bits != 8u && bits != 16u && bits != 32u) return 0u;
+    for (std::uint32_t component = 1u; component < info.componentCount; ++component) {
+        if (info.componentBits[component] != bits) return 0u;
+    }
+    switch (info.type) {
+        case SpirvFormatComponentType::Uint:
+        case SpirvFormatComponentType::Sint:
+            return info.componentCount | StoreChannelInteger;
+        case SpirvFormatComponentType::Unorm:
+        case SpirvFormatComponentType::Snorm:
+        case SpirvFormatComponentType::Float:
+            return info.componentCount;
+        case SpirvFormatComponentType::Uscaled:
+        case SpirvFormatComponentType::Sscaled:
+        case SpirvFormatComponentType::Unknown:
+            return 0u;
+    }
+    return 0u;
 }
 
 }

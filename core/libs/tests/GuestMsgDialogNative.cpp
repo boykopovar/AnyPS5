@@ -54,6 +54,7 @@ struct UserMessage {
     std::int32_t buttonType;
     std::int32_t pad;
     const char* message;
+    const char* const* buttons = nullptr;
 };
 
 struct UserParam {
@@ -70,6 +71,31 @@ ModalDialogState Session() {
     return ModalDialogPoll_nid_postfix(chosen);
 }
 
+void CustomButtons() {
+    char first[] = "Retry";
+    const char* labels[] = {first, "Arrêter"};
+    UserMessage message{9, 0, "Continue?", labels};
+    UserParam param(MsgDialog::ModeUserMsg, &message);
+    MsgDialogResult result{};
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0);
+    Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
+    first[0] = 'X';
+    ModalDialogView view;
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2);
+    Require(view.buttons[0].label == u"Retry" && view.buttons[0].selected);
+    Require(view.buttons[1].label == u"Arrêter" && !view.buttons[1].selected);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 2);
+    labels[1] = nullptr;
+    Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1);
+    Require(sceMsgDialogTerminate() == 0);
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 void CancelAndFallbacks() {
     MsgDialogResult result{};
     UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};
@@ -81,12 +107,19 @@ void CancelAndFallbacks() {
     Require(sceMsgDialogGetStatus() == kStatusFinished);
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
 
+    UserMessage okCancel{MsgDialog::ButtonTypeOkCancel, 0, "Apply changes?"};
+    UserParam apply(MsgDialog::ModeUserMsg, &okCancel);
+    Require(sceMsgDialogOpen(&apply) == 0);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
+    Require(sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0);
+
     UserMessage okOnly{MsgDialog::ButtonTypeOk, 0, "Saved"};
     UserParam okParam(MsgDialog::ModeUserMsg, &okOnly);
     Require(sceMsgDialogOpen(&okParam) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
     Require(sceMsgDialogGetStatus() == kStatusFinished);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdOk);
 
     UserMessage none{MsgDialog::ButtonTypeNone, 0, "Wait"};
     UserParam noneParam(MsgDialog::ModeUserMsg, &none);
@@ -102,12 +135,23 @@ void CancelAndFallbacks() {
     Require(Faults([] { sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)); }, "sceMsgDialogGetResult") && errno == 71);
     Require(sceMsgDialogGetResult(nullptr) == kErrArgNull);
 
+    UserMessage missing{MsgDialog::ButtonTypeYesNoFocusNo, 0, nullptr};
+    UserParam missingParam(MsgDialog::ModeUserMsg, &missing);
+    Require(sceMsgDialogOpen(&missingParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdNo);
+    missing.buttonType = MsgDialog::ButtonTypeOkCancelFocusCancel;
+    Require(sceMsgDialogOpen(&missingParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0);
+
     ModalDialogSetPresenter_nid_postfix(false);
     UserMessage focusNo{MsgDialog::ButtonTypeYesNoFocusNo, 0, "Delete?"};
     UserParam focusParam(MsgDialog::ModeUserMsg, &focusNo);
     Require(sceMsgDialogOpen(&focusParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished && Session() != ModalDialogState::Showing);
-    result = MsgDialogResult{};
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdNo);
+    UserMessage focusCancel{MsgDialog::ButtonTypeOkCancelFocusCancel, 0, "Replace?"};
+    UserParam cancelParam(MsgDialog::ModeUserMsg, &focusCancel);
+    Require(sceMsgDialogOpen(&cancelParam) == 0 && sceMsgDialogGetStatus() == kStatusFinished);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0);
     Require(sceMsgDialogTerminate() == 0);
 }
 
@@ -122,7 +166,7 @@ void CloseAndTerminate() {
     Require(Session() == ModalDialogState::Closed);
     Require(sceMsgDialogGetStatus() == kStatusFinished);
     Require(sceMsgDialogClose() == kErrNotRunning);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 0);
 
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing);
     UserMessage okOnly{MsgDialog::ButtonTypeOk, 0, "Saved"};
@@ -199,7 +243,7 @@ void WithoutFlips() {
     Require(sceMsgDialogGetStatus() == kStatusRunning);
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     Require(sceMsgDialogGetStatus() == kStatusFinished);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
     Require(!ModalDialogCapturesInput_nid_postfix() && Session() == ModalDialogState::Unshown);
 
     Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
@@ -207,9 +251,10 @@ void WithoutFlips() {
     Require(ModalDialogReadView_nid_postfix(view));
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     Require(sceMsgDialogUpdateStatus() == kStatusRunning);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Previous);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogUpdateStatus() == kStatusFinished);
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdNo);
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == kButtonIdOk);
     Require(sceMsgDialogTerminate() == 0);
     ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
     ModalDialogSetPresenter_nid_postfix(false);
@@ -451,7 +496,7 @@ void CloseRacesAnswer() {
         MsgDialogResult result{};
         Require(sceMsgDialogGetResult(&result) == 0);
         if (closeCode == 0) {
-            Require(Session() == ModalDialogState::Closed && result.button_id == kButtonIdOk);
+            Require(Session() == ModalDialogState::Closed && result.result == 0 && result.button_id == 0);
         } else {
             Require(closeCode == kErrNotRunning && Session() == ModalDialogState::Answered &&
                     result.button_id == (expectNo ? kButtonIdNo : kButtonIdOk));
@@ -568,6 +613,7 @@ int main() {
     Require(sceMsgDialogProgressBarSetValue(-1, 0xffffffffu) == kErrNotRunning);
 
     ShownDialog();
+    CustomButtons();
     CancelAndFallbacks();
     CloseAndTerminate();
     WithoutFlips();

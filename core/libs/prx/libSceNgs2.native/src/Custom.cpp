@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -553,9 +554,7 @@ static void Radix2Fft(std::vector<float>& real, std::vector<float>& imag, bool i
     }
 }
 
-static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uint32_t channels, std::uint32_t grain) {
-    if (!conv.configured || conv.impulse.empty() || grain == 0) return;
-    const std::size_t partSize = grain;
+static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uint32_t channels, std::size_t partSize) {
     std::size_t fftSize = 1;
     while (fftSize < partSize * 2) fftSize <<= 1;
     const std::size_t numPartitions = (conv.impulse.size() + partSize - 1) / partSize;
@@ -592,6 +591,7 @@ static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uin
     conv.accumReal.swap(accumReal);
     conv.accumImag.swap(accumImag);
     conv.fdlCursor = 0;
+    conv.partitionOffset = 0;
     conv.pendingTail = 0;
 }
 
@@ -632,6 +632,62 @@ static void ProcessDelay(Ngs2Voice& voice, std::size_t module, std::uint32_t gra
     RefreshHasSamples(voice);
 }
 
+static void ConvolutionHistory(Ngs2VoiceCustomConvolution& conv, std::uint32_t channel, std::size_t first) {
+    std::fill(conv.accumReal.begin(), conv.accumReal.end(), 0.0f);
+    std::fill(conv.accumImag.begin(), conv.accumImag.end(), 0.0f);
+    const auto partitions = conv.irFreqReal.size();
+    for (std::size_t p = first; p < partitions; ++p) {
+        const auto index = (conv.fdlCursor + partitions - p) % partitions;
+        const auto& xR = conv.fdlReal[channel][index];
+        const auto& xI = conv.fdlImag[channel][index];
+        const auto& hR = conv.irFreqReal[p];
+        const auto& hI = conv.irFreqImag[p];
+        for (std::size_t k = 0; k < conv.fftSize; ++k) {
+            conv.accumReal[k] += xR[k] * hR[k] - xI[k] * hI[k];
+            conv.accumImag[k] += xR[k] * hI[k] + xI[k] * hR[k];
+        }
+    }
+    Radix2Fft(conv.accumReal, conv.accumImag, true);
+}
+
+static void ConvolveChannel(Ngs2VoiceCustomConvolution& conv, std::uint32_t channel, const float* input, float* output, std::size_t count) {
+    auto& real = conv.fdlReal[channel][conv.fdlCursor];
+    auto& imag = conv.fdlImag[channel][conv.fdlCursor];
+    auto& overlap = conv.overlap[channel];
+    const auto offset = conv.partitionOffset;
+    const auto size = conv.partitionSize;
+    std::copy_n(input, count, real.data() + offset);
+
+    if (count != size) {
+        if (offset == 0) {
+            ConvolutionHistory(conv, channel, 1);
+            imag.swap(conv.accumReal);
+        }
+        const auto taps = std::min(size, conv.impulse.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            const float sample = real[offset + i];
+            float* target = imag.data() + offset + i;
+            for (std::size_t j = 0; j < taps; ++j) target[j] += sample * conv.impulse[j];
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const float wet = imag[offset + i] + overlap[offset + i];
+            output[i] = input[i] * conv.dryLevel + wet * conv.wetLevel;
+        }
+        if (offset + count != size) return;
+        std::copy_n(imag.data() + size, size, overlap.data());
+    }
+    std::fill(real.begin() + size, real.end(), 0.0f);
+    std::fill(imag.begin(), imag.end(), 0.0f);
+    Radix2Fft(real, imag, false);
+    if (count != size) return;
+    ConvolutionHistory(conv, channel, 0);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float wet = conv.accumReal[i] + overlap[i];
+        output[i] = input[i] * conv.dryLevel + wet * conv.wetLevel;
+    }
+    std::copy_n(conv.accumReal.data() + size, size, overlap.data());
+}
+
 static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32_t grain) {
     if (module >= voice.customConvolution.size()) return;
     const auto& info = voice.rack->customModules[module];
@@ -644,8 +700,12 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
     const auto& source = voice.Samples(info.source_buffer_id);
     auto& dest = voice.Samples(info.dest_buffer_id);
     if (source.size() != dest.size()) throw std::runtime_error("NGS2: custom buffers of different sizes are not implemented");
-    EnsureConvolutionPrepared(conv, voice.channels, grain);
-    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+    const bool sampler = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+    constexpr std::size_t TargetPartitions = 32;
+    const auto maxSubmixerPartition = std::bit_floor(voice.rack->system->option.max_grain_samples);
+    const auto partition = sampler ? grain : std::clamp<std::size_t>(std::bit_ceil(conv.impulse.size()) / TargetPartitions, MIN_GRAIN_SAMPLES, maxSubmixerPartition);
+    EnsureConvolutionPrepared(conv, voice.channels, partition);
+    if (sampler) {
         conv.pendingTail = conv.pendingTail > grain ? conv.pendingTail - grain : 0;
         if (conv.wetLevel != 0.0f && conv.impulseTail != 0) {
             for (std::uint32_t c = 0; c < voice.channels; ++c) {
@@ -661,47 +721,19 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
             NotImplemented_nid_no_patch("NGS2: custom sampler Convolution tail after the source ends");
         }
     }
-    const std::size_t fftSize = conv.fftSize;
-    const std::size_t partSize = conv.partitionSize;
-    const std::size_t numPartitions = conv.irFreqReal.size();
-    auto& accumReal = conv.accumReal;
-    auto& accumImag = conv.accumImag;
-    for (std::uint32_t c = 0; c < voice.channels; ++c) {
-        const auto channelOffset = static_cast<std::size_t>(c) * grain;
-        const float* input = source.data() + channelOffset;
-        float* output = dest.data() + channelOffset;
-        auto& slotReal = conv.fdlReal[c][conv.fdlCursor];
-        auto& slotImag = conv.fdlImag[c][conv.fdlCursor];
-        std::fill(slotReal.begin(), slotReal.end(), 0.0f);
-        std::fill(slotImag.begin(), slotImag.end(), 0.0f);
-        for (std::uint32_t i = 0; i < grain; ++i) slotReal[i] = input[i];
-        Radix2Fft(slotReal, slotImag, false);
-
-        std::fill(accumReal.begin(), accumReal.end(), 0.0f);
-        std::fill(accumImag.begin(), accumImag.end(), 0.0f);
-        for (std::size_t p = 0; p < numPartitions; ++p) {
-            const std::size_t fdlIdx = (conv.fdlCursor + numPartitions - p) % numPartitions;
-            const auto& xR = conv.fdlReal[c][fdlIdx];
-            const auto& xI = conv.fdlImag[c][fdlIdx];
-            const auto& hR = conv.irFreqReal[p];
-            const auto& hI = conv.irFreqImag[p];
-            for (std::size_t k = 0; k < fftSize; ++k) {
-                accumReal[k] += xR[k] * hR[k] - xI[k] * hI[k];
-                accumImag[k] += xR[k] * hI[k] + xI[k] * hR[k];
-            }
+    for (std::size_t frame = 0; frame < grain;) {
+        const auto count = std::min(grain - frame, conv.partitionSize - conv.partitionOffset);
+        for (std::uint32_t c = 0; c < voice.channels; ++c) {
+            const auto offset = static_cast<std::size_t>(c) * grain + frame;
+            ConvolveChannel(conv, c, source.data() + offset, dest.data() + offset, count);
         }
-        Radix2Fft(accumReal, accumImag, true);
-        auto& overlap = conv.overlap[c];
-        for (std::uint32_t i = 0; i < grain; ++i) {
-            const float dry = input[i];
-            const float wet = accumReal[i] + overlap[i];
-            output[i] = dry * conv.dryLevel + wet * conv.wetLevel;
+        conv.partitionOffset += count;
+        if (conv.partitionOffset == conv.partitionSize) {
+            conv.partitionOffset = 0;
+            conv.fdlCursor = (conv.fdlCursor + 1) % conv.irFreqReal.size();
         }
-        for (std::size_t i = 0; i < partSize; ++i) {
-            overlap[i] = accumReal[i + partSize];
-        }
+        frame += count;
     }
-    conv.fdlCursor = (conv.fdlCursor + 1) % numPartitions;
     RefreshHasSamples(voice);
 }
 

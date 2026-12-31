@@ -15,5 +15,7 @@ with tempfile.TemporaryDirectory() as directory:
     report = json.loads((copy.parent / "anyps5-report.json").read_text(encoding="utf-8"))
 
 formats = report["shaders"]["imageFormats"]
+if any(row["status"] == "rejected" for row in formats) or report["truncated"]["imageFormats"]:
+    sys.exit(f"unexpected rejected or truncated formats for a supported texture: {formats}")
 if not any(row["format"] == 37 and row["status"] == "accepted" and row["count"] > 0 for row in formats):
     sys.exit(f"converted texture format 37 missing from accepted lookups: {formats}")

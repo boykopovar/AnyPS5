@@ -47,7 +47,7 @@ static void TestImplicit() {
     Require(r.userScalable == -1.0f);
     Require(r.orientation == -1.0f);
     Require(r.shrinkToFit == -1.0f);
-    Require(r.viewportFit == WebCore::ViewportFit613::Auto);
+    Require(r.viewportFit == WebCore::ViewportFit::Auto);
 
     WebCore::ViewportArguments wide = Args(WebCore::ViewportArguments::Implicit);
     wide.width = 20000.0f;
@@ -352,7 +352,7 @@ static void TestPassThrough() {
     Require(r.userScalable == 0.0f);
     Require(r.orientation == 2.0f);
     Require(r.shrinkToFit == 3.0f);
-    Require(r.viewportFit == WebCore::ViewportFit613::Cover);
+    Require(r.viewportFit == WebCore::ViewportFit::Cover);
 }
 
 static void TestRestrictMinimumScale() {
@@ -607,7 +607,7 @@ static void TestSetViewportFeatureWritesTheFormOfTheProgram() {
     }
 }
 
-template<typename TArguments>
+template<typename TArguments, typename TAttributes>
 static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t sdkVersion) {
     using Function = void*(APS5_VABI*)(void* result, TArguments args, int, int, int, float, WebCore::IntSize);
     const auto compute = reinterpret_cast<Function>(reinterpret_cast<void*>(_ZN7WebCore25computeViewportAttributesENS_17ViewportArgumentsEiiifNS_7IntSizeE));
@@ -619,10 +619,10 @@ static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t 
     GuardedBytes result;
     result.fill(GuardByte);
     Require(compute(result.data(), args, 980, 320, 480, 1.0f, {320, 480}) == result.data());
-    WebCore::ViewportFit613 viewportFit;
-    std::memcpy(&viewportFit, result.data() + offsetof(WebCore::ViewportAttributes, viewportFit), sizeof(viewportFit));
-    Require(viewportFit == static_cast<WebCore::ViewportFit613>(args.viewportFit));
-    Require(std::all_of(result.begin() + sizeof(WebCore::ViewportAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
+    decltype(args.viewportFit) viewportFit;
+    std::memcpy(&viewportFit, result.data() + offsetof(TAttributes, viewportFit), sizeof(viewportFit));
+    Require(viewportFit == args.viewportFit);
+    Require(std::all_of(result.begin() + sizeof(TAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
 }
 
 int main() {
@@ -648,7 +648,8 @@ int main() {
     TestSetViewportFeatureViewportFit();
     TestSetViewportFeatureUnknownKeyAndWideStrings();
     TestSetViewportFeatureWritesTheFormOfTheProgram();
-    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613>(0x05ffffff);
-    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments>(0x09000000);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613, WebCore::ViewportAttributes610>(0x05ffffff);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613, WebCore::ViewportAttributes613>(0x08000000);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments, WebCore::ViewportAttributes>(0x09000000);
     return 0;
 }
