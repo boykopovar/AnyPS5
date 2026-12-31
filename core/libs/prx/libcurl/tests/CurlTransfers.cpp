@@ -50,6 +50,12 @@ extern "C" int CurlHostNonblock_nid_no_patch(curl_socket_t socket, int nonblocki
 extern "C" int CurlSocketNonblock_nid_no_patch(curl_socket_t socket, int nonblocking) {
     return CurlHostNonblock_nid_no_patch(socket, nonblocking);
 }
+struct addrinfo;
+struct Curl_addrinfo;
+extern "C" int CurlHostGetaddrinfoEx_nid_no_patch(const char* node, const char* service, const addrinfo* hints, Curl_addrinfo** result);
+extern "C" int CurlGetaddrinfoEx_nid_no_patch(const char* node, const char* service, const addrinfo* hints, Curl_addrinfo** result) {
+    return CurlHostGetaddrinfoEx_nid_no_patch(node, service, hints, result);
+}
 extern "C" CURLcode Curl_getformdata(CURL* easy, curl_mimepart* form, curl_httppost* post, curl_read_callback read);
 extern "C" CURLcode CurlFormData_nid_no_patch(CURL* easy, curl_mimepart* form, curl_httppost* post, curl_read_callback read) {
     return Curl_getformdata(easy, form, post, read);

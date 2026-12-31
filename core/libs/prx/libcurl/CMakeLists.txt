@@ -108,8 +108,10 @@ add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
     src/CurlFiles.cpp
     src/CurlFormat.cpp
+    src/CurlResolve.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
+    ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
 )
 if(WIN32)
     target_compile_definitions(libcurl PRIVATE FD_SETSIZE=1024)
@@ -145,7 +147,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
     endif()
 
-    set(curlTestTopics Utility Url SlistMime Options Handles HandleReuse Transfers MimeCallback Allocators Sockets Format FormatStreams Https)
+    set(curlTestTopics Utility Url SlistMime Options Handles HandleReuse Transfers MimeCallback Allocators Sockets Format FormatStreams Https DnsOverride)
     foreach(test_topic IN LISTS curlTestTopics)
         set(test_name guest_curl_${test_topic}_tests)
         string(TOLOWER "${test_topic}" test_slug)
@@ -161,7 +163,7 @@ if(BUILD_TESTING)
         if(test_topic STREQUAL "Transfers" AND WIN32)
             target_sources(${test_name} PRIVATE src/CurlFiles.cpp)
         endif()
-        if(test_topic STREQUAL "Sockets" AND WIN32)
+        if(test_topic MATCHES "^(Sockets|DnsOverride)$" AND WIN32)
             target_link_libraries(${test_name} PRIVATE ws2_32)
         endif()
         if(test_topic STREQUAL "Https")
