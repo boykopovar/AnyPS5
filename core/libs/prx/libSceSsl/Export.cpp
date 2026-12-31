@@ -444,6 +444,7 @@ struct Session {
     bool verifying = false;
     bool verified = false;
     bool closed = false;
+    bool ended = false;
     bool reset = false;
     bool gone = false;
     int verifyResult = 0;
@@ -1222,6 +1223,7 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
             if (flags != 0 || session->singleTransfer) break;
             continue;
         }
+        if (session->ended) break;
         if (flags == 3 && !session->peekBuffer) session->peekBuffer = Allocate(MBEDTLS_SSL_IN_CONTENT_LEN);
         const int result = flags == 3
             ? mbedtls_ssl_read(&session->ssl, session->peekBuffer.get(), MBEDTLS_SSL_IN_CONTENT_LEN)
@@ -1235,7 +1237,10 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
             if (flags != 0 || session->singleTransfer) break;
             continue;
         }
-        if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == MBEDTLS_ERR_SSL_CONN_EOF) break;
+        if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == MBEDTLS_ERR_SSL_CONN_EOF) {
+            session->ended = result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
+            break;
+        }
         const int code = session->Code(result, Operation::Read);
         if (code == 0) session->Fail(__func__, result);
         if (received) break;

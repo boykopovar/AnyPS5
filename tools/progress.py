@@ -1225,6 +1225,58 @@ def text(x, y, value, size):
             f'stroke="{BORDER}" stroke-width="3" paint-order="stroke">{escape(value)}</text>')
 
 
+GLYPH_WIDTHS = {c: width for width, chars in (
+    (3.4, "ijl"), (4.2, " .If"), (5, "rt"), (6.9, "Jcksz_L"), (8.2, "ABEKPSVXYZ"), (9.4, "CDGHNOQRU"), (12, "MWmw")) for c in chars}
+
+
+def label_width(label, size):
+    return sum(GLYPH_WIDTHS.get(c, 7.6) for c in label) * size / 12
+
+
+def library_label(group, w, h):
+    label = group["label"]
+    if h <= 22:
+        return ""
+    if label_width(label, 12) <= w - 6:
+        return label
+    for length in range(len(label) - 1, 1, -1):
+        tail = max(1, length // 3)
+        cut = f"{label[:length - tail]}..{label[-tail:]}"
+        if label_width(cut, 12) <= w - 6:
+            return cut
+    return ""
+
+
+def distinct_library_label(name, room, others, taken):
+    limit = int((room - label_width("..", 12)) / min(GLYPH_WIDTHS.values()))
+    for length in range(min(len(name) - 1, limit), 1, -1):
+        for tail in range(1, length):
+            start, end = name[:length - tail], name[-tail:]
+            cut = f"{start}..{end}"
+            if start.endswith(".") or end.startswith(".") or cut in taken or label_width(cut, 12) > room:
+                continue
+            if not any(other.startswith(start) and other.endswith(end) for other in others):
+                return cut
+    return None
+
+
+def library_labels(groups, rects):
+    labels = [library_label(g, w, h) for g, (_, _, w, h) in zip(groups, rects)]
+    names = {}
+    for group, label in zip(groups, labels):
+        names.setdefault(label, set()).add(group["label"])
+    taken = set(labels)
+    for i, (group, label) in enumerate(zip(groups, labels)):
+        name = group["label"]
+        if not label or label == name or len(names[label]) == 1:
+            continue
+        cut = distinct_library_label(name, rects[i][2] - 6, names[label] - {name}, taken)
+        if cut:
+            labels[i] = cut
+            taken.add(cut)
+    return labels
+
+
 def tile_label(group, w, h):
     label_length = int((w - 10) / 7)
     label = group["label"][:label_length] if label_length > 0 else ""
@@ -1239,7 +1291,7 @@ def labelled_tier(groups):
     shown = list(groups)
     while len(shown) > 1:
         rects = squarify([g["done"] + g["todo"] for g in shown], 0, HEADER, PANEL_WIDTH, MAP_HEIGHT)
-        if all(tile_label(g, w, h) for g, (x, y, w, h) in zip(shown, rects)):
+        if all(library_label(g, w, h) for g, (x, y, w, h) in zip(shown, rects)):
             break
         shown.pop()
     return shown
@@ -1261,7 +1313,7 @@ def heading(title, data, x, y):
     return text(x + 4, y + 21, f'{title}: {data["percent"]}% ({data["done"]}/{data["total"]})', 16)
 
 
-def tile(group, data, x, y, w, h):
+def tile(group, data, x, y, w, h, label):
     total = group["done"] + group["todo"]
     shared = [g["name"] for g in data["groups"] if g.get("shared_sources") == group["name"]]
     suffix = "; shared by " + ", ".join(shared) if shared else ""
@@ -1269,18 +1321,22 @@ def tile(group, data, x, y, w, h):
     for i, cell in enumerate(cells(total, x + 1, y + 1, w - 2, h - 2)):
         parts.append(rect(*cell, DONE_COLOR if i < group["done"] else TODO_COLOR))
     parts.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" fill="none" stroke="{BORDER}" stroke-width="2"/>')
-    label = tile_label(group, w, h)
     if label:
         parts.append(text(x + 5, y + 16, label, 12))
     parts.append("</g>")
     return parts
 
 
-def treemap(title, data, left, top=0):
+def treemap(title, data, left, top=0, *, libraries=False):
     groups = map_groups(data)
     parts = [heading(title, data, left, top)]
-    for group, (x, y, w, h) in zip(groups, squarify([g["done"] + g["todo"] for g in groups], left, top + HEADER, PANEL_WIDTH, MAP_HEIGHT)):
-        parts += tile(group, data, x, y, w, h)
+    rects = squarify([g["done"] + g["todo"] for g in groups], left, top + HEADER, PANEL_WIDTH, MAP_HEIGHT)
+    if libraries:
+        labels = library_labels(groups, rects)
+    else:
+        labels = [tile_label(g, w, h) for g, (_, _, w, h) in zip(groups, rects)]
+    for group, box, label in zip(groups, rects, labels):
+        parts += tile(group, data, *box, label)
     return parts
 
 
@@ -1288,8 +1344,9 @@ def tile_grid(title, data, top):
     groups = sorted(map_groups(data), key=lambda g: (g["label"].lower(), g["name"]))
     width = (2 * PANEL_WIDTH + GAP) / GRID_COLUMNS
     parts = [heading(title, data, 0, top)]
-    for index, group in enumerate(groups):
-        parts += tile(group, data, index % GRID_COLUMNS * width, top + HEADER + index // GRID_COLUMNS * GRID_ROW, width, GRID_ROW)
+    rects = [(i % GRID_COLUMNS * width, top + HEADER + i // GRID_COLUMNS * GRID_ROW, width, GRID_ROW) for i in range(len(groups))]
+    for group, box, label in zip(groups, rects, library_labels(groups, rects)):
+        parts += tile(group, data, *box, label)
     return parts, HEADER + -(-len(groups) // GRID_COLUMNS) * GRID_ROW
 
 
@@ -1387,7 +1444,7 @@ def render(libraries, shaders, shader_source=None):
     body = [heading("System libraries*", libraries, 0, 0)]
     top = HEADER
     for index, (title, data) in enumerate(zip(LIBRARY_TIERS[:2], tiers[:2])):
-        body += treemap(title, data, index * (PANEL_WIDTH + GAP), top)
+        body += treemap(title, data, index * (PANEL_WIDTH + GAP), top, libraries=True)
     top += row if tiers[:2] else 0
     if len(tiers) > 2:
         grid, height = tile_grid(LIBRARY_TIERS[2], tiers[2], top + 10)
