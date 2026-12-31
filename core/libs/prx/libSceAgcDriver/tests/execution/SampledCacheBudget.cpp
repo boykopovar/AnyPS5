@@ -1545,9 +1545,9 @@ void digestEvictionTests(const Context& context) {
         Require(SampledSnapshotsDigested() - digestedBefore == (copies ? 0u : capacity), form + ": " + std::to_string(SampledSnapshotsDigested() - digestedBefore) + " snapshots were counted as made with page digests for the " + std::to_string(capacity) + " entries the budget took");
         const auto digestedCached = SampledSnapshotsDigested();
         const std::weak_ptr<Texture> uncached = Sampled(context, block.Surface(2u * capacity));
-        Require(uncached.expired(), form + ": a first use in a frame whose textures fill the budget was cached");
+        Require(!uncached.expired(), form + ": a snapshot refused by a full cache was not kept for its present");
         Require(SampledSnapshotsDigested() == digestedCached, form + ": a snapshot the cache did not keep was counted as made with page digests");
-        held("after a first use the cache did not keep");
+        held("after a first use the cache did not keep in its entries");
         Recorder::CountPresent();
         Recorder::CountPresent();
         for (std::size_t surface = capacity; surface < 2u * capacity; ++surface) Sampled(context, block.Surface(surface));
@@ -1783,22 +1783,27 @@ void frameTests(const Context& context) {
     std::vector<std::weak_ptr<Texture>> made(frame);
     for (std::size_t surface = 0; surface < frame; ++surface) made[surface] = Sampled(context, block.Surface(surface));
     Require(TextureCacheUsage().sampledEntries == capacity, "a frame of " + std::to_string(frame) + " textures left " + std::to_string(TextureCacheUsage().sampledEntries) + " cached, not the " + std::to_string(capacity) + " the budget holds");
-    for (std::size_t surface = capacity; surface < frame; ++surface) Require(made[surface].expired(), "surface " + std::to_string(surface) + ", used once in a frame whose textures fill the cache, was cached in place of an earlier one");
+    for (std::size_t surface = capacity; surface < frame; ++surface) Require(!made[surface].expired(), "surface " + std::to_string(surface) + ", refused by a cache full of this frame's textures, was not kept for the rest of the frame");
     Recorder::CountPresent();
     std::size_t hits = 0;
     for (std::size_t surface = 0; surface < frame; ++surface) {
         const auto again = Sampled(context, block.Surface(surface));
         hits += again == made[surface].lock();
     }
-    Require(hits == capacity, "the next frame over the same " + std::to_string(frame) + " textures found " + std::to_string(hits) + " of them cached, not the " + std::to_string(capacity) + " the cache kept");
+    Require(hits == frame, "the next frame over the same " + std::to_string(frame) + " textures found " + std::to_string(hits) + " of them, not the " + std::to_string(capacity) + " the cache kept and the " + std::to_string(frame - capacity) + " it refused in the frame before");
     auto refused = Sampled(context, block.Surface(frame - 1u));
-    Require(Sampled(context, block.Surface(frame - 1u)) != refused, "a texture used a second time in the frame was cached in place of one of the frame's textures");
+    Require(Sampled(context, block.Surface(frame - 1u)) == refused, "a texture refused by a cache full of this frame's textures was rebuilt on its second use in the frame");
     Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture used a second time left the cache over its budget");
     refused.reset();
     Recorder::CountPresent();
     std::vector<std::weak_ptr<Texture>> moved(frame);
     for (std::size_t surface = 0; surface < frame; ++surface) moved[surface] = Sampled(context, block.Surface(frame + surface));
-    for (std::size_t surface = 0; surface < frame; ++surface) Require(moved[surface].expired(), "surface " + std::to_string(frame + surface) + ", first used in the frame after the cached textures were, was cached in place of one of them");
+    std::uint64_t movedKept = 0;
+    for (const auto& texture : moved) {
+        if (const auto held = texture.lock()) movedKept += held->AllocationBytes();
+    }
+    Require(!moved[0].expired(), "surface " + std::to_string(frame) + ", the first used in the frame after the cached textures were, was not kept for the rest of the frame");
+    Require(movedKept <= Budget, "a frame of " + std::to_string(frame) + " textures the full cache refused kept " + std::to_string(movedKept >> 10u) + " KiB of them, past the " + std::to_string(Budget >> 10u) + " KiB budget");
     Require(TextureCacheUsage().sampledEntries == capacity, "a frame over other textures left " + std::to_string(TextureCacheUsage().sampledEntries) + " of the previous frame's textures cached");
     Recorder::CountPresent();
     for (std::size_t surface = 0; surface < frame; ++surface) moved[surface] = Sampled(context, block.Surface(frame + surface));
@@ -1882,7 +1887,10 @@ void secondUseTests(const Context& context) {
     Block block(context);
     ClearCachedTextures(context.device);
     Recorder::CountPresent();
-    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    auto warm = Sampled(context, block.Surface(0));
+    const auto bytes = warm->AllocationBytes();
+    const std::weak_ptr<Texture> oldest = warm;
+    warm.reset();
     const auto capacity = static_cast<std::size_t>(Budget / bytes);
     Require(capacity >= 2u && capacity < Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
     for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
@@ -1890,21 +1898,85 @@ void secondUseTests(const Context& context) {
     const std::array ranges{std::pair{address, address + SurfaceBytes}};
     const auto subscription = AgcDriver::GuestMemory::SubscribeWrites(ranges);
     const auto before = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
-    for (unsigned lookup = 0; lookup < 2; ++lookup) {
-        const auto refused = Sampled(context, address);
-        Require(refused->Released(), "a texture refused by the full cache was available for resource-cache reuse");
-    }
+    auto refused = Sampled(context, address);
+    Require(!refused->Released(), "a texture refused by the full cache was marked released while kept for its present");
+    Require(Sampled(context, address) == refused, "a refused texture looked up again in the same present was rebuilt");
     const auto notices = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) - before;
     Require(notices == 0, "two refused texture lookups sent " + std::to_string(notices) + " release notices to the surface subscriber");
     Recorder::CountPresent();
     auto first = Sampled(context, address);
-    Require(TextureCacheUsage().sampledEntries == capacity && first.use_count() == 1, "the first use in a frame of a texture the cache does not hold was cached in place of one the last frame used");
+    Require(first == refused, "a refused texture used again in the next frame was rebuilt");
+    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "a refused texture took the cache over its budget before its second use");
     const auto second = Sampled(context, address);
+    Require(second == first, "a texture used a second time in a frame whose least recently used entry is from the last frame was rebuilt");
     Require(Sampled(context, address) == second, "a texture used a second time in a frame whose least recently used entry is from the last frame was not cached");
+    Require(oldest.expired(), "a refused texture promoted on its second use did not evict the oldest main-cache entry");
     Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture admitted on its second use left the cache over its budget");
     const auto admitted = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
     ClearCachedTextures(context.device);
     Require(second->Released() && AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) > admitted, "evicting the admitted texture did not notify its surface subscriber");
+}
+
+void refusedReuseTests(const Context& context) {
+    Block block(context);
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && capacity + 1u < Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    const auto address = block.Surface(capacity);
+    const auto refused = Sampled(context, address);
+    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "a texture refused by a cache full of this frame's textures took the cache over its budget");
+    for (std::size_t use = 1; use <= 4u; ++use) Require(Sampled(context, address) == refused, "use " + std::to_string(use) + " in the same frame rebuilt a texture the full cache refused");
+    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "reusing a refused texture took the cache over its budget");
+    std::memset(reinterpret_cast<void*>(address), 0x3c, SurfaceBytes);
+    const auto changed = Sampled(context, address);
+    Require(changed != refused, "a refused texture was reused after its guest memory changed in the same frame");
+    Require(Sampled(context, address) == changed, "the texture rebuilt after a guest write was not reused for the rest of the frame");
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Require(Sampled(context, address) == changed, "a refused texture the next frame used again was rebuilt");
+    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "a refused texture reused in the next frame took the cache over its budget");
+    if (!RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest)) Require(TextureCacheUsage().digestEntries == capacity && TextureCacheUsage().snapshotBytes == 0, "a refused snapshot admitted on its second use kept its host copy instead of page digests");
+    Recorder::CountPresent();
+    Sampled(context, block.Surface(0));
+    Require(!changed->Released(), "a refused texture used in the frame that just ended was released at its present");
+    Recorder::CountPresent();
+    Sampled(context, block.Surface(0));
+    Require(changed->Released(), "a refused texture no frame used since was not marked released when the next frame ended");
+    ClearCachedTextures(context.device);
+}
+
+void refusedBudgetTests(const Context& context) {
+    Block block(context);
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && (Surfaces - capacity) * bytes > Budget, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    std::vector<std::weak_ptr<Texture>> refused;
+    for (std::size_t surface = capacity; surface < Surfaces; ++surface) refused.push_back(Sampled(context, block.Surface(surface)));
+    std::uint64_t kept = 0;
+    std::size_t live = 0;
+    for (const auto& texture : refused) {
+        if (const auto held = texture.lock()) {
+            kept += held->AllocationBytes();
+            ++live;
+        }
+    }
+    Require(kept <= Budget, "a frame that refused " + std::to_string(refused.size()) + " textures kept " + std::to_string(live) + " of them alive, " + std::to_string(kept >> 10u) + " KiB, past the " + std::to_string(Budget >> 10u) + " KiB budget");
+    Require(live != 0u && live < refused.size(), "a frame that refused " + std::to_string(refused.size()) + " textures over the budget kept " + std::to_string(live) + " of them, expected some but not all");
+    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "refusing a frame of textures past the kept budget took the cache over its budget");
+    const auto released = ReleaseTextureCaches(~std::uint64_t{0});
+    Require(released != 0 && TextureCacheUsage().sampledEntries == 0 && TextureCacheUsage().sampledBytes == 0, "a full ReleaseTextureCaches left sampled textures cached");
+    for (const auto& texture : refused) Require(texture.expired(), "a full ReleaseTextureCaches did not release a texture the cache refused to admit");
+    ClearCachedTextures(context.device);
 }
 
 bool staleFrameTests(const Context& context) {
@@ -1927,7 +1999,8 @@ bool staleFrameTests(const Context& context) {
             std::printf("attempt %u: filling the cache took %lld ms, so its least recently used entry may already be stale\n", attempt, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(filled).count()));
             continue;
         }
-        Require(early.expired() && !made[0].expired(), "a texture first used in a frame whose least recently used entry was used just before was cached in place of it");
+        Require(!early.expired() && !made[0].expired(), "a texture first used in a frame whose least recently used entry was used just before was not kept for its frame, or took the cache over its budget");
+        Require(TextureCacheUsage().sampledEntries == capacity, "a refused texture took the sampled cache over its budget");
         std::this_thread::sleep_for(RecentUse * 2);
         Require(Sampled(context, block.Surface(capacity - 1u)) == made[capacity - 1u].lock(), "the last texture of the frame was not found cached 400 ms later");
         const std::weak_ptr<Texture> late = Sampled(context, block.Surface(capacity + 1u));
@@ -2030,6 +2103,249 @@ void VKAPI_PTR ReportBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*
         reported->heapBudget[heap] = ReportedBudget;
         reported->heapUsage[heap] = ReportedUsage;
     }
+}
+
+void VKAPI_PTR ReportFull(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = ReportedBudget;
+        reported->heapUsage[heap] = ReportedBudget;
+    }
+}
+
+void refusedPressureTests(Context context) {
+    const auto unpressed = context;
+    context.memoryProperties2 = &ReportFull;
+    Block block(context);
+    ClearCachedTextures(context.device);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && capacity < Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    std::vector<std::weak_ptr<Texture>> refused;
+    for (std::size_t surface = capacity; surface < Surfaces; ++surface) refused.push_back(Sampled(context, block.Surface(surface)));
+    std::size_t live = 0;
+    for (const auto& texture : refused) live += !texture.expired();
+    Require(live == 0u, "a device that reports its memory budget used up kept " + std::to_string(live) + " of " + std::to_string(refused.size()) + " refused textures alive past their use");
+    ClearCachedTextures(context.device);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    SampledTextureCacheBudget(unpressed);
+}
+
+struct TransientProbe {
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint32_t heap = 0;
+    std::uint64_t heapBudget = 8ull << 30u;
+    std::uint64_t other = 0;
+    std::uint64_t extra = 0;
+    bool includeSampled = true;
+} transientProbe;
+
+void VKAPI_PTR ReportTransientProbe(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    const auto sampled = transientProbe.includeSampled && transientProbe.device != VK_NULL_HANDLE ? SampledTextureMemory(transientProbe.device)[transientProbe.heap] : 0u;
+    const auto usage = transientProbe.other + transientProbe.extra + sampled;
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = transientProbe.heapBudget;
+        reported->heapUsage[heap] = usage;
+    }
+}
+
+std::uint64_t usageBesideSampled = 0;
+
+struct TransientTestCleanup {
+    ~TransientTestCleanup() {
+        transientProbe = {};
+        usageBesideSampled = 0;
+        OverrideSampledBudgetFloorForTest(0);
+        if (device != VK_NULL_HANDLE) ClearCachedTextures(device);
+    }
+    VkDevice device = VK_NULL_HANDLE;
+};
+
+void refusedExpiryTests(const Context& context) {
+    TransientTestCleanup cleanup{context.device};
+    Block block(context);
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && capacity < Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    std::weak_ptr<Texture> kept = Sampled(context, block.Surface(capacity));
+    Require(!kept.expired() && !kept.lock()->Released(), "a texture refused by the full cache was not kept for its present");
+    Recorder::CountPresent();
+    Require(!kept.expired(), "a kept texture was released before its next present ended");
+    Recorder::CountPresent();
+    Require(kept.expired(), "a kept texture survived past its next present when presentation advanced without a sampled lookup");
+    const auto expiryScans = SampledTransientExpiryScansForTest();
+    TextureCacheUsage();
+    TextureCacheUsage();
+    Require(SampledTransientExpiryScansForTest() == expiryScans, "a repeated cache use in the same present walked all kept textures again");
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Recorder::CountPresent();
+    std::weak_ptr<Texture> gap = Sampled(context, block.Surface(capacity + 1u));
+    Require(!gap.expired() && !gap.lock()->Released(), "a texture refused after a present gap was not kept for its present");
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    const auto again = Sampled(context, block.Surface(capacity + 1u));
+    Require(again != nullptr && gap.expired(), "a texture kept across an empty present was not dropped at its next present");
+    ClearCachedTextures(context.device);
+}
+
+void transientRoomTests(Context context) {
+    TransientTestCleanup cleanup{context.device};
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the transient room fixture needs a device-local heap");
+    Block block(context);
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && capacity + 2u <= Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    const std::uint64_t heapBudget = 8ull << 30u;
+    const std::uint64_t limit = heapBudget - heapBudget / 16u;
+    transientProbe = {};
+    transientProbe.device = context.device;
+    transientProbe.heap = *heap;
+    transientProbe.heapBudget = heapBudget;
+    transientProbe.includeSampled = true;
+    context.memoryProperties2 = ReportTransientProbe;
+    const auto fillFrame = [&] {
+        ClearCachedTextures(context.device);
+        Recorder::CountPresent();
+        for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+        Recorder::CountPresent();
+        for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+        Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the transient room fixture did not fill its main cache");
+    };
+    std::weak_ptr<Texture> keptWeak;
+    {
+        const std::uint64_t desiredRoom = bytes + bytes / 2u;
+        transientProbe.extra = 0;
+        transientProbe.other = limit > capacity * bytes + desiredRoom ? limit - capacity * bytes - desiredRoom : 0u;
+        fillFrame();
+        {
+            auto first = Sampled(context, block.Surface(capacity));
+            Require(!first->Released(), "a refused texture within the reported heap room was not kept");
+            keptWeak = first;
+        }
+        auto reused = Sampled(context, block.Surface(capacity));
+        Require(reused == keptWeak.lock(), "a kept texture within the reported heap room was rebuilt on reuse");
+        Require(!reused->Released(), "a kept texture within the reported heap room was released on reuse");
+        reused.reset();
+        Require(!keptWeak.expired(), "a kept texture was dropped while it fitted the reported heap room");
+        const auto roomBefore = SampledTransientRoomForTest(context);
+        Require(roomBefore != 0 && roomBefore <= desiredRoom + bytes, "the reported heap room left an unexpected transient room of " + std::to_string(roomBefore) + " bytes");
+        transientProbe.extra = heapBudget;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        auto overLimit = Sampled(context, block.Surface(capacity));
+        Require(overLimit->Released(), "a kept texture reused after the heap went over the limit was not released");
+        Require(SampledTransientRoomForTest(context) == 0, "a heap over the limit still left transient room");
+        overLimit.reset();
+        Require(keptWeak.expired(), "a kept texture was still held after reuse past the heap limit");
+    }
+    {
+        transientProbe.extra = 0;
+        transientProbe.other = limit > capacity * bytes + bytes / 2u ? limit - capacity * bytes - bytes / 2u : 0u;
+        fillFrame();
+        auto overRoom = Sampled(context, block.Surface(capacity));
+        Require(overRoom->Released(), "a refused texture allocated past the reported heap limit was kept");
+        Require(SampledTransientRoomForTest(context) == 0, "a heap allocation past the limit still left transient room");
+        overRoom.reset();
+    }
+    transientProbe.includeSampled = false;
+    transientProbe.other = limit > (1ull << 20u) ? limit - (1ull << 20u) : 0u;
+    ClearCachedTextures(context.device);
+    const auto roomAtEmpty = SampledTransientRoomForTest(context);
+    Require(roomAtEmpty == (1ull << 20u), "the fixed reported heap did not leave 1 MiB of transient room after a clear, left " + std::to_string(roomAtEmpty));
+    {
+        auto grown = Sampled(context, block.Surface(0));
+        const auto grownBytes = grown->AllocationBytes();
+        const auto roomAfterMain = SampledTransientRoomForTest(context);
+        Require(roomAfterMain < roomAtEmpty && roomAfterMain + grownBytes <= roomAtEmpty, "growing the main cache by " + std::to_string(grownBytes) + " bytes did not reduce the transient room by as much (" + std::to_string(roomAtEmpty) + " to " + std::to_string(roomAfterMain) + ")");
+    }
+    ClearCachedTextures(context.device);
+    const auto storageRoomStart = SampledTransientRoomForTest(context);
+    const auto storageBefore = TextureCacheUsage().storageBytes;
+    {
+        auto storage = CachedStorageSurface(context, Resource(block.Surface(0)));
+        const auto storageBytes = TextureCacheUsage().storageBytes - storageBefore;
+        const auto roomAfterStorage = SampledTransientRoomForTest(context);
+        Require(storageBytes != 0 && roomAfterStorage < storageRoomStart && roomAfterStorage + storageBytes <= storageRoomStart, "growing the storage cache by " + std::to_string(storageBytes) + " bytes did not reduce the transient room by as much (" + std::to_string(storageRoomStart) + " to " + std::to_string(roomAfterStorage) + ")");
+    }
+    ClearCachedTextures(context.device);
+    const auto liveStorageStart = SampledTransientRoomForTest(context);
+    {
+        auto uncached = StorageTexture::Create(context, *context.detiler, Resource(block.Surface(0)), 0);
+        Require(uncached != nullptr, "the live storage image fixture did not create a storage image");
+        const auto roomWithLive = SampledTransientRoomForTest(context);
+        Require(roomWithLive < liveStorageStart, "a live storage image outside the cache did not reduce the transient room (" + std::to_string(liveStorageStart) + " to " + std::to_string(roomWithLive) + ")");
+        uncached.reset();
+    }
+    ClearCachedTextures(context.device);
+}
+
+void transientAutomaticTests(Context context) {
+    TransientTestCleanup cleanup{context.device};
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the automatic transient budget fixture needs a device-local heap");
+    auto staticContext = context;
+    staticContext.memoryProperties2 = nullptr;
+    const auto staticHeap = LargestDeviceLocalHeap(staticContext.BudgetMemory());
+    Require(staticHeap.has_value(), "the automatic transient budget fixture needs a device-local heap without the memory budget extension");
+    staticContext.memory.memoryHeaps[*staticHeap].size = 8ull << 30u;
+    ClearCachedTextures(context.device);
+    const auto staticBudget = SampledTextureCacheBudget(staticContext);
+    const auto staticRoom = SampledTransientRoomForTest(staticContext);
+    Require(staticBudget == (2ull << 30u), "the static sampled budget on an 8 GiB heap is " + std::to_string(staticBudget) + " bytes, not 2 GiB");
+    Require(staticRoom == (256ull << 20u) && staticRoom < staticBudget, "the transient room without VK_EXT_memory_budget is " + std::to_string(staticRoom) + " bytes, expected a bounded 256 MiB below the 2 GiB budget");
+    const std::uint64_t heapBudget = 8ull << 30u;
+    const std::uint64_t floor = 1ull << 20u;
+    const auto reserve = demandBudgetForTest() ? (256ull << 20u) + heapBudget / 16u : TextureCacheBudget(context.memory) + heapBudget / 8u;
+    transientProbe = {};
+    transientProbe.device = context.device;
+    transientProbe.heap = *heap;
+    transientProbe.heapBudget = heapBudget;
+    transientProbe.includeSampled = true;
+    transientProbe.other = heapBudget > reserve + floor ? heapBudget - reserve - floor : 0u;
+    context.memoryProperties2 = ReportTransientProbe;
+    OverrideSampledBudgetFloorForTest(floor);
+    ClearCachedTextures(context.device);
+    try {
+        Block block(context);
+        Recorder::CountPresent();
+        Require(SampledTextureCacheBudget(context) == floor, "the automatic sampled budget with the reported heap is " + std::to_string(SampledTextureCacheBudget(context)) + " bytes, not the test floor of 1 MiB");
+        const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+        const auto capacity = static_cast<std::size_t>(floor / bytes);
+        Require(capacity >= 2u && capacity + 1u < Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB floor does not fit as planned");
+        for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+        Recorder::CountPresent();
+        for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+        Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= floor, "the automatic budget did not fill its main cache");
+        std::vector<std::weak_ptr<Texture>> refused;
+        for (std::size_t surface = capacity; surface < Surfaces; ++surface) refused.push_back(Sampled(context, block.Surface(surface)));
+        std::size_t live = 0;
+        for (const auto& texture : refused) live += !texture.expired();
+        Require(live != 0u, "with the automatic budget and an 8 GiB reported heap, a full main cache kept none of the " + std::to_string(refused.size()) + " refused textures");
+        Require(live < refused.size(), "the automatic budget kept every refused texture past its 1 MiB floor");
+        Require(!refused.front().expired(), "the first refused texture the automatic budget had room for was not kept");
+        const auto reused = Sampled(context, block.Surface(capacity));
+        Require(reused == refused.front().lock(), "a refused texture the automatic budget kept was rebuilt on reuse");
+        Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= floor, "reusing a refused texture with the automatic budget took the main cache over its floor");
+    } catch (...) {
+        transientProbe = {};
+        throw;
+    }
+    ClearCachedTextures(context.device);
 }
 
 struct BudgetReportAgeProbe {
@@ -2662,8 +2978,6 @@ void storageMemoryTests(Context context) {
     std::printf("reported heap budget %llu MiB with %llu MiB in use: storage image cache budget %llu MiB\n", static_cast<unsigned long long>(ReportedBudget >> 20u), static_cast<unsigned long long>(PressedUsage >> 20u), static_cast<unsigned long long>(pressed >> 20u));
 }
 
-std::uint64_t usageBesideSampled = 0;
-
 void VKAPI_PTR ReportSampledUse(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
     auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
     for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
@@ -2748,6 +3062,106 @@ void storageReclaimTests(Context context) {
     Require(alive() == "x------x", "a shortfall larger than the idle textures released a held texture or one used in this present, or kept an idle one (" + alive() + ")");
     Require(last == grown + 4u * each && TextureCacheUsage().sampledEntries == 2, "the storage image cache budget did not grow by the four idle textures released");
     std::printf("storage image cache budget %llu KiB: +%llu KiB for a 2-texture shortfall, +%llu KiB when every idle texture is released; held and current textures stayed\n", static_cast<unsigned long long>(before >> 10u), static_cast<unsigned long long>((grown - before) >> 10u), static_cast<unsigned long long>((last - grown) >> 10u));
+}
+
+void transientReclaimTests(Context context) {
+    TransientTestCleanup cleanup{context.device};
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the transient reclaim fixture needs a device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, ReportedBudget);
+    Block block(context);
+    const std::uint64_t heapBudget = 8ull << 30u;
+    const std::uint64_t floor = 1ull << 20u;
+    const auto reserve = demandBudgetForTest() ? (256ull << 20u) + heapBudget / 16u : TextureCacheBudget(context.memory) + heapBudget / 8u;
+    transientProbe = {};
+    transientProbe.device = context.device;
+    transientProbe.heap = *heap;
+    transientProbe.heapBudget = heapBudget;
+    transientProbe.includeSampled = true;
+    transientProbe.other = heapBudget > reserve + floor ? heapBudget - reserve - floor : 0u;
+    context.memoryProperties2 = ReportTransientProbe;
+    OverrideSampledBudgetFloorForTest(floor);
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(floor / bytes);
+    Require(capacity >= 2u && capacity < Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB floor does not fit as planned");
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    std::weak_ptr<Texture> kept = Sampled(context, block.Surface(capacity));
+    Require(!kept.expired() && !kept.lock()->Released(), "a texture refused by the full cache was not kept for storage reclaim");
+    Recorder::CountPresent();
+    OverrideSampledBudgetFloorForTest(0);
+    const auto liveSampled = SampledTextureMemory();
+    const auto headroom = ReportedBudget / (demandBudgetForTest() ? 16u : 8u);
+    const std::uint64_t left = (512ull << 20u) + (1ull << 20u);
+    usageBesideSampled = ReportedBudget > headroom + liveSampled + left ? ReportedBudget - headroom - liveSampled - left : 0u;
+    context.memoryProperties2 = ReportSampledUse;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto before = StorageTextureCacheBudget(context);
+    const auto grown = StorageTextureCacheBudget(context, before + bytes, true);
+    Require(kept.expired(), "reclaiming sampled textures for a storage image did not release an idle kept texture");
+    Require(TextureCacheUsage().sampledEntries == capacity, "reclaiming an idle kept texture for a storage image evicted main cache entries used in the current or previous present");
+    Require(grown == before + bytes, "reclaiming an idle kept texture for a storage image grew the budget from " + std::to_string(before) + " to " + std::to_string(grown) + " instead of by its " + std::to_string(bytes) + " bytes");
+    ClearCachedTextures(context.device);
+}
+
+void transientViewTests(const Context& context) {
+    if (context.hostImportAlignment == 0) {
+        std::puts("host imports unavailable: transient views of storage images not tested");
+        return;
+    }
+    TransientTestCleanup cleanup{context.device};
+    Block snapshots(context);
+    Block views(context);
+    if (HostImportFor(context, views.Surface(0), BlockBytes) == nullptr) {
+        std::puts("host import of the texture block refused: transient views of storage images not tested");
+        return;
+    }
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, snapshots.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && capacity < Surfaces, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, snapshots.Surface(surface));
+    Recorder::CountPresent();
+    for (std::size_t surface = 0; surface < capacity; ++surface) Sampled(context, snapshots.Surface(surface));
+    const auto repackWords = Descriptor(views.Surface(0), Side, 43);
+    std::weak_ptr<Texture> kept;
+    std::weak_ptr<StorageTexture> source;
+    {
+        auto copy = CachedSampledTexture(context, repackWords);
+        Require(copy != nullptr && copy->SharedStorageSource() != nullptr, "the repacked view of the storage image did not keep its source");
+        Require(copy->AllocationBytes() != 0, "the repacked view allocated no copy image for the transient test");
+        Require(!copy->Released(), "a repacked view refused by the full cache was not kept for its present");
+        kept = copy;
+        source = copy->SharedStorageSource();
+    }
+    Require(StorageImageCached(context, source.lock().get()), "the kept repacked view's source is not cached");
+    for (std::size_t surface = 1; surface < Surfaces; ++surface) CachedStorageSurface(context, Resource(views.Surface(surface)));
+    Require(!StorageImageCached(context, source.lock().get()), "storage images over the entry cap did not evict the kept view's source");
+    Require(kept.expired(), "a kept sampled view held its evicted storage image until the next present");
+    {
+        auto second = CachedSampledTexture(context, repackWords);
+        Require(second != nullptr && second->SharedStorageSource() != nullptr, "the second repacked view of the storage image did not keep its source");
+        Require(!second->Released(), "the second repacked view refused by the full cache was not kept for its present");
+        std::weak_ptr<Texture> secondKept = second;
+        std::weak_ptr<StorageTexture> secondSource = second->SharedStorageSource();
+        second.reset();
+        Require(StorageImageCached(context, secondSource.lock().get()), "the second kept view's source is not cached");
+        secondSource.lock()->SetCached(false);
+        auto reused = CachedSampledTexture(context, repackWords);
+        Require(reused != secondKept.lock(), "a kept sampled view whose storage source is uncached was reused");
+        Require(secondKept.expired(), "the kept sampled view over the uncached storage source outlived its replacement");
+        reused.reset();
+        secondSource.reset();
+    }
+    ClearCachedTextures(context.device);
 }
 
 struct RecoveryProbe {
@@ -3604,7 +4018,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy" || mode == "budget-storage-sample-copy-host";
+        const bool dynamicBudget = memory || mode == "transient-auto" || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized" || mode == "budget-storage-sample-copy" || mode == "budget-storage-sample-copy-host";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -3812,6 +4226,14 @@ int main(int argc, char** argv) {
             std::puts("sampled texture memory budget tests passed");
             return 0;
         }
+        if (mode == "transient-auto") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            transientAutomaticTests(context);
+            transientReclaimTests(context);
+            ClearCachedTextures(context.device);
+            std::puts("sampled texture automatic transient budget tests passed");
+            return 0;
+        }
         if (recover) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             recoveryTests(context, mode);
@@ -3836,6 +4258,12 @@ int main(int argc, char** argv) {
             frameTests(context);
             shrinkTests(context);
             secondUseTests(context);
+            refusedReuseTests(context);
+            refusedBudgetTests(context);
+            refusedPressureTests(context);
+            refusedExpiryTests(context);
+            transientRoomTests(context);
+            transientViewTests(context);
             earlyMissTests(context);
             collidingKeyTests(context);
             allocationIdentityTests(context);

@@ -3337,6 +3337,7 @@ void Recorder::CountPresent() {
     }
     submissionsAtPresent.store(submissionSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
     ReferenceStorage::Shared().ReleaseIdle();
+    ExpireTransientTextures();
 }
 
 std::uint64_t Recorder::Presents() {
