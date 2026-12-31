@@ -54,6 +54,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -150,7 +151,7 @@ LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6
     data->acceleration = nullptr;
     data->accelerationIncludingGravity = nullptr;
     data->rotationRate = nullptr;
-    data->interval = {};
+    std::memset(&data->interval, 0, sizeof(data->interval));
     return LegacyDeviceRef<LegacyDeviceMotionData>(data);
 }
 
