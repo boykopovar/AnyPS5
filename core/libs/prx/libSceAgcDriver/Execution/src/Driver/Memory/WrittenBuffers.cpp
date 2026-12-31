@@ -106,7 +106,7 @@ void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint6
     if (ranges.empty()) return;
     std::lock_guard lock(mutex);
     auto& noted = writes[program];
-    std::erase_if(noted, [&](const auto& entry) { return entry.second + HeldFrames < frame; });
+    std::erase_if(noted, [&](const auto& entry) { return entry.second < frame; });
     for (const auto& range : ranges) noted[range] = frame;
     any.store(true, std::memory_order_release);
 }
@@ -121,7 +121,7 @@ void SkippedWrites::Forget(std::uint64_t program) {
 std::optional<std::uint64_t> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame) {
     if (Empty()) return std::nullopt;
     std::lock_guard lock(mutex);
-    for (auto& [program, noted] : writes) std::erase_if(noted, [&](const auto& entry) { return entry.second + HeldFrames < frame; });
+    for (auto& [program, noted] : writes) std::erase_if(noted, [&](const auto& entry) { return entry.second < frame; });
     std::erase_if(writes, [](const auto& entry) { return entry.second.empty(); });
     any.store(!writes.empty(), std::memory_order_release);
     for (const auto& [program, noted] : writes) {

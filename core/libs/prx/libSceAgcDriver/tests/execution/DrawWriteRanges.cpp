@@ -283,13 +283,11 @@ int main() {
         AgcDriver::DriverDetail::SkippedWrites skipped;
         constexpr std::uint64_t writer = 0x1000;
         constexpr std::uint64_t reader = 0x2000;
-        constexpr auto held = AgcDriver::DriverDetail::SkippedWrites::HeldFrames;
         skipped.Note(writer, {{0x100, 0x200}}, 5);
         Require(skipped.Writer(reader, {{0x1ff, 0x300}}, 5) == writer, "a reader of a skipped dispatch's output is not held");
         Require(!skipped.Writer(reader, {{0x200, 0x300}}, 5), "a reader next to a skipped dispatch's output is held");
         Require(!skipped.Writer(writer, {{0x100, 0x200}}, 5), "a dispatch is held by its own skipped output");
-        Require(skipped.Writer(reader, {{0x100, 0x200}}, 5 + held) == writer, "a reader is released before the held frames pass");
-        Require(!skipped.Writer(reader, {{0x100, 0x200}}, 6 + held) && skipped.Empty(), "a reader stays held by a dispatch the title no longer issues");
+        Require(!skipped.Writer(reader, {{0x100, 0x200}}, 6) && skipped.Empty(), "a reader that comes before the skipped dispatch in the next frame is held");
         skipped.Note(writer, {{0x100, 0x200}}, 5);
         skipped.Forget(writer);
         Require(!skipped.Writer(reader, {{0x100, 0x200}}, 5), "a reader stays held once the skipped dispatch ran");

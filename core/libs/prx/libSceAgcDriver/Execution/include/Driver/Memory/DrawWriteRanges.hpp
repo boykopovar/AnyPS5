@@ -24,7 +24,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
 class SkippedWrites {
 public:
     using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
-    static constexpr std::uint64_t HeldFrames = 2;
 
     void Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame);
     void Forget(std::uint64_t program);
