@@ -65,6 +65,23 @@ bool ThrowsFailure(Function function) {
     return false;
 }
 
+template <typename Function>
+bool ThrowsFailureWithMessage(Function function, const char* expected) {
+    try {
+        function();
+    } catch (...) {
+        const auto* type = reinterpret_cast<const LibcException::TypeRecord*>(__cxa_current_exception_type_nid_postfix());
+        auto* header = __cxa_current_primary_exception_nid_postfix();
+        if (type == nullptr || type->name == nullptr || std::strcmp(type->name, "NSt8ios_base7failureE") != 0 || header == nullptr) {
+            return false;
+        }
+        const auto* object = static_cast<const LibcException::ExceptionObject*>(header);
+        const char* message = _ZNKSt8ios_base7failure4whatEv_nid_postfix(object);
+        return message != nullptr && std::strstr(message, expected) != nullptr;
+    }
+    return false;
+}
+
 struct GuardedStream {
     std::uint64_t before = 0x12345678;
     GuestLocale::IosBase stream{};
@@ -194,6 +211,12 @@ int main() {
     cleared.stream.exceptions = 0x1;
     Require(ThrowsFailure([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x1, false); }), "clear throws ios_base::failure when eofbit matches exceptions");
     Require(cleared.stream.state == 0x1, "clear stores eofbit before throwing");
+    cleared.stream.exceptions = 0x2;
+    Require(ThrowsFailureWithMessage([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x6, false); }, "ios_base::failbit set"), "clear selects failbit message from masked exception bits");
+    Require(cleared.stream.state == 0x6, "clear preserves unmasked badbit in state");
+    cleared.stream.exceptions = 0x1;
+    Require(ThrowsFailureWithMessage([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x7, false); }, "ios_base::eofbit set"), "clear selects eofbit message from masked exception bits");
+    Require(cleared.stream.state == 0x7, "clear preserves unmasked bits in state");
     bool reraised = false;
     try {
         try {

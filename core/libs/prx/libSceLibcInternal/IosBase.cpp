@@ -137,10 +137,11 @@ void APS5_VABI _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(GuestLo
             throw std::invalid_argument("ios_base::clear: unwritable stream");
         }
     }
-    if ((nextState & exceptions) == 0) return;
+    const std::int32_t filteredState = nextState & exceptions;
+    if (filteredState == 0) return;
     if (reraise) __cxa_rethrow_nid_no_patch();
-    if ((nextState & IosBadBit) != 0) ThrowFailure("ios_base::badbit set");
-    if ((nextState & IosFailBit) != 0) ThrowFailure("ios_base::failbit set");
+    if ((filteredState & IosBadBit) != 0) ThrowFailure("ios_base::badbit set");
+    if ((filteredState & IosFailBit) != 0) ThrowFailure("ios_base::failbit set");
     ThrowFailure("ios_base::eofbit set");
 }
 APS5_EXPORT("QXJCcrXoqpU", _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch);
