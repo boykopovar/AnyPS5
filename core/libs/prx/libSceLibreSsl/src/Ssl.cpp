@@ -353,13 +353,6 @@ void WriteGuest(T* destination, const T& value, const char* function) {
     if (!ok) GuestFault_nid_no_patch(function);
 }
 
-LibreSslSslInternal* GuestInternalPointer(const LibreSslSsl* ssl, const char* function) {
-    auto* const internal = ReadGuest(
-        reinterpret_cast<LibreSslSslInternal* const*>(reinterpret_cast<const std::byte*>(ssl) + offsetof(LibreSslSsl, internal)), function);
-    if (!internal) GuestFault_nid_no_patch(function);
-    return internal;
-}
-
 }
 
 extern "C" {
