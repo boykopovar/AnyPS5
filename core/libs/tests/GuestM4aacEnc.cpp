@@ -193,18 +193,22 @@ void CheckContextCalls() {
 
 void CheckClearContextAndTerminate() {
     g_captureClearContextBatch = true;
-    Require(sceM4aacEncClearContext(0) == 0, "ClearContext: zero handle");
+    Require(Throws([] { sceM4aacEncClearContext(0); }, "not implemented"), "ClearContext: zero handle");
     g_captureClearContextBatch = false;
     Require(g_clearContextSidebandBytes == 8, "ClearContext: 8-byte sideband result");
     Require(g_clearContextStatusWritten, "ClearContext: sideband result written");
-    Require(sceM4aacEncClearContext(-1) == 0, "ClearContext: negative handle");
-    Require(sceM4aacEncClearContext(0x4001) == 0, "ClearContext: handle");
+    Require(Throws([] { sceM4aacEncClearContext(-1); }, "not implemented"), "ClearContext: negative handle");
+    Require(Throws([] { sceM4aacEncClearContext(0x4001); }, "not implemented"), "ClearContext: handle");
+    for (const int32_t invalidContext : {0, 0x12345678, -1}) {
+        int32_t invalid[2] = {invalidContext, -1};
+        errno = 71;
+        Require(sceM4aacEncTerminate(invalid) == static_cast<int32_t>(0x80930002u), "Terminate: invalid context");
+        Require(errno == 71, "Terminate: invalid context errno preserved");
+    }
     std::uint32_t ajmContext = 0;
     Require(sceAjmiInitialize(0, &ajmContext) == 0 && ajmContext != 0, "Terminate: initialize AJMI");
     int32_t context[2] = {static_cast<int32_t>(ajmContext), -1};
-    errno = 71;
-    Require(sceM4aacEncTerminate(context) == 0, "Terminate: finalize");
-    Require(errno == 71, "Terminate: errno preserved");
+    Require(Throws([&] { sceM4aacEncTerminate(context); }, "not implemented"), "Terminate: codec 5 unregister");
     Require(Throws([] { sceM4aacEncTerminate(nullptr); }, "not implemented"), "Terminate: null context has no result");
     Require(Throws([] { sceM4aacEncTerminate(reinterpret_cast<int32_t*>(0x10)); },
                 "called with an input the console module faults on"),

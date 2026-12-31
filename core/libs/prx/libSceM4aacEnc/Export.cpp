@@ -30,6 +30,7 @@ constexpr int32_t ErrorAjmUnavailable = static_cast<int32_t>(0x80A9000Au);
 constexpr int32_t AjmiErrorWait = static_cast<int32_t>(0x80931006u);
 constexpr int32_t AjmiErrorRetry = static_cast<int32_t>(0x80931007u);
 constexpr int32_t AjmErrorInvalidInstance = static_cast<int32_t>(0x80930003u);
+constexpr int32_t AjmErrorInvalidParameter = static_cast<int32_t>(0x80930005u);
 constexpr int32_t AjmErrorMalformedBatch = static_cast<int32_t>(0x80930011u);
 
 constexpr int32_t NoEncoder = -1;
@@ -42,6 +43,7 @@ constexpr uint32_t OutputFormatHighBit = 0x10000u;
 constexpr uint32_t ClearContextJobFlags = 0x2001u;
 constexpr uint32_t ClearContextJobSize = 0x40u;
 constexpr int32_t ClearContextPriority = 0x28;
+constexpr std::uint32_t TerminateCodec = 5u;
 
 std::mutex g_mutex;
 std::uint32_t g_context = 0;
@@ -165,6 +167,7 @@ int32_t APS5_VABI sceM4aacEncClearContext(int32_t m4aacEncHandle) {
     const int32_t waited = sceAjmiBatchWait(g_context, batch, std::numeric_limits<std::uint32_t>::max(), &error);
     if (waited == AjmiErrorWait || waited == AjmiErrorRetry) return ErrorAjmUnavailable;
     if (waited < 0) return MapClearContextError(waited, error);
+    if (status[0] > 0) NotImplemented_nid_no_patch(__func__);
     if (status[0] < 0) return ErrorSetupFailed;
     return waited;
 }
@@ -340,6 +343,9 @@ int APS5_VABI sceM4aacEncTerminate(int32_t* context) {
     const bool copied = GuestCopyIn_nid_no_patch(&ajmContext, context, sizeof(ajmContext));
     errno = savedErrno;
     if (!copied) GuestFault_nid_no_patch(__func__);
+    const int32_t unregistered = RetryAjmi([&] { return sceAjmiModuleUnregister(ajmContext, TerminateCodec); });
+    if (unregistered == AjmErrorInvalidParameter) NotImplemented_nid_no_patch(__func__);
+    if (unregistered < 0) return unregistered;
     return RetryAjmi([&] { return sceAjmiFinalize(ajmContext); });
 }
 
