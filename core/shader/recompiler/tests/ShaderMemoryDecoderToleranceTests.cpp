@@ -433,6 +433,32 @@ void TestGfx1013OnlyFormsDecode() {
     EXPECT_EQ(IsScalarMemoryOpcode(RdnaOpcode::SMovB32), false);
 }
 
+void TestGfx1013ScalarFormsDecodeOperands() {
+    struct EncodedForm {
+        RdnaOpcode op;
+        std::uint32_t word0;
+        bool glc;
+    };
+    constexpr std::uint32_t OffsetAndSoffset = 0x3c012344u;
+    constexpr std::array<EncodedForm, 5> forms{{
+        {RdnaOpcode::SStoreDword, 0xf4400504u, false},
+        {RdnaOpcode::SBufferStoreDwordx4, 0xf4680504u, false},
+        {RdnaOpcode::SAtomicSwap, 0xf6010504u, true},
+        {RdnaOpcode::SAtomicDec, 0xf6310504u, true},
+        {RdnaOpcode::SBufferAtomicCmpswapX2, 0xf5850504u, true},
+    }};
+    for (const auto& form : forms) {
+        const std::array<std::uint32_t, 2> words{form.word0, OffsetAndSoffset};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.op, form.op);
+        EXPECT_EQ(inst.glc, form.glc);
+        EXPECT_EQ(inst.destination.reg, 20u);
+        EXPECT_EQ(inst.source0.reg, 8u);
+        EXPECT_EQ(inst.source1.reg, 30u);
+        EXPECT_EQ(inst.memoryOffset, 0x12344u);
+    }
+}
+
 
 void TestGfx1013OnlyFormsTranslate() {
     const std::array<std::uint32_t, 2> storeWords = {(0x3Du << 26u) | (0x10u << 18u) | (3u << 6u) | 2u, 0x40u};
@@ -822,6 +848,7 @@ int main() {
     Test64BitScalarDescriptorVccLoAndRefusals();
     TestDsSrc2AddressOffsetDecodeAndTranslate();
     TestGfx1013OnlyFormsDecode();
+    TestGfx1013ScalarFormsDecodeOperands();
     TestGfx1013OnlyFormsTranslate();
     TestGfx1013FormsEmit();
     TestGfx1013FormsAllEmit();

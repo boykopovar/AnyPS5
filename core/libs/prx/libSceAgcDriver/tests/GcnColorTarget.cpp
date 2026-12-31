@@ -299,6 +299,44 @@ void LaterSlicesDecode() {
     Check(Failure([base] { DecodeSlice(base, Thin2D, 1u, 4u); }).find("multisampled color views of a later slice of a 2D-tiled array") != std::string::npos, "slice 1 of a 2D-tiled 4x GCN array was accepted");
 }
 
+void MacroTiledBasesDecode() {
+    constexpr std::uint32_t Format16161616 = 12u;
+    constexpr std::uint32_t Float = 7u << 8u;
+    constexpr std::size_t MacroTileBytes = 65536u;
+    constexpr std::size_t BankPeriod = 32768u;
+    static std::byte* const memory = LowMemory(2u * MacroTileBytes);
+    const auto base = AddressOf(memory);
+    if (memory == nullptr || base + 2u * MacroTileBytes > (std::uint64_t{1} << 40u)) {
+        Check(false, "cannot allocate macro tile test memory below 1 TiB");
+        return;
+    }
+    const auto decode = [](std::uint64_t address, std::uint32_t slice = 0) {
+        AgcDriver::Registers cx;
+        cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
+        cx[0x319] = TiledWidth / 8u - 1u;
+        cx[0x31a] = TiledWidth * TiledHeight / 64u - 1u;
+        cx[0x31b] = slice | (slice << 13u);
+        cx[0x31c] = (Format16161616 << 2u) | Float;
+        cx[0x31d] = Thin2D;
+        return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    };
+    const auto target = decode(base + BankPeriod);
+    Check(target.address == base + BankPeriod && target.bytes == MacroTileBytes && target.pipeBankXor == 0u, "a 64-bit 2D-tiled GCN target 32 KiB past a macro tile boundary did not decode at its base");
+    const auto swizzled = decode(base + BankPeriod + (4u << 11u));
+    Check(swizzled.address == base + BankPeriod && swizzled.pipeBankXor == (4u << 11u), "bank 4 in the base of a 2D-tiled GCN target is not a bank swizzle of the surface below it");
+    const auto rotated = decode(base + (12u << 11u), 1u);
+    Check(rotated.address == base + MacroTileBytes && rotated.pipeBankXor == (3u << 11u), "the bank rotation of slice 1 does not add to the bank swizzle of the base modulo 16");
+    const auto piped = decode(base + BankPeriod + (12u << 11u) + (2u << 8u));
+    Check(piped.address == base + BankPeriod && piped.pipeBankXor == ((12u << 11u) | (2u << 8u)), "pipe 2 and bank 12 in the base of a 2D-tiled GCN target are not a swizzle of the surface below it");
+    const auto rotatedPipe = decode(base + (12u << 11u) + (7u << 8u), 1u);
+    Check(rotatedPipe.address == base + MacroTileBytes && rotatedPipe.pipeBankXor == ((3u << 11u) | (7u << 8u)), "the bank rotation of slice 1 changes the pipe swizzle of the base");
+    AgcDriver::Graphics::State merged;
+    merged.colors.push_back(swizzled);
+    merged.colors[0].partialWriteMask = 1u;
+    const auto refusal = Failure([&] { static_cast<void>(AgcDriver::Graphics::ExportTargetMerges(merged)); });
+    Check(refusal.find("swizzle in its base address is not implemented") != std::string::npos, "a shader-merged write to a 2D-tiled GCN target with a swizzled base was not refused");
+}
+
 AgcDriver::Graphics::ColorTarget DecodeLinearGeneral(std::uint32_t format, std::uint32_t pitch, std::uint32_t height, std::uint32_t view, std::uint32_t attrib, std::uint32_t flags) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(AddressOf(colorMemory) >> 8u);
@@ -427,6 +465,7 @@ int main() {
         FastClearedSlicesDecode();
         PaddedTargetsAreCovered();
         LaterSlicesDecode();
+        MacroTiledBasesDecode();
         LinearGeneralTargetsDecode();
         PrtTargetsDecode();
         MultisampledFootprintsAndFills();

@@ -1,5 +1,6 @@
 import argparse
 import ast
+import errno
 import hashlib
 import io
 import json
@@ -14,7 +15,7 @@ import time
 import urllib.request
 import zipfile
 
-from package_release import WEB_FILES
+from package_release import MAX_WEB_ARCHIVE_BYTES, MAX_WEB_EXPANDED_BYTES, WEB_FILES
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_EXPANDED_BYTES = 512 * 1024 * 1024
@@ -136,7 +137,7 @@ def publish_libraries(output, release=None):
             release = load_release(response)
     release = release_metadata(release)
     tag = release["tag_name"]
-    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag):
+    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag) or tag.endswith("."):
         raise ValueError("Invalid release tag")
     manifest = {"tag": tag, "url": release["html_url"], "platforms": {}}
     assets = library_assets(release)
@@ -175,8 +176,8 @@ def publish_libraries(output, release=None):
                     parts = file.filename.removesuffix("/").split("/")
                     if (file.orig_filename != file.filename or not file.filename.startswith("libs/")
                             or any(ord(char) < 32 or char in '\\<>:"|?*' for char in file.filename)
-                            or any(part in ("..", ".", "") or part.endswith((".", " "))
-                                   or re.match(r"(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:\.|$)", part, re.IGNORECASE)
+                            or any(part in ("..", ".", "") or len(part.encode("utf-8")) > 255 or part.endswith((".", " "))
+                                   or re.match(r"(?:con|conin\$|conout\$|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)", part, re.IGNORECASE)
                                    for part in parts)):
                         raise ValueError("Invalid library archive layout")
                     name = file.filename.rstrip("/").lower()
@@ -204,7 +205,7 @@ def publish_libraries(output, release=None):
         finally:
             temporary.unlink(missing_ok=True)
     (output / "release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Published library assets from {tag}")
+    write_stdout(f"Published library assets from {tag}\n")
 
 
 def rename(source, target):
@@ -229,7 +230,7 @@ def publish_release(output):
     matches = [asset for asset in release["assets"] if asset["name"] == name]
     if len(matches) != 1:
         raise ValueError(f"Missing or ambiguous release asset: {name}; publish a release with the web converter")
-    asset = asset_metadata(matches[0], 128 * 1024 * 1024)
+    asset = asset_metadata(matches[0], MAX_WEB_ARCHIVE_BYTES)
     library_assets(release)
     with request(asset["browser_download_url"]) as response:
         data = response.read(asset["size"] + 1)
@@ -251,7 +252,7 @@ def publish_release(output):
             files = archive.infolist()
             if any(file.flag_bits & 1 for file in files):
                 raise ValueError(f"Encrypted release archive {asset['name']} is not supported")
-            if any(file.file_size == 0 for file in files) or sum(file.file_size for file in files) > 128 * 1024 * 1024:
+            if any(file.file_size == 0 for file in files) or sum(file.file_size for file in files) > MAX_WEB_EXPANDED_BYTES:
                 raise ValueError("Invalid expanded web release archive size")
             filenames = {file.filename for file in files}
             if len(files) != len(filenames) or "web-release.json" not in filenames:
@@ -295,7 +296,33 @@ def publish_release(output):
     finally:
         if published or not previous.exists():
             shutil.rmtree(temporary)
-    print(f"Published web converter and libraries from {tag} ({metadata['revision']})")
+    write_stdout(f"Published web converter and libraries from {tag} ({metadata['revision']})\n")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -311,7 +338,7 @@ def main(argv=None):
     try:
         if args.release:
             publish_release(output)
-            print(output)
+            write_stdout(f"{output}\n")
             return 0
         for name in ("relinker_wasm.mjs", "relinker_wasm.wasm"):
             if not (output / "native" / name).is_file():
@@ -319,7 +346,7 @@ def main(argv=None):
             if (output / "native" / name).stat().st_size == 0:
                 parser.error(f"Build relinker_wasm first: empty {name}")
         copy_sources(output)
-        print(output)
+        write_stdout(f"{output}\n")
         return 0
     except (OSError, ValueError) as error:
         parser.error(str(error))

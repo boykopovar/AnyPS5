@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -803,6 +804,37 @@ void CheckTextFilter() {
     Require(sceImeClose_nid_postfix() == 0, "close the caret-inside session");
 }
 
+void CheckRefusedFilterKeepsCaret() {
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter refusing a character");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret between two characters");
+    Publish(ImeHostInputKind::Text, "x");
+    Require(Drain().empty(), "a refused character sends no event");
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ab", "a refused character leaves the text");
+    Require(view.caret == 1, "a refused character moved the caret");
+    Publish(ImeHostInputKind::Text, "c");
+    RequireText(Drain().at(0), EventUpdateText, u"acb", 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close the refused character session");
+
+    buffers = Buffers{};
+    std::memcpy(buffers.text, u"a", sizeof(u"a"));
+    param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&ShortenFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter refusing a backspace");
+    Drain();
+    Publish(ImeHostInputKind::Backspace);
+    Require(Drain().empty(), "a refused backspace sends no event");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a", "a refused backspace leaves the text");
+    Require(view.caret == 1, "a refused backspace moved the caret");
+    Require(sceImeClose_nid_postfix() == 0, "close the refused backspace session");
+}
 void CheckHostEvents() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -1202,6 +1234,38 @@ int32_t APS5_VABI NavigateReprotectAndRejectFilter(char16_t*, uint32_t*, const c
     return 1;
 }
 
+int32_t APS5_VABI UpdateAndRejectXFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText, uint32_t sourceTextLength) {
+    if (std::u16string_view(sourceText, sourceTextLength).find(u'x') != std::u16string_view::npos) {
+        g_nestedUpdateRc = sceImeUpdate(Record);
+        return 1;
+    }
+    return StripXFilter(outText, outTextLength, sourceText, sourceTextLength);
+}
+
+void CheckRefusedFilterKeepsNestedCommit() {
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpdateAndRejectXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter that updates before refusing");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret before the nested commit");
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Text, "x");
+    Publish(ImeHostInputKind::Backspace);
+    const auto events = Drain();
+    Require(g_nestedUpdateRc == 0 && events.size() == 1, "nested update delivers its commit");
+    RequireText(events[0], EventUpdateText, u"ab", 1, 1, -1);
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ab", "refusal keeps the nested commit text");
+    Require(view.caret == 1, "refusal moved the caret of a nested commit");
+    Publish(ImeHostInputKind::Text, "c");
+    RequireText(Drain().at(0), EventUpdateText, u"acb", 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close the nested commit session");
+}
+
 int g_failedSetInsideRc = 0;
 
 int32_t APS5_VABI FailingSetInsideAndStripFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
@@ -1209,6 +1273,105 @@ int32_t APS5_VABI FailingSetInsideAndStripFilter(char16_t* outText, uint32_t* ou
     outText[0] = u'a';
     *outTextLength = 1;
     return 0;
+}
+
+enum class OuterFilterResult {
+    StripToOldText,
+    AcceptStaleEdit,
+    Fail,
+};
+
+OuterFilterResult g_outerFilterResult = OuterFilterResult::StripToOldText;
+bool g_outerFilterRan = false;
+
+int32_t APS5_VABI NestedCommitFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                     uint32_t sourceTextLength) {
+    const std::u16string_view source(sourceText, sourceTextLength);
+    if (source.find(u'y') == std::u16string_view::npos) {
+        g_outerFilterRan = true;
+        g_nestedUpdateRc = sceImeUpdate(Record);
+        if (g_outerFilterResult == OuterFilterResult::Fail) return 1;
+        uint32_t length = 0;
+        for (const char16_t unit : source) {
+            if (g_outerFilterResult == OuterFilterResult::StripToOldText && unit == u'x') continue;
+            outText[length++] = (g_outerFilterResult == OuterFilterResult::AcceptStaleEdit && unit == u'x') ? u'X' : unit;
+        }
+        *outTextLength = length;
+        return 0;
+    }
+    return StripXFilter(outText, outTextLength, sourceText, sourceTextLength);
+}
+
+void CheckStaleOuterFilterAfterNestedCommit() {
+    const OuterFilterResult cases[] = {
+        OuterFilterResult::StripToOldText,
+        OuterFilterResult::AcceptStaleEdit,
+        OuterFilterResult::Fail,
+    };
+    for (const OuterFilterResult mode : cases) {
+        Buffers buffers;
+        std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+        Param param = MakeParam(buffers, 8);
+        param.filter = reinterpret_cast<ImeTextFilter>(&NestedCommitFilter);
+        Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for stale outer filter after nested commit");
+        Drain();
+        Caret caret{};
+        caret.index = 1;
+        Require(sceImeSetCaret(&caret) == 0, "caret before stale outer filter edit");
+        g_outerFilterResult = mode;
+        g_outerFilterRan = false;
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Text, "x");
+        Publish(ImeHostInputKind::Text, "y");
+        const auto events = Drain();
+        Require(g_outerFilterRan && g_nestedUpdateRc == 0, "outer filter ran nested commit");
+        Require(events.size() == 1, "stale outer filter emitted an extra event");
+        RequireText(events[0], EventUpdateText, u"ayb", 3, 1, 0);
+        Require(std::u16string(buffers.text) == u"ayb", "stale outer filter changed input buffer");
+        Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == u"ayb",
+                "stale outer filter changed work buffer");
+        ImeKeyboardView view;
+        Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ayb" && view.caret == 3,
+                "stale outer filter desynced session view");
+        Publish(ImeHostInputKind::Text, "z");
+        RequireText(Drain().at(0), EventUpdateText, u"aybz", 4, 3, 1);
+        Require(sceImeClose_nid_postfix() == 0, "close after stale outer filter check");
+    }
+
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&NestedCommitFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for shifted key stale outer filter");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret before shifted key stale outer filter");
+    Pad(0);
+    const std::u16string lower = SelectedLabel();
+    Press(PadL2);
+    const std::u16string upper = SelectedLabel();
+    Require(upper != lower && upper != u"x" && upper != u"y" && lower != u"y" &&
+                ShiftSymbol() == ImeKeySymbol::ShiftFilled,
+            "shift activates before stale outer filter");
+    g_outerFilterResult = OuterFilterResult::Fail;
+    g_outerFilterRan = false;
+    g_nestedUpdateRc = -1;
+    Press(PadCross);
+    Publish(ImeHostInputKind::Text, "y");
+    const std::u16string expected = u"a" + upper + u"yb";
+    const auto events = Drain();
+    Require(g_outerFilterRan && g_nestedUpdateRc == 0, "shifted key outer filter ran nested commit");
+    Require(events.size() == 1, "shifted key stale outer filter emitted an extra event");
+    RequireText(events[0], EventUpdateText, expected, 3, 2, 1);
+    Require(std::u16string(buffers.text) == expected, "shifted key stale outer filter changed input buffer");
+    Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == expected,
+            "shifted key stale outer filter changed work buffer");
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline,
+            "nested commit retaining shifted key must keep one-shot shift consumed");
+    Press(PadCross);
+    RequireText(Drain().at(0), EventUpdateText, u"a" + upper + u"y" + lower + u"b", 4, 3, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close after shifted key stale outer filter");
 }
 
 void CheckGuardedFilteredEditCaretRollback() {
@@ -1471,6 +1634,9 @@ int main() {
     CheckMultiline();
     CheckCaretSurrogateBoundary();
     CheckTextFilter();
+    CheckRefusedFilterKeepsCaret();
+    CheckRefusedFilterKeepsNestedCommit();
+    CheckStaleOuterFilterAfterNestedCommit();
     CheckHostEvents();
     CheckMultilineHostNavigation();
     CheckMalformedHostText();

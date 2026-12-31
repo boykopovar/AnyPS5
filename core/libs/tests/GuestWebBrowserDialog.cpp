@@ -5,6 +5,9 @@
 #include "prx/libSceIme/include/PsnDialogNotice.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
+#include "prx/libSceSystemService/HostUrlBackends.hpp"
+#include "prx/libSceSystemService/libSceSystemService.hpp"
+#include "GuestSystemServiceOpenUrlFakes.hpp"
 #include <algorithm>
 #include <barrier>
 #include <cerrno>
@@ -65,6 +68,124 @@ template <typename T>
 void SetBase(T& param) {
     param.base.size = sizeof(param.base);
     param.base.magic = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&param)) - 1060003575u;
+}
+
+void SetOpenUrls(const char* value) {
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_OPEN_URLS", value == nullptr ? "" : value) == 0);
+#else
+    if (value == nullptr) Require(unsetenv("ANYPS5_OPEN_URLS") == 0);
+    else Require(setenv("ANYPS5_OPEN_URLS", value, 1) == 0);
+#endif
+}
+
+void RequireHostPages() {
+    const std::string page = "https://example.com/terms";
+    CountingLauncher launcher;
+    CountingConfirmation confirmation;
+    FakeClock clock;
+    SystemServiceSetUrlHandlers_nid_no_patch(&launcher, &confirmation, &clock);
+    WebBrowserDialogAllowList allowList{};
+    allowList.size = sizeof(allowList);
+    allowList.addresses[0] = "example.com";
+    WebBrowserDialogParam param{};
+    SetBase(param);
+    param.size = sizeof(param);
+    param.mode = 1;
+    param.userId = 0x10000000;
+    param.url = page.c_str();
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceWebBrowserDialogInitialize() == 0);
+
+    const auto noticeAfter = [&](auto open) {
+        PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Show);
+        ModalDialogReset_nid_postfix(ModalDialogAnyOwner);
+        errno = 71;
+        Require(open() == 0);
+        Require(errno == 71);
+        clock.Advance(OPEN_URL_DECLINE_COOLDOWN);
+        Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_FINISHED);
+        WebBrowserDialogResult result{};
+        Require(sceWebBrowserDialogGetResult(&result) == 0);
+        Require(result.result == COMMON_DIALOG_RESULT_USER_CANCELED);
+        return GenericNoticeShown();
+    };
+    const auto open = [&] { return sceWebBrowserDialogOpen(&param); };
+
+    for (const char* off : {static_cast<const char*>(nullptr), "never"}) {
+        SetOpenUrls(off);
+        Require(noticeAfter(open));
+        Require(launcher.Count() == 0 && confirmation.Count() == 0);
+    }
+
+    SetOpenUrls("always");
+    Require(!noticeAfter(open));
+    Require(noticeAfter([&] { return sceWebBrowserDialogOpenForPredeterminedContent(&param, &allowList); }));
+    Require(launcher.Count() == 1);
+    Require(!noticeAfter([&] { return libSceWebBrowserDialogUnknown_8r4EJ3FiX4w_nid_no_patch(&param); }));
+    Require(launcher.launched == std::vector<std::string>(2, page) && confirmation.Count() == 0);
+
+    SetOpenUrls("ask");
+    Require(noticeAfter([&] { return sceWebBrowserDialogOpenForPredeterminedContent(&param, &allowList); }));
+    Require(launcher.Count() == 2 && confirmation.Count() == 0);
+    Require(!noticeAfter(open));
+    Require(launcher.Count() == 3 && confirmation.asked == std::vector<std::string>{page});
+    confirmation.answer = false;
+    Require(!noticeAfter(open));
+    Require(launcher.Count() == 3 && confirmation.Count() == 2);
+    confirmation.answer = true;
+    confirmation.available = false;
+    Require(noticeAfter(open));
+    Require(launcher.Count() == 3 && confirmation.Count() == 3);
+    confirmation.available = true;
+    confirmation.blocking = true;
+    std::thread first([&] { Require(sceWebBrowserDialogOpen(&param) == 0); });
+    confirmation.WaitUntilAsked(4);
+    Require(!noticeAfter(open));
+    Require(launcher.Count() == 3 && confirmation.Count() == 4);
+    confirmation.Release();
+    first.join();
+    Require(launcher.Count() == 4 && confirmation.Count() == 4);
+
+    SetOpenUrls("always");
+    launcher.result = false;
+    Require(noticeAfter(open));
+    Require(launcher.Count() == 5);
+    launcher.result = true;
+
+    const auto refused = [&] {
+        Require(noticeAfter(open));
+        Require(launcher.Count() == 5 && confirmation.Count() == 4);
+    };
+    param.size = sizeof(param) - 8;
+    refused();
+    param.size = sizeof(param);
+    param.base.magic ^= 1u;
+    refused();
+    param.base.magic ^= 1u;
+    const std::string longest = "https://example.com/" + std::string(HOST_URL_MAX_LENGTH - 20, 'a');
+    const std::string tooLong = longest + "a";
+    for (const char* url : {static_cast<const char*>(nullptr), reinterpret_cast<const char*>(0x10), "", "file:///etc/passwd", "psno:", "https://user:pw@example.com/", tooLong.c_str()}) {
+        param.url = url;
+        refused();
+    }
+    param.url = longest.c_str();
+    Require(!noticeAfter(open));
+    Require(launcher.Count() == 6 && launcher.launched.back() == longest);
+
+    param.url = page.c_str();
+    for (std::size_t attempt = 0; attempt < OPEN_URL_MAX_ATTEMPTS; ++attempt) Require(sceWebBrowserDialogOpen(&param) == 0);
+    Require(launcher.Count() == 6 + OPEN_URL_MAX_ATTEMPTS);
+    Require(sceWebBrowserDialogOpen(&param) == 0);
+    Require(sceSystemServiceLaunchWebBrowser(page.c_str()) == static_cast<int>(0x8002002Du));
+    Require(launcher.Count() == 6 + OPEN_URL_MAX_ATTEMPTS);
+
+    SetOpenUrls(nullptr);
+    SystemServiceSetUrlHandlers_nid_no_patch(nullptr, nullptr, nullptr);
+    ModalDialogReset_nid_postfix(ModalDialogAnyOwner);
+    ModalDialogSetPresenter_nid_postfix(false);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Silent);
+    Require(sceWebBrowserDialogTerminate() == 0);
 }
 
 bool EventZeroed(const WebBrowserDialogEvent& event) {
@@ -472,6 +593,7 @@ int main() {
     RequireRequests(param);
     RequireSerializedLifecycle(param);
     RequireNotices(param);
+    RequireHostPages();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;

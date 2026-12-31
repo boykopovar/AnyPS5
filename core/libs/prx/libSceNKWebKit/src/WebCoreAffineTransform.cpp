@@ -28,10 +28,12 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedOptional.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace WebCore {
@@ -59,6 +61,21 @@ bool IsIdentityOrTranslation(const AffineTransform& t) {
 
 double Rad2Deg(double r) {
     return r * 180.0 / kPiDouble;
+}
+
+std::optional<AffineTransform> Inverse(const AffineTransform& transform) {
+    const auto& m = transform.m_transform;
+    const double determinant = m[0] * m[3] - m[1] * m[2];
+    if (!std::isfinite(determinant) || determinant == 0.0) return std::nullopt;
+    if (IsIdentityOrTranslation(transform)) return AffineTransform{{1.0, 0.0, 0.0, 1.0, -m[4], -m[5]}};
+    return AffineTransform{{
+        m[3] / determinant,
+        -m[1] / determinant,
+        -m[2] / determinant,
+        m[0] / determinant,
+        (m[2] * m[5] - m[3] * m[4]) / determinant,
+        (m[1] * m[4] - m[0] * m[5]) / determinant,
+    }};
 }
 
 DecomposedType Decompose(const AffineTransform& t) {
@@ -112,29 +129,10 @@ void APS5_VABI _ZN7WebCore15AffineTransformC2Edddddd(
     _ZN7WebCore15AffineTransformC1Edddddd(self, a, b, c, d, e, f);
 }
 
-WebCore::OptionalAffineTransform APS5_VABI _ZNK7WebCore15AffineTransform7inverseEv(const WebCore::AffineTransform* self) {
+void* APS5_VABI _ZNK7WebCore15AffineTransform7inverseEv(void* result, const WebCore::AffineTransform* self) {
     WebCore::AffineTransform transform{};
     if (!GuestCopyIn_nid_no_patch(&transform, self, sizeof(transform))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    const auto& m = transform.m_transform;
-    WebCore::OptionalAffineTransform result{};
-    const double determinant = m[0] * m[3] - m[1] * m[2];
-    if (!std::isfinite(determinant) || determinant == 0.0) {
-        return result;
-    }
-    result.m_engaged = true;
-    auto& r = result.m_value.m_transform;
-    if (WebCore::IsIdentityOrTranslation(transform)) {
-        r[4] = -m[4];
-        r[5] = -m[5];
-        return result;
-    }
-    r[0] = m[3] / determinant;
-    r[1] = -m[1] / determinant;
-    r[2] = -m[2] / determinant;
-    r[3] = m[0] / determinant;
-    r[4] = (m[2] * m[5] - m[3] * m[4]) / determinant;
-    r[5] = (m[1] * m[4] - m[0] * m[5]) / determinant;
-    return result;
+    return NKWebKit::WebCoreAbi::ReturnOptional(result, WebCore::Inverse(transform));
 }
 
 void APS5_VABI _ZN7WebCore15AffineTransform5blendERKS0_d(

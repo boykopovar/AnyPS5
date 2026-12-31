@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -34,9 +35,13 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (oldCapacity > MaximumCapacity || growth > MaximumCapacity - oldCapacity)
         _ZSt14_Xlength_errorPKc_nid_postfix("basic_string");
 
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(StringStorage) != 0)
+        throw std::invalid_argument("libc++ wide string growth: misaligned string");
+
     StringStorage storage{};
     if (!GuestCopyIn_nid_no_patch(&storage, self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unreadable string");
+    const StringStorage previous = storage;
 
     const bool heapBacked = (storage.allocationAndFlag & LongFlag) != 0;
     const auto oldAllocation = storage.allocationAndFlag & ~LongFlag;
@@ -62,8 +67,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (heapBacked && !GuestReadable_nid_no_patch(source, oldSize * sizeof(WideCharacter)))
         throw std::invalid_argument("libc++ wide string growth: unreadable source range");
 
-    const GuestArena::HostWrite output(self, sizeof(storage));
-    if (!output.Open() || !GuestWritable_nid_no_patch(self, sizeof(storage)))
+    if (!GuestWritable_nid_no_patch(self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unwritable string");
 
     const auto bytes = allocation * sizeof(WideCharacter);
@@ -87,10 +91,92 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (!GuestWritable_nid_no_patch(self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unwritable string");
 
-    storage.allocationAndFlag = allocation | LongFlag;
-    storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
-    if (heapBacked)
-        _ZdlPv_nid_postfix(oldData);
-    std::memcpy(self, &storage, sizeof(storage));
+    const std::size_t newAllocationAndFlag = allocation | LongFlag;
+    const std::uintptr_t newDataAddress = reinterpret_cast<std::uintptr_t>(data.get());
+    const auto storeField = [&](std::size_t offset, std::size_t value) {
+        auto* const field = reinterpret_cast<unsigned char*>(self) + offset;
+        const GuestArena::HostWrite access(field, sizeof(value));
+        if (!access.Open() || !GuestWritable_nid_no_patch(field, sizeof(value))) return false;
+        std::atomic_ref<std::size_t> slot(*reinterpret_cast<std::size_t*>(field));
+        slot.store(value, std::memory_order_release);
+        return true;
+    };
+    const auto flagIsPrevious = [&] {
+        std::size_t currentFlag = 0;
+        try {
+            if (!GuestCopyIn_nid_no_patch(&currentFlag,
+                    reinterpret_cast<unsigned char*>(self) + offsetof(StringStorage, allocationAndFlag), sizeof(currentFlag)))
+                return false;
+        } catch (const std::exception&) {
+            return false;
+        }
+        return currentFlag == previous.allocationAndFlag;
+    };
+    bool flagPublished = false;
+    const auto restorePrevious = [&] {
+        bool restored = false;
+        try {
+            restored = storeField(offsetof(StringStorage, allocationAndFlag), previous.allocationAndFlag);
+        } catch (const std::exception&) {
+            restored = false;
+        }
+        if (!restored && flagPublished && !flagIsPrevious()) return;
+        bool pointerRestored = false;
+        try {
+            pointerRestored = storeField(offsetof(StringStorage, dataAddress), previous.dataAddress);
+        } catch (const std::exception&) {
+            pointerRestored = false;
+        }
+        if (restored && !pointerRestored) {
+            std::uintptr_t current = 0;
+            bool readable = false;
+            try {
+                readable = GuestCopyIn_nid_no_patch(&current,
+                    reinterpret_cast<unsigned char*>(self) + offsetof(StringStorage, dataAddress), sizeof(current));
+            } catch (const std::exception&) {
+                readable = false;
+            }
+            if (readable && current == newDataAddress && (previous.allocationAndFlag & LongFlag) != 0) {
+                try {
+                    flagPublished = storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
+                } catch (const std::exception&) {
+                    flagPublished = false;
+                }
+            }
+        }
+    };
+    const auto replacementReferenced = [&] {
+        std::uintptr_t current = 0;
+        try {
+            if (!GuestCopyIn_nid_no_patch(&current, reinterpret_cast<unsigned char*>(self) + offsetof(StringStorage, dataAddress),
+                                          sizeof(current)))
+                return true;
+        } catch (const std::exception&) {
+            return true;
+        }
+        if (current == newDataAddress)
+            return !((previous.allocationAndFlag & LongFlag) == 0 && (!flagPublished || flagIsPrevious()));
+        return current != previous.dataAddress;
+    };
+    try {
+        if (!storeField(offsetof(StringStorage, dataAddress), newDataAddress))
+            throw std::invalid_argument("libc++ wide string growth: unwritable string");
+        flagPublished = storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
+        if (!flagPublished)
+            throw std::invalid_argument("libc++ wide string growth: unwritable string");
+    } catch (...) {
+        restorePrevious();
+        if (replacementReferenced()) data.release();
+        throw;
+    }
+    if (heapBacked) {
+        try {
+            _ZdlPv_nid_postfix(oldData);
+        } catch (...) {
+            restorePrevious();
+            if (replacementReferenced()) data.release();
+            throw;
+        }
+    }
     data.release();
 }

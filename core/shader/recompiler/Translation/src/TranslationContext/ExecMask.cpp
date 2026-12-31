@@ -36,9 +36,9 @@ IrU32 TranslationContext::conditionBit(const RdnaOperand& operand) {
     return IrU32(ir.Select(readMask(operand).Value(), ir.Constant(1u), ir.Constant(0u)));
 }
 
-IrU1 TranslationContext::readMask(const RdnaOperand& operand) {
+IrU1 TranslationContext::readMask(const RdnaOperand& operand, bool wide) {
     if (operand.kind == RdnaOperandKind::LiteralConstant || operand.kind == RdnaOperandKind::IntegerInlineConstant || operand.kind == RdnaOperandKind::FloatInlineConstant) {
-        return threadBit(readU32Pair(operand));
+        return threadBit(wide || program.WaveSize() == 64u ? readU32Pair(operand) : std::array<IrU32, 2>{readU32(operand), IrU32(ir.Constant(0u))});
     }
     switch (operand.kind) {
         case RdnaOperandKind::ScalarRegister: {

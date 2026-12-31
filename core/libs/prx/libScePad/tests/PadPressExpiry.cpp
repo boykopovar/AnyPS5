@@ -4,14 +4,17 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numbers>
 
 namespace {
 constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
 constexpr auto R2 = static_cast<std::uint32_t>(Pad::PadButton::R2);
 constexpr auto Cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
 constexpr auto Circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
+constexpr auto TouchPad = static_cast<std::uint32_t>(Pad::PadButton::TouchPad);
 constexpr std::uint32_t HighestLatched = 0x40000000;
 
 struct ExpiryCase {
@@ -59,6 +62,101 @@ void Begin(std::uint64_t interval = 1000) {
     Pad::ReadState();
     nowUs += interval;
     Pad::ReadState();
+}
+
+void CheckStaleMotionReplay(bool sameTime) {
+    PadInputState idle;
+    idle.sticks[0] = 180;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+        Pad::ReadState(port);
+    }
+    if (sameTime) nowUs += 50000;
+    for (int port : {2, 3}) {
+        PadPublishInputForPort_nid_postfix(port, idle);
+    }
+    if (!sameTime) nowUs += 10000;
+    auto moving = idle;
+    moving.hasMotion = true;
+    moving.gyro[1] = 1.0f;
+    for (int port : {2, 3}) {
+        PadPublishInputForPort_nid_postfix(port, moving);
+        Pad::ReadState(port);
+    }
+    if (!sameTime) nowUs += 50000;
+    const auto before = Pad::ReadState(2);
+    Pad::ReadState(3);
+    for (int capacity : {1, 2}) {
+        const int port = capacity + 1;
+        PadData samples[2]{};
+        const int count = Pad::Read(samples, capacity, port);
+        const auto after = Pad::ReadState(port);
+        if (count != capacity || samples[capacity - 1].angular_velocity_y != 1.0f ||
+            (capacity == 2 && (samples[0].orientation_w != 1.0f || samples[0].orientation_y != 0.0f ||
+                samples[0].angular_velocity_y != 0.0f || samples[0].acceleration_y != 1.0f)) ||
+            before.orientation_y <= 0.0f || after.orientation_y != before.orientation_y || after.orientation_w != before.orientation_w) {
+            ++failures;
+            std::fprintf(stderr, "motion replay with capacity %d: count %d, orientation y %f -> %f\n",
+                capacity, count, before.orientation_y, after.orientation_y);
+        }
+    }
+    if (!sameTime) nowUs += 10000;
+    PadPublishInputForPort_nid_postfix(2, idle);
+    PadData latest{};
+    if (Pad::Read(&latest, 1, 2) != 1 || latest.orientation_y != 0.0f || latest.orientation_w != 1.0f) {
+        ++failures;
+        std::fprintf(stderr, "new idle sample should reset motion when drained\n");
+    }
+    const auto reset = Pad::ReadState(2);
+    nowUs += 10000;
+    if (reset.orientation_y != 0.0f || reset.orientation_w != 1.0f || Pad::ReadState(3).orientation_y <= before.orientation_y) {
+        ++failures;
+        std::fprintf(stderr, "loss of motion should reset only the affected port\n");
+    }
+}
+
+float TiltLeft(float degrees, float gravity, std::uint64_t interval, std::uint64_t duration, bool roll) {
+    constexpr float radian = std::numbers::pi_v<float> / 180.0f;
+    const float sine = 9.80665f * gravity * std::sin(degrees * radian);
+    const float up = 9.80665f * gravity * std::cos(degrees * radian);
+    PadInputState tilted;
+    tilted.hasMotion = true;
+    tilted.accel = {roll ? sine : 0.0f, up, roll ? 0.0f : sine};
+    PadPublishInputForPort_nid_postfix(0, tilted);
+    Pad::SetTiltCorrection(0, true);
+    Pad::ResetOrientation(0);
+    PadData data = Pad::ReadState(0);
+    for (std::uint64_t passed = 0; passed < duration; passed += interval) {
+        nowUs += interval;
+        data = Pad::ReadState(0);
+    }
+    const float turned = 2.0f * std::atan2(roll ? data.orientation_z : -data.orientation_x, data.orientation_w) / radian;
+    return degrees - turned;
+}
+
+void CheckTiltCorrection() {
+    const auto expect = [](const char* name, float left, float expected, float tolerance) {
+        if (std::fabs(left - expected) <= tolerance) return;
+        ++failures;
+        std::fprintf(stderr, "%s: %f degrees left, expected %f\n", name, left, expected);
+    };
+    for (const bool roll : {false, true}) {
+        expect("one report", TiltLeft(20.0f, 1.0f, 4000, 4000, roll), 19.6f, 0.01f);
+        expect("a large tilt", TiltLeft(120.0f, 1.0f, 4000, 4000, roll), 117.6f, 0.01f);
+        for (const std::uint64_t interval : {4000, 16000, 32000}) {
+            expect("0.128 seconds", TiltLeft(20.0f, 1.0f, interval, 128000, roll), 10.48f, 0.05f);
+        }
+        expect("a small error", TiltLeft(0.5f, 1.0f, 4000, 1000000, roll), 0.5f, 0.001f);
+        for (const float gravity : {0.93f, 1.07f}) {
+            expect("close to gravity", TiltLeft(20.0f, gravity, 4000, 4000, roll), 19.6f, 0.01f);
+        }
+        for (const float gravity : {0.0f, 0.91f, 1.09f, 2.0f}) {
+            expect("moved by hand", TiltLeft(20.0f, gravity, 4000, 1000000, roll), 20.0f, 0.001f);
+        }
+    }
+    Pad::SetTiltCorrection(0, false);
+    PadPublishInputForPort_nid_postfix(0, PadInputState{});
 }
 
 void CheckBoundaries() {
@@ -157,6 +255,191 @@ void CheckInteractions() {
     Expect("expired press on port 0", 0);
     Expect("recent press on port 1", Circle, 0, 0, 1);
 }
+
+PadInputState Touching(bool left, bool right, std::uint32_t buttons = 0, PadTouchPoint first = {}, PadTouchPoint second = {}) {
+    PadInputState state;
+    state.touchLeft = left;
+    state.touchRight = right;
+    state.buttons = buttons;
+    state.touch = {first, second};
+    return state;
+}
+
+PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, unsigned x = 0, unsigned y = 0) {
+    const auto data = Pad::ReadState(0);
+    if (data.buttons == buttons && data.touch_data_touch_num == count && data.touch_data_touch0_x == x && data.touch_data_touch0_y == y) return data;
+    ++failures;
+    std::fprintf(stderr, "%s: expected buttons %x and %u contacts at %u,%u; got %x, %u at %u,%u\n", name, buttons, count, x, y,
+        data.buttons, data.touch_data_touch_num, data.touch_data_touch0_x, data.touch_data_touch0_y);
+    return data;
+}
+
+void CheckCachedGyroBias() {
+    constexpr float degree = 0.017453292f;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+    }
+    const auto start = nowUs;
+    PadInputState sample;
+    sample.hasMotion = true;
+    PadInputState controller;
+    for (int tick = 0; tick <= 100; ++tick) {
+        const auto at = start + tick * 10000;
+        if (tick >= 91 && tick <= 98) {
+            nowUs = at - 1000;
+            PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+        }
+        nowUs = at;
+        sample.gyro[0] = (tick < 50 ? 4.0f : 5.995f) * degree;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(2, sample);
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const float control = Pad::ReadState(2).angular_velocity_x / degree;
+    const float replay = Pad::ReadState(3).angular_velocity_x / degree;
+    if (!(control > 0.98f && control < 1.0f && replay == control)) {
+        ++failures;
+        std::fprintf(stderr, "expected matching corrected gyro near 0.988 deg/s, got %f and %f with cached input\n", control, replay);
+    }
+
+    nowUs += 1000;
+    auto pressed = controller.TakeForPublication();
+    pressed.buttons = Cross;
+    PadPublishInputForPort_nid_postfix(3, pressed);
+    const auto cached = Pad::ReadState(3);
+    if (cached.buttons != Cross || cached.angular_velocity_x / degree != control) {
+        ++failures;
+        std::fprintf(stderr, "cached gyro should preserve the correction and deliver Cross\n");
+    }
+
+    for (int tick = 101; tick <= 201; ++tick) {
+        nowUs = start + tick * 10000;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const auto settled = Pad::ReadState(3);
+    if (settled.buttons != 0 || settled.angular_velocity_x != 0.0f) {
+        ++failures;
+        std::fprintf(stderr, "identical fresh samples should learn the full offset and release Cross\n");
+    }
+}
+
+void CheckContactIds() {
+    constexpr PadTouchPoint first{true, 400, 500, 0};
+    constexpr PadTouchPoint next{true, 1500, 300, 0};
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, first));
+    const auto before = ExpectTouch("first stroke", 0, 1, 400, 500);
+    Publish(0);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next));
+    const auto after = ExpectTouch("second stroke", 0, 1, 1500, 300);
+    PadData samples[3]{};
+    if (Pad::Read(samples, 3) != 3 || samples[1].touch_data_touch_num != 0 || before.touch_data_touch0_id == after.touch_data_touch0_id ||
+        samples[0].touch_data_touch0_id != before.touch_data_touch0_id || samples[2].touch_data_touch0_id != after.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "stroke ids: state and buffered reads must agree on distinct strokes\n");
+    }
+
+    const auto held = ExpectTouch("resting finger", 0, 1, 1500, 300);
+    for (int i = 0; i < 128; ++i) {
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next, first));
+        const auto pair = ExpectTouch("second finger down", 0, 2, 1500, 300);
+        if (pair.touch_data_touch0_id != held.touch_data_touch0_id || pair.touch_data_touch1_id == pair.touch_data_touch0_id) {
+            ++failures;
+            std::fprintf(stderr, "contact ids: held finger changed id or shared it with tap %d\n", i);
+            break;
+        }
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next));
+        ExpectTouch("second finger up", 0, 1, 1500, 300);
+    }
+}
+
+void CheckTouchpad() {
+    constexpr PadTouchPoint finger{true, 400, 500, 0};
+    constexpr PadTouchPoint other{true, 1500, 300, 0};
+    const auto tap = [](const PadInputState& pressed) {
+        Begin();
+        PadPublishInputForPort_nid_postfix(0, pressed);
+        nowUs += 50000;
+        Publish(0);
+    };
+    tap(Touching(true, false));
+    ExpectTouch("left half key", TouchPad, 1, kTouchPadWidth / 4, kTouchPadHeight / 2);
+    ExpectTouch("left half key after it was read", 0, 0);
+    tap(Touching(false, true));
+    ExpectTouch("right half key", TouchPad, 1, kTouchPadWidth * 3 / 4, kTouchPadHeight / 2);
+    tap(Touching(false, false, TouchPad, finger));
+    ExpectTouch("click with a finger", TouchPad, 1, 400, 500);
+    ExpectTouch("click after it was read", 0, 0);
+    tap(Touching(false, false, TouchPad, finger, other));
+    const auto both = ExpectTouch("click with two fingers", TouchPad, 2, 400, 500);
+    if (both.touch_data_touch1_x != 1500 || both.touch_data_touch1_y != 300 || both.touch_data_touch1_id == both.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click with two fingers: the second contact is wrong\n");
+    }
+    tap(Touching(true, false));
+    nowUs += 60000;
+    ExpectTouch("half key read after it expired", 0, 0);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, finger));
+    const auto resting = ExpectTouch("resting finger", 0, 1, 400, 500);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, finger));
+    Publish(0);
+    const auto clicked = ExpectTouch("click of a resting finger", TouchPad, 1, 400, 500);
+    if (clicked.touch_data_touch0_id != resting.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click of a resting finger: the contact changed its id\n");
+    }
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, finger));
+    const auto earlier = ExpectTouch("finger before it lifts", 0, 1, 400, 500);
+    Publish(0);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, other));
+    Publish(0);
+    const auto later = ExpectTouch("click of the next finger", TouchPad, 1, 1500, 300);
+    if (later.touch_data_touch0_id == earlier.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "click of the next finger: it kept the id of the finger that lifted\n");
+    }
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, TouchPad, finger));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("finger that moved after its click", TouchPad, 1, 1500, 300);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("half key with a finger on the other half", 0, 1, 1500, 300);
+
+    tap(Touching(true, false));
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+    ExpectTouch("finger that lands after a half key", 0, 1, 1500, 300);
+
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, TouchPad, other));
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false, 0, other));
+    ExpectTouch("click of a finger while a half key is held", TouchPad, 1, 1500, 300);
+
+    for (const bool expired : {false, true}) {
+        tap(Touching(false, false, TouchPad, finger));
+        if (expired) nowUs += 60000;
+        PadPublishInputForPort_nid_postfix(0, Touching(true, false));
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, other));
+        ExpectTouch(expired ? "expired click before a half key" : "click before a half key", expired ? 0 : TouchPad, 1, 1500, 300);
+    }
+
+    Begin();
+    Publish(0, 0, 0, true);
+    PadPublishInputForPort_nid_postfix(0, Touching(true, false));
+    Publish(0);
+    ExpectTouch("half key held through captured input", 0, 0);
+}
 }
 
 extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
@@ -165,7 +448,13 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 
 int main() {
     Pad::Initialize();
+    CheckStaleMotionReplay(false);
+    CheckStaleMotionReplay(true);
+    CheckTiltCorrection();
     CheckInteractions();
     CheckBoundaries();
+    CheckTouchpad();
+    CheckContactIds();
+    CheckCachedGyroBias();
     return failures == 0 ? 0 : 1;
 }

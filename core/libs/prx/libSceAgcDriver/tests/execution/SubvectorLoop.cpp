@@ -10,7 +10,6 @@
 #include <iostream>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -82,6 +81,21 @@ const std::vector<Case> ExecKeptCases{
     }},
 };
 
+const std::vector<Case> ExecKeptWave32Cases{
+    {"all lanes", 0xffffffffull, {
+        {0, 31, {1, 1, 0, Ones, 0, 0, Ones, 0, 1}},
+    }},
+    {"no lane", 0ull, {
+        {0, 31, {0, 0, 0, 0, 0, Marker, 0, 0, 0}},
+    }},
+    {"lanes 0, 3 and 5", 0x29ull, {
+        {0, 31, {0, 0, 0, 0, 0, 0, 0x29u, 0, 1}},
+        {0, 0, {1, 1, 0, 0x29u, 0, 0, 0x29u, 0, 1}},
+        {3, 3, {1, 1, 0, 0x29u, 0, 0, 0x29u, 0, 1}},
+        {5, 5, {1, 1, 0, 0x29u, 0, 0, 0x29u, 0, 1}},
+    }},
+};
+
 const std::vector<Case> ExecResetCases{
     {"all lanes", ~0ull, {
         {0, 63, {0, 0, 0, 0, 0, Ones, Ones, Ones, 1}},
@@ -117,7 +131,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t mask) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t mask, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target) {
     for (std::uint32_t lane = 0; lane < Threads; ++lane) Input[lane] = ((mask >> lane) & 1u) != 0u ? 1u : 0u;
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
@@ -126,11 +140,11 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, s
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, 0, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-        {64, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
@@ -139,12 +153,12 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, s
     device.WaitIdle();
 }
 
-void Check(const char* variant, const Case& testCase) {
+void Check(const char* variant, const Case& testCase, std::uint32_t lanes) {
     std::array<std::array<std::uint32_t, Columns>, Threads> expected{};
     for (const auto& group : testCase.groups) {
         for (std::uint32_t lane = group.first; lane <= group.last; ++lane) expected[lane] = group.values;
     }
-    for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
         for (std::uint32_t column = 0; column < Columns; ++column) {
             const auto actual = Output[column * Threads + lane];
             Require(actual == expected[lane][column], std::string("subvector loop ") + variant + ", initial exec " + testCase.name + ": lane " + std::to_string(lane) + " " + Names[column] + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[lane][column]));
@@ -152,30 +166,10 @@ void Check(const char* variant, const Case& testCase) {
     }
 }
 
-void CheckWave32Throws(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
-    std::vector<std::uint32_t> userData(8, 0u);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{32, 1, 1}, 0, {false, false, false}, false, 1};
-    ShaderRecompiler::RecompileRequest request{
-        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.ComputeTarget(32),
-        {0, 0, 0, 128}
-    };
-    request.useCache = false;
-    try {
-        static_cast<void>(ShaderRecompiler::Recompile(request));
-    } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()).find("s_subvector_loop_begin in a wave32 shader is not measured") != std::string::npos, std::string("wave32 subvector loop threw an unexpected error: ") + error.what());
-        return;
-    }
-    Require(false, "a wave32 subvector loop was recompiled");
-}
-
-void RunCases(AgcDriver::VulkanDevice& device, const char* variant, std::span<const std::uint32_t> code, const std::vector<Case>& cases) {
+void RunCases(AgcDriver::VulkanDevice& device, const char* variant, std::span<const std::uint32_t> code, const std::vector<Case>& cases, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target) {
     for (const auto& testCase : cases) {
-        Run(device, code, testCase.mask);
-        Check(variant, testCase);
+        Run(device, code, testCase.mask, waveSize, target);
+        Check(variant, testCase, waveSize);
     }
 }
 
@@ -185,13 +179,15 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        CheckWave32Throws(*device, ExecKeptCode);
         if (device->Target().subgroupSize < 32u) {
             std::printf("skipped, subgroup size %u cannot hold a wave32\n", device->Target().subgroupSize);
             return VulkanTestSkipped;
         }
-        RunCases(*device, "exec kept by the body", ExecKeptCode, ExecKeptCases);
-        RunCases(*device, "body resets exec", ExecResetCode, ExecResetCases);
+        RunCases(*device, "exec kept by the body", ExecKeptCode, ExecKeptCases, 64, device->Target());
+        RunCases(*device, "body resets exec", ExecResetCode, ExecResetCases, 64, device->Target());
+        const auto wave32 = device->ComputeTarget(32);
+        if (wave32.subgroupSize == 32u) RunCases(*device, "wave32 exec kept by the body", ExecKeptCode, ExecKeptWave32Cases, 32, wave32);
+        else std::printf("skipped, subgroup size %u cannot hold a wave32\n", wave32.subgroupSize);
         std::puts("subvector loop tests passed");
         return 0;
     } catch (const std::exception& error) {

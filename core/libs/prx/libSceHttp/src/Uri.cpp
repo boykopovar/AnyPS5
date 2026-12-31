@@ -59,27 +59,14 @@ constexpr std::array<bool, 256> MakeUserinfoLut() {
     return lut;
 }
 
-constexpr std::array<bool, 256> MakeUnreservedLut() {
-    std::array<bool, 256> lut{};
-    for (int c = 'a'; c <= 'z'; ++c) lut[c] = true;
-    for (int c = 'A'; c <= 'Z'; ++c) lut[c] = true;
-    for (int c = '0'; c <= '9'; ++c) lut[c] = true;
-    lut[static_cast<unsigned char>('-')] = true;
-    lut[static_cast<unsigned char>('_')] = true;
-    lut[static_cast<unsigned char>('.')] = true;
-    lut[static_cast<unsigned char>('~')] = true;
+constexpr std::array<bool, 256> MakeUnreservedLut(char marker) {
+    auto lut = MakeHostLut();
+    lut[static_cast<unsigned char>(marker)] = true;
     return lut;
 }
 
 constexpr std::array<bool, 256> MakeOldSdkUnescapeLut() {
-    std::array<bool, 256> lut{};
-    for (int c = 'a'; c <= 'z'; ++c) lut[c] = true;
-    for (int c = 'A'; c <= 'Z'; ++c) lut[c] = true;
-    for (int c = '0'; c <= '9'; ++c) lut[c] = true;
-    lut[static_cast<unsigned char>('*')] = true;
-    lut[static_cast<unsigned char>('-')] = true;
-    lut[static_cast<unsigned char>('.')] = true;
-    lut[static_cast<unsigned char>('_')] = true;
+    auto lut = MakeUnreservedLut('*');
     lut[static_cast<unsigned char>('+')] = true;
     return lut;
 }
@@ -95,7 +82,8 @@ constexpr std::array<std::int8_t, 256> MakeHexValLut() {
 
 constexpr auto kHostLut = MakeHostLut();
 constexpr auto kUserinfoLut = MakeUserinfoLut();
-constexpr auto kUnreservedLut = MakeUnreservedLut();
+constexpr auto kUnreservedLut = MakeUnreservedLut('~');
+constexpr auto kOldSdkUnreservedLut = MakeUnreservedLut('*');
 constexpr auto kOldSdkUnescapeLut = MakeOldSdkUnescapeLut();
 constexpr auto kHexValLut = MakeHexValLut();
 
@@ -458,12 +446,14 @@ int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const
     if (!CopyGuestCString(in, source)) return ERROR_INVALID_VALUE;
 
     static constexpr char hex[] = "0123456789ABCDEF";
+    const bool legacy = source.find_first_of("~*") != std::string::npos && ApplicationCompiledSdkVersion() < 0x1000000;
+    const auto& unreserved = legacy ? kOldSdkUnreservedLut : kUnreservedLut;
     std::string escaped;
     size_t spanStart = 0;
     const size_t len = source.size();
     for (size_t i = 0; i < len; ++i) {
         const auto value = static_cast<unsigned char>(source[i]);
-        if (kUnreservedLut[value]) continue;
+        if (unreserved[value]) continue;
         if (escaped.empty()) escaped.reserve(len + 16);
         if (i > spanStart) escaped.append(source.data() + spanStart, i - spanStart);
         escaped.push_back('%');
@@ -480,14 +470,12 @@ int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const
 
 int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacity, const char* input) {
     if (!input || (!out && !requiredSize)) return ERROR_INVALID_VALUE;
-    std::string copied;
-    if (!CopyGuestCString(input, copied)) return ERROR_INVALID_VALUE;
+    std::string source;
+    if (!CopyGuestCString(input, source)) return ERROR_INVALID_VALUE;
 
-    const std::string_view source(copied);
-    bool hasPercent = false;
-    for (size_t index = 0; index < source.size(); ++index) {
+    const size_t firstPercent = source.find('%');
+    for (size_t index = firstPercent; index < source.size(); ++index) {
         if (source[index] != '%') continue;
-        hasPercent = true;
         if (source.size() - index < 3 ||
             kHexValLut[static_cast<unsigned char>(source[index + 1])] < 0 ||
             kHexValLut[static_cast<unsigned char>(source[index + 2])] < 0) {
@@ -510,32 +498,28 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
         }
     }
 
-    std::string decodedBuf;
-    const std::string* resultPtr = &copied;
-    if (hasPercent) {
-        decodedBuf.reserve(source.size());
-        size_t spanStart = 0;
-        for (size_t index = 0; index < source.size(); ++index) {
-            if (source[index] != '%') continue;
-            if (index > spanStart) decodedBuf.append(source.data() + spanStart, index - spanStart);
-            const auto hi = kHexValLut[static_cast<unsigned char>(source[index + 1])];
-            const auto lo = kHexValLut[static_cast<unsigned char>(source[index + 2])];
-            decodedBuf.push_back(static_cast<char>((hi << 4) | lo));
-            index += 2;
-            spanStart = index + 1;
+    if (firstPercent != std::string::npos) {
+        size_t write = firstPercent;
+        for (size_t read = firstPercent; read < source.size(); ++read) {
+            if (source[read] != '%') {
+                source[write++] = source[read];
+                continue;
+            }
+            const auto hi = kHexValLut[static_cast<unsigned char>(source[read + 1])];
+            const auto lo = kHexValLut[static_cast<unsigned char>(source[read + 2])];
+            source[write++] = static_cast<char>((hi << 4) | lo);
+            read += 2;
         }
-        if (source.size() > spanStart) decodedBuf.append(source.data() + spanStart, source.size() - spanStart);
-        resultPtr = &decodedBuf;
+        source.resize(write);
     }
-    const std::string& unescaped = *resultPtr;
     if (out) {
-        if (unescaped.size() >= capacity) {
-            if (capacity != 0 && !GuestCopyOut_nid_no_patch(out, unescaped.data(), capacity)) return ERROR_INVALID_VALUE;
+        if (source.size() >= capacity) {
+            if (capacity != 0 && !GuestCopyOut_nid_no_patch(out, source.data(), capacity)) return ERROR_INVALID_VALUE;
             return ERROR_OUT_OF_MEMORY;
         }
-        if (!GuestCopyOut_nid_no_patch(out, unescaped.c_str(), unescaped.size() + 1)) return ERROR_INVALID_VALUE;
+        if (!GuestCopyOut_nid_no_patch(out, source.c_str(), source.size() + 1)) return ERROR_INVALID_VALUE;
     }
-    const size_t size = unescaped.size() + 1;
+    const size_t size = source.size() + 1;
     if (requiredSize && !GuestCopyOut_nid_no_patch(requiredSize, &size, sizeof(size))) return ERROR_INVALID_VALUE;
     return 0;
 }

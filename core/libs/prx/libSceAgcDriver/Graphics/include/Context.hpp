@@ -32,6 +32,7 @@ class CompileMemory;
 namespace AgcDriver::Graphics {
 
 
+class Buffer;
 class TextureDetiler;
 class GpuColorTransfer;
 class BufferPool;
@@ -53,8 +54,8 @@ class VertexBufferFormats;
 
 class PipelineCacheSynchronization {
 public:
-    using PipelineUseLock = std::shared_lock<std::shared_mutex>;
-    using SnapshotLock = std::unique_lock<std::shared_mutex>;
+    using PipelineUseLock = std::shared_lock<PrimedSharedMutex>;
+    using SnapshotLock = std::unique_lock<PrimedSharedMutex>;
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
@@ -132,9 +133,28 @@ inline void ReportDeviceLost() {
     if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
+class VulkanCallError : public std::runtime_error {
+public:
+    VulkanCallError(VkResult result, const char* operation)
+        : std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result)), result(result) {}
+
+    bool AllocationFailed() const {
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            result == VK_ERROR_TOO_MANY_OBJECTS;
+    }
+
+private:
+    VkResult result;
+};
+
+class SamplerCreationError : public VulkanCallError {
+public:
+    using VulkanCallError::VulkanCallError;
+};
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result));
+    if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
 }
 
 inline VkShaderModule CreateShaderModule(PFN_vkCreateShaderModule create, VkDevice device, bool graphicsPipelineLibrary, const std::uint32_t* code, std::size_t bytes, const char* operation) {
@@ -221,6 +241,7 @@ struct DeviceFunctions {
     TrackedFunction<PFN_vkCmdSetColorWriteMaskEXT> cmdSetColorWriteMask;
     TrackedFunction<PFN_vkCmdSetDepthBounds> cmdSetDepthBounds;
     TrackedFunction<PFN_vkCmdSetDepthBias> cmdSetDepthBias;
+    TrackedFunction<PFN_vkCmdSetDepthBias2EXT> cmdSetDepthBias2;
     TrackedFunction<PFN_vkCmdSetCullModeEXT> cmdSetCullMode;
     TrackedFunction<PFN_vkCmdSetFrontFaceEXT> cmdSetFrontFace;
     TrackedFunction<PFN_vkCmdSetDepthTestEnableEXT> cmdSetDepthTestEnable;
@@ -285,6 +306,7 @@ struct Context {
     mutable std::shared_ptr<BufferPool> bufferPool;
     TextureCache* textureCache = nullptr;
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    bool persistPipelineJournal = true;
     bool depthClamp = false;
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
@@ -296,8 +318,10 @@ struct Context {
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
+    bool residencyNonResidentStrict = false;
     PFN_vkGetPhysicalDeviceSparseImageFormatProperties sparseImageFormatProperties = nullptr;
     std::uint32_t queueFamily = 0;
+    bool queueTimestamps = true;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
     VkQueue sparseQueue = VK_NULL_HANDLE;
     std::mutex* sparseQueueMutex = nullptr;
@@ -307,6 +331,7 @@ struct Context {
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
     static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
     std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
     RenderCache* renderCache = nullptr;
@@ -329,8 +354,10 @@ struct Context {
     bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool samplerFilterMinmax = false;
     bool samplerFilterMinmaxAcrossMips = false;
+    bool speculatesPointerLoads = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
     bool borderColorSwizzle = false;
@@ -367,7 +394,6 @@ struct Context {
     std::uint32_t imageTableCapacity = 0;
     std::uint32_t samplerTableCapacity = 0;
     bool individuallyFreeDescriptorSets = false;
-    bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
     bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
@@ -389,6 +415,7 @@ struct Context {
     bool nullDescriptors = false;
     bool bufferInt64Atomics = false;
     VkDeviceAddress atomicLockTable = 0;
+    Buffer* shaderSampleCounter = nullptr;
     const PlaceholderImages* placeholderImages = nullptr;
     BindlessTable* bindlessTable = nullptr;
     TextureService* textureService = nullptr;
@@ -397,8 +424,10 @@ struct Context {
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
     bool staticSampleMaskStopsShading = true;
     bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool primitiveListRestart = false;
     bool imageViewMinLod = false;
+    bool imageViewMinLodExtension = false;
     bool shaderResourceMinLod = false;
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;
@@ -409,6 +438,10 @@ struct Context {
     bool pipelineLinkTimeOptimization = true;
     bool dynamicColorWriteMask = false;
     bool dynamicDepthBiasEnable = false;
+    bool depthBiasControl = false;
+    bool depthBiasForceUnorm = false;
+    bool depthBiasFloat = false;
+    bool depthBiasExact = false;
     std::uint32_t srgbDecodeFormats = 0;
     std::uint32_t srgbCopyFormats = 0;
     std::uint32_t scaledSampledFormats = 0;
@@ -422,6 +455,7 @@ struct Context {
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
     CompileMemory* compileMemory = nullptr;
+    VkDriverId driverId = VK_DRIVER_ID_MAX_ENUM;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {
@@ -432,6 +466,7 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    VkDeviceSize maxMemoryAllocationSize = VK_WHOLE_SIZE;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {
@@ -569,11 +604,22 @@ struct Context {
                 latched = true;
             }
         };
+        auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
+        if (retainedImageReclaim != nullptr) {
+            const auto released = retainedImageReclaim(*this, wanted);
+            if (released != 0) {
+                static std::atomic<std::uint64_t> releases{0}, releasedBytes{0};
+                const auto count = releases.fetch_add(1) + 1;
+                const auto total = releasedBytes.fetch_add(released) + released;
+                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: released %llu bytes of retained image memory for an allocation over the budget; %llu releases, %llu MiB in total\n", what, static_cast<unsigned long long>(released), static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+                if (released >= wanted || ReportedHeap(heap).Fits(bytes)) return type;
+                wanted -= released;
+            }
+        }
         if (cacheReclaim != nullptr) {
             const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
             if (now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
                 scope.skipped = false;
-                const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
                 const auto released = cacheReclaim(wanted, true);
                 if (released >= wanted) return type;
                 if (released == 0) {

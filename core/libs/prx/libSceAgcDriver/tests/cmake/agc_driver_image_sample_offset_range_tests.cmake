@@ -1,0 +1,11 @@
+if(BUILD_TESTING)
+    foreach(agcOffsetClamp IN ITEMS wrapped mirrored border)
+        set(agcOffsetTest agc_driver_image_sample_offset_range_${agcOffsetClamp})
+        add_test(NAME ${agcOffsetTest} COMMAND agc_driver_image_sample_offset_range_tests --${agcOffsetClamp})
+        set_tests_properties(${agcOffsetTest} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(${agcOffsetTest} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()

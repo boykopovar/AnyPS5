@@ -85,6 +85,34 @@ class PatchLibAtrac9Tests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("gradient guard has changed", result.stderr)
 
+    def test_late_missing_marker_leaves_all_generated_sources_untouched(self):
+        result = self.run_patch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = ("unpack.c", "bit_reader.c", "decinit.c", "utility.c", "bit_allocation.c")
+        before = {name: (self.output / name).read_bytes() for name in names}
+        self.set_sentinel()
+
+        unpack = self.sources / "unpack.c"
+        unpack.write_text(unpack.read_text() + "int changed(void) { return 2; }\n")
+        allocation = self.sources / "bit_allocation.c"
+        allocation.write_text("void allocate(void) { marker changed; }\n")
+
+        result = self.run_patch()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fine precision has changed", result.stderr)
+        for name in names:
+            self.assertEqual((self.output / name).read_bytes(), before[name], name + " changed after validation failed")
+            self.assertEqual(self.mtime(name), 946684800, name + " timestamp changed after validation failed")
+
+        allocation.write_text("void allocate(void) { " + FINE_PRECISION + " }\n")
+        result = self.run_patch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("changed", (self.output / "unpack.c").read_text())
+        self.assertNotEqual(self.mtime("unpack.c"), 946684800)
+        for name in names[1:]:
+            self.assertEqual((self.output / name).read_bytes(), before[name], name + " content changed unexpectedly")
+            self.assertEqual(self.mtime(name), 946684800, name + " was rewritten without a change")
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

@@ -1,9 +1,13 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <thread>
 
 namespace {
 
@@ -202,6 +206,100 @@ void TestDLLLifecycle() {
     Require(sceFiosDLLTerminate() == 0);
 }
 
+void TestDebugDumpOpConcurrentDelete() {
+    const std::string pathA = "fios2_diag_missing_" + std::string(180, 'a');
+    const std::string pathB = "fios2_diag_missing_" + std::string(180, 'b');
+
+    const SceFiosOp initialA = sceFiosFileGetSize(nullptr, pathA.c_str());
+    Require(initialA > 0);
+    Require(sceFiosOpWait(initialA) == SCE_FIOS_ERROR_BAD_PATH);
+    char checkBuf[256];
+    char expected[256];
+    std::snprintf(expected, sizeof(expected), "Op %d error=0x%08x path=%s", initialA, static_cast<std::uint32_t>(SCE_FIOS_ERROR_BAD_PATH), pathA.c_str());
+    const char* checkRes = sceFiosDebugDumpOp(initialA, checkBuf, sizeof(checkBuf));
+    Require(checkRes == checkBuf);
+    Require(std::strcmp(checkBuf, expected) == 0);
+    const char* checkDefault = sceFiosDebugDumpOp(initialA, nullptr, 0);
+    Require(checkDefault != nullptr);
+    Require(std::strcmp(checkDefault, expected) == 0);
+    sceFiosOpDelete(initialA);
+
+    const SceFiosOp initialB = sceFiosFileExists(nullptr, pathB.c_str(), nullptr);
+    Require(initialB > 0);
+    Require(sceFiosOpWait(initialB) == SCE_FIOS_OK);
+    std::snprintf(expected, sizeof(expected), "Op %d error=0x%08x path=%s", initialB, static_cast<std::uint32_t>(SCE_FIOS_OK), pathB.c_str());
+    Require(sceFiosDebugDumpOp(initialB, checkBuf, sizeof(checkBuf)) == checkBuf);
+    Require(std::strcmp(checkBuf, expected) == 0);
+    sceFiosOpDelete(initialB);
+
+    std::atomic<SceFiosOp> currentOp{0};
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> observedValid{0};
+
+    auto dumpLoop = [&] {
+        char dumpBuf[256];
+        while (!stop.load(std::memory_order_relaxed)) {
+            const SceFiosOp op = currentOp.load(std::memory_order_acquire);
+            if (op == 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            std::memset(dumpBuf, 0, sizeof(dumpBuf));
+            const char* res = sceFiosDebugDumpOp(op, dumpBuf, sizeof(dumpBuf));
+            Require(res == dumpBuf);
+            if (std::strncmp(dumpBuf, "Invalid op ", 11) == 0) {
+                continue;
+            }
+            int parsedOp = 0;
+            unsigned int parsedError = 0;
+            char parsedPath[256];
+            std::memset(parsedPath, 0, sizeof(parsedPath));
+            const int matched = std::sscanf(dumpBuf, "Op %d error=0x%08x path=%255s", &parsedOp, &parsedError, parsedPath);
+            Require(matched == 3);
+            Require(parsedOp > 0);
+            if (parsedError == static_cast<unsigned int>(SCE_FIOS_ERROR_BAD_PATH)) {
+                Require(std::strcmp(parsedPath, pathA.c_str()) == 0);
+            } else if (parsedError == static_cast<unsigned int>(SCE_FIOS_OK)) {
+                Require(std::strcmp(parsedPath, pathB.c_str()) == 0);
+            } else {
+                Require(parsedError == 1u);
+                Require(std::strcmp(parsedPath, pathA.c_str()) == 0 || std::strcmp(parsedPath, pathB.c_str()) == 0);
+            }
+            observedValid.fetch_add(1, std::memory_order_release);
+        }
+    };
+
+    std::thread dumperA(dumpLoop);
+    std::thread dumperB(dumpLoop);
+
+    for (int iteration = 0; iteration < 2500; ++iteration) {
+        const bool useA = (iteration & 1) == 0;
+        const SceFiosOp op = useA
+            ? sceFiosFileGetSize(nullptr, pathA.c_str())
+            : sceFiosFileExists(nullptr, pathB.c_str(), nullptr);
+        Require(op > 0);
+        currentOp.store(op, std::memory_order_release);
+        if (iteration == 0) {
+            while (observedValid.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+        } else {
+            std::this_thread::yield();
+        }
+        sceFiosOpDelete(op);
+        if (useA) {
+            const SceFiosOp churn = sceFiosFileExists(nullptr, pathB.c_str(), nullptr);
+            if (churn > 0) sceFiosOpDelete(churn);
+        }
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    dumperA.join();
+    dumperB.join();
+    Require(observedValid.load(std::memory_order_acquire) > 0);
+    sceFiosTerminate();
+}
+
 } // namespace
 
 int main() {
@@ -210,5 +308,6 @@ int main() {
     TestDebugDumpHandles();
     TestTimestamps();
     TestDLLLifecycle();
+    TestDebugDumpOpConcurrentDelete();
     return 0;
 }

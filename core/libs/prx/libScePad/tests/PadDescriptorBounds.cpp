@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -25,6 +26,27 @@ void Require(bool condition, std::source_location loc = std::source_location::cu
     if (!condition) {
         std::fprintf(stderr, "Require failed at line %u\n", loc.line());
         std::abort();
+    }
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+void TestCallsBeforeInit() {
+    const PadVibrationParam vibration{};
+    Require(scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_STANDARD, 0, nullptr) == PAD_ERROR_NOT_INITIALIZED);
+    Require(scePadGetHandle(0x10000000, PAD_PORT_TYPE_STANDARD, 0) == PAD_ERROR_NOT_INITIALIZED);
+    for (int handle : {-9999, -1, 0, 5, 15, 32, 100, 9999}) {
+        Require(scePadClose_nid_postfix(handle) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetVibrationForce(handle, &vibration) == PAD_ERROR_NOT_INITIALIZED);
     }
 }
 
@@ -52,13 +74,6 @@ void TestPortIndexLimits() {
 void TestDescriptorBounds() {
     constexpr int invalidHandleError = static_cast<int>(0x80920003);
     PadVibrationParam vibration{};
-
-    for (int invalidHandle : {-9999, -1, 0, 5, 15, 32, 100, 9999}) {
-        Require(scePadClose_nid_postfix(invalidHandle) == invalidHandleError);
-        Require(scePadSetVibrationForce(invalidHandle, &vibration) == PAD_ERROR_NOT_INITIALIZED);
-    }
-
-    Require(scePadInit_nid_postfix() == PAD_OK);
 
     for (int invalidHandle : {-9999, -1, 0, 5, 15, 32, 100, 9999}) {
         Require(scePadClose_nid_postfix(invalidHandle) == invalidHandleError);
@@ -146,9 +161,9 @@ void TestTransactionalOutputPointerSafety() {
     Require(scePadDeviceClassGetExtendedInformation(handle, static_cast<PadDeviceClassExtendedInformation*>(readOnlyPage)) == PAD_ERROR_INVALID_ARG);
     Require(errno == 71);
 
-    Require(scePadDeviceClassParseData(handle, &validData, reinterpret_cast<PadDeviceClassData*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &validData, reinterpret_cast<PadDeviceClassData*>(0x10)); }, "scePadDeviceClassParseData"));
     Require(errno == 71);
-    Require(scePadDeviceClassParseData(handle, &validData, static_cast<PadDeviceClassData*>(readOnlyPage)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &validData, static_cast<PadDeviceClassData*>(readOnlyPage)); }, "scePadDeviceClassParseData"));
     Require(errno == 71);
 
 #ifdef _WIN32
@@ -200,6 +215,8 @@ void TestTransactionalOutputPointerSafety() {
 }
 
 int main() {
+    TestCallsBeforeInit();
+    Require(scePadInit_nid_postfix() == PAD_OK);
     TestPortIndexLimits();
     TestDescriptorBounds();
     TestTransactionalOutputPointerSafety();

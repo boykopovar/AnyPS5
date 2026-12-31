@@ -30,6 +30,7 @@ constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Width = 8;
 constexpr std::uint32_t MaxGuestLayers = 8192;
 constexpr std::uint32_t Format8888UNorm = 56;
+constexpr std::uint32_t Format8_24UNorm = 141;
 constexpr std::uint32_t Type1DArray = 12;
 constexpr std::uint32_t Wrap = 0;
 constexpr std::uint32_t ClampEdge = 2;
@@ -53,12 +54,13 @@ alignas(256) constexpr std::array<std::uint32_t, 11> SampleLevel{
 };
 
 std::uint32_t Layers = 0;
+std::uint32_t Format = Format8888UNorm;
 
 std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t baseArray) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((Width - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format << 20u) | (((Width - 1u) & 3u) << 30u),
         (Width - 1u) >> 2u,
         0xfacu | (Type1DArray << 28u),
         (Layers - 1u) | (baseArray << 16u), 0u, 0u, 0u,
@@ -66,6 +68,11 @@ std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t baseArray) {
 }
 
 std::array<std::uint8_t, 4> Texel(std::uint32_t x, std::uint32_t layer) {
+    if (Format == Format8_24UNorm) {
+        const auto depth = static_cast<std::uint8_t>(x * 30u + layer % 5u);
+        const auto stencil = static_cast<std::uint8_t>(layer);
+        return {depth, stencil, depth, stencil};
+    }
     return {static_cast<std::uint8_t>(x * 30u + layer % 5u), static_cast<std::uint8_t>((layer & 1u) != 0u ? 255u : 0u), static_cast<std::uint8_t>(layer), 0xff};
 }
 
@@ -76,7 +83,8 @@ void FillTexels() {
     Require(surface.layers == Layers && surface.guestBytes <= Texels.size(), "the test array does not fit its storage");
     for (std::uint32_t layer = 0; layer < Layers; ++layer) {
         for (std::uint32_t x = 0; x < Width; ++x) {
-            const auto texel = Texel(x, layer);
+            auto texel = Texel(x, layer);
+            if (Format == Format8_24UNorm) texel = {texel[0], texel[0], texel[0], texel[1]};
             std::copy(texel.begin(), texel.end(), Texels.begin() + static_cast<std::ptrdiff_t>(surface.GuestLayerOffset(layer) + mip.tiledOffset + x * 4u));
         }
     }
@@ -601,6 +609,10 @@ int main() {
         Run(*device, 0, Wrap, 0, "wrapped point image_sample_lz on a 1D array past maxImageArrayLayers");
         Run(*device, 0, ClampEdge, Bilinear, "bilinear image_sample_lz on a 1D array past maxImageArrayLayers");
         Run(*device, 0, ClampEdge, Bilinear, "bilinear image_sample_l at levels 0 to 3.4 on a single-level 1D array past maxImageArrayLayers", SampleLevel);
+        Format = Format8_24UNorm;
+        FillTexels();
+        Run(*device, basePast, ClampEdge, 0, "point image_sample_lz on an 8_24_UNORM view of maxImageArrayLayers + 1 slices");
+        Run(*device, 0, ClampEdge, 0, "point image_sample_lz on an 8_24_UNORM 1D array past maxImageArrayLayers");
         std::puts("a 1D array past maxImageArrayLayers was sampled as rows of a 2D image");
         return 0;
     } catch (const std::exception& error) {

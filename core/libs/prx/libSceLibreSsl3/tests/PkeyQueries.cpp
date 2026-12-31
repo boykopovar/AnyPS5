@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
 #include <cerrno>
@@ -8,8 +9,18 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
+
+void* APS5_VABI HeapAllocate(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
+void APS5_VABI HeapRelease(void* pointer) { std::free(pointer); }
+void* APS5_VABI HeapCallocate(std::size_t count, std::size_t size) { return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size); }
+void* APS5_VABI HeapReallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size == 0 ? 1 : size); }
+void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
+void* APS5_VABI UnexpectedRealign(void*, std::size_t, std::size_t) { std::abort(); }
+int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
 
 using MethodBytes = std::array<unsigned char, 184>;
 
@@ -217,6 +228,48 @@ void Rejects(TAction action, const char* message) {
     Require(rejected && errno == EINVAL, message);
 }
 
+std::vector<unsigned char> FromHex(const char* text) {
+    const auto nibble = [](char c) {
+        return static_cast<unsigned char>(c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0');
+    };
+    std::vector<unsigned char> bytes;
+    for (std::size_t i = 0; text[i] != 0; i += 2)
+        bytes.push_back(static_cast<unsigned char>((nibble(text[i]) << 4) | nibble(text[i + 1])));
+    return bytes;
+}
+
+void CheckEcQueries() {
+    struct Vector { const char* spki; int bits; int security; int size; };
+    for (const Vector& vector : {
+             Vector {"304e301006072a8648ce3d020106052b81040021033a0004b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21bd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34", 224, 112, 64},
+             Vector {"3059301306072a8648ce3d020106082a8648ce3d030107034200042e5af3d5f0aa64e34ea5379e970d618dbaf910fb101fa1b087340df7c9b046a4649333ae32cba4b12aedaecef6a450ec6f2c6807b7c20a497bec0d55a6075410", 256, 128, 72},
+             Vector {"30819b301006072a8648ce3d020106052b81040023038186000400c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650", 521, 256, 141},
+        }) {
+        const std::vector<unsigned char> spki = FromHex(vector.spki);
+        const unsigned char* cursor = spki.data();
+        LibreSsl3EvpPkey* key = d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(spki.size()));
+        Require(key != nullptr && cursor == spki.data() + spki.size(), "EC public key decode");
+        Require(key->type == 408 && key->method == nullptr, "EC public key has no ASN.1 method");
+        Require(EVP_PKEY_size_nid_postfix(key) == vector.size, "EC key size");
+        Require(EVP_PKEY_bits_nid_postfix(key) == vector.bits, "EC key bits");
+        Require(EVP_PKEY_security_bits_nid_postfix(key) == vector.security, "EC security bits");
+        EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    }
+    LibreSsl3EcKey unreadableEc{};
+    unreadableEc.group = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    LibreSsl3EvpPkey unreadableKey{408, 1, nullptr, &unreadableEc, 0};
+    Rejects([&] { EVP_PKEY_size_nid_postfix(&unreadableKey); }, "unreadable EC group size");
+    Rejects([&] { EVP_PKEY_bits_nid_postfix(&unreadableKey); }, "unreadable EC group bits");
+    Rejects([&] { EVP_PKEY_security_bits_nid_postfix(&unreadableKey); }, "unreadable EC group security bits");
+    int dummyCmac = 0;
+    LibreSsl3EvpPkey* cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(cmacKey != nullptr, "CMAC pkey allocation");
+    Require(EVP_PKEY_assign_nid_postfix(cmacKey, 894, &dummyCmac) == 1, "CMAC assign");
+    Require(EVP_PKEY_size_nid_postfix(cmacKey) == 32, "CMAC key size");
+    cmacKey->key = nullptr;
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+}
+
 void CheckGuestPointers() {
     const auto* const unmappedKey = reinterpret_cast<const LibreSsl3EvpPkey*>(std::uintptr_t{0x10});
     LibreSsl3EvpPkey key{};
@@ -236,8 +289,16 @@ void CheckGuestPointers() {
 } // namespace
 
 int main() {
+    std::array<void*, 10> heapApi{
+        reinterpret_cast<void*>(HeapAllocate), reinterpret_cast<void*>(HeapRelease),
+        reinterpret_cast<void*>(HeapCallocate), reinterpret_cast<void*>(HeapReallocate),
+        reinterpret_cast<void*>(UnexpectedAlign), reinterpret_cast<void*>(UnexpectedRealign),
+        reinterpret_cast<void*>(UnexpectedPosixAlign),
+    };
+    ApplicationHeapRegister_nid_no_patch(heapApi.data());
     CheckQueries();
     CheckComparison();
+    CheckEcQueries();
     CheckGuestPointers();
     std::printf("PKEY queries: %d matrix cases, %d checks\n", cases, checks);
     return 0;

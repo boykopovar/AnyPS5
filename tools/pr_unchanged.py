@@ -1,5 +1,8 @@
 import argparse
+import errno
+import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -42,9 +45,9 @@ def comment(base, target="main"):
             f"still missing; the `{LABEL}` label goes away once merging would change `{target}` again.")
 
 
-def listed(connection):
+def listed(connection, context="a connection"):
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
-        raise ValueError("expected a connection with nodes")
+        raise ValueError(f"expected {context} with nodes")
     return connection["nodes"]
 
 
@@ -59,16 +62,36 @@ def graphql(query, **variables):
 
 
 def candidate(node):
+    if not isinstance(node, dict):
+        raise ValueError("pull request node must be an object")
+    number = node.get("number")
+    if type(number) is not int or number <= 0:
+        raise ValueError("pull request needs a positive integer number")
+    labels = set()
+    for label in listed(node.get("labels"), "pull request labels connection"):
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise ValueError(f"pull request #{number} has a malformed label node")
+        labels.add(label["name"])
     merge = node.get("potentialMergeCommit")
-    if not isinstance(node.get("number"), int):
-        raise ValueError("pull request needs a number")
-    labels = {item["name"] for item in listed(node.get("labels"))}
-    if not merge:
-        return {"number": node["number"], "labels": labels, "base": None}
-    parents = listed(merge.get("parents"))
-    if not parents or merge["tree"]["oid"] != parents[0]["tree"]["oid"]:
-        return {"number": node["number"], "labels": labels, "base": None}
-    return {"number": node["number"], "labels": labels, "base": parents[0]["oid"]}
+    if merge is None:
+        return {"number": number, "labels": labels, "base": None}
+    if not isinstance(merge, dict):
+        raise ValueError(f"pull request #{number} has a malformed potential merge commit")
+    merge_tree = merge.get("tree")
+    if not isinstance(merge_tree, dict) or not isinstance(merge_tree.get("oid"), str):
+        raise ValueError(f"pull request #{number} potential merge commit has no tree oid")
+    parents = listed(merge.get("parents"), f"pull request #{number} merge parents connection")
+    if not parents:
+        return {"number": number, "labels": labels, "base": None}
+    first_parent = parents[0]
+    if not isinstance(first_parent, dict) or not isinstance(first_parent.get("oid"), str):
+        raise ValueError(f"pull request #{number} has a malformed first merge parent")
+    parent_tree = first_parent.get("tree")
+    if not isinstance(parent_tree, dict) or not isinstance(parent_tree.get("oid"), str):
+        raise ValueError(f"pull request #{number} first merge parent has no tree oid")
+    if merge_tree["oid"] != parent_tree["oid"]:
+        return {"number": number, "labels": labels, "base": None}
+    return {"number": number, "labels": labels, "base": first_parent["oid"]}
 
 
 def pagination_cursor(connection, seen, label):
@@ -158,6 +181,32 @@ def confirmed(repo, main, pr):
     return unchanged_since(repo, pr["base"], main, paths)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -186,17 +235,17 @@ def main(argv=None):
         try:
             hit = confirmed(repo, head, pr)
             if hit != (LABEL in pr["labels"]):
-                print(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {'+' if hit else '-'}{LABEL}")
+                write_stdout(f"{'would change' if args.dry_run else 'changed'} #{pr['number']}: {'+' if hit else '-'}{LABEL}\n")
                 if not args.dry_run:
                     pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
                     time.sleep(WRITE_PAUSE)
             if hit and not commented(repo, pr["number"]):
                 if args.dry_run:
-                    print(f"would comment on #{pr['number']}")
+                    write_stdout(f"would comment on #{pr['number']}\n")
                 else:
                     body = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
                     pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={body}")
-                    print(f"commented on #{pr['number']}")
+                    write_stdout(f"commented on #{pr['number']}\n")
                     time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
             failed.append(pr["number"])

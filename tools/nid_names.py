@@ -254,7 +254,10 @@ def load_db(path, *, offline=False):
 
 def source_files(root):
     found = []
-    for current, dirs, files in os.walk(Path(root)):
+    def raise_walk_error(error):
+        raise error
+
+    for current, dirs, files in os.walk(Path(root), onerror=raise_walk_error):
         dirs[:] = [name for name in dirs if name.lower() not in {"test", "tests"}]
         for name in files:
             if name.endswith(".cpp"):
@@ -521,6 +524,8 @@ def collect_real_names():
 
 
 def source_locations(nids):
+    if not nids:
+        return []
     matches = []
     for path in source_files(PRX):
         try:
@@ -578,7 +583,10 @@ def nid_arguments(arguments, options):
 
 def symbol_file(path):
     if path == "-":
-        text = sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer") else sys.stdin.read().removeprefix("\ufeff")
+        try:
+            text = sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer") else sys.stdin.read().removeprefix("\ufeff")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"stdin: {error}") from error
     else:
         try:
             text = Path(path).read_text(encoding="utf-8-sig")

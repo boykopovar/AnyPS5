@@ -1,6 +1,9 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfBitVector.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfPrintStream.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -242,6 +245,13 @@ bool APS5_VABI _ZNK3WTF9BitVector14equalsSlowCaseERKS0_(const BitVector* self, c
         if (Words(bits)[i] != Words(sourceBits)[i]) return false;
     }
     return true;
+}
+
+void APS5_VABI _ZNK3WTF9BitVector4dumpERNS_11PrintStreamE(const BitVector* self, NKWebKit::WtfDumpAbi::PrintStream* out) {
+    const BitVector& vector = Checked(self);
+    if (!out) throw std::invalid_argument("null WTF::PrintStream");
+    if (IsEmptyOrDeletedValue(vector)) GuestFault_nid_no_patch(__func__);
+    for (std::size_t bit = 0; bit < Size(vector); ++bit) NKWebKit::WtfDumpAbi::Print(*out, Get(vector, bit) ? "1" : "-");
 }
 
 }

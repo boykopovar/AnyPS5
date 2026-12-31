@@ -3,9 +3,11 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include <spirv/unified1/spirv.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -14,8 +16,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -48,20 +52,29 @@ std::uint32_t ScratchByteAddress(SpirvValueEmitContext& ctx, const MemoryInfo& m
     return Select(state, TypeU32(state), valid, sum.low, ConstantU32(state, 0xffffffffu));
 }
 
-std::uint32_t ByteAddress(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem) {
+struct SharedAtomicOverride {
+    std::uint32_t address = 0;
+    std::uint32_t value = 0;
+    std::uint32_t active = 0;
+};
+
+std::uint32_t ByteAddress(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t addressOverride = 0) {
     auto& state = ctx.state;
     switch (mem.kind) {
     case ResourceKind::Lds:
     case ResourceKind::Gds:
-        if (mem.kind == ResourceKind::Lds) {
+        if (mem.kind == ResourceKind::Lds && addressOverride == 0u) {
             if (const auto found = state.requirements.functionLdsAddresses.find(&inst); found != state.requirements.functionLdsAddresses.end()) {
                 return ConstantU32(state, found->second + mem.offset);
             }
         }
-        if (mem.offset == 0u) {
-            return ctx.Arg(inst, 0);
+        {
+            const auto base = addressOverride != 0u ? addressOverride : ctx.Arg(inst, 0);
+            if (mem.offset == 0u) {
+                return base;
+            }
+            return Binary(state, spv::OpIAdd, TypeU32(state), base, ConstantU32(state, mem.offset));
         }
-        return Binary(state, spv::OpIAdd, TypeU32(state), ctx.Arg(inst, 0), ConstantU32(state, mem.offset));
     case ResourceKind::Scratch:
         return ScratchByteAddress(ctx, mem, ctx.Arg(inst, 1), ctx.Arg(inst, 2));
     default:
@@ -69,12 +82,63 @@ std::uint32_t ByteAddress(SpirvValueEmitContext& ctx, const IrValue& inst, const
     }
 }
 
-std::uint32_t DwordIndex(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem) {
-    return Binary(ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state), ByteAddress(ctx, inst, mem), ConstantU32(ctx.state, 2u));
+std::uint32_t DwordIndex(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t addressOverride = 0) {
+    return Binary(ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state), ByteAddress(ctx, inst, mem, addressOverride), ConstantU32(ctx.state, 2u));
 }
 
 std::uint32_t ActiveArgument(SpirvValueEmitContext& ctx, const IrValue& inst) {
     return ctx.Arg(inst, inst.ArgumentCount() - 1u);
+}
+
+std::uint32_t LdsSharedLoad32(SpirvEmitterState& state, std::uint32_t index, std::uint32_t semantics = spv::MemorySemanticsMaskNone, std::uint32_t scope = spv::ScopeWorkgroup) {
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto highHalf = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u32, index, ConstantU32(state, 1u)), ConstantU32(state, 0u));
+    const auto shift = state.module.Constant(spv::OpConstant, u64, 32u, 0u);
+    const auto word64 = state.module.AllocateId();
+    state.module.AddFunction(spv::OpAtomicLoad, u64, word64, EmitLdsSharedU64Pointer(state, index), ConstantU32(state, scope), ConstantU32(state, semantics));
+    const auto low = Unary(state, spv::OpUConvert, u32, word64);
+    const auto high = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, word64, shift));
+    return Select(state, u32, highHalf, high, low);
+}
+
+template<typename TFallback>
+std::uint32_t LdsSharedLoad32OrFallback(SpirvEmitterState& state, std::uint32_t index, TFallback&& fallback, std::uint32_t semantics = spv::MemorySemanticsMaskNone, std::uint32_t scope = spv::ScopeWorkgroup) {
+    const auto dwords = LdsDwordCount(state);
+    if ((dwords & 1u) == 0u) return LdsSharedLoad32(state, index, semantics, scope);
+    const auto inPaired = Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, dwords & ~1u));
+    return EmitValueIfElse(state, inPaired, TypeU32(state), [&] { return LdsSharedLoad32(state, index, semantics, scope); }, std::forward<TFallback>(fallback));
+}
+
+template<typename TNext>
+std::uint32_t LdsSharedAtomic32(SpirvEmitterState& state, std::uint32_t index, TNext&& next) {
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto highHalf = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u32, index, ConstantU32(state, 1u)), ConstantU32(state, 0u));
+    const auto shift = state.module.Constant(spv::OpConstant, u64, 32u, 0u);
+    const auto lowMask = state.module.Constant(spv::OpConstant, u64, 0xffffffffu, 0u);
+    const auto highMask = state.module.Constant(spv::OpConstant, u64, 0u, 0xffffffffu);
+    const auto old64 = AtomicUpdateTyped(state, EmitLdsSharedU64Pointer(state, index), ResourceKind::Lds, u64, [&](std::uint32_t current64) {
+        const auto currentLow = Unary(state, spv::OpUConvert, u32, current64);
+        const auto currentHigh = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, current64, shift));
+        const auto current32 = Select(state, u32, highHalf, currentHigh, currentLow);
+        const auto updated32 = next(current32);
+        const auto updated64 = Unary(state, spv::OpUConvert, u64, updated32);
+        const auto keepMask = Select(state, u64, highHalf, lowMask, highMask);
+        const auto inserted = Select(state, u64, highHalf, Binary(state, spv::OpShiftLeftLogical, u64, updated64, shift), updated64);
+        return Binary(state, spv::OpBitwiseOr, u64, Binary(state, spv::OpBitwiseAnd, u64, current64, keepMask), inserted);
+    });
+    const auto oldLow = Unary(state, spv::OpUConvert, u32, old64);
+    const auto oldHigh = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, old64, shift));
+    return Select(state, u32, highHalf, oldHigh, oldLow);
+}
+
+template<typename TNext, typename TFallback>
+std::uint32_t LdsSharedAtomic32OrFallback(SpirvEmitterState& state, std::uint32_t index, TNext&& next, TFallback&& fallback) {
+    const auto dwords = LdsDwordCount(state);
+    if ((dwords & 1u) == 0u) return LdsSharedAtomic32(state, index, std::forward<TNext>(next));
+    const auto inPaired = Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, dwords & ~1u));
+    return EmitValueIfElse(state, inPaired, TypeU32(state), [&] { return LdsSharedAtomic32(state, index, next); }, std::forward<TFallback>(fallback));
 }
 
 std::uint32_t LoadWordInBounds(SpirvValueEmitContext& ctx, const MemoryResourceAccess& resource, std::uint32_t index) {
@@ -82,12 +146,13 @@ std::uint32_t LoadWordInBounds(SpirvValueEmitContext& ctx, const MemoryResourceA
     const auto load = [&](std::uint32_t element) {
         const auto pointer = EmitMemoryElementPointer(state, resource, element);
         const auto value = state.module.AllocateId();
-        static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
-        if (resource.memoryAccess != 0u && atomicLoads) state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
-        else if (resource.memoryAccess != 0u) state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, resource.memoryAccess);
+        if (resource.memoryAccess != 0u) EmitCoherentLoad(state, value, pointer, resource.memoryAccess);
         else state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
         return value;
     };
+    if (resource.kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, ResourceKind::Lds)) {
+        return LdsSharedLoad32OrFallback(state, index, [&] { return load(index); });
+    }
     if (resource.misalignment == 0u) return load(index);
     const auto shift = resource.misalignment * 8u;
     const auto low = Binary(state, spv::OpShiftRightLogical, TypeU32(state), load(index), ConstantU32(state, shift));
@@ -267,7 +332,7 @@ std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const Spi
     for (++next; next != instructions.end(); ++next) {
         const IrValue* other = *next;
         if (other->Opcode() != inst.Opcode()) {
-            if (WritesMemory(other->Opcode())) break;
+            if (WritesMemory(other->Opcode()) || (state.waveStoreBarriers && other->Opcode() == IrOpcode::Waitcnt)) break;
             continue;
         }
         const auto& otherMemory = state.program.Resources().memoryInfo.at(other->Flags<MemoryFlags>().index);
@@ -286,9 +351,84 @@ std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const Spi
     return members;
 }
 
+std::vector<const IrValue*> LoopGroupBdaLoads(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& mem, std::uint32_t components, std::size_t limit = 7u) {
+    std::vector<const IrValue*> members;
+    const IrBlock* block = inst.Parent();
+    if (block == nullptr || state.laneCount != 1u || state.bdaProbeFunction == 0 || !state.bdaStopsInvocations) return members;
+    if (FindBdaAnchor(state, inst) != nullptr) return members;
+    const auto& instructions = block->Instructions();
+    auto next = std::find(instructions.begin(), instructions.end(), &inst);
+    if (next == instructions.end()) return members;
+    for (++next; next != instructions.end() && members.size() < limit; ++next) {
+        const IrValue* other = *next;
+        if (WritesMemory(other->Opcode())) break;
+        if (other->Opcode() != inst.Opcode() || other->ArgumentCount() != inst.ArgumentCount() || state.bdaLoopGroupedLoads.contains(other)) continue;
+        const auto& otherMemory = state.program.Resources().memoryInfo.at(other->Flags<MemoryFlags>().index);
+        if (otherMemory.planningOnly || otherMemory.kind != mem.kind || otherMemory.addressIsFull != mem.addressIsFull || otherMemory.coherent != mem.coherent || RoutesApertures(state, otherMemory)) continue;
+        bool sameArguments = true;
+        for (std::size_t index = 0; index < inst.ArgumentCount() && sameArguments; ++index) {
+            const IrValue* left = inst.Argument(index);
+            const IrValue* right = other->Argument(index);
+            sameArguments = left != nullptr && right != nullptr && SameAddressValue(left->Resolve(), right->Resolve());
+        }
+        if (!sameArguments || FindBdaAnchor(state, *other) != nullptr || (components != 0u && UsedBdaDwords(*other, components) == 0u) || (components == 0u && (otherMemory.offset & 3u) != 0u)) continue;
+        members.push_back(other);
+    }
+    return members;
+}
+
 std::uint32_t LoadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t bits) {
     auto& state = ctx.state;
     if (bits == 32u) {
+        if (const auto grouped = state.bdaLoopGroupedLoads.find(&inst); grouped != state.bdaLoopGroupedLoads.end()) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, grouped->second.first, grouped->second.second / 4u, grouped->second.second % 4u);
+            return value;
+        }
+        if (state.sharesReadSites && (mem.offset & 3u) == 0u && mem.offset < 0x80000000u && !state.bdaGroupedLoads.contains(&inst)) {
+            auto loads = LoopGroupBdaLoads(state, inst, mem, 0u, 31u);
+            loads.insert(loads.begin(), &inst);
+            const auto offsetOf = [&](const IrValue* load) { return state.program.Resources().memoryInfo.at(load->Flags<MemoryFlags>().index).offset; };
+            std::erase_if(loads, [&](const IrValue* load) { return offsetOf(load) >= 0x80000000u; });
+            std::vector<std::uint32_t> offsets;
+            for (const auto* load : loads) offsets.push_back(offsetOf(load));
+            std::sort(offsets.begin(), offsets.end());
+            offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+            std::vector<std::uint32_t> starts;
+            for (const auto offset : offsets) if (starts.empty() || offset >= starts.back() + 16u) starts.push_back(offset);
+            if (starts.size() >= 2u && starts.size() <= 8u) {
+                std::vector<BdaLoopRead> reads(starts.size());
+                for (std::size_t window = 0; window < starts.size(); ++window) reads[window].offset = starts[window];
+                std::vector<std::pair<const IrValue*, std::uint32_t>> places;
+                for (const auto* load : loads) {
+                    const auto offset = offsetOf(load);
+                    const auto window = static_cast<std::uint32_t>(std::upper_bound(starts.begin(), starts.end(), offset) - starts.begin() - 1);
+                    const auto dword = (offset - starts[window]) / 4u;
+                    if (reads[window].inst == nullptr) reads[window].inst = load;
+                    reads[window].used |= 1u << dword;
+                    places.emplace_back(load, window * 4u + dword);
+                }
+                const auto vector = TypeU32Vector(state, 4);
+                const auto arrayType = state.module.Type(spv::OpTypeArray, vector, ConstantU32(state, static_cast<std::uint32_t>(reads.size())));
+                const auto all = EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), arrayType, state.module.Constant(spv::OpConstantNull, arrayType), [&]() {
+                    const auto results = EmitBdaDwordReadLoop(ctx, GuestAddressBase(ctx, inst, mem), reads);
+                    std::vector<std::uint32_t> words{spv::OpCompositeConstruct, arrayType, 0u};
+                    for (const auto& result : results) {
+                        const auto part = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeConstruct, vector, part, result[0], result[1], result[2], result[3]);
+                        words.push_back(part);
+                    }
+                    words[2] = state.module.AllocateId();
+                    state.module.AddFunction(std::span<const std::uint32_t>(words));
+                    return words[2];
+                });
+                for (const auto& [load, place] : places) state.bdaLoopGroupedLoads[load] = {all, place};
+                const auto place = state.bdaLoopGroupedLoads.at(&inst).second;
+                const auto value = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, all, place / 4u, place % 4u);
+                return value;
+            }
+        }
         if (const auto grouped = state.bdaGroupedLoads.find(&inst); grouped != state.bdaGroupedLoads.end()) {
             const auto value = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, grouped->second.first, grouped->second.second);
@@ -321,6 +461,14 @@ std::uint32_t LoadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const Mem
 
 void StoreWordInBounds(SpirvValueEmitContext& ctx, const MemoryResourceAccess& resource, std::uint32_t index, std::uint32_t data) {
     auto& state = ctx.state;
+    if (resource.kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, ResourceKind::Lds)) {
+        static_cast<void>(LdsSharedAtomic32OrFallback(state, index, [&](std::uint32_t) { return data; }, [&] {
+            if (resource.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, EmitMemoryElementPointer(state, resource, index), data, resource.memoryAccess);
+            else state.module.AddFunction(spv::OpStore, EmitMemoryElementPointer(state, resource, index), data);
+            return ConstantU32(state, 0u);
+        }));
+        return;
+    }
     if (resource.misalignment != 0u) {
         StoreMisalignedBits(ctx, resource, index, ConstantU32(state, 0xffffffffu), data);
         return;
@@ -334,7 +482,6 @@ void StoreSubwordInBounds(SpirvValueEmitContext& ctx, const MemoryInfo& mem, con
     if (bits != 8u && bits != 16u) {
         ctx.Fail("subword store has an unsupported width");
     }
-    const auto pointer = EmitMemoryElementPointer(state, resource, index);
     const auto shift = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), address, ConstantU32(state, 3u)), ConstantU32(state, 3u));
     const auto fieldMask = ConstantU32(state, bits == 8u ? 0xffu : 0xffffu);
     const auto mask = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), fieldMask, shift);
@@ -343,6 +490,7 @@ void StoreSubwordInBounds(SpirvValueEmitContext& ctx, const MemoryInfo& mem, con
         return Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), old, Unary(state, spv::OpNot, TypeU32(state), mask)), value);
     };
     if (InFunctionStorage(state, mem.kind)) {
+        const auto pointer = EmitMemoryElementPointer(state, resource, index);
         const auto old = state.module.AllocateId();
         if (resource.memoryAccess != 0u) {
             state.module.AddFunction(spv::OpLoad, TypeU32(state), old, pointer, resource.memoryAccess);
@@ -351,8 +499,10 @@ void StoreSubwordInBounds(SpirvValueEmitContext& ctx, const MemoryInfo& mem, con
             state.module.AddFunction(spv::OpLoad, TypeU32(state), old, pointer);
             state.module.AddFunction(spv::OpStore, pointer, merge(old));
         }
+    } else if (mem.kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics) {
+        LdsSharedAtomic32OrFallback(state, index, merge, [&] { return AtomicUpdate(state, EmitMemoryElementPointer(state, resource, index), mem.kind, merge); });
     } else {
-        AtomicUpdate(state, pointer, mem.kind, merge);
+        AtomicUpdate(state, EmitMemoryElementPointer(state, resource, index), mem.kind, merge);
     }
 }
 
@@ -595,6 +745,12 @@ void StoreApertureElement(SpirvValueEmitContext& ctx, ResourceKind kind, std::ui
     });
 }
 
+std::uint32_t ApertureComponentOffset(SpirvEmitterState& state, std::uint32_t low, std::uint32_t component) {
+    const auto offset = component * 4u;
+    const auto noWrap = Binary(state, spv::OpULessThanEqual, TypeBool(state), low, ConstantU32(state, 0xffffffffu - offset));
+    return Select(state, TypeU32(state), noWrap, EmitAddU32(state, low, ConstantU32(state, offset)), ConstantU32(state, 0xffffffffu));
+}
+
 template<typename TAperture, typename TGlobal>
 std::uint32_t RouteFlatAccess(SpirvEmitterState& state, std::uint32_t address, std::uint32_t type, TAperture&& aperture, TGlobal&& global) {
     const auto split = SplitAperture(state, address);
@@ -631,6 +787,41 @@ void LoadAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t 
 
 std::uint32_t LoadBdaWide(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t components) {
     auto& state = ctx.state;
+    const auto fromGroup = [&](std::uint32_t all, std::uint32_t item) {
+        std::array<std::uint32_t, 4> values{};
+        for (std::uint32_t component = 0; component < components; ++component) {
+            values[component] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), values[component], all, item, component);
+        }
+        return ConstructU32Composite(state, components, values);
+    };
+    if (const auto grouped = state.bdaLoopGroupedLoads.find(&inst); grouped != state.bdaLoopGroupedLoads.end()) return fromGroup(grouped->second.first, grouped->second.second);
+    const auto used = state.sharesReadSites ? UsedBdaDwords(inst, components) : 0u;
+    if (used != 0u) {
+        const auto members = LoopGroupBdaLoads(state, inst, mem, components);
+        if (!members.empty()) {
+            std::vector<BdaLoopRead> reads{{&inst, mem.offset, used}};
+            for (const auto* member : members) reads.push_back({member, state.program.Resources().memoryInfo.at(member->Flags<MemoryFlags>().index).offset, UsedBdaDwords(*member, components)});
+            const auto vector = TypeU32Vector(state, 4);
+            const auto arrayType = state.module.Type(spv::OpTypeArray, vector, ConstantU32(state, static_cast<std::uint32_t>(reads.size())));
+            const auto all = EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), arrayType, state.module.Constant(spv::OpConstantNull, arrayType), [&]() {
+                const auto results = EmitBdaDwordReadLoop(ctx, GuestAddressBase(ctx, inst, mem), reads);
+                std::vector<std::uint32_t> parts;
+                for (const auto& result : results) {
+                    const auto part = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeConstruct, vector, part, result[0], result[1], result[2], result[3]);
+                    parts.push_back(part);
+                }
+                const auto gathered = state.module.AllocateId();
+                std::vector<std::uint32_t> words{spv::OpCompositeConstruct, arrayType, gathered};
+                words.insert(words.end(), parts.begin(), parts.end());
+                state.module.AddFunction(std::span<const std::uint32_t>(words));
+                return gathered;
+            });
+            for (std::uint32_t item = 1; item < reads.size(); ++item) state.bdaLoopGroupedLoads[reads[item].inst] = {all, item};
+            return fromGroup(all, 0u);
+        }
+    }
     return EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), TypeU32Composite(state, components), ConstantU32CompositeZero(state, components), [&]() {
         return ConstructU32Composite(state, components, ReadBdaDwords(ctx, inst, mem, components, 0u));
     });
@@ -650,7 +841,7 @@ void LoadAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint3
             return RouteFlatAccess(state, address, type, [&](ResourceKind kind, std::uint32_t low) {
                 std::array<std::uint32_t, 4> values{};
                 for (std::uint32_t component = 0; component < components; component++) {
-                    values[component] = LoadApertureElement(ctx, kind, Binary(state, spv::OpIAdd, TypeU32(state), low, ConstantU32(state, component * 4u)), 32u);
+                    values[component] = LoadApertureElement(ctx, kind, ApertureComponentOffset(state, low, component), 32u);
                 }
                 return ConstructU32Composite(state, components, values);
             }, [&] { return ConstructU32Composite(state, components, EmitBdaDwordReads(ctx, inst, base, mem.offset, components)); });
@@ -687,13 +878,17 @@ void StoreAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t
             const auto data = ctx.Arg(inst, inst.ArgumentCount() - 2u);
             if (!RoutesApertures(state, mem)) {
                 EmitBdaStore(ctx, inst, address, data, bits);
+                EmitBdaStoreBarrier(state);
                 return;
             }
             const auto split = SplitAperture(state, address);
             EmitIfCondition(state, split.shared, [&] { StoreApertureElement(ctx, ResourceKind::Lds, split.low, bits, data); });
             EmitIfCondition(state, split.priv, [&] { StoreApertureElement(ctx, ResourceKind::Scratch, split.low, bits, data); });
             const auto global = Unary(state, spv::OpLogicalNot, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), split.shared, split.priv));
-            EmitIfCondition(state, global, [&] { EmitBdaStore(ctx, inst, address, data, bits); });
+            EmitIfCondition(state, global, [&] {
+                EmitBdaStore(ctx, inst, address, data, bits);
+                EmitBdaStoreBarrier(state);
+            });
         });
         return;
     default:
@@ -761,7 +956,7 @@ std::uint32_t SpirvAtomicOpcode(IrOpcode opcode) {
     }
 }
 
-std::uint32_t EmitAtomicOperation(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t pointer, std::uint32_t scope) {
+std::uint32_t EmitAtomicOperation(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t pointer, std::uint32_t scope, std::uint32_t valueOverride = 0) {
     auto& state = ctx.state;
     const auto old = state.module.AllocateId();
     if (inst.Opcode() == IrOpcode::BufferAtomicCmpSwap32) {
@@ -769,7 +964,7 @@ std::uint32_t EmitAtomicOperation(SpirvValueEmitContext& ctx, const IrValue& ins
         const auto comparator = ctx.Arg(inst, inst.ArgumentCount() - 2u);
         state.module.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), old, pointer, ConstantU32(state, scope), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, spv::MemorySemanticsMaskNone), desired, comparator);
     } else {
-        const auto value = ctx.Arg(inst, inst.ArgumentCount() - 2u);
+        const auto value = valueOverride != 0u ? valueOverride : ctx.Arg(inst, inst.ArgumentCount() - 2u);
         state.module.AddFunction(SpirvAtomicOpcode(inst.Opcode()), TypeU32(state), old, pointer, ConstantU32(state, scope), ConstantU32(state, spv::MemorySemanticsMaskNone), value);
     }
     return old;
@@ -824,6 +1019,11 @@ std::uint32_t LdsBufferAtomic64(SpirvEmitterState& state, std::uint32_t low, TNe
     return Unary(state, spv::OpBitcast, TypeU64(state), AtomicUpdateTyped(state, EmitLdsBufferU64Pointer(state, low), ResourceKind::Lds, TypeScalarU64(state), next));
 }
 
+template<typename TNext>
+std::uint32_t LdsSharedAtomic64(SpirvEmitterState& state, std::uint32_t low, TNext&& next) {
+    return Unary(state, spv::OpBitcast, TypeU64(state), AtomicUpdateTyped(state, EmitLdsSharedU64Pointer(state, low), ResourceKind::Lds, TypeScalarU64(state), next));
+}
+
 template<typename TOperation>
 std::uint32_t EmitLdsAtomic32(SpirvEmitterState& state, const MemoryInfo& mem, TOperation&& operation) {
     if (mem.kind == ResourceKind::Gds && state.requirements.gdsAtomicLocks) return LockedDeviceUpdate(state, EmitGdsAtomicLockPointer(state), TypeU32(state), ConstantU32(state, 0u), operation);
@@ -846,6 +1046,16 @@ std::uint32_t EmitAtomicAccess(SpirvValueEmitContext& ctx, const IrValue& inst, 
 template<typename TReplacement>
 std::uint32_t EmitAtomicUpdate(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, TReplacement&& replacement) {
     const auto value = ctx.Arg(inst, inst.ArgumentCount() - 2u);
+    if (mem.kind == ResourceKind::Lds && ctx.state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(ctx.state, mem.kind)) {
+        auto& state = ctx.state;
+        return EmitValueOrZeroIfCondition(state, ActiveArgument(ctx, inst), [&]() {
+            const auto access = PrepareMemoryElement(ctx, mem, DwordIndex(ctx, inst, mem));
+            return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, access.resource, access.index), [&]() {
+                const auto next = [&](std::uint32_t old) { return replacement(state, old, value); };
+                return LdsSharedAtomic32OrFallback(state, access.index, next, [&]() { return AtomicUpdate(state, EmitMemoryElementPointer(state, access.resource, access.index), mem.kind, next); });
+            });
+        });
+    }
     return EmitAtomicAccess(ctx, inst, mem, [&](std::uint32_t pointer) {
         const auto next = [&](std::uint32_t old) {
             return replacement(ctx.state, old, value);
@@ -899,7 +1109,7 @@ void NoteBufferAtomicSite(bool zeroSkip, bool zeroLoad) {
     ShaderRecompiler::ProfileLine("[recompile] buffer atomic sites: %llu plain, %llu zero-skipped (unused result), %llu zero-load\n", static_cast<unsigned long long>(plain.load()), static_cast<unsigned long long>(skipped.load()), static_cast<unsigned long long>(loads.load()));
 }
 
-std::uint32_t Atomic32(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem) {
+std::uint32_t Atomic32(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, const SharedAtomicOverride& overrides = {}) {
     auto& state = ctx.state;
     const bool lds = mem.kind == ResourceKind::Lds;
     const std::uint32_t scope = lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
@@ -907,28 +1117,29 @@ std::uint32_t Atomic32(SpirvValueEmitContext& ctx, const IrValue& inst, const Me
     // immediate operand (counters bumped by 1) can never take the zero path, so it keeps the plain
     // atomic instead of a compare and a dead branch the main build has no optimizer to fold.
     const auto nonZeroImmediateOperand = [&]() {
+        if (overrides.value != 0u) return false;
         const IrValue* operand = inst.Argument(inst.ArgumentCount() - 2u)->Resolve();
         return operand->HasImmediate() && operand->Type() == IrType::U32 && operand->ImmediateU32() != 0u;
     };
     const bool zeroIdentity = !lds && AtomicZeroSkipEnabled() && HasZeroIdentity(inst.Opcode()) && !nonZeroImmediateOperand();
     const bool zeroSkip = zeroIdentity && !inst.HasUses();
-    std::uint32_t active = ActiveArgument(ctx, inst);
+    std::uint32_t active = overrides.active != 0u ? overrides.active : ActiveArgument(ctx, inst);
     std::uint32_t nonZero = 0;
     if (zeroIdentity) {
-        nonZero = Binary(state, spv::OpINotEqual, TypeBool(state), ctx.Arg(inst, inst.ArgumentCount() - 2u), ConstantU32(state, 0u));
+        const auto operand = overrides.value != 0u ? overrides.value : ctx.Arg(inst, inst.ArgumentCount() - 2u);
+        nonZero = Binary(state, spv::OpINotEqual, TypeBool(state), operand, ConstantU32(state, 0u));
         if (zeroSkip) active = AndCondition(state, active, nonZero);
     }
     if (mem.kind == ResourceKind::Buffer) NoteBufferAtomicSite(zeroSkip, zeroIdentity && !zeroSkip);
     const auto apply = [&](std::uint32_t pointer) {
         if (InFunctionStorage(state, mem.kind)) {
-            const auto value = ctx.Arg(inst, inst.ArgumentCount() - 2u);
+            const auto value = overrides.value != 0u ? overrides.value : ctx.Arg(inst, inst.ArgumentCount() - 2u);
             return UpdateFunctionElement(state, pointer, [&](std::uint32_t old) { return AtomicNext32(state, SpirvAtomicOpcode(inst.Opcode()), old, value, 0u); });
         }
         const auto operation = [&]() {
-            const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
+            const auto old = EmitAtomicOperation(ctx, inst, pointer, scope, overrides.value);
             if (lds) {
-                const std::uint32_t semantics = spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state);
-                if (!state.insideLdsLock) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, LdsMemoryBarrierScope(state)), ConstantU32(state, semantics));
+                if (!state.insideLdsLock) EmitMemoryFence(state, LdsMemoryBarrierScope(state), LdsMemorySemantics(state));
             } else {
                 EmitDeviceAtomicMemoryBarrier(state);
             }
@@ -944,8 +1155,15 @@ std::uint32_t Atomic32(SpirvValueEmitContext& ctx, const IrValue& inst, const Me
     };
     if (mem.kind == ResourceKind::Buffer || mem.kind == ResourceKind::ScalarBuffer) return EmitRuntimeBufferAtomic(ctx, inst, 32u, active, apply);
     return EmitValueOrZeroIfCondition(state, active, [&] {
-        const auto access = PrepareMemoryElement(ctx, mem, DwordIndex(ctx, inst, mem));
-        return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, access.resource, access.index), [&] { return EmitLdsAtomic32(state, mem, [&] { return apply(EmitMemoryElementPointer(state, access.resource, access.index)); }); });
+        const auto access = PrepareMemoryElement(ctx, mem, DwordIndex(ctx, inst, mem, overrides.address));
+        return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, access.resource, access.index), [&] {
+            if (lds && state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, mem.kind)) {
+                const auto value = overrides.value != 0u ? overrides.value : ctx.Arg(inst, inst.ArgumentCount() - 2u);
+                const auto next = [&](std::uint32_t old) { return AtomicNext32(state, SpirvAtomicOpcode(inst.Opcode()), old, value, 0u); };
+                return LdsSharedAtomic32OrFallback(state, access.index, next, [&] { return apply(EmitMemoryElementPointer(state, access.resource, access.index)); });
+            }
+            return EmitLdsAtomic32(state, mem, [&] { return apply(EmitMemoryElementPointer(state, access.resource, access.index)); });
+        });
     });
 }
 
@@ -1109,6 +1327,15 @@ template<typename TReplacement>
 std::uint32_t SharedAtomicUpdate(SpirvValueEmitContext& ctx, const IrValue& inst, TReplacement&& replacement) {
     auto& state = ctx.state;
     const auto& mem = SharedMemory(ctx, inst);
+    if (mem.kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, mem.kind)) {
+        return EmitValueOrZeroIfCondition(state, ActiveArgument(ctx, inst), [&]() {
+            const auto access = PrepareMemoryElement(ctx, mem, DwordIndex(ctx, inst, mem));
+            return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, access.resource, access.index), [&]() {
+                const auto next = [&](std::uint32_t current) { return replacement(state, current); };
+                return LdsSharedAtomic32OrFallback(state, access.index, next, [&]() { return AtomicUpdate(state, EmitMemoryElementPointer(state, access.resource, access.index), mem.kind, next); });
+            });
+        });
+    }
     return EmitAtomicAccess(ctx, inst, mem, [&](std::uint32_t pointer) {
         const auto next = [&](std::uint32_t current) { return replacement(state, current); };
         if (InFunctionStorage(state, mem.kind)) return UpdateFunctionElement(state, pointer, next);
@@ -1210,11 +1437,16 @@ std::uint32_t ApertureAtomic32(SpirvValueEmitContext& ctx, const IrValue& inst, 
     const auto opcode = inst.Opcode();
     return EmitValueOrZeroIfCondition(state, aligned, [&] {
         return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, resource, index), [&] {
-            const auto pointer = EmitMemoryElementPointer(state, resource, index);
             if (kind == ResourceKind::Lds) {
-                const auto update = [&]() { return AtomicUpdate(state, pointer, kind, [&](std::uint32_t current) { return FlatAtomicNext32(state, opcode, current, value, comparator, flush); }); };
+                const auto next = [&](std::uint32_t current) { return FlatAtomicNext32(state, opcode, current, value, comparator, flush); };
+                if (state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, kind)) {
+                    return LdsSharedAtomic32OrFallback(state, index, next, [&] { return AtomicUpdate(state, EmitMemoryElementPointer(state, resource, index), kind, next); });
+                }
+                const auto pointer = EmitMemoryElementPointer(state, resource, index);
+                const auto update = [&]() { return AtomicUpdate(state, pointer, kind, next); };
                 return state.requirements.ldsLock ? LockedLdsUpdate(state, TypeU32(state), ConstantU32(state, 0u), update) : update();
             }
+            const auto pointer = EmitMemoryElementPointer(state, resource, index);
             const auto old = state.module.AllocateId();
             state.module.AddFunction(spv::OpLoad, TypeU32(state), old, pointer);
             state.module.AddFunction(spv::OpStore, pointer, FlatAtomicNext32(state, opcode, old, value, comparator, flush));
@@ -1274,7 +1506,7 @@ std::uint32_t ApertureAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, 
     const auto unaligned = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), byteOffset, ConstantU32(state, 7u)), ConstantU32(state, 0u));
     EmitIfCondition(state, unaligned, [&] { RecordBdaFault(state, address, ConstantU32(state, 8u), instruction, BdaAbi::FaultReason::Unaligned); });
     if (kind == ResourceKind::Scratch && state.program.Info().scratchDwords == 0u) return ConstantU64(state, 0u);
-    if (kind == ResourceKind::Lds && !state.requirements.ldsLock && !state.requirements.ldsBufferInt64Atomics) ctx.Fail(inst, "64-bit LDS atomic reached through a flat address without the workgroup lock");
+    if (kind == ResourceKind::Lds && !state.requirements.ldsLock && !state.requirements.ldsBufferInt64Atomics && !state.requirements.ldsSharedInt64Atomics) ctx.Fail(inst, "64-bit LDS atomic reached through a flat address without the workgroup lock");
     MemoryInfo storage{};
     storage.kind = kind;
     const auto resource = PrepareMemoryResourceAccess(state, storage);
@@ -1285,6 +1517,7 @@ std::uint32_t ApertureAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, 
     return EmitValueOrDefaultIfCondition(state, aligned, TypeU64(state), ConstantU64(state, 0u), [&] {
         return EmitValueOrDefaultIfCondition(state, EmitMemoryElementInBounds(state, resource, high), TypeU64(state), ConstantU64(state, 0u), [&] {
             if (kind == ResourceKind::Lds && state.requirements.ldsBufferInt64Atomics) return LdsBufferAtomic64(state, low, [&](std::uint32_t old) { return FlatAtomicNext64(state, opcode, old, value, comparator, flush); });
+            if (kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics) return LdsSharedAtomic64(state, low, [&](std::uint32_t old) { return FlatAtomicNext64(state, opcode, old, value, comparator, flush); });
             const auto update = [&]() {
                 const auto lowPointer = EmitMemoryElementPointer(state, resource, low);
                 const auto highPointer = EmitMemoryElementPointer(state, resource, high);
@@ -1407,6 +1640,67 @@ std::uint32_t AddressAtomic(SpirvValueEmitContext& ctx, const IrValue& inst) {
     });
 }
 
+std::uint32_t OrderedFlags(const IrValue& inst) {
+    const auto* flags = inst.Arguments().size() > 5u ? inst.Argument(5) : nullptr;
+    return flags != nullptr && flags->HasImmediate() ? flags->ImmediateU32() : 0u;
+}
+
+constexpr std::uint32_t OrderedTurnWaitLimit = 1u << 20u;
+constexpr std::uint32_t OrderedTurnAbandoned = 0xffffffffu;
+
+struct OrderedTurn {
+    std::uint32_t pointer;
+    std::uint32_t timeouts;
+    std::uint32_t launch;
+    std::uint32_t wrapped;
+    bool release;
+};
+
+template<typename TAtomic>
+std::uint32_t EmitOrderedTurn(SpirvEmitterState& state, const OrderedTurn& turn, std::uint32_t actor, std::uint32_t condition, TAtomic&& atomic) {
+    const auto entry = state.currentLabel;
+    const auto header = state.module.AllocateId();
+    const auto body = state.module.AllocateId();
+    const auto cont = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    const auto tries = state.module.AllocateId();
+    const auto triesNext = state.module.AllocateId();
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, header);
+    state.module.AddFunction(spv::OpPhi, TypeU32(state), tries, ConstantU32(state, 0u), entry, triesNext, cont);
+    state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+    state.module.AddFunction(spv::OpBranch, body);
+    EmitLabel(state, body);
+    const auto loaded = state.module.AllocateId();
+    state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), loaded, turn.pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask));
+    state.module.AddFunction(spv::OpIAdd, TypeU32(state), triesNext, tries, ConstantU32(state, 1u));
+    const auto ready = AndCondition(state, actor, Binary(state, spv::OpIEqual, TypeBool(state), loaded, turn.launch));
+    const auto abandoned = Binary(state, spv::OpIEqual, TypeBool(state), loaded, ConstantU32(state, OrderedTurnAbandoned));
+    const auto exhausted = AndCondition(state, actor, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), triesNext, ConstantU32(state, OrderedTurnWaitLimit)));
+    const auto unordered = AndCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), ready), Binary(state, spv::OpLogicalOr, TypeBool(state), exhausted, AndCondition(state, actor, abandoned)));
+    const auto finish = Binary(state, spv::OpLogicalOr, TypeBool(state), ready, unordered);
+    const auto value = EmitValueOrZeroIfCondition(state, AndCondition(state, finish, condition), atomic);
+    EmitIfCondition(state, unordered, [&] {
+        const auto counted = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAtomicIAdd, TypeU32(state), counted, turn.timeouts, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, 1u));
+        EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), abandoned), [&] {
+            state.module.AddFunction(spv::OpAtomicStore, turn.pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, OrderedTurnAbandoned));
+        });
+    });
+    if (turn.release) {
+        EmitIfCondition(state, ready, [&] {
+            const auto previous = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), previous, turn.pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask), ConstantU32(state, spv::MemorySemanticsMaskNone), turn.wrapped, turn.launch);
+        });
+    }
+    const auto done = Binary(state, spv::OpLogicalOr, TypeBool(state), finish, Unary(state, spv::OpLogicalNot, TypeBool(state), actor));
+    state.module.AddFunction(spv::OpBranchConditional, done, merge, cont);
+    EmitLabel(state, cont);
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, merge);
+    return value;
+}
+
 std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, bool append, bool ordered = false, bool swap = false) {
     auto& state = ctx.state;
     if (ctx.half == 1u) {
@@ -1485,7 +1779,35 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
     const auto bounds = m0Address ? AndCondition(state, storageBounds, m0Bounds) : storageBounds;
     const auto lanesActive = (wave64 || maskCollective) ? Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0u)) : exec;
     const auto condition = AndCondition(state, isFirst, AndCondition(state, lanesActive, bounds));
-    const auto atomic = EmitValueOrZeroIfCondition(state, condition, [&]() {
+    const bool turn = ordered && gds && state.requirements.orderedAppend && !InFunctionStorage(state, mem.kind);
+    std::optional<OrderedTurn> orderedTurn;
+    if (turn) {
+        const auto* workgroup = ShaderWorkgroupInput(state);
+        if (workgroup == nullptr) {
+            ctx.Fail(inst, "orders its waves without the compute workgroup size");
+        }
+        std::uint32_t threads = 1u;
+        for (const auto count : workgroup->threadsNum) threads *= std::max(count, 1u);
+        const std::uint32_t guestWave = state.program.WaveSize();
+        const std::uint32_t wavesPerGroup = (threads + guestWave - 1u) / guestWave;
+        const auto groups = [&](std::uint32_t component) {
+            const auto pointer = state.module.AllocateId();
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeU32(state)), pointer, state.numWorkgroupsVariable, ConstantU32(state, component));
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+            return value;
+        };
+        const auto group = [&](std::uint32_t component) { return EmitInputComponentU32(state, StageInputKind::WorkgroupId, component); };
+        const auto plane = EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, group(2u), groups(1u)), group(1u));
+        const auto linear = EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, plane, groups(0u)), group(0u));
+        const auto waveInGroup = EmitBinaryU32(state, spv::OpUDiv, EmitLocalInvocationIndex(state), ConstantU32(state, guestWave));
+        const auto launch = EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, linear, ConstantU32(state, wavesPerGroup)), waveInGroup);
+        const auto waves = EmitBinaryU32(state, spv::OpIMul, EmitBinaryU32(state, spv::OpIMul, EmitBinaryU32(state, spv::OpIMul, groups(0u), groups(1u)), groups(2u)), ConstantU32(state, wavesPerGroup));
+        const auto element = [&](std::uint32_t metadata) { return EmitMemoryElementPointer(state, access, EmitMemoryElementIndex(state, access, EmitAddU32(state, access.length, ConstantU32(state, metadata)))); };
+        const auto next = EmitAddU32(state, launch, ConstantU32(state, 1u));
+        orderedTurn = OrderedTurn{element(0u), element(1u), launch, Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), next, waves), ConstantU32(state, 0u), next), (OrderedFlags(inst) & 2u) != 0u};
+    }
+    const auto update = [&]() {
         if (InFunctionStorage(state, mem.kind)) {
             return UpdateFunctionElement(state, EmitMemoryElementPointer(state, access, index), [&](std::uint32_t old) { return swap ? amount : Binary(state, append ? spv::OpIAdd : spv::OpISub, TypeU32(state), old, count); });
         }
@@ -1494,9 +1816,20 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
             state.module.AddFunction(swap ? spv::OpAtomicExchange : append ? spv::OpAtomicIAdd : spv::OpAtomicISub, TypeU32(state), value, EmitMemoryElementPointer(state, access, index), ConstantU32(state, gds ? spv::ScopeDevice : spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), amount);
             return value;
         };
+        if (!gds && !InFunctionStorage(state, mem.kind) && state.requirements.ldsSharedInt64Atomics) {
+            return LdsSharedAtomic32OrFallback(state, index, [&](std::uint32_t old) { return swap ? amount : Binary(state, append ? spv::OpIAdd : spv::OpISub, TypeU32(state), old, amount); }, emit);
+        }
         if (gds && state.requirements.gdsAtomicLocks) return LockedDeviceUpdate(state, EmitGdsAtomicLockPointer(state), TypeU32(state), ConstantU32(state, 0u), emit);
         return emit();
-    });
+    };
+    std::uint32_t atomic = 0;
+    if (orderedTurn.has_value()) {
+        const auto anyActive = Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0u));
+        const auto waveLeader = Binary(state, spv::OpIEqual, TypeBool(state), EmitSubgroupLocalInvocationId(state), ConstantU32(state, 0u));
+        atomic = EmitOrderedTurn(state, *orderedTurn, Select(state, TypeBool(state), anyActive, isFirst, waveLeader), condition, update);
+    } else {
+        atomic = EmitValueOrZeroIfCondition(state, condition, update);
+    }
     const auto result = state.module.AllocateId();
     if (!EmitWaveSum(state, result, atomic)) EmitSubgroupShuffle(state, TypeU32(state), result, atomic, EmitHostSubgroupLane(state, sourceLane));
     return result;
@@ -1505,6 +1838,8 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
 template<typename TUpdate>
 std::uint32_t LockedLdsUpdate(SpirvEmitterState& state, std::uint32_t type, std::uint32_t zero, TUpdate&& update) {
     const auto lock = EmitLdsLockPointer(state);
+    const bool fencedLock = state.deviceAtomicWorkgroupMemoryBarriers && LdsInDeviceMemory(state);
+    const auto lockSemantics = [&](std::uint32_t order) { return ConstantU32(state, fencedLock ? static_cast<std::uint32_t>(spv::MemorySemanticsMaskNone) : order | LdsMemorySemantics(state)); };
     const auto entry = state.currentLabel;
     const auto header = state.module.AllocateId();
     const auto body = state.module.AllocateId();
@@ -1536,18 +1871,20 @@ std::uint32_t LockedLdsUpdate(SpirvEmitterState& state, std::uint32_t type, std:
     state.module.AddFunction(spv::OpBranchConditional, elected, attempt, servedMerge);
     EmitLabel(state, attempt);
     const auto previous = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), previous, lock, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsAcquireMask | LdsMemorySemantics(state)), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, 1u), ConstantU32(state, 0u));
+    state.module.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), previous, lock, ConstantU32(state, spv::ScopeWorkgroup), lockSemantics(spv::MemorySemanticsAcquireMask), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, 1u), ConstantU32(state, 0u));
     const auto acquired = Binary(state, spv::OpIEqual, TypeBool(state), previous, ConstantU32(state, 0u));
     state.module.AddFunction(spv::OpSelectionMerge, attemptMerge, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, acquired, critical, attemptMerge);
     EmitLabel(state, critical);
     if (state.ldsLockFences) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsAcquireMask | LdsMemorySemantics(state)));
+    if (fencedLock) EmitMemoryFence(state, spv::ScopeDevice, LdsMemorySemantics(state));
     state.insideLdsLock = true;
     const auto old = update();
     state.insideLdsLock = false;
+    if (fencedLock) EmitMemoryFence(state, spv::ScopeDevice, LdsMemorySemantics(state));
     if (state.ldsLockFences) state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsReleaseMask | LdsMemorySemantics(state)));
     const auto released = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAtomicExchange, TypeU32(state), released, lock, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsReleaseMask | LdsMemorySemantics(state)), ConstantU32(state, 0u));
+    state.module.AddFunction(spv::OpAtomicExchange, TypeU32(state), released, lock, ConstantU32(state, spv::ScopeWorkgroup), lockSemantics(spv::MemorySemanticsReleaseMask), ConstantU32(state, 0u));
     const auto criticalExit = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, attemptMerge);
     EmitLabel(state, attemptMerge);
@@ -1597,15 +1934,17 @@ std::optional<spv::Op> GdsNativeAtomic64(IrOpcode opcode) {
 }
 
 template<typename TReplacement>
-std::uint32_t GdsAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TReplacement&& replacement) {
+std::uint32_t GdsAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TReplacement&& replacement, const SharedAtomicOverride& overrides = {}) {
     auto& state = ctx.state;
     if (!state.requirements.gdsInt64Atomics || (state.gdsU64Variable == 0u && !state.requirements.gdsAtomicLocks)) {
         ctx.Fail(inst, "64-bit GDS atomic requires its storage-buffer atomic view");
     }
     const auto& mem = SharedMemory(ctx, inst);
     const auto type = TypeScalarU64(state);
-    return EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), TypeU64(state), ConstantU64(state, 0u), [&]() {
-        const auto address = ByteAddress(ctx, inst, mem);
+    const auto active = overrides.active != 0u ? overrides.active : ActiveArgument(ctx, inst);
+    const auto operand = overrides.value != 0u ? Unary(state, spv::OpBitcast, type, overrides.value) : 0u;
+    return EmitValueOrDefaultIfCondition(state, active, TypeU64(state), ConstantU64(state, 0u), [&]() {
+        const auto address = ByteAddress(ctx, inst, mem, overrides.address);
         const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address, ConstantU32(state, 2u));
         const auto high = Binary(state, spv::OpIAdd, TypeU32(state), index, ConstantU32(state, 1u));
         const auto resource = PrepareMemoryResourceAccess(state, mem);
@@ -1618,7 +1957,7 @@ std::uint32_t GdsAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TRepl
                 if (state.requirements.gdsAtomicLocks) {
                     const std::array<std::uint32_t, 2> words{EmitMemoryElementPointer(state, resource, index), EmitMemoryElementPointer(state, resource, high)};
                     const auto native = GdsNativeAtomic64(inst.Opcode());
-                    const auto value = native ? ScalarU64Argument(ctx, inst, 2u) : 0u;
+                    const auto value = native ? (operand != 0u ? operand : ScalarU64Argument(ctx, inst, 2u)) : 0u;
                     return Unary(state, spv::OpBitcast, TypeU64(state), LockedDeviceUpdate(state, EmitGdsAtomicLockPointer(state), type, BdaConstant(state, 0u), [&] {
                         std::array<std::uint32_t, 2> halves{};
                         for (std::uint32_t half = 0; half < 2u; ++half) {
@@ -1680,7 +2019,7 @@ std::uint32_t GdsAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TRepl
                 default: ctx.Fail(inst, "unsupported 64-bit GDS atomic operation");
                 }
                 const auto old = state.module.AllocateId();
-                state.module.AddFunction(opcode, type, old, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ScalarU64Argument(ctx, inst, 2u));
+                state.module.AddFunction(opcode, type, old, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), operand != 0u ? operand : ScalarU64Argument(ctx, inst, 2u));
                 EmitDeviceAtomicMemoryBarrier(state);
                 return Unary(state, spv::OpBitcast, TypeU64(state), old);
             });
@@ -1689,13 +2028,14 @@ std::uint32_t GdsAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TRepl
 }
 
 template<typename TReplacement>
-std::uint32_t SharedAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TReplacement&& replacement) {
-    if (SharedMemory(ctx, inst).kind == ResourceKind::Gds) return GdsAtomic64(ctx, inst, std::forward<TReplacement>(replacement));
+std::uint32_t SharedAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TReplacement&& replacement, const SharedAtomicOverride& overrides = {}) {
+    if (SharedMemory(ctx, inst).kind == ResourceKind::Gds) return GdsAtomic64(ctx, inst, std::forward<TReplacement>(replacement), overrides);
     auto& state = ctx.state;
     const auto& mem = SharedMemory(ctx, inst);
-    return EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), TypeU64(state), ConstantU64(state, 0u), [&]() {
+    const auto active = overrides.active != 0u ? overrides.active : ActiveArgument(ctx, inst);
+    return EmitValueOrDefaultIfCondition(state, active, TypeU64(state), ConstantU64(state, 0u), [&]() {
         const auto resource = PrepareMemoryResourceAccess(state, mem);
-        const auto rawIndex = DwordIndex(ctx, inst, mem);
+        const auto rawIndex = DwordIndex(ctx, inst, mem, overrides.address);
         const auto low = EmitMemoryElementIndex(state, resource, rawIndex);
         const auto high = EmitMemoryElementIndex(state, resource, Binary(state, spv::OpIAdd, TypeU32(state), rawIndex, ConstantU32(state, 1u)));
         return EmitValueOrDefaultIfCondition(state, EmitMemoryElementInBounds(state, resource, high), TypeU64(state), ConstantU64(state, 0u), [&]() {
@@ -1704,6 +2044,7 @@ std::uint32_t SharedAtomic64(SpirvValueEmitContext& ctx, const IrValue& inst, TR
             const auto aligned = Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned);
             return EmitValueOrDefaultIfCondition(state, aligned, TypeU64(state), ConstantU64(state, 0u), [&]() {
                 if (state.requirements.ldsBufferInt64Atomics) return LdsBufferAtomic64(state, low, [&](std::uint32_t old) { return replacement(state, old); });
+                if (state.requirements.ldsSharedInt64Atomics) return LdsSharedAtomic64(state, low, [&](std::uint32_t old) { return replacement(state, old); });
                 const auto update = [&]() {
                     const auto lowPointer = EmitMemoryElementPointer(state, resource, low);
                     const auto highPointer = EmitMemoryElementPointer(state, resource, high);
@@ -1867,10 +2208,28 @@ std::uint32_t EmitReadConst(SpirvValueEmitContext& ctx, const IrValue& inst) {
             }
         }
     }
+    const auto index = ctx.Arg(inst, 1);
+    const bool canCache = state.nestedRegionDepth == 0u && state.currentBlock != nullptr && !state.module.InHelperFunction();
+    if (canCache) {
+        const IrBlock* block = state.currentBlock;
+        for (std::size_t depth = 0u; block != nullptr && depth <= state.faultDominators.size(); ++depth) {
+            if (const auto foundBlock = state.flattenedSrtLoads.find(block); foundBlock != state.flattenedSrtLoads.end()) {
+                if (const auto foundValue = foundBlock->second.find(index); foundValue != foundBlock->second.end()) {
+                    return foundValue->second;
+                }
+            }
+            const auto dom = state.faultDominators.find(block);
+            if (dom == state.faultDominators.end() || dom->second == block) break;
+            block = dom->second;
+        }
+    }
     const auto pointer = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.flattenedSrtVariable, ConstantU32(state, 0u), ctx.Arg(inst, 1));
+    state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.flattenedSrtVariable, ConstantU32(state, 0u), index);
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+    if (canCache) {
+        state.flattenedSrtLoads[state.currentBlock].emplace(index, value);
+    }
     return value;
 }
 
@@ -1945,6 +2304,7 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
         if (mem.kind == ResourceKind::ScalarAddress) offset &= ~3u;
         if (!RoutesApertures(state, mem)) {
             EmitBdaDwordWrites(ctx, inst, base, offset, components, data);
+            EmitBdaStoreBarrier(state);
             return;
         }
         const auto split = SplitAperture(state, AddBdaImmediate(ctx, inst, base, static_cast<std::int32_t>(offset)));
@@ -1952,13 +2312,16 @@ void StoreAddressWide(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint
             for (std::uint32_t component = 0; component < components; component++) {
                 const auto value = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, data, component);
-                StoreApertureElement(ctx, kind, Binary(state, spv::OpIAdd, TypeU32(state), split.low, ConstantU32(state, component * 4u)), 32u, value);
+                StoreApertureElement(ctx, kind, ApertureComponentOffset(state, split.low, component), 32u, value);
             }
         };
         EmitIfCondition(state, split.shared, [&] { storeAperture(ResourceKind::Lds); });
         EmitIfCondition(state, split.priv, [&] { storeAperture(ResourceKind::Scratch); });
         const auto global = Unary(state, spv::OpLogicalNot, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), split.shared, split.priv));
-        EmitIfCondition(state, global, [&] { EmitBdaDwordWrites(ctx, inst, base, offset, components, data); });
+        EmitIfCondition(state, global, [&] {
+            EmitBdaDwordWrites(ctx, inst, base, offset, components, data);
+            EmitBdaStoreBarrier(state);
+        });
     });
 }
 
@@ -2251,7 +2614,419 @@ std::uint32_t EmitSharedAtomicCmpstF32(SpirvValueEmitContext& ctx, const IrValue
     });
 }
 
+bool IsOrderedConditionalExchange(const SpirvEmitterState& state, const IrValue& inst) {
+    if (!OrderedLdsLanesActive(state)) return false;
+    if (state.program.Resources().stage != IrShaderStage::Compute || inst.Opcode() != IrOpcode::SharedAtomicMskor32) return false;
+    const auto index = inst.Flags<MemoryFlags>().index;
+    const auto& memory = state.program.Resources().memoryInfo;
+    return index < memory.size() && memory[index].orderedConditionalExchange;
+}
+
+bool IsOrderedWriteExchangePair(const SpirvEmitterState& state, const IrValue& first, const IrValue& second) {
+    if (!OrderedWriteExchangeActive(state)) return false;
+    const auto opcode = first.Opcode();
+    if (opcode != IrOpcode::SharedAtomicSwap32 && opcode != IrOpcode::SharedAtomicSwap64) return false;
+    if (second.Opcode() != opcode) return false;
+    const auto& memory = state.program.Resources().memoryInfo;
+    const auto firstIndex = first.Flags<MemoryFlags>().index;
+    const auto secondIndex = second.Flags<MemoryFlags>().index;
+    if (firstIndex >= memory.size() || secondIndex >= memory.size()) return false;
+    const auto& firstMem = memory[firstIndex];
+    const auto& secondMem = memory[secondIndex];
+    if (!firstMem.orderedWriteExchange || !secondMem.orderedWriteExchange || firstMem.kind != secondMem.kind) return false;
+    return first.Argument(0)->Resolve() == second.Argument(0)->Resolve() && first.Argument(2)->Resolve() == second.Argument(2)->Resolve();
+}
+
+void EmitOrderedWriteExchangePair(SpirvValueEmitContext& ctx, const IrValue& first, const IrValue& second) {
+    auto& state = ctx.state;
+    const bool is64 = first.Opcode() == IrOpcode::SharedAtomicSwap64;
+    const auto u32 = TypeU32(state);
+    const auto boolType = TypeBool(state);
+    const auto dataType = is64 ? TypeU64(state) : u32;
+    const auto zero = ConstantU32(state, 0u);
+    const auto one = ConstantU32(state, 1u);
+    const auto zeroData = is64 ? ConstantU64(state, 0u) : zero;
+    const auto waveSize = state.program.WaveSize();
+    const auto hostSubgroup = state.hostSubgroupSize;
+    const auto hostPerWave = std::max(1u, waveSize / state.laneCount);
+    const auto definePrivate = [&](std::uint32_t& slot, const char* name) {
+        if (slot != 0u) return slot;
+        slot = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, dataType), spv::StorageClassPrivate, zeroData);
+        if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(slot);
+        state.module.AddName(slot, name);
+        return slot;
+    };
+    const auto tmpVar = definePrivate(state.wrxchgTmpVariables[is64 ? 1u : 0u], is64 ? "wrxchg_tmp64" : "wrxchg_tmp32");
+    std::array<std::array<std::uint32_t, 2>, 2> resVars{};
+    for (std::uint32_t half = 0u; half < state.laneCount; ++half) {
+        auto& slots = is64 ? state.wrxchgRes64Variables[half] : state.wrxchgRes32Variables[half];
+        resVars[half][0] = definePrivate(slots[0], is64 ? "wrxchg_res64_0" : "wrxchg_res32_0");
+        resVars[half][1] = definePrivate(slots[1], is64 ? "wrxchg_res64_1" : "wrxchg_res32_1");
+    }
+    std::uint32_t ended = 0u;
+    if (state.endedWavesStay) {
+        ended = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, boolType, ended, state.endedWaveVariable);
+    }
+    std::array<std::uint32_t, 2> effActive{};
+    std::array<std::uint32_t, 2> addresses{};
+    std::array<std::uint32_t, 2> firstValues{};
+    std::array<std::uint32_t, 2> secondValues{};
+    for (std::uint32_t half = 0u; half < state.laneCount; ++half) {
+        SpirvValueEmitContext& lane = half == 0u ? ctx : *ctx.otherHalf;
+        state.laneHalf = half;
+        const auto rawActive = ActiveArgument(lane, first);
+        auto skipWrites = ended;
+        if (state.bdaFaultMasksWrites) {
+            const auto faulted = BdaInvocationFaulted(state);
+            skipWrites = ended == 0u ? faulted : Binary(state, spv::OpLogicalOr, boolType, faulted, ended);
+        }
+        effActive[half] = skipWrites == 0u ? rawActive : Binary(state, spv::OpLogicalAnd, boolType, rawActive, Unary(state, spv::OpLogicalNot, boolType, skipWrites));
+        addresses[half] = lane.Arg(first, 0u);
+        firstValues[half] = lane.Arg(first, 1u);
+        secondValues[half] = lane.Arg(second, 1u);
+        state.module.AddFunction(spv::OpStore, resVars[half][0], zeroData);
+        state.module.AddFunction(spv::OpStore, resVars[half][1], zeroData);
+    }
+    state.laneHalf = 0u;
+    state.module.EmitCapability(spv::CapabilityGroupNonUniform);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformShuffle);
+    const auto subgroupId = EmitHostSubgroupLane(state, EmitSubgroupLocalInvocationId(state));
+    const auto ballot = [&](std::uint32_t predicate) {
+        const auto id = state.module.AllocateId();
+        state.module.AddSubgroupBallot(TypeU32Vector(state, 4u), id, ConstantU32(state, spv::ScopeSubgroup), predicate);
+        return id;
+    };
+    const auto ballot0 = ballot(effActive[0]);
+    const auto ballot1 = state.laneCount == 2u ? ballot(effActive[1]) : 0u;
+    const bool singleWord = hostPerWave <= 32u;
+    const bool multiWaveSubgroup = hostSubgroup > hostPerWave;
+    const std::uint32_t groupIndex = multiWaveSubgroup ? Binary(state, spv::OpUDiv, u32, subgroupId, ConstantU32(state, hostPerWave)) : zero;
+    const std::uint32_t waveBase = multiWaveSubgroup ? Binary(state, spv::OpIMul, u32, groupIndex, ConstantU32(state, hostPerWave)) : zero;
+    const auto extractWord = [&](std::uint32_t sourceBallot, std::uint32_t add) {
+        const auto value = state.module.AllocateId();
+        if (!multiWaveSubgroup) {
+            state.module.AddFunction(spv::OpCompositeExtract, u32, value, sourceBallot, add);
+        } else {
+            const auto wordOffset = (state.laneCount == 1u && !singleWord) ? Binary(state, spv::OpIMul, u32, groupIndex, ConstantU32(state, 2u)) : groupIndex;
+            const auto index = add == 0u ? wordOffset : Binary(state, spv::OpIAdd, u32, wordOffset, ConstantU32(state, add));
+            state.module.AddFunction(spv::OpVectorExtractDynamic, u32, value, sourceBallot, index);
+        }
+        return value;
+    };
+    const auto needLo = extractWord(ballot0, 0u);
+    const auto needHi = state.laneCount == 2u ? extractWord(ballot1, 0u) : (singleWord ? zero : extractWord(ballot0, 1u));
+    const auto hasLo = Binary(state, spv::OpINotEqual, boolType, needLo, zero);
+    const auto hasHi = (state.laneCount == 2u || !singleWord) ? Binary(state, spv::OpINotEqual, boolType, needHi, zero) : ConstantBool(state, false);
+    const auto hasAny = (state.laneCount == 2u || !singleWord) ? Binary(state, spv::OpLogicalOr, boolType, hasLo, hasHi) : hasLo;
+    const auto shuffleU32 = [&](std::uint32_t value, std::uint32_t lane) {
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformShuffle, u32, result, ConstantU32(state, spv::ScopeSubgroup), value, lane);
+        return result;
+    };
+    const auto shuffleData = [&](std::uint32_t value, std::uint32_t lane) {
+        if (!is64) return shuffleU32(value, lane);
+        const auto lo = state.module.AllocateId();
+        const auto hi = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, lo, value, 0u);
+        state.module.AddFunction(spv::OpCompositeExtract, u32, hi, value, 1u);
+        const auto pair = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, dataType, pair, shuffleU32(lo, lane), shuffleU32(hi, lane));
+        return pair;
+    };
+    EmitIfCondition(state, hasAny, [&] {
+        const auto lowLo = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, needLo);
+        std::uint32_t electedOffset = lowLo;
+        if (state.laneCount == 2u || !singleWord) {
+            const auto lowHiRaw = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, needHi);
+            const auto lowHi = state.laneCount == 2u ? lowHiRaw : Binary(state, spv::OpIAdd, u32, ConstantU32(state, 32u), lowHiRaw);
+            electedOffset = Select(state, u32, hasLo, lowLo, lowHi);
+        }
+        const auto electedHost = multiWaveSubgroup ? Binary(state, spv::OpIAdd, u32, waveBase, electedOffset) : electedOffset;
+        const auto isElected = Binary(state, spv::OpIEqual, boolType, subgroupId, electedHost);
+        const auto emitPhase = [&](const IrValue& opInst, std::size_t phaseIndex) {
+            const auto& mem = SharedMemory(ctx, opInst);
+            const std::uint32_t wordCount = (state.laneCount == 2u || !singleWord) ? 2u : 1u;
+            for (std::uint32_t wordIdx = 0u; wordIdx < wordCount; ++wordIdx) {
+                const auto mask = wordIdx == 0u ? needLo : needHi;
+                const std::uint32_t half = state.laneCount == 2u ? wordIdx : 0u;
+                const std::uint32_t bitBase = (state.laneCount == 1u && wordIdx == 1u) ? 32u : 0u;
+                const auto hasWord = wordIdx == 0u ? hasLo : hasHi;
+                EmitIfCondition(state, hasWord, [&] {
+                    const auto low = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, mask);
+                    const auto high = EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, mask);
+                    const auto loopHeader = state.module.AllocateId();
+                    const auto loopBody = state.module.AllocateId();
+                    const auto loopCont = state.module.AllocateId();
+                    const auto loopMerge = state.module.AllocateId();
+                    const auto loopEntry = state.currentLabel;
+                    const auto bitPhi = state.module.AllocateId();
+                    const auto bitNext = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpBranch, loopHeader);
+                    EmitLabel(state, loopHeader);
+                    state.module.AddFunction(spv::OpPhi, u32, bitPhi, low, loopEntry, bitNext, loopCont);
+                    const auto more = Binary(state, spv::OpULessThanEqual, boolType, bitPhi, high);
+                    state.module.AddFunction(spv::OpLoopMerge, loopMerge, loopCont, spv::LoopControlMaskNone);
+                    state.module.AddFunction(spv::OpBranchConditional, more, loopBody, loopMerge);
+                    EmitLabel(state, loopBody);
+                    const auto bitActive = Binary(state, spv::OpINotEqual, boolType, Binary(state, spv::OpBitwiseAnd, u32, mask, Binary(state, spv::OpShiftLeftLogical, u32, one, bitPhi)), zero);
+                    EmitIfCondition(state, bitActive, [&] {
+                        const auto srcOffset = bitBase == 0u ? bitPhi : Binary(state, spv::OpIAdd, u32, bitPhi, ConstantU32(state, bitBase));
+                        const auto srcHost = multiWaveSubgroup ? Binary(state, spv::OpIAdd, u32, waveBase, srcOffset) : srcOffset;
+                        const auto laneAddr = shuffleU32(addresses[half], srcHost);
+                        const auto laneVal = shuffleData(phaseIndex == 0u ? firstValues[half] : secondValues[half], srcHost);
+                        EmitIfCondition(state, isElected, [&] {
+                            const SharedAtomicOverride overrides{laneAddr, laneVal, ConstantBool(state, true)};
+                            std::uint32_t old = 0u;
+                            if (is64) {
+                                const auto dataScalar = Unary(state, spv::OpBitcast, TypeScalarU64(state), laneVal);
+                                old = SharedAtomic64(ctx, opInst, [&](SpirvEmitterState&, std::uint32_t) { return dataScalar; }, overrides);
+                            } else {
+                                old = Atomic32(ctx, opInst, mem, overrides);
+                            }
+                            state.module.AddFunction(spv::OpStore, tmpVar, old);
+                        });
+                        const auto loaded = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpLoad, dataType, loaded, tmpVar);
+                        const auto returned = shuffleData(loaded, electedHost);
+                        const auto isSrc = Binary(state, spv::OpIEqual, boolType, subgroupId, srcHost);
+                        EmitIfCondition(state, isSrc, [&] {
+                            state.module.AddFunction(spv::OpStore, resVars[half][phaseIndex], returned);
+                        });
+                    });
+                    state.module.AddFunction(spv::OpBranch, loopCont);
+                    EmitLabel(state, loopCont);
+                    state.module.AddFunction(spv::OpIAdd, u32, bitNext, bitPhi, one);
+                    state.module.AddFunction(spv::OpBranch, loopHeader);
+                    EmitLabel(state, loopMerge);
+                });
+            }
+        };
+        emitPhase(first, 0u);
+        emitPhase(second, 1u);
+    });
+    for (std::uint32_t half = 0u; half < state.laneCount; ++half) {
+        SpirvValueEmitContext& lane = half == 0u ? ctx : *ctx.otherHalf;
+        const auto firstLoaded = state.module.AllocateId();
+        const auto secondLoaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, dataType, firstLoaded, resVars[half][0]);
+        state.module.AddFunction(spv::OpLoad, dataType, secondLoaded, resVars[half][1]);
+        lane.Define(first, firstLoaded);
+        lane.Define(second, secondLoaded);
+    }
+}
+
+namespace {
+
+std::uint32_t OrderedSharedAtomicMskor32(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto boolType = TypeBool(state);
+    const auto zero = ConstantU32(state, 0u);
+    const auto one = ConstantU32(state, 1u);
+    const auto waveSize = state.program.WaveSize();
+    const std::uint32_t hostSubgroup = state.hostSubgroupSize == 0u ? waveSize : state.hostSubgroupSize;
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / state.laneCount);
+    const auto* workgroup = ShaderWorkgroupInput(state);
+    if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
+    if (state.condxchgScratchVariable == 0u) FailEmit("ordered shared atomic scratch was not declared at entry");
+    const auto localSize = WorkgroupLocalSize(state, *workgroup);
+    const std::uint32_t hostInvocations = std::max(1u, localSize[0]) * std::max(1u, localSize[1]) * std::max(1u, localSize[2]);
+    const bool partialWave = hostInvocations % hostPerWave != 0u;
+    if (state.condxchgBaseVariable == 0u) {
+        state.condxchgBaseVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, u32), spv::StorageClassPrivate, zero);
+        state.module.AddName(state.condxchgBaseVariable, "condxchg_base");
+    }
+    if (state.condxchgResultVariable == 0u) {
+        state.condxchgResultVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, u32), spv::StorageClassPrivate, zero);
+        state.module.AddName(state.condxchgResultVariable, "condxchg_result");
+    }
+    const auto localInvocation = EmitLocalInvocationIndex(state);
+    const auto guestLane = Binary(state, spv::OpUMod, u32, localInvocation, ConstantU32(state, waveSize));
+    const auto localLane = Binary(state, spv::OpUMod, u32, guestLane, ConstantU32(state, hostPerWave));
+    const auto waveIndex = state.spannedWave ? zero : Binary(state, spv::OpUDiv, u32, localInvocation, ConstantU32(state, waveSize));
+    std::uint32_t presentHostLanes = ConstantU32(state, hostPerWave);
+    if (partialWave) {
+        const auto remaining = Binary(state, spv::OpISub, u32, ConstantU32(state, hostInvocations), Binary(state, spv::OpIMul, u32, waveIndex, ConstantU32(state, hostPerWave)));
+        presentHostLanes = EmitMinMaxU32Value(state, remaining, ConstantU32(state, hostPerWave), false);
+    }
+    const auto active = ActiveArgument(ctx, inst);
+    const auto anyEnabled = ctx.Arg(inst, 3u);
+    const auto mask = ctx.Arg(inst, 1u);
+    const auto source = ctx.Arg(inst, 2u);
+    std::uint32_t skipWrites = 0u;
+    if (state.bdaFaultMasksWrites) skipWrites = BdaInvocationFaulted(state);
+    if (state.endedWavesStay) {
+        const auto ended = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, boolType, ended, state.endedWaveVariable);
+        skipWrites = skipWrites == 0u ? ended : Binary(state, spv::OpLogicalOr, boolType, skipWrites, ended);
+    }
+    const std::uint32_t notSkipped = skipWrites == 0u ? 0u : Unary(state, spv::OpLogicalNot, boolType, skipWrites);
+    const auto progressPointer = EmitWorkgroupU32ElementPointer(state, state.condxchgScratchVariable, Binary(state, spv::OpIMul, u32, waveIndex, ConstantU32(state, CondxchgScratchStride)));
+    const auto scope = ConstantU32(state, LdsMemoryBarrierScope(state));
+    const bool fencedAtomics = state.deviceAtomicWorkgroupMemoryBarriers;
+    const std::uint32_t acquireSemantics = fencedAtomics ? static_cast<std::uint32_t>(spv::MemorySemanticsMaskNone) : spv::MemorySemanticsAcquireMask | LdsMemorySemantics(state);
+    const auto acquire = ConstantU32(state, acquireSemantics);
+    const auto release = ConstantU32(state, fencedAtomics ? static_cast<std::uint32_t>(spv::MemorySemanticsMaskNone) : spv::MemorySemanticsReleaseMask | LdsMemorySemantics(state));
+    const auto orderWaveLanes = [&] {
+        if (fencedAtomics) EmitMemoryFence(state, spv::ScopeSubgroup, LdsMemorySemantics(state));
+    };
+    const auto waitFor = [&](std::uint32_t base, std::uint32_t expectedOffset) {
+        const auto expected = Binary(state, spv::OpIAdd, u32, base, expectedOffset);
+        const auto header = state.module.AllocateId();
+        const auto body = state.module.AllocateId();
+        const auto cont = state.module.AllocateId();
+        const auto merge = state.module.AllocateId();
+        state.module.AddFunction(spv::OpBranch, header);
+        EmitLabel(state, header);
+        const auto current = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAtomicLoad, u32, current, progressPointer, scope, acquire);
+        const auto difference = Binary(state, spv::OpISub, u32, current, expected);
+        const auto pending = Binary(state, spv::OpINotEqual, boolType, Binary(state, spv::OpBitwiseAnd, u32, difference, ConstantU32(state, 0x80000000u)), zero);
+        state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, pending, body, merge);
+        EmitLabel(state, body);
+        state.module.AddFunction(spv::OpBranch, cont);
+        EmitLabel(state, cont);
+        state.module.AddFunction(spv::OpBranch, header);
+        EmitLabel(state, merge);
+        orderWaveLanes();
+    };
+    state.module.AddFunction(spv::OpStore, state.condxchgResultVariable, zero);
+    const auto update = [&] {
+        const auto old = SharedAtomicUpdate(ctx, inst, [&](SpirvEmitterState& inner, std::uint32_t current) {
+            const auto kept = Binary(inner, spv::OpBitwiseAnd, TypeU32(inner), current, Unary(inner, spv::OpNot, TypeU32(inner), mask));
+            return Binary(inner, spv::OpBitwiseOr, TypeU32(inner), kept, source);
+        });
+        state.module.AddFunction(spv::OpStore, state.condxchgResultVariable, old);
+    };
+    const auto& mem = SharedMemory(ctx, inst);
+    const auto loadOld = [&]() -> std::uint32_t {
+        if (mem.kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, mem.kind)) {
+            const auto access = PrepareMemoryElement(ctx, mem, DwordIndex(ctx, inst, mem));
+            return EmitValueOrZeroIfCondition(state, EmitMemoryElementInBounds(state, access.resource, access.index), [&] {
+                return LdsSharedLoad32OrFallback(state, access.index, [&] {
+                    const auto old = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpAtomicLoad, u32, old, EmitMemoryElementPointer(state, access.resource, access.index), scope, acquire);
+                    return old;
+                }, acquireSemantics, LdsMemoryBarrierScope(state));
+            });
+        }
+        return EmitAtomicAccess(ctx, inst, mem, [&](std::uint32_t pointer) {
+            const auto old = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicLoad, u32, old, pointer, scope, acquire);
+            orderWaveLanes();
+            return old;
+        });
+    };
+    std::uint32_t maybeDisabled = Binary(state, spv::OpLogicalAnd, boolType, active, Unary(state, spv::OpLogicalNot, boolType, anyEnabled));
+    if (skipWrites != 0u) maybeDisabled = Binary(state, spv::OpLogicalAnd, boolType, maybeDisabled, notSkipped);
+    const auto initialOld = EmitValueOrDefaultIfCondition(state, maybeDisabled, u32, zero, loadOld);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniform);
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
+    const auto ballot = state.module.AllocateId();
+    state.module.AddSubgroupBallot(TypeU32Vector(state, 4u), ballot, ConstantU32(state, spv::ScopeSubgroup), Binary(state, spv::OpLogicalAnd, boolType, active, anyEnabled));
+    const bool singleWord = hostPerWave <= 32u;
+    std::uint32_t wordOffset = 0u;
+    if (hostSubgroup > hostPerWave) {
+        const auto withinSubgroup = Binary(state, spv::OpUMod, u32, localInvocation, ConstantU32(state, hostSubgroup));
+        const auto groupIndex = Binary(state, spv::OpUDiv, u32, withinSubgroup, ConstantU32(state, hostPerWave));
+        wordOffset = singleWord ? groupIndex : Binary(state, spv::OpIMul, u32, groupIndex, ConstantU32(state, 2u));
+    }
+    const auto extractWord = [&](std::uint32_t add) {
+        const auto value = state.module.AllocateId();
+        if (wordOffset == 0u) {
+            state.module.AddFunction(spv::OpCompositeExtract, u32, value, ballot, add);
+        } else {
+            const auto index = add == 0u ? wordOffset : Binary(state, spv::OpIAdd, u32, wordOffset, ConstantU32(state, add));
+            state.module.AddFunction(spv::OpVectorExtractDynamic, u32, value, ballot, index);
+        }
+        return value;
+    };
+    std::uint32_t needLo = extractWord(0u);
+    std::uint32_t needHi = singleWord ? zero : extractWord(1u);
+    if (partialWave) {
+        const auto countLow = EmitMinMaxU32Value(state, presentHostLanes, ConstantU32(state, 32u), false);
+        const auto shiftLow = Binary(state, spv::OpISub, u32, ConstantU32(state, 32u), countLow);
+        needLo = Binary(state, spv::OpBitwiseAnd, u32, needLo, Binary(state, spv::OpShiftRightLogical, u32, ConstantU32(state, 0xffffffffu), shiftLow));
+        if (!singleWord) {
+            const auto countHigh = Select(state, u32, Binary(state, spv::OpUGreaterThan, boolType, presentHostLanes, ConstantU32(state, 32u)), Binary(state, spv::OpISub, u32, presentHostLanes, ConstantU32(state, 32u)), zero);
+            const auto clampedHigh = EmitMinMaxU32Value(state, countHigh, one, true);
+            const auto shiftHigh = Binary(state, spv::OpISub, u32, ConstantU32(state, 32u), clampedHigh);
+            const auto shiftedHigh = Binary(state, spv::OpShiftRightLogical, u32, ConstantU32(state, 0xffffffffu), shiftHigh);
+            const auto maskHigh = Select(state, u32, Binary(state, spv::OpIEqual, boolType, countHigh, zero), zero, shiftedHigh);
+            needHi = Binary(state, spv::OpBitwiseAnd, u32, needHi, maskHigh);
+        }
+    }
+    std::uint32_t hasAny;
+    std::uint32_t low;
+    std::uint32_t high;
+    if (singleWord) {
+        hasAny = Binary(state, spv::OpINotEqual, boolType, needLo, zero);
+        low = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, needLo);
+        high = EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, needLo);
+    } else {
+        const auto hasLo = Binary(state, spv::OpINotEqual, boolType, needLo, zero);
+        const auto hasHi = Binary(state, spv::OpINotEqual, boolType, needHi, zero);
+        hasAny = Binary(state, spv::OpLogicalOr, boolType, hasLo, hasHi);
+        const auto lowLo = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, needLo);
+        const auto lowHi = Binary(state, spv::OpIAdd, u32, ConstantU32(state, 32u), EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, needHi));
+        low = Select(state, u32, hasLo, lowLo, lowHi);
+        const auto highLo = EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, needLo);
+        const auto highHi = Binary(state, spv::OpIAdd, u32, ConstantU32(state, 32u), EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, needHi));
+        high = Select(state, u32, hasHi, highHi, highLo);
+    }
+    const auto base = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, u32, base, state.condxchgBaseVariable);
+    return EmitValueOrDefaultIfCondition(state, hasAny, u32, initialOld, [&]() -> std::uint32_t {
+        const auto turnCount = Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpISub, u32, high, low), one);
+        state.module.AddFunction(spv::OpStore, state.condxchgBaseVariable, Binary(state, spv::OpIAdd, u32, base, turnCount));
+        const auto turnHeader = state.module.AllocateId();
+        const auto turnBody = state.module.AllocateId();
+        const auto turnCont = state.module.AllocateId();
+        const auto turnMerge = state.module.AllocateId();
+        const auto turnEntry = state.currentLabel;
+        const auto turnPhi = state.module.AllocateId();
+        const auto turnNext = state.module.AllocateId();
+        state.module.AddFunction(spv::OpBranch, turnHeader);
+        EmitLabel(state, turnHeader);
+        state.module.AddFunction(spv::OpPhi, u32, turnPhi, low, turnEntry, turnNext, turnCont);
+        const auto moreTurns = Binary(state, spv::OpULessThanEqual, boolType, turnPhi, high);
+        state.module.AddFunction(spv::OpLoopMerge, turnMerge, turnCont, spv::LoopControlMaskNone);
+        state.module.AddFunction(spv::OpBranchConditional, moreTurns, turnBody, turnMerge);
+        EmitLabel(state, turnBody);
+        const auto isTurn = Binary(state, spv::OpIEqual, boolType, localLane, turnPhi);
+        EmitIfCondition(state, isTurn, [&] {
+            if (skipWrites != 0u) EmitIfCondition(state, notSkipped, update);
+            else update();
+            orderWaveLanes();
+            const auto added = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicIAdd, u32, added, progressPointer, scope, release, one);
+        });
+        waitFor(base, Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpISub, u32, turnPhi, low), one));
+        state.module.AddFunction(spv::OpBranch, turnCont);
+        EmitLabel(state, turnCont);
+        state.module.AddFunction(spv::OpIAdd, u32, turnNext, turnPhi, one);
+        state.module.AddFunction(spv::OpBranch, turnHeader);
+        EmitLabel(state, turnMerge);
+        const auto stored = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, u32, stored, state.condxchgResultVariable);
+        const auto leading = Binary(state, spv::OpLogicalAnd, boolType, maybeDisabled, Binary(state, spv::OpULessThan, boolType, localLane, low));
+        const auto trailing = Binary(state, spv::OpLogicalAnd, boolType, maybeDisabled, Binary(state, spv::OpUGreaterThan, boolType, localLane, high));
+        const auto finalOld = EmitValueOrDefaultIfCondition(state, trailing, u32, zero, loadOld);
+        auto value = Select(state, u32, leading, initialOld, stored);
+        value = Select(state, u32, trailing, finalOld, value);
+        return value;
+    });
+}
+
+}
+
 std::uint32_t EmitSharedAtomicMskor32(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    if (IsOrderedConditionalExchange(ctx.state, inst)) {
+        return OrderedSharedAtomicMskor32(ctx, inst);
+    }
     const auto mask = ctx.Arg(inst, 1);
     const auto source = ctx.Arg(inst, 2);
     return SharedAtomicUpdate(ctx, inst, [&](SpirvEmitterState& state, std::uint32_t old) {

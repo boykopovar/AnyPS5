@@ -2,10 +2,15 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#ifdef _WIN32
+#include <winsock2.h>
+#include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <new>
 #include <set>
 #include <cstdint>
@@ -14,6 +19,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -430,6 +436,148 @@ static std::int64_t ReceiveWhileBlocked(int descriptor, std::atomic<bool>& done,
     return blocked ? result : -3;
 }
 
+#ifdef _WIN32
+static bool EndsAfter(int descriptor, const char* text) {
+    char received[32]{};
+    const auto length = static_cast<std::int64_t>(std::strlen(text));
+    return Readable(descriptor) && recv_nid_postfix(descriptor, received, sizeof(received), 0) == length &&
+        std::memcmp(received, text, static_cast<std::size_t>(length)) == 0 &&
+        Readable(descriptor, In | Hup) && recv_nid_postfix(descriptor, received, sizeof(received), 0) == 0;
+}
+
+static void CheckStreamClosedWithUnreadData() {
+    constexpr int DontWait = 0x80;
+    int pair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(send_nid_postfix(pair[0], "request", 7, NoSignal) == 7 && Readable(pair[1]));
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    Require(EndsAfter(pair[0], "reply"));
+    Require(FailsWith(send_nid_postfix(pair[0], "x", 1, NoSignal), 32));
+    Require(close_nid_postfix(pair[0]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    {
+        std::shared_ptr<void> owner;
+        std::uintptr_t native = 0;
+        Require(KernelLookupSocketNative_nid_no_patch(pair[0], &owner, &native));
+        Require(::send(static_cast<SOCKET>(native), "request", 7, 0) == 7 && Readable(pair[1]));
+    }
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    Require(EndsAfter(pair[0], "reply"));
+    Require(close_nid_postfix(pair[0]) == 0);
+
+    const std::vector<char> block(65536, 'q');
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    std::int64_t queued = 0;
+    std::int64_t sent = 0;
+    while ((sent = send_nid_postfix(pair[0], block.data(), block.size(), NoSignal | DontWait)) > 0) queued += sent;
+    Require(FailsWith(sent, 35) && queued > 0);
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    Require(EndsAfter(pair[0], "reply"));
+    Require(close_nid_postfix(pair[0]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    std::atomic<bool> done{false};
+    bool refused = false;
+    std::thread writer([&] {
+        std::int64_t written = 0;
+        do written = send_nid_postfix(pair[0], block.data(), block.size(), NoSignal);
+        while (written > 0);
+        refused = FailsWith(written, 32);
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Require(!done);
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    writer.join();
+    Require(refused);
+    Require(EndsAfter(pair[0], "reply"));
+    Require(close_nid_postfix(pair[0]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    done = false;
+    refused = false;
+    std::thread filler([&] {
+        std::int64_t written = 0;
+        do written = send_nid_postfix(pair[0], block.data(), block.size(), NoSignal);
+        while (written > 0);
+        refused = FailsWith(written, 32);
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::atomic<bool> passed{false};
+    bool passRefused = false;
+    std::thread passer([&] {
+        std::uint32_t control[6]{20, 0xffff, 1, 0, static_cast<std::uint32_t>(pair[0]), 0};
+        char byte = 'p';
+        KernelIovec part{&byte, 1};
+        const GuestMsghdr message{nullptr, 0, &part, 1, control, sizeof(control), 0};
+        passRefused = FailsWith(sendmsg_nid_postfix(pair[0], &message, NoSignal), 32);
+        passed = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Require(!done && !passed);
+    Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+    Require(close_nid_postfix(pair[1]) == 0);
+    filler.join();
+    passer.join();
+    Require(refused && passRefused);
+    Require(EndsAfter(pair[0], "reply"));
+    Require(close_nid_postfix(pair[0]) == 0);
+
+    const std::vector<char> large(1 << 20, 'q');
+    for (int round = 0; round < 10; ++round) {
+        constexpr int Writers = 8;
+        Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+        while (send_nid_postfix(pair[0], block.data(), block.size(), NoSignal | DontWait) > 0) {}
+        std::atomic<int> entered{0};
+        std::atomic<int> finished{0};
+        std::atomic<int> refusals{0};
+        std::vector<std::thread> writers;
+        for (int index = 0; index < Writers; ++index) writers.emplace_back([&] {
+            ++entered;
+            std::int64_t written = 0;
+            while ((written = send_nid_postfix(pair[0], large.data(), large.size(), NoSignal)) > 0) ++finished;
+            if (FailsWith(written, 32)) ++refusals;
+        });
+        while (entered != Writers) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+        const int finishedBefore = finished;
+        Require(close_nid_postfix(pair[1]) == 0);
+        for (auto& writer : writers) writer.join();
+        Require(refusals == Writers && finished <= finishedBefore + 1);
+        Require(EndsAfter(pair[0], "reply"));
+        Require(close_nid_postfix(pair[0]) == 0);
+    }
+
+    for (int round = 0; round < 50; ++round) {
+        Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+        std::atomic<bool> writing{false};
+        refused = false;
+        std::thread racer([&] {
+            std::int64_t written = 0;
+            do {
+                written = send_nid_postfix(pair[0], block.data(), 100, NoSignal);
+                writing = true;
+            } while (written > 0);
+            refused = FailsWith(written, 32);
+        });
+        while (!writing) std::this_thread::yield();
+        const std::int64_t replied = send_nid_postfix(pair[1], "reply", 5, NoSignal);
+        const int closed = close_nid_postfix(pair[1]);
+        racer.join();
+        Require(replied == 5 && closed == 0 && refused);
+        Require(EndsAfter(pair[0], "reply"));
+        Require(close_nid_postfix(pair[0]) == 0);
+    }
+}
+#endif
+
 static void CheckSequencedPacketEnds() {
     constexpr int DontWait = 0x80;
     int pair[2] = {-1, -1};
@@ -524,6 +672,29 @@ static void CheckSequencedPacketFlow() {
 }
 #endif
 
+#ifdef _WIN32
+static void BlockSenders() {
+    static const std::vector<char> block(1 << 16, 'q');
+    static std::array<std::atomic<int>, 2> sent{};
+    static std::atomic<int> failed{0};
+    for (int blocked : {0, 1}) {
+        int pair[2] = {-1, -1};
+        Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+        std::thread([descriptor = pair[blocked], blocked] {
+            while (send_nid_postfix(descriptor, block.data(), block.size(), NoSignal) > 0) ++sent[blocked];
+            ++failed;
+        }).detach();
+    }
+    int before[2] = {0, 0};
+    while (failed == 0 && (before[0] == 0 || before[1] == 0 || before[0] != sent[0] || before[1] != sent[1])) {
+        before[0] = sent[0];
+        before[1] = sent[1];
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    Require(failed == 0);
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "sendmsg-memory") == 0) {
         CheckSendMessageFaults();
@@ -537,6 +708,20 @@ int main(int argc, char** argv) {
         CheckReceiveMessageFaults();
         return 0;
     }
+#ifdef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "close-unread") == 0) {
+        CheckStreamClosedWithUnreadData();
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "exit-blocked-send") == 0) {
+        BlockSenders();
+        exit_nid_postfix(0);
+    }
+    if (argc == 2 && std::strcmp(argv[1], "host-exit-blocked-send") == 0) {
+        BlockSenders();
+        std::exit(0);
+    }
+#endif
     Require(argc == 1);
     *__error_nid_postfix() = 0;
     Require(sockatmark_nid_postfix(-1) == -1 && *__error_nid_postfix() == 9);

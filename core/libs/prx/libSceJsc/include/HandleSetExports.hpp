@@ -26,11 +26,23 @@ struct HandleSet {
     HandleNodeList immediateList;
 };
 
+struct CircularHandleSet {
+    void* vm;
+    void* blockListHead;
+    void* blockListTail;
+    HandleNode strongList;
+    HandleNode immediateList;
+    void* freeList;
+};
+
 static_assert(sizeof(HandleNode) == 24);
 static_assert(offsetof(HandleNode, prev) == 8);
 static_assert(offsetof(HandleNode, next) == 16);
 static_assert(offsetof(HandleSet, strongList) == 24);
 static_assert(offsetof(HandleSet, immediateList) == 72);
+static_assert(sizeof(CircularHandleSet) == 80);
+static_assert(offsetof(CircularHandleSet, strongList) == offsetof(HandleSet, strongList));
+static_assert(offsetof(CircularHandleSet, immediateList) == offsetof(HandleSet, strongList) + offsetof(HandleNodeList, tailSentinel));
 
 } // namespace Jsc::HandleAbi
 

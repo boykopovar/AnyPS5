@@ -192,13 +192,30 @@ void DialogMotionAndWheel(MouseInput& input, std::int32_t handle) {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void IgnoredHostInput(MouseInput& input, std::int32_t handle) {
+    static_cast<void>(Drain(handle));
+    input.HandleEvent(Motion(3, 10, -7), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, false), 3);
+    input.HandleEvent(Wheel(3, 2), 3);
+    Require(Drain(handle).count == 0, "motion, a button or the wheel reached the title with APS5_NO_PAD_INPUT");
+    Require(!input.CaptureWanted(true, true), "APS5_NO_PAD_INPUT does not keep the pointer free");
+    input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_LOST), 3);
+    input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3);
+    Require(Drain(handle).count > 0, "a focus change does not reach the title with APS5_NO_PAD_INPUT");
 }
 
-int main() {
+}
+
+int main(int argc, char**) {
     Require(sceMouseInit() == 0, "init failed");
     const std::int32_t handle = sceMouseOpen(255, 0, 0, nullptr);
     Require(handle >= 0, "open failed");
     MouseInput input;
+    if (argc > 1) {
+        IgnoredHostInput(input, handle);
+        return 0;
+    }
     std::int32_t x = 0;
     std::int32_t y = 0;
 
@@ -211,6 +228,19 @@ int main() {
     for (int step = 0; step < 5; ++step) input.HandleEvent(Motion(3, 10, -7), 3);
     Sum(handle, x, y);
     Require(x == 52 && y == -36, "deltas are not scaled by the presented image with sub-pixel carry");
+
+    input.SetPresentation(1280, 720, 1920, 1080);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    input.SetPresentation(640, 360, 960, 540);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    Sum(handle, x, y);
+    Require(x == 2 && y == -2, "three one-pixel motions at two thirds must reach two pixels even across an equivalent presentation");
+
+    input.SetPresentation(2560, 1440, 1920, 1080);
+    for (int step = 0; step < 3; ++step) input.HandleEvent(Motion(3, -1, 1), 3);
+    Sum(handle, x, y);
+    Require(x == -4 && y == 4, "three one-pixel motions at four thirds must reach four pixels");
 
     input.SetPresentation(1920, 1080, 960, 540);
     input.HandleEvent(Motion(3, 1, 1), 3);

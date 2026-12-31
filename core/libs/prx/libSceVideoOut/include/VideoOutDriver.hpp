@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
 
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -23,6 +24,7 @@
 #include "prx/libSceVideoOut/include/HostDisplayMode.hpp"
 #include "prx/libSceVideoOut/include/HostHdrProbe.hpp"
 #endif
+#include "prx/libSceVideoOut/include/PresentHold.hpp"
 #include "prx/libSceVideoOut/include/BufferReuseTracker.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -77,11 +79,13 @@ static_assert(offsetof(VideoOutOpenParam, affinity) == 16);
 
 static constexpr int VIDEO_OUT_BUFFER_NUM_MAX = 16;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX = 4;
-static constexpr int VIDEO_OUT_NUM_MAX = 4;
+static constexpr int VIDEO_OUT_NUM_MAX = 5;
+static constexpr int VIDEO_OUT_HMD_HANDLE = 4;
 static constexpr std::size_t VIDEO_OUT_FLIP_QUEUE_CAPACITY = 16;
 
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED = 0;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED = 1;
+static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2 = 16;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE = 0;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY = 8;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR = 7;
@@ -91,7 +95,17 @@ static constexpr int VIDEO_OUT_EVENT_FLIP = 0;
 static constexpr int VIDEO_OUT_EVENT_VBLANK = 1;
 static constexpr int VIDEO_OUT_EVENT_PRE_VBLANK_START = 2;
 static constexpr int VIDEO_OUT_EVENT_SET_MODE = 8;
+static constexpr int VIDEO_OUT_EVENT_DISPLAY_POSITION = 12;
 static constexpr int VIDEO_OUT_EVENT_VRR_STATUS = 16;
+
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_FLIP = 0x06;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_VBLANK = 0x07;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_SET_MODE = 0x51;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_VRR_STATUS = 0x53;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_DISPLAY_POSITION = 0x58;
+static constexpr std::uint16_t VIDEO_OUT_KERNEL_EVENT_PRE_VBLANK_START = 0x59;
+
+std::uintptr_t VideoOutEventIdent(int eventKind, int handle);
 
 static constexpr int VIDEO_OUT_FLIP_MODE_VSYNC = 1;
 static constexpr int VIDEO_OUT_FLIP_MODE_VSYNC_MULTI = 4;
@@ -106,6 +120,7 @@ static constexpr int VIDEO_OUT_BUFFER_INDEX_BLACK = -2;
 static constexpr int VIDEO_OUT_BUFFER_INDEX_BLANK = -1;
 
 static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_DEFAULT = 0x0000000000000001ULL;
+static constexpr int VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ = 119;
 static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_119_88HZ = 0x000000000000000FULL;
 
 static constexpr std::uint32_t VIDEO_OUT_DYNAMIC_RANGE_SDR = 1;
@@ -131,6 +146,7 @@ struct BufferAttributeGroup {
     int category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
     bool occupied = false;
     bool ps4 = false;
+    bool hmd2 = false;
     uint32_t ps4Pitch = 0;
 };
 
@@ -144,6 +160,7 @@ struct EventRegistration {
 struct VideoOutConfig {
     std::mutex mutex;
     std::condition_variable_any vblankCond;
+    int handle = 0;
 
     std::vector<EventRegistration> flipEvents;
     std::vector<EventRegistration> vblankEvents;
@@ -158,12 +175,14 @@ struct VideoOutConfig {
     bool opened = false;
     bool closing = false;
     bool ps4 = false;
-    bool buffersEverRegistered = false;
+    std::bitset<VIDEO_OUT_BUFFER_NUM_MAX> buffersEverRegistered;
     bool shownBufferUnregistered = false;
     std::exception_ptr failure;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     int flipRate = 0;
     uint64_t lastFlipVblank = 0;
+    std::uint64_t vblankClockNanos = 0;
+    std::uint64_t flipClockNanos = 0;
     std::chrono::steady_clock::time_point lastTimingFlip{};
     uint64_t outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
     float gamma = 1.0f;
@@ -197,11 +216,16 @@ struct VideoOutConfig {
     }
 };
 
+void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos);
+void StampFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t vblankNanos, std::uint64_t nowNanos);
+void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos);
+
 struct FlipQueue;
 
 struct FlipCapture {
     enum State : int { Pending, Shown, NotShown };
     std::atomic<int> state = Pending;
+    std::uint64_t shownClockNanos = 0;
 };
 
 struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this<FlipRequest> {
@@ -214,6 +238,8 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     int flipMode = 0;
     int flipRate = 0;
     int64_t flipArg = 0;
+    std::uint64_t submitTsc = 0;
+    std::uint64_t readyClockNanos = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     VideoOutBuffer buffer;
@@ -236,10 +262,14 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     std::chrono::steady_clock::time_point queuedAt;
 
     ~FlipRequest() override;
+    void GpuReached() override;
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) override;
     void Fail(std::exception_ptr error) noexcept override;
     void Cancel() noexcept;
-    void ReleaseLocked() noexcept;
+    bool ReleaseLocked() noexcept;
+    void Submitted() override;
+    void ReserveReuseLocked();
+    void CompleteReuseLocked() noexcept;
 };
 
 struct FlipQueue {
@@ -247,12 +277,16 @@ struct FlipQueue {
     TimedWait::Condition changed;
     std::list<std::shared_ptr<FlipRequest>> requests;
     std::atomic<std::size_t> reservations = 0;
+    PresentHold hold;
     std::uint64_t nextFlipId = 0;
     std::list<std::weak_ptr<FlipRequest>> uncapturedSlaveFlips;
     std::list<std::shared_ptr<FlipRequest>> parkedSlaveFlips;
     std::exception_ptr failure;
     bool stopping = false;
 };
+
+std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::shared_ptr<VideoOutConfig> cfg, std::uint32_t index);
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
 
 class VideoOutDriver {
 public:
@@ -268,6 +302,7 @@ public:
     int Open(int busType);
     bool Close(int handle);
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
+    std::shared_ptr<VideoOutConfig> FindConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
     int GetBusType(int handle);
@@ -285,7 +320,7 @@ private:
     bool close(int handle);
     void presentLoop(std::stop_token token, std::promise<void>& started);
     void vblankLoop(std::stop_token token);
-    void vblankEnd(std::uint64_t tick);
+    void vblankEnd(std::uint64_t tick, std::chrono::steady_clock::time_point due);
     void updateDisplayRefreshRate();
     void processFlip(FlipRequest& req);
     void parkSlaveFlip(std::shared_ptr<FlipRequest> req);

@@ -1,14 +1,17 @@
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "SceTypes.hpp"
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 static constexpr int SCE_OK = 0;
@@ -720,9 +723,56 @@ static void VerifyEqueueDeleteEvent() {
     Require(sceKernelDeleteEqueue(fresh) == SCE_OK);
 }
 
+static void VerifyFaultedWaitKeepsEvents() {
+    KernelEqueue eq = 0;
+    KernelEvent events[2]{};
+    int count = -1;
+    const KernelUseconds poll = 0;
+    Require(sceKernelCreateEqueue(&eq, "faulted wait") == SCE_OK);
+    Require(sceKernelAddUserEventEdge(eq, 9) == SCE_OK);
+    Require(sceKernelTriggerUserEvent(eq, 9, nullptr) == SCE_OK);
+    Require(sceKernelWaitEqueue(eq, events, 2, reinterpret_cast<int*>(1), &poll) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK && count == 1 && sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelTriggerUserEvent(eq, 9, nullptr) == SCE_OK);
+    Require(sceKernelWaitEqueue(eq, reinterpret_cast<KernelEvent*>(1), 2, &count, &poll) == SCE_KERNEL_ERROR_EFAULT && count == 0);
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK && count == 1 && sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+}
+
+static void VerifyCreateNameErrno() {
+    const int saved = *__error_nid_postfix();
+    struct Case { const char* call; const char* name; int result; int error; };
+    const std::string longest(31, 'q');
+    const std::string tooLong(32, 'q');
+    const std::string longer(40, 'q');
+    const Case cases[] = {
+        {"empty name", "", SCE_OK, 77},
+        {"31-byte name", longest.c_str(), SCE_OK, 77},
+        {"32-byte name", tooLong.c_str(), SCE_KERNEL_ERROR_ENAMETOOLONG, 63},
+        {"40-byte name", longer.c_str(), SCE_KERNEL_ERROR_ENAMETOOLONG, 63},
+        {"null name", nullptr, SCE_KERNEL_ERROR_EINVAL, 77},
+        {"unreadable name", reinterpret_cast<const char*>(0x10), SCE_KERNEL_ERROR_EFAULT, 77},
+    };
+    for (const auto& entry : cases) {
+        KernelEqueue eq = 0;
+        *__error_nid_postfix() = 77;
+        const int result = sceKernelCreateEqueue(&eq, entry.name);
+        const int error = *__error_nid_postfix();
+        if (result != entry.result || error != entry.error) {
+            std::fprintf(stderr, "sceKernelCreateEqueue, %s: result 0x%x errno %d; expected 0x%x errno %d\n", entry.call, static_cast<unsigned>(result), error, static_cast<unsigned>(entry.result), entry.error);
+            std::abort();
+        }
+        Require((eq != 0) == (result == SCE_OK));
+        if (eq != 0) Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+    }
+    *__error_nid_postfix() = saved;
+}
+
 int main() {
+    VerifyCreateNameErrno();
     VerifyInvalidQueueAttributes();
     VerifyFailedWaitClearsCount();
+    VerifyFaultedWaitKeepsEvents();
     VerifyStaleHandleRefusedAfterDescriptorReuse();
     VerifyEqueueDeleteEvent();
     VerifyPeriodicTimer();

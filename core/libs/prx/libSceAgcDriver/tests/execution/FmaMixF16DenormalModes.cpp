@@ -128,6 +128,39 @@ constexpr std::uint32_t Expected[2][2][Threads][2] = {
     },
 };
 
+constexpr std::uint32_t MixHalfRows[Threads][3] = {
+    {0x007fffffu, 0x7e800000u, 0x00000000u},
+    {0x807fffffu, 0x7e800000u, 0x00000000u},
+    {0x7e800000u, 0x007fffffu, 0x3f800000u},
+    {0x3f800000u, 0x3f800000u, 0x00000001u},
+    {0x3f800000u, 0x3f800000u, 0x80000001u},
+    {0xbf800000u, 0x3f800000u, 0x80000001u},
+    {0xbf800000u, 0x3f800000u, 0x00000001u},
+    {0x00400000u, 0x7f000000u, 0x3a800000u},
+    {0x3f801000u, 0x3f800000u, 0x00000000u},
+    {0x3f803000u, 0x3f800000u, 0x00000000u},
+    {0xbf801000u, 0x3f800000u, 0x00000000u},
+    {0x3f801000u, 0x3f800000u, 0x00000001u},
+    {0x3f801000u, 0x3f800000u, 0x80000001u},
+    {0x477fe000u, 0x3f800000u, 0x00000001u},
+    {0xc77fe000u, 0x3f800000u, 0x807fffffu},
+    {0x40490fdbu, 0x402df854u, 0xbf000000u},
+};
+constexpr std::uint32_t MixHalfExpected[2][4][Threads] = {
+    {
+        {0x0000u, 0x0000u, 0x3c00u, 0x3c00u, 0x3c00u, 0xbc00u, 0xbc00u, 0x1400u, 0x3c00u, 0x3c02u, 0xbc00u, 0x3c00u, 0x3c00u, 0x7bffu, 0xfbffu, 0x4805u},
+        {0x0000u, 0x0000u, 0x3c00u, 0x3c00u, 0x3c00u, 0xbc00u, 0xbc00u, 0x1400u, 0x3c01u, 0x3c02u, 0xbc00u, 0x3c01u, 0x3c01u, 0x7bffu, 0xfbffu, 0x4806u},
+        {0x0000u, 0x8000u, 0x3c00u, 0x3c00u, 0x3c00u, 0xbc00u, 0xbc00u, 0x1400u, 0x3c00u, 0x3c01u, 0xbc01u, 0x3c00u, 0x3c00u, 0x7bffu, 0xfbffu, 0x4805u},
+        {0x0000u, 0x0000u, 0x3c00u, 0x3c00u, 0x3c00u, 0xbc00u, 0xbc00u, 0x1400u, 0x3c00u, 0x3c01u, 0xbc00u, 0x3c00u, 0x3c00u, 0x7bffu, 0xfbffu, 0x4805u},
+    },
+    {
+        {0x3c00u, 0xbc00u, 0x4000u, 0x3c00u, 0x3c00u, 0xbc00u, 0xbc00u, 0x3c01u, 0x3c00u, 0x3c02u, 0xbc00u, 0x3c01u, 0x3c00u, 0x7bffu, 0xfbffu, 0x4805u},
+        {0x3c00u, 0xbbffu, 0x4000u, 0x3c01u, 0x3c00u, 0xbc00u, 0xbbffu, 0x3c01u, 0x3c01u, 0x3c02u, 0xbc00u, 0x3c01u, 0x3c01u, 0x7c00u, 0xfbffu, 0x4806u},
+        {0x3bffu, 0xbc00u, 0x3fffu, 0x3c00u, 0x3bffu, 0xbc01u, 0xbc00u, 0x3c01u, 0x3c00u, 0x3c01u, 0xbc01u, 0x3c00u, 0x3c00u, 0x7bffu, 0xfc00u, 0x4805u},
+        {0x3bffu, 0xbbffu, 0x3fffu, 0x3c00u, 0x3bffu, 0xbc00u, 0xbbffu, 0x3c01u, 0x3c00u, 0x3c01u, 0xbc00u, 0x3c00u, 0x3c00u, 0x7bffu, 0xfbffu, 0x4805u},
+    },
+};
+
 struct Mode {
     const char* name;
     ShaderRecompiler::ShaderFloatMode value;
@@ -204,6 +237,29 @@ void TestMixHalfDenormals(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void TestMixHalfRoundingFields(AgcDriver::VulkanDevice& device) {
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        std::copy(std::begin(MixHalfRows[tid]), std::end(MixHalfRows[tid]), &Input[tid * Inputs]);
+        Input[tid * Inputs + 3u] = 0u;
+    }
+    for (std::uint32_t kept = 0; kept < 2u; ++kept) {
+        if (kept != 0u && !device.Target().float32DenormPreserve) continue;
+        for (std::uint32_t round32 = 0; round32 < 4u; ++round32) {
+            for (std::uint32_t round16 = 0; round16 < 4u; ++round16) {
+                const std::uint32_t floatMode = 0xc0u | (kept != 0u ? 0x10u : 0x20u) | (round16 << 2u) | round32;
+                Output.fill(0xdeadbeefu);
+                RunProgram(device, MixHalfDenormCode, ShaderRecompiler::ShaderFloatMode{floatMode, true, false, false});
+                for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+                    const std::uint32_t expected = MixHalfExpected[kept][round16][tid];
+                    const std::string row = " in FLOAT_MODE " + Hex(floatMode) + " of " + Hex(MixHalfRows[tid][0]) + ", " + Hex(MixHalfRows[tid][1]) + ", " + Hex(MixHalfRows[tid][2]) + " is ";
+                    Require(Output[tid * Results + 0u] == expected, "v_fma_mixlo_f16" + row + Hex(Output[tid * Results + 0u]) + ", expected " + Hex(expected));
+                    Require(Output[tid * Results + 1u] == expected << 16u, "v_fma_mixhi_f16" + row + Hex(Output[tid * Results + 1u]) + ", expected " + Hex(expected << 16u));
+                }
+            }
+        }
+    }
+}
+
 }
 
 int main() {
@@ -233,6 +289,7 @@ int main() {
             Check(mode);
         }
         TestMixHalfDenormals(*device);
+        TestMixHalfRoundingFields(*device);
         std::puts("v_fma_mix_f32 f16 denormal mode tests passed");
         return 0;
     } catch (const std::exception& error) {

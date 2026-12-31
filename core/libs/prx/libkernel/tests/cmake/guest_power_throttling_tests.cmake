@@ -1,0 +1,11 @@
+if(BUILD_TESTING AND WIN32)
+    add_test_executable(guest_power_throttling_tests ${LIBS_INCLUDE_DIR}/tests/GuestPowerThrottling.cpp)
+    target_include_directories(guest_power_throttling_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_power_throttling_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_power_throttling_tests)
+    add_test(NAME guest_power_throttling COMMAND guest_power_throttling_tests)
+    add_test(NAME guest_power_throttling_default_tick COMMAND guest_power_throttling_tests)
+    set_tests_properties(guest_power_throttling guest_power_throttling_default_tick PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    set_tests_properties(guest_power_throttling_default_tick PROPERTIES ENVIRONMENT "APS5_NO_TIMER_RESOLUTION=1")
+endif()

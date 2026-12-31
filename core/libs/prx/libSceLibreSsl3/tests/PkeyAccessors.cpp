@@ -208,7 +208,7 @@ void FreeKeyData() {
     Require(rejected && dhKey->type == 0 && dhKey->key == nullptr);
     EVP_PKEY_free_nid_disambig1_nid_postfix(dhKey);
 
-    for (const int type : {855, 950, 952}) {
+    for (const int type : {950, 952}) {
         LibreSsl3EvpPkey* tableKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
         Require(tableKey != nullptr);
         rejected = false;
@@ -219,6 +219,20 @@ void FreeKeyData() {
         }
         Require(rejected && tableKey->type == 0 && tableKey->key == nullptr);
         EVP_PKEY_free_nid_disambig1_nid_postfix(tableKey);
+    }
+
+    {
+        const unsigned char secret[] {1, 2, 3};
+        auto* source = EVP_PKEY_new_mac_key_nid_postfix(855, nullptr, secret, sizeof(secret));
+        Require(source != nullptr && source->key != nullptr);
+        void* const hmacData = source->key;
+        source->key = nullptr;
+        EVP_PKEY_free_nid_disambig1_nid_postfix(source);
+        LibreSsl3EvpPkey* hmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(hmacKey != nullptr);
+        Require(EVP_PKEY_assign_nid_postfix(hmacKey, 855, hmacData) == 1);
+        Require(hmacKey->type == 855 && hmacKey->key == hmacData && hmacKey->method != nullptr);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(hmacKey);
     }
 
     const int cmacBaseline = liveAllocations;

@@ -57,6 +57,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/BlobDataFileReferenceExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedSeconds.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -71,7 +72,7 @@ namespace {
 
 using NKWebKit::WebCoreAbi::BlobDataFileReference;
 using NKWebKit::WebCoreAbi::BlobDataFileReferenceRef;
-using NKWebKit::WebCoreAbi::OptionalWallTime;
+using NKWebKit::WebCoreAbi::ReturnedPair;
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::String;
 
@@ -80,7 +81,8 @@ struct FileMetadata {
     long long length;
 };
 
-BlobDataFileReference& Checked(BlobDataFileReference* self, const char* caller) {
+template<class Reference>
+Reference& Checked(Reference* self, const char* caller) {
     if (!self) throw std::invalid_argument(std::string("WebCore::BlobDataFileReference::") + caller + ": null this");
     return *self;
 }
@@ -196,10 +198,11 @@ const String* APS5_VABI _ZN7WebCore21BlobDataFileReference4pathEv(BlobDataFileRe
     return IsNull(object.replacementPath) ? &object.path : &object.replacementPath;
 }
 
-OptionalWallTime APS5_VABI _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(BlobDataFileReference* self) {
-    const double time = Checked(self, "expectedModificationTime").expectedModificationTime;
-    if (std::isnan(time)) return OptionalWallTime();
-    return OptionalWallTime(time);
+ReturnedPair APS5_VABI _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(void* first, const void* second) {
+    return NKWebKit::WebCoreAbi::ReturnSeconds(first, second, [](const void* reference) {
+        const double time = Checked(static_cast<const BlobDataFileReference*>(reference), "expectedModificationTime").expectedModificationTime;
+        return std::isnan(time) ? std::nullopt : std::optional(time);
+    });
 }
 
 void APS5_VABI _ZN7WebCore21BlobDataFileReference26startTrackingModificationsEv(BlobDataFileReference* self) {

@@ -41,8 +41,9 @@ public:
     void Destroy() noexcept;
     SDL_Window* Handle() const;
     void DrawableSize(std::uint32_t& width, std::uint32_t& height) const;
-    void UpdateTitle();
-    void RefreshTitle();
+    void UpdateTitle(WindowTitleUpdate::Clock::time_point now = WindowTitleUpdate::Clock::now());
+    void RefreshTitle(WindowTitleUpdate::Clock::time_point now = WindowTitleUpdate::Clock::now());
+    void SetShaderStatusSource(bool (*source)(bool&)) { shaderStatus = source; }
     std::uint64_t FrameNumber() const { return frameNum; }
     void ToggleFullscreen();
     void ToggleBorderless();
@@ -64,6 +65,8 @@ private:
     std::unique_ptr<HostFullscreenState> fullscreen;
     std::uint32_t aspectWidth = 0;
     std::uint32_t aspectHeight = 0;
+    bool (*shaderStatus)(bool&) = nullptr;
+    bool compilingShaders = false;
     std::uint64_t frameNum = 0;
     WindowTitleUpdate titleUpdate{WindowTitleUpdate::Clock::now()};
     std::array<char, 256> shownTitle{};

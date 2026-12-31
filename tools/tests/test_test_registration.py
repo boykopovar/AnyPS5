@@ -119,7 +119,7 @@ class RegistrationJsonTests(unittest.TestCase):
                         "mode": "executables", "tests": ["covered", "fixed", "kept", "lost"],
                         "registered": ["covered", "fixed"], "unregistered": ["kept", "lost"],
                         "known_unrun": sorted({"kept", "lost"} & known), "stale_exceptions": stale,
-                        "new_unregistered": fresh, "unbuilt_exports": None})
+                        "new_unregistered": fresh, "unbuilt_exports": None, "displaced_exports": []})
             library = root / "core/libs/prx/libProbe"
             library.mkdir(parents=True)
             (library / "built.cpp").write_text("int built() { return 0; }\n")

@@ -24,9 +24,27 @@
 #include <condition_variable>
 #include <algorithm>
 #include <thread>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include "prx/libSceSystemService/LanguageLocale.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 
 namespace {
+
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_UNSPECIFIED = 0;
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_OFF = 1;
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_ON = 2;
+
+std::uint32_t ConfiguredSubtitlesPreset() {
+    const char* configured = std::getenv("ANYPS5_SUBTITLES");
+    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_UNSPECIFIED;
+    const std::string_view text(configured);
+    if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "on")) return GAME_PRESETS_SUBTITLES_ON;
+    if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "off")) return GAME_PRESETS_SUBTITLES_OFF;
+    throw std::runtime_error("sceUserServiceGetGamePresets: ANYPS5_SUBTITLES must be on or off, not \"" + std::string(text) + "\"");
+}
 
 std::atomic<bool> initialized{false};
 bool terminating{};
@@ -56,6 +74,16 @@ bool IsUserLoggedIn(int userId) {
  return userConnected[index];
 }
 
+int CopyAccessibilitySetting(int32_t* setting, int32_t value) {
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(setting, &value, sizeof(value));
+ errno = savedErrno;
+ if (!copied) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ return USER_SERVICE_OK;
+}
+
 int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
  if (!initialized.load()) {
   return USER_SERVICE_ERROR_NOT_INITIALIZED;
@@ -66,13 +94,20 @@ int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
  if (setting == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
- const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(setting, &value, sizeof(value));
- errno = savedErrno;
- if (!copied) {
+ return CopyAccessibilitySetting(setting, value);
+}
+
+int ReportServiceCheckedAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
+ if (setting == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
- return USER_SERVICE_OK;
+ if (!IsUserLoggedIn(user_id)) {
+  return USER_SERVICE_ERROR_UNKNOWN_USER;
+ }
+ return CopyAccessibilitySetting(setting, value);
 }
 
 void PopulateInitialLoginEvents() {
@@ -250,13 +285,6 @@ public:
  }
 };
 
-void NotifyUserEvent(std::uint32_t eventType, int userId) {
- std::shared_lock lock(eventCallbacksMutex);
- if (!initialized.load() || eventCallbacks.empty()) return;
- static EventDispatcher dispatcher;
- dispatcher.Enqueue({eventCallbacks, {eventType, userId}});
-}
-
 void RemoveDrainedCallbacks() {
  std::unique_lock lock(eventCallbacksMutex);
  std::erase_if(eventCallbacks, [](const auto& entry) {
@@ -286,33 +314,24 @@ extern "C" {
 
 void UserServiceSetUserConnected_nid_postfix(int userIndex, bool connected) {
     if (userIndex < 0 || userIndex >= USER_SERVICE_MAX_USERS) return;
-    bool notify = false;
+    std::shared_lock callbacksLock(eventCallbacksMutex);
+    std::lock_guard userLock(userMutex);
+    if (userConnected[userIndex] == connected) return;
+    userConnected[userIndex] = connected;
+    if (!initialized.load()) return;
     const std::uint32_t eventType = connected ? 0u : 1u;
     const int userId = USER_SERVICE_INITIAL_USER_ID + userIndex;
-    {
-        std::lock_guard lock(userMutex);
-        if (userConnected[userIndex] != connected) {
-            userConnected[userIndex] = connected;
-            if (initialized.load()) {
-                notify = true;
-                bool collapsed = false;
-                for (auto it = eventQueue.begin(); it != eventQueue.end(); ++it) {
-                    if (it->userId == userId) {
-                        if (it->eventType != eventType) {
-                            eventQueue.erase(it);
-                        }
-                        collapsed = true;
-                        break;
-                    }
-                }
-                if (!collapsed) {
-                    eventQueue.push_back({eventType, userId});
-                }
-            }
-        }
+    const auto pending = std::find_if(eventQueue.begin(), eventQueue.end(), [userId](const UserEvent& event) {
+        return event.userId == userId;
+    });
+    if (pending == eventQueue.end()) {
+        eventQueue.push_back({eventType, userId});
+    } else if (pending->eventType != eventType) {
+        eventQueue.erase(pending);
     }
-    if (notify) {
-        NotifyUserEvent(eventType, userId);
+    if (!eventCallbacks.empty()) {
+        static EventDispatcher dispatcher;
+        dispatcher.Enqueue({eventCallbacks, {eventType, userId}});
     }
 }
 
@@ -321,17 +340,7 @@ int APS5_VABI sceUserServiceGetAccessibilityChatTranscription(int user_id, int32
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityKeyremapEnable(std::int32_t userId, std::int32_t* enabled) {
- if (!initialized.load()) {
-  return USER_SERVICE_ERROR_NOT_INITIALIZED;
- }
- if (enabled == nullptr) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
- }
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ return ReportServiceCheckedAccessibilitySetting(userId, enabled, 0);
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityPressAndHoldDelay(int user_id, int32_t* press_and_hold_delay) {
@@ -347,17 +356,7 @@ int APS5_VABI sceUserServiceGetAccessibilityVibration(int user_id, int32_t* vibr
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityZoom(std::int32_t userId, std::int32_t* zoom) {
- if (!initialized.load()) {
-  return USER_SERVICE_ERROR_NOT_INITIALIZED;
- }
- if (zoom == nullptr) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
- }
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ return ReportServiceCheckedAccessibilitySetting(userId, zoom, 0);
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityZoomEnabled(int user_id, int32_t* zoom_enabled) {
@@ -382,13 +381,10 @@ int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(age_level, &Unrestricted, sizeof(Unrestricted));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 
-// The initial user is reported as logging in once per initialization; afterwards there are no user events.
 int APS5_VABI sceUserServiceGetEvent(SceUserServiceEvent* event) {
  std::lock_guard lock(userMutex);
  if (!initialized.load()) {
@@ -405,9 +401,7 @@ int APS5_VABI sceUserServiceGetEvent(SceUserServiceEvent* event) {
  const int savedError = errno;
  const bool copied = GuestCopyOut_nid_no_patch(event, &output, sizeof(output));
  errno = savedError;
- if (!copied) {
-  NotImplemented_nid_no_patch(__func__);
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  eventQueue.pop_front();
  return USER_SERVICE_OK;
 }
@@ -420,8 +414,10 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  UserServiceGamePresets localPresets{};
+ localPresets.display_sub_titles = ConfiguredSubtitlesPreset();
  const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(presets, &localPresets, sizeof(localPresets));
+ constexpr std::size_t firstPreset = offsetof(UserServiceGamePresets, difficulty);
+ const bool copied = GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(presets) + firstPreset, reinterpret_cast<const std::byte*>(&localPresets) + firstPreset, sizeof(localPresets) - firstPreset);
  errno = savedErrno;
  if (!copied) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
@@ -497,8 +493,9 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
  if (size > (1ULL << 47)) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
+ const std::string_view configured = index == 0 ? UserServiceUserName(__func__) : std::string_view(USER_SERVICE_USER_NAMES[index]);
  std::array<char, 256> chunk{};
- std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
+ std::memcpy(chunk.data(), configured.data(), configured.size());
  const int savedErrno = errno;
  std::size_t offset = 0;
  while (offset < size) {
@@ -589,11 +586,11 @@ int APS5_VABI sceUserServiceTerminate(void) {
 }
 
 int APS5_VABI sceUserServiceGetPlatformPrivacyWs1(int32_t user_id, int32_t* value) {
-    if (!IsUserLoggedIn(user_id)) {
-        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
-    }
     if (value == nullptr) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+    }
+    if (!IsUserLoggedIn(user_id)) {
+        return USER_SERVICE_ERROR_NOT_LOGGED_IN;
     }
     const int32_t zero = 0;
     const int savedErrno = errno;
@@ -650,15 +647,13 @@ int APS5_VABI sceUserServiceGetRegisteredUserIdList(UserServiceRegisteredUserIdL
 int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
  const int index = UserIndex(user_id);
  if (color == nullptr || index < 0) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+  GuestFault_nid_no_patch(__func__);
  }
  const int userColor = index;
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(color, &userColor, sizeof(userColor));
  errno = savedErrno;
- if (!copied) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  return USER_SERVICE_OK;
 }
 

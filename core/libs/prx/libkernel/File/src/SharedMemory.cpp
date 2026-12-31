@@ -342,33 +342,22 @@ DWORD SetWindowsNamedPermissions(HANDLE handle, int mode) {
     return result;
 }
 
+void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
+    const HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (orphan != INVALID_HANDLE_VALUE) ::CloseHandle(orphan);
+}
+
 void CleanupUnlinkedWindowsObjects(const std::filesystem::path& objectPath, const std::string& name) {
     const auto pattern = objectPath.parent_path() / (std::wstring(name.begin(), name.end()) + L"-unlinked-*.dat");
     WIN32_FIND_DATAW data{};
     const HANDLE search = ::FindFirstFileW(pattern.c_str(), &data);
     if (search == INVALID_HANDLE_VALUE) return;
     do {
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            const auto orphanPath = objectPath.parent_path() / data.cFileName;
-            HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (orphan != INVALID_HANDLE_VALUE) {
-                FILE_DISPOSITION_INFO deletion{TRUE};
-                ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-                ::CloseHandle(orphan);
-            }
-        }
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            ReapUnlinkedWindowsObject(objectPath.parent_path() / data.cFileName);
     } while (::FindNextFileW(search, &data));
     ::FindClose(search);
-}
-
-void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
-    HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (orphan == INVALID_HANDLE_VALUE) return;
-    FILE_DISPOSITION_INFO deletion{TRUE};
-    ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-    ::CloseHandle(orphan);
 }
 
 class WindowsNamedLock {

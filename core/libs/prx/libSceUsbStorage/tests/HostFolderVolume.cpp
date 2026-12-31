@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 
 namespace {
@@ -15,6 +16,45 @@ void Check(bool condition, const char* message) {
         std::fprintf(stderr, "USBFOLDER: %s\n", message);
         correct = false;
     }
+}
+
+void WriteMountPoint(std::ostream& out, const std::filesystem::path& path) {
+    for (const char8_t byte : path.generic_u8string()) {
+        switch (byte) {
+        case ' ': out << "\\040"; break;
+        case '\t': out << "\\011"; break;
+        case '\n': out << "\\012"; break;
+        case '\\': out << "\\134"; break;
+        default: out << static_cast<char>(byte); break;
+        }
+    }
+}
+
+void CheckSysfsReadOnly(const std::filesystem::path& base) {
+    const auto sys = base / "read-only-sysfs";
+    const auto usb = sys / "dev" / "block";
+    const auto interface = usb / "8-18";
+    std::filesystem::create_directories(interface);
+    std::ofstream(interface / "bInterfaceClass") << "08\n";
+    std::ofstream(usb / "idVendor") << "0781\n";
+    std::ofstream(usb / "idProduct") << "5581\n";
+    std::ofstream(usb / "bcdDevice") << "0100\n";
+
+    const auto mountInfo = base / "mountinfo-read-only";
+    const auto checkMount = [&](const char* mountOptions, const char* superOptions, std::optional<bool> readOnly, const char* message) {
+        std::ofstream mounts(mountInfo, std::ios::binary);
+        mounts << "36 25 8-18 / ";
+        WriteMountPoint(mounts, base / "folder");
+        mounts << ' ' << mountOptions << " shared:1 - vfat /dev/sdb2" << superOptions << '\n';
+        mounts.close();
+        Check(static_cast<bool>(mounts), "could not write the read-only mountinfo fixture");
+        const auto volumes = UsbStorage::ScanSysfsVolumes(mountInfo, sys);
+        Check(readOnly ? volumes.size() == 1 && volumes.front().readOnly == *readOnly : volumes.empty(), message);
+    };
+    checkMount("rw,noatime", " rw,errors=remount-ro", false, "two writable option lists report a writable volume");
+    checkMount("ro,noatime", " rw", true, "a read-only mount reports a read-only volume");
+    checkMount("rw,noatime", " ro,errors=continue", true, "a read-only superblock reports a read-only volume");
+    checkMount("rw", "", std::nullopt, "a mount without superblock options is ignored");
 }
 
 #ifndef _WIN32
@@ -39,15 +79,7 @@ void CheckSysfsDuplicateMounts(const std::filesystem::path& base) {
     std::ofstream mounts(mountInfo);
     const auto writeMount = [&](int id, const fs::path& path) {
         mounts << id << " 25 8:17 / ";
-        for (const char byte : path.native()) {
-            switch (byte) {
-            case ' ': mounts << "\\040"; break;
-            case '\t': mounts << "\\011"; break;
-            case '\n': mounts << "\\012"; break;
-            case '\\': mounts << "\\134"; break;
-            default: mounts << byte; break;
-            }
-        }
+        WriteMountPoint(mounts, path);
         mounts << " rw - vfat /dev/sdb1 rw\n";
     };
     writeMount(36, base / "missing");
@@ -79,6 +111,7 @@ int main() {
     Check(!UsbStorage::HostFolderVolume((base / "missing").string()).has_value(), "a missing folder is mounted");
     Check(!UsbStorage::HostFolderVolume((base / "file").string()).has_value(), "a regular file is mounted as a folder");
     Check(!UsbStorage::HostFolderVolume("").has_value(), "an empty path is mounted");
+    CheckSysfsReadOnly(base);
 
 #ifndef _WIN32
     CheckSysfsDuplicateMounts(base);

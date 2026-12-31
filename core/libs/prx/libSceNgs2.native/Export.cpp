@@ -146,7 +146,18 @@ int APS5_VABI sceNgs2SystemRunCommands(uintptr_t system_handle, const void* comm
     if (system == nullptr) return NGS2_ERROR_INVALID_SYSTEM_HANDLE;
     if (count == 0) return 0;
     if (commands == nullptr) return NGS2_ERROR_INVALID_OUT_ADDRESS;
-    std::vector<Ngs2CommandRecord> records(count);
+    if (count > std::vector<Ngs2CommandRecord>().max_size()) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    try {
+        if (!GuestReadable_nid_no_patch(commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    } catch (const std::runtime_error&) {
+        return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
+    std::vector<Ngs2CommandRecord> records;
+    try {
+        records.resize(count);
+    } catch (const std::bad_alloc&) {
+        return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& rec = records[i];
@@ -279,7 +290,18 @@ int APS5_VABI sceNgs2RackRunCommands(uintptr_t rack_handle, const void* commands
     if (rack == nullptr) return NGS2_ERROR_INVALID_RACK_HANDLE;
     if (count == 0) return 0;
     if (commands == nullptr) return NGS2_ERROR_INVALID_OUT_ADDRESS;
-    std::vector<Ngs2CommandRecord> records(count);
+    if (count > std::vector<Ngs2CommandRecord>().max_size()) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    try {
+        if (!GuestReadable_nid_no_patch(commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    } catch (const std::runtime_error&) {
+        return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
+    std::vector<Ngs2CommandRecord> records;
+    try {
+        records.resize(count);
+    } catch (const std::bad_alloc&) {
+        return NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_OUT_ADDRESS;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint32_t cmd = records[i].id & 0x00FFFFFFu;
@@ -418,7 +440,18 @@ int APS5_VABI sceNgs2StreamRunCommands(uintptr_t stream_handle, const void* comm
     if (Ngs2FindStream(stream_handle) == nullptr) return NGS2_ERROR_INVALID_STREAM_HANDLE;
     if (commands == nullptr && count != 0) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     if (count == 0) return 0;
-    std::vector<Ngs2CommandRecord> records(count);
+    if (count > std::vector<Ngs2CommandRecord>().max_size()) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
+    try {
+        if (!GuestReadable_nid_no_patch(commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
+    } catch (const std::runtime_error&) {
+        return NGS2_ERROR_INVALID_STREAM_COMMANDS;
+    }
+    std::vector<Ngs2CommandRecord> records;
+    try {
+        records.resize(count);
+    } catch (const std::bad_alloc&) {
+        return NGS2_ERROR_INVALID_STREAM_COMMANDS;
+    }
     if (!ReadGuestBytes(records.data(), commands, count * sizeof(Ngs2CommandRecord))) return NGS2_ERROR_INVALID_STREAM_COMMANDS;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& rec = records[i];
@@ -495,6 +528,7 @@ int APS5_VABI sceNgs2ModuleArrayEnumItems(const void* array, void* out, std::uin
             std::memcpy(&baseSkip, header.data() + 0x10, sizeof(baseSkip));
             offset += static_cast<std::size_t>(baseSkip) * itemSize;
         }
+        if (toCopy > std::vector<std::uint8_t>().max_size() / itemSize) return static_cast<int>(count);
         std::vector<std::uint8_t> buffer(static_cast<std::size_t>(toCopy) * itemSize);
         if (ReadGuestBytes(buffer.data(), static_cast<const std::uint8_t*>(array) + offset, buffer.size())) {
             WriteGuestBytes(out, buffer.data(), buffer.size());
@@ -513,6 +547,7 @@ int APS5_VABI sceNgs2ModuleQueueEnumItems(const void* queue, void* out, std::uin
     const auto queueAddress = reinterpret_cast<std::uintptr_t>(queue);
     if (queueAddress > UINTPTR_MAX - LockOffset) return 0;
     auto* lockAddress = reinterpret_cast<std::uint32_t*>(queueAddress + LockOffset);
+    if (!GuestWritable_nid_no_patch(lockAddress, sizeof(std::uint32_t))) return 0;
     std::atomic_ref<std::uint32_t> queueLock(*lockAddress);
     std::uint32_t retries = 0;
     for (;;) {

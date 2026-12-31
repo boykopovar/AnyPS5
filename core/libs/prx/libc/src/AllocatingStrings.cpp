@@ -35,7 +35,7 @@ GuestWriteHook_nid_no_patch LibcGetGuestWriteHook_nid_no_patch() {
 }
 
 char* APS5_VABI strndup_nid_postfix(const char* source, std::size_t limit) {
-    if (!source && limit != 0) { errno = 22; return nullptr; }
+    if (!source && limit != 0) GuestFault_nid_no_patch(__func__);
     const int savedErrno = errno;
     try {
         std::string text;
@@ -68,6 +68,7 @@ char* APS5_VABI strndup_nid_postfix(const char* source, std::size_t limit) {
 }
 
 char* APS5_VABI strdup_nid_postfix(const char* source) {
+    if (!source) GuestFault_nid_no_patch(__func__);
     return strndup_nid_postfix(source, static_cast<std::size_t>(-1));
 }
 

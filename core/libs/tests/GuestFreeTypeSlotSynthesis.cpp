@@ -4,6 +4,7 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include FT_BITMAP_H
 #include FT_OUTLINE_H
 #include FT_SYNTHESIS_H
 
@@ -59,6 +60,77 @@ struct SlotPair {
         Require(guest.host->glyph->outline.n_points == expected->outline.n_points);
     }
 };
+
+static void EditSlots(SlotPair& pair) {
+    const auto edit = [](auto& slot) {
+        slot.advance.x += 128;
+        slot.advance.y += 64;
+        slot.metrics.width += 128;
+        slot.metrics.height += 64;
+        slot.metrics.horiBearingX += 32;
+        slot.metrics.horiBearingY += 64;
+        slot.metrics.horiAdvance += 128;
+        slot.metrics.vertBearingX += 32;
+        slot.metrics.vertBearingY += 64;
+        slot.metrics.vertAdvance += 128;
+        slot.linearHoriAdvance += 5;
+        slot.linearVertAdvance += 7;
+        slot.bitmap_left += 3;
+        slot.bitmap_top += 2;
+        slot.lsb_delta += 9;
+        slot.rsb_delta += 11;
+    };
+    edit(pair.guest.slot);
+    edit(*pair.oracle->glyph);
+}
+
+static void MatchesEdited(const SlotPair& pair) {
+    pair.Matches();
+    const GuestGlyphSlotRec& actual = pair.guest.slot;
+    const FT_GlyphSlot expected = pair.oracle->glyph;
+    Require(actual.metrics.height == expected->metrics.height && actual.metrics.vertBearingX == expected->metrics.vertBearingX);
+    Require(actual.metrics.vertBearingY == expected->metrics.vertBearingY);
+    Require(actual.linearHoriAdvance == expected->linearHoriAdvance && actual.linearVertAdvance == expected->linearVertAdvance);
+    Require(actual.bitmap_left == expected->bitmap_left && actual.bitmap_top == expected->bitmap_top);
+    Require(actual.lsb_delta == expected->lsb_delta && actual.rsb_delta == expected->rsb_delta);
+}
+
+static void GuestSlotEditsSurvive(GuestLibrary& library, FT_Library nativeLibrary) {
+    using Step = void (*)(SlotPair&);
+    const Step render = [](SlotPair& pair) {
+        Require(FT_Render_Glyph_nid_postfix(&pair.guest.slot, FT_RENDER_MODE_NORMAL) == FT_Render_Glyph(pair.oracle->glyph, FT_RENDER_MODE_NORMAL));
+    };
+    const Step embolden = [](SlotPair& pair) {
+        FT_GlyphSlot_Embolden_nid_postfix(&pair.guest.slot);
+        FT_GlyphSlot_Embolden(pair.oracle->glyph);
+    };
+    const Step oblique = [](SlotPair& pair) {
+        FT_GlyphSlot_Oblique_nid_postfix(&pair.guest.slot);
+        FT_GlyphSlot_Oblique(pair.oracle->glyph);
+    };
+    const Step own = [](SlotPair& pair) {
+        Require(FT_GlyphSlot_Own_Bitmap_nid_postfix(&pair.guest.slot) == FT_GlyphSlot_Own_Bitmap(pair.oracle->glyph));
+    };
+    for (const Step step : {render, embolden, oblique, own}) {
+        SlotPair outline(library, nativeLibrary, SquareGlyphFont('A', 700));
+        EditSlots(outline);
+        step(outline);
+        MatchesEdited(outline);
+        SlotPair bitmap(library, nativeLibrary, SquareGlyphFont('A', 700));
+        render(bitmap);
+        EditSlots(bitmap);
+        step(bitmap);
+        MatchesEdited(bitmap);
+    }
+    SlotPair replaced(library, nativeLibrary, SquareGlyphFont('A', 700));
+    auto& outline = replaced.guest.slot.outline;
+    std::vector points(outline.points, outline.points + outline.n_points);
+    outline.points = points.data();
+    EditSlots(replaced);
+    own(replaced);
+    Require(outline.points == points.data());
+    MatchesEdited(replaced);
+}
 
 static void EmboldenBitmapGlyph(GuestLibrary& library, FT_Library nativeLibrary) {
     const std::vector<unsigned char> bytes = FontFixture::BitmapFont();
@@ -124,6 +196,7 @@ int main() {
         pair.Matches();
     }
     EmboldenBitmapGlyph(library, nativeLibrary);
+    GuestSlotEditsSurvive(library, nativeLibrary);
     FT_GlyphSlot_Embolden_nid_postfix(nullptr);
     FT_GlyphSlot_Oblique_nid_postfix(nullptr);
     GuestGlyphSlotRec unregistered{};

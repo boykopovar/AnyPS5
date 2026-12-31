@@ -1,6 +1,8 @@
 import argparse
 from datetime import datetime, timezone
+import errno
 import hashlib
+import io
 import json
 import os
 import platform
@@ -40,7 +42,7 @@ def parse_word(value, context):
         number = value
     elif isinstance(value, str) and (DECIMAL_WORD.fullmatch(value) or HEX_WORD.fullmatch(value)):
         try:
-            number = int(value, 0)
+            number = int(value, 10 if DECIMAL_WORD.fullmatch(value) else 16)
         except ValueError as error:
             raise ValueError(f"{context} must be an unsigned 32-bit integer or numeric string") from error
     else:
@@ -287,8 +289,30 @@ def generate(probes, catalog_digest, output_dir):
 
 
 def list_probes(probes):
-    for probe in probes:
-        print(f"{probe['id']}\t{probe['instruction']}\t{len(probe['rows'])} rows\t{probe['description']}")
+    if sys.stdout is None:
+        return
+    try:
+        for probe in probes:
+            sys.stdout.write(f"{probe['id']}\t{probe['instruction']}\t{len(probe['rows'])} rows\t{probe['description']}\n")
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def validate_device_label(value):

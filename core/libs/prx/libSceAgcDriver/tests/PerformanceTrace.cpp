@@ -17,6 +17,9 @@ namespace {
 using AgcDriver::TraceFormat;
 using AgcDriver::TraceThread;
 using AgcDriver::TraceWindow;
+using AgcDriver::TransferBytes;
+using AgcDriver::TransferBytesSince;
+using AgcDriver::TransferReason;
 using Clock = std::chrono::steady_clock;
 using Edge = TraceWindow::Edge;
 using std::chrono::microseconds;
@@ -395,12 +398,12 @@ void SummaryFields() {
         "\"worker_busy_pct\":{\"queue worker 0x0\":35.000},"
         "\"phase_totals_ms\":{\"Driver.Completion\":2.000,\"Driver.Packet\":12.000,\"Driver.Packet.draw\":10.000,\"Driver.Present\":6.000,\"Driver.Present.inflight_wait\":4.000},"
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000,\"Driver.Packet.draw\":5.000,\"Driver.Present\":3.000,\"Driver.Present.inflight_wait\":2.000,\"Driver.Completion\":1.000},"
-        "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
+        "\"owned_draw_counts\":{},\"owned_storage_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
     Check(line == expected, "summary line changed");
     auto unboundSummary = summary;
     unboundSummary.ownedDrawUnbound = 3;
     const auto unboundLine = TraceFormat::Summary(unboundSummary, threads, presents);
-    Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"graphics_track\":{},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
+    Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"owned_storage_counts\":{},\"graphics_track\":{},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
     auto drained = threads;
     drained[0].totals.push_back({"Driver.FinisherDrain", nullptr, milliseconds(4), 2});
     Check(TraceFormat::Summary(summary, drained, presents).find("\"worker_busy_pct\":{\"queue worker 0x0\":45.000}") != std::string::npos, "the queue worker's waits for the draw finisher were not counted as busy");
@@ -409,8 +412,10 @@ void SummaryFields() {
     counted[1].totals.push_back({"OwnedDraw.arm_attempt", nullptr, {}, 3});
     counted[1].totals.push_back({"OwnedDraw.reused", nullptr, {}, 2});
     counted[0].totals.push_back({"OwnedDraw.arm_blocks_requested", nullptr, {}, 17});
+    counted[0].totals.push_back({"OwnedStorage.reused", nullptr, {}, 4});
     const auto countedLine = TraceFormat::Summary(summary, counted, presents);
     Check(countedLine.find("\"owned_draw_counts\":{\"OwnedDraw.arm_attempt\":8,\"OwnedDraw.arm_blocks_requested\":17,\"OwnedDraw.reused\":2}") != std::string::npos, "named owned counts were not summed across threads");
+    Check(countedLine.find("\"owned_storage_counts\":{\"OwnedStorage.reused\":4}") != std::string::npos, "storage counts were not separated from draw counts");
     counted[0].totals.push_back({"Graphics.Barrier.draw", nullptr, {}, 4});
     counted[1].totals.push_back({"Graphics.Barrier.draw", nullptr, {}, 3});
     counted[1].totals.push_back({"Graphics.Copy.bytes", nullptr, {}, 65536});
@@ -419,6 +424,30 @@ void SummaryFields() {
     const auto graphicsLine = TraceFormat::Summary(summary, counted, presents);
     Check(graphicsLine.find("\"graphics_track\":{\"Graphics.Barrier.draw\":7,\"Graphics.Copy.bytes\":65536,\"Graphics.RenderPass\":2}") != std::string::npos, "graphics counts were not summed across threads");
     Check(graphicsLine.find("\"Graphics.Draw\":2.500") != std::string::npos, "a timed Graphics scope was taken out of the phases");
+    Check(line.find("transfer_bytes") == std::string::npos, "a summary without transfer totals wrote transfer fields");
+    auto transferSummary = summary;
+    TransferBytes moved{};
+    moved[static_cast<std::size_t>(TransferReason::StagingCopyIn)] = 256;
+    moved[static_cast<std::size_t>(TransferReason::StagingCopyBack)] = 3;
+    moved[static_cast<std::size_t>(TransferReason::StorageImageWriteBack)] = 65536;
+    moved[static_cast<std::size_t>(TransferReason::HostImportBound)] = 3u << 20u;
+    transferSummary.transferBytes = moved;
+    const auto transferLine = TraceFormat::Summary(transferSummary, threads, presents);
+    Check(transferLine.find(
+              "\"graphics_track\":{},\"transfer_bytes\":{\"buffer_upload\":0,\"input_mirror\":0,\"resident_mirror\":0,\"resident_mirror_readback\":0,"
+              "\"staging_copy_in\":256,\"staging_copy_back\":3,\"buffer_write_back\":0,\"storage_image_write_back\":65536,\"detile_upload\":0,"
+              "\"host_import_bound\":3145728,\"draw_input\":0,\"draw_input_mirror\":0,\"color_target_upload\":0,\"color_target_write_back\":0,"
+              "\"present_upload\":0,\"total\":3211523},\"transfer_bytes_per_present\":{\"buffer_upload\":0.000,\"input_mirror\":0.000,"
+              "\"resident_mirror\":0.000,\"resident_mirror_readback\":0.000,\"staging_copy_in\":128.000,\"staging_copy_back\":1.500,"
+              "\"buffer_write_back\":0.000,\"storage_image_write_back\":32768.000,\"detile_upload\":0.000,\"host_import_bound\":1572864.000,"
+              "\"draw_input\":0.000,\"draw_input_mirror\":0.000,\"color_target_upload\":0.000,\"color_target_write_back\":0.000,"
+              "\"present_upload\":0.000,\"total\":1605761.500},\"trace_dropped\":false") != std::string::npos,
+          "transfer bytes were not written by reason with their total and per present");
+    const TransferBytes earlier{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const TransferBytes later{1, 5, 3, 4, 300, 6, 7, 8, 9, 1034};
+    const auto delta = TransferBytesSince(later, earlier);
+    Check(delta == TransferBytes{0, 3, 0, 0, 295, 0, 0, 0, 0, 1024}, "interval transfer bytes were not reduced by the totals at its start");
+    Check(TraceFormat::Summary(transferSummary, threads, {}).find("\"transfer_bytes_per_present\":{\"buffer_upload\":0.000") != std::string::npos, "transfer bytes per present were not zero without presents");
     const std::vector<TraceThread::Total> before{{"OwnedDraw.arm_attempt", nullptr, {}, 2}};
     const std::vector<TraceThread::Total> after{{"OwnedDraw.arm_attempt", nullptr, {}, 5}};
     const auto countDelta = TraceFormat::Since(after, before);
@@ -454,25 +483,25 @@ void SummarySubmitWaits() {
     Check(TraceFormat::Summary(summary, {}, presents).find("submits") == std::string::npos, "a summary without submit counts wrote submits");
     Check(TraceFormat::Summary(summary, {}, presents).find("gpu_write_waits") == std::string::npos, "a summary without wait counts wrote gpu_write_waits");
     AgcDriver::SubmitWaitCounts counts;
-    counts.submits = {8, 4, 2, 1, 3, 6};
+    counts.submits = {8, 4, 5, 2, 1, 3, 7, 6};
     counts.gpuWriteWaits = 2;
     counts.gpuWriteWaitNs = 3'000'000;
     summary.submitWaits = counts;
     const auto line = TraceFormat::Summary(summary, {}, presents);
-    Check(line.find("\"submits\":{\"label_deadline\":8,\"batch_cap\":4,\"guest_wait\":2,\"end_of_submission\":1,\"open_work\":3,\"other\":6,\"total\":24}") != std::string::npos, "the summary line's submits by cause or their total changed");
-    Check(line.find("\"submits_per_present\":{\"label_deadline\":2.000,\"batch_cap\":1.000,\"guest_wait\":0.500,\"end_of_submission\":0.250,\"open_work\":0.750,\"other\":1.500,\"total\":6.000}") != std::string::npos, "the summary line's submits were not divided by the four presents");
+    Check(line.find("\"submits\":{\"label_deadline\":8,\"batch_cap\":4,\"gpu_idle\":5,\"guest_wait\":2,\"end_of_submission\":1,\"open_work\":3,\"label_read\":7,\"other\":6,\"total\":36}") != std::string::npos, "the summary line's submits by cause or their total changed");
+    Check(line.find("\"submits_per_present\":{\"label_deadline\":2.000,\"batch_cap\":1.000,\"gpu_idle\":1.250,\"guest_wait\":0.500,\"end_of_submission\":0.250,\"open_work\":0.750,\"label_read\":1.750,\"other\":1.500,\"total\":9.000}") != std::string::npos, "the summary line's submits were not divided by the four presents");
     Check(line.find("\"gpu_write_waits\":{\"count\":2,\"ms\":3.000}") != std::string::npos, "the summary line's waits for GPU writes changed");
     Check(line.find("\"gpu_write_waits_per_present\":{\"count\":0.500,\"ms\":0.750}") != std::string::npos, "the summary line's waits for GPU writes were not divided by the four presents");
     const auto none = TraceFormat::Summary(summary, {}, {});
-    Check(none.find("\"submits\":{\"label_deadline\":8,") != std::string::npos && none.find("\"submits_per_present\":{\"label_deadline\":0.000,\"batch_cap\":0.000,\"guest_wait\":0.000,\"end_of_submission\":0.000,\"open_work\":0.000,\"other\":0.000,\"total\":0.000}") != std::string::npos, "a summary without presents did not write zero submits per present");
+    Check(none.find("\"submits\":{\"label_deadline\":8,") != std::string::npos && none.find("\"submits_per_present\":{\"label_deadline\":0.000,\"batch_cap\":0.000,\"gpu_idle\":0.000,\"guest_wait\":0.000,\"end_of_submission\":0.000,\"open_work\":0.000,\"label_read\":0.000,\"other\":0.000,\"total\":0.000}") != std::string::npos, "a summary without presents did not write zero submits per present");
     Check(none.find("\"gpu_write_waits_per_present\":{\"count\":0.000,\"ms\":0.000}") != std::string::npos, "a summary without presents did not write zero waits per present");
     AgcDriver::SubmitWaitCounts later = counts;
     later.submits[0] += 5;
-    later.submits[5] += 1;
+    later.submits[6] += 1;
     later.gpuWriteWaits += 1;
     later.gpuWriteWaitNs += 250;
     const auto since = AgcDriver::SubmitWaitCountsSince(later, counts);
-    Check(since.submits == std::array<std::uint64_t, 6>{5, 0, 0, 0, 0, 1} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
+    Check(since.submits == std::array<std::uint64_t, 8>{5, 0, 0, 0, 0, 0, 1, 0} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
 }
 
 void SummaryCpuTime() {
@@ -617,7 +646,7 @@ void IntervalSummaryFields() {
         "\"worker_busy_pct\":{\"queue worker 0x0\":30.000},"
         "\"phase_totals_ms\":{\"Driver.Packet\":12.000},"
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000},"
-        "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"\"}\n";
+        "\"owned_draw_counts\":{},\"owned_storage_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"\"}\n";
     Check(line == expected, "interval summary line changed");
 }
 

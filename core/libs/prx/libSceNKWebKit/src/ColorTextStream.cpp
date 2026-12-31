@@ -54,31 +54,14 @@
 #include "prx/libSceNKWebKit/include/ColorSpaceExports.hpp"
 #include "prx/libSceNKWebKit/include/ColorTextStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
-
-#include <cstdint>
-
-namespace {
-
-constexpr unsigned kFlagsShift = 48;
-constexpr std::uint8_t kUseColorFunctionSerialization = 1 << 1;
-constexpr std::uint8_t kOutOfLine = 1 << 3;
-
-}
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 
 extern "C" {
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_5ColorE(NKWebKit::WtfAbi::TextStream& stream, const WebCore::Color& color) {
-    const std::uint64_t bits = color.m_colorAndFlags;
-    const auto flags = static_cast<std::uint8_t>(bits >> kFlagsShift);
-    if (flags & kOutOfLine) NotImplemented_nid_no_patch(__func__);
-    if (flags & kUseColorFunctionSerialization) NotImplemented_nid_no_patch(__func__);
-    const WebCore::SRGBA<std::uint8_t> inlineColor{
-        static_cast<std::uint8_t>(bits >> 24),
-        static_cast<std::uint8_t>(bits >> 16),
-        static_cast<std::uint8_t>(bits >> 8),
-        static_cast<std::uint8_t>(bits),
-    };
-    const NKWebKit::WtfAbi::String text = _ZN7WebCore32serializationForRenderTreeAsTextENS_5SRGBAIhEE(inlineColor);
+    const bool isFinished = WebCore::IsColorOf610() || !(WebCore::IsOutOfLine(color) || WebCore::UsesColorFunction(color));
+    if (!isFinished) NotImplemented_nid_no_patch(__func__);
+    const NKWebKit::WtfAbi::String text = _ZN7WebCore32serializationForRenderTreeAsTextERKNS_5ColorE(color);
     return _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, text);
 }
 

@@ -32,6 +32,13 @@ static void CheckDescription(const std::wstring& expected) {
 }
 #endif
 
+static void RequireErrno(const char* call, int expected) {
+    const int actual = *__error_nid_postfix();
+    if (actual == expected) return;
+    std::fprintf(stderr, "%s: errno %d; expected %d\n", call, actual, expected);
+    std::abort();
+}
+
 static void CheckStoredName(Pthread thread, const std::string& expected) {
     std::array<unsigned char, 64> buffer;
     buffer.fill(0xaa);
@@ -57,13 +64,15 @@ static void CheckThreadRename(Pthread thread) {
             std::fprintf(stderr, "pthread_rename_np: %zu-byte name returned %d; expected ENAMETOOLONG=63\n", length, error);
             std::abort();
         }
-        Require(*__error_nid_postfix() == 77);
+        RequireErrno("pthread_rename_np", 63);
         CheckStoredName(thread, names[3]);
     }
     constexpr int nameTooLong = static_cast<int>(0x8002003fu);
     for (const std::size_t length : {32u, 40u}) {
         const std::string name(length, 'x');
+        *__error_nid_postfix() = 77;
         Require(scePthreadRename(thread, name.c_str()) == nameTooLong);
+        RequireErrno("scePthreadRename", 63);
         CheckStoredName(thread, names[3]);
     }
     for (const std::size_t length : {32u, 33u, 40u}) {
@@ -95,14 +104,22 @@ static void CheckUnusableNames(Pthread thread) {
     char* const bad[] = {reinterpret_cast<char*>(0x10), end, unterminated};
     for (char* name : bad) {
         std::memset(memory, 'a', Page);
+        *__error_nid_postfix() = 77;
         Require(pthread_rename_np_nid_postfix(thread, name) == 14);
+        RequireErrno("pthread_rename_np", 14);
+        *__error_nid_postfix() = 77;
         Require(scePthreadRename(thread, name) == SCE_KERNEL_ERROR_EFAULT);
+        RequireErrno("scePthreadRename", 14);
+        *__error_nid_postfix() = 77;
         Require(pthread_rename_np_nid_postfix(nullptr, name) == 3);
-        Require(*__error_nid_postfix() == savedError);
+        Require(scePthreadRename(nullptr, name) == SCE_KERNEL_ERROR_ESRCH);
+        RequireErrno("rename of a null thread", 77);
         CheckStoredName(thread, kept);
     }
     std::memset(memory, 'a', Page);
+    *__error_nid_postfix() = 77;
     Require(pthread_rename_np_nid_postfix(thread, noTerminator) == 63);
+    RequireErrno("pthread_rename_np", 63);
     CheckStoredName(thread, kept);
     std::memset(memory, 'a', Page);
     fits[31] = '\0';
@@ -116,7 +133,9 @@ static void CheckUnusableNames(Pthread thread) {
     Require(pthread_rename_np_nid_postfix(nullptr, kept.c_str()) == 3);
     Require(pthread_rename_np_nid_postfix(nullptr, nullptr) == 3);
     std::memset(memory, 'b', Page);
+    *__error_nid_postfix() = 77;
     Require(scePthreadRename(thread, memory) == SCE_KERNEL_ERROR_ENAMETOOLONG);
+    RequireErrno("scePthreadRename", 63);
     CheckStoredName(thread, std::string(31, 'a'));
     Require(scePthreadRename(thread, nullptr) == 0);
     CheckStoredName(thread, "");
@@ -125,6 +144,7 @@ static void CheckUnusableNames(Pthread thread) {
     Require(mprotect_nid_postfix(end, Page, 3) == 0);
     Require(munmap_nid_postfix(memory, 2 * Page) == 0);
     Require(pthread_rename_np_nid_postfix(thread, kept.c_str()) == 0);
+    *__error_nid_postfix() = savedError;
 }
 
 static void* APS5_VABI Worker(void*) {

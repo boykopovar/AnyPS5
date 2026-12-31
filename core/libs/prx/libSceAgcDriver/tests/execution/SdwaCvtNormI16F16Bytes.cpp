@@ -120,10 +120,16 @@ void TestDecoderSdwaSelectors() {
         Require(instruction.source0.sdwaSel == 6u, "source0 sdwaSel must be 6");
     }
 
-    ExpectDecodeThrows({CvtNormI16F16Sdwa, 4u | (0u << 8u) | (1u << 13u) | (4u << 16u)},
-        "SDWA clamp on i16 byte destination must throw std::invalid_argument");
-    ExpectDecodeThrows({CvtNormI16F16Sdwa, 4u | (0u << 8u) | (1u << 14u) | (4u << 16u)},
-        "SDWA omod on i16 byte destination must throw std::invalid_argument");
+    {
+        const std::array<std::uint32_t, 2> words{CvtNormI16F16Sdwa, 4u | (0u << 8u) | (1u << 13u) | (4u << 16u)};
+        const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+        Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA clamp on i16 byte destination must be dropped");
+    }
+    {
+        const std::array<std::uint32_t, 2> words{CvtNormI16F16Sdwa, 4u | (0u << 8u) | (1u << 14u) | (4u << 16u)};
+        const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+        Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA omod on i16 byte destination must be dropped");
+    }
     ExpectDecodeThrows({CvtNormI16F16Sdwa, 4u | (7u << 8u) | (4u << 16u)},
         "SDWA destination selector 7 must throw std::invalid_argument");
     ExpectDecodeThrows({CvtNormI16F16Sdwa, 4u | (0u << 8u) | (3u << 11u) | (4u << 16u)},

@@ -68,7 +68,9 @@ struct DrawPlanVerifyCounts {
 DrawPlanVerifyCounts ReadDrawPlanVerifyCounts();
 
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const PreparedDraw* prepared = nullptr, const std::function<bool()>& deviceCurrent = {});
+bool RequestDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders, const std::function<bool(std::function<void()>)>& submit);
 std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders);
+void ValidateStencilAttachment(const Context& context, const State& state);
 
 struct PixelFunctionLdsLayouts {
     VkDescriptorSetLayout empty = VK_NULL_HANDLE;
@@ -97,8 +99,7 @@ struct DrawInputCopy {
     std::size_t from = 0;
     std::size_t guestBytes = 0;
     std::uint64_t generation = 0;
-    std::uint64_t registryGeneration = 0;
-    std::optional<std::uint64_t> forgetStamp;
+    std::uint64_t forgetSerial = 0;
     Recorder::OwnedDrawInputProof owned;
 };
 DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uint64_t address, std::size_t bytes, std::size_t alignment, Recorder::SnapshotUse use, std::size_t from = 0, bool hostOnly = false, std::size_t growLimit = 0, std::size_t bindingBytes = 0);
@@ -120,6 +121,7 @@ struct InPlaceIndices {
 };
 InPlaceIndices InPlaceIndexRange(Recorder& recorder, std::uint64_t address, std::size_t bytes, std::uint32_t indexSize, bool skipRestart);
 
+void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes);
 std::array<std::uint32_t, 4> MeshIndexBufferDescriptor(const Pm4::DrawParameters& draw);
 
 struct MeshArguments {
@@ -160,6 +162,11 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
 // resource cache and kept by the batch).
 enum class DrawRecipeMiss : std::uint8_t { None, NotRecordable, TargetGone, TemplateGone, ObjectsGone, Proof, Buffers, RecorderLost, Count };
 const char* DrawRecipeMissName(DrawRecipeMiss miss);
+
+enum class DrawRecipeSkip : std::uint8_t { Built, NoOutput, StencilReplay, QuadList, ProxiedTarget, Disabled, Uncacheable, Waited, Indirect, NotReusable, ReorderedSamples, DepthAnchor, MaskedDepth, Multisampled, Count };
+constexpr std::size_t DrawRecipeSkipCount = static_cast<std::size_t>(DrawRecipeSkip::Count);
+const char* DrawRecipeSkipName(DrawRecipeSkip skip);
+std::array<std::uint64_t, DrawRecipeSkipCount> DrawRecipeSkips();
 struct DrawRecipeOutcome {
     bool recorded = false;
     DrawRecipeMiss miss = DrawRecipeMiss::None;
@@ -191,7 +198,8 @@ void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
 void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
-bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
+bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+std::uint64_t IndirectRecordCheckCountForTest();
 
 struct DrawPassCounts {
     std::uint64_t draws = 0;
@@ -231,11 +239,16 @@ std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> micr
 // which the switch can turn into APS5_NO_RECORD_COPIED_DRAWS. Until then such draws are recorded and
 // waited for at once. Read and written under GuestMemory::GpuMutex, like the device's list.
 std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters();
+void AddCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, std::shared_ptr<ShaderResources> writer);
+void DropCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer);
+void FinishCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer);
+void DropCopiedWriters(std::vector<std::shared_ptr<ShaderResources>>& writers);
 
 void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass);
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassWrites(const ColorMetadataPass& pass);
 bool DrawPipelineEnabled();
 bool CommitTrims();
+bool PassAttachmentMemoEnabled();
 struct FragmentOutputLookups {
     std::uint64_t last = 0;
     std::uint64_t memo = 0;

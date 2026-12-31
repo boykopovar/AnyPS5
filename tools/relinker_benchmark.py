@@ -2,6 +2,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import random
 import statistics
@@ -328,9 +329,10 @@ class Image:
 
 
 def generate(code_mib, seed=707):
-    if code_mib <= 0:
-        raise ValueError("code size must be positive")
-    return Image(seed, int(code_mib * 1024 * 1024)).build()
+    code_size = code_mib * 1024 * 1024
+    if not math.isfinite(code_size) or code_size <= 0:
+        raise ValueError("code size must be positive and finite")
+    return Image(seed, int(code_size)).build()
 
 
 def describe(image):
@@ -414,6 +416,9 @@ def convert(relinker, source, work, arguments):
     code, stdout, stderr, wall, cpu, peak, commit = measure([str(relinker), *arguments, str(source), str(output)])
     if code != 0:
         raise RuntimeError("%s exited with %d\n%s\n%s" % (relinker, code, stdout.decode(errors="replace")[-4000:], stderr.decode(errors="replace")[-4000:]))
+    if not output.is_file() or output.stat().st_size == 0:
+        raise RuntimeError("%s exited with 0 but produced no nonempty %s (arm: %s)"
+                           % (relinker, output.name, " ".join(arguments)))
     outputs = {path.name: describe(path.read_bytes()) for path in sorted(work.iterdir()) if path != source}
     for path in work.iterdir():
         if path != source:
@@ -483,14 +488,24 @@ def main(argv=None):
     options = parser.parse_args(argv)
     if options.runs < 1:
         parser.error("--runs must be at least 1")
+    if not options.write and not options.relinker:
+        parser.error("--relinker or --write is required")
+    if not options.write:
+        for path in options.relinker:
+            if not path.is_file():
+                parser.error("--relinker is not a file: %s" % path)
     started = time.perf_counter()
-    image = generate(options.code_mib, options.seed)
+    try:
+        image = generate(options.code_mib, options.seed)
+    except ValueError as error:
+        parser.error("--code-mib: %s" % error)
     print("input: %.1f MiB, sha256 %s, generated in %.1f s" % (len(image) / 2**20, describe(image), time.perf_counter() - started), flush=True)
     if options.write:
-        options.write.write_bytes(image)
+        try:
+            options.write.write_bytes(image)
+        except OSError as error:
+            parser.error("--write: %s" % error)
         return 0
-    if not options.relinker:
-        parser.error("--relinker or --write is required")
     relinkers = [path.resolve() for path in options.relinker]
     arguments = options.arguments or list(DEFAULT_ARGS)
     if options.work:

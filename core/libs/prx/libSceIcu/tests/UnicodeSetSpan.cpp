@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -276,16 +277,41 @@ std::int32_t CompareProperty(std::int32_t property, std::int32_t value) {
     return members;
 }
 
-void TestApplyIntPropertyValue() {
-    const std::int32_t properties[] = {0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100a, 0x100b,
-                                       0x100c, 0x100d, 0x100e, 0x100f, 0x1010, 0x1011, 0x1012, 0x1013, 0x1014, 0x1015};
-    for (const auto property : properties) {
+constexpr std::int32_t IntProperties[] = {0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100a, 0x100b,
+                                          0x100c, 0x100d, 0x100e, 0x100f, 0x1010, 0x1011, 0x1012, 0x1013, 0x1014, 0x1015};
+constexpr std::size_t IntPropertyCount = sizeof(IntProperties) / sizeof(IntProperties[0]);
+
+struct PropertyShard {
+    std::size_t begin;
+    std::size_t end;
+};
+
+constexpr PropertyShard PropertyShards[] = {{0, 6}, {6, 12}, {12, 17}, {17, IntPropertyCount}};
+constexpr std::size_t PropertyShardCount = sizeof(PropertyShards) / sizeof(PropertyShards[0]);
+
+constexpr bool PropertyShardsCoverEachPropertyOnce() {
+    std::size_t next = 0;
+    for (const auto& shard : PropertyShards) {
+        if (shard.begin != next || shard.end <= shard.begin) return false;
+        next = shard.end;
+    }
+    return next == IntPropertyCount;
+}
+
+static_assert(PropertyShardsCoverEachPropertyOnce());
+
+void TestIntProperties(std::size_t begin, std::size_t end) {
+    for (auto index = begin; index < end; ++index) {
+        const auto property = IntProperties[index];
         const auto maximum = u_getIntPropertyMaxValue_nid_postfix(property);
         Expect(maximum > 0, "u_getIntPropertyMaxValue");
         std::int32_t members = 0;
         for (const auto value : {std::int32_t{0}, std::int32_t{1}, maximum}) members += CompareProperty(property, value);
         ExpectAt(members > 0, "applyIntPropertyValue selected code points", property, maximum);
     }
+}
+
+void TestApplyIntPropertyValueEdges() {
     Expect(CompareProperty(BinaryAlphabetic, 1) > 1000, "applyIntPropertyValue(Alphabetic, 1)");
     Expect(CompareProperty(BinaryWhiteSpace, 0) > 1000, "applyIntPropertyValue(White_Space, 0)");
     Expect(CompareProperty(GeneralCategoryMask, (1 << 1) | (1 << 9)) > 1000, "applyIntPropertyValue(General_Category_Mask)");
@@ -319,9 +345,32 @@ void TestApplyIntPropertyValue() {
 
 }
 
-int main() {
-    TestSpans();
-    TestApplyIntPropertyValue();
-    std::puts("unicode set span tests passed");
+bool ParseShard(const char* text, std::size_t& shard) {
+    if (text[0] < '0' || text[0] > '9' || text[1] != '\0') return false;
+    shard = static_cast<std::size_t>(text[0] - '0');
+    return shard < PropertyShardCount;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 1) {
+        TestSpans();
+        TestIntProperties(0, IntPropertyCount);
+        TestApplyIntPropertyValueEdges();
+        std::puts("unicode set span tests passed");
+        return 0;
+    }
+    const std::string mode = argv[1];
+    std::size_t shard = 0;
+    if (argc == 2 && mode == "spans") {
+        TestSpans();
+    } else if (argc == 2 && mode == "edges") {
+        TestApplyIntPropertyValueEdges();
+    } else if (argc == 3 && mode == "properties" && ParseShard(argv[2], shard)) {
+        TestIntProperties(PropertyShards[shard].begin, PropertyShards[shard].end);
+    } else {
+        std::fprintf(stderr, "usage: %s [spans | edges | properties <0-%zu>]\n", argv[0], PropertyShardCount - 1);
+        return 2;
+    }
+    std::printf("unicode set span %s checks passed\n", mode.c_str());
     return 0;
 }

@@ -11,6 +11,7 @@
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -97,7 +98,7 @@ const SystemInteger* FindSystemInteger(const int* name) {
 }
 
 bool IsLeafMib(const int* name) {
-    return FindSystemInteger(name) != nullptr || (name[0] == 6 && (name[1] == 2 || name[1] == 3 || name[1] == 5 || name[1] == 7)) || (name[0] == 1 && (name[1] == 21 || name[1] == 37 || name[1] == 50)) || (name[0] == 2 && name[1] == 2);
+    return FindSystemInteger(name) != nullptr || (name[0] == 6 && (name[1] == 2 || name[1] == 3 || name[1] == 5 || name[1] == 7 || name[1] == 12)) || (name[0] == 1 && (name[1] == 21 || name[1] == 37 || name[1] == 50)) || (name[0] == 2 && name[1] == 2);
 }
 
 KernelTimeval BootTime() {
@@ -261,7 +262,7 @@ std::vector<GuestVmEntry> GuestVmEntries() {
         entry.start = start;
         entry.end = end;
         VirtualQueryInfo info{};
-        if (sceKernelVirtualQuery(reinterpret_cast<const void*>(start), 0, &info, sizeof(info)) == 0) entry.protection = info.protection & 7;
+        if (QueryGuestRange(start, info)) entry.protection = info.protection & 7;
         entries.push_back(entry);
     }
     return entries;
@@ -367,11 +368,7 @@ std::int64_t APS5_VABI sysconf_nid_postfix(int name) {
             break;
         case 57: // _SC_NPROCESSORS_CONF
         case 58: // _SC_NPROCESSORS_ONLN
-#ifdef _WIN32
-            result = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-#else
-            result = ::sysconf(name == 57 ? _SC_NPROCESSORS_CONF : _SC_NPROCESSORS_ONLN);
-#endif
+            result = 16;
             break;
         case 72:
             result = 255;
@@ -468,10 +465,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 1;
             return -1;
         }
-        const std::int64_t pages = sysconf_nid_postfix(121);
-        if (pages <= 0) return -1;
-        const std::uint64_t physmem = static_cast<std::uint64_t>(pages) * PS5_PAGE_SIZE;
-        return CopyOut(&physmem, sizeof(physmem), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength == 2 && name[0] == 2 && name[1] == 2) {
         if (newValue != nullptr) {
@@ -632,6 +627,13 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
         *__error_nid_postfix() = 2;
         return -1;
     }
+    const bool measuredAbsent = (nameLength == 2 && name[1] == 9999 && (name[0] == 0 || name[0] == 1 || name[0] == 6)) ||
+        (nameLength == 4 && name[0] == 1 && name[1] == 14 && name[2] == 9999) ||
+        (nameLength == 24 && name[0] == 1 && name[1] == 9999);
+    if (newValue == nullptr && measuredAbsent) {
+        *__error_nid_postfix() = 2;
+        return -1;
+    }
     std::string mib;
     for (std::uint32_t i = 0; i < nameLength; ++i) mib += (i == 0 ? "" : ".") + std::to_string(name[i]);
     throw std::runtime_error(std::string(__func__) + ": unsupported MIB " + mib);
@@ -780,10 +782,10 @@ int APS5_VABI sceKernelGetSystemExVersion(char* first, char* second) {
         return 22;
     }
     constexpr char zero = '\0';
-    if (!GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero)) ||
-        !GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero))) {
-        return 14;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero)) && GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -792,9 +794,10 @@ int APS5_VABI sysKernelGetLowerLimitSysexVersion_nid_postfix(char* version) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     constexpr char zero = '\0';
-    if (!GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero))) {
-        return SCE_KERNEL_ERROR_EFAULT;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -803,9 +806,10 @@ int APS5_VABI sysKernelGetLowerLimitUpdVersion_nid_postfix(std::uint32_t* versio
         return SCE_KERNEL_ERROR_EINVAL;
     }
     constexpr std::uint32_t zero = 0;
-    if (!GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero))) {
-        return SCE_KERNEL_ERROR_EFAULT;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

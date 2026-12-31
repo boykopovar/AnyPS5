@@ -203,25 +203,39 @@ Int Load(const Bignum* bn) {
 }
 
 bool Store(Bignum* bn, const Mag& m, bool neg) {
+    Bignum local{};
+    if (!GuestCopyIn_nid_no_patch(&local, bn, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (m.empty()) {
-        bn->top = 0;
-        bn->neg = 0;
+        local.top = 0;
+        local.neg = 0;
+        if (!GuestCopyOut_nid_no_patch(bn, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
         return true;
     }
     const std::size_t count = m.size();
-    if (!bn->d || static_cast<std::size_t>(bn->dmax) < count) {
-        if (bn->flags & FlagStaticData) return false;
+    std::uint64_t* previous = nullptr;
+    std::uint64_t* allocated = nullptr;
+    if (!local.d || static_cast<std::size_t>(local.dmax) < count) {
+        if (local.flags & FlagStaticData) return false;
         if (count > 0x7FFFFFFF) return false;
-        auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(count, sizeof(std::uint64_t)));
-        if (!grown) return false;
-        if (bn->d) free_nid_postfix(bn->d);
-        bn->d = grown;
-        bn->dmax = static_cast<int>(count);
+        allocated = static_cast<std::uint64_t*>(calloc_nid_postfix(count, sizeof(std::uint64_t)));
+        if (!allocated) return false;
+        previous = local.d;
+        local.d = allocated;
+        local.dmax = static_cast<int>(count);
     }
-    for (std::size_t i = 0; i < count; i++) bn->d[i] = m[i];
-    for (std::size_t i = count; i < static_cast<std::size_t>(bn->dmax); i++) bn->d[i] = 0;
-    bn->top = static_cast<int>(count);
-    bn->neg = neg ? 1 : 0;
+    std::vector<std::uint64_t> limbs(static_cast<std::size_t>(local.dmax), 0);
+    for (std::size_t i = 0; i < count; i++) limbs[i] = m[i];
+    if (!limbs.empty() && !GuestCopyOut_nid_no_patch(local.d, limbs.data(), limbs.size() * sizeof(std::uint64_t))) {
+        if (allocated) free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
+    local.top = static_cast<int>(count);
+    local.neg = neg ? 1 : 0;
+    if (!GuestCopyOut_nid_no_patch(bn, &local, sizeof(local))) {
+        if (allocated) free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (previous) free_nid_postfix(previous);
     return true;
 }
 
@@ -355,9 +369,9 @@ void APS5_VABI BN_CTX_end_nid_postfix(BignumContext* ctx) {
     if (!ctx->marks.empty()) ctx->marks.pop_back();
 }
 
-Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {
+Bignum* LibreSslBinToBignum_nid_no_patch(const unsigned char* s, int len, Bignum* ret) {
     if (len < 0) return nullptr;
-    if (len > 0 && !s) throw std::invalid_argument(std::string(__func__) + ": null input");
+    if (len > 0 && !s) throw std::invalid_argument("BN_bin2bn_nid_postfix: null input");
     Bignum* target = ret ? ret : NewBignum();
     if (!target) return nullptr;
     if (len == 0) {
@@ -366,7 +380,7 @@ Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum*
     }
     const bool stored = FillBignum(target, ret == nullptr, [&] {
         std::vector<unsigned char> bytes(static_cast<std::size_t>(len));
-        CopyGuestInPreservingErrno(bytes.data(), s, bytes.size(), __func__);
+        CopyGuestInPreservingErrno(bytes.data(), s, bytes.size(), "BN_bin2bn_nid_postfix");
         Mag m((static_cast<std::size_t>(len) + 7) / 8, 0);
         for (int i = 0; i < len; i++) {
             const std::size_t bit = static_cast<std::size_t>(len - 1 - i);
@@ -380,6 +394,10 @@ Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum*
         return nullptr;
     }
     return target;
+}
+
+Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {
+    return LibreSslBinToBignum_nid_no_patch(s, len, ret);
 }
 
 int APS5_VABI BN_num_bits_nid_postfix(const Bignum* a) {
@@ -399,20 +417,20 @@ int APS5_VABI BN_bn2bin_nid_postfix(const Bignum* a, unsigned char* to) {
     return static_cast<int>(length);
 }
 
-int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
+int LibreSslHexToBignum_nid_no_patch(Bignum** a, const char* str) {
     if (!str) return 0;
     char first = 0;
-    CopyGuestInPreservingErrno(&first, str, sizeof(first), __func__);
+    CopyGuestInPreservingErrno(&first, str, sizeof(first), "BN_hex2bn_nid_postfix");
     if (!first) return 0;
     const bool negative = first == '-';
-    const std::string digits = CopyGuestHexDigits(str + negative, 0x7FFFFFFF / 4, __func__);
+    const std::string digits = CopyGuestHexDigits(str + negative, 0x7FFFFFFF / 4, "BN_hex2bn_nid_postfix");
     const std::size_t count = digits.size();
     if (count > 0x7FFFFFFF / 4) return 0;
     const int consumed = static_cast<int>(count + negative);
     if (!a) return consumed;
     Bignum* existing = nullptr;
-    CopyGuestInPreservingErrno(&existing, a, sizeof(existing), __func__);
-    RequireGuestWritablePreservingErrno(a, sizeof(existing), __func__);
+    CopyGuestInPreservingErrno(&existing, a, sizeof(existing), "BN_hex2bn_nid_postfix");
+    RequireGuestWritablePreservingErrno(a, sizeof(existing), "BN_hex2bn_nid_postfix");
     Mag m((count + 15) / 16, 0);
     for (std::size_t i = 0; i < count; i++) {
         const std::size_t nibble = count - 1 - i;
@@ -428,12 +446,16 @@ int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
     }
     target->neg = negative ? 1 : 0;
     try {
-        CopyGuestOutPreservingErrno(a, &target, sizeof(target), __func__);
+        CopyGuestOutPreservingErrno(a, &target, sizeof(target), "BN_hex2bn_nid_postfix");
     } catch (...) {
         if (owned) FreeBignum(target);
         throw;
     }
     return consumed;
+}
+
+int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
+    return LibreSslHexToBignum_nid_no_patch(a, str);
 }
 
 int APS5_VABI BN_set_word_nid_postfix(Bignum* a, std::uint64_t w) {

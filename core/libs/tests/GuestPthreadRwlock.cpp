@@ -408,8 +408,12 @@ static void CheckAttrType() {
     PthreadRwlockattr attr = nullptr;
     Require(pthread_rwlockattr_init_nid_postfix(&attr) == 0);
     int type = -1;
-    Require(pthread_rwlockattr_gettype_np_nid_postfix(&attr, &type) == 0 && type == 0);
-    Require(scePthreadRwlockattrGettype(&attr, &type) == SCE_OK && type == 0);
+    Require(pthread_rwlockattr_gettype_np_nid_postfix(&attr, &type) == 0 && type == 1);
+    for (const int rejected : {0, 3}) {
+        type = -1;
+        Require(scePthreadRwlockattrSettype(&attr, rejected) == SCE_KERNEL_ERROR_EINVAL);
+        Require(scePthreadRwlockattrGettype(&attr, &type) == SCE_OK && type == 1);
+    }
     for (const int set : {1, 2}) {
         Require(scePthreadRwlockattrSettype(&attr, set) == SCE_OK);
         Require(pthread_rwlockattr_gettype_np_nid_postfix(&attr, &type) == 0 && type == set);

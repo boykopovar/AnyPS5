@@ -38,8 +38,10 @@ if(BUILD_TESTING)
     target_link_libraries(keyboard_dialog_tests PRIVATE libSceKeyboard libSceIme libSceUserService libkernel libc)
     configure_windows_unwind(keyboard_dialog_tests)
     add_test(NAME keyboard_dialog COMMAND keyboard_dialog_tests)
+    add_test(NAME keyboard_ignored COMMAND keyboard_dialog_tests ignored)
+    set_tests_properties(keyboard_ignored PROPERTIES ENVIRONMENT "APS5_NO_PAD_INPUT=1")
     if(WIN32)
-        set_tests_properties(keyboard_dialog PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(keyboard_dialog keyboard_ignored PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceKeyboard>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>")
     endif()
     add_test_executable(guest_keyboard_bounds_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/KeyboardBounds.cpp)

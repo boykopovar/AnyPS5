@@ -7,6 +7,7 @@ import heapq
 import json
 import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 import textwrap
@@ -253,6 +254,32 @@ def code(text):
         out.append(text[pos:])
         text = "".join(out)
     return _BLANK_LINE_RUNS.sub("\n", text) if "\n" in text else text
+
+
+def function_body_end(text, start):
+    end = body_end(text, start)
+    while end < len(text):
+        cursor = end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        handler = re.match(r"catch\b", text[cursor:])
+        if handler is None:
+            break
+        cursor += handler.end()
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "(":
+            break
+        params_end = closing(text, cursor)
+        if params_end >= len(text) or text[params_end] != ")":
+            break
+        cursor = params_end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "{":
+            break
+        end = body_end(text, cursor)
+    return end
 
 
 def body_end(text, start):
@@ -550,7 +577,7 @@ class Definition:
         self._maximum = 0
         self._templates = None
         self.signature = match.group()
-        self.body = text[match.end() - 1:body_end(text, match.end() - 1)]
+        self.body = text[match.end() - 1:function_body_end(text, match.end() - 1)]
         self.calls, self.reaches, self.variables_cache = [], False, None
 
     def _ensure_signature(self):
@@ -857,7 +884,7 @@ def inert_statement(statement, wrappers, parameters):
     return bool(call) and call.group(1) in wrappers
 
 
-def _classify_inert(body, wrappers, signature):
+def _classify_inert(body, signature):
     parameters = None
     terminals = 0
     wrapper_target = None
@@ -880,40 +907,49 @@ def _classify_inert(body, wrappers, signature):
             continue
         call = WRAPPER_RETURN.fullmatch(statement)
         if call:
-            target = call.group(1)
-            if target in wrappers:
-                terminals = 1
-                continue
-            wrapper_target = target
+            wrapper_target = call
             terminals = 1
             continue
         return False, None
     return wrapper_target is None, wrapper_target
 
 
-def inert_body(body, wrappers, signature):
-    is_inert, _ = _classify_inert(body, wrappers, signature)
-    return is_inert
+def inert_body(body, inert_definitions, signature, helpers=None, types=None, caller=None):
+    is_inert, call = _classify_inert(body, signature)
+    if is_inert:
+        return True
+    if call is None or helpers is None or caller is None:
+        return False
+    targets = helpers.get(call.group(1), [])
+    if not targets:
+        return False
+    arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+    targets = resolve(caller, arguments, targets, types)
+    return bool(targets) and all(id(target) in inert_definitions for target in targets)
 
 
-def inert_wrappers(helpers):
-    names = set()
+def inert_wrappers(helpers, types=None):
+    inert = set()
     pending = {}
-    for name, group in helpers.items():
-        latest = group[-1]
-        is_inert, target = _classify_inert(latest.body, names, latest.signature)
-        if is_inert:
-            names.add(name)
-        elif target is not None and target in helpers:
-            pending[name] = target
+    for group in helpers.values():
+        for definition in group:
+            is_inert, call = _classify_inert(definition.body, definition.signature)
+            if is_inert:
+                inert.add(id(definition))
+            elif call is not None and call.group(1) in helpers:
+                arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+                targets = resolve(definition, arguments, helpers[call.group(1)], types)
+                if targets:
+                    pending[id(definition)] = targets
     while pending:
-        found = [name for name, target in pending.items() if target in names]
+        found = [definition_id for definition_id, targets in pending.items()
+                 if all(id(target) in inert for target in targets)]
         if not found:
             break
-        for name in found:
-            names.add(name)
-            del pending[name]
-    return names
+        for definition_id in found:
+            inert.add(definition_id)
+            del pending[definition_id]
+    return inert
 
 
 def shared_source_owners(path):
@@ -969,10 +1005,18 @@ def scan_library(path):
                 loaded.append(code(handle.read()))
         return loaded
 
+    wrapper_types = None
+
+    def get_wrapper_types():
+        nonlocal wrapper_types
+        if wrapper_types is None:
+            wrapper_types = TypeIndex(texts + load_headers())
+        return wrapper_types
+
     for text, (helpers, definitions) in zip(texts, reaching_definitions(texts, load_headers, assembled)):
         if not definitions:
             continue
-        wrappers = None
+        inert_definitions = None
         linkage = None
         for definition in definitions:
             name = definition.name
@@ -987,9 +1031,10 @@ def scan_library(path):
                 todo.add(name)
                 continue
             done.add(name)
-            if wrappers is None:
-                wrappers = inert_wrappers(helpers)
-            (inert if inert_body(definition.body, wrappers, definition.signature) else live).add(name)
+            if inert_definitions is None:
+                inert_definitions = inert_wrappers(helpers, get_wrapper_types)
+            (inert if inert_body(definition.body, inert_definitions, definition.signature, helpers,
+                                 get_wrapper_types, definition) else live).add(name)
     todo -= done
     inert -= live
     group = {"name": path.name, "label": path.name.removeprefix("libSce"), "done": len(done), "todo": len(todo),
@@ -1035,6 +1080,49 @@ def camel(name):
     return "".join(part.capitalize() for part in name.split("_"))
 
 
+def opcode_enumerators(source):
+    code = list(source)
+    for token in tokenizer.CPP_TOKEN.finditer(source):
+        if token.group("code") is None:
+            for index in range(token.start(), token.end()):
+                if code[index] != "\n":
+                    code[index] = " "
+    code = "".join(code)
+    enum = re.search(r"\benum\s+class\s+RdnaOpcode\b[^{};]*\{", code)
+    if not enum:
+        raise ValueError("has no enum class RdnaOpcode")
+    start = enum.end()
+    depth = 1
+    end = start
+    while end < len(code) and depth:
+        if code[end] == "{":
+            depth += 1
+        elif code[end] == "}":
+            depth -= 1
+        end += 1
+    if depth:
+        raise ValueError("enum class RdnaOpcode has an unclosed body")
+    body = code[start:end - 1]
+    names = []
+    item_start = 0
+    nesting = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for index, char in enumerate(body):
+        if char in "([{":
+            nesting.append(char)
+        elif char in ")]}" and nesting and nesting[-1] == pairs[char]:
+            nesting.pop()
+        elif char == "," and not nesting:
+            match = re.match(r"\s*([A-Z]\w*)", body[item_start:index])
+            if match:
+                names.append(match.group(1))
+            item_start = index + 1
+    match = re.match(r"\s*([A-Z]\w*)", body[item_start:])
+    if match:
+        names.append(match.group(1))
+    return names
+
+
 def collect_shaders():
     isa = {}
     for line in ISA.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1045,11 +1133,11 @@ def collect_shaders():
             name, encoding = parts
             isa[name] = encoding
     by_camel = {camel(name): name for name in isa}
-    enum = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", OPCODES.read_text(encoding="utf-8", errors="ignore"), re.S)
-    if not enum:
-        raise ValueError(f"{OPCODES} has no enum class RdnaOpcode")
-    enum = enum.group(1)
-    opcodes = [o for o in re.findall(r"^\s*([A-Z]\w*)\s*[,=]", enum, re.M) if o not in OPCODE_SENTINELS]
+    try:
+        opcodes = opcode_enumerators(OPCODES.read_text(encoding="utf-8", errors="ignore"))
+    except ValueError as error:
+        raise ValueError(f"{OPCODES} {error}") from error
+    opcodes = [opcode for opcode in opcodes if opcode not in OPCODE_SENTINELS]
     supported, extra = set(), []
     for opcode in opcodes:
         variants = [name for name in OPCODE_VARIANTS.get(opcode, ()) if name in isa]
@@ -1137,6 +1225,58 @@ def text(x, y, value, size):
             f'stroke="{BORDER}" stroke-width="3" paint-order="stroke">{escape(value)}</text>')
 
 
+GLYPH_WIDTHS = {c: width for width, chars in (
+    (3.4, "ijl"), (4.2, " .If"), (5, "rt"), (6.9, "Jcksz_L"), (8.2, "ABEKPSVXYZ"), (9.4, "CDGHNOQRU"), (12, "MWmw")) for c in chars}
+
+
+def label_width(label, size):
+    return sum(GLYPH_WIDTHS.get(c, 7.6) for c in label) * size / 12
+
+
+def library_label(group, w, h):
+    label = group["label"]
+    if h <= 22:
+        return ""
+    if label_width(label, 12) <= w - 6:
+        return label
+    for length in range(len(label) - 1, 1, -1):
+        tail = max(1, length // 3)
+        cut = f"{label[:length - tail]}..{label[-tail:]}"
+        if label_width(cut, 12) <= w - 6:
+            return cut
+    return ""
+
+
+def distinct_library_label(name, room, others, taken):
+    limit = int((room - label_width("..", 12)) / min(GLYPH_WIDTHS.values()))
+    for length in range(min(len(name) - 1, limit), 1, -1):
+        for tail in range(1, length):
+            start, end = name[:length - tail], name[-tail:]
+            cut = f"{start}..{end}"
+            if start.endswith(".") or end.startswith(".") or cut in taken or label_width(cut, 12) > room:
+                continue
+            if not any(other.startswith(start) and other.endswith(end) for other in others):
+                return cut
+    return None
+
+
+def library_labels(groups, rects):
+    labels = [library_label(g, w, h) for g, (_, _, w, h) in zip(groups, rects)]
+    names = {}
+    for group, label in zip(groups, labels):
+        names.setdefault(label, set()).add(group["label"])
+    taken = set(labels)
+    for i, (group, label) in enumerate(zip(groups, labels)):
+        name = group["label"]
+        if not label or label == name or len(names[label]) == 1:
+            continue
+        cut = distinct_library_label(name, rects[i][2] - 6, names[label] - {name}, taken)
+        if cut:
+            labels[i] = cut
+            taken.add(cut)
+    return labels
+
+
 def tile_label(group, w, h):
     label_length = int((w - 10) / 7)
     label = group["label"][:label_length] if label_length > 0 else ""
@@ -1151,7 +1291,7 @@ def labelled_tier(groups):
     shown = list(groups)
     while len(shown) > 1:
         rects = squarify([g["done"] + g["todo"] for g in shown], 0, HEADER, PANEL_WIDTH, MAP_HEIGHT)
-        if all(tile_label(g, w, h) for g, (x, y, w, h) in zip(shown, rects)):
+        if all(library_label(g, w, h) for g, (x, y, w, h) in zip(shown, rects)):
             break
         shown.pop()
     return shown
@@ -1173,7 +1313,7 @@ def heading(title, data, x, y):
     return text(x + 4, y + 21, f'{title}: {data["percent"]}% ({data["done"]}/{data["total"]})', 16)
 
 
-def tile(group, data, x, y, w, h):
+def tile(group, data, x, y, w, h, label):
     total = group["done"] + group["todo"]
     shared = [g["name"] for g in data["groups"] if g.get("shared_sources") == group["name"]]
     suffix = "; shared by " + ", ".join(shared) if shared else ""
@@ -1181,18 +1321,22 @@ def tile(group, data, x, y, w, h):
     for i, cell in enumerate(cells(total, x + 1, y + 1, w - 2, h - 2)):
         parts.append(rect(*cell, DONE_COLOR if i < group["done"] else TODO_COLOR))
     parts.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" fill="none" stroke="{BORDER}" stroke-width="2"/>')
-    label = tile_label(group, w, h)
     if label:
         parts.append(text(x + 5, y + 16, label, 12))
     parts.append("</g>")
     return parts
 
 
-def treemap(title, data, left, top=0):
+def treemap(title, data, left, top=0, *, libraries=False):
     groups = map_groups(data)
     parts = [heading(title, data, left, top)]
-    for group, (x, y, w, h) in zip(groups, squarify([g["done"] + g["todo"] for g in groups], left, top + HEADER, PANEL_WIDTH, MAP_HEIGHT)):
-        parts += tile(group, data, x, y, w, h)
+    rects = squarify([g["done"] + g["todo"] for g in groups], left, top + HEADER, PANEL_WIDTH, MAP_HEIGHT)
+    if libraries:
+        labels = library_labels(groups, rects)
+    else:
+        labels = [tile_label(g, w, h) for g, (_, _, w, h) in zip(groups, rects)]
+    for group, box, label in zip(groups, rects, labels):
+        parts += tile(group, data, *box, label)
     return parts
 
 
@@ -1200,8 +1344,9 @@ def tile_grid(title, data, top):
     groups = sorted(map_groups(data), key=lambda g: (g["label"].lower(), g["name"]))
     width = (2 * PANEL_WIDTH + GAP) / GRID_COLUMNS
     parts = [heading(title, data, 0, top)]
-    for index, group in enumerate(groups):
-        parts += tile(group, data, index % GRID_COLUMNS * width, top + HEADER + index // GRID_COLUMNS * GRID_ROW, width, GRID_ROW)
+    rects = [(i % GRID_COLUMNS * width, top + HEADER + i // GRID_COLUMNS * GRID_ROW, width, GRID_ROW) for i in range(len(groups))]
+    for group, box, label in zip(groups, rects, library_labels(groups, rects)):
+        parts += tile(group, data, *box, label)
     return parts, HEADER + -(-len(groups) // GRID_COLUMNS) * GRID_ROW
 
 
@@ -1299,7 +1444,7 @@ def render(libraries, shaders, shader_source=None):
     body = [heading("System libraries*", libraries, 0, 0)]
     top = HEADER
     for index, (title, data) in enumerate(zip(LIBRARY_TIERS[:2], tiers[:2])):
-        body += treemap(title, data, index * (PANEL_WIDTH + GAP), top)
+        body += treemap(title, data, index * (PANEL_WIDTH + GAP), top, libraries=True)
     top += row if tiers[:2] else 0
     if len(tiers) > 2:
         grid, height = tile_grid(LIBRARY_TIERS[2], tiers[2], top + 10)
@@ -1311,10 +1456,12 @@ def render(libraries, shaders, shader_source=None):
             body += treemap("gfx1013 reference forms decoded", shader_forms_panel(gfx1013), 0, top)
             body += treemap("RDNA2 reference forms decoded", shader_forms_panel(shader_source), PANEL_WIDTH + GAP, top)
             top += row
+            left_top = top
         else:
             body += treemap("Shader forms decoded", shader_forms_panel(shader_source), 0, top)
+            left_top = top + row
         needed = {**shader_source, **gfx1013} if gfx1013 else shader_source
-        panel, height = still_needed_svg(needed, top, top + row)
+        panel, height = still_needed_svg(needed, top, left_top)
         body += panel
     else:
         body += treemap("GPU shader instructions", shaders, 0, top)
@@ -1496,6 +1643,23 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
     ]) + "\n"
 
 
+def comparison_owners(groups):
+    direct = {name: group["shared_sources"] for name, group in groups.items() if "shared_sources" in group}
+    terminal = {}
+    for name in direct:
+        path = set()
+        owner = name
+        while owner in direct and owner not in terminal:
+            if owner in path:
+                raise ValueError(f"shared-source cycle at {owner!r}")
+            path.add(owner)
+            owner = direct[owner]
+        owner = terminal.get(owner, owner)
+        for wrapper in path:
+            terminal[wrapper] = owner
+    return {name: owner for name, owner in terminal.items() if owner in groups}
+
+
 def names(data, state, owners=None):
     owners = owners or {}
     return {(owners.get(g["name"], g["name"]), n) for g in data["groups"] for n in g.get(f"{state}_names", [])}
@@ -1526,9 +1690,10 @@ def small_delta(delta):
 
 
 def compare(title, column, unit, base, head):
-    owners = {g["name"]: g["shared_sources"] for g in head["groups"] if "shared_sources" in g}
+    direct_owners = {group["name"]: group["shared_sources"] for group in head["groups"] if "shared_sources" in group}
+    owners = comparison_owners({group["name"]: group for group in head["groups"]})
     previous = {g["name"]: g.get("shared_sources") for g in base["groups"]}
-    shared = {(name, owner) for name, owner in owners.items() if previous.get(name) != owner}
+    shared = {(name, owner) for name, owner in direct_owners.items() if previous.get(name) != owner}
     base_done, head_done = names(base, "done", owners), names(head, "done", owners)
     base_all, head_all = base_done | names(base, "todo", owners), head_done | names(head, "todo", owners)
     implemented, declared = head_done - base_done, head_all - base_all - head_done
@@ -1612,6 +1777,54 @@ def gfx1013_comparison_values(snapshot):
     )
 
 
+def gfx1013_form_entries(snapshot):
+    source = snapshot.get("shader_source")
+    profiles = source.get("profiles") if isinstance(source, dict) else None
+    profile = profiles.get("gfx1013") if isinstance(profiles, dict) else None
+    forms = profile.get("forms") if isinstance(profile, dict) else None
+    if not isinstance(forms, list):
+        return None
+    result = {}
+    for item in forms:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("encoding", "form")):
+            return None
+        if type(item.get("total")) is not int or item["total"] < 0:
+            return None
+        key = item["encoding"], item["form"]
+        if key in result:
+            return None
+        states = {}
+        for state in ("missing", "untranslated"):
+            names = item.get(state)
+            if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                return None
+            states[state] = set(names)
+        result[key] = {"total": item["total"], **states}
+    return result
+
+
+def gfx1013_form_changes(base, head):
+    before, after = gfx1013_form_entries(base), gfx1013_form_entries(head)
+    if before is None or after is None:
+        return []
+    rows = []
+    for encoding, form in sorted(before.keys() - after.keys()):
+        rows.append(("Form removed", encoding, form, str(before[encoding, form]["total"])))
+    for encoding, form in sorted(after.keys() - before.keys()):
+        rows.append(("Form added", encoding, form, str(after[encoding, form]["total"])))
+    for key in sorted(before.keys() & after.keys()):
+        encoding, form = key
+        old, new = before[key], after[key]
+        if old["total"] != new["total"]:
+            rows.append(("Form total changed", encoding, form, f'{old["total"]} → {new["total"]}'))
+        for state, label in (("missing", "not decoded"), ("untranslated", "without translator")):
+            for name in sorted(new[state] - old[state]):
+                rows.append((f"Newly listed as {label}", encoding, form, name))
+            for name in sorted(old[state] - new[state]):
+                rows.append((f"No longer listed as {label}", encoding, form, name))
+    return sorted(rows, key=lambda row: tuple(part.casefold() for part in row[1:]) + (row[0].casefold(),))
+
+
 def report(base, head):
     lines = compare("System libraries", "Library", "functions", base["libraries"], head["libraries"])
     lines += library_report(base["libraries"], head["libraries"])
@@ -1621,6 +1834,12 @@ def report(base, head):
         measures = ("Instruction forms decoded", "Instruction forms with a translator case", "DPP forms decoded")
         lines += ["#### gfx1013 reference shader forms", "", "| Measure | Before | After |", "| - | - | - |"]
         lines += [f"| {measure} | {previous} | {current} |" for measure, previous, current in zip(measures, before, after)]
+        lines.append("")
+    form_changes = gfx1013_form_changes(base, head)
+    if form_changes:
+        lines += ["#### gfx1013 form inventory and status changes", "",
+                  "| Change | Encoding | Form | Entry |", "| - | - | - | - |"]
+        lines += [f"| {change} | {encoding} | {form} | `{entry}` |" for change, encoding, form, entry in form_changes]
         lines.append("")
     return "\n".join(lines)
 
@@ -1729,6 +1948,8 @@ def validate_snapshot(snapshot):
                 raise ValueError(f"gfx1013.{field} must contain non-negative integer counts")
             if any(counts[key] > counts["total"] for key in keys[1:]):
                 raise ValueError(f"gfx1013.{field} count exceeds its total")
+            if field == "instructions" and counts["translated"] > counts["decoded"]:
+                raise ValueError("gfx1013.instructions.translated must not exceed decoded")
     for section in ("libraries", "shaders"):
         data = snapshot.get(section)
         if not isinstance(data, dict):
@@ -1896,6 +2117,39 @@ def main(argv=None):
                 validate_open_pr_progress(open_pr_progress)
             except (OSError, ValueError, RecursionError) as error:
                 parser.error(f"{args.open_pr_estimate}: {error}")
+        if args.output:
+            try:
+                output_info = args.output.lstat()
+            except FileNotFoundError:
+                output_info = None
+            except OSError as error:
+                parser.error(f"{args.output}: {error.strerror or error}")
+            if output_info is None:
+                try:
+                    ancestor = args.output.parent
+                    while True:
+                        try:
+                            ancestor_info = ancestor.lstat()
+                            break
+                        except FileNotFoundError:
+                            if ancestor == ancestor.parent:
+                                ancestor_info = None
+                                break
+                            ancestor = ancestor.parent
+                    if ancestor_info is not None:
+                        ancestor_info = ancestor.stat()
+                except OSError as error:
+                    parser.error(f"{args.output}: {error.strerror or error}")
+                if ancestor_info is not None and not stat.S_ISDIR(ancestor_info.st_mode):
+                    parser.error(f"{args.output}: {ancestor} is not a directory")
+            else:
+                if stat.S_ISLNK(output_info.st_mode):
+                    try:
+                        output_info = args.output.stat()
+                    except OSError as error:
+                        parser.error(f"{args.output}: {error.strerror or error}")
+                if not stat.S_ISDIR(output_info.st_mode):
+                    parser.error(f"{args.output}: report output must be a directory")
         try:
             libraries, shaders = collect_libraries(), collect_shaders()
         except FileNotFoundError as error:

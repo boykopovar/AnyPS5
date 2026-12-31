@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <optional>
@@ -19,6 +20,7 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "AudioOut2PadMix.hpp"
+#include "AudioOut2Spatial.hpp"
 #include "prx/libSceAudioOut/include/HostGain.hpp"
 
 // Shared by the AudioOut2 context and port files.
@@ -41,8 +43,9 @@ bool AudioOut2TryInitialize_nid_no_patch();
     } while (0)
 
 static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80260502);
-static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80260503);
-// Not recovered from a title or SDK header: follows the 0x802605xx pattern of the codes above. Returned
+static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80268001);
+static constexpr int SCE_AUDIO_OUT2_ERROR_PORT_ALREADY_DESTROYED = static_cast<int>(0x80268009);
+// Not recovered from a title or SDK header: follows the 0x802605xx pattern of the invalid-argument code. Returned
 // by a non-blocking push when the modelled hardware queue is full.
 static constexpr int SCE_AUDIO_OUT2_ERROR_QUEUE_FULL = static_cast<int>(0x80260507);
 
@@ -61,6 +64,7 @@ struct AudioOut2CapturedPort {
     const void* data = nullptr;
     std::vector<std::byte> pcm;
     std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> volume{};
+    AudioOut2StereoGain objectGain;
 };
 
 using AudioOut2Grain = std::vector<AudioOut2CapturedPort>;
@@ -89,6 +93,8 @@ struct AudioOut2Port {
     std::vector<std::byte> repeatedPcm;
     bool repeatedReused = false;
     float volume[AUDIO_OUT2_PORT_CHANNELS_MAX] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    AudioOut2ObjectPlacement placement;
+    AudioOut2StereoGain objectGain;
     std::uint64_t dataSets = 0;
     std::uint64_t attributeTraces = 0;
 };
@@ -96,7 +102,7 @@ struct AudioOut2Port {
 struct AudioOut2Context {
     std::mutex lock;
     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
-    std::uint32_t queueDepth = 1;
+    std::uint32_t queueCapacity = 2;
     // Fallback hardware queue model for a context without an SDL device: pushes that have not
     // finished playing, and the time the last of them finishes; playback is real time, so the queue
     // drains as the wall clock advances. With a device the unplayed grains are the hardware queue.
@@ -105,6 +111,7 @@ struct AudioOut2Context {
     SDL_AudioDeviceID device = 0;
     std::mutex deviceLock;
     std::string defaultOutput;
+    bool followsDefaultOutput = false;
     std::chrono::steady_clock::time_point nextDefaultOutputCheck;
     std::chrono::steady_clock::time_point nextDeviceRetry;
     HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};
@@ -112,6 +119,7 @@ struct AudioOut2Context {
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
+    std::optional<std::chrono::steady_clock::time_point> fallbackOutputEnd;
     bool priming = true;
     std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;
@@ -141,11 +149,12 @@ struct AudioOut2Context {
     float summaryPeak = 0.0f;
     std::chrono::steady_clock::time_point summaryStart;
     bool deviceBacked = false;
+    bool destroyed = false;
     std::atomic<std::uint32_t> publishedQueueLevel{0};
     std::optional<std::chrono::steady_clock::time_point> clockForTest;
 };
 
-AudioOut2Context* AudioOut2FindContext(AudioOut2ContextHandle ctx);
+std::shared_ptr<AudioOut2Context> AudioOut2FindContext(AudioOut2ContextHandle ctx);
 void AudioOut2DestroyAllContexts();
 
 // Mixes every port of the context that carries PCM data into out (stereo float, frames frames), summing

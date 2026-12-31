@@ -516,6 +516,73 @@ void ExpectCreated(std::initializer_list<VkDeviceSize> sizes, const std::string&
     CreatedSizes().clear();
 }
 
+void TransferOnlySizes(const Context& context) {
+    constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto hostClass = BufferPool::Capacity(100);
+    Require(BufferPool::Capacity(80) == hostClass && hostClass != 100 && hostClass != 80, "80 and 100 bytes are not one transfer-only size class");
+    auto probe = context;
+    probe.bufferPool = std::make_shared<BufferPool>(probe);
+    CreatedSizes().clear();
+    {
+        AgcDriver::Graphics::Buffer fresh(probe, 100, usage);
+        ExpectCreated({100}, "a fresh transfer-only buffer");
+        Require(fresh.Size() == 100 && fresh.Bytes().size() == 100, "a fresh transfer-only buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::Buffer reused(probe, 80, usage);
+        ExpectCreated({}, "a transfer-only buffer reusing the pooled VkBuffer of its class");
+        Require(reused.Size() == 80 && reused.Bytes().size() == 80, "a pooled transfer-only buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::Buffer again(probe, 100, usage);
+        ExpectCreated({}, "a transfer-only buffer reusing a larger pooled VkBuffer");
+        Require(again.Size() == 100 && again.Bytes().size() == 100, "a reused transfer-only buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::DeviceBuffer fresh(probe, 3000, usage);
+        ExpectCreated({3000}, "a fresh transfer-only device buffer");
+    }
+    {
+        AgcDriver::Graphics::DeviceBuffer reused(probe, 2500, usage);
+        ExpectCreated({}, "a transfer-only device buffer reusing the pooled VkBuffer of its class");
+        Require(reused.Size() == 2500, "a pooled transfer-only device buffer does not expose its requested bytes");
+    }
+    auto hostGrowth = context;
+    hostGrowth.bufferPool = std::make_shared<BufferPool>(hostGrowth);
+    CreatedSizes().clear();
+    {
+        AgcDriver::Graphics::Buffer small(hostGrowth, 80, usage);
+        ExpectCreated({80}, "a fresh smaller transfer-only buffer");
+    }
+    {
+        AgcDriver::Graphics::Buffer grown(hostGrowth, 100, usage);
+        ExpectCreated({100}, "a growing transfer-only buffer replacing its undersized VkBuffer");
+        Require(grown.Size() == 100 && grown.Bytes().size() == 100, "a grown transfer-only buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::Buffer shrunk(hostGrowth, 80, usage);
+        ExpectCreated({}, "a shrinking transfer-only buffer reusing its larger pooled VkBuffer");
+        Require(shrunk.Size() == 80 && shrunk.Bytes().size() == 80, "a shrunk transfer-only buffer does not expose its requested bytes");
+    }
+    auto deviceGrowth = context;
+    deviceGrowth.bufferPool = std::make_shared<BufferPool>(deviceGrowth);
+    CreatedSizes().clear();
+    {
+        AgcDriver::Graphics::DeviceBuffer small(deviceGrowth, 2500, usage);
+        ExpectCreated({2500}, "a fresh smaller transfer-only device buffer");
+    }
+    {
+        AgcDriver::Graphics::DeviceBuffer grown(deviceGrowth, 3000, usage);
+        ExpectCreated({3000}, "a growing transfer-only device buffer replacing its undersized VkBuffer");
+        Require(grown.Size() == 3000, "a grown transfer-only device buffer does not expose its requested bytes");
+    }
+    {
+        AgcDriver::Graphics::DeviceBuffer shrunk(deviceGrowth, 2500, usage);
+        ExpectCreated({}, "a shrinking transfer-only device buffer reusing its larger pooled VkBuffer");
+        Require(shrunk.Size() == 2500, "a shrunk transfer-only device buffer does not expose its requested bytes");
+    }
+}
+
 void ExactSizes(const Context& context) {
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const auto hostClass = BufferPool::Capacity(100);
@@ -580,6 +647,7 @@ int main(int argc, char** argv) {
         SlabMetadataFailures(context);
         RobustReadPastEnd(device->GetContext());
         DeviceBindingFailures(device->GetContext());
+        TransferOnlySizes(device->GetContext());
         ExactSizes(device->GetContext());
         AgcDriver::Tests::RunCommandBatchFailureTests(device->GetContext(), true);
         device.reset();

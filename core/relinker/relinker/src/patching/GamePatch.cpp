@@ -591,6 +591,12 @@ PatchedTarget PatchTarget(std::vector<std::uint8_t>& bytes, const std::string& t
     return patched;
 }
 
+std::vector<Domain::CodeRange> PatchedCode(const std::vector<PatchedRange>& patched) {
+    std::vector<Domain::CodeRange> ranges;
+    for (const auto& range : patched) ranges.push_back({range.VirtualAddress, range.VirtualAddress + range.Length});
+    return ranges;
+}
+
 void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& patched, const WriterSites& writers) {
     if (patched.empty()) return;
     std::vector<WriterRange> sites;
@@ -607,7 +613,7 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
             for (unsigned byte = 0; byte < 8; ++byte) relocation |= static_cast<std::uint64_t>(table[position + byte]) << (8 * byte);
             std::uint32_t type = 0;
             for (unsigned byte = 0; byte < 4; ++byte) type |= static_cast<std::uint32_t>(table[position + 8 + byte]) << (8 * byte);
-            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : 8;
+            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : type == Elfpatcher::R_X86_64_PC32 || type == Elfpatcher::R_X86_64_32 ? 4 : 8;
             if (Overlaps(range.VirtualAddress, range.Length, relocation, extent))
                 throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + name + " relocation target at va=" + HexValue(relocation), range.Offset);
         }

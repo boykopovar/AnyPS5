@@ -78,21 +78,6 @@ inline bool ComputeRelativeMicroseconds(
     return true;
 }
 
-inline bool RelativeMicroseconds(int clockId, const KernelTimespec* guestDeadline, KernelUseconds* usec) {
-    constexpr auto maximum = std::numeric_limits<KernelUseconds>::max();
-    std::uint64_t waitMicros = 0;
-    if (!ComputeRelativeMicroseconds(
-            clockId,
-            guestDeadline,
-            static_cast<std::int64_t>(maximum / 1000000) + 1,
-            static_cast<std::uint64_t>(maximum),
-            &waitMicros)) {
-        return false;
-    }
-    *usec = static_cast<KernelUseconds>(waitMicros);
-    return true;
-}
-
 inline bool AbsoluteDeadlineNanos(int clockId, const KernelTimespec* abstime, std::uint64_t* deadline) {
     constexpr std::int64_t horizonSeconds = 365LL * 24 * 3600;
     constexpr std::uint64_t maxWaitMicros = static_cast<std::uint64_t>(horizonSeconds) * 1000000ULL;

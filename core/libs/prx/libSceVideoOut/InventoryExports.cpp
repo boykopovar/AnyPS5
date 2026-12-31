@@ -18,7 +18,6 @@ constexpr int VideoOutErrorDeviceFailure = static_cast<int>(0x802900FFu);
 constexpr int VideoOutErrorNoDevice = static_cast<int>(0x80290018u);
 constexpr int VideoOutErrorNoMemory = static_cast<int>(0x8029100Cu);
 constexpr int VideoOutErrorPortUnsupported = static_cast<int>(0x8029001Bu);
-constexpr std::uintptr_t VideoOutEventDisplayPosition = 12;
 
 bool OpenPort(int handle) {
     return VideoOutDriver::Get().HasConfig(handle) && VideoOutDriver::Get().IsOpen(handle);
@@ -106,13 +105,14 @@ int APS5_VABI sceVideoOutConfigureOutputMode_(int handle, std::uint32_t reserved
     if (mode == nullptr || reserved != 0 || size != 0x10) return VIDEO_OUT_ERROR_INVALID_VALUE;
     if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (VideoOutDriver::Get().GetConfig(handle)->busType != VIDEO_OUT_BUS_TYPE_MAIN) NotImplemented_nid_no_patch(__func__);
+    std::array<std::uint8_t, 0x20> bytes{};
+    if (!GuestBytes(mode).CopyIn(bytes.data(), bytes.size())) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     std::uint32_t recordSize;
     std::uint64_t field8;
     std::uint64_t field10;
-    const auto* bytes = static_cast<const std::uint8_t*>(mode);
-    std::memcpy(&recordSize, bytes, sizeof(recordSize));
-    std::memcpy(&field8, bytes + 8, sizeof(field8));
-    std::memcpy(&field10, bytes + 0x10, sizeof(field10));
+    std::memcpy(&recordSize, bytes.data(), sizeof(recordSize));
+    std::memcpy(&field8, bytes.data() + 8, sizeof(field8));
+    std::memcpy(&field10, bytes.data() + 0x10, sizeof(field10));
     if (field10 == 0xffffffff21ffffffull && (field8 == 13 || field8 == 16 || field8 == 18)) NotImplemented_nid_no_patch(__func__);
     if (recordSize != 0x20) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
     bool anyMode = forwarded == 0;
@@ -164,7 +164,7 @@ int APS5_VABI sceVideoOutDebugTriggerRefresh() {
 int APS5_VABI sceVideoOutDeleteDisplayPositionEvent(KernelEqueue eq, int handle) {
     if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (VideoOutDriver::Get().GetConfig(handle)->busType != VIDEO_OUT_BUS_TYPE_MAIN) NotImplemented_nid_no_patch(__func__);
-    const int result = EqueueDeleteEvent_nid_postfix(eq, VideoOutEventDisplayPosition, EVFILT_VIDEO_OUT);
+    const int result = EqueueDeleteEvent_nid_postfix(eq, VideoOutEventIdent(VIDEO_OUT_EVENT_DISPLAY_POSITION, handle), EVFILT_VIDEO_OUT);
     if (result == 0) return 0;
     if (result == SCE_KERNEL_ERROR_ENOENT) return VIDEO_OUT_ERROR_INVALID_EVENT;
     if (result == SCE_KERNEL_ERROR_ENOMEM) return VideoOutErrorNoMemory;
@@ -680,10 +680,9 @@ int APS5_VABI libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch() {
 }
 APS5_EXPORT("Ek7XQBAkFYA", libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch);
 
-int APS5_VABI libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch() {
+int APS5_VABI sceVideoOutDebugReadCrc2() {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("F3cj7Bea07w", libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch);
 
 int APS5_VABI libSceVideoOutUnknown_IQMqDChUkMM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);

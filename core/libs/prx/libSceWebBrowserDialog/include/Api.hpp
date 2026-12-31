@@ -15,6 +15,15 @@ struct WebBrowserDialogResetCookieParam {
     std::uint8_t reserved[256];
 };
 
+struct WebBrowserDialogParam {
+    CommonDialogBaseParam base;
+    std::uint64_t size;
+    std::int32_t mode;
+    std::int32_t userId;
+    const char* url;
+    std::uint8_t unread[256];
+};
+
 struct WebBrowserDialogNavigateParam {
     CommonDialogBaseParam base;
     std::uint64_t size;

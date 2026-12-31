@@ -59,6 +59,13 @@ constexpr std::uint32_t TileZ64KBX = 0x18;
 
 constexpr std::array<std::uint32_t, 15> ClearKernel{0xd7460004u, 0x0401060cu, 0xf4280204u, 0xfa000000u, 0xd7460005u, 0x0405060du, 0x7e0c020eu, 0xbf8cc07fu, 0x7e000208u, 0x7e020209u, 0x7e04020au, 0x7e06020bu, 0xf0200f28u, 0x00000004u, 0xbf810000u};
 
+std::array<std::uint32_t, 15> ClearKernelWithColorIn(std::uint32_t colorRegister) {
+    auto kernel = ClearKernel;
+    kernel[2] = 0xf4280004u | (colorRegister << 6u);
+    for (std::uint32_t channel = 0; channel < 4u; ++channel) kernel[8u + channel] = 0x7e000200u | (channel << 17u) | (colorRegister + channel);
+    return kernel;
+}
+
 class GuestBlock {
 public:
     GuestBlock() {
@@ -231,6 +238,22 @@ void MatcherCases() {
     Require(!Graphics::MatchStorageImageClear(std::span(code).first(ClearKernel.size() - 1), userData, compute, groups), "a truncated kernel was recognized");
     Require(Graphics::MatchStorageImageClear(std::span(code).first(ClearKernel.size()), userData, compute, groups).has_value(), "the kernel alone, without trailing words, was not recognized");
 
+    Require(ClearKernelWithColorIn(8u) == ClearKernel, "the kernel builder does not reproduce the clear kernel");
+    for (std::uint32_t colorRegister = 0; colorRegister < 128u; ++colorRegister) {
+        const auto moved = ClearKernelWithColorIn(colorRegister);
+        const bool usable = colorRegister % 4u == 0u && (colorRegister == 8u || (colorRegister >= 16u && colorRegister <= 100u));
+        const auto label = "the kernel with its colour in s" + std::to_string(colorRegister);
+        const auto match = Graphics::MatchStorageImageClear(moved, userData, compute, groups);
+        Require(match.has_value() == usable, label + (usable ? " was not recognized" : " was recognized"));
+        if (!usable) continue;
+        Require(match->width == clear->width && match->height == clear->height && match->image == clear->image && match->color == clear->color, label + " does not give the same clear");
+        for (std::size_t word = 8; word < 12u; ++word) {
+            auto other = moved;
+            other[word] ^= 4u;
+            Require(!Graphics::MatchStorageImageClear(other, userData, compute, groups), label + " was recognized although word " + std::to_string(word) + " reads another register");
+        }
+    }
+
     auto shortUserData = userData;
     shortUserData.pop_back();
     Require(!Graphics::MatchStorageImageClear(code, shortUserData, compute, groups), "eleven user registers were accepted (s12 would be a user register, not the group id)");
@@ -298,13 +321,13 @@ void RequireDepthTexels(AgcDriver::VulkanDevice& device, const GuestBlock& plane
     for (std::size_t texel = 0; texel < texels.size(); ++texel) Require(texels[texel] == expected, label + "depth image texel " + std::to_string(texel) + " holds " + std::to_string(texels[texel]) + ", expected " + std::to_string(expected));
 }
 
-Graphics::DepthClearStatistics ClearSequence(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode) {
+Graphics::DepthClearStatistics ClearSequence(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode, const std::array<std::uint32_t, 15>& kernel = ClearKernel) {
     UseTestDevice(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "mode " + std::to_string(mode) + ": ";
     auto& code = NewBlock();
-    std::memcpy(code.Data(), ClearKernel.data(), sizeof(ClearKernel));
+    std::memcpy(code.Data(), kernel.data(), sizeof(kernel));
     auto& plane = NewBlock();
     auto& color = NewBlock();
     const Surface surface{plane.Address(), 0, 0, false, VK_FORMAT_D32_SFLOAT};
@@ -378,13 +401,13 @@ void IntegerViewCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, in
     else Require(difference.clears == 1u, label + "the clear was not taken (" + std::to_string(difference.clears) + " clears, " + std::to_string(Declined(difference)) + " declined)");
 }
 
-void DriverMatchCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode) {
+void DriverMatchCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode, const std::array<std::uint32_t, 15>& kernel = ClearKernel) {
     UseTestDevice(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "driver submit, mode " + std::to_string(mode) + ": ";
     auto& code = NewBlock();
-    std::memcpy(code.Data(), ClearKernel.data(), sizeof(ClearKernel));
+    std::memcpy(code.Data(), kernel.data(), sizeof(kernel));
     auto& plane = NewBlock();
     auto& color = NewBlock();
     const Surface surface{plane.Address(), 0, 0, false, VK_FORMAT_D32_SFLOAT};
@@ -549,6 +572,15 @@ int main() {
             Require(on.bytesSkipped == on.clears * 2u * Width * Height * sizeof(float), "the copies left out add up to " + std::to_string(on.bytesSkipped) + " bytes");
             Require(on.declined[2] >= 1u, "the clear to 2.0 was not declined for its value (" + std::to_string(on.declined[2]) + ")");
             Require(on.declined[5] >= 1u, "the clear of half the plane was not declined for its coverage (" + std::to_string(on.declined[5]) + ")");
+        });
+
+        run("colour in s16", [&] {
+            const auto kernel = ClearKernelWithColorIn(16u);
+            const auto off = ClearSequence(*device, shaders, 0, kernel);
+            Require(off.matched == 0u && off.clears == 0u, "the lever counted with the switch off");
+            const auto on = ClearSequence(*device, shaders, 1, kernel);
+            Require(on.clears == 4u, "the lever took " + std::to_string(on.clears) + " clears, expected 4 (1.0, 0.25, 0.5, 0.125)");
+            DriverMatchCase(*device, shaders, 1, kernel);
         });
 
         Graphics::SetDepthPlaneClearForTest(true);

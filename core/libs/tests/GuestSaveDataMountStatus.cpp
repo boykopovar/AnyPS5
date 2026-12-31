@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -54,6 +55,18 @@ bool MountedCountThrows(std::int32_t reserved, std::uint32_t* count) {
 bool PrepareThrows(const SaveDataMountPoint* point, const SaveDataPrepareParam& prepare, int* result) {
     try {
         *result = sceSaveDataPrepare(point, &prepare);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+bool CommitThrows(std::int32_t resource, std::uint32_t mode, int* result) {
+    SaveDataCommitParam commit{};
+    commit.resource = resource;
+    commit.commit_mode = mode;
+    try {
+        *result = sceSaveDataCommit(&commit);
     } catch (const std::runtime_error&) {
         return true;
     }
@@ -479,6 +492,61 @@ void CheckExplicitBackup() {
     Check(Snapshot(live) == original, "restoring the explicit backup restores the original files and metadata");
 }
 
+void CheckPlayerSlots() {
+    constexpr int first = 0x10000000;
+    constexpr int second = first + 1;
+    SceSaveDataDirName name{"shared-slot"};
+    const auto search = [&](int user, const char* expected) {
+        SaveDataDirNameSearchCond cond{};
+        cond.user_id = user;
+        cond.dir_name = &name;
+        SceSaveDataDirName found{};
+        SaveDataParam param{};
+        SaveDataDirNameSearchResult result{};
+        result.dir_names = &found;
+        result.dir_names_num = 1;
+        result.params = &param;
+        Check(sceSaveDataDirNameSearch(&cond, &result) == 0, "search a player's slots");
+        if (!expected) Check(result.hit_num == 0, "the other player's slot is absent");
+        else Check(result.hit_num == 1 && result.set_num == 1 && std::strcmp(found.data, name.data) == 0 &&
+                   std::strcmp(param.title, expected) == 0, "each player sees their own slot and metadata");
+    };
+    for (int user : {first, second}) {
+        search(user, nullptr);
+        SaveDataMount3 mount{};
+        mount.user_id = user;
+        mount.dir_name = &name;
+        mount.mount_mode = MountReadWrite | MountCreate2;
+        mount.blocks = 96;
+        SaveDataMountResult result{};
+        if (sceSaveDataMount3(&mount, &result) != 0) {
+            Check(false, "create a player slot");
+            return;
+        }
+        Check(result.mount_status == 1, "same slot name starts a new save for each player");
+        const char* title = user == first ? "one" : "two";
+        Check(sceSaveDataSetParam(&result.mount_point, 1, title, 4) == 0, "write player metadata");
+        Check(sceSaveDataUmountWithBackup(&result.mount_point) == 0, "back up the player's slot");
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.error_code == 0 && event.user_id == user &&
+              std::strcmp(event.dir_name.data, name.data) == 0, "the backup event keeps the original slot name");
+    }
+    search(first, "one");
+    search(second, "two");
+    SaveDataDelete del{};
+    del.user_id = second;
+    del.dir_name = &name;
+    Check(sceSaveDataDelete(&del) == 0, "delete the second player's slot");
+    search(second, nullptr);
+    SaveDataRestoreBackupData restore{};
+    restore.user_id = first;
+    restore.dir_name = &name;
+    Check(sceSaveDataRestoreBackupData(&restore) == 0, "the first player's backup survives");
+    search(first, "one");
+    del.user_id = first;
+    Check(sceSaveDataDelete(&del) == 0, "remove the first player's slot");
+}
+
 void CheckBackups() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     std::filesystem::create_directories(paramJson.parent_path());
@@ -610,8 +678,12 @@ struct FailedStep {
 };
 
 bool LeavesCopies(const std::string& name) {
-    for (const char* root : {"_sd_backup_tmp", "_sd_backup_old", "_sd_restore_tmp", "_sd_restore_old"}) {
+    for (const char* root : {"_sd_backup_tmp", "_sd_backup_old"}) {
         if (std::filesystem::exists(std::filesystem::path(root) / name)) return true;
+    }
+    if (!std::filesystem::exists("_sd_transaction")) return false;
+    for (const auto& entry : std::filesystem::directory_iterator("_sd_transaction")) {
+        if (entry.is_directory()) return true;
     }
     return false;
 }
@@ -668,7 +740,7 @@ void CheckStagedRestore() {
     const auto before = Snapshot(live);
     SaveDataRestoreBackupData restore{};
     restore.dir_name = &name;
-    const FailedStep failures[] = {{"restore.copy", 1}, {"restore.copy", 3}, {"restore.copy", 6}, {"restore.aside", 1}, {"restore.aside", 2}, {"restore.place", 1}, {"restore.place", 3}};
+    const FailedStep failures[] = {{"transaction.copy", 1}, {"transaction.copy", 3}, {"transaction.copy", 6}, {"transaction.aside", 1}, {"transaction.aside", 2}, {"transaction.place", 1}, {"transaction.place", 3}};
     for (const FailedStep& failure : failures) {
         const std::string what = std::string("a restore whose ") + failure.step + " step " + std::to_string(failure.call) + " fails";
         FailStep(failure.step, failure.call);
@@ -839,7 +911,7 @@ void CheckLinkedPaths() {
     }
     const auto inside = Snapshot(live);
 
-    for (const char* root : {"_sd_backup_old", "_sd_restore_old"}) {
+    for (const char* root : {"_sd_backup_old", "_sd_transaction"}) {
         std::error_code error;
         std::filesystem::remove_all(root, error);
         const std::string what = std::string("a ") + root + " root that links outside";
@@ -995,6 +1067,121 @@ void CheckUmount2BackupModes() {
     Check(sceSaveDataDelete(&forceDel) == 0, "umount2(1) save deletes cleanly");
 }
 
+void SetDirectoryTime(const std::filesystem::path& path, std::int64_t seconds) {
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        Check(false, "open the save directory to set its time");
+        return;
+    }
+    const auto ticks = seconds * 10000000LL + 116444736000000000LL;
+    const FILETIME time{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    Check(SetFileTime(handle, nullptr, nullptr, &time) != 0, "set the save directory time");
+    CloseHandle(handle);
+#else
+    const std::chrono::sys_seconds time{std::chrono::seconds{seconds}};
+    std::filesystem::last_write_time(path, std::chrono::file_clock::from_sys(time));
+#endif
+}
+
+void CheckTransactionSaveTime() {
+    SceSaveDataDirName name{"time-old"};
+    const auto live = std::filesystem::path("_sd") / name.data;
+    std::filesystem::create_directories(live);
+    WriteText(live / "data", "original");
+    std::filesystem::create_directories("_sd/time-new");
+    constexpr std::int64_t original = 1700000000;
+    SetDirectoryTime(live, original);
+    SetDirectoryTime("_sd/time-new", original + 3600);
+    const auto newestTime = [](const char* expected, const char* step) {
+        SceSaveDataDirName pattern{"time-%"};
+        SaveDataDirNameSearchCond cond{};
+        cond.user_id = 7;
+        cond.dir_name = &pattern;
+        cond.key = 3;
+        cond.order = 1;
+        SceSaveDataDirName found{};
+        SaveDataParam param{};
+        SaveDataDirNameSearchResult result{};
+        result.dir_names = &found;
+        result.dir_names_num = 1;
+        result.params = &param;
+        Check(sceSaveDataDirNameSearch2(&cond, &result) == 0 && result.hit_num == 2 && result.set_num == 1 &&
+              std::strcmp(found.data, expected) == 0, step);
+        return param.mtime;
+    };
+    Check(newestTime("time-new", "find the newer save before prepare") == original + 3600, "initial time");
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountReadWrite, &mounted), "mount the older save");
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    Check(prepare.resource > 0 && sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare the older save");
+    std::int64_t prepared = 0;
+    Check(sceSaveDataGetParam(&mounted.mount_point, 5, &prepared, sizeof(prepared), nullptr) == 0 &&
+          prepared == original, "prepare must preserve the directory time of a save without parameters");
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    Check(sceSaveDataCommit(&commit) == 0, "commit without changing the save");
+    Check(newestTime("time-new", "an unchanged commit must not move the older save to the front") == original + 3600,
+          "keep the newer save time");
+    const auto working = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    const auto checkFailedCommitTime = [&](const char* step, std::int64_t expected) {
+        FailStep(step, 1);
+        const int result = sceSaveDataCommit(&commit);
+        ClearFailingStep();
+        Check(result == SaveDataErrorInternal && stepCalls == 1, std::string("fail commit at ") + step);
+        std::int64_t time = 0;
+        Check(sceSaveDataGetParam(&mounted.mount_point, 5, &time, sizeof(time), nullptr) == 0 && time == expected,
+              std::string("keep the mounted time after failure at ") + step);
+    };
+    WriteText(working / "data", "original");
+    Check(sceSaveDataCommit(&commit) == 0, "commit identical bytes");
+    Check(newestTime("time-new", "rewriting identical bytes must preserve save order") == original + 3600,
+          "keep the newer save time after an identical write");
+    WriteText(working / "data", "modified");
+    checkFailedCommitTime("transaction.complete", original);
+    Check(sceSaveDataCommit(&commit) == 0 && ReadText(live / "data") == "modified", "publish a same-size overwrite");
+    const auto overwritten = newestTime("time-old", "overwriting a file must move the edited save to the front");
+    Check(overwritten > original + 3600, "an overwrite must advance the fallback save time");
+    Check(sceSaveDataGetParam(&mounted.mount_point, 5, &prepared, sizeof(prepared), nullptr) == 0 &&
+          prepared == overwritten, "the mounted save and the published save must report the same time");
+    Check(sceSaveDataCommit(&commit) == 0, "commit again without editing");
+    Check(newestTime("time-old", "keep the overwritten save first") == overwritten, "keep the time of the overwrite");
+    SetDirectoryTime(live, original + 5400);
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare again after the published time changes");
+    WriteText(working / "temp", "temporary");
+    Check(std::filesystem::remove(working / "temp"), "remove the temporary file before commit");
+    SetDirectoryTime(working, original + 6000);
+    checkFailedCommitTime("transaction.begin", original + 6000);
+    Check(sceSaveDataCommit(&commit) == 0, "commit after removing the temporary file");
+    const auto retained = newestTime("time-old", "find the republished save");
+    Check(retained == original + 5400, "an unchanged commit must keep the live time even when the working time differs");
+    Check(sceSaveDataGetParam(&mounted.mount_point, 5, &prepared, sizeof(prepared), nullptr) == 0 &&
+          prepared == retained, "the mounted save must report the retained live time");
+    WriteText(working / "extra", "new data");
+    SetDirectoryTime(working, original + 7200);
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "unmount the edited save");
+    Check(newestTime("time-old", "find the edited save after unmount") == original + 7200,
+          "unmount must publish the edited directory time");
+    Check(MountSave(&name, MountReadWrite, &mounted) && sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0,
+          "prepare the save again with a parameter file");
+    const std::int64_t unset = 0;
+    Check(sceSaveDataSetParam(&mounted.mount_point, 5, &unset, sizeof(unset)) == 0, "clear the stored time");
+    const auto remounted = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    SetDirectoryTime(remounted, original);
+    WriteText(remounted / "data", "restored");
+    Check(sceSaveDataCommit(&commit) == 0, "commit the overwrite with a zero parameter time");
+    Check(newestTime("time-old", "find the save with a zero parameter time") > original + 7200,
+          "zero parameter time must also use the updated directory time");
+    Check(sceSaveDataSetParam(&mounted.mount_point, 5, &original, sizeof(original)) == 0, "set an explicit save time");
+    WriteText(remounted / "data", "explicit");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "publish the overwrite with an explicit time");
+    Check(newestTime("time-new", "an explicit save time must take precedence") == original + 3600,
+          "keep the other save first when the stored time is older");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "release the save time transaction");
+}
+
 void CheckTransactionInvalidation() {
     SceSaveDataDirName name{};
     std::memcpy(name.data, "transaction", sizeof("transaction"));
@@ -1105,6 +1292,92 @@ void CheckTransactionPerFile() {
         const std::string file = "file" + std::to_string(index);
         Check(ReadText(live / file) == file, "the unmounted save keeps " + file);
     }
+}
+
+void CheckCommitBackup() {
+    const std::array<std::string, 2> saves{"commit_backup_a", "commit_backup_b"};
+    std::array<SaveDataMountResult, 2> mounted{};
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    for (std::size_t i = 0; i < saves.size(); ++i) {
+        SceSaveDataDirName name{};
+        std::memcpy(name.data, saves[i].c_str(), saves[i].size() + 1);
+        Check(MountSave(&name, MountReadWrite | MountCreate2, &mounted[i]), saves[i] + " mounts");
+        SaveDataParam metadata{};
+        std::memcpy(metadata.title, saves[i].c_str(), saves[i].size() + 1);
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, saves[i] + " stores its metadata");
+        Check(sceSaveDataPrepare(&mounted[i].mount_point, &prepare) == 0, saves[i] + " is prepared");
+    }
+    const auto write = [&](const std::string& body) {
+        for (const auto& mount : mounted) WriteText(ResolveDiskPath_nid_no_patch(mount.mount_point.data) / "data.bin", body);
+    };
+    const auto live = [&](std::size_t i) { return ReadText(std::filesystem::path("_sd") / saves[i] / "data.bin"); };
+    const auto backup = [&](std::size_t i) { return ReadText(std::filesystem::path("_sd_backup") / saves[i] / "save" / "data.bin"); };
+    const auto noEvent = [&](const std::string& what) {
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, what + " posts no further event");
+    };
+    const auto events = [&](int error, const std::string& what) {
+        for (const auto& save : saves) {
+            SaveDataEvent event{};
+            Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4, what + " posts a commit backup event for " + save);
+            Check(event.error_code == error && event.user_id == 7, what + " reports the result and the user of " + save);
+            Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0 && event.dir_name.data == save, what + " names " + save);
+        }
+        noEvent(what);
+    };
+    int result = -1;
+
+    write("first");
+    Check(!CommitThrows(prepare.resource, 0, &result) && result == 0, "commit mode 0 succeeds");
+    Check(live(0) == "first" && live(1) == "first", "commit mode 0 publishes both saves");
+    Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "commit mode 0 makes no backup");
+    noEvent("commit mode 0");
+
+    write("second");
+    Check(sceSaveDataCommit(reinterpret_cast<const SaveDataCommitParam*>(0x10)) == SaveDataErrorParameter, "commit with an unreadable parameter is PARAMETER");
+    Check(live(0) == "first" && live(1) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "an unreadable parameter publishes nothing");
+    noEvent("an unreadable parameter");
+    for (const std::uint32_t mode : {2u, 3u, 4u, 0x10000u, 0x80000000u, 0x80000001u}) {
+        write("refused " + std::to_string(mode));
+        Check(CommitThrows(prepare.resource, mode, &result), "commit throws on unknown mode " + std::to_string(mode));
+        Check(live(0) == "first" && live(1) == "first", "commit mode " + std::to_string(mode) + " publishes nothing");
+        Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "commit mode " + std::to_string(mode) + " makes no backup");
+        noEvent("commit mode " + std::to_string(mode));
+    }
+    write("second");
+    FailStep("transaction.place", 1);
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == SaveDataErrorInternal, "commit mode 1 reports a failed publication");
+    ClearFailingStep();
+    Check(live(0) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "a failed publication makes no backup");
+    noEvent("a failed publication");
+
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "commit mode 1 succeeds");
+    for (std::size_t i = 0; i < saves.size(); ++i) {
+        Check(live(i) == "second", "commit mode 1 publishes " + saves[i]);
+        Check(backup(i) == "second", "commit mode 1 backs up " + saves[i]);
+        SaveDataMountInfo info{};
+        Check(sceSaveDataGetMountInfo(&mounted[i].mount_point, &info) == 0, "commit mode 1 keeps the mount of " + saves[i]);
+    }
+    events(0, "commit mode 1");
+
+    write("third");
+    FailStep("backup.copy", 1);
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "a failed backup does not fail the commit");
+    ClearFailingStep();
+    Check(live(0) == "third" && live(1) == "third", "the commit with a failed backup publishes both saves");
+    Check(backup(0) == "second" && backup(1) == "third", "a failed backup keeps the previous copy and the other save is backed up");
+    SaveDataEvent event{};
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == SaveDataErrorInternal, "a failed backup is reported in its event");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == 0, "the other backup reports success");
+    noEvent("a commit with a failed backup");
+
+    const std::int32_t unused = sceSaveDataCreateTransactionResource(0);
+    Check(!CommitThrows(unused, 1, &result) && result == 0, "commit mode 1 without a prepared save succeeds");
+    Check(CommitThrows(unused, 2, &result), "commit mode 2 without a prepared save throws");
+    noEvent("commit mode 1 without a prepared save");
+    for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "the backed up save unmounts");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0 && sceSaveDataDeleteTransactionResource(unused) == 0, "the commit backup resources release");
 }
 
 bool BlockPublicationAndRollback(const char* step, const char* path) {
@@ -1295,6 +1568,33 @@ void CheckNewSaveDoesNotInheritOrphanedBlocks() {
     Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the reopened save");
 }
 
+void CheckRecreatedSaveParams() {
+    SceSaveDataDirName name{"reused"};
+    SaveDataMount3 request{};
+    request.dir_name = &name;
+    request.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult mounted{};
+    Check(sceSaveDataMount3(&request, &mounted) == 0, "create the original save");
+    for (const auto mode : {MountCreate, MountCreate2}) {
+        const std::int64_t oldTime = 12345;
+        Check(sceSaveDataSetParam(&mounted.mount_point, 1, "old", 4) == 0, "set the old save title");
+        Check(sceSaveDataSetParam(&mounted.mount_point, 5, &oldTime, sizeof(oldTime)) == 0, "set the old save time");
+        Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "close the old save");
+        request.mount_mode = MountReadWrite | MountCreate2;
+        Check(sceSaveDataMount3(&request, &mounted) == 0 && mounted.mount_status == 0, "reopen the existing save");
+        SaveDataParam param{};
+        Check(sceSaveDataGetParam(&mounted.mount_point, 0, &param, sizeof(param), nullptr) == 0 &&
+              std::strcmp(param.title, "old") == 0 && param.mtime == oldTime, "CREATE2 preserves existing save parameters");
+        Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "close the reopened save");
+        Check(std::filesystem::remove("_sd/reused"), "leave only the old parameter file");
+        request.mount_mode = MountReadWrite | mode;
+        Check(sceSaveDataMount3(&request, &mounted) == 0 && mounted.mount_status == 1, "reuse the save name");
+        Check(sceSaveDataGetParam(&mounted.mount_point, 0, &param, sizeof(param), nullptr) == 0 &&
+              param.title[0] == '\0' && param.mtime > oldTime, "a new save inherited the old title or time with mode " + std::to_string(mode));
+    }
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "close the replacement save");
+}
+
 void CheckHostMountFailures() {
     const auto previous = std::filesystem::current_path();
     const auto root = previous / "mount-host-failures";
@@ -1348,6 +1648,11 @@ void CheckHostMountFailures() {
     Check(!std::filesystem::exists("_sd/metadata"), "failed size persistence removes the newly created empty save");
     Check(std::filesystem::is_regular_file("_sd/metadata.blocks/keep"), "failed size persistence preserves the blocking directory");
     std::filesystem::remove_all("_sd/metadata.blocks");
+    std::filesystem::create_directory("_sd/metadata.param");
+    checkFailure("metadata", MountReadWrite | MountCreate2, 96, "parameter path is a directory");
+    Check(std::filesystem::is_directory("_sd/metadata.param") && !std::filesystem::exists("_sd/metadata") &&
+          !std::filesystem::exists("_sd/metadata.blocks"), "a parameter conflict must leave the other directory intact and create no save");
+    std::filesystem::remove("_sd/metadata.param");
     MountAndCheck("metadata", MountReadWrite | MountCreate2, 1u, "mount after repairing host storage");
 
     const auto refuseResult = [&](const char* name, std::uint32_t mode) {
@@ -1405,6 +1710,7 @@ int main() {
     Check(mounted == 0x5a5a5a5a, "mounted count writes nothing before throwing");
     CheckHostMountFailures();
     CheckNewSaveDoesNotInheritOrphanedBlocks();
+    CheckRecreatedSaveParams();
     CheckMountCapacityAndLifecycle();
     {
         SceSaveDataDirName dirName{};
@@ -1428,6 +1734,7 @@ int main() {
     CheckEquivalentMounts();
     CheckInvalidNamesAreRejected();
     CheckBackups();
+    CheckPlayerSlots();
     CheckExplicitBackup();
     CheckCorruptBackups();
     CheckStagedRestore();
@@ -1435,8 +1742,10 @@ int main() {
     CheckLinkedPaths();
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
+    CheckTransactionSaveTime();
     CheckTransactionInvalidation();
     CheckTransactionPerFile();
+    CheckCommitBackup();
     CheckFailedPublicationRecovery();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
     CheckStartupPublicationRecovery();

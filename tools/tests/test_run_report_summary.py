@@ -103,6 +103,63 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_exact_diagnostic_totals_for_whole_float_counts(self):
+        report = self.report("stop-none.json")
+        maximum = 2 ** 53 - 1
+        for counts in ((float(maximum), 2), (maximum, 2.0)):
+            with self.subTest(counts=counts):
+                report["missing"]["functions"] = [{"name": f"f{i}", "calls": n} for i, n in enumerate(counts)]
+                report["shaders"]["unsupported"] = [{"opcode": f"op{i}", "count": n} for i, n in enumerate(counts)]
+                summary = render(report)
+                self.assertIn(f"Missing functions: {maximum + 2} calls across 2 functions", summary)
+                self.assertIn(f"Unsupported shader instructions: {maximum + 2} occurrences across 2 instructions", summary)
+                self.assertIn(f"f0 ({maximum} calls)", summary)
+                self.assertIn("op1 (2 occurrences)", summary)
+
+    def test_summary_lists_graphics_warnings(self):
+        report = self.report("stop-none.json")
+        summary = render(report)
+        self.assertIn("Graphics warnings: 2 kinds", summary)
+        self.assertIn("  - image-results-dropped (214 times, first after 31.2 seconds)", summary)
+        self.assertIn("  - snapshot-changed (1 time, first after 44.75 seconds)", summary)
+        report["graphics"]["warnings"] = []
+        self.assertIn("Graphics warnings: none", render(report))
+        del report["graphics"]
+        self.assertNotIn("Graphics warnings", render(report))
+        for malformed in ([], {}, {"warnings": 3}, {"warnings": ["image-results-dropped"]}):
+            report["graphics"] = malformed
+            with self.assertRaises(ValueError):
+                render(report)
+
+    def test_graphics_warning_kinds_count_distinct_ids(self):
+        report = self.report("stop-none.json")
+        report["graphics"]["warnings"] = [
+            {"id": "draw-skipped", "count": 3, "firstSeconds": 0.5},
+            {"id": "draw-skipped", "count": 1, "firstSeconds": 2},
+        ]
+        lines = render(report).splitlines()
+        self.assertIn("Graphics warnings: 1 kind", lines)
+        self.assertIn("  - draw-skipped (3 times, first after 0.5 seconds)", lines)
+        self.assertIn("  - draw-skipped (1 time, first after 2 seconds)", lines)
+
+    def test_graphics_warning_counts_and_times(self):
+        report = self.report("stop-none.json")
+        for first in (1, 1.0):
+            with self.subTest(first=first):
+                report["graphics"]["warnings"] = [{"id": "draw-skipped", "count": 1.0, "firstSeconds": first}]
+                self.assertIn("  - draw-skipped (1 time, first after 1 second)", render(report))
+        for first in (-0.25, True, None):
+            with self.subTest(first=first):
+                report["graphics"]["warnings"] = [{"id": "draw-skipped", "firstSeconds": first}]
+                self.assertIn("  - draw-skipped (unknown times, first after unknown seconds)", render(report))
+
+    def test_unknown_graphics_counts(self):
+        report = self.report("stop-none.json")
+        report["graphics"]["warnings"] = [{"id": "draw-skipped", "count": 0, "firstSeconds": 0}, {}]
+        summary = render(report)
+        self.assertIn("Graphics warnings: unknown kinds", summary)
+        self.assertIn("  - draw-skipped (unknown times, first after 0 seconds)", summary)
+
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
         report["coverage"]["milestones"] = False
@@ -138,6 +195,22 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Rendering: 1 frame", summary)
         self.assertNotIn("average FPS", summary)
 
+    def test_whole_frame_counts_preserve_rendering_statistics(self):
+        report = self.report("stop-none.json")
+        expected = render(report)
+        report["run"]["framesPresented"] = 12580.0
+        self.assertEqual(render(report), expected)
+
+    def test_frame_times_require_two_presented_frames(self):
+        report = self.report("stop-none.json")
+        report["run"].update(frameMs={"p50": 10, "p90": 15, "p99": 20}, longestFrameMs=30)
+        for frames in (0, 1, 1.0, None, -1, 2.5, True):
+            with self.subTest(frames=frames):
+                report["run"]["framesPresented"] = frames
+                summary = render(report)
+                self.assertNotIn("Frame times:", summary)
+                self.assertNotIn("average FPS", summary)
+
     def test_cli_rejects_malformed_collected_diagnostic_lists(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"
@@ -163,6 +236,37 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Warning: one or more observations were dropped", summary)
         self.assertIn("Warning: one or more diagnostic lists were truncated", summary)
 
+    def test_truncation_warnings_accept_whole_counts(self):
+        for key in ("functions", "unsupported", "imageFormats", "descriptors"):
+            with self.subTest(key=key):
+                report = self.report("stop-none.json")
+                report["truncated"][key] = 1.0
+                summary = render(report)
+                self.assertIn("Warning: one or more diagnostic lists were truncated", summary)
+                report["truncated"][key] = 1
+                self.assertEqual(render(report), summary)
+
+    def test_truncation_warnings_ignore_invalid_counts(self):
+        report = self.report("stop-none.json")
+        for value in (0.0, -1, True, 0.5, "1", float("inf")):
+            with self.subTest(value=value):
+                report["truncated"]["imageFormats"] = value
+                self.assertNotIn("Warning: one or more diagnostic lists were truncated", render(report))
+
+    def test_truncated_diagnostics_do_not_claim_complete_totals(self):
+        report = self.report("stop-none.json")
+        report["truncated"].update(functions=2, unsupported=1)
+        summary = render(report)
+        self.assertIn("Missing functions: no entries retained", summary)
+        self.assertIn("  - 2 additional functions omitted", summary)
+        self.assertIn("Unsupported shader instructions: no entries retained", summary)
+        self.assertIn("  - 1 additional instruction omitted", summary)
+        report["missing"]["functions"] = [{"calls": 3}]
+        report["shaders"]["unsupported"] = [{"count": 3}, {"count": 1}]
+        summary = render(report)
+        self.assertIn("Missing functions: 3 calls across 1 retained function", summary)
+        self.assertIn("Unsupported shader instructions: 4 occurrences across 2 retained instructions", summary)
+
     def test_rejects_non_boolean_run_lifecycle_flags(self):
         for flag in ("recovered", "incomplete"):
             for value in ("false", "true", 0, 1, None, [], {}):
@@ -176,6 +280,22 @@ class RunReportSummaryTests(unittest.TestCase):
                 del report["run"][flag]
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
+
+    def test_rejects_contradictory_clean_exit_and_stop_kind(self):
+        for fixture, exit_kind, stop_kind in (("stop-none.json", "crash", "none"),
+                                              ("stop-crash.json", "clean", "crash"),
+                                              ("zero-present.json", "abort", "none")):
+            with self.subTest(fixture=fixture, exit=exit_kind, stop=stop_kind):
+                report = self.report(fixture)
+                report["run"]["exit"] = exit_kind
+                report["stop"]["kind"] = stop_kind
+                with self.assertRaisesRegex(ValueError, "contradictory run outcome"):
+                    run_report_summary.triage_record(report)
+
+    def test_clean_exit_with_no_stop_is_still_accepted(self):
+        report = self.report("stop-none.json")
+        self.assertEqual(report["run"]["exit"], "clean")
+        self.assertEqual(run_report_summary.triage_record(report)[2][0][0], "clean")
 
     def test_rejects_another_report_format_or_version(self):
         for change in ({"format": "other"}, {"version": 2}, {"version": True}):
@@ -240,6 +360,41 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Unsupported shader instructions: unknown occurrences across 2 instructions", summary)
         self.assertNotIn("\x1b", summary)
 
+    def test_unavailable_diagnostic_counts_are_not_zero(self):
+        report = self.report("stop-none.json")
+        for count in (None, 0, -1, True, 1.5):
+            with self.subTest(count=count):
+                function = {"library": "fixture", "name": "f"}
+                instruction = {"encoding": "fixture", "opcode": "op"}
+                if count is not None:
+                    function["calls"] = instruction["count"] = count
+                report["missing"]["functions"] = [{"calls": 2}, function]
+                report["shaders"]["unsupported"] = [{"count": 2}, instruction]
+                summary = render(report)
+                self.assertIn("Missing functions: unknown calls across 2 functions", summary)
+                self.assertIn("fixture::f (unknown calls)", summary)
+                self.assertIn("Unsupported shader instructions: unknown occurrences across 2 instructions", summary)
+                self.assertIn("fixture: op (unknown occurrences)", summary)
+
+    def test_missing_lists_do_not_report_zero_observations(self):
+        report = self.report("stop-none.json")
+        del report["missing"]["functions"], report["shaders"]["unsupported"]
+        summary = render(report)
+        self.assertIn("Missing functions: unavailable", summary)
+        self.assertIn("Unsupported shader instructions: unavailable", summary)
+        report["missing"]["functions"] = []
+        report["shaders"]["unsupported"] = []
+        summary = render(report)
+        self.assertIn("Missing functions: 0 calls across 0 functions", summary)
+        self.assertIn("Unsupported shader instructions: 0 occurrences across 0 instructions", summary)
+
+    def test_shader_counts_distinguish_missing_from_zero(self):
+        report = self.report("stop-none.json")
+        del report["shaders"]["compiled"], report["shaders"]["failed"]
+        self.assertIn("Shaders: unknown compiled, unknown failures", render(report))
+        report["shaders"].update(compiled=0.0, failed=0.0)
+        self.assertIn("Shaders: 0 compiled, 0 failures", render(report))
+
     def test_rejects_non_boolean_coverage_flags(self):
         for flag in ("milestones", "missing", "shaders", "unsupported"):
             for value in ("false", "true", 0, 1, None, []):
@@ -271,11 +426,15 @@ class RunReportSummaryTests(unittest.TestCase):
         report = self.report("stop-missing-function.json")
         report["anyps5"] = {"release": "v0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567", "modified": False}
         report["stop"]["source"] = "core/libs/prx/libSceNpTrophy/Export.cpp:42"
+        report["run"].update(stage="presents", framesPresented=301, averageFps=60, fpsWindowSeconds=5)
+        report["run"]["milestones"]["firstPresent"] = 22
         report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
         report["run"]["longestFrameMs"] = 41.2
+        report["run"]["redZone"] = {"leaves": 760, "unframed": 6, "imagesWithoutBounds": 1}
         summary = render(report)
         self.assertIn("Build: v0.2.0, commit 0123456789ab, clean", summary)
         self.assertIn("Frame times: p50 16.50 ms, p90 18.25 ms, p99 24.00 ms; longest 41.20 ms", summary)
+        self.assertIn("Red-zone: 6/760 unframed, 1 image without bounds", summary)
         self.assertIn("Stop: missing-function (runtime-stop) at core/libs/prx/libSceNpTrophy/Export.cpp:42:", summary)
 
     def test_summary_handles_older_report_without_optional_fields(self):
@@ -288,6 +447,41 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("Build:", summary)
         self.assertNotIn("Frame times:", summary)
         self.assertIn("Stop: none (guest-exit):", summary)
+
+    def test_recipe_identifies_truncated_input_recording(self):
+        report = self.report("stop-none.json")
+        setup = {
+            "recording": "anyps5-pad.txt", "recordingTruncated": False,
+            "script": None, "scriptLoopMs": None, "replay": None, "record": None,
+            "live": False, "keyboardIgnored": False,
+        }
+        recipe = {"format": "anyps5-recipe", "version": 1, "run": {"id": report["run"]["id"]}, "input": setup}
+        complete = render(report, recipe)
+        self.assertIn("  - input: recording=anyps5-pad.txt", complete.splitlines())
+        self.assertNotIn("Warning:", complete)
+
+        setup["recordingTruncated"] = True
+        truncated = render(report, recipe)
+        self.assertIn("  - input: recording=anyps5-pad.txt", truncated.splitlines())
+        self.assertEqual([line for line in truncated.splitlines() if line.startswith("Warning:")],
+                         ["Warning: input recording was truncated. Replay holds the last recorded state."])
+
+        setup.update(recording="pad\nfile.txt", recordingTruncated="false", replay="route.txt")
+        replay = render(report, recipe)
+        self.assertIn("  - input: replay=route.txt, recording=pad file.txt", replay.splitlines())
+        self.assertNotIn("Warning:", replay)
+        recipe["input"] = {"record": "manual.txt"}
+        self.assertIn("  - input: record=manual.txt", render(report, recipe).splitlines())
+
+    def test_recipe_reports_pad_script_loop_interval(self):
+        report = self.report("stop-none.json")
+        setup = {"script": "route.txt", "scriptLoopMs": 500, "live": True}
+        recipe = {"format": "anyps5-recipe", "version": 1, "run": {"id": report["run"]["id"]}, "input": setup}
+        self.assertIn("  - input: script=route.txt, scriptLoopMs=500, live=true", render(report, recipe).splitlines())
+        for value in (None, False, True, 0, -1, 1.5, "500"):
+            with self.subTest(value=value):
+                setup["scriptLoopMs"] = value
+                self.assertIn("  - input: script=route.txt, live=true", render(report, recipe).splitlines())
 
     def test_cli_recipe_displays_sorted_settings_and_checks_run_id(self):
         report = self.report("stop-missing-function.json")
@@ -595,6 +789,61 @@ class RunReportTriageTests(unittest.TestCase):
         for hidden in ("a7c41e9b05d2438f8e1b6a90c3d5f712", "copied.json", "Example Game", "General.cpp"):
             self.assertNotIn(hidden, result.stdout)
 
+    def test_triage_records_red_zone_gaps_only_when_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clean = self.write_report(directory, "clean.json", run={"id": "4" * 32, "redZone": {"leaves": 612, "unframed": 0, "imagesWithoutBounds": 0}})
+            gap = self.write_report(directory, "gap.json", run={"id": "5" * 32, "redZone": {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 1}})
+            gap_b = self.write_report(directory, "gap-b.json", run={"id": "6" * 32, "redZone": {"leaves": 760, "unframed": 0, "imagesWithoutBounds": 1}})
+            clean_only = self.triage(clean)
+            self.assertEqual(clean_only.returncode, 0, clean_only.stderr)
+            self.assertNotIn("red_zone_gaps", json.loads(clean_only.stdout))
+            with_gap = self.triage(clean, gap, gap_b)
+            self.assertEqual(with_gap.returncode, 0, with_gap.stderr)
+            self.assertEqual(
+                json.loads(with_gap.stdout)["red_zone_gaps"],
+                [
+                    {
+                        "title_id": "PPSA12345",
+                        "content_version": "01.002.000",
+                        "build_commit": "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01",
+                        "build_release": "v0.1.3",
+                        "build_modified": False,
+                        "leaves": 760,
+                        "unframed": 0,
+                        "images_without_bounds": 1,
+                        "runs": 1,
+                    },
+                    {
+                        "title_id": "PPSA12345",
+                        "content_version": "01.002.000",
+                        "build_commit": "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01",
+                        "build_release": "v0.1.3",
+                        "build_modified": False,
+                        "leaves": 760,
+                        "unframed": 2,
+                        "images_without_bounds": 1,
+                        "runs": 1,
+                    },
+                ],
+            )
+
+    def test_red_zone_accepts_whole_valued_floats_and_rejects_invalid_values(self):
+        report = json.loads((ROOT / "docs/run-report-fixtures/stop-none.json").read_text(encoding="utf-8"))
+        report["run"]["redZone"] = {"leaves": 760.0, "unframed": 2.0, "imagesWithoutBounds": 1.0}
+        self.assertIn("Red-zone: 2/760 unframed, 1 image without bounds", render(report))
+        with tempfile.TemporaryDirectory() as directory:
+            int_run = self.write_report(directory, "int.json", run={"id": "7" * 32, "redZone": {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 0}})
+            float_run = self.write_report(directory, "float.json", run={"id": "8" * 32, "redZone": {"leaves": 760.0, "unframed": 2.0, "imagesWithoutBounds": 0.0}})
+            triaged = self.triage(int_run, float_run)
+            self.assertEqual(triaged.returncode, 0, triaged.stderr)
+            self.assertEqual(json.loads(triaged.stdout)["red_zone_gaps"][0]["runs"], 2)
+            for bad in (1.5, -1.0, True, "1"):
+                with self.subTest(bad=bad):
+                    bad_path = self.write_report(directory, "bad.json", run={"id": "9" * 32, "redZone": {"leaves": bad, "unframed": 0, "imagesWithoutBounds": 0}})
+                    res = self.triage(bad_path)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn("run.redZone.leaves", res.stderr)
+
     def test_triage_marks_missing_function_evidence_by_coverage(self):
         clean = self.fixtures / "stop-none.json"
         recovered = self.fixtures / "killed-recovered.json"
@@ -738,6 +987,42 @@ class ClosedPipeTests(unittest.TestCase):
             run_report_summary.sys.stdout.flush()
         finally:
             run_report_summary.sys.stdout = original
+
+
+class InputErrorPathTests(unittest.TestCase):
+    def test_report_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad_json = root / "bad-report.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-report.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), str(path)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_recipe_read_errors_name_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = root / "report.json"
+            report.write_bytes(b"{not json")
+            bad_json = root / "bad-recipe.json"
+            bad_json.write_bytes(b"{not json")
+            bad_utf8 = root / "utf16-recipe.json"
+            bad_utf8.write_bytes(b"\xff\xfe not utf8")
+            for path, expected in ((bad_json, "Expecting property name"), (bad_utf8, "utf-8")):
+                with self.subTest(path=path.name):
+                    result = subprocess.run([sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(path), str(report)],
+                                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

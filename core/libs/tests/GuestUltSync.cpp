@@ -128,10 +128,8 @@ void UnreadableOptParams() {
 
 void OptParams() {
     using Initializer = decltype(&sceUltSemaphoreOptParamInitialize);
-    for (const Initializer initialize : {sceUltSemaphoreOptParamInitialize, sceUltQueueOptParamInitialize, sceUltQueueDataResourcePoolOptParamInitialize,
-                                         sceUltWaitingQueueResourcePoolOptParamInitialize, sceUltUlthreadOptParamInitialize, sceUltReaderWriterLockOptParamInitialize,
-                                         _sceUltSemaphoreOptParamInitialize, _sceUltQueueOptParamInitialize, _sceUltQueueDataResourcePoolOptParamInitialize,
-                                         _sceUltWaitingQueueResourcePoolOptParamInitialize, _sceUltUlthreadOptParamInitialize, _sceUltReaderWriterLockOptParamInitialize,
+    for (const Initializer initialize : {sceUltUlthreadOptParamInitialize, sceUltReaderWriterLockOptParamInitialize,
+                                         _sceUltUlthreadOptParamInitialize, _sceUltReaderWriterLockOptParamInitialize,
                                          sceUltConditionVariableOptParamInitialize, _sceUltConditionVariableOptParamInitialize}) {
         alignas(UltOptParam) std::uint8_t bytes[136];
         std::memset(bytes, 0xa5, sizeof(bytes));
@@ -143,6 +141,44 @@ void OptParams() {
         for (std::size_t index = 0; index < 128; ++index) CHECK(bytes[index] == 0);
         for (std::size_t index = 128; index < sizeof(bytes); ++index) CHECK(bytes[index] == 0xa5);
     }
+}
+
+void CommonOptParams() {
+    using Initializer = decltype(&sceUltSemaphoreOptParamInitialize);
+    const std::uint32_t expected[4] = {0x6C696275, 0x6C746D61, 0x67696300, 0x12400000};
+    for (const Initializer initialize : {sceUltSemaphoreOptParamInitialize, sceUltQueueOptParamInitialize, sceUltQueueDataResourcePoolOptParamInitialize,
+                                         sceUltWaitingQueueResourcePoolOptParamInitialize, _sceUltSemaphoreOptParamInitialize, _sceUltQueueOptParamInitialize,
+                                         _sceUltQueueDataResourcePoolOptParamInitialize, _sceUltWaitingQueueResourcePoolOptParamInitialize}) {
+        alignas(8) std::uint8_t bytes[136];
+        std::memset(bytes, 0xa5, sizeof(bytes));
+        CHECK(initialize(nullptr, 0) == Null);
+        errno = 71;
+        CHECK(initialize(reinterpret_cast<UltOptParam*>(0x10), 0) == Null);
+        CHECK(errno == 71);
+        CHECK(initialize(reinterpret_cast<UltOptParam*>(bytes), 0x12400000) == Ok);
+        CHECK(std::memcmp(bytes, expected, sizeof(expected)) == 0);
+        for (std::size_t index = sizeof(expected); index < 128; ++index) CHECK(bytes[index] == 0);
+        for (std::size_t index = 128; index < sizeof(bytes); ++index) CHECK(bytes[index] == 0xa5);
+    }
+    alignas(8) UltOptParam options;
+    alignas(8) std::uint8_t poolArea[4096];
+    alignas(8) std::uint8_t dataArea[4096];
+    Object pool{};
+    alignas(8) std::uint8_t dataPool[512]{};
+    alignas(8) std::uint8_t queue[512]{};
+    Object semaphore{};
+    CHECK(_sceUltWaitingQueueResourcePoolOptParamInitialize(&options, 0x12400000) == Ok);
+    CHECK(_sceUltWaitingQueueResourcePoolCreate(&pool, "pool", 4, 4, poolArea, &options) == Ok);
+    CHECK(_sceUltSemaphoreOptParamInitialize(&options, 0x12400000) == Ok);
+    CHECK(_sceUltSemaphoreCreate(&semaphore, "semaphore", 1, &pool, &options) == Ok);
+    CHECK(_sceUltQueueDataResourcePoolOptParamInitialize(&options, 0x12400000) == Ok);
+    CHECK(_sceUltQueueDataResourcePoolCreate(dataPool, "data", 4, 8, 2, &pool, dataArea, &options) == Ok);
+    CHECK(_sceUltQueueOptParamInitialize(&options, 0x12400000) == Ok);
+    CHECK(_sceUltQueueCreate(queue, "queue", 8, &pool, dataPool, &options) == Ok);
+    CHECK(sceUltQueueDestroy(queue) == Ok);
+    CHECK(sceUltQueueDataResourcePoolDestroy(dataPool) == Ok);
+    CHECK(sceUltSemaphoreDestroy(&semaphore) == Ok);
+    CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == Ok);
 }
 
 void WaitUntil(const std::atomic<bool>& flag) {
@@ -1161,6 +1197,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[1], "mutex-trylock") == 0) MutexTryLock();
     else if (std::strcmp(argv[1], "opt-params") == 0) {
         OptParams();
+        CommonOptParams();
         MutexAndRuntimeOptParams();
         UnreadableOptParams();
     }

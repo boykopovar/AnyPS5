@@ -571,8 +571,6 @@ int APS5_VABI getenv_np(const char* name, char* buffer, std::size_t size) {
     return GetenvNp_nid_no_patch(name, buffer, size);
 }
 
-APS5_EXPORT("dt8ermYp-Wc", scePosixForWebKit_gethostbyname_r);
-
 void* APS5_VABI mmap_np(void* address, std::size_t length, int protection, int flags, int descriptor, std::int64_t offset, const char* name) {
     if ((flags & 0x1001) == 0x1000) {
         if ((flags & 0x10) != 0 && address == nullptr) {
@@ -629,7 +627,7 @@ int APS5_VABI msetname(void* address, std::size_t length, const char* name) {
 int APS5_VABI pthread_setschedparam_np(Pthread thread, int policy, const KernelSchedParam* param) {
     if (policy != 2) return pthread_setschedparam_nid_postfix(thread, policy, param);
     KernelSchedParam requested{};
-    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixEfault;
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) GuestFault_nid_no_patch(__func__);
     return pthread_setprio_nid_postfix(thread, requested.sched_priority);
 }
 

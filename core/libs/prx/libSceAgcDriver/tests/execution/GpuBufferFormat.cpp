@@ -87,7 +87,13 @@ struct Case {
     std::uint32_t word3;
     std::array<std::uint32_t, Results * Lanes> expected;
 };
-constexpr std::array<Case, 85> Cases{{
+constexpr std::array<Case, 86> Cases{{
+    {32u, 0x31000facu, {
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    }},
     {32u, 0x31001facu, {
         0x3b808081u, 0x3b808081u, 0x3b808081u, 0x3b808081u, 0x3b808081u, 0x3b808081u,
         0x3b808081u, 0x3b808081u, 0x3b808081u, 0x3b808081u, 0x1c041c04u, 0x1c041c04u,
@@ -600,7 +606,7 @@ constexpr std::array<Case, 85> Cases{{
     }},
 }};
 
-constexpr std::array<std::uint32_t, 2> InvalidFormats{0x31000facu, 0x3104efacu};
+constexpr std::array<std::uint32_t, 1> InvalidFormats{0x3104efacu};
 
 constexpr std::array<const char*, Results> Names{
     "buffer_load_format_xyzw x", "buffer_load_format_xyzw y", "buffer_load_format_xyzw z", "buffer_load_format_xyzw w",
@@ -672,7 +678,7 @@ int main() {
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
         const auto shader = Compile(*device, guest);
-        const auto privateArrays = PrivateArrays(shader.spirv);
+        const auto privateArrays = PrivateArrays(shader.spirv.Words());
         if (std::getenv("APS5_PRIVATE_BUFFER_FORMAT_TABLE") == nullptr) Require(privateArrays == 0u, "gpu buffer format: a run-time buffer format is looked up through a Private array, which drivers keep in per-invocation local memory");
         else Require(privateArrays == 1u, "gpu buffer format: APS5_PRIVATE_BUFFER_FORMAT_TABLE did not bring the Private format table back");
         for (const auto& test : Cases) {

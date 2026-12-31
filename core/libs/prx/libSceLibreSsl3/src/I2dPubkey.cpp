@@ -106,10 +106,12 @@ constexpr int X509RPublicKeyEncodeError = 126;
 constexpr int X509RMethodNotSupported = 124;
 
 constexpr int RsaType = 6;
+constexpr int RsaPssType = 912;
 constexpr int HmacType = 855;
 constexpr int EcType = 408;
 
 constexpr std::array<unsigned char, 9> RsaOid{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
+constexpr std::array<unsigned char, 9> RsaPssOid{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
 constexpr std::array<unsigned char, 7> EcPublicKeyOid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
 
 void PutError(int library, int reason) {
@@ -162,8 +164,14 @@ bool EncodeBn(const void* value, std::vector<unsigned char>& bytes) {
     return true;
 }
 
-bool EncodeRsa(const LibreSsl3Rsa* rsa, std::vector<unsigned char>& output) {
+bool EncodeRsa(const LibreSsl3Rsa* rsa, std::vector<unsigned char>& output, bool pss) {
     if (!rsa) return false;
+    if (pss) {
+        LibreSsl3Rsa local{};
+        if (!CopyIn(rsa, local)) throw std::invalid_argument("i2d_PUBKEY: unreadable RSA-PSS key");
+        if (local.pss != nullptr)
+            NotImplemented_nid_no_patch("i2d_PUBKEY of an RSA-PSS key with PSS parameters");
+    }
     const void* n = nullptr;
     const void* e = nullptr;
     const void* d = nullptr;
@@ -176,8 +184,8 @@ bool EncodeRsa(const LibreSsl3Rsa* rsa, std::vector<unsigned char>& output) {
         Append(key, EncodeInteger(bytes));
     }
     std::vector<unsigned char> algorithm;
-    Append(algorithm, Wrap(0x06, RsaOid));
-    Append(algorithm, Wrap(0x05, {}));
+    Append(algorithm, Wrap(0x06, pss ? RsaPssOid : RsaOid));
+    if (!pss) Append(algorithm, Wrap(0x05, {}));
 
     std::vector<unsigned char> bits;
     bits.push_back(0);
@@ -244,7 +252,8 @@ bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
 }
 
 bool EncodeSpki(const LibreSsl3EvpPkey& key, std::vector<unsigned char>& output) {
-    if (key.type == RsaType) return EncodeRsa(static_cast<const LibreSsl3Rsa*>(key.key), output);
+    if (key.type == RsaType) return EncodeRsa(static_cast<const LibreSsl3Rsa*>(key.key), output, false);
+    if (key.type == RsaPssType) return EncodeRsa(static_cast<const LibreSsl3Rsa*>(key.key), output, true);
     if (key.type == EcType) return EncodeEc(static_cast<const EcKey*>(key.key), output);
     if (key.type == HmacType) {
         PutError(ErrLibX509, X509RMethodNotSupported);

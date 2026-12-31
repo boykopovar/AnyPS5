@@ -209,14 +209,14 @@ int main() {
 
     std::memcpy(span.end() - 4, "PPSA", 4);
     errno = 73;
-    Require(sceSystemServiceGetAppId(span.end() - 4) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
+    Require(Faults([&] { static_cast<void>(sceSystemServiceGetAppId(span.end() - 4)); }));
     Require(errno == 73);
     errno = 73;
     Require(sceLncUtilGetAppId(span.end() - 4) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID);
     Require(errno == 73);
     bool launched = false;
     errno = 73;
-    Require(sceLncUtilIsAppLaunched(span.end() - 4, &launched) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(Faults([&] { static_cast<void>(sceLncUtilIsAppLaunched(span.end() - 4, &launched)); }) && !launched);
     Require(errno == 73);
 
     std::int32_t appIdBuf[2]{};

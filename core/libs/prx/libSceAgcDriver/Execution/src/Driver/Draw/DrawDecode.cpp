@@ -40,7 +40,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeOrderedVertexStageInfo(std::span<c
         reads.clear();
         return Graphics::DecodeVertexStageInfo(header, headerAddress, userData, &reads, false, hiddenUserWords);
     };
-    if (!DrawPipeline::Active()) return decode();
+    if (!DrawPipeline::ReadsBehindQueue()) return decode();
     auto& queue = DrawPipeline::Queue0();
     auto watch = queue.WatchWrites();
     auto info = decode();
@@ -223,6 +223,7 @@ std::shared_ptr<DrawDecode> Driver::decodeDraw(const QueueState& queue, const Su
     product->pixel.targetExportPacking = Graphics::ExportPackings(product->state);
     product->pixel.dualSourceBlend = product->state.dualSourceBlend;
     product->pixel.reversedBlend = product->state.reversedBlend;
+    Graphics::DropUnwrittenExports(product->state, product->pixel);
     product->pixel.targetMerges = Graphics::ExportTargetMerges(product->state);
     product->pixel.alphaToCoverage = product->state.alphaToCoverage;
     product->pixel.quadPixelMask = Graphics::QuadPixelMask(product->state);

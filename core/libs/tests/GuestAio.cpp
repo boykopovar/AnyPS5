@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -56,6 +57,20 @@ static void UnmapReadOnlyPage(void* page) {
 #else
     Check(munmap(page, 4096) == 0);
 #endif
+}
+
+template <typename TAction>
+static bool Faults(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
 }
 
 #ifdef _WIN32
@@ -181,8 +196,46 @@ static void CheckCompletionWrites() {
     Check(sceKernelClose(fd) == 0 && std::filesystem::remove(file));
 }
 
+static void CheckErrno() {
+    constexpr int preset = 77;
+    const auto expect = [](int line, int result, int code, int error) {
+        const int seen = *__error_nid_postfix();
+        if (result != code || seen != error) std::fprintf(stderr, "returned 0x%x with errno %d, expected 0x%x with errno %d\n", static_cast<unsigned>(result), seen, static_cast<unsigned>(code), error);
+        Require(result == code && seen == error, line);
+        *__error_nid_postfix() = preset;
+    };
+    auto* unmapped = reinterpret_cast<std::int32_t*>(0x1);
+    std::int32_t ids[2]{0x7ffffff0, 0x7ffffff1};
+    std::int32_t out[2]{};
+    *__error_nid_postfix() = preset;
+    for (const auto call : {sceKernelAioPollRequest, sceKernelAioCancelRequest, sceKernelAioDeleteRequest}) {
+        expect(__LINE__, call(ids[0], nullptr), SCE_KERNEL_ERROR_EFAULT, 14);
+        expect(__LINE__, call(ids[0], unmapped), SCE_KERNEL_ERROR_EFAULT, 14);
+        expect(__LINE__, call(ids[0], out), 0, preset);
+        Check(out[0] == SCE_KERNEL_ERROR_ESRCH);
+    }
+    for (const auto call : {sceKernelAioPollRequests, sceKernelAioCancelRequests, sceKernelAioDeleteRequests}) {
+        for (const int count : {0, -1}) expect(__LINE__, call(ids, count, out), SCE_KERNEL_ERROR_EINVAL, 22);
+        for (auto* bad : {static_cast<std::int32_t*>(nullptr), unmapped}) {
+            expect(__LINE__, call(bad, 2, out), SCE_KERNEL_ERROR_EFAULT, 14);
+            expect(__LINE__, call(ids, 2, bad), SCE_KERNEL_ERROR_EFAULT, 14);
+        }
+        expect(__LINE__, call(ids, 2, out), 0, preset);
+        Check(out[0] == SCE_KERNEL_ERROR_ESRCH && out[1] == SCE_KERNEL_ERROR_ESRCH);
+    }
+    char byte = 0;
+    KernelAioResult result{};
+    KernelAioRwRequest request{0, 1, &byte, &result, -1};
+    std::int32_t id = 0;
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 0, 1, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 1000, 1, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 1, -1, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+    expect(__LINE__, sceKernelAioSubmitReadCommands(&request, 1, 0, &id), SCE_KERNEL_ERROR_EINVAL, 22);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "completion-writes") == 0) { CheckCompletionWrites(); return 0; }
+    if (argc > 1 && std::strcmp(argv[1], "errno") == 0) { CheckErrno(); return 0; }
 #ifdef _WIN32
     if (argc > 1 && std::strcmp(argv[1], "bad-descriptors") == 0) {
         CheckBadPositionedDescriptors();
@@ -245,15 +298,14 @@ int main(int argc, char** argv) {
     Check(sceKernelAioSetParam(&accepted, 1, 1, 0, 0xffffffffu, 0x1000001) == 0 && accepted.splitSize == 0xffffffffu && accepted.splitChunkSize == 0x1000001);
     Check(sceKernelAioSetParam(&accepted, 1, 1, 1, 1, 0x20000) == 0 && accepted.splitSize == 1 && accepted.splitChunkSize == 0x20000);
     Check(sceKernelAioSetParam(&accepted, 1, 1, 1, 0x10001, 0x1000000) == 0 && accepted.splitSize == 0x10001);
-    bool nullThrew = false;
-    try { sceKernelAioSetParam(nullptr, 32, 32, 1, 0x100000, 0x100000); } catch (const std::invalid_argument&) { nullThrew = true; }
-    Check(nullThrew);
+    Check(Faults("sceKernelAioSetParam", [] { sceKernelAioSetParam(nullptr, 32, 32, 1, 0x100000, 0x100000); }));
     auto* const badParam = reinterpret_cast<KernelAioSchedulingParam*>(1);
     Check(sceKernelAioSetParam(badParam, 32, 32, 1, 0x100000, 0x100000) == SCE_KERNEL_ERROR_EFAULT);
     Check(sceKernelAioSetParam(badParam, -1, 32, 1, 0x100000, 0x100000) == SCE_KERNEL_ERROR_EINVAL);
     bool initializeThrew = false;
     try { sceKernelAioInitializeParam(badParam); } catch (const std::invalid_argument&) { initializeThrew = true; }
     Check(initializeThrew);
+    Check(Faults("sceKernelAioInitializeParam", [] { sceKernelAioInitializeParam(nullptr); }));
     Check(sceKernelAioInitializeImpl(schedulingParams.data(), static_cast<std::int32_t>(sizeof(schedulingParams))) == 0);
     std::array<KernelAioSchedulingParam, 4> initParam{};
     initParam.fill({7, 7, 7, 7, 7});

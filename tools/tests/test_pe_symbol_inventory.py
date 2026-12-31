@@ -1,5 +1,6 @@
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,16 +60,36 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.stdout,"")
         self.assertIn("usage",r.stderr)
 
+    def test_leading_unmapped_ranges_follow_symbolizer_lookup_rules(self):
+        sys.path.insert(0,str(Path(__file__).parent))
+        from test_symbolize_samples import build_pe
+        path=self.root/"leading.prx"
+        build_pe(path)
+        image=bytearray(path.read_bytes())
+        struct.pack_into("<I", image, 0x800 + 36 + 8, 0x40)
+        path.write_bytes(image)
+        before=path.read_bytes(),path.stat().st_mtime_ns
+        result=self.run_tool(path)
+        self.assertEqual(result.returncode,0,result.stderr)
+        data=json.loads(result.stdout)
+        self.assertEqual(data["leading_unmapped_ranges"],[{"section_rva":0x1000,"start":0x1000,"end":0x1040,"size":64}])
+        self.assertEqual((data["unmapped_range_count"],data["unmapped_byte_count"]),(1,64))
+        self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
+
     def test_image_without_symbols_or_exports(self):
         sys.path.insert(0,str(Path(__file__).parent))
         from test_symbolize_samples import build_pe
         path=self.root/"plain.prx"
         build_pe(path,with_symbols=False,with_exports=False)
+        before=path.read_bytes(),path.stat().st_mtime_ns
         r=self.run_tool(path)
         self.assertEqual(r.returncode,0,r.stderr)
         data=json.loads(r.stdout)
         self.assertEqual(data["symbol_source"],"exports")
+        self.assertEqual(data["leading_unmapped_ranges"],[{"section_rva":0x1000,"start":0x1000,"end":0x1100,"size":0x100}])
+        self.assertEqual((data["unmapped_range_count"],data["unmapped_byte_count"]),(1,0x100))
         self.assertTrue(all(x["symbols"]==[] for x in data["code"]))
+        self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
 
 
     def test_output_into_a_closed_pipe_exits_cleanly_without_traceback(self):

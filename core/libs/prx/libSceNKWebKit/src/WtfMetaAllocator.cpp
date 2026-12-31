@@ -31,7 +31,9 @@
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMetaAllocatorExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfPrintStream.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -449,6 +451,11 @@ void APS5_VABI _ZN3WTF19MetaAllocatorHandle6shrinkEm(MetaAllocatorHandle* self, 
     AddFreeSpaceFromReleasedHandle(allocator, freeStart, freeSize);
 
     handle.end = freeStart;
+}
+
+void APS5_VABI _ZNK3WTF19MetaAllocatorHandle4dumpERNS_11PrintStreamE(const MetaAllocatorHandle* self, NKWebKit::WtfDumpAbi::PrintStream* out) {
+    if (!self || !out) throw std::invalid_argument("WTF::MetaAllocatorHandle::dump: null argument");
+    NKWebKit::WtfDumpAbi::Print(*out, reinterpret_cast<const void*>(self->start), "...", reinterpret_cast<const void*>(self->end));
 }
 
 }

@@ -30,7 +30,14 @@ def number_text(value):
     return str(value) if is_finite_number(value) else "unknown"
 
 
+def display_count(value):
+    if type(value) is float and value.is_integer() and 0 <= value <= MAX_REPORT_COUNT:
+        return int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
 def count_text(value, noun):
+    value = display_count(value)
     return f"{number_text(value)} {noun}{'' if value == 1 else 's'}"
 
 
@@ -41,15 +48,28 @@ def diagnostic_entries(report, section, key):
     return entries
 
 
+def counted_entries(report, section, key, counter):
+    entries = diagnostic_entries(report, section, key)
+    return [item if display_count(item.get(counter)) else {**item, counter: None} for item in entries]
+
+
 def total_count(items, key):
     counts = [item.get(key, 0) for item in items if isinstance(item, dict)]
-    if any(not is_finite_number(count) for count in counts):
+    if all(type(count) is int and count >= 0 for count in counts):
+        return sum(counts)
+    counts = [display_count(count) for count in counts]
+    if any(count is None or count > MAX_REPORT_COUNT for count in counts):
         return None
-    try:
-        total = sum(counts)
-    except OverflowError:
-        return None
-    return total if is_finite_number(total) else None
+    return sum(counts)
+
+
+def diagnostic_summary(items, key, unit, noun, omitted):
+    if display_count(omitted):
+        if not items:
+            return "no entries retained"
+        noun = f"retained {noun}"
+    total = total_count(items, key)
+    return f"{count_text(total, unit)} across {count_text(len(items), noun)}"
 
 
 def validate_recipe(recipe):
@@ -84,6 +104,30 @@ def render_build(build):
     if type(modified) is bool:
         parts.append("modified" if modified else "clean")
     return ", ".join(parts) if parts else None
+
+
+def red_zone_count(value):
+    if type(value) is int:
+        return value if 0 <= value <= MAX_REPORT_COUNT else None
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        integer = int(value)
+        return integer if 0 <= integer <= MAX_REPORT_COUNT else None
+    return None
+
+
+def render_red_zone(run):
+    rz = run.get("redZone")
+    if not isinstance(rz, dict):
+        return None
+    leaves = red_zone_count(rz.get("leaves"))
+    unframed = red_zone_count(rz.get("unframed"))
+    missing_bounds = red_zone_count(rz.get("imagesWithoutBounds"))
+    if any(value is None for value in (leaves, unframed, missing_bounds)):
+        return None
+    summary = f"{unframed}/{leaves} unframed"
+    if missing_bounds:
+        summary += f", {count_text(missing_bounds, 'image')} without bounds"
+    return summary
 
 
 def render_frame_times(run):
@@ -122,15 +166,20 @@ def render_recipe(recipe, report_run_id):
         lines.append("  - config files: " + ", ".join(text(item) for item in config_files))
     input_setup = recipe.get("input") or {}
     input_parts = []
-    for key in ("script", "replay", "record"):
+    for key in ("script", "replay", "record", "recording"):
         if isinstance(input_setup.get(key), str) and input_setup[key]:
             input_parts.append(f"{key}={text(input_setup[key])}")
+    loop_ms = input_setup.get("scriptLoopMs")
+    if type(loop_ms) is int and loop_ms > 0:
+        input_parts.append(f"scriptLoopMs={loop_ms}")
     if input_setup.get("live") is True:
         input_parts.append("live=true")
     if input_setup.get("keyboardIgnored") is True:
         input_parts.append("keyboardIgnored=true")
     if input_parts:
         lines.append("  - input: " + ", ".join(input_parts))
+    if input_setup.get("recordingTruncated") is True:
+        lines.append("Warning: input recording was truncated. Replay holds the last recorded state.")
     return lines
 
 
@@ -159,22 +208,25 @@ def render(report, recipe=None):
     lines.append(f"Result: {result}")
     lines.append(f"Progress: {text(run.get('stage'))} after {number_text(run.get('seconds'))} seconds")
 
-    frames = run.get("framesPresented")
     if coverage.get("milestones"):
-        frames_valid = type(frames) is int and frames >= 0
-        frame_summary = count_text(frames, "frame") if frames_valid else "unknown frame count"
+        frames = display_count(run.get("framesPresented"))
+        frame_summary = count_text(frames, "frame") if frames is not None else "unknown frame count"
+        has_intervals = frames is not None and frames > 1
         fps = run.get("averageFps")
-        if frames_valid and frames > 1 and is_finite_number(fps) and fps >= 0:
+        if has_intervals and is_finite_number(fps) and fps >= 0:
             fps_text = f"{fps}.00" if type(fps) is int else f"{fps:.2f}"
             frame_summary += f", {fps_text} average FPS"
-        elif frames_valid and frames > 1:
+        elif has_intervals:
             frame_summary += ", average FPS unavailable"
         lines.append(f"Rendering: {frame_summary}")
-        frame_times = render_frame_times(run)
+        frame_times = render_frame_times(run) if has_intervals else None
         if frame_times:
             lines.append(f"Frame times: {frame_times}")
     else:
         lines.append("Rendering: milestone data was not collected")
+    red_zone = render_red_zone(run)
+    if red_zone:
+        lines.append(f"Red-zone: {red_zone}")
 
     gpu = system.get("gpu")
     gpu_name = gpu.get("name") if isinstance(gpu, dict) else None
@@ -198,9 +250,12 @@ def render(report, recipe=None):
     lines.append(f"Stop: {stop_summary}")
 
     if coverage.get("missing"):
-        functions = diagnostic_entries(report, "missing", "functions")
-        calls = total_count(functions, "calls")
-        lines.append(f"Missing functions: {count_text(calls, 'call')} across {count_text(len(functions), 'function')}")
+        functions = counted_entries(report, "missing", "functions", "calls")
+        if "functions" in report["missing"]:
+            summary = diagnostic_summary(functions, "calls", "call", "function", truncated.get("functions"))
+            lines.append(f"Missing functions: {summary}")
+        else:
+            lines.append("Missing functions: unavailable")
         for item in functions[:DIAGNOSTIC_PREVIEW_LIMIT]:
             library = text(item.get("library"))
             lines.append(f"  - {library}::{text(item.get('name'))} ({count_text(item.get('calls', 0), 'call')})")
@@ -213,13 +268,17 @@ def render(report, recipe=None):
         lines.append("Missing functions: not collected")
 
     if coverage.get("shaders"):
-        lines.append(f"Shaders: {number_text(shaders.get('compiled', 0))} compiled, {count_text(shaders.get('failed', 0), 'failure')}")
+        compiled = display_count(shaders.get("compiled"))
+        lines.append(f"Shaders: {number_text(compiled)} compiled, {count_text(shaders.get('failed'), 'failure')}")
     else:
         lines.append("Shaders: compilation data was not collected")
     if coverage.get("unsupported"):
-        unsupported = diagnostic_entries(report, "shaders", "unsupported")
-        total = total_count(unsupported, "count")
-        lines.append(f"Unsupported shader instructions: {count_text(total, 'occurrence')} across {count_text(len(unsupported), 'instruction')}")
+        unsupported = counted_entries(report, "shaders", "unsupported", "count")
+        if "unsupported" in shaders:
+            summary = diagnostic_summary(unsupported, "count", "occurrence", "instruction", truncated.get("unsupported"))
+            lines.append(f"Unsupported shader instructions: {summary}")
+        else:
+            lines.append("Unsupported shader instructions: unavailable")
         for item in unsupported[:DIAGNOSTIC_PREVIEW_LIMIT]:
             opcode_value = item.get("opcodeValue")
             instruction = item.get("opcode") or (opcode_value if opcode_value is not None else "unknown instruction")
@@ -232,13 +291,25 @@ def render(report, recipe=None):
     else:
         lines.append("Unsupported shader instructions: not collected")
 
+    if "graphics" in report:
+        warnings = counted_entries(report, "graphics", "warnings", "count")
+        identifiers = [item.get("id") for item in warnings]
+        kinds = len(set(identifiers)) if all(isinstance(name, str) and name for name in identifiers) else None
+        lines.append(f"Graphics warnings: {count_text(kinds, 'kind') if warnings else 'none'}")
+        for item in warnings:
+            first = item.get("firstSeconds")
+            if not is_finite_number(first) or first < 0:
+                first = None
+            elapsed = "1 second" if first == 1 else f"{number_text(first)} seconds"
+            lines.append(f"  - {text(item.get('id'))} ({count_text(item['count'], 'time')}, first after {elapsed})")
+
     if recipe is not None:
         lines.extend(render_recipe(recipe, run.get("id")))
     if run.get("recovered"):
         lines.append("Warning: recovered report; the run ended without writing its normal report")
     if run.get("incomplete"):
         lines.append("Warning: one or more observations were dropped")
-    if any(value for value in truncated.values() if isinstance(value, int) and not isinstance(value, bool)):
+    if any(display_count(value) for value in truncated.values()):
         lines.append("Warning: one or more diagnostic lists were truncated")
     lines.append("This summary uses only the fields present in the local run report; it does not upload data.")
     return "\n".join(lines)
@@ -251,6 +322,9 @@ def validate_report(report):
     for key in ("game", "system", "run", "coverage", "missing", "shaders", "truncated", "stop"):
         if not isinstance(report.get(key), dict):
             raise ValueError(f"report field {key!r} must be an object")
+    graphics = report.get("graphics", {"warnings": []})
+    if not isinstance(graphics, dict) or "warnings" not in graphics:
+        raise ValueError("report field 'graphics' must be an object with 'warnings'")
     for key in ("milestones", "missing", "shaders", "unsupported"):
         if type(report["coverage"].get(key)) is not bool:
             raise ValueError(f"report field 'coverage.{key}' must be a boolean")
@@ -282,7 +356,7 @@ def triage_count(value, field, minimum=0):
     return value
 
 
-def triage_record(report):
+def triage_record(report, *, validate_red_zone=True):
     validate_report(report)
     build = report.get("anyps5")
     if not isinstance(build, dict):
@@ -308,6 +382,8 @@ def triage_record(report):
                       ("none", "missing-function", "unsupported-shader", "unsupported-format", "crash", "assert", "other")),
         triage_choice(stop, "stop.reason", ("guest-exit", "quit-requested", "runtime-stop", "crash", "unclean-unknown", "other")),
     )
+    if (outcome[0] == "clean") != (outcome[2] == "none"):
+        raise ValueError("contradictory run outcome: a clean exit must have stop.kind 'none', and only a clean exit may")
     if not report["coverage"]["milestones"] and outcome[1] != "unknown":
         raise ValueError("report contains a recorded stage with coverage.milestones off")
     if "functions" not in report["missing"]:
@@ -326,7 +402,20 @@ def triage_record(report):
         coverage = "partial"
     else:
         coverage = "complete"
-    return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions)
+    rz = run.get("redZone")
+    red_zone = None
+    if validate_red_zone:
+        if isinstance(rz, dict):
+            values = []
+            for key in ("leaves", "unframed", "imagesWithoutBounds"):
+                parsed = red_zone_count(rz.get(key))
+                if parsed is None:
+                    raise ValueError(f"invalid report field 'run.redZone.{key}'")
+                values.append(parsed)
+            red_zone = tuple(values)
+        elif rz is not None:
+            raise ValueError("invalid report field 'run.redZone'")
+    return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions, red_zone)
 
 
 def summarize_group(identity, records):
@@ -335,7 +424,7 @@ def summarize_group(identity, records):
     calls = Counter()
     runs_by_function = Counter()
     recovered = incomplete = 0
-    for outcome, status, was_recovered, was_incomplete, functions in records:
+    for outcome, status, was_recovered, was_incomplete, functions, _ in records:
         outcomes[outcome] += 1
         coverage[status] += 1
         if status == "complete" and not functions:
@@ -366,6 +455,13 @@ def read_report(path):
     return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
 
 
+def read_named_report(path):
+    try:
+        return read_report(path)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def triage(paths):
     seen = {}
     groups = defaultdict(list)
@@ -387,12 +483,26 @@ def triage(paths):
             continue
         seen[run_id] = (identity, record)
         groups[identity].append(record)
-    return {
+    result = {
         "format": "anyps5-run-triage", "version": 1,
         "input_reports": len(paths), "unique_runs": len(seen), "duplicate_reports": len(paths) - len(seen),
         "groups": [summarize_group(identity, groups[identity])
                    for identity in sorted(groups, key=lambda key: tuple(map(str, key)))],
     }
+    red_zone_gaps = []
+    for identity in sorted(groups, key=lambda key: tuple(map(str, key))):
+        counts = Counter(record[5] for record in groups[identity]
+                         if record[5] is not None and (record[5][1] > 0 or record[5][2] > 0))
+        for (leaves, unframed, missing_bounds), runs in sorted(counts.items()):
+            red_zone_gaps.append({
+                "title_id": identity[0], "content_version": identity[1],
+                "build_commit": identity[2], "build_release": identity[3], "build_modified": identity[4],
+                "leaves": leaves, "unframed": unframed, "images_without_bounds": missing_bounds,
+                "runs": runs,
+            })
+    if red_zone_gaps:
+        result["red_zone_gaps"] = red_zone_gaps
+    return result
 
 
 def write_stdout(text):
@@ -440,8 +550,8 @@ def main():
         if args.triage:
             write_stdout(json.dumps(triage(args.report), indent=2) + "\n")
         else:
-            recipe = read_report(args.recipe) if args.recipe is not None else None
-            write_stdout(render(read_report(args.report[0]), recipe=recipe) + "\n")
+            recipe = read_named_report(args.recipe) if args.recipe is not None else None
+            write_stdout(render(read_named_report(args.report[0]), recipe=recipe) + "\n")
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
         print(f"run_report_summary: {error}", file=sys.stderr)
         return 2

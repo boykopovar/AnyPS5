@@ -92,4 +92,12 @@ const Table& ProcessTable() {
 bool LookupOverride(const char* hostname, Address& address) {
     return ProcessTable().Find(hostname, address);
 }
+
+std::string LookupNode(const std::string& hostname) {
+    Address address{};
+    if (!LookupOverride(hostname.c_str(), address)) return hostname;
+    std::string node;
+    for (const auto part : address) node += (node.empty() ? "" : ".") + std::to_string(part);
+    return node;
+}
 }

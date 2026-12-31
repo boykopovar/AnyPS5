@@ -42,9 +42,10 @@ struct CertificateArea {
     std::filesystem::path path;
 
     CertificateArea() {
-        path = std::filesystem::temp_directory_path() /
-            ("anyps5-libressl3-init-ssl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        Require(std::filesystem::create_directory(path));
+        do {
+            path = std::filesystem::temp_directory_path() /
+                ("anyps5-libressl3-init-ssl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        } while (!std::filesystem::create_directory(path));
         AddPathAlias_nid_no_patch("/etc/ssl", path.string().c_str());
     }
 
