@@ -133,6 +133,26 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         return Fixture(Path(temporary.name), spirv_tools)
 
+    def test_driver_edit_checks_guard_without_regenerating_version(self):
+        fixture = self.fixture()
+        output = fixture.generated / 'ShaderCacheVersion.cpp'
+        command = [CMAKE, '--build', str(fixture.build), '--target',
+                   output.relative_to(fixture.build).as_posix(), 'shader_recompiler_probe_cache_guard']
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        stamp = fixture.generated / 'guard.stamp'
+        self.assertTrue(stamp.is_file())
+        fixture.version()
+        self.assertEqual(output.read_bytes(), (fixture.build / 'probe-version-1.cpp').read_bytes())
+        fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
+        result = subprocess.run([CMAKE, '--build', str(fixture.build), '--target', 'shader_recompiler_probe'],
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('has not been reviewed', result.stdout + result.stderr)
+        self.assertFalse((fixture.root / 'compiler-invoked').exists())
+        self.assertNotIn('Hashing the shader recompiler sources', result.stdout)
+        fixture.guard.write_text('int fixed;\n', encoding='utf-8')
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
+
     def test_compiler_metadata_queries_and_compilation_guard(self):
         fixture = self.fixture()
         allowed = [('-print-sysroot',), ('--version',), ('-v', '--help'), ('-Wl,--help',), ('-Wl,--version',)]
@@ -248,26 +268,6 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         fixture = self.fixture()
         fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
         self.assertIn('has not been reviewed', fixture.version(False))
-
-    def test_driver_edit_checks_guard_without_regenerating_version(self):
-        fixture = self.fixture()
-        output = fixture.generated / 'ShaderCacheVersion.cpp'
-        command = [CMAKE, '--build', str(fixture.build), '--target',
-                   output.relative_to(fixture.build).as_posix(), 'shader_recompiler_probe_cache_guard']
-        subprocess.run(command, check=True, capture_output=True, timeout=60)
-        stamp = fixture.generated / 'guard.stamp'
-        self.assertTrue(stamp.is_file())
-        fixture.version()
-        self.assertEqual(output.read_bytes(), (fixture.build / 'probe-version-1.cpp').read_bytes())
-        fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
-        result = subprocess.run([CMAKE, '--build', str(fixture.build), '--target', 'shader_recompiler_probe'],
-                                capture_output=True, text=True, timeout=60)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('has not been reviewed', result.stdout + result.stderr)
-        self.assertFalse((fixture.root / 'compiler-invoked').exists())
-        self.assertNotIn('Hashing the shader recompiler sources', result.stdout)
-        fixture.guard.write_text('int fixed;\n', encoding='utf-8')
-        subprocess.run(command, check=True, capture_output=True, timeout=60)
 
     def test_multi_config_builds_separate_versions(self):
         fixture = self.fixture()
