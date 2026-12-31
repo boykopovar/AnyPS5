@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -72,6 +73,7 @@ extern "C" {
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,
     // with their timeout rate; a site that times out once per frame is a lost wake-up.
     void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint64_t waitedNanos, bool timedOut);
+    void KernelAgeWaitTraceForTests_nid_no_patch(std::uint64_t nanos);
 
 }
 
@@ -87,10 +89,20 @@ inline bool KernelTraceWaitEnabled() {
 }
 
 template <class TSleep>
+bool SleepEndedByWake(TSleep& sleep, std::uint64_t nanos) {
+    if constexpr (std::is_same_v<std::invoke_result_t<TSleep&, std::uint64_t>, bool>) {
+        return sleep(nanos);
+    } else {
+        sleep(nanos);
+        return false;
+    }
+}
+
+template <class TSleep>
 void SleepGuestToDeadline(std::uint64_t target, std::uint64_t remaining, std::uint64_t pausedBefore, bool cancellable, TSleep sleep) {
     bool held = false;
     for (;;) {
-        sleep(remaining);
+        if (SleepEndedByWake(sleep, remaining)) return;
         if (KernelGuestClockPausedNanos_nid_no_patch() != pausedBefore) {
             held = true;
             KernelNotifyGuestSleepObserver_nid_no_patch(true);

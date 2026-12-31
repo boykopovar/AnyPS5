@@ -46,6 +46,18 @@ struct DispatchCompletion;
 // The module, layout and pipeline a compute dispatch binds (VulkanDevice::createComputePipeline).
 struct ComputePipelineObjects;
 
+class PipelineBuildClockPause {
+public:
+    explicit PipelineBuildClockPause(bool wanted);
+    ~PipelineBuildClockPause();
+    PipelineBuildClockPause(const PipelineBuildClockPause&) = delete;
+    PipelineBuildClockPause& operator=(const PipelineBuildClockPause&) = delete;
+    static bool Enabled();
+
+private:
+    const bool paused;
+};
+
 struct DeviceQueuePlan {
     std::uint32_t mainCount = 1;
     bool settle = false;
@@ -360,6 +372,7 @@ public:
     // reads them, i.e. wait for every slot: the presenter then retires them before taking the
     // mutex (the same wait under it is only the fallback when the answer changes in between).
     bool PresentWaitsForSlots(const DisplayBuffer* buffer) const;
+    void PrepareDisplayRead(const DisplayBuffer& buffer) const;
     bool AcquireImage();
     bool PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane = nullptr);
     void PresentPixels(std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels);

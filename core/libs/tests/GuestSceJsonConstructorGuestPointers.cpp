@@ -1,5 +1,6 @@
 #include "prx/libSceJson/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -170,6 +171,43 @@ void CheckScalarSetters(Value* value) {
     CHECK(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(value) == TypeNull);
 }
 
+int openedReads = 0;
+
+void CountOpenedReads(std::uintptr_t, std::uintptr_t) {
+    ++openedReads;
+}
+
+void CheckTrappedPage(GuardedPages& pages) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pages.mapped);
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages.mapped, pages.pageSize);
+    if (!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, pages.pageSize) || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountOpenedReads)) {
+        std::fprintf(stderr, "read traps are not available, trapped page not checked\n");
+        return;
+    }
+    auto* value = reinterpret_cast<Value*>(pages.mapped);
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(value);
+    const auto trapped = [&](auto&& call) {
+        openedReads = 0;
+        CHECK(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, pages.pageSize));
+        call();
+        CHECK(openedReads == 1);
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, pages.pageSize);
+    };
+    trapped([&] { _ZN3sce4Json5Value3setEb_nid_no_patch(value, true); });
+    trapped([&] { _ZN3sce4Json5Value3setEl_nid_no_patch(value, -7); });
+    trapped([&] { _ZN3sce4Json5Value3setEm_nid_no_patch(value, 9); });
+    trapped([&] { _ZN3sce4Json5Value3setEd_nid_no_patch(value, 1.5); });
+    CHECK(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(value) == 1.5);
+    trapped([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(value, TypeString); });
+    trapped([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(value); });
+    CHECK(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(value) == TypeNull);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(value);
+    auto* root = reinterpret_cast<RootParam*>(pages.mapped + 128);
+    _ZN3sce4Json9RootParamC1Ev_nid_no_patch(root);
+    trapped([&] { _ZN3sce4Json9RootParamD1Ev_nid_no_patch(root); });
+    CHECK(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pages.mapped, pages.pageSize));
+}
+
 }
 
 int main() {
@@ -279,12 +317,16 @@ int main() {
 
     CHECK(Faults([] { _ZN3sce4Json9RootParamC1Ev_nid_no_patch(nullptr); }));
     CHECK(Faults([] { _ZN3sce4Json9RootParamC2Ev_nid_no_patch(nullptr); }));
+    CHECK(FaultsAs([] { _ZN3sce4Json9RootParamD1Ev_nid_no_patch(nullptr); }, "_ZN3sce4Json9RootParamD1Ev_nid_no_patch"));
+    CHECK(FaultsAs([] { _ZN3sce4Json9RootParamD2Ev_nid_no_patch(nullptr); }, "_ZN3sce4Json9RootParamD2Ev_nid_no_patch"));
     CHECK(Faults([] { _ZN3sce4Json11InitializerC1Ev_nid_no_patch(nullptr); }));
     CHECK(Faults([] { _ZN3sce4Json11InitializerC2Ev_nid_no_patch(nullptr); }));
 
     auto* unmappedRoot = reinterpret_cast<RootParam*>(pages.unmapped);
     CHECK(Faults([&] { _ZN3sce4Json9RootParamC1Ev_nid_no_patch(unmappedRoot); }));
     CHECK(Faults([&] { _ZN3sce4Json9RootParamC2Ev_nid_no_patch(unmappedRoot); }));
+    CHECK(FaultsAs([&] { _ZN3sce4Json9RootParamD1Ev_nid_no_patch(unmappedRoot); }, "_ZN3sce4Json9RootParamD1Ev_nid_no_patch"));
+    CHECK(FaultsAs([&] { _ZN3sce4Json9RootParamD2Ev_nid_no_patch(unmappedRoot); }, "_ZN3sce4Json9RootParamD2Ev_nid_no_patch"));
     CHECK(Faults([&] { _ZN3sce4Json11InitializerC1Ev_nid_no_patch(unmappedInitializer); }));
     CHECK(Faults([&] { _ZN3sce4Json11InitializerC2Ev_nid_no_patch(unmappedInitializer); }));
 
@@ -370,6 +412,7 @@ int main() {
     CHECK(_ZN3sce4Json11s_initparamE_nid_no_patch != nullptr);
 
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(&hostValue);
+    CheckTrappedPage(pages);
     CHECK(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0);
     _ZN3sce4Json11InitializerD1Ev_nid_no_patch(&initializer);
     CHECK(liveAllocations == 0);

@@ -38,6 +38,7 @@ constexpr std::array<std::uint8_t, 4> Background{16, 24, 40, 255};
 constexpr std::size_t GuestBytes = 65536;
 alignas(256) std::array<std::byte, Width * Height * 4> Pixels{};
 std::array<std::uint32_t, 16> HullUserData{0x1000u};
+std::array<std::uint32_t, 8> DomainUserData{};
 
 alignas(256) constexpr std::array<std::uint32_t, 29> LocalCode{
     0xd5480004, 0x02090502, 0xd5480005, 0x02090102, 0xd5480006, 0x02110902, 0xd5480007, 0x02111102,
@@ -585,10 +586,9 @@ struct Stages {
 };
 
 ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SpirvTarget& target, ShaderStage stage, std::span<const std::uint32_t> code, std::uint32_t& pushCursor, const PatchDraw& patches = Triangles, std::uint32_t depthRemapMode = 0u) {
-    static const std::array<std::uint32_t, 8> domainUserData{};
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const bool hull = stage == ShaderStage::TessellationControl;
-    const auto userData = hull ? std::span<const std::uint32_t>(HullUserData) : stage == ShaderStage::TessellationEvaluation ? std::span<const std::uint32_t>(domainUserData) : std::span<const std::uint32_t>();
+    const auto userData = hull ? std::span<const std::uint32_t>(HullUserData) : stage == ShaderStage::TessellationEvaluation ? std::span<const std::uint32_t>(DomainUserData) : std::span<const std::uint32_t>();
     std::optional<ShaderRecompiler::ShaderPixelStageInfo> pixel;
     std::optional<ShaderRecompiler::ShaderVertexStageInfo> vertex;
     std::optional<ShaderRecompiler::GraphicsCompileContext> graphics;
@@ -1022,6 +1022,49 @@ void RequireHullBdaReads(AgcDriver::VulkanDevice& device, const ShaderRecompiler
     address(0u);
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 33> DomainLoadOverRelativePatch{
+    0xf8000941u, 0x00000000u, 0x34020e84u, 0x16020283u, 0xe0341000u, 0x04030a01u, 0xe0341010u, 0x04030c01u,
+    0xe0341020u, 0x04030e01u, 0xbf8c3f70u, 0x08040af2u, 0x08040d02u, 0x10201505u, 0x3e201906u, 0x3e201d02u,
+    0x10221705u, 0x3e221b06u, 0x3e221f02u, 0xd5510012u, 0x040a0d05u, 0x102424ffu, 0x40400000u, 0x7e260280u,
+    0x7e2802f2u, 0xe0300000u, 0x80020700u, 0xbf8c3f70u, 0xf80008cfu, 0x14131110u, 0xf800020fu, 0x14071214u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 57> HullLoadOverWholeQuadMask{
+    0xd7650000u, 0x000100c1u, 0xd7660000u, 0x000200c1u, 0xbf8a0000u, 0x7da206f9u, 0x81060000u, 0xd5480014u,
+    0x02151101u, 0x362402ffu, 0x000000ffu, 0x160028a0u, 0xd5430015u, 0x040224ffu, 0x00000060u, 0xdbfc0000u,
+    0x02000015u, 0x162c2890u, 0xd5430016u, 0x045a24ffu, 0x00000030u, 0xbf8cc07fu, 0xd4c40018u, 0x00022882u,
+    0xbe980a18u, 0xd5010005u, 0x0061ecf4u, 0xe0300000u, 0x80030500u, 0xbf8c3f70u, 0xe0781000u, 0x02020216u,
+    0x7da82881u, 0xbe94047eu, 0xb06a0060u, 0x162602f9u, 0x0086066au, 0xd8d80008u, 0x06000013u, 0xd8dc1008u,
+    0x07000013u, 0xbf8cc07fu, 0x7e300306u, 0x7e320306u, 0x7e340306u, 0x7e360306u, 0x34142484u, 0xbefe0414u,
+    0xe0781000u, 0x0403180au, 0x4a162481u, 0x16161690u, 0x4c1616ffu, 0x00008000u, 0xe0741000u, 0x0202070bu,
+    0xbf810000u,
+};
+
+void RequireLoadsOverRefusedValues(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+    GuestBlock guest;
+    const float blue = 0.5f;
+    std::memcpy(guest.Data(), &blue, sizeof(blue));
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(guest.Address()), static_cast<std::uint32_t>(guest.Address() >> 32u), 256u, 0x3104dfacu};
+    std::copy(descriptor.begin(), descriptor.end(), DomainUserData.begin());
+    std::copy(descriptor.begin(), descriptor.end(), HullUserData.begin() + 12);
+    const PatchDraw patches{{3u, 3u, 1u, 2u, 2u, 4u, 8u}, Indices, 1.0f, 64.0f, 2u, 1u};
+    std::uint32_t cursor = 0;
+    const Stages stages{
+        Compile(target, ShaderStage::Local, LocalCode, cursor, patches),
+        Compile(target, ShaderStage::TessellationControl, HullLoadOverWholeQuadMask, cursor, patches),
+        Compile(target, ShaderStage::TessellationEvaluation, DomainLoadOverRelativePatch, cursor, patches),
+        Compile(target, ShaderStage::Fragment, PixelCode, cursor, patches),
+    };
+    Draw(device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, patches);
+    for (const std::uint32_t patch : {0u, 2u}) {
+        const auto pixel = PixelAt(Column(patch, 0.25f), Row(-0.5f + 1.0f / 3.0f));
+        Require(pixel[0] == 255 && std::abs(pixel[2] - 128) <= 1, "the patch in column " + std::to_string(patch) + " did not show the value its domain program loaded over the relative patch index: " + PixelText(pixel));
+    }
+    DomainUserData.fill(0u);
+    std::fill(HullUserData.begin() + 12, HullUserData.end(), 0u);
+}
+
 Stages CompileLoweredInterior(const ShaderRecompiler::SpirvTarget& target, const PatchDraw& patches) {
     std::uint32_t cursor = 0;
     return {
@@ -1282,6 +1325,7 @@ int main(int argc, char** argv) {
         RequireRelativePatches(*device, target);
         RequireInstancedRelativePatches(*device, target);
         RequireHullBdaReads(*device, target);
+        RequireLoadsOverRefusedValues(*device, target);
         RequireCompareBranches(target);
         device.reset();
         RequireRegisteredMergedStages();

@@ -273,6 +273,33 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+/*
+ * Copyright (C) 2013 Apple Inc. All rights reserved.
+ *
+ * Derived from Source/WebCore/dom/TextNodeTraversal.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
 
 #include "prx/libc/include/General.hpp"
@@ -284,6 +311,7 @@
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -991,6 +1019,7 @@ Ref<Document> CreateDocument(bool isHtmlDocument, const ParserEnvironment& envir
     document->scope.rootNode = document;
     document->scope.documentScope = document;
     document->environment = environment;
+    if (environment.settings) document->settings = WebCoreAbi::ShareSettings(*environment.settings).release();
     InitializeDocument(*document, url, isHtmlDocument ? DocumentClassHTML : 0);
     return Ref<Document>::Adopt(document);
 }
@@ -1263,6 +1292,14 @@ String TextContent(const Node& node, bool convertBreaksToNewlines) {
         current = NextInTree(*current, &node);
     }
     return WtfAbi::MakeString(content);
+}
+
+String ChildTextContent(const ContainerNode& parent) {
+    std::u16string text;
+    for (const Node* child = parent.firstChild; child; child = child->next) {
+        if (IsText(*child)) AppendCharacters(*child, text);
+    }
+    return WtfAbi::MakeString(text);
 }
 
 std::u16string UnitsOf(const StringImpl* string) {
