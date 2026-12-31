@@ -234,9 +234,36 @@ class Commits(unittest.TestCase):
         (source / "file").write_text("two\n")
         with self.assertRaisesRegex(ValueError, "local changes"):
             performance_pair.checkout(self.clone, root, commit)
+        subprocess.run(["git", "-C", str(source), "checkout", "-q", "--", "file"], check=True, capture_output=True)
+        performance_pair.checkout(self.clone, root, commit)
+        (source / "added.cpp").touch()
+        with self.assertRaisesRegex(ValueError, "files of its own"):
+            performance_pair.checkout(self.clone, root, commit)
 
 
 class Build(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(temporary.name)
+
+    def test_build_with_other_options_starts_afresh(self):
+        sources = {"main": Path("one"), "change": Path("two")}
+        with (mock.patch.object(performance_pair.subprocess, "run", return_value=mock.Mock(returncode=0)),
+              contextlib.redirect_stdout(io.StringIO())):
+            performance_pair.build(sources, ["-DA=1"])
+            for name in ("one", "two"):
+                (Path(name) / "build/CMakeCache.txt").touch()
+            performance_pair.build(sources, ["-DA=1"])
+            self.assertTrue(Path("one/build/CMakeCache.txt").exists() and Path("two/build/CMakeCache.txt").exists())
+            performance_pair.build(sources, [])
+            self.assertFalse(Path("one/build/CMakeCache.txt").exists() or Path("two/build/CMakeCache.txt").exists())
+            Path("one/build/performance-pair-options.json").unlink()
+            Path("one/build/CMakeCache.txt").touch()
+            performance_pair.build(sources, [])
+            self.assertFalse(Path("one/build/CMakeCache.txt").exists())
+
     def test_long_source_path_is_rejected_on_windows(self):
         commit = "a" * 40
         for length, message in ((57, "stop"), (58, "71 characters.*shorter --out")):
@@ -279,6 +306,11 @@ class Preflight(unittest.TestCase):
         (package / "sce_sys").mkdir(parents=True)
         (package / "eboot.bin").touch()
         (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "contentVersion": "01.000.000"}))
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("ANYPS5_NO_SHADER_CACHE", "MESA_SHADER_CACHE_DISABLE", "__GL_SHADER_DISK_CACHE"):
+            os.environ.pop(name, None)
         for target, name, value in ((sys.stdout, "isatty", True), (sys.stderr, "isatty", True)):
             patch = mock.patch.object(target, name, return_value=value, create=True)
             patch.start()
@@ -315,6 +347,18 @@ class Preflight(unittest.TestCase):
                                ("has no files under _sd or _sd_mem", ("--saves", str(self.root / "empty")))):
             with self.subTest(message):
                 self.assertIn(message, self.refused(*extra))
+
+    def test_disabled_shader_cache_is_refused_before_the_build(self):
+        with mock.patch.dict(os.environ, {"ANYPS5_NO_SHADER_CACHE": "1"}):
+            self.assertIn("requires enabled shader caches", self.refused())
+        (self.root / "titles.json").write_text(json.dumps({"PPSA00001": {"env": {"MESA_SHADER_CACHE_DISABLE": "true"}}}))
+        self.assertIn("requires enabled shader caches", self.refused("--titles", str(self.root / "titles.json")))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such file names")
+    def test_save_name_that_a_run_refuses_is_named_before_the_build(self):
+        (self.root / "saves/_sd").mkdir(parents=True)
+        (self.root / "saves/_sd/slot:1").touch()
+        self.assertIn("_sd/slot:1 must be a relative path", self.refused("--saves", str(self.root / "saves")))
 
     def test_replaced_compiler_is_not_required(self):
         self.assertIn("started the build", self.refused("--cmake-arg=-DCMAKE_C_COMPILER=clang", "--cmake-arg=-DCMAKE_CXX_COMPILER:STRING=clang++",

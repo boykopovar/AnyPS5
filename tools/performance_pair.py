@@ -84,8 +84,8 @@ def checkout(repo, root, commit):
         git(source, "sparse-checkout", "disable")
     print(f"fetching the submodules of {source}", flush=True)
     git(source, "submodule", "update", "--init", "--recursive")
-    if git(source, "status", "--porcelain", "--untracked-files=no"):
-        raise ValueError(f"{source} has local changes; remove it with git worktree remove")
+    if git(source, "status", "--porcelain"):
+        raise ValueError(f"{source} has local changes or files of its own; remove it with git worktree remove")
     return source
 
 
@@ -96,6 +96,14 @@ def build(sources, cmake_args):
                   "-DBUILD_TESTING=OFF", *cmake_args]) for side, source in sources.items()]
     compile_both = [(side, ["cmake", "--build", str(directory), *target, "--parallel"])
                     for side, directory in builds.items() for target in ((), ("--target", "libs"))]
+    for side, directory in builds.items():
+        options = directory / "performance-pair-options.json"
+        wanted = json.dumps(cmake_args)
+        if directory.exists() and not (options.is_file() and options.read_text(encoding="utf-8") == wanted):
+            print(f"removing {directory}, which was configured with other options", flush=True)
+            title_run.reset_work(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        options.write_text(wanted, encoding="utf-8")
     for side, command in configure + compile_both:
         print("+", subprocess.list2cmdline(command), flush=True)
         if subprocess.run(command).returncode:
@@ -132,6 +140,8 @@ def preflight(args, out):
     entry = titles.setdefault(args.title, {})
     if args.saves:
         entry["files"] = {**entry.get("files", {}), **save_files(args.saves)}
+        title_run.check_files(entry["files"])
+    title_run.require_shader_caches({**os.environ, **entry.get("env", {})})
     content = args.saves or args.content
     lacking = [source["content"] for source in entry.get("files", {}).values()
                if "content" in source and not (content and (content / source["content"]).is_file())]

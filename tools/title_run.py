@@ -1822,6 +1822,14 @@ def performance_phase(executable, work, env, console, seconds, pad=None, capture
                 cleanup={"close_requested": requested_close, "forced": forced}, pad_queued_s=queued)
 
 
+def require_shader_caches(env):
+    settings = {name.upper(): value for name, value in env.items()}
+    if (settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
+            settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
+            settings.get("__GL_SHADER_DISK_CACHE") == "0"):
+        raise ValueError("clean performance capture requires enabled shader caches; remove cache-disabling settings")
+
+
 def run_performance_title(executable, work, run_dir, seconds, extra_env, window_kind, window,
                           scene, warmup_seconds, title_id, content_version=None, pad=None, console=None):
     import performance_capture
@@ -1832,11 +1840,7 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     settings = {"MESA_SHADER_CACHE_DIR": str(cache), "__GL_SHADER_DISK_CACHE_PATH": str(cache), **extra_env}
     env, removed = performance_capture.clean_environment(os.environ, settings, run_dir, window_kind, window)
     ab_warnings = performance_capture.ab_schedule_warnings(env)
-    cache_settings = {name.upper(): value for name, value in env.items()}
-    if (cache_settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
-            cache_settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
-            cache_settings.get("__GL_SHADER_DISK_CACHE") == "0"):
-        raise ValueError("clean performance capture requires enabled shader caches; remove cache-disabling settings")
+    require_shader_caches(env)
     warmup_env = dict(env, APS5_TRACE_DIR=str(warmup))
     warmup_env.pop("APS5_TRACE_FRAMES", None)
     warmup_env.pop("APS5_TRACE_SECONDS", None)
