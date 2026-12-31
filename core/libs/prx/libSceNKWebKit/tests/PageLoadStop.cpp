@@ -84,11 +84,17 @@ void TestStop() {
         scene.LoadURL("slow");
         scene.RunUntil({"\ncommit"});
         scene.Take();
-        const auto events = scene.RunURL("a.html");
+        auto events = scene.RunURL("a.html");
         RequirePart(events, stopped.substr(0, stopped.find('|')));
         RequirePart(events, "\nbroken WebKitErrorDomain 302 'Load request cancelled' slow | ");
-        if (events.find("\nfinish") == std::string::npos) scene.RunUntil({"\nfinish"});
-        Require(TitleOf(scene) == "A");
+        const auto end = std::chrono::steady_clock::now() + kLongestWait;
+        while ((events.find("\nfinish | a.html ") == std::string::npos || TitleOf(scene) != "A") && std::chrono::steady_clock::now() < end) {
+            RunUntilIdle();
+            WaitShortly();
+            events += scene.Take();
+        }
+        RequirePart(events, "\nfinish | a.html ");
+        RequireText(TitleOf(scene), "A");
     }
     {
         NetworkScene scene;
