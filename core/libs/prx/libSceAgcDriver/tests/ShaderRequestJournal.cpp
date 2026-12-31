@@ -366,6 +366,8 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(writer.Record(vsReq), "vertex instance step rate variant was not recorded");
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
+    psReq.context.pixel->stencilOperationValueCombines = true;
+    Require(writer.Record(psReq), "pixel stencil operand variant was not recorded");
 
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
@@ -373,9 +375,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 8u, "unexpected request record count");
+    Require(stats.requestRecords == 9u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 8u, "unexpected loaded request count");
+    Require(loaded.size() == 9u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -396,6 +398,10 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(ps.pixel->sampleOrder == std::array<std::uint32_t, 4>{3u, 2u, 1u, 0u}, "pixel sampleOrder mismatch");
     Require(ps.graphics.has_value() && ps.graphics->emulateBarycentrics, "pixel emulateBarycentrics mismatch");
     Require(ps.graphics->specializedImageSelectors, "pixel specialized image selectors mismatch");
+    Require(!ps.pixel->stencilOperationValueCombines, "absent pixel stencil operand mismatch");
+    const auto& combined = loaded[8];
+    Require(combined.pixel && combined.pixel->stencilOperationValueCombines && combined.requestId != ps.requestId, "pixel stencil operand mismatch");
+    Require(combined.codeId == ps.codeId && combined.pixel->stencilOperationValueExport && combined.pixel->targetMerges == ps.pixel->targetMerges && combined.pixel->sampleOrder == ps.pixel->sampleOrder, "pixel stencil operand variant fields mismatch");
 
     const auto& vs = loaded[2];
     Require(vs.stage == ShaderStage::Vertex && vs.vertex.has_value(), "vertex stage missing");
