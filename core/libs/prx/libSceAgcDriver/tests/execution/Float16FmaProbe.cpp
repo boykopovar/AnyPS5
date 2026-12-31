@@ -174,6 +174,9 @@ void VerifySpirv() {
     Require(native.glsl == 2u && native.khr == 0u, "f16 fma probe: a target with float16FusedFma has " + std::to_string(native.glsl) + " f16vec2 Fma, expected 2");
     capabilities.push_back(spv::CapabilityFMAKHR);
     target.supportedCapabilities = capabilities;
+    const auto singleOnly = PairForms(Compile(target).spirv.Copy());
+    Require(singleOnly.glsl == 2u && singleOnly.khr == 0u, "f16 fma probe: a target with FMAKHR for f32 only and float16FusedFma does not use the f16vec2 Fma");
+    target.fmaFloat16 = true;
     const auto khr = PairForms(Compile(target).spirv.Copy());
     Require(khr.glsl == 0u && khr.khr == 2u, "f16 fma probe: a target with FMAKHR does not keep OpFmaKHR");
 }
@@ -211,7 +214,7 @@ int main(int argc, char** argv) {
             std::puts("f16 fma probe: skipped, the device has no native f16 with RTE rounding and kept denormals");
             return VulkanTestSkipped;
         }
-        if (!supports(spv::CapabilityFMAKHR)) {
+        if (!supports(spv::CapabilityFMAKHR) || !target.fmaFloat16) {
             const auto probe = AgcDriver::ProbeFloat16FusedFma(*device, target);
             std::printf("f16 fma probe: %u of %u results differ from the fused result; the device uses the %s form\n", probe.mismatches, probe.compared, target.float16FusedFma ? "native" : "emulated");
             const bool probed = target.maxWorkgroupSize[0] >= AgcDriver::Float16FmaProbeThreads && target.maxWorkgroupInvocations >= AgcDriver::Float16FmaProbeThreads;
@@ -229,6 +232,7 @@ int main(int argc, char** argv) {
         }
         auto emulatedTarget = target;
         emulatedTarget.float16FusedFma = false;
+        emulatedTarget.fmaFloat16 = false;
         std::vector<std::uint32_t> withoutFma;
         std::ranges::copy_if(target.supportedCapabilities, std::back_inserter(withoutFma), [](std::uint32_t capability) { return capability != spv::CapabilityFMAKHR; });
         emulatedTarget.supportedCapabilities = withoutFma;

@@ -633,6 +633,15 @@ char* GuestZoneName(int index) {
 }
 }
 
+int GuestZoneIsDst_nid_no_patch(std::string_view name) {
+    const ZoneScope zone;
+    for (int index = 0; index < 2; ++index) {
+        const char* candidate = GuestZoneName(index);
+        if (candidate != nullptr && name == candidate) return index;
+    }
+    return -1;
+}
+
 std::string GuestLocale::FormatTimeConversion(const GuestTm& time, const char* format, char conversion) {
     std::optional<ZoneScope> zone;
     if (conversion == 'z' || conversion == 'Z' ||

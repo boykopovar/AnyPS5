@@ -72,7 +72,7 @@ if(BUILD_TESTING)
         if(testName STREQUAL "dragimagebefore9" OR testName STREQUAL "path")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libcairo)
         endif()
-        if(testName STREQUAL "asyncfilestream")
+        if(testName STREQUAL "asyncfilestream" OR testName STREQUAL "filehandle")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel)
         endif()
         add_test(NAME nkwebkit_${testName} COMMAND nkwebkit_${testName}_tests)
@@ -136,7 +136,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(nkwebkit_wtftext_allocation_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation/WtfTextAllocation.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/StringBuilder.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfNumberFormat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/StringBuilder.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfAtomString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfNumberFormat.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/CharactersToNumber.cpp)
     target_include_directories(nkwebkit_wtftext_allocation_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(nkwebkit_wtftext_allocation_tests PRIVATE libc)
@@ -157,6 +157,30 @@ if(BUILD_TESTING)
     set_tests_properties(nkwebkit_wtfmemorypressure_limits PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(nkwebkit_wtfmemorypressure_limits PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
+    endif()
+
+    add_test_executable(nkwebkit_sessionhistory_encoding_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/session/SessionHistoryEncoding.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SessionHistoryEncoding.cpp)
+    target_include_directories(nkwebkit_sessionhistory_encoding_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(nkwebkit_sessionhistory_encoding_tests PRIVATE libc)
+    configure_windows_unwind(nkwebkit_sessionhistory_encoding_tests)
+    add_test(NAME nkwebkit_sessionhistory_encoding COMMAND nkwebkit_sessionhistory_encoding_tests)
+    set_tests_properties(nkwebkit_sessionhistory_encoding PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(nkwebkit_sessionhistory_encoding PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(nkwebkit_page_sessionstate_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/session/PageSessionState.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SessionHistoryEncoding.cpp)
+    target_include_directories(nkwebkit_page_sessionstate_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(nkwebkit_page_sessionstate_tests PRIVATE libSceNKWebKit libc)
+    configure_windows_unwind(nkwebkit_page_sessionstate_tests)
+    add_test(NAME nkwebkit_page_sessionstate COMMAND nkwebkit_page_sessionstate_tests)
+    set_tests_properties(nkwebkit_page_sessionstate PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(nkwebkit_page_sessionstate PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
     endif()
 endif()

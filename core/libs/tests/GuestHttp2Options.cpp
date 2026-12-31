@@ -11,6 +11,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 static constexpr int InvalidId = static_cast<int>(0x817B1100);
 static constexpr int NotFound = static_cast<int>(0x817B1025);
 static constexpr int InvalidValue = static_cast<int>(0x817B11FE);
+static constexpr int UnsupportedScheme = static_cast<int>(0x817B1061);
 static constexpr int HttpInvalidValue = static_cast<int>(0x804311FE);
 
 template <typename TCall>
@@ -161,6 +162,38 @@ int main() {
     Require(sceHttp2SetRequestContentLength(sized, 42) == 0);
     Require(sceHttp2DeleteRequest(sized) == 0);
     Require(sceHttp2SetRequestContentLength(sized, 42) == InvalidId);
+
+    for (const char* url : {"account/openid/token/", "", "ftp://localhost/"}) {
+        const int unsupported = sceHttp2CreateRequestWithURL(tmpl, "GET", url, 0);
+        Require(unsupported > 0);
+        Require(sceHttp2SendRequest(unsupported, nullptr, 0) == UnsupportedScheme);
+        Require(sceHttp2DeleteRequest(unsupported) == 0);
+
+        const int asynchronous = sceHttp2CreateRequestWithURL(tmpl, "GET", url, 0);
+        Require(asynchronous > 0);
+        Require(sceHttp2SendRequestAsync(asynchronous, nullptr, 0, nullptr, nullptr) == 0);
+        Http2AsyncResult completion{};
+        std::uint32_t timeout = 5000000;
+        Require(sceHttp2WaitAsync(asynchronous, &completion, &timeout, nullptr) == 0);
+        Require(completion.result == UnsupportedScheme);
+        Require(sceHttp2AbortRequest(asynchronous) == 0);
+        Require(sceHttp2DeleteRequest(asynchronous) == 0);
+
+        const int partial = sceHttp2CreateRequestWithURL(tmpl, "POST", url, 2);
+        Require(partial > 0);
+        Require(sceHttp2SendRequest(partial, "a", 1) == UnsupportedScheme);
+        Require(sceHttp2DeleteRequest(partial) == 0);
+
+        const int partialAsync = sceHttp2CreateRequestWithURL(tmpl, "POST", url, 2);
+        Require(partialAsync > 0);
+        Require(sceHttp2SendRequestAsync(partialAsync, "a", 1, nullptr, nullptr) == 0);
+        completion = {};
+        timeout = 5000000;
+        Require(sceHttp2WaitAsync(partialAsync, &completion, &timeout, nullptr) == 0);
+        Require(completion.result == UnsupportedScheme);
+        Require(sceHttp2AbortRequest(partialAsync) == 0);
+        Require(sceHttp2DeleteRequest(partialAsync) == 0);
+    }
 
     Require(sceHttp2DeleteRequest(request) == 0);
     Require(sceHttp2SetRequestContentLength(tmpl, 42) == 0);
