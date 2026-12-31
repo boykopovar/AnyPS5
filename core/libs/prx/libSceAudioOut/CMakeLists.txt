@@ -13,6 +13,7 @@ add_library(libSceAudioOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Mastering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2System.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/InventoryExports.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/TrophyChime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Unimplemented.cpp
 )
 
@@ -20,7 +21,7 @@ target_include_directories(libSceAudioOut PRIVATE
         ${LIBS_INCLUDE_DIR}
         ${ANYPS5_SDL2_INCLUDE_DIR}
 )
-target_link_libraries(libSceAudioOut PRIVATE libc libkernel libScePad SDL2-static)
+target_link_libraries(libSceAudioOut PRIVATE libc libkernel libSceAgcDriver libScePad SDL2-static)
 configure_windows_unwind(libSceAudioOut)
 
 if(BUILD_TESTING)

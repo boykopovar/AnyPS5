@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TrophyChimePlayer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
 #include "Decoder/Png.hpp"
 #include <algorithm>
@@ -348,6 +349,8 @@ void trophyTimingTests() {
     const VkExtent2D resized{1920, 1080};
     auto now = std::chrono::steady_clock::time_point{} + 1h;
     AgcDriver::TrophyOverlay overlay;
+    static int chimes = 0;
+    AgcDriverSetTrophyChimePlayer_nid_no_patch([] { ++chimes; });
     const auto next = [&](VkExtent2D size) {
         for (int attempt = 0; attempt < 5000; ++attempt) {
             if (const auto* card = overlay.Current(size, false, false, now)) return card;
@@ -409,6 +412,8 @@ void trophyTimingTests() {
         require(overlay.Current(resized, false, false, now) == nullptr, "more than 32 trophy notices were queued");
         std::this_thread::sleep_for(1ms);
     }
+    AgcDriverSetTrophyChimePlayer_nid_no_patch(nullptr);
+    require(chimes == 32, "a trophy notice did not chime exactly once");
 }
 
 void layoutTests() {

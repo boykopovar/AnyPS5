@@ -763,7 +763,6 @@ target_include_directories(libSceAgcDriver INTERFACE
 )
 
 target_link_libraries(libSceAgcDriver PRIVATE
-        libSceAudioOut
         libSceNpTrophy
         libSceNpTrophy2
         freetype

@@ -35,10 +35,6 @@
 
 #include "prx/libSceAudioOut/include/TrophyChime.hpp"
 
-void PlayTrophyChime_nid_no_patch() {
-    trophyChime.Play();
-}
-
 static constexpr int PORT_TYPE_MAIN = 0;
 static constexpr int PORT_TYPE_BGM = 1;
 static constexpr int PORT_TYPE_VOICE = 2;

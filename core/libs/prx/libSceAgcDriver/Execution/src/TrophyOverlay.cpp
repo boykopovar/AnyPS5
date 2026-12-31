@@ -1,5 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
-#include "prx/libSceAudioOut/include/TrophyChime.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TrophyChimePlayer.hpp"
 #include "Decoder/Png.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceIme/include/ImeHostText.hpp"
@@ -9,6 +9,12 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+
+static std::atomic<void (*)()> chimePlayer{};
+
+void AgcDriverSetTrophyChimePlayer_nid_no_patch(void (*player)()) {
+    chimePlayer.store(player);
+}
 
 namespace AgcDriver {
 
@@ -247,7 +253,8 @@ const OverlayLayout* TrophyOverlay::Current(VkExtent2D extent, bool obstructed, 
         }
         if (expires == std::chrono::steady_clock::time_point{}) {
             expires = now + 4600ms;
-            if (!shown.rects.empty()) PlayTrophyChime_nid_no_patch();
+            const auto play = chimePlayer.load();
+            if (play && !shown.rects.empty()) play();
         }
         return nullptr;
     }

@@ -10,8 +10,6 @@
 #include <numbers>
 #include <type_traits>
 
-extern "C" void PlayTrophyChime_nid_no_patch();
-
 class TrophyChime {
     using Clock = std::chrono::steady_clock;
     std::atomic<bool> active{};
