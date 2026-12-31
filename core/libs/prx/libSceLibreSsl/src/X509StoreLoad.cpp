@@ -430,4 +430,50 @@ int StoreLoadLocations_nid_no_patch(LibreSslX509Store* store, const char* file, 
     return 1;
 }
 
+LibreSslStack* ReadInfoBio_nid_no_patch(Bio* bio, LibreSslStack* list) {
+    return ReadInfoBio(bio, list);
+}
+
+int StoreLoadMem_nid_no_patch(LibreSslX509Store* store, const void* buffer, int length) {
+    if (!store) return 0;
+    auto* const input = BIO_new_mem_buf_nid_postfix(buffer, length);
+    if (!input) {
+        PutX509Error(PemLibraryFailure);
+        return 0;
+    }
+    LibreSslStack* infos = nullptr;
+    try {
+        infos = ReadInfoBio(input, nullptr);
+    } catch (...) {
+        BIO_free_nid_postfix(input);
+        throw;
+    }
+    BIO_free_nid_postfix(input);
+    if (!infos) {
+        PutX509Error(PemLibraryFailure);
+        return 0;
+    }
+    int count = 0;
+    bool failed = false;
+    try {
+        for (int index = 0; index < ElementCount(infos); ++index) {
+            LibreSslX509Info* const item = InfoAt(infos, index);
+            if (item->certificate) {
+                if (!X509_STORE_add_cert_nid_postfix(store, item->certificate)) {
+                    failed = true;
+                    break;
+                }
+                ++count;
+            }
+            if (item->crl) NotImplemented_nid_no_patch("SSL_CTX_load_verify_mem: a certificate revocation list in memory");
+        }
+    } catch (...) {
+        ReleaseInfos(infos, true, false);
+        throw;
+    }
+    ReleaseInfos(infos, true, true);
+    if (count == 0) PutX509Error(PemLibraryFailure);
+    return (!failed && count != 0) ? 1 : 0;
+}
+
 }
