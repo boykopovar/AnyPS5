@@ -3082,6 +3082,51 @@ int main() {
         Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-ramp-down silent render");
         Require(std::all_of(outA.begin(), outA.end(), [](float v) { return v == 0.0f; }), "deactivated path is silent after ramp-down");
 
+        std::array<float, 1024> tonePcm{};
+        for (std::size_t i = 0; i < tonePcm.size(); ++i) tonePcm[i] = std::sin(static_cast<float>(i % 8) * 0.78539816f);
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recTone{tonePcm.data(), sizeof(tonePcm), 0, {}};
+        const AudioPropagation::Attribute attrTone{4, 0, &recTone, 24, 0, 0};
+        Require(sceAudioPropagationSourceSetAudioPath(pathA, &fracPath, 1.0f) == 0, "reactivate filtered path");
+        for (int frame = 0; frame < 6; ++frame) {
+            if (frame == 5) Require(sceAudioPropagationSourceSetAudioPath(pathA, &invalidPath, 0.0f) == 0, "deactivate filtered path during a tone");
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrTone, 1) == 0 && sceAudioPropagationSourceSetAttributes(srcB, &attrTone, 1) == 0, "tone pcm");
+            outA.fill(0.0f);
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0, "tone render");
+        }
+        float tonePeak = 0.0f;
+        for (std::size_t i = 0; i < 1024; ++i) tonePeak = std::max(tonePeak, std::fabs(outB[i]));
+        Require(tonePeak > 0.0f, "the filtered tone is audible");
+        for (std::size_t i = 0; i < 1024; ++i) {
+            const float faded = outB[i] * (1.0f - static_cast<float>(i) / 1024.0f);
+            Require(std::fabs(outA[i] - faded) <= tonePeak * 0.01f, "a deactivated path fades out with its material filter");
+        }
+
+        const auto dryPath = makeThreePoint(registerMat({}), 10.0f, 5.0f, 5.0f);
+        const auto shorterPath = makeThreePoint(filteredMat, 10.0f, 5.0f, 0.0f);
+        const auto renderPair = [&] {
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrTone, 1) == 0 && sceAudioPropagationSourceSetAttributes(srcB, &attrTone, 1) == 0, "paired tone input");
+            outA.fill(0.0f);
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0, "paired tone render");
+        };
+        for (const auto* temporary : {&dryPath, &shorterPath}) {
+            Require(sceAudioPropagationSourceSetAudioPath(pathA, &fracPath, 1.0f) == 0, "restore filtered path A");
+            Require(sceAudioPropagationSourceSetAudioPath(pathB, &fracPath, 1.0f) == 0, "restore filtered path B");
+            renderPair();
+            renderPair();
+            std::array<AudioPropagation::PathEntry, 2> changes{};
+            changes[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, pathA, temporary, 1.0f, 0};
+            changes[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, pathA, &fracPath, 0.0f, 0};
+            Require(sceAudioPropagationSourceSetAudioPaths(srcA, changes.data(), 2) == 0, "replace then silence the same path");
+            Require(sceAudioPropagationSourceSetAudioPath(pathB, &fracPath, 0.0f) == 0, "silence the reference path");
+            renderPair();
+            Require(std::any_of(outB.begin(), outB.end(), [](float v) { return std::fabs(v) > 0.0f; }), "the reference fade is audible");
+            for (std::size_t i = 0; i < outA.size(); ++i) {
+                Require(std::fabs(outA[i] - outB[i]) <= 1e-6f, "a superseded path update changed the fade");
+            }
+        }
+
         const auto nanPath = makeThreePoint(nanMat, 10.0f, 5.0f, 0.0f);
         Require(sceAudioPropagationSourceSetAudioPath(pathB, &nanPath, 1.0f) == 0, "nan material path");
         outB.fill(0.0f);

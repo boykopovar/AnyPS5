@@ -88,10 +88,6 @@ static std::string Rejection(TCall&& call) {
     return {};
 }
 
-static bool NotImplemented(const std::string& message) {
-    return message.ends_with(" not implemented");
-}
-
 static bool Faults(const std::string& message) {
     return message.find(" called with an input the console module faults on") != std::string::npos;
 }
@@ -437,6 +433,157 @@ static std::uint64_t APS5_VABI ReadNothing(FreeType::GuestStreamRec*, std::uint6
     return 0;
 }
 
+struct ForeignDriver {
+    const void* const* clazz;
+    std::span<const unsigned char> font;
+    const void* service = nullptr;
+    unsigned loads = 0;
+    bool failRead = false;
+};
+
+static const void* APS5_VABI ForeignInterface(void* module, const char* name) {
+    Require(std::strcmp(name, "sfnt-table") == 0);
+    return static_cast<ForeignDriver*>(module)->service;
+}
+
+static int APS5_VABI LoadForeignTable(FreeType::GuestFaceRec* face, std::uint64_t tag, std::int64_t offset, std::uint8_t* buffer, std::uint64_t* length) {
+    auto& driver = *static_cast<ForeignDriver*>(face->driver);
+    ++driver.loads;
+    Require(offset == 0 && length != nullptr);
+    const auto read32 = [&](std::size_t at) {
+        return std::uint32_t{driver.font[at]} << 24 | std::uint32_t{driver.font[at + 1]} << 16 | std::uint32_t{driver.font[at + 2]} << 8 | driver.font[at + 3];
+    };
+    std::size_t start = 0;
+    std::size_t size = driver.font.size();
+    if (tag) {
+        const std::size_t count = std::size_t{driver.font[4]} << 8 | driver.font[5];
+        std::size_t entry = 0;
+        while (entry < count && read32(12 + 16 * entry) != tag) ++entry;
+        if (entry == count) return FT_Err_Table_Missing;
+        start = read32(12 + 16 * entry + 8);
+        size = read32(12 + 16 * entry + 12);
+    }
+    if (*length == 0) {
+        *length = size;
+        return 0;
+    }
+    Require(buffer != nullptr && *length == size);
+    if (driver.failRead) return FT_Err_Invalid_Stream_Operation;
+    std::memcpy(buffer, driver.font.data() + start, size);
+    return 0;
+}
+
+static void CheckForeignFont(const Api& api, FreeType::GuestFaceRec& foreign, std::span<const unsigned char> payload) {
+    FaceGenericState previous{&foreign};
+    foreign.generic = {&previous, FinalizeGuestGeneric};
+    auto* face = api.cachedFace(&foreign);
+    Require(face && previous.calls == 1 && foreign.generic.data == face);
+    Require(api.cachedFace(&foreign) == face && previous.calls == 1);
+    Require(hb_face_get_upem(face) == 2048 && hb_face_get_index(face) == 0x20000);
+    Require(hb_face_get_glyph_count(face) == 3);
+    auto* table = hb_face_reference_table(face, HB_TAG('T', 'E', 'S', 'T'));
+    CheckData(table, reinterpret_cast<const char*>(payload.data()), static_cast<unsigned>(payload.size()));
+    hb_blob_destroy(table);
+    table = hb_face_reference_table(face, HB_TAG('M', 'I', 'S', 'S'));
+    Require(hb_blob_get_length(table) == 0);
+    hb_blob_destroy(table);
+    hb_user_data_key_t key{};
+    Owner owner;
+    Require(hb_face_set_user_data(face, &key, &owner, [](void* object) { Destroy(object); }, false));
+    api.destroyFace(face);
+    api.destroyFace(face);
+    Require(owner.destroyed == 0);
+    foreign.generic.finalizer(&foreign);
+    Require(owner.destroyed == 1);
+    foreign.generic = {};
+}
+
+static void CheckForeignFace(const Api& api) {
+    const auto payload = FontFixture::Words({0, 0x1234, 0xFEFF});
+    const auto bytes = FontFixture::BuildFont(3, {{"TEST", payload}});
+    FreeType::GuestStreamRec stream{};
+    stream.base = const_cast<std::uint8_t*>(bytes.data());
+    stream.size = bytes.size();
+    FreeType::GuestFaceRec foreign{};
+    foreign.face_index = 0x20000;
+    foreign.units_per_EM = 2048;
+    foreign.stream = &stream;
+    CheckForeignFont(api, foreign, payload);
+
+    const std::array<const void*, 3> service{std::bit_cast<const void*>(&LoadForeignTable), nullptr, nullptr};
+    std::array<const void*, 9> moduleClass{};
+    moduleClass[8] = std::bit_cast<const void*>(&ForeignInterface);
+    ForeignDriver driver{moduleClass.data(), bytes, service.data()};
+    stream = {};
+    stream.read = ReadNothing;
+    foreign.driver = &driver;
+    foreign.face_flags = FT_FACE_FLAG_SFNT;
+    CheckForeignFont(api, foreign, payload);
+    Require(driver.loads > 0);
+
+    const auto tableLength = [&] {
+        auto* face = api.cachedFace(&foreign);
+        auto* table = hb_face_reference_table(face, HB_TAG('T', 'E', 'S', 'T'));
+        const auto length = hb_blob_get_length(table);
+        hb_blob_destroy(table);
+        api.destroyFace(face);
+        foreign.generic.finalizer(&foreign);
+        foreign.generic = {};
+        return length;
+    };
+    Require(tableLength() == payload.size());
+    driver.failRead = true;
+    Require(tableLength() == 0);
+    driver.failRead = false;
+    driver.service = nullptr;
+    Require(tableLength() == 0);
+    driver.service = service.data();
+    moduleClass[8] = nullptr;
+    Require(tableLength() == 0);
+    moduleClass[8] = std::bit_cast<const void*>(&ForeignInterface);
+    foreign.face_flags = 0;
+    driver.loads = 0;
+    Require(tableLength() == 0 && driver.loads == 0);
+}
+
+#ifndef _WIN32
+static void CheckForeignFreeType(const Api& api) {
+    const auto payload = FontFixture::Words({0, 0x1234, 0xFEFF});
+    const auto bytes = FontFixture::BuildFont(3, {{"TEST", payload}});
+    FT_Library library = nullptr;
+    Require(FT_Init_FreeType(&library) == 0);
+    for (const bool callback : {false, true}) {
+        FT_StreamRec stream{};
+        stream.base = callback ? nullptr : const_cast<unsigned char*>(bytes.data());
+        stream.size = bytes.size();
+        stream.descriptor.pointer = const_cast<unsigned char*>(bytes.data());
+        if (callback) {
+            stream.read = [](FT_Stream source, unsigned long offset, unsigned char* buffer, unsigned long count) -> unsigned long {
+                if (count) std::memcpy(buffer, static_cast<const unsigned char*>(source->descriptor.pointer) + offset, count);
+                return count;
+            };
+        }
+        FT_Open_Args args{};
+        args.flags = FT_OPEN_STREAM;
+        args.stream = &stream;
+        FT_Face native = nullptr;
+        Require(FT_Open_Face(library, &args, 0, &native) == 0);
+        auto* face = api.cachedFace(reinterpret_cast<FreeType::GuestFaceRec*>(native));
+        Require(face && native->generic.data == face);
+        Require(hb_face_get_upem(face) == native->units_per_EM && hb_face_get_glyph_count(face) == 3);
+        auto* table = hb_face_reference_table(face, HB_TAG('T', 'E', 'S', 'T'));
+        CheckData(table, reinterpret_cast<const char*>(payload.data()), static_cast<unsigned>(payload.size()));
+        hb_blob_destroy(table);
+        hb_user_data_key_t key{};
+        Owner owner;
+        Require(hb_face_set_user_data(face, &key, &owner, [](void* object) { Destroy(object); }, false));
+        api.destroyFace(face);
+        Require(owner.destroyed == 0 && FT_Done_Face(native) == 0 && owner.destroyed == 1);
+    }
+    Require(FT_Done_FreeType(library) == 0);
+}
+#endif
+
 static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     constexpr auto tag = HB_TAG('T', 'E', 'S', 'T');
     const auto payload = FontFixture::Words({0, 0x1234, 0xFEFF});
@@ -459,13 +606,22 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(other && other != cached && second->generic.data == other);
     auto copy = *first;
     copy.stream = nullptr;
-    Require(NotImplemented(Rejection([&] { api.cachedFace(&copy); })) && copy.generic.data == cached);
+    Require(api.cachedFace(&copy) == cached && copy.generic.data == cached);
+    api.destroyFace(cached);
     const ReadOnlyFace readOnlyCopy(copy);
-    Require(NotImplemented(Rejection([&] { api.cachedFace(readOnlyCopy.face); })));
+    Require(api.cachedFace(readOnlyCopy.face) == cached);
+    api.destroyFace(cached);
     FreeType::GuestStreamRec stream{};
     FreeType::GuestFaceRec foreign{};
     foreign.stream = &stream;
-    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
+    const auto createsEmpty = [&] {
+        auto* face = api.cachedFace(&foreign);
+        Require(face && foreign.generic.data == face && hb_face_get_glyph_count(face) == 0);
+        api.destroyFace(face);
+        foreign.generic.finalizer(&foreign);
+        foreign.generic = {};
+    };
+    createsEmpty();
     const ReadOnlyFace readOnlyForeign(foreign);
     Require(Faults(Rejection([&] { api.cachedFace(readOnlyForeign.face); })));
     auto* const unreadable = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
@@ -475,13 +631,13 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     stream.base = unreadable;
     for (const std::uint64_t size : {std::uint64_t{3}, std::uint64_t{1} << 31, std::uint64_t{1} << 32}) {
         stream.size = size;
-        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+        createsEmpty();
     }
     stream.size = 4;
     Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
     std::array<std::uint8_t, 4> data{};
     stream.base = data.data();
-    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    createsEmpty();
     const GuardedBytes guarded;
     constexpr std::array<std::array<std::uint8_t, 4>, 4> singleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
     for (const auto& sfnt : singleFontTags) {
@@ -489,17 +645,23 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
         stream.size = 12;
         Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
         stream.size = 11;
-        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+        createsEmpty();
         const std::array<std::uint8_t, 6> counted{sfnt[0], sfnt[1], sfnt[2], sfnt[3], 0, 0};
         stream.base = guarded.Before(counted);
         stream.size = 12;
-        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+        createsEmpty();
     }
     stream.base = guarded.Before(std::array<std::uint8_t, 4>{'T', 'E', 'S', 'T'});
-    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    createsEmpty();
     stream.base = unreadable;
     stream.read = ReadNothing;
-    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
+    createsEmpty();
+    foreign.face_flags = FT_FACE_FLAG_SFNT;
+    auto* lazy = api.cachedFace(&foreign);
+    Require(lazy && foreign.generic.data == lazy);
+    Require(Faults(Rejection([&] { hb_blob_destroy(hb_face_reference_table(lazy, tag)); })));
+    api.destroyFace(lazy);
+    foreign.generic.finalizer(&foreign);
 
     FT_Library nativeLibrary = nullptr;
     FT_Face nativeFace = nullptr;
@@ -590,6 +752,10 @@ int main(int argc, char** argv) try {
     CheckFaceContextIsolation(api);
     CheckEmptyFaces(api);
     CheckCachedFace(api, ft);
+    CheckForeignFace(api);
+#ifndef _WIN32
+    CheckForeignFreeType(api);
+#endif
 #ifdef _WIN32
     Require(FreeLibrary(freeType) != 0);
     Require(FreeLibrary(module) != 0);

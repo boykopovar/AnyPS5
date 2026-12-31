@@ -7,8 +7,11 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace NKWebKit {
+
+class PageLoader;
 
 class Preferences final : public ObjectOf<ObjectType::Preferences> {
 public:
@@ -26,12 +29,18 @@ public:
     void SetInternalDebugFeature(std::u16string_view key, bool value);
     void EnableAllExperimentalFeatures();
     void ResetAllInternalDebugFeatures();
+    Retained<Preferences> ExactCopy() const;
+    void AddPage(PageLoader& page) { pages.push_back(&page); }
+    void RemovePage(PageLoader& page) { std::erase(pages, &page); }
 
 private:
+    bool assign(std::u16string_view key, Value value);
+    void didChange() const;
     const Value* findValue(std::u16string_view key, std::size_t type) const;
     StringValue identifier;
     std::map<std::u16string, Value, std::less<>> values;
     std::map<std::u16string, Value, std::less<>> overriddenDefaults;
+    std::vector<PageLoader*> pages;
 };
 
 }  // namespace NKWebKit

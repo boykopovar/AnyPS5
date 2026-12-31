@@ -708,26 +708,31 @@ int ContentType(const Asn1Object_nid_no_patch* object) {
 
 void FreePkcs7(LibreSsl3Pkcs7* pkcs7) {
     if (!pkcs7) return;
-    if (pkcs7->d) {
-        const int type = ContentType(pkcs7->type);
+    LibreSsl3Pkcs7 local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, pkcs7, sizeof(local));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    if (local.d) {
+        const int type = ContentType(local.type);
         if (type == DataType) {
-            FreeString(static_cast<Asn1String*>(pkcs7->d));
+            FreeString(static_cast<Asn1String*>(local.d));
         } else if (type == SignedType) {
-            FreeSigned(static_cast<LibreSsl3Pkcs7Signed*>(pkcs7->d));
+            FreeSigned(static_cast<LibreSsl3Pkcs7Signed*>(local.d));
         } else if (type == EnvelopedType) {
-            FreeEnvelope(static_cast<LibreSsl3Pkcs7Envelope*>(pkcs7->d));
+            FreeEnvelope(static_cast<LibreSsl3Pkcs7Envelope*>(local.d));
         } else if (type == SignedAndEnvelopedType) {
-            FreeSignEnvelope(static_cast<LibreSsl3Pkcs7SignEnvelope*>(pkcs7->d));
+            FreeSignEnvelope(static_cast<LibreSsl3Pkcs7SignEnvelope*>(local.d));
         } else if (type == EncryptedType) {
-            FreeEncrypted(static_cast<LibreSsl3Pkcs7Encrypt*>(pkcs7->d));
+            FreeEncrypted(static_cast<LibreSsl3Pkcs7Encrypt*>(local.d));
         } else if (type == DigestType) {
-            FreeDigest(static_cast<LibreSsl3Pkcs7Digest*>(pkcs7->d));
+            FreeDigest(static_cast<LibreSsl3Pkcs7Digest*>(local.d));
         } else {
-            FreeType(pkcs7->d);
+            FreeType(local.d);
         }
     }
-    FreeObject(pkcs7->type);
-    free_nid_postfix(pkcs7->asn1);
+    FreeObject(local.type);
+    free_nid_postfix(local.asn1);
     free_nid_postfix(pkcs7);
 }
 
