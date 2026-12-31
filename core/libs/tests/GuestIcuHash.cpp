@@ -490,6 +490,36 @@ void RequireGuestFault(TCall call, const char* name) {
     Require(false, "unreadable or unwritable pointer did not fault");
 }
 
+void OpenPointers() {
+    auto* const unmappedStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    auto* const unmappedTable = reinterpret_cast<UHashtable*>(std::uintptr_t{0x10});
+    const auto hash = uhash_hashLong_nid_postfix;
+    const auto compare = uhash_compareLong_nid_postfix;
+    UHashtable storage{};
+    std::int32_t status = Success;
+    RequireGuestFault([&] { uhash_open_nid_postfix(hash, compare, nullptr, unmappedStatus); }, "uhash_open_nid_postfix");
+    RequireGuestFault([&] { uhash_openSize_nid_postfix(hash, compare, nullptr, 8, unmappedStatus); }, "uhash_openSize_nid_postfix");
+    RequireGuestFault([&] { uhash_init_nid_postfix(&storage, hash, compare, nullptr, unmappedStatus); }, "uhash_init_nid_postfix");
+    RequireGuestFault([&] { uhash_initSize_nid_postfix(&storage, hash, compare, nullptr, 8, unmappedStatus); }, "uhash_initSize_nid_postfix");
+    RequireGuestFault([&] { uhash_init_nid_postfix(unmappedTable, hash, compare, nullptr, &status); }, "uhash_init_nid_postfix");
+    RequireGuestFault([&] { uhash_initSize_nid_postfix(unmappedTable, hash, compare, nullptr, 8, &status); }, "uhash_initSize_nid_postfix");
+    Require(status == Success && heap.live.empty(), "a fault leaves the status and allocates nothing");
+    status = MemoryAllocationError;
+    Require(uhash_init_nid_postfix(unmappedTable, hash, compare, nullptr, &status) == nullptr && status == MemoryAllocationError, "a failed status is returned before the table is written");
+
+    GuardedBuffer pages;
+    auto* const fixedStatus = pages.At<std::int32_t>(1);
+    *fixedStatus = Success;
+    pages.ReadOnly();
+    UHashtable* table = uhash_open_nid_postfix(hash, compare, nullptr, fixedStatus);
+    Require(table != nullptr, "an unchanged status is not written");
+    uhash_close_nid_postfix(table);
+    heap.exhausted = true;
+    RequireGuestFault([&] { uhash_open_nid_postfix(hash, compare, nullptr, fixedStatus); }, "uhash_open_nid_postfix");
+    heap.exhausted = false;
+    Require(*fixedStatus == Success && heap.live.empty() && heap.unknownReleases == 0, "a changed status in a read-only page faults without a leak");
+}
+
 UHashtable* PlaceTable(GuardedBuffer& pages, const UHashtable& table) {
     auto* destination = pages.At<UHashtable>(1);
     std::memcpy(destination, &table, sizeof(table));
@@ -676,6 +706,7 @@ int main() {
     CallerStorage();
     Equality();
     Refusals();
+    OpenPointers();
     GuestPointers();
     ResizePolicyKeepsCallbackChanges();
     u_cleanup_nid_postfix();
