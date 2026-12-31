@@ -71,7 +71,6 @@ struct WaitStateLock {
         mutex.unlock();
 #ifndef _WIN32
         deferral.reset();
-        TimedWait::DeliverDeferred();
 #endif
     }
 };
@@ -133,6 +132,11 @@ struct PhysicalMemoryPool {
     DirectMemoryReleaseClaim AwaitReleaseClaim(uint64_t start, size_t len, bool requireAllocated) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return DirectMemoryReleaseClaim::Refused;
+#ifndef _WIN32
+        struct DeliverAfterUnlock {
+            ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+        } deliverAfterUnlock;
+#endif
         WaitStateLock stateLock{_mutex};
         std::unique_lock<WaitStateLock> lock(stateLock);
         if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
@@ -167,29 +171,25 @@ struct PhysicalMemoryPool {
     void FinishRelease(uint64_t start, size_t len) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return;
-        {
-            WaitStateLock stateLock{_mutex};
-            std::lock_guard<WaitStateLock> lock(stateLock);
-            try {
-                (void)_releaseLocked(lo, hi, false);
-            } catch (...) {
-                DirectMemoryRemoveReleaseClaim(lo);
-                _claimFinished.NotifyAll();
-                throw;
-            }
+        WaitStateLock stateLock{_mutex};
+        std::lock_guard<WaitStateLock> lock(stateLock);
+        try {
+            (void)_releaseLocked(lo, hi, false);
+        } catch (...) {
             DirectMemoryRemoveReleaseClaim(lo);
+            _claimFinished.NotifyAll();
+            throw;
         }
+        DirectMemoryRemoveReleaseClaim(lo);
         _claimFinished.NotifyAll();
     }
 
     void AbandonRelease(uint64_t start, size_t len) noexcept {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return;
-        {
-            WaitStateLock stateLock{_mutex};
-            std::lock_guard<WaitStateLock> lock(stateLock);
-            DirectMemoryRemoveReleaseClaim(lo);
-        }
+        WaitStateLock stateLock{_mutex};
+        std::lock_guard<WaitStateLock> lock(stateLock);
+        DirectMemoryRemoveReleaseClaim(lo);
         _claimFinished.NotifyAll();
     }
 
