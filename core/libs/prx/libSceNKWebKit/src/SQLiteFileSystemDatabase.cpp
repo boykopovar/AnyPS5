@@ -114,4 +114,8 @@ ReturnedPair APS5_VABI _ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3W
     });
 }
 
+bool APS5_VABI _ZN7WebCore16SQLiteFileSystem29ensureDatabaseDirectoryExistsERKN3WTF6StringE(const String& path) {
+    return _ZN3WTF14FileSystemImpl18makeAllDirectoriesERKNS_6StringE(path);
+}
+
 }

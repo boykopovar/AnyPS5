@@ -108,6 +108,7 @@ int main() {
         return ReturnedSeconds::Read(_ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3WTF6StringE, fileName);
     };
     const auto deleteDatabaseFile = &_ZN7WebCore16SQLiteFileSystem18deleteDatabaseFileERKN3WTF6StringE;
+    const auto ensureDatabaseDirectoryExists = &_ZN7WebCore16SQLiteFileSystem29ensureDatabaseDirectoryExistsERKN3WTF6StringE;
     std::error_code error;
     auto tempRoot = std::filesystem::temp_directory_path(error);
     Require(!error);
@@ -163,6 +164,20 @@ int main() {
     Require(deleteDatabaseFile(guest("\U0001F600.db")));
     Require(!std::filesystem::exists(root / std::filesystem::path(u8"\U0001F600.db")));
     Require(!std::filesystem::exists(root / std::filesystem::path(u8"\U0001F600.db-wal")));
+
+    Require(!ensureDatabaseDirectoryExists(NKWebKit::WtfAbi::String()));
+    Require(!ensureDatabaseDirectoryExists(Make("")));
+    Require(ensureDatabaseDirectoryExists(guest("directory.db")));
+    Require(ensureDatabaseDirectoryExists(guest("nested/a/b")));
+    Require(std::filesystem::is_directory(root / "nested" / "a" / "b"));
+    Require(ensureDatabaseDirectoryExists(guest("nested/a/b")));
+    Require(ensureDatabaseDirectoryExists(guest("trailing/")));
+    Require(std::filesystem::is_directory(root / "trailing"));
+    Require(ensureDatabaseDirectoryExists(guest("caf\u00e9/\u4e2d")));
+    Require(std::filesystem::is_directory(root / std::filesystem::path(u8"caf\u00e9") / std::filesystem::path(u8"\u4e2d")));
+    WriteFile(root / "blocker", "file");
+    Require(!ensureDatabaseDirectoryExists(guest("blocker/child")));
+    Require(!std::filesystem::exists(root / "blocker" / "child"));
 
     std::filesystem::remove_all(root, error);
     return 0;

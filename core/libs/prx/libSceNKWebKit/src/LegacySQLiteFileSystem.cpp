@@ -60,14 +60,17 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/LegacySQLiteFileSystemExports.hpp"
+#include "prx/libSceNKWebKit/include/PalCryptoDigestExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ReturnedSeconds.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <array>
 #include <cstddef>
 #include <optional>
+#include <stdexcept>
 
 namespace {
 
@@ -122,6 +125,24 @@ ReturnedPair APS5_VABI _ZN7WebCore16SQLiteFileSystem24databaseModificationTimeER
     return NKWebKit::WebCoreAbi::ReturnSeconds(first, second, [](const void* fileName) {
         return ModificationTime(*static_cast<const String*>(fileName));
     });
+}
+
+String APS5_VABI _ZN7WebCore16SQLiteFileSystem22computeHashForFileNameERKN3WTF6StringE(const String& fileName) {
+    const CString utf8 = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&fileName, 0);
+    const char* data = utf8.buffer ? reinterpret_cast<const char*>(utf8.buffer + 1) : "";
+    const std::size_t length = utf8.buffer ? utf8.buffer->length : 0;
+    auto digest = _ZN3PAL12CryptoDigest6createENS0_9AlgorithmE(PAL::CryptoDigest::Algorithm::SHA_256);
+    _ZN3PAL12CryptoDigest8addBytesEPKvm(digest.get(), data, length);
+    const auto hash = _ZN3PAL12CryptoDigest11computeHashEv(digest.get());
+    if (hash.size != 32) throw std::runtime_error("unexpected SHA-256 digest size");
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::array<unsigned char, 64> encoded{};
+    for (unsigned index = 0; index < hash.size; ++index) {
+        const unsigned char byte = hash.data()[index];
+        encoded[index * 2] = static_cast<unsigned char>(hex[byte >> 4]);
+        encoded[index * 2 + 1] = static_cast<unsigned char>(hex[byte & 0xF]);
+    }
+    return _ZN3WTF6String8fromUTF8EPKhm(encoded.data(), encoded.size());
 }
 
 }

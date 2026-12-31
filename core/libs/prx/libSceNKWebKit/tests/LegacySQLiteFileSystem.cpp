@@ -42,6 +42,7 @@ void Check(bool condition, int line) {
 
 constexpr auto appendName = &_ZN7WebCore16SQLiteFileSystem28appendDatabaseFileNameToPathERKN3WTF6StringES4_;
 constexpr auto deleteEmptyDirectory = &_ZN7WebCore16SQLiteFileSystem28deleteEmptyDatabaseDirectoryERKN3WTF6StringE;
+constexpr auto computeHash = &_ZN7WebCore16SQLiteFileSystem22computeHashForFileNameERKN3WTF6StringE;
 
 NKWebKit::WebCoreAbi::OptionalWallTime modificationTime(const String& fileName) {
     return ReturnedSeconds::Read(_ZN7WebCore16SQLiteFileSystem24databaseModificationTimeERKN3WTF6StringE, fileName);
@@ -235,6 +236,24 @@ void TestFiles() {
     std::filesystem::remove_all(root, error);
 }
 
+void RequireHash(const String& input, std::u16string_view expected, int line) {
+    const unsigned before = input.impl ? input.impl->refCount : 0;
+    const String hash = computeHash(input);
+    Check(hash.impl != nullptr && Is8Bit(hash) && Units(hash) == expected, line);
+    if (input.impl) Check(input.impl->refCount == before, line);
+}
+
+void TestComputeHash() {
+    RequireHash(String(), u"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", __LINE__);
+    RequireHash(Make(""), u"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855", __LINE__);
+    RequireHash(Make("foo"), u"2C26B46B68FFC68FF99B453C1D30413413422D706483BFA0F98A5E886266E7AE", __LINE__);
+    RequireHash(Make("/db/main.sqlite"), u"E760799605C837AA172CD2142A45ECA11908EC08FFDCA1BD2D081B714F48BBB4", __LINE__);
+    RequireHash(Make("caf\xc3\xa9.db"), u"CAD56EA645200B42C0911BF591AB8D45408AFE34FAF8CF80C5FBB9B8BF01938B", __LINE__);
+    RequireHash(Make("\xe4\xb8\xad.db"), u"CF8819B5CB8BE706DFE42CD7A9B511410CD3A404BAF65BB9BD33416343980A49", __LINE__);
+    RequireHash(Make("\xf0\x9f\x98\x80.db"), u"448845D3DC89320661D543FC8943521701ED7C16683E9B8B13A4C2C1D199A21E", __LINE__);
+    RequireHash(Make(std::string("a\0b", 3)), u"59B271AE1BBCB1D31D41929817F4B16FB439EB4F31520B5AD1D5CE98920A7138", __LINE__);
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +270,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
     TestAppending();
     TestFiles();
+    TestComputeHash();
     std::puts("libSceNKWebKit legacy SQLiteFileSystem tests passed");
     return 0;
 }
