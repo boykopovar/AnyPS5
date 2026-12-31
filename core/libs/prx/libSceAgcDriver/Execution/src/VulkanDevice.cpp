@@ -1648,7 +1648,6 @@ struct VulkanDevice::State {
             journalReplay.reset();
             Graphics::ReportPipelineJournal();
         }
-        if (pipelineCacheUse != nullptr) Graphics::FlushPipelineJournal();
         contextReady = false;
         if (deviceLostHook && Graphics::DeviceLostOwner() == this) {
             Graphics::SetDeviceLostHook({});

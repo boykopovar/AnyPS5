@@ -1274,17 +1274,17 @@ bool lookupChangedTests(Context context) {
     ShaderResources::ProofReport report{};
     Require(first->Revalidate(shader), "the lookup-changed template did not prove current");
     Require(first->Revalidate(shader, &report) && report.path == ShaderResources::ProofPath::Fast, "the lookup-changed template did not take the fast proof");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    first->AgeLastFullWalkForTest(std::chrono::milliseconds(300));
     Require(first->Revalidate(shader, &report), "the audit refused an unchanged template");
     Require(first->SampledTextures().front() == bound, "the audit changed the bound texture");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    first->AgeLastFullWalkForTest(std::chrono::milliseconds(300));
     Require(first->Revalidate(shader, &report) && report.path == ShaderResources::ProofPath::Fast && !report.audited, "a proof past the audit interval took the full walk although no host import changed since the last one");
 #ifdef _WIN32
     Require(GuestArena::GuestArenaAllocate_nid_postfix(SurfaceBytes, 65536) != nullptr, "cannot reserve the gap before the unrelated surface");
 #endif
     WatchedSurface unrelated(context);
     std::memset(reinterpret_cast<void*>(unrelated.Address()), 0x33, SurfaceBytes);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    first->AgeLastFullWalkForTest(std::chrono::milliseconds(300));
     Require(first->Revalidate(shader, &report) && report.path == ShaderResources::ProofPath::Fast && !report.audited, "a guest write outside the template's surfaces made a proof past the audit interval take the full walk although no host import changed");
     const auto beforeUnrelated = HostImportSetGeneration();
     if (HostImportFor(context, unrelated.Address(), SurfaceBytes) == nullptr) {
@@ -1302,7 +1302,7 @@ bool lookupChangedTests(Context context) {
         Require(HostImportSetGeneration() == afterUnrelated, "a recent-import hit moved the import set generation");
         Require(HostImportsIdentity(context).inserted == afterInsertion.inserted, "a recent-import hit changed insertion bookkeeping");
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    first->AgeLastFullWalkForTest(std::chrono::milliseconds(300));
     Require(first->Revalidate(shader, &report) && report.audited && report.path == ShaderResources::ProofPath::Full, "a proof past the audit interval after a host import was added did not audit the template");
     Require(first->SampledTextures().front() == bound, "the audit after an unrelated host import changed the bound texture");
     Require(first->Revalidate(shader, &report) && report.path == ShaderResources::ProofPath::Fast, "the proof right after an audit did not take the fast proof");
@@ -1312,7 +1312,7 @@ bool lookupChangedTests(Context context) {
         return false;
     }
     Require(!bound->Released(), "the snapshot left the cache without a lookup");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    first->AgeLastFullWalkForTest(std::chrono::milliseconds(300));
     Require(!first->Revalidate(shader, &report), "a template binding a snapshot of a surface its lookup now views through a storage image still proved current past the audit interval");
     const auto view = Sampled(context, surface.Address());
     Require(view != bound && view->ViewsStorageImage(), "the lookup of the imported surface does not view its storage image");
@@ -1748,7 +1748,7 @@ void rescanTests(const Context& context) {
     const std::weak_ptr<Texture> newest = all.back();
     all.pop_back();
     all.push_back(small(capacity + 1u));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    AgeSampledRescanForTest(std::chrono::milliseconds(1100));
     all.push_back(small(capacity + 2u));
     Require(newest.expired(), "a released texture behind held ones was still cached a second later");
     Require(TextureCacheUsage().sampledEntries == capacity + 2u, "the rescan left " + std::to_string(TextureCacheUsage().sampledEntries) + " entries, not the " + std::to_string(capacity + 2u) + " textures still held");

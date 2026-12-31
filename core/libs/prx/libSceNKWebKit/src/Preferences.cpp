@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cmath>
@@ -584,7 +585,7 @@ Preferences::StringValue Preferences::GetString(std::u16string_view key) const {
     return std::nullopt;
 }
 
-void Preferences::Set(std::u16string_view key, Value value) {
+bool Preferences::assign(std::u16string_view key, Value value) {
     const Value* existing = nullptr;
     if (const auto it = values.find(key); it != values.end() && it->second.index() == value.index())
         existing = &it->second;
@@ -598,14 +599,23 @@ void Preferences::Set(std::u16string_view key, Value value) {
             if (start.index() == value.index()) existing = &start;
             else if (std::holds_alternative<std::monostate>(start)) {
                 values.insert_or_assign(std::u16string(key), std::move(value));
-                return;
+                return true;
             }
         }
     }
-    if (existing && *existing == value) return;
+    if (existing && *existing == value) return false;
     if (!existing && (value == Value(false) || value == Value(std::uint32_t{0})
-        || value == Value(double{0}) || value == Value(StringValue{}))) return;
+        || value == Value(double{0}) || value == Value(StringValue{}))) return false;
     values.insert_or_assign(std::u16string(key), std::move(value));
+    return true;
+}
+
+void Preferences::didChange() const {
+    for (auto* page : pages) page->PreferencesDidChange();
+}
+
+void Preferences::Set(std::u16string_view key, Value value) {
+    if (assign(key, std::move(value))) didChange();
 }
 
 void Preferences::SetExperimentalFeature(std::u16string_view key, bool value) {
@@ -617,15 +627,26 @@ void Preferences::SetInternalDebugFeature(std::u16string_view key, bool value) {
 }
 
 void Preferences::EnableAllExperimentalFeatures() {
+    bool hasChanged = false;
     for (const auto& [key, definition] : Definitions()) {
-        if (definition.OfProgram().feature == FeatureKind::Experimental) Set(key, true);
+        if (definition.OfProgram().feature == FeatureKind::Experimental) hasChanged |= assign(key, true);
     }
+    if (hasChanged) didChange();
 }
 
 void Preferences::ResetAllInternalDebugFeatures() {
+    bool hasChanged = false;
     for (const auto& [key, definition] : Definitions()) {
-        if (definition.OfProgram().feature == FeatureKind::Internal) Set(key, definition.OfProgram().value);
+        if (definition.OfProgram().feature == FeatureKind::Internal) hasChanged |= assign(key, definition.OfProgram().value);
     }
+    if (hasChanged) didChange();
+}
+
+Retained<Preferences> Preferences::ExactCopy() const {
+    auto copy = Make<Preferences>();
+    copy->values = values;
+    copy->overriddenDefaults = overriddenDefaults;
+    return copy;
 }
 
 }  // namespace NKWebKit

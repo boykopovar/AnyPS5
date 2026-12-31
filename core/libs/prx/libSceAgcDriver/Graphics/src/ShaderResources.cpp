@@ -2639,6 +2639,12 @@ void SampledFromStorageForTest(bool enabled) {
     sampledFromStorageForTest.store(enabled, std::memory_order_relaxed);
 }
 
+void AgeSampledRescanForTest(std::chrono::steady_clock::duration age) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    cache.passedSince -= age;
+}
+
 void OverrideCacheBudgetForTest(std::uint64_t bytes) {
     budgetOverride.store(bytes, std::memory_order_relaxed);
 }
