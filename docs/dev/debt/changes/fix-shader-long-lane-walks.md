@@ -1,0 +1,5 @@
+# shader
+
+## change [Lane spills read back with `v_readlane_b32`]
+
+- [Lane spills read back with `v_readlane_b32`](../../../core/shader/recompiler/Optimization/src/ReadLaneEliminator.cpp) (shader recompiler) - not verified for the guest compiler: a relative write (`v_movreld_b32`, `v_movrelsd_b32`, `v_movrelsd_2_b32`, `v_swaprel_b32`) with a computed index is taken to miss a register between a `v_writelane_b32` of a lane and a later `v_readlane_b32` of it, so the read becomes the spilled scalar. That holds when the compiler keeps spill registers out of its relatively indexed arrays. A window store that a replaced read depends on is checked at run time: if it changes that lane, the dispatch or draw fails with `which holds a scalar spilled with v_writelane_b32`, where the console would read the new value ([counterexample](https://github.com/boykopovar/AnyPS5/pull/6277#issuecomment-6215244790)). Pixel programs whose relative span holds the packed ancillary input keep it in SSA selects, which are not checked. A constant-index write still ends the spill.

@@ -1930,11 +1930,14 @@ static void CheckOverlayReads() {
     for (const auto& path : {base, low, high}) REQUIRE(std::filesystem::create_directory(path));
     std::ofstream(file) << "base";
     std::ofstream(low + "/state") << "low";
+    const auto checkRead = [](const std::string& path, const std::string& expected) {
+        char data[8]{};
+        const auto count = sceFiosFileReadSync(nullptr, path.c_str(), data, sizeof(data), 0);
+        REQUIRE(count == static_cast<SceFiosSize>(expected.size()) && std::string(data, expected.size()) == expected);
+    };
     const auto check = [&](const std::string& source, const std::string& expected) {
         REQUIRE(Resolve(0, file) == source + "/state");
-        char data[8]{};
-        const auto count = sceFiosFileReadSync(nullptr, file.c_str(), data, sizeof(data), 0);
-        REQUIRE(count == static_cast<SceFiosSize>(expected.size()) && std::string(data, expected.size()) == expected);
+        checkRead(file, expected);
         const int fd = sceKernelOpen(file.c_str(), 0, 0);
         REQUIRE(fd >= 0);
         char original[8]{};
@@ -1960,6 +1963,19 @@ static void CheckOverlayReads() {
         check(base, "base");
         REQUIRE(std::filesystem::remove(high + "/state"));
     }
+    const auto relativeDestination = AddOverlay(1, 1, ".", low);
+    REQUIRE(Resolve(0, "state") == low + "/state");
+    REQUIRE(Resolve(0, ".") == low);
+    REQUIRE(Resolve(0, "/state") == "/state");
+    checkRead("./state", "low");
+    REQUIRE(sceFiosOverlayRemove(relativeDestination) == SCE_FIOS_OK);
+
+    const auto relativeSource = AddOverlay(0, 1, "/relative", "./");
+    REQUIRE(Resolve(0, "/relative") == ".");
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, "/relative"));
+    REQUIRE(Resolve(0, "/relative/" + file) == file);
+    checkRead("/relative/" + file, "base");
+    REQUIRE(sceFiosOverlayRemove(relativeSource) == SCE_FIOS_OK);
     std::filesystem::remove_all(root);
 }
 

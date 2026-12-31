@@ -62,11 +62,19 @@ struct ChunkTable {
 
 static bool ReadPackageChunks(ChunkTable& table) {
     constexpr std::size_t CountOffset = 0x0A;
-    std::ifstream file(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-chunk.dat"), std::ios::binary);
+    const auto path = ResolveArchivedPath_nid_no_patch("/app0/sce_sys/playgo-chunk.dat");
     char header[CountOffset + sizeof(uint16_t)]{};
-    if (!file) return false;
     const auto unreadable = [] { return std::runtime_error("scePlayGo: sce_sys/playgo-chunk.dat is not a chunk table this library reads (expected a plgx or plgo header with a nonzero chunk count)"); };
-    if (!file.read(header, sizeof(header)) || (std::memcmp(header, "plgx", 4) != 0 && std::memcmp(header, "plgo", 4) != 0)) throw unreadable();
+    if (AppArchiveOnly_nid_no_patch(path)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory || node.Size < sizeof(header) ||
+            AppArchiveRead_nid_no_patch(node.Handle, 0, header, sizeof(header)) != sizeof(header)) throw unreadable();
+    } else {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) return false;
+        if (!file.read(header, sizeof(header))) throw unreadable();
+    }
+    if (std::memcmp(header, "plgx", 4) != 0 && std::memcmp(header, "plgo", 4) != 0) throw unreadable();
     uint16_t count = 0;
     std::memcpy(&count, header + CountOffset, sizeof(count));
     if (count == 0) throw unreadable();
@@ -77,11 +85,14 @@ static bool ReadPackageChunks(ChunkTable& table) {
 
 static void RejectUnreadablePlayGoFiles() {
     std::error_code error;
-    const std::filesystem::path directory = ResolvePath_nid_no_patch("/app0/sce_sys");
-    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
-        const auto name = entry.path().filename().string();
+    const auto directory = ResolveArchivedPath_nid_no_patch("/app0/sce_sys");
+    const auto check = [](const std::string& name) {
         if (name.rfind("playgo-", 0) == 0)
             throw std::runtime_error("scePlayGo: sce_sys/" + name + " is present but no chunk table (playgo-chunk.dat) or scenario file (playgo-scenario.json) is, so the chunk ids are unknown");
+    };
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) check(entry.path().filename().string());
+    if (AppArchiveHasDirectory_nid_no_patch(directory)) {
+        for (const auto& entry : AppArchiveListDirectory_nid_no_patch(directory)) check(entry.Name);
     }
 }
 
@@ -153,7 +164,7 @@ static bool ReadChunkDefinitions(ChunkTable& table) {
         if (AppArchiveRead_nid_no_patch(node.Handle, 0, text.data(), node.Size) != node.Size)
             throw std::runtime_error("scePlayGo: cannot read playgo-chunkdefs.xml in app0.zar");
     } else {
-        std::ifstream file(path);
+        std::ifstream file(path, std::ios::binary);
         if (!file) return false;
         text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     }
@@ -181,7 +192,11 @@ static const ChunkTable& Chunks() {
         const ErrnoGuard errnoGuard;
         ChunkTable table;
         if (ReadChunkDefinitions(table) || ReadPackageChunks(table) || ReadExplicitChunks(table)) return table;
-        table.scenario = std::ifstream(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-scenario.json")).good();
+        const auto scenario = ResolveArchivedPath_nid_no_patch("/app0/sce_sys/playgo-scenario.json");
+        AppArchiveNode node{};
+        table.scenario = AppArchiveOnly_nid_no_patch(scenario)
+            ? AppArchiveLookup_nid_no_patch(scenario, &node) && !node.Directory
+            : std::ifstream(scenario).good();
         if (table.scenario) {
             for (uint32_t id = 1; id < PLAYGO_SCENARIO_CHUNK_COUNT; ++id) table.ids.insert(static_cast<uint16_t>(id));
             return table;

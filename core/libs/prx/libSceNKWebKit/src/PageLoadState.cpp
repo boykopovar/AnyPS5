@@ -110,7 +110,7 @@ const std::optional<std::string>& PageLoadState::activeURL(const Data& data) {
 }
 
 bool PageLoadState::hasOnlySecureContent(const Data& data) {
-    return ProtocolIsHTTPS(data.state == State::Provisional ? data.provisionalURL : data.url);
+    return !data.hasInsecureContent && ProtocolIsHTTPS(data.state == State::Provisional ? data.provisionalURL : data.url);
 }
 
 double PageLoadState::estimatedProgress(const Data& data) {
@@ -161,12 +161,17 @@ void PageLoadState::DidCommitLoad(Retained<CertificateInfo> certificateInfo) {
     auto& data = uncommittedChanges();
     data.state = State::Committed;
     data.certificateInfo = std::move(certificateInfo);
+    data.hasInsecureContent = false;
     data.url = std::exchange(data.provisionalURL, std::nullopt);
     data.title.reset();
 }
 
 void PageLoadState::DidFinishLoad() {
     uncommittedChanges().state = State::Finished;
+}
+
+void PageLoadState::DidDisplayInsecureContent() {
+    uncommittedChanges().hasInsecureContent = true;
 }
 
 void PageLoadState::SetTitle(std::optional<std::u16string> title) {

@@ -271,6 +271,18 @@ int main() {
     REQUIRE(!sceFiosFileExistsSync(nullptr, "/abs/casefile.txt"));
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, absArchive) == SCE_FIOS_OK);
 
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive1, psarc1.c_str(), "/", mountBuf1.data(), mountBuf1.size(), nullptr, 5) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive2, psarc2.c_str(), ".", mountBuf2.data(), mountBuf2.size(), nullptr, 1) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFileReadSync(nullptr, "/hello.txt", slice.data(), slice.size(), 0) == static_cast<SceFiosSize>(textPayload.size()));
+    REQUIRE(std::memcmp(slice.data(), textPayload.data(), textPayload.size()) == 0);
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, "hello.txt") == static_cast<SceFiosSize>(overrideText.size()));
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, "./hello.txt", nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFHReadSync(nullptr, fh, slice.data(), slice.size()) == static_cast<SceFiosSize>(overrideText.size()));
+    REQUIRE(std::memcmp(slice.data(), overrideText.data(), overrideText.size()) == 0);
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive2) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
+
     const auto shadowLowPath = tempRoot / "shadow_low.psarc";
     WriteFile(shadowLowPath, BuildPsarc({
         {"item", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
@@ -312,21 +324,33 @@ int main() {
     std::vector<std::uint8_t> hostMixBuf(static_cast<std::size_t>(hostMixSize));
     SceFiosFH hostMixArchive = 0;
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &hostMixArchive, hostMixPsarc.c_str(), hostMixMount.c_str(), hostMixBuf.data(), hostMixBuf.size(), nullptr, 0) == SCE_FIOS_OK);
-    SceFiosDH mixDh = 0;
-    REQUIRE(sceFiosDHOpenSync(nullptr, &mixDh, hostMixMount.c_str(), fiosBuf) == SCE_FIOS_OK);
-    std::vector<std::string> mixNames;
-    for (;;) {
-        SceFiosDirEntry entry{};
-        const int r = sceFiosDHReadSync(nullptr, mixDh, &entry);
-        if (r == SCE_FIOS_ERROR_EOF) break;
-        REQUIRE(r == SCE_FIOS_OK);
-        mixNames.emplace_back(entry.fullPath + entry.offsetToName, entry.nameLength);
-    }
-    REQUIRE(sceFiosDHCloseSync(nullptr, mixDh) == SCE_FIOS_OK);
-    REQUIRE(mixNames.size() == 2);
-    REQUIRE(std::find(mixNames.begin(), mixNames.end(), "Hello.txt") != mixNames.end());
-    REQUIRE(std::find(mixNames.begin(), mixNames.end(), "onlyhost.txt") != mixNames.end());
+    const std::string nestedMount = hostMixMount + "/packs";
+    REQUIRE(std::filesystem::create_directory(nestedMount));
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive1, psarc1.c_str(), nestedMount.c_str(), mountBuf1.data(), mountBuf1.size(), nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, nestedMount.c_str()));
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, (nestedMount + "/hello.txt").c_str()) == static_cast<SceFiosSize>(textPayload.size()));
+    const auto checkListing = [&](const char* visibleFile) {
+        SceFiosDH mixDh = 0;
+        REQUIRE(sceFiosDHOpenSync(nullptr, &mixDh, hostMixMount.c_str(), fiosBuf) == SCE_FIOS_OK);
+        std::vector<std::string> names;
+        for (;;) {
+            SceFiosDirEntry entry{};
+            const int r = sceFiosDHReadSync(nullptr, mixDh, &entry);
+            if (r == SCE_FIOS_ERROR_EOF) break;
+            REQUIRE(r == SCE_FIOS_OK);
+            names.emplace_back(entry.fullPath + entry.offsetToName, entry.nameLength);
+            if (names.back() == "packs") REQUIRE((entry.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0);
+        }
+        REQUIRE(sceFiosDHCloseSync(nullptr, mixDh) == SCE_FIOS_OK);
+        std::sort(names.begin(), names.end());
+        REQUIRE((names == std::vector<std::string>{visibleFile, "onlyhost.txt", "packs"}));
+    };
+    checkListing("Hello.txt");
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, hostMixArchive) == SCE_FIOS_OK);
+    checkListing("hello.txt");
+    REQUIRE(std::filesystem::remove(nestedMount));
+    checkListing("hello.txt");
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
 
     ArchiveCallbackContext callbackContext{psarc1.c_str(), 0};
     SceFiosOpAttr callbackAttr{};

@@ -87,13 +87,14 @@ struct Access {
     bool gathered;
 };
 
-constexpr std::array<Access, 7> Accesses{{
+constexpr std::array<Access, 8> Accesses{{
     {"image_sample_cl", 0xf0840110u, {Address::Coordinates, Address::Level}, 2u, true, false},
     {"image_sample_b_cl", 0xf0980110u, {Address::Bias, Address::Coordinates, Address::Level}, 3u, true, false},
     {"image_sample_d_cl", 0xf08c0110u, {Address::Gradients, Address::Coordinates, Address::Level}, 3u, true, false},
     {"image_sample_cl_o", 0xf0c40110u, {Address::Offset, Address::Coordinates, Address::Level}, 3u, true, false},
     {"image_sample_b_cl_o", 0xf0d80110u, {Address::Offset, Address::Bias, Address::Coordinates, Address::Level}, 4u, true, false},
     {"image_sample_d_cl_o", 0xf0cc0110u, {Address::Offset, Address::Gradients, Address::Coordinates, Address::Level}, 4u, true, false},
+    {"image_gather4_lz_o", 0xf15c0110u, {Address::Offset, Address::Coordinates}, 2u, false, true},
     {"image_gather4_lz", 0xf11c0110u, {Address::Coordinates}, 1u, false, true},
 }};
 
@@ -253,7 +254,7 @@ int main() {
         const auto& capabilities = device->Target().supportedCapabilities;
         const bool lodClamps = std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityMinLod)) != capabilities.end();
         if (!lodClamps) std::puts("image_sample_*_cl cases skipped without shaderResourceMinLod");
-        const auto runs = [&](const Access& access) { return (nonConstantOffsets || !HasOffset(access)) && (lodClamps || !access.leveled); };
+        const auto runs = [&](const Access& access) { return (nonConstantOffsets || access.gathered || !HasOffset(access)) && (lodClamps || !access.leveled); };
         FillLine();
         for (std::size_t index = 0; index < Accesses.size(); ++index) {
             const auto& access = Accesses[index];

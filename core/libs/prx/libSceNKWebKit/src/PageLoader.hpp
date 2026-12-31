@@ -68,8 +68,8 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
-#include <chrono>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -89,6 +89,11 @@ class BackForwardListItem;
 struct SessionHistory;
 class FirstError;
 class Page;
+
+struct NumberedMessage {
+    std::uint64_t number;
+    std::function<void()> deliver;
+};
 
 struct WebProcess {
     using Answer = std::function<void(bool isFromWebPage)>;
@@ -112,9 +117,13 @@ struct WebProcess {
     Retained<Connection> connection;
 
     std::size_t synchronousMessages = 0;
-    std::deque<std::function<void()>> waitingMessages;
+    std::deque<NumberedMessage> waitingMessages;
 
+    bool MustWait(std::uint64_t message) const;
     void DidAnswerSynchronousMessage();
+    void Join(Page& page);
+    void Leave(Page& page);
+    bool IsReadable() const;
     std::optional<std::uint64_t> Ask(Answer& answer);
     void AnswerQuestion(std::uint64_t question);
     void AnswerOpenQuestions();
@@ -124,7 +133,7 @@ struct WebProcess {
     }
 
 private:
-    std::mutex questionsMutex;
+    mutable std::mutex questionsMutex;
     std::map<std::uint64_t, Answer> openQuestions;
     std::uint64_t lastQuestion = 0;
 };
@@ -230,15 +239,23 @@ private:
         Load document;
         DecodedDocument emptyDocument;
         std::size_t messageHolds = 0;
-        std::deque<std::function<void()>> heldMessages;
+        std::deque<NumberedMessage> heldMessages;
         std::size_t pendingDeliveries = 0;
         std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
+        std::weak_ptr<WebProcess> presentingProcess;
         std::uint64_t lastPresentationTimer = 0;
+        bool presentationIsDue = false;
         std::atomic<std::size_t> waitingTasks = 0;
+        std::uint64_t deliveredMessage = 0;
 
         void Show(Load load);
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
+        static void DispatchDeliveries(const std::shared_ptr<Link>& link);
+        static void DeliverToWebProcess(const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, const std::function<void()>& message);
+        static void RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, std::function<void()> task);
+        void Receive(std::function<void()> message);
+        bool CanPresent(const std::weak_ptr<WebProcess>& asked) const;
         void ForgetDocuments();
         void DeliverHeldMessage();
         void Present();
@@ -266,7 +283,9 @@ private:
     void startSettings();
     void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
+    std::weak_ptr<WebProcess> currentProcess() const;
     std::shared_ptr<WebProcess> replaceProcess(std::shared_ptr<WebProcess> next);
+    bool isInProcessOf(const PageLoader& other) const;
     void dispatchInOrder(std::function<void()> message);
     void runInOrder(std::function<void()> task);
     void updateCanGoBackAndForward();
@@ -306,6 +325,7 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
+    void didDisplayInsecureContent();
     void endPresentation();
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(bool cancelled);
@@ -336,13 +356,13 @@ private:
     std::optional<std::chrono::steady_clock::time_point> pageLoadStart;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
-    bool isWebPageClosed = false;
+    std::atomic<bool> isWebPageClosed = false;
     bool lostDocument = false;
     bool lostPagedDocument = false;
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;
-    std::mutex questionsMutex;
+    mutable std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
     bool isHandlingFailedLoad = false;

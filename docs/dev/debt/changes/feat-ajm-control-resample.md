@@ -2,7 +2,7 @@
 
 ## change RESET (bit 13), INITIALIZE (bit 14) and the sideband input order
 
-- [sceAjmBatchJobControl](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - RESET (bit 13), INITIALIZE (bit 14) and the sideband input order (gapless decode, then initialize parameters) come from [shadPS4](https://github.com/shadps4-emu/shadPS4) (PS4); the one call in PPSA25936 passes the flags 0x4000 (bit 14 only), an 8-byte input and an 8-byte output, which agrees with INITIALIZE alone and the 8-byte parameters, without showing the codec or the meaning of the words. RESAMPLE (bit 15) reads `float ratio, u32 flags` between the two, as [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/854b291c63360ff24e590809aff54cf5ab2dd4c9/src/core/libraries/ajm/ajm_batch.cpp#L279-L281) and [KytyPS5](https://github.com/KytyPS5/KytyPS5/blob/d3e325159e5ce6cdb580c6f6b360430489fd0cda/src/libs/ajm.cpp#L541-L561) do, and sets the ratio as `sceAjmBatchJobSetResampleParameters` does; a ratio it refuses gives 0x4 and changes nothing. Other flags throw
+- [sceAjmBatchJobControl](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - flags, input order and output layout follow [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/854b291c63360ff24e590809aff54cf5ab2dd4c9/src/core/libraries/ajm/ajm_batch.cpp) and the builders' control mask: RESET (13), INITIALIZE (14), RESAMPLE (15), SIDEBAND_GAPLESS_DECODE (45), SIDEBAND_FORMAT (46); other bits are ignored. PPSA25936 passes 0x4000; PPSA26344 eboot 0x2e1cfc passes 0x200000006000 with gapless and initialize bytes ([#884](https://github.com/boykopovar/AnyPS5/pull/884)). Input reads format (24 bytes, non-empty input only), gapless (8), resample (8), then initialize; format is ignored. Short fixed fields or a bad ratio give 0x4 and change nothing; short initialize gives 0x4; other codecs throw. Output writes result, format and gapless while each fits, including after the short-fixed-fields and bad-ratio refusals; trailing bytes stay. Unreadable input and unwritable output throw `std::runtime_error`; console behavior is unmeasured.
 
 ## change The flags argument is ignored, as in shadPS4 and Kyty
 
@@ -14,7 +14,7 @@
 
 ## change the statistics instance 0x80000 comes from shadPS4 only
 
-- [sceAjmBatchStartBuffer](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm, PS4) - the statistics instance 0x80000 comes from shadPS4 only and the inline chunk from shadPS4, fpPS4 and prosper (see sceAjmBatchJobInlineBuffer): the traced title builds every batch with the builders and a return address, and no title was seen writing an inline chunk. Flags are kept as passed. Unknown chunk kinds, control flags other than RESET, INITIALIZE, RESAMPLE and SIDEBAND_GAPLESS_DECODE, control jobs with run buffers and run jobs with a control input throw
+- [sceAjmBatchStartBuffer](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm, PS4) - the statistics instance 0x80000 comes from shadPS4 only and the inline chunk from shadPS4, fpPS4 and prosper (see sceAjmBatchJobInlineBuffer): the traced title builds every batch with the builders and a return address, and no title was seen writing an inline chunk. Flags are kept as passed. Unknown chunk kinds, control flags other than RESET, INITIALIZE, RESAMPLE, SIDEBAND_GAPLESS_DECODE and SIDEBAND_FORMAT, control jobs with run buffers and run jobs with a control input throw
 
 ## add Unknown function info
 

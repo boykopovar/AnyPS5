@@ -427,7 +427,9 @@ bool LayoutFor(VkFormat format, Layout& layout) {
         case VK_FORMAT_R16G16_SINT: layout = {2, {16, 16}, Kind::Sint}; return true;
         case VK_FORMAT_R16G16_SFLOAT: layout = {2, {16, 16}, Kind::Float}; return true;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: layout = {3, {11, 11, 10}, Kind::Float}; return true;
-        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: layout = {3, {5, 6, 5}, Kind::Unorm}; return true;
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: layout = {4, {1, 5, 5, 5}, Kind::Unorm}; return true;
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: layout = {4, {8, 8, 8, 8}, Kind::Unorm}; return true;
@@ -736,13 +738,14 @@ bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std:
         std::fill(bytes.begin(), bytes.end(), std::byte{0});
         return true;
     }
+    const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
+    const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
+    const bool unknownWithoutAlpha = format == VK_FORMAT_R5G6B5_UNORM_PACK16 && color != alpha;
     Layout layout{};
-    if (!IsDccClear(keys) || keys == DccKeys::ClearRegister || !LayoutFor(format, layout)) {
+    if (!IsDccClear(keys) || keys == DccKeys::ClearRegister || unknownWithoutAlpha || !LayoutFor(format, layout)) {
         std::fill(bytes.begin(), bytes.end(), std::byte{0});
         return false;
     }
-    const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
-    const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
     const bool singleComponentColor = layout.channels == 1 && !alphaOnMsb && !ShaderRecompiler::GcnGuestShaders();
     int alphaChannel = -1;
     if (layout.channels != 3 && !singleComponentColor) alphaChannel = alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;

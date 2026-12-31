@@ -613,6 +613,8 @@ Six tests with the driver's Vulkan device set a REWIND control word only after t
 
 `tools/frame_capture_minimize.py` shrinks a frame capture from `--capture` while a replay failure stays reproducible. It runs `--replay` on the capture first, `--confirm-runs` times (at least 2), to make sure the failure reproduces, then tries removing calls and chunks of the capture with the `--filter` program and keeps a removal only when the replay still matches `--match-regex` in its output and exits with `--expect-exit-code`. It stops after `--max-trials` replays (default 1000); `--replay-arg` passes an extra argument to the replay (`{trial_dir}` expands to a fresh folder per run). The result is written to `--output`, which must not exist yet.
 
+For a display regression where both builds replay successfully, use `--reference-replay BASELINE --match-display N` in place of `--match-regex` and `--expect-exit-code`. Choose `N` from the different `replay-N.bmp` files produced with `--frames`. These files represent display buffers at the end of replay. The minimizer runs both executables with `--strict --no-synthesize` for each confirmation. Both must produce the chosen bitmap with the original dimensions and contents for their build. A different mismatch, a missing bitmap or a replay failure rejects the trial. Each executable must load the libraries for its own build. Shared `--replay-arg` values apply to both builds, with a separate `{trial_dir}` for each. The replay timeout applies separately to each run.
+
 Repeat `--replay-arg` once for each argument. Use the equals form for flags, for example
 `--replay-arg=--frames --replay-arg='{trial_dir}/frames'`. The placeholder keeps replay output in the current trial's directory.
 

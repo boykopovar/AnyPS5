@@ -25,6 +25,8 @@ For these wrappers, the JSON group adds `shared_sources` with the source library
 
 A library with no scanned definitions and no shared sources, such as one whose `Export.cpp` only has `APS5_DUMMY_FUN` because its functions are implemented in another library, is listed as having no exports instead of `0/0`. It is left out of the map.
 
+A library name that does not fit its map tile keeps its start and end around `..`. If two labels in the same panel coincide, the map tries another split that shows a distinguishing letter. Very narrow tiles can still share a label. The standalone SVG shows the full name in the tile's tooltip. The HTML page lists full names in the table.
+
 ## History
 
 The table's Functions implemented column shows the net change in implemented library functions since the previous recorded day, independently of changes to the declared total. The first point is `n/a` because it has no previous measurement. The column is calculated for every historical point when the page is generated.
@@ -33,7 +35,7 @@ The table's Functions implemented column shows the net change in implemented lib
 
 Each point in `history.json` keeps the existing `shaders` counts and `shader_metric` (`decoded` for the RDNA2 reference, `legacy` for opcode names). The optional `gfx1013` object has its own `done`, `total` and `percent` fields; an absent profile is omitted rather than counted as zero. The gfx1013 profile appears in JSON, HTML and SVG. With `--csv`, `history.csv` includes `gfx1013_done`, `gfx1013_total` and `gfx1013_percent`, with empty fields for days without that profile. The history cache includes the profile parser and inventory in its counting-rules signature.
 
-The history takes one point per UTC day, at the last commit of the day, and skips commits whose tree lacks the scanned paths. The chart compacts as days accumulate: up to 14 days it labels every day, up to 150 days one label per Monday, beyond that one per month; points are drawn up to 45 days, and every day keeps a hover tooltip, while the table and `history.json` keep every day. Old trees are measured with today's counting rules and instruction lists, so each series is comparable across days but is not what the page showed on that day. The workflow checks out the full history for it.
+The history takes one point per UTC day, at the last commit of the day, and skips commits whose tree lacks the scanned paths. The chart labels each day for up to 14 days, each Monday for up to 150 days and each month for longer histories. Monthly labels and dates spanning multiple years show the year on the first visible label and when the year changes. Both charts omit labels that would overlap. The bar chart counts bars instead of days and labels each week or month at the first bar measured on or after the Monday that marks it. Points are drawn up to 45 days, and every day keeps a hover tooltip, while the table and `history.json` keep every day. Old trees are measured with today's counting rules and instruction lists, so each series is comparable across days but is not what the page showed on that day. The workflow checks out the full history for it.
 
 To regenerate part of a history locally, pass inclusive UTC dates. For example:
 
