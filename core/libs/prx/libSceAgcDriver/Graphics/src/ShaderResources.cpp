@@ -226,6 +226,10 @@ struct CachedTexture {
     // The untrackedKey the snapshot was last read or compared equal at, for a surface outside the
     // write watch; zero when none was taken.
     std::array<std::uint64_t, 4> untracked{};
+    std::shared_ptr<Texture> keptTexture;
+    std::shared_ptr<StorageTexture> keptSource;
+    DccKeys keptKeys = DccKeys::Uncompressed;
+    std::uint64_t keptAccounted = 0;
     std::uint64_t surfaceBytes = 0;
     std::optional<CommittedSlabs> slabs;
     GuestMemory::DigestMemo digestMemo;
@@ -362,17 +366,34 @@ std::list<CachedTexture>::iterator findTexture(TextureCache& cache, const Textur
     return cache.entries.end();
 }
 
-void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it) {
-    cache.bytes -= it->accounted;
-    if (it->source != nullptr) {
-        for (auto [view, last] = cache.views.equal_range(it->source.get()); view != last; ++view) {
-            if (view->second == it) {
-                cache.views.erase(view);
-                break;
-            }
-        }
+bool TextureAlternateEnabled() {
+    static const bool enabled = std::getenv("APS5_TEXTURE_ALTERNATE") != nullptr;
+    return enabled;
+}
+
+bool AnyDormantTexture(const std::vector<std::shared_ptr<Texture>>& textures) {
+    if (!TextureAlternateEnabled()) return false;
+    return std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->Dormant(); });
+}
+
+void eraseTextureView(TextureCache& cache, const StorageTexture* source, std::list<CachedTexture>::iterator it) {
+    if (source == nullptr) return;
+    for (auto [view, last] = cache.views.equal_range(source); view != last;) {
+        if (view->second == it) view = cache.views.erase(view);
+        else ++view;
     }
-    if (it->accounted != 0 && it->texture.use_count() > 1) noteReleased(it->texture, it->address);
+}
+
+void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it, bool kept = false) {
+    if (TextureAlternateEnabled()) {
+        if (it->texture != nullptr) it->texture->SetDormant(true);
+        if (it->keptTexture != nullptr) it->keptTexture->SetDormant(true);
+    }
+    cache.bytes -= it->accounted + it->keptAccounted;
+    eraseTextureView(cache, it->source.get(), it);
+    eraseTextureView(cache, it->keptSource.get(), it);
+    if (!kept && it->accounted != 0 && it->texture.use_count() > 1) noteReleased(it->texture, it->address);
+    if (it->keptAccounted != 0 && it->keptTexture != nullptr && it->keptTexture.use_count() > 1) noteReleased(it->keptTexture, it->address);
     cache.index.erase(it->key);
     cache.entries.erase(it);
     ++cache.erasures;
@@ -478,7 +499,8 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t inco
             ++cache.counts.uncached;
             return false;
         }
-        const bool keep = back->accounted == 0 || (!over && back->texture.use_count() > 1);
+        const bool held = back->texture.use_count() > 1 || (back->keptTexture != nullptr && back->keptTexture.use_count() > 1);
+        const bool keep = back->accounted + back->keptAccounted == 0 || (!over && held);
         if (keep && cache.passed < cache.entries.size()) {
             cache.entries.splice(cache.entries.begin(), cache.entries, back);
             ++cache.passed;
@@ -1010,10 +1032,14 @@ std::uint64_t reclaimIdleSampled(const SampledRelease& release) {
     if (!lock.owns_lock()) return 0;
     const CacheHold held(sampledCacheHeld);
     const auto present = Recorder::Presents();
-    const auto idle = [&](const auto& entry) { return entry.present + 1u < present && entry.accounted != 0 && entry.texture.use_count() == 1 && (entry.source == nullptr || !entry.source->Dirty()); };
+    const auto entryBytesOf = [](const CachedTexture& entry) { return entry.accounted + entry.keptAccounted; };
+    const auto idle = [&](const auto& entry) {
+        return entry.present + 1u < present && entryBytesOf(entry) != 0 && entry.texture.use_count() == 1 && (entry.source == nullptr || !entry.source->Dirty()) &&
+            (entry.keptTexture == nullptr || entry.keptTexture.use_count() == 1) && (entry.keptSource == nullptr || !entry.keptSource->Dirty());
+    };
     if (release.unmoved != 0) {
         std::uint64_t releasable = 0;
-        for (const auto& entry : cache.entries) releasable += idle(entry) ? entry.accounted : 0u;
+        for (const auto& entry : cache.entries) releasable += idle(entry) ? entryBytesOf(entry) : 0u;
         if (releasable <= release.unmoved) return 0;
     }
     std::uint64_t freed = 0;
@@ -1021,7 +1047,7 @@ std::uint64_t reclaimIdleSampled(const SampledRelease& release) {
         --it;
         if (!idle(*it)) continue;
         const auto next = std::next(it);
-        freed += it->accounted;
+        freed += entryBytesOf(*it);
         eraseTexture(cache, it);
         ++cache.counts.reclaimed;
         it = next;
@@ -1671,6 +1697,48 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
     std::vector<std::byte> recycled;
+    const bool keepFlipped = TextureAlternateEnabled();
+    struct Kept {
+        std::shared_ptr<Texture> texture;
+        std::shared_ptr<StorageTexture> source;
+        DccKeys keys = DccKeys::Uncompressed;
+        std::uint64_t accounted = 0;
+    };
+    struct FlipRelease {
+        struct Item {
+            std::weak_ptr<Texture> texture;
+            std::uint64_t address = 0;
+            std::uint64_t accounted = 0;
+            bool pending = false;
+        };
+        Item items[2];
+        std::size_t pendingCount = 0;
+        ~FlipRelease() {
+            if (pendingCount == 0) return;
+            for (auto& item : items) {
+                if (!item.pending) continue;
+                auto texture = item.texture.lock();
+                if (texture == nullptr) continue;
+                if (TextureAlternateEnabled()) texture->SetDormant(true);
+                if (item.accounted != 0 && !texture->Released() && texture.use_count() > 1) noteReleased(texture, item.address);
+            }
+        }
+        void Track(std::size_t index, const std::shared_ptr<Texture>& texture, std::uint64_t address, std::uint64_t accounted) {
+            if (texture == nullptr) return;
+            items[index] = {texture, address, accounted, true};
+            ++pendingCount;
+        }
+        void Untrack(std::size_t index) {
+            if (!items[index].pending) return;
+            items[index].pending = false;
+            --pendingCount;
+        }
+        void Disarm() {
+            for (auto& item : items) item.pending = false;
+            pendingCount = 0;
+        }
+    } flipRelease;
+    Kept leaving, returning;
     if (auto it = findTexture(cache, key); it != cache.entries.end()) {
         if (it->source != nullptr) {
             // The view follows the storage image, whatever the GPU wrote to it since; guest memory
@@ -1737,9 +1805,21 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 return it->texture;
             }
         }
+        const bool leavesView = it->source != nullptr && source == nullptr && *keys != DccKeys::Uncompressed;
+        const bool leavesClear = it->source == nullptr && it->keys != DccKeys::Uncompressed && it->bytes.empty() && source != nullptr;
+        const bool flips = keepFlipped && !stagedFlushed && (leavesView || leavesClear);
+        if (flips) {
+            leaving = {it->texture, it->source, it->keys, it->accounted};
+            leaving.texture->SetDormant(true);
+            returning = {std::move(it->keptTexture), std::move(it->keptSource), it->keptKeys, it->keptAccounted};
+            flipRelease.Track(0, leaving.texture, address, leaving.accounted);
+            flipRelease.Track(1, returning.texture, address, returning.accounted);
+            eraseTextureView(cache, returning.source.get(), it);
+            it->keptKeys = DccKeys::Uncompressed;
+        }
         if (it->bytes.size() == snapshotSize) recycled = std::move(it->bytes);
         else parkSnapshot(cache, it->bytes);
-        eraseTexture(cache, it);
+        eraseTexture(cache, it, flips);
         ++cache.counts.stale;
     }
     const auto clear = source == nullptr ? SampledClearColor(context, resource, *keys, depthCompare) : std::nullopt;
@@ -1756,7 +1836,36 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         const CacheHold reclaimable(sampledCacheReclaimable);
         return std::make_shared<Texture>(context, std::forward<decltype(args)>(args)...);
     };
-    if (source != nullptr) {
+    bool returned = false;
+    if (returning.texture != nullptr && !returning.texture->Released()) {
+        if (source != nullptr && returning.source == source && StorageImageServesKeys(*source, resource.dccAddress)) {
+            entry.source = source;
+            entry.sourceVersion = source->Version();
+            entry.texture = returning.texture;
+            if (!GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) refreshForView(*source, resource);
+            if (entry.texture->IsDepthCopy()) entry.texture->RefreshDepthCopy();
+            returned = true;
+        } else if (source == nullptr && clear.has_value() && gpuSources.empty() && returning.source == nullptr && returning.keys == *keys) {
+            entry.texture = returning.texture;
+            returned = true;
+        }
+        if (returned) {
+            entry.accounted = returning.accounted;
+            entry.texture->SetDormant(false);
+        } else {
+            if (TextureAlternateEnabled()) returning.texture->SetDormant(true);
+            if (returning.accounted != 0 && returning.texture.use_count() > 1) noteReleased(returning.texture, address);
+            flipRelease.Untrack(1);
+        }
+    }
+    if (leaving.texture != nullptr) {
+        entry.keptTexture = std::move(leaving.texture);
+        entry.keptSource = std::move(leaving.source);
+        entry.keptKeys = leaving.keys;
+        entry.keptAccounted = leaving.accounted;
+    }
+    if (returned) {
+    } else if (source != nullptr) {
         entry.source = source;
         entry.sourceVersion = source->Version();
         if (depthCompare) {
@@ -1827,12 +1936,13 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         }
         return record;
     };
+    const auto entryBytes = entry.accounted + entry.keptAccounted;
     auto admissionBudget = budget;
     if (hostAdmissionApplies(context, cache, budget) &&
-        (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
+        (!entry.bytes.empty() || (entryBytes != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
         admissionBudget = cache.hostAdmissionBudget;
     }
-    if (!admitTexture(cache, key, entry.accounted, admissionBudget)) {
+    if (!admitTexture(cache, key, entryBytes, admissionBudget)) {
         markReleased(texture);
         logLookup(madeRecord());
         reportCacheCounts(cache, budget);
@@ -1846,7 +1956,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         else entry.bytes = std::vector<std::byte>{};
         counters.digested.fetch_add(1, std::memory_order_relaxed);
     }
-    cache.bytes += entry.accounted;
+    cache.bytes += entryBytes;
     entry.present = Recorder::Presents();
     entry.used = std::chrono::steady_clock::now();
     ++cache.counts.inserted;
@@ -1854,6 +1964,8 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     cache.entries.push_front(std::move(entry));
     cache.index[key] = cache.entries.begin();
     if (source != nullptr) cache.views.emplace(source.get(), cache.entries.begin());
+    if (cache.entries.begin()->keptSource != nullptr) cache.views.emplace(cache.entries.begin()->keptSource.get(), cache.entries.begin());
+    flipRelease.Disarm();
     reportCacheCounts(cache, budget);
     reportTextureCounters();
     if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
@@ -6478,7 +6590,8 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         const auto mappings = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const bool remapped = proved.epoch != 0 && imagesRemapped(mappings);
         const bool stalePlanes = proved.epoch != 0 && stalePlanesRead();
-        const bool matched = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk)) && !guestMemory.ResidentUseUnfinished();
+        const bool dormant = AnyDormantTexture(textures);
+        const bool matched = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !dormant && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk)) && !guestMemory.ResidentUseUnfinished();
         const bool copies = matched && !refreshPerUseCopies();
         if (matched && !copies) {
             if (verifyingExits()) {
@@ -6743,23 +6856,25 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     struct RefreshedTag {};
     auto& refreshed = ThreadScratch<std::vector<PendingOverlap>, RefreshedTag>();
     refreshed.clear();
+    overlapping.clear();
     FastFail reason = FastFail::Count;
     bool accepted = false;
-    const bool perUseFast = perUseTextures && PerUsePartialWalk();
+    const bool dormantTexture = AnyDormantTexture(textures);
+    const bool perUseFast = perUseTextures && PerUsePartialWalk() && !dormantTexture;
     if (!noFast && perUseFast && !fullWalk(true)) {
         if (report != nullptr) report->path = ProofPath::Full;
         return finish(false, false);
     }
     bool indexProved = false;
     std::uint64_t indexBaseline = 0;
-    if (!perUseTextures && GuestMemory::WriteIndexEnabled() && !noFast && EpochRevalidate()) {
+    if (!perUseTextures && GuestMemory::WriteIndexEnabled() && !noFast && EpochRevalidate() && !dormantTexture) {
         if (indexRevalidate(shaders, serialBefore) != IndexOutcome::Fallback) indexProved = true;
         else {
             if (writeSubscription == nullptr) subscribeIndex(shaders);
             if (writeSubscription != nullptr) indexBaseline = GuestMemory::SubscriptionGeneration(*writeSubscription);
         }
     }
-    bool fast = indexProved || (!noFast && (!perUseTextures || perUseFast) && fastRevalidate(serialBefore, refreshed, reason, overlapping, accepted));
+    bool fast = indexProved || (!noFast && !dormantTexture && (!perUseTextures || perUseFast) && fastRevalidate(serialBefore, refreshed, reason, overlapping, accepted));
     if (perUseTextures && !perUseFast) reason = FastFail::PerUse;
     // T1 (design_cpu_final M3, rule RT1): a Pending failure whose overlapping images are foreign
     // to the surfaces is resolved by the own objects' refresh (what the walk's lookups would do to
@@ -6767,7 +6882,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     // pending over the refreshed surfaces, see fastRevalidate); a fallback, or a second failure,
     // takes the full walk as before.
     bool ownRefreshed = false;
-    if (!fast && !perUseTextures && !overlapping.empty()) {
+    if (!fast && !dormantTexture && !perUseTextures && !overlapping.empty()) {
         auto fallback = OwnRefreshFallback::Count;
         if (!OwnImageRefreshEnabled()) fallback = OwnRefreshFallback::Disabled;
         else {
