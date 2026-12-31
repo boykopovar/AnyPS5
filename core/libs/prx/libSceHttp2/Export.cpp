@@ -235,6 +235,14 @@ static void DetachChild(int owner, int childId) {
     child->ownerIndex = ~std::size_t{0};
 }
 
+static std::size_t OwnedTransports(int owner) {
+    const auto* handle = FindAnyHandle(owner);
+    if (handle == nullptr) return 0;
+    std::size_t count = handle->transport != nullptr ? 1 : 0;
+    for (const int child : handle->children) count += OwnedTransports(child);
+    return count;
+}
+
 static void ReleaseOwnedHandles(int owner, std::vector<std::shared_ptr<Http2::Request>>& transports) {
     auto* ownerHandle = FindAnyHandle(owner);
     if (!ownerHandle || ownerHandle->children.empty()) return;
@@ -439,6 +447,7 @@ int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
         const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
         if (!tmpl) return ERROR_INVALID_ID;
         const int owner = tmpl->owner;
+        transports.reserve(OwnedTransports(tmpl_id));
         ReleaseOwnedHandles(tmpl_id, transports);
         DetachChild(owner, tmpl_id);
         g_handles.erase(tmpl_id);
@@ -716,6 +725,7 @@ int APS5_VABI sceHttp2Term(int lib_http2_ctx_id) {
     {
         std::lock_guard lock(g_handlesMutex);
         if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
+        transports.reserve(OwnedTransports(lib_http2_ctx_id));
         ReleaseOwnedHandles(lib_http2_ctx_id, transports);
         g_handles.erase(lib_http2_ctx_id);
     }
