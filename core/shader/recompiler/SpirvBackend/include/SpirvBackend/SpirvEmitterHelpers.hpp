@@ -19,6 +19,7 @@ std::array<std::uint32_t, 3> WholeWaveLocalSize(const std::array<std::uint32_t, 
 std::array<std::uint32_t, 3> WorkgroupLocalSize(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup);
 bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount);
 bool OrderedLdsLanesActive(const SpirvEmitterState& state);
+bool OrderedWriteExchangeActive(const SpirvEmitterState& state);
 std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage);
 std::uint32_t MeshWindowInvocations(const SpirvEmitterState& state);
 const RdnaImageDimensionInfo& RdnaImageDimensionInfoFor(RdnaImageDimension dimension);
@@ -147,6 +148,9 @@ std::uint32_t EmitMemoryElementPointer(SpirvEmitterState& state, const MemoryRes
 std::uint32_t EmitValueOrZero(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t value);
 std::uint32_t LdsStorageDwords(const SpirvEmitterState& state);
 bool LoadsSelectable(const SpirvEmitterState& state, const MemoryResourceAccess& access);
+bool CoherentLoadNeedsBarrier(SpirvEmitterState& state);
+void EmitCoherentLoadBarrier(SpirvEmitterState& state);
+void EmitCoherentLoad(SpirvEmitterState& state, std::uint32_t value, std::uint32_t pointer, std::uint32_t memoryAccess);
 std::uint32_t GuardedElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t condition, std::uint32_t index);
 std::uint32_t EmitStorageBufferElementPointer(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t index, std::uint32_t pointerType);
 std::uint32_t EmitTBufferBitcastU32ToI32(SpirvEmitterState& state, std::uint32_t value);
@@ -198,6 +202,8 @@ std::uint32_t Unary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_
 std::uint32_t Binary(SpirvEmitterState& state, std::uint32_t opcode, std::uint32_t type, std::uint32_t lhs, std::uint32_t rhs);
 std::uint32_t Select(SpirvEmitterState& state, std::uint32_t type, std::uint32_t condition, std::uint32_t trueValue, std::uint32_t falseValue);
 bool IsOrderedConditionalExchange(const SpirvEmitterState& state, const IrValue& inst);
+bool IsOrderedWriteExchangePair(const SpirvEmitterState& state, const IrValue& first, const IrValue& second);
+void EmitOrderedWriteExchangePair(SpirvValueEmitContext& ctx, const IrValue& first, const IrValue& second);
 std::uint32_t AtomicIncrement(SpirvEmitterState& state, std::uint32_t old, std::uint32_t limit);
 std::uint32_t AtomicDecrement(SpirvEmitterState& state, std::uint32_t old, std::uint32_t limit);
 std::uint32_t AtomicUSubSat(SpirvEmitterState& state, std::uint32_t old, std::uint32_t value);

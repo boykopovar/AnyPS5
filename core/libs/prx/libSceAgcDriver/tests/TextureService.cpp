@@ -169,7 +169,7 @@ private:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
-            const auto selection = RequestedFixtureDeviceRequest();
+            const auto selection = library == nullptr ? FixtureDeviceRequest{} : RequestedFixtureDeviceRequest();
             int selectedRank = -1;
             std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
@@ -4065,6 +4065,87 @@ void perUseGainTests(const Device& device) {
     std::cout << "per-use gain: an entry re-proved as per-use with the same view is refreshed at the next serve\n";
 }
 
+void guestDispatchTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 1u))};
+    const std::array<std::uint64_t, 2> both{first[0], service.Register(fixture.Registration(1u, 1u))};
+    const auto expect = [&](std::span<const std::uint64_t> tables, std::uint64_t guestDispatch, std::uint64_t checked, std::uint64_t stale, const std::string& what) {
+        const auto before = service.Totals();
+        service.Serve(tables, recorder, guestDispatch);
+        const auto after = service.Totals();
+        Require(after.servedChecked - before.servedChecked == checked && after.servedStale - before.servedStale == stale, what + ": " + std::to_string(after.servedChecked - before.servedChecked) + " checked and " + std::to_string(after.servedStale - before.servedStale) + " stale");
+    };
+    const auto surface = fixture.resolver->Surface(fixture.records[0].image);
+    expect(first, 1u, 1u, 0u, "first part of a dispatch");
+    const auto slot = service.Find(fixture.Key(0u)).value().slot;
+    fixture.memory->Touch(surface, TextureService::PageBytes);
+    expect(first, 1u, 0u, 0u, "second part of the same dispatch");
+    Require(service.Find(fixture.Key(0u)).value().slot == slot, "a part changed an image its dispatch already uses");
+    expect(both, 1u, 1u, 0u, "part that adds a table");
+    expect(first, 2u, 1u, 1u, "first part of the next dispatch");
+    fixture.memory->Touch(surface, TextureService::PageBytes);
+    expect(first, 0u, 1u, 1u, "serve outside a split dispatch");
+    expect(first, 0u, 1u, 0u, "second serve outside a split dispatch");
+    recorder.Sync();
+    std::cout << "split dispatch: its parts check each table once, the next dispatch checks it again\n";
+}
+
+void guestDispatchRetryTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto faulted = [&](std::uint32_t record) { return service.Find(fixture.Key(record)).value().fault != 0u; };
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+    fixture.resolver->refuseWhilePending = true;
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+    service.Serve(served, recorder, 1u);
+    Require(faulted(0u), "a split dispatch's first part served an image whose producer is pending");
+    service.Serve(served, recorder, 1u);
+    Require(faulted(0u), "a later part served an image whose producer is still pending");
+    fixture.resolver->producer.reset();
+    service.Serve(served, recorder, 1u);
+    Require(!faulted(0u), "a later part of the same dispatch did not retry an image after its producer finished");
+    const auto checked = service.Totals().servedChecked;
+    service.Serve(served, recorder, 1u);
+    service.Serve(served, recorder, 1u);
+    Require(service.Totals().servedChecked - checked <= 1u, "a table without a waiting image is still checked at every part");
+
+    fixture.mask = 1u;
+    fixture.Dispatch(recorder, 0xd00u);
+    recorder.Submit();
+    recorder.Sync();
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[1].image);
+    service.Serve(served, recorder, 1u);
+    Require(faulted(1u), "a missed key whose producer is pending was not refused");
+    fixture.resolver->producer.reset();
+    service.Serve(served, recorder, 1u);
+    Require(!faulted(1u), "a later part of the same dispatch did not retry a missed key after its producer finished");
+    fixture.mask = Fixture::Records - 1u;
+
+    const std::array<std::uint64_t, 1> resident{service.Register(fixture.Registration(2u, 1u))};
+    service.Serve(resident, recorder, 2u);
+    fixture.memory->Unmap(fixture.Address(2u), 2u * 32u);
+    const std::array<std::uint64_t, 1> unmapped{service.Register(fixture.Registration(2u, 2u))};
+    service.Serve(unmapped, recorder, 3u);
+    fixture.memory->Touch(fixture.resolver->Surface(fixture.records[2].image), TextureService::PageBytes);
+    fixture.memory->Remap();
+    const auto stale = service.Totals().servedStale;
+    service.Serve(unmapped, recorder, 3u);
+    Require(service.Totals().servedStale - stale == 1u && service.Find(fixture.Key(3u)).has_value(), "a table mapped between two parts did not check its image");
+    recorder.Sync();
+    std::cout << "split dispatch: later parts retry images that wait for a producer and check a table mapped since\n";
+}
+
 void surfaceRangeTests(const Device& device) {
     struct Served {
         std::uint64_t rebuilds = 0;
@@ -7728,6 +7809,8 @@ int main(int argc, char** argv) {
         failedSamplerServeRetryTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
+        guestDispatchTests(*device);
+        guestDispatchRetryTests(*device);
         surfaceRangeTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

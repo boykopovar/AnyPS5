@@ -531,6 +531,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MemoryTypes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BdaFeatures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubgroupClock.cpp
@@ -567,6 +568,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/KeyboardOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PadStatusOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Screenshot.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarycentricGeometryCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Draw.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DepthSurface.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeviceImageKeys.cpp
@@ -666,43 +668,15 @@ set(agcDriverSources
 
 find_package(Git QUIET)
 set(agcEnvironmentReference ${CMAKE_SOURCE_DIR}/docs/dev/ENVIRONMENT.md)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${agcEnvironmentReference})
-file(READ ${agcEnvironmentReference} agcEnvironmentText)
-string(REGEX MATCHALL "(^|\n)\\|[ \t]*`(APS5|ANYPS5)_[A-Za-z0-9_]+`[ \t]*\\|[^|\n]*\\|" agcFeatureRows "${agcEnvironmentText}")
-set(agcFeatureNames)
-foreach(agcFeatureRow IN LISTS agcFeatureRows)
-    string(REGEX REPLACE "^.*`((APS5|ANYPS5)_[A-Za-z0-9_]+)`.*$" "\\1" agcFeatureName "${agcFeatureRow}")
-    string(REGEX REPLACE "^.*`[ \t]*\\|([^|]*)\\|$" "\\1" agcFeatureKind "${agcFeatureRow}")
-    string(STRIP "${agcFeatureKind}" agcFeatureKind)
-    string(REPLACE "\\" "\\\\" agcFeatureKind "${agcFeatureKind}")
-    string(REPLACE "\"" "\\\"" agcFeatureKind "${agcFeatureKind}")
-    if(NOT DEFINED agcFeatureKind_${agcFeatureName})
-        list(APPEND agcFeatureNames ${agcFeatureName})
-        set(agcFeatureKind_${agcFeatureName} "${agcFeatureKind}")
-    elseif(agcFeatureKind MATCHES "(^|[ ,])(path|identifier)([ ,]|$)")
-        set(agcFeatureKind_${agcFeatureName} "${agcFeatureKind}")
-    endif()
-endforeach()
-list(SORT agcFeatureNames)
-list(LENGTH agcFeatureNames agcFeatureSwitchCount)
-set(agcFeatureSwitchList "")
-foreach(agcFeatureName IN LISTS agcFeatureNames)
-    string(APPEND agcFeatureSwitchList "    {\"${agcFeatureName}\", \"${agcFeatureKind_${agcFeatureName}}\"},\n")
-endforeach()
-file(CONFIGURE OUTPUT ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/BootFeatureSwitches.hpp CONTENT [=[
-#pragma once
-
-#include <array>
-
-#include "prx/libSceAgcDriver/Execution/include/HostReport.hpp"
-
-namespace AgcDriver {
-
-inline constexpr std::array<BootFeatureSwitch, @agcFeatureSwitchCount@> BootFeatureSwitches{{
-@agcFeatureSwitchList@}};
-
-}
-]=] @ONLY)
+set(agcBootFeatureSwitchesHeader ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/BootFeatureSwitches.hpp)
+add_custom_command(
+        OUTPUT ${agcBootFeatureSwitchesHeader}
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcEnvironmentReference} -DOUTPUT=${agcBootFeatureSwitchesHeader}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/boot_feature_switches.cmake
+        DEPENDS ${agcEnvironmentReference} ${CMAKE_CURRENT_SOURCE_DIR}/boot_feature_switches.cmake
+        VERBATIM
+)
+list(APPEND agcDriverSources ${agcBootFeatureSwitchesHeader})
 set(agcTraceRevisionHeader ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/TraceRevision.hpp)
 add_custom_target(agc_trace_revision
         COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader} -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
@@ -961,11 +935,13 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
+            OR agcExecutionTestName STREQUAL "GuestStoreImportRace"
             OR agcExecutionTestName STREQUAL "LabelDemandIdle"
             OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
-            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
+            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"
+            OR agcExecutionTestName STREQUAL "MemoryTypes"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -1074,9 +1050,6 @@ function(agc_add_spirv_mode_tests agcTest)
         if(agcTest STREQUAL "agc_spirv13_image_tests")
             set_tests_properties(${agcTestName} PROPERTIES TIMEOUT 30)
         endif()
-        if(agcTest STREQUAL "agc_driver_constant_store_tests")
-            set_tests_properties(${agcTestName} PROPERTIES RUN_SERIAL TRUE)
-        endif()
         if(WIN32)
             set_tests_properties(${agcTestName} PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
@@ -1086,7 +1059,7 @@ endfunction()
 
 if(BUILD_TESTING)
     foreach(agcTest IN LISTS agcExecutionTests)
-        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
+        if(agcTest STREQUAL "agc_driver_buffer_descriptor_differential_tests" OR agcTest STREQUAL "agc_driver_formatted_store_dst_sel_tests" OR agcTest STREQUAL "agc_driver_runtime_buffer_spans_tests" OR agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
             continue()
         endif()
         agc_add_default_test(${agcTest})

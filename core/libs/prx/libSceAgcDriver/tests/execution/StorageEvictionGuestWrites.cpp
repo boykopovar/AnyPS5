@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -57,12 +58,32 @@ struct GuestRange {
 
 class GuestSurface {
 public:
-    GuestSurface() : block(static_cast<std::uint8_t*>(AllocateWatched(SurfaceBytes, SurfaceBytes))) {
+    explicit GuestSurface([[maybe_unused]] bool direct) {
+#ifdef __linux__
+        if (direct) {
+            Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, SurfaceBytes, SurfaceBytes, 0, &physical) == 0, "eviction beside guest writes: cannot allocate direct memory");
+            void* mapped = nullptr;
+            if (sceKernelMapDirectMemory(&mapped, SurfaceBytes, 0x33, 0, physical, SurfaceBytes) != 0) {
+                sceKernelReleaseDirectMemory(physical, SurfaceBytes);
+                Require(false, "eviction beside guest writes: cannot map direct memory");
+            }
+            block = static_cast<std::uint8_t*>(mapped);
+            return;
+        }
+#endif
+        block = static_cast<std::uint8_t*>(AllocateWatched(SurfaceBytes, SurfaceBytes));
         GuestAllocations::Mutation mutation;
         mutation.Add(block, SurfaceBytes, true, true, true);
     }
 
     ~GuestSurface() {
+#ifdef __linux__
+        if (physical >= 0) {
+            sceKernelMunmap(Address(), SurfaceBytes);
+            sceKernelReleaseDirectMemory(physical, SurfaceBytes);
+            return;
+        }
+#endif
         {
             GuestAllocations::Mutation mutation;
             mutation.Remove(block);
@@ -76,14 +97,38 @@ public:
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(block); }
 
 private:
-    std::uint8_t* block;
+    std::uint8_t* block = nullptr;
+#ifdef __linux__
+    std::int64_t physical = -1;
+#endif
 };
 
 struct CaseSurfaces {
+    explicit CaseSurfaces(bool direct) : reference(direct), evicted(direct), created(direct) {}
     GuestSurface reference;
     GuestSurface evicted;
     GuestSurface created;
 };
+
+enum class Surfaces : std::uint8_t { Private, Direct, Unavailable };
+
+Surfaces ChooseSurfaces(const AgcDriver::Graphics::Context& context) {
+    AgcDriver::Graphics::PrepareImportWatch(context);
+#ifndef _WIN32
+    if (AgcDriver::Graphics::DmaBufImportSelected(context)) return Surfaces::Direct;
+    const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
+    if (probe.failure != nullptr) {
+        std::printf("skipped, the write protection probe of host imports failed at %s (%d) and the device selects no dma-buf imports\n", probe.failure, static_cast<int>(probe.result));
+        return Surfaces::Unavailable;
+    }
+    if (probe.writtenAfterSubmit != 0 || probe.writtenAfterFill != 0) {
+        std::puts("skipped, the device reports watched host memory written after a GPU read or write and selects no dma-buf imports");
+        return Surfaces::Unavailable;
+    }
+#endif
+    AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+    return Surfaces::Private;
+}
 
 void Record(AgcDriver::VulkanDevice& device, GuestSurface& surface, const Shape& shape) {
     const auto address = surface.Address();
@@ -121,6 +166,7 @@ void Check(AgcDriver::VulkanDevice& device, CaseSurfaces& surfaces, const Shape&
     std::fill(expected.begin() + static_cast<std::ptrdiff_t>(guest.begin), expected.begin() + static_cast<std::ptrdiff_t>(guest.end), GuestByte);
     Record(device, surfaces.evicted, shape);
     device.WaitIdle();
+    Require(AgcDriver::GuestMemory::Watched(surfaces.evicted.Address(), shape.bytes), "eviction beside guest writes: the image's memory left the write watch");
     {
         const auto image = StorageTexture::FindPending(surfaces.evicted.Address(), shape.bytes);
         Require(image != nullptr, "eviction beside guest writes: the GPU producer left no pending image");
@@ -150,16 +196,16 @@ int main() {
             return VulkanTestSkipped;
         }
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-        AgcDriver::Graphics::PrepareImportWatch(context);
-        AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+        const auto surfaces = ChooseSurfaces(context);
+        if (surfaces == Surfaces::Unavailable) return VulkanTestSkipped;
         std::vector<std::unique_ptr<CaseSurfaces>> cases;
         for (const auto& shape : {Linear, RenderTarget64KiB}) {
-            for (const auto& guest : {GuestRange{0, 0}, GuestRange{64, 128}, GuestRange{shape.bytes / 2, shape.bytes}, GuestRange{0, shape.bytes}}) Check(*device, *cases.emplace_back(std::make_unique<CaseSurfaces>()), shape, guest);
+            for (const auto& guest : {GuestRange{0, 0}, GuestRange{64, 128}, GuestRange{shape.bytes / 2, shape.bytes}, GuestRange{0, shape.bytes}}) Check(*device, *cases.emplace_back(std::make_unique<CaseSurfaces>(surfaces == Surfaces::Direct)), shape, guest);
         }
         AgcDriver::Graphics::OverrideCacheBudgetForTest(std::uint64_t{1} << 30u);
         StorageTexture::FlushAllPending("test");
         device->WaitIdle();
-        std::puts("eviction beside guest writes tests passed");
+        std::printf("eviction beside guest writes tests passed over %s memory\n", surfaces == Surfaces::Direct ? "direct" : "private");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";

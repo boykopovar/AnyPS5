@@ -70,6 +70,10 @@ VkFormat uintStorageViewFormat(VkFormat format) {
     }
 }
 
+VkFormat guestStorageForm(const Context& context, VkFormat format) {
+    return HostStorageFormat(context, format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && context.imageViewFormatReinterpretation ? VK_FORMAT_R32_UINT : format);
+}
+
 std::uint32_t MultisampledBlockLog2(ColorTileMode mode) {
     switch (mode) {
         case ColorTileMode::Standard4KB: return 12u;
@@ -273,7 +277,7 @@ public:
         if (sampleable) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         Check(context.imageFormatProperties(context.physical, target.format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, orderFlags, &supported), "vkGetPhysicalDeviceImageFormatProperties multisampled target");
         Require((supported.sampleCounts & samples) != 0 && target.extent.width <= supported.maxExtent.width && target.extent.height <= supported.maxExtent.height, "multisampled render target exceeds device image limits");
-        storageFormat = HostStorageFormat(context, target.format);
+        storageFormat = guestStorageForm(context, target.format);
         const auto uintFormat = uintStorageViewFormat(storageFormat);
         storageFlags = storageFormat != target.format || (uintFormat != VK_FORMAT_UNDEFINED && uintFormat != target.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u;
         const auto storageSupports = [&](VkFormat format, VkImageUsageFlags formatUsage, VkImageCreateFlags flags) {
@@ -1366,7 +1370,7 @@ struct GuardedRange {
     std::weak_ptr<MultisampleTarget> dccOwner;
 };
 
-std::shared_mutex& guardedMutex() {
+PrimedSharedMutex& guardedMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
@@ -2264,8 +2268,8 @@ VkComponentMapping swapRedBlue(VkComponentMapping components) {
 
 bool sameStorageForm(const Context& context, VkFormat rendered, VkFormat requested) {
     if (rendered == requested) return true;
-    const auto storage = HostStorageFormat(context, rendered);
-    return storage != VK_FORMAT_UNDEFINED && storage == HostStorageFormat(context, requested);
+    const auto storage = guestStorageForm(context, rendered);
+    return storage != VK_FORMAT_UNDEFINED && storage == guestStorageForm(context, requested);
 }
 
 VkFormat sampledFormat(const Context& context, std::uint32_t guestFormat) {

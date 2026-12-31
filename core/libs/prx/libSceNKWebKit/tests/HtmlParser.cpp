@@ -773,7 +773,7 @@ void TestTextDocuments() {
         {u"\n<b>&amp;\r\n"sv, "quirks html(head body(pre[style=word-wrap: break-word; white-space: pre-wrap;]('\\n<b>&amp;\\n')))"},
     };
     for (const auto& [input, tree] : documents) {
-        const auto document = Html::ParseTextDocument(input, {});
+        const auto document = Html::ParseTextDocument(input, {}, {});
         Require(DescribeDocument(*document) == tree && document->compatibilityModeLocked);
         Require(document->documentClasses == (WebCoreAbi::DocumentClassHTML | WebCoreAbi::DocumentClassText));
     }
