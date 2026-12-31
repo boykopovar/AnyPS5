@@ -40,6 +40,7 @@ struct PageFile {
     int redirects{};
     bool isCrossOrigin{};
     bool hasOpaqueOrigin{};
+    bool hasLostMetadata{};
     bool isUpToOtherSites{};
     bool isUpToOtherOrigins{};
     bool holdsLoad{};

@@ -223,7 +223,7 @@ std::string OriginOf(const Dom::Document& document, const PageFile& file) {
     return file.hasOpaqueOrigin ? "null" : Latin1Of(_ZNK7WebCore14SecurityOrigin8toStringEv(&Dom::SecurityOriginOf(document)));
 }
 
-bool SendsCookies(const PageFile& file) {
+bool UsesSignIns(const PageFile& file) {
     return file.request.crossOrigin != CrossOriginMode::Anonymous || !file.isCrossOrigin;
 }
 
@@ -253,7 +253,7 @@ std::vector<std::string> HeadersFor(const Page& page, const Dom::Document& docum
     if (isSheet) headers.emplace_back("Accept: text/css,*/*;q=0.1");
     else headers.push_back(std::string("Accept: ") + (ProgramBuiltBefore(kSdkVersion500) ? "" : "image/webp,") + "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5");
     if (const auto referrer = Latin1Of(file.referrer); !referrer.empty()) headers.push_back("Referer: " + referrer);
-    if (version == WebKitVersion::V616 && WebCoreAbi::IsPotentiallyTrustworthy(url)) {
+    if (version == WebKitVersion::V616 && !file.hasLostMetadata && WebCoreAbi::IsPotentiallyTrustworthy(url)) {
         headers.push_back(std::string("Sec-Fetch-Dest: ") + (isSheet ? "style" : "image"));
         headers.push_back(std::string("Sec-Fetch-Mode: ") + (file.request.crossOrigin == CrossOriginMode::None ? "no-cors" : "cors"));
         headers.push_back(std::string("Sec-Fetch-Site: ") + (file.isUpToOtherSites ? "cross-site" : file.isUpToOtherOrigins ? "same-site" : "same-origin"));
@@ -261,7 +261,6 @@ std::vector<std::string> HeadersFor(const Page& page, const Dom::Document& docum
     if (version == WebKitVersion::V610 && static_cast<const Preferences&>(*page.preferences).GetBool(u"DoNotTrackEnabled")) headers.emplace_back("DNT: 1");
     headers.push_back("User-Agent: " + userAgent);
     if (const auto languages = PreferredLanguages_nid_no_patch(); !languages.empty()) headers.push_back("Accept-Language: " + languages);
-    if (!SendsCookies(file)) return headers;
     if (const auto cookies = CookieHeader(static_cast<const WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies, url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
     return headers;
 }
@@ -494,10 +493,10 @@ void PageLoader::networkStartFile(const Load& load, const File& file) {
 
 void PageLoader::networkReceiveFileResponse(const Load& load, const File& file, HttpResponse response) {
     const auto address = TextOf(file->request.url);
-    if (SendsCookies(*file)) StoreCookies(static_cast<WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies, file->request.url, response);
+    StoreCookies(static_cast<WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies, file->request.url, response);
     if (response.statusCode == 401 || response.statusCode == 407) {
         if (WithoutSignIn(address) != address) Stop("a file that asks for a sign-in with the name in its address");
-        if (SendsCookies(*file)) networkRequireNoChallenge("a file that asks for a sign-in");
+        if (UsesSignIns(*file)) networkRequireNoChallenge("a file that asks for a sign-in");
     }
     postToWebPage([load, file, received = std::move(response)](PageLoader& loader) {
         if (!file->isDone) loader.webPageReceiveFileResponse(load, file, received);
@@ -543,6 +542,7 @@ void PageLoader::webPageRedirectFile(const Load& load, const File& file, const H
     }
     const bool isSameServer = previous.scheme == target.scheme && previous.host == target.host && previous.port == target.port;
     if (wasCrossOrigin && !isSameServer) file->hasOpaqueOrigin = true;
+    if (file->request.crossOrigin != CrossOriginMode::None && file->isCrossOrigin && (!wasCrossOrigin || !isSameServer)) file->hasLostMetadata = true;
     if (isNextCrossOrigin) file->isUpToOtherOrigins = true;
     if (isNextCrossOrigin && !IsOfSameSite(document, target)) file->isUpToOtherSites = true;
     if (const auto policy = RequestReferrerPolicyOf(response.Header("referrer-policy"))) file->request.referrerPolicy = *policy;

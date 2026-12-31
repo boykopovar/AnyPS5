@@ -95,15 +95,30 @@ void TestHeadersOfFiles() {
     RequireText(HeaderOf(requests, "a.png", "Sec-Fetch-Site"), tellsMetadata ? "same-origin" : "none");
     RequireText(HeaderOf(requests, "c.png", "Sec-Fetch-Site"), tellsMetadata ? "cross-site" : "none");
 
+    const auto other = "http://localhost" + port;
     server->Serve("cookie.png", {ImageOf("Set-Cookie: file=1; Path=/\r\n")});
-    server->Serve("cookie.html", {PageOf("<img src=http://localhost" + port + "cookie.png>")});
-    server->Serve("after.html", {PageOf("<img src=http://localhost" + port + "c.png><img crossorigin src=http://localhost" + port + "d.png>")});
+    server->Serve("anonymous.png", {ImageOf("Access-Control-Allow-Origin: *\r\nSet-Cookie: anonymous=1; Path=/\r\n")});
+    server->Serve("cookie.html", {PageOf("<img src=" + other + "cookie.png><img crossorigin src=" + other + "anonymous.png>")});
+    server->Serve("back.png", {RedirectTo(server->root + "own.png", "Access-Control-Allow-Origin: *\r\n")});
+    server->Serve("over.png", {RedirectTo(other + "there.png")});
+    server->Serve("plain.png", {RedirectTo(other + "far.png")});
+    server->Serve("stay.png", {RedirectTo(other + "kept.png", "Access-Control-Allow-Origin: *\r\n")});
+    for (const char* name : {"own.png", "there.png", "far.png", "kept.png"}) server->Serve(name, {ImageOf("Access-Control-Allow-Origin: *\r\n")});
+    server->Serve("after.html", {PageOf("<img src=" + other + "c.png><img crossorigin src=" + other + "d.png><img crossorigin src=" + other + "back.png><img crossorigin src=over.png><img src=plain.png><img crossorigin src=" + other + "stay.png>")});
     scene.RunURL("cookie.html");
     server->TakeRequests();
     scene.RunURL("after.html");
     const auto later = server->TakeRequests();
-    RequireText(HeaderOf(later, "c.png", "Cookie"), "file=1");
-    RequireText(HeaderOf(later, "d.png", "Cookie"), "none");
+    for (const char* name : {"c.png", "d.png", "back.png", "there.png", "far.png", "kept.png"}) {
+        for (const char* cookie : {"file=1", "anonymous=1"}) RequirePart(HeaderOf(later, name, "Cookie"), cookie);
+    }
+    RequireText(HeaderOf(later, "own.png", "Cookie"), "page=1");
+    RequireText(HeaderOf(later, "own.png", "Origin"), "null");
+    for (const char* header : {"Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site"}) {
+        for (const char* name : {"own.png", "there.png"}) RequireText(HeaderOf(later, name, header), "none");
+    }
+    RequireText(HeaderOf(later, "far.png", "Sec-Fetch-Site"), tellsMetadata ? "cross-site" : "none");
+    RequireText(HeaderOf(later, "kept.png", "Sec-Fetch-Mode"), tellsMetadata ? "cors" : "none");
 }
 
 void TestProgramsBefore500() {
@@ -157,10 +172,12 @@ void TestFilesOfHeldText() {
         NetworkScene scene;
         scene.LoadURL("held.html");
         if (isRefused) {
-            RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the element embed not implemented");
+            constexpr std::string_view stop = "NKWebKit page load: a document with the element embed not implemented";
+            RequireText(NetworkScene::NextStop(), stop);
             Require(scene.events.find("\ncommit") == std::string::npos);
             RequireText(requestsUntilNow(), "a.html held.html");
             server->Release();
+            for (const char* moment : {"rest", "end"}) RequireText(std::string(moment) + NetworkScene::NextStop(), moment + std::string(stop));
             RequireText(requestsUntilNow(), "a.html");
             continue;
         }
@@ -195,6 +212,21 @@ void TestStop() {
     RequirePart(scene.events, "\nloading");
     WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
     RequireText(TitleOf(scene), "Never");
+
+    std::string images;
+    for (int index = 0; index < 30; ++index) images += "<img src=never.png?" + std::to_string(index) + ">";
+    for (int index = 0; index < 30; ++index) server->Serve("never.png?" + std::to_string(index), {Never()});
+    server->Serve("images.html", {PageOf(images)});
+    server->Serve("silent.html", {Never()});
+    scene.LoadURL("images.html");
+    WaitUntil([] { return server->waitingAnswers == 6; }, __LINE__);
+    server->TakeRequests();
+    scene.LoadURL("silent.html");
+    WaitUntil([] { return server->waitingAnswers == 1; }, __LINE__);
+    RequireText(Sorted(server->TakeRequests()), "silent.html");
+    WKPageStopLoading(scene.page);
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+    scene.Take();
 
     open(scene);
     const auto events = scene.RunURL("a.html");
