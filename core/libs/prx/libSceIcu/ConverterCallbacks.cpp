@@ -48,9 +48,10 @@ void RequireCallbackPointers(const void* arguments, std::int32_t reason, const v
     if (!arguments || !error) APS5_INVALID_ARG_EX;
 }
 
-void ClearError(std::int32_t* error) {
+void ClearError(std::int32_t* error, const char* caller) {
     if (!error) APS5_INVALID_ARG_EX;
-    *error = 0;
+    constexpr std::int32_t cleared = 0;
+    if (!GuestCopyOut_nid_no_patch(error, &cleared, sizeof(cleared))) GuestFault_nid_no_patch(caller);
 }
 
 bool IsDefaultIgnorable(std::int32_t codePoint) {
@@ -67,8 +68,11 @@ bool IsDefaultIgnorable(std::int32_t codePoint) {
     return false;
 }
 
-bool ContextSkips(const void* context, std::int32_t reason) {
-    return !context || (*static_cast<const char*>(context) == 'i' && reason == 0);
+bool ContextSkips(const void* context, std::int32_t reason, const char* caller) {
+    if (!context) return true;
+    char option = 0;
+    if (!GuestCopyIn_nid_no_patch(&option, context, sizeof(option))) GuestFault_nid_no_patch(caller);
+    return option == 'i' && reason == 0;
 }
 
 struct ConverterCallBack {
@@ -384,12 +388,12 @@ void APS5_VABI ucnv_cbFromUWriteBytes(Icu::ConverterFromUnicodeArgs* arguments, 
 
 void APS5_VABI UCNV_FROM_U_CALLBACK_STOP_nid_postfix(const void*, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t, std::int32_t codePoint, std::int32_t reason, std::int32_t* error) {
     ValidateReason(reason);
-    if (reason == 0 && IsDefaultIgnorable(codePoint)) ClearError(error);
+    if (reason == 0 && IsDefaultIgnorable(codePoint)) ClearError(error, __func__);
 }
 
 void APS5_VABI UCNV_FROM_U_CALLBACK_SKIP_nid_postfix(const void* context, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t, std::int32_t codePoint, std::int32_t reason, std::int32_t* error) {
     ValidateReason(reason);
-    if (reason <= 2 && ((reason == 0 && IsDefaultIgnorable(codePoint)) || ContextSkips(context, reason))) ClearError(error);
+    if (reason <= 2 && ((reason == 0 && IsDefaultIgnorable(codePoint)) || ContextSkips(context, reason, __func__))) ClearError(error, __func__);
 }
 
 void APS5_VABI UCNV_TO_U_CALLBACK_STOP_nid_postfix(const void*, Icu::ConverterToUnicodeArgs*, const char*, std::int32_t, std::int32_t reason, std::int32_t*) {
@@ -398,7 +402,7 @@ void APS5_VABI UCNV_TO_U_CALLBACK_STOP_nid_postfix(const void*, Icu::ConverterTo
 
 void APS5_VABI UCNV_TO_U_CALLBACK_SKIP_nid_postfix(const void* context, Icu::ConverterToUnicodeArgs*, const char*, std::int32_t, std::int32_t reason, std::int32_t* error) {
     ValidateReason(reason);
-    if (reason <= 2 && ContextSkips(context, reason)) ClearError(error);
+    if (reason <= 2 && ContextSkips(context, reason, __func__)) ClearError(error, __func__);
 }
 
 void APS5_VABI UCNV_FROM_U_CALLBACK_SUBSTITUTE_nid_postfix(const void* context, Icu::ConverterFromUnicodeArgs* arguments, const char16_t* codeUnits, std::int32_t length, std::int32_t codePoint, std::int32_t reason, std::int32_t* error) {
