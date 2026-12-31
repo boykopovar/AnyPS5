@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuardSpans.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
@@ -1609,12 +1610,12 @@ public:
     void TakeStencilBaseline() {
         const auto [begin, end] = staleStencilRange(*this);
         const auto bytes = static_cast<std::size_t>(end - begin);
-        SettleStencilBaseline();
         if (GuestMemory::Watched(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
-            StorageTexture::InstallUnwatchHook();
             stencilBaseline.clear();
+            if (!retired) OweStencilBaseline();
             return;
         }
+        SettleStencilBaseline();
         stencilBaseline.resize(bytes);
         GuestMemory::Read(begin, stencilBaseline);
     }
@@ -1622,6 +1623,8 @@ public:
     void OweStencilBaseline() {
         if (owesStencilBaseline || !stencilBaseline.empty()) return;
         StorageTexture::InstallUnwatchHook();
+        const auto [begin, end] = staleStencilRange(*this);
+        const MapImportGate::PublishHold publication(begin, end - begin);
         owesStencilBaseline = true;
         publishOwedStencilBaselines();
     }
@@ -2695,6 +2698,7 @@ public:
     }
 
     bool StencilStoredDuringLoad(std::uint64_t address) {
+        if ((unloadedPlanes & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return true;
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto now = CollectStores(address, bytes);
         if (!StoredSince(address, bytes, stencilGeneration)) return false;
@@ -2743,7 +2747,7 @@ public:
             stencilBaseline = std::move(previousBaseline);
             stencilGeneration = previousGeneration;
             stencilStale = previousStale;
-            unloadedPlanes = previouslyUnloaded;
+            unloadedPlanes = previouslyUnloaded | VK_IMAGE_ASPECT_STENCIL_BIT;
             throw;
         }
         written = ++depthWrites;

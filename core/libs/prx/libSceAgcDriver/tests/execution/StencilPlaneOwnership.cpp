@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -10,7 +11,9 @@
 #include "DepthFastClearHarness.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -18,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -112,7 +116,7 @@ struct Fixture {
 };
 
 struct CopyFailureProbe {
-    explicit CopyFailureProbe(AgcDriver::Graphics::Context& context) : original(context.deviceProc) {
+    CopyFailureProbe(AgcDriver::Graphics::Context& context, const char* refusedName) : original(context.deviceProc), name(refusedName) {
         Require(active == nullptr, "a stencil copy failure probe is already active");
         fallback = original;
         active = this;
@@ -121,25 +125,26 @@ struct CopyFailureProbe {
 
     ~CopyFailureProbe() { active = nullptr; }
 
-    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
-        if (active != nullptr && active->failNext && std::strcmp(name, "vkCmdCopyImage") == 0) {
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* wanted) {
+        if (active != nullptr && active->failNext && std::strcmp(wanted, active->name) == 0) {
             active->failNext = false;
             ++active->refused;
             return nullptr;
         }
-        return (active != nullptr ? active->original : fallback)(device, name);
+        return (active != nullptr ? active->original : fallback)(device, wanted);
     }
 
     inline static CopyFailureProbe* active = nullptr;
     inline static PFN_vkGetDeviceProcAddr fallback = nullptr;
     PFN_vkGetDeviceProcAddr original;
+    const char* name;
     bool failNext = false;
     unsigned refused = 0;
 };
 
 void CopyFailure(Fixture& fixture) {
     auto context = fixture.device.graphicsContext();
-    CopyFailureProbe probe(context);
+    CopyFailureProbe probe(context, "vkCmdCopyImage");
     const auto destination = fixture.Surface(1u);
     AgcDriver::Graphics::DepthTarget target{destination.depth, destination.stencil, Extent, destination.format, 1.0f, destination.clearStencil, destination.htile, destination.htileStencil};
     target.depthSwizzle = destination.swizzle;
@@ -241,13 +246,13 @@ void CheckHandoffBytes(Fixture& fixture, std::uint8_t value, bool published) {
     Require(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block).empty(), "a discarded or clean stencil plane was published again");
 }
 
+struct CopyRefused {};
+
 void CopyIntoPlane(Fixture& fixture, std::uint8_t value) {
     std::memset(reinterpret_cast<void*>(fixture.Stencil(2u)), value, Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto outcome = fixture.device.CopyBuffer(fixture.Stencil(), fixture.Stencil(2u), Block, 0, std::numeric_limits<std::size_t>::max(), 0, 0, 0, [](std::span<const std::byte>, std::uint64_t) {});
-    if (outcome.path != 2) return;
-    std::memset(reinterpret_cast<void*>(fixture.Stencil()), value, Block);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (outcome.path == 2) throw CopyRefused{};
 }
 
 void TakenFromOtherSwizzle(Fixture& fixture, std::string_view mode) {
@@ -354,6 +359,126 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     fixture.CheckDepth(0u);
     fixture.CheckDepth(1u);
     if (gpuAfter) fixture.CheckDepth(2u);
+}
+
+bool ReloadedPlaneLeavesWatch(Fixture& fixture, std::string_view mode) {
+    static bool hooked = false;
+    static std::uint64_t plane = 0;
+    plane = fixture.Stencil();
+    const auto store = [&](std::uint8_t value) {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), value, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    const bool stored = mode == "leaves_watch_stored_cpu";
+    const bool beforeHook = mode == "leaves_watch_before_hook_cpu";
+    const bool duringLoad = beforeHook || mode == "leaves_watch_during_load_cpu";
+    const bool throughLoad = duringLoad || mode == "leaves_watch_loaded_cpu";
+    const auto surface = fixture.Surface(mode == "leaves_watch_reloaded_cpu" ? 0u : 1u);
+    if (stored) {
+        fixture.Write(1u, 203u);
+        fixture.CheckStencil(203u);
+    } else {
+        static_cast<void>(fixture.Draw(fixture.Surface(0u), Fixture::Options(0u, false)));
+        store(33u);
+        if (beforeHook) {
+            AgcDriver::GuestMemory::SetUnwatchHook([](std::uint64_t address, std::size_t bytes) {
+                if (address < plane + Block && plane < address + bytes) {
+                    std::memset(reinterpret_cast<void*>(plane), 34, Block);
+                    hooked = true;
+                }
+                AgcDriver::Graphics::StorageTexture::SaveBeforeUnwatch(address, bytes);
+            });
+        } else if (duringLoad) AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (!checked) std::memset(reinterpret_cast<void*>(address), 34, bytes); hooked = true; });
+        else if (throughLoad) AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t, std::size_t, bool) { hooked = true; });
+        auto options = Fixture::Options(duringLoad ? 34u : 33u, false);
+        if (duringLoad) {
+            options.stencil.passOp = VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+            options.stencil.writeMask = 255u;
+        }
+        const auto loaded = fixture.Draw(surface, options);
+        AgcDriver::Graphics::SetStencilUnwatchHookForTest(nullptr);
+        if (beforeHook) AgcDriver::GuestMemory::SetUnwatchHook(&AgcDriver::Graphics::StorageTexture::SaveBeforeUnwatch);
+        if (throughLoad && AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) return false;
+        Require(!throughLoad || hooked, "a stencil plane left the write watch while it was loaded and nothing saved its bytes");
+        Require(loaded == Texels, std::to_string(loaded) + " of " + std::to_string(Texels) + " samples hold the newest CPU store of a reloaded stencil plane");
+    }
+    if (duringLoad) {
+        const auto kept = fixture.Draw(surface, Fixture::Options(35u, false));
+        Require(kept == Texels, std::to_string(kept) + " of " + std::to_string(Texels) + " samples keep the draw whose stencil load met a CPU store");
+        return true;
+    }
+    if (AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    store(85u);
+    const auto tested = fixture.Draw(surface, Fixture::Options(85u, false));
+    Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see a CPU store after a stencil plane that was " + (stored ? "stored" : "reloaded") + " left the write watch");
+    return true;
+}
+
+bool FailedLoadLeavesWatch(Fixture& fixture, bool ownStore) {
+    auto context = fixture.device.graphicsContext();
+    CopyFailureProbe probe(context, "vkCmdCopyBufferToImage");
+    const auto surface = fixture.Surface(1u);
+    AgcDriver::Graphics::DepthTarget target{surface.depth, surface.stencil, Extent, surface.format, 1.0f, surface.clearStencil, surface.htile, surface.htileStencil};
+    target.depthSwizzle = surface.swizzle;
+    Require(AgcDriver::Graphics::DepthSurfaceViewWithStencilWriteIntent(context, target, false, false, false) != VK_NULL_HANDLE, "cannot prime the stencil load");
+    fixture.Write(1u, 203u);
+    if (ownStore) {
+        const std::vector<std::byte> bytes(Block, std::byte{33});
+        static_cast<void>(AgcDriver::GuestMemory::StoreOwnBytes(fixture.Stencil(), bytes));
+    } else {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), 33, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t, std::size_t, bool checked) { if (checked) CopyFailureProbe::active->failNext = true; });
+    bool rejected = false;
+    try {
+        static_cast<void>(AgcDriver::Graphics::DepthSurfaceViewWithStencilWriteIntent(context, target, false, true, false));
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "AGC graphics: missing Vulkan function: vkCmdCopyBufferToImage";
+    }
+    AgcDriver::Graphics::SetStencilUnwatchHookForTest(nullptr);
+    probe.failNext = false;
+    fixture.device.WaitIdle();
+    if (AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) return false;
+    Require(rejected && probe.refused == 1u, "the stencil load did not reach its injected resolver failure");
+    const auto tested = fixture.Draw(surface, Fixture::Options(33u, false));
+    Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see the " + (ownStore ? "driver" : "CPU") + " store" + " whose stencil load failed after the plane left the write watch");
+    fixture.device.WaitIdle();
+    AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    return true;
+}
+
+void DebtWaitsForImport(Fixture& fixture) {
+    namespace Gate = AgcDriver::Graphics::MapImportGate;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
+    const auto owed = [&] { return AgcDriver::Graphics::StencilUnwatchLocksGpu(plane); };
+    const auto surface = fixture.Surface(0u);
+    static_cast<void>(fixture.Draw(surface, Fixture::Options(0u, false)));
+    AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    AgcDriver::GuestMemory::Rewatch(plane);
+    Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block) && !owed(), "the stencil plane is not write-watched without a debt");
+    std::memset(reinterpret_cast<void*>(fixture.Stencil()), 33, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::atomic<bool> held{false};
+    bool waited = false;
+    bool published = false;
+    std::thread import([&] {
+        const Gate::ImportHold hold(Gate::StripesOf(plane[0].first, plane[0].second));
+        held.store(true, std::memory_order_release);
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!waited && !owed() && std::chrono::steady_clock::now() < limit) {
+            waited = Gate::WaitingPublishersForTest() != 0u;
+            std::this_thread::yield();
+        }
+        published = owed();
+    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    const auto tested = fixture.Draw(surface, Fixture::Options(33u, false));
+    import.join();
+    Require(!published, "a stencil plane took on a debt while a map-time import that had checked for one was running");
+    Require(waited, "the load of a stencil plane took on no debt beside a map-time import");
+    Require(owed() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "a loaded stencil plane that is still write-watched owes no baseline");
+    Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see the CPU store loaded beside a map-time import");
 }
 
 void LeavesWatch(Fixture& fixture, std::string_view mode) {
@@ -541,11 +666,17 @@ int main(int argc, char** argv) {
                 std::puts("skipped, guest write watch unavailable");
                 return VulkanTestSkipped;
             }
-            if (mode.starts_with("leaves_watch_again") && !AgcDriver::GuestMemory::RewatchSupported()) {
+            if ((mode.starts_with("leaves_watch_again") || mode == "leaves_watch_debt_waits_for_import") && !AgcDriver::GuestMemory::RewatchSupported()) {
                 std::puts("skipped, the guest write watch cannot take a range back");
                 return VulkanTestSkipped;
             }
-            if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
+            if (mode == "leaves_watch_reloaded_cpu" || mode == "leaves_watch_loaded_cpu" || mode == "leaves_watch_stored_cpu" || mode == "leaves_watch_during_load_cpu" || mode == "leaves_watch_before_hook_cpu" || mode.starts_with("leaves_watch_failed_load_")) {
+                if (!(mode.starts_with("leaves_watch_failed_load_") ? FailedLoadLeavesWatch(fixture, mode == "leaves_watch_failed_load_own") : ReloadedPlaneLeavesWatch(fixture, mode))) {
+                    std::puts("skipped, the device imports no memory that takes a loaded stencil plane out of the write watch");
+                    return VulkanTestSkipped;
+                }
+            } else if (mode == "leaves_watch_debt_waits_for_import") DebtWaitsForImport(fixture);
+            else if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
             else CpuStore(fixture, mode == "cpu_fresh");
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
             UnwatchedHandoff(fixture, mode);
@@ -562,6 +693,9 @@ int main(int argc, char** argv) {
             MixedPlanes(fixture);
         } else if (mode == "copy_failure") CopyFailure(fixture);
         else throw std::runtime_error("unknown stencil ownership test arguments");
+    } catch (const CopyRefused&) {
+        std::puts("skipped, the device imports no memory for a copy into a stencil plane");
+        return VulkanTestSkipped;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
