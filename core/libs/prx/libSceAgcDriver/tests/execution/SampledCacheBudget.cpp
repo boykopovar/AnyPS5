@@ -3395,8 +3395,8 @@ void snapshotUploadTests(Context context) {
     WatchedSurface surface(context);
     const auto words = Descriptor(surface.Address(), Side, Format32UInt);
     const auto bytes = SurfaceGuestBytes(DecodeTextureResource(words));
-    Require(context.functions != nullptr, "the snapshot upload tests need the device function table");
-    auto functions = *context.functions;
+    DeviceFunctions functions{};
+    FillDeviceFunctions(context, functions);
     snapshotAllocate = context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory");
     functions.allocateMemory = ObserveSnapshotAllocation;
     context.functions = &functions;
@@ -3409,13 +3409,13 @@ void snapshotUploadTests(Context context) {
         ++refused;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     };
-    bool allocationFailed = false;
+    std::string failure;
     try {
         CachedSampledTableTexture(context, words);
-    } catch (const VulkanCallError& error) {
-        allocationFailed = error.AllocationFailed();
+    } catch (const std::runtime_error& error) {
+        failure = error.what();
     }
-    Require(refused != 0 && allocationFailed, "a failed upload buffer allocation did not reach the caller as one");
+    Require(refused != 0 && failure.find("Vulkan result " + std::to_string(VK_ERROR_OUT_OF_DEVICE_MEMORY)) != std::string::npos, "a failed upload buffer allocation did not reach the caller: " + failure);
     std::size_t allocations = 0;
     onSnapshotAllocation = [&] {
         if (allocations++ == 0) fill(0x3c3c3c3cu);
