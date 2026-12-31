@@ -268,6 +268,8 @@ void TestBraceNoMatch() {
     RequireBrace("{x,a1}.txt", GlobNocheck, {"a1.txt"});
     RequireBrace("{x,y}.none", GlobNomagic, {"{x,y}.none"});
     RequireBrace("{x*,y}.none", GlobNomagic, {});
+    RequireBrace("{missing[,other}.none", GlobNomagic, {"{missing[,other}.none"});
+    RequireBrace("{missing[1],other}.none", GlobNomagic, {});
 }
 
 void TestBraceAppend() {

@@ -76,13 +76,29 @@ struct Walk {
     int status = 0;
 };
 
+std::size_t FindUnescaped(const std::string& text, char wanted, std::size_t start, bool noescape) {
+    for (std::size_t index = start; index < text.size(); ++index) {
+        if (!noescape && text[index] == '\\') ++index;
+        else if (text[index] == wanted) return index;
+    }
+    return std::string::npos;
+}
+
+bool HasClosedBracket(const std::string& text, std::size_t open, bool noescape) {
+    std::size_t start = open + 1;
+    if (start < text.size() && (text[start] == '!' || text[start] == '^')) ++start;
+    if (start < text.size() && text[start] == ']') ++start;
+    return FindUnescaped(text, ']', start, noescape) != std::string::npos;
+}
+
 bool HasMagic(const std::string& text, bool noescape) {
     for (std::size_t index = 0; index < text.size(); ++index) {
         if (!noescape && text[index] == '\\' && index + 1 < text.size()) {
             ++index;
             continue;
         }
-        if (text[index] == '*' || text[index] == '?' || text[index] == '[') return true;
+        if (text[index] == '*' || text[index] == '?') return true;
+        if (text[index] == '[' && HasClosedBracket(text, index, noescape)) return true;
     }
     return false;
 }
@@ -181,14 +197,6 @@ void Expand(Walk& walk, const std::string& prefix, std::size_t index) {
         Expand(walk, base + name, index + 1);
         if (walk.status != 0) return;
     }
-}
-
-std::size_t FindUnescaped(const std::string& text, char wanted, std::size_t start, bool noescape) {
-    for (std::size_t index = start; index < text.size(); ++index) {
-        if (!noescape && text[index] == '\\') ++index;
-        else if (text[index] == wanted) return index;
-    }
-    return std::string::npos;
 }
 
 std::optional<BraceGroup> FindBraceGroup(const std::string& pattern, bool noescape) {
