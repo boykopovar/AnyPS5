@@ -893,7 +893,7 @@ void PageLoader::GoToItem(const Retained<BackForwardListItem>& item, const char*
 
 void PageLoader::Reload(LoadType type, const char* function) {
     const auto protectedPage = Retained<Page>::Share(&page);
-    RequireDefaultTextEncoding(page, function);
+    if (!page.isClosed) RequireDefaultTextEncoding(page, function);
     const MessageHold hold({link});
     const auto address = currentURL();
     if (IsLocalFile(ParseURL(address).url)) assumeReadAccessForFile(address, currentResourceDirectory());
@@ -2044,7 +2044,7 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     load->fields.firstPartyURL = load->CurrentURL();
     if (!load->isErrorPage) post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
-    if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(true); });
+    if (load->usesNetwork || load->isErrorPage) post([usesNetwork = load->usesNetwork](PageLoader& loader) { loader.setNetworkRequestsInProgress(usesNetwork); });
     if (!load->readsAddress) return postToWebPage([load](PageLoader& loader) { loader.webPageShowDocument(load); });
     if (load->requestURL.empty()) {
         load->requestURL = "about:blank";

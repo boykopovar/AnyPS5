@@ -48,6 +48,22 @@ void TestRedirectsThatFail() {
     RequireText(scene.StopReason("data"), "NKWebKit page load: a redirect to an address with the scheme \"data\" not implemented");
 }
 
+void TestNetworkStateAfterAFailure() {
+    server->Serve("custom", {RedirectTo("myapp://done")});
+    const auto namesOf = [](const std::string& events) {
+        std::string names;
+        for (std::size_t at = 0; at != std::string::npos; at = events.find('\n', at + 1)) names += events.substr(at + 1, events.find_first_of(" \n", at + 1) - at - 1) + " ";
+        return names;
+    };
+    NetworkScene scene;
+    scene.ListenToState();
+    const std::string shown = "loading action start network response commit parsed loading finish network ";
+    RequireText(namesOf(scene.RunURL("a.html")), shown);
+    RequireText(namesOf(scene.RunURL("custom")), "loading action start network action redirect loading fail loading start network commit parsed loading finish ");
+    RequireText(namesOf(scene.RunURL("b.html")), shown);
+    RequireText(namesOf(scene.RunURL(UnusedAddress())), "loading action start network loading fail loading start commit network parsed loading finish ");
+}
+
 void TestEmptyLocation() {
     for (const auto* status : {"301 Moved", "302 Found", "303 See Other", "307 Temporary Redirect", "308 Permanent Redirect"}) {
         server->Serve("nowhere", {PageOf("<title>No</title>", "Content-Type: text/html\r\nLocation: \r\n", status)});
@@ -66,5 +82,5 @@ void TestEmptyLocation() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestRedirectsThatFail, &TestEmptyLocation});
+    RunNetworkTests({&TestRedirectsThatFail, &TestNetworkStateAfterAFailure, &TestEmptyLocation});
 }

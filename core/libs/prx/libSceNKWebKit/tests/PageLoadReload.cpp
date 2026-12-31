@@ -95,6 +95,14 @@ void TestPages() {
         RunUntilIdle();
         RequireText(next.Take(), "");
     }
+
+    NetworkScene closed;
+    WKPageSetCustomTextEncodingName(closed.page, Owned(WKStringCreateWithUTF8CString("latin1")).Get());
+    RequireText(Stopped([&] { WKPageReload(closed.page); }), "WKPageReload: a custom text encoding not implemented");
+    WKPageClose(closed.page);
+    for (const auto reload : kReloads) RequireText(Stopped([&] { reload(closed.page); }), "no error");
+    RunUntilIdle();
+    RequireText(closed.Take(), "");
 }
 
 void TestHeaders() {

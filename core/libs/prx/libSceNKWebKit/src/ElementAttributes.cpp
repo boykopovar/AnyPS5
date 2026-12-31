@@ -109,6 +109,7 @@
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <array>
+#include <string_view>
 
 namespace NKWebKit::Dom {
 
@@ -172,14 +173,20 @@ String CrossOriginOf(const Element& element) {
     return WtfAbi::MakeString(WtfAbi::EqualsIgnoringAsciiCase(value, "use-credentials") ? u"use-credentials" : u"anonymous");
 }
 
+struct Direction {
+    explicit Direction(std::string_view name) : name(name), value{WtfAbi::AtomFrom(name)} {}
+
+    std::string_view name;
+    WtfAbi::AtomString value;
+};
+
 struct Directions {
-    std::array<WtfAbi::AtomString, 3> values{WtfAbi::AtomString{WtfAbi::AtomFrom("ltr")}, WtfAbi::AtomString{WtfAbi::AtomFrom("rtl")}, WtfAbi::AtomString{WtfAbi::AtomFrom("auto")}};
+    std::array<Direction, 3> all{Direction("ltr"), Direction("rtl"), Direction("auto")};
 };
 
 const WtfAbi::AtomString& ValidDirectionValue(const WtfAbi::StringImpl* value) {
-    for (const WtfAbi::AtomString& direction : HostThreadLocal<Directions, Directions>().values) {
-        const auto view = WtfAbi::ViewOf(direction.string.impl);
-        if (WtfAbi::EqualsLettersIgnoringAsciiCase(value, {static_cast<const char*>(view.data), view.length})) return direction;
+    for (const auto& direction : HostThreadLocal<Directions, Directions>().all) {
+        if (WtfAbi::EqualsLettersIgnoringAsciiCase(value, direction.name)) return direction.value;
     }
     return NullAtom();
 }
