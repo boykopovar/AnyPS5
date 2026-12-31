@@ -171,7 +171,12 @@ struct WakingLock {
 #ifdef _WIN32
         TimedWait::ParkAcquire(mutex, [&] { return native.try_lock(); }, nullptr);
 #else
-        native.lock();
+        for (;;) {
+            if (native.try_lock_for(std::chrono::milliseconds(1))) return;
+            deferral.reset();
+            TimedWait::DeliverDeferred();
+            deferral.emplace();
+        }
 #endif
     }
     void unlock() {
