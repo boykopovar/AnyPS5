@@ -368,6 +368,28 @@ void TestCancel() {
     Require(freed == before + 1 && isRefused && !isTold);
 }
 
+void TestCancelBetweenParts() {
+    transfer = &GivePage;
+    std::string data;
+    bool isFinished = false;
+    std::unique_ptr<NKWebKit::NetworkTransfer> running;
+    NKWebKit::NetworkTransfer::Client client;
+    client.didReceiveResponse = [&](NKWebKit::HttpResponse) { running->Continue(); };
+    client.didReceiveData = [&](std::vector<std::uint8_t> bytes) {
+        data.append(bytes.begin(), bytes.end());
+        running.reset();
+    };
+    client.didFinish = [&](std::optional<NKWebKit::LoadError>) { isFinished = true; };
+    running = std::make_unique<NKWebKit::NetworkTransfer>(NKWebKit::NetworkRequest{"http://127.0.0.1/a", {}, 60s}, std::move(client));
+    RunNextTask();
+    {
+        std::unique_lock lock(mutex);
+        Require(changed.wait_for(lock, 120s, [] { return tasks.size() == 3; }));
+    }
+    for (int left = 3; left > 0; --left) RunNextTask();
+    Require(data == "ab" && !isFinished);
+}
+
 void TestDisconnected() {
 #ifdef _WIN32
     Require(_putenv_s("APS5_NET_DISCONNECTED", "1") == 0);
@@ -398,5 +420,6 @@ int main() {
     TestErrors();
     TestResponses();
     TestCancel();
+    TestCancelBetweenParts();
     TestDisconnected();
 }
