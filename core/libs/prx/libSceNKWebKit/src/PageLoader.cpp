@@ -296,6 +296,7 @@ constexpr std::uint32_t kNavigationTypeBackForward = 2;
 constexpr std::uint32_t kNavigationTypeReload = 3;
 constexpr std::uint32_t kNavigationTypeFormResubmitted = 4;
 constexpr std::uint32_t kNavigationTypeOther = 5;
+constexpr std::uint32_t kSameDocumentNavigationStatePop = 3;
 constexpr std::int32_t kNoMouseButton = -2;
 constexpr std::size_t kMaximumLoggedDelta = 10;
 
@@ -462,6 +463,14 @@ void StartItem(SessionItem& item, const DocumentLoad& load) {
     item.stateObjectBuffers.clear();
     item.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
     item.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+}
+
+bool HasSameDocuments(const SessionFrame& frame, const SessionFrame& other) {
+    if (frame.documentSequenceNumber != other.documentSequenceNumber || frame.children.size() != other.children.size()) return false;
+    return std::ranges::all_of(frame.children, [&other](const SessionFrame& child) {
+        const auto same = std::ranges::find(other.children, child.documentSequenceNumber, &SessionFrame::documentSequenceNumber);
+        return same != other.children.end() && HasSameDocuments(child, *same);
+    });
 }
 
 std::string_view WithoutFragment(std::string_view url) {
@@ -1775,6 +1784,16 @@ void PageLoader::didFinishDocumentLoad(const Load& load) {
     callNavigationClient(&WKPageNavigationClientV0::didFinishDocumentLoad, load);
 }
 
+void PageLoader::didPopStateWithinPage(const Load& shown) {
+    {
+        const PageLoadState::Transaction transaction(pageLoadState);
+        pageLoadState.ClearPendingAPIRequest();
+        pageLoadState.CommitChanges();
+    }
+    if (const auto function = navigationClient.didSameDocumentNavigation)
+        function(&page, shown->navigation.Get(), kSameDocumentNavigationStatePop, nullptr, navigationClient.base.clientInfo);
+}
+
 void PageLoader::didReachLayoutMilestone() {
     if (loaderClient && loaderClient->didFirstVisuallyNonEmptyLayoutForFrame)
         NotImplemented_nid_no_patch("WKPageLoaderClient didFirstVisuallyNonEmptyLayoutForFrame");
@@ -1859,11 +1878,11 @@ void PageLoader::requireNoWebPageDiagnostics() const {
         NotImplemented_nid_no_patch("WKPageDiagnosticLoggingClient: messages of the web process");
 }
 
-void PageLoader::didNavigateWithNavigationData(const Load& load) {
+void PageLoader::didNavigateWithNavigationData(const std::string& destination, const std::string& original) {
     auto& pool = PoolOf(page);
     const auto client = pool.historyClient;
     if (!client.didNavigateWithNavigationData) return;
-    const auto data = Make<NavigationData>(nullptr, load->requestURL, load->url);
+    const auto data = Make<NavigationData>(nullptr, destination, original);
     const auto frame = page.mainFrame;
     client.didNavigateWithNavigationData(&pool, &page, data.Get(), frame.Get(), client.base.clientInfo);
 }
@@ -1975,7 +1994,7 @@ void PageLoader::webPageGoToItem(const Load& load) {
     const auto moveListAndLoad = [load](PageLoader& loader) {
         loader.webPageMoveList(load->targetItem, [load](PageLoader& moved) { moved.webPageLoadItem(load); });
     };
-    if (currentItem) webPageStopLoading(moveListAndLoad);
+    if (currentItem && !webPageShowsCopyOf(*load->targetItem)) webPageStopLoading(moveListAndLoad);
     else moveListAndLoad(*this);
 }
 
@@ -1994,11 +2013,27 @@ void PageLoader::webPageMoveList(const Retained<BackForwardListItem>& item, Mess
     });
 }
 
+bool PageLoader::webPageShowsCopyOf(const BackForwardListItem& item) const {
+    return currentItem && link->document && currentItem.Get() != &item && HasSameDocuments(currentItem->state.mainFrame, item.state.mainFrame);
+}
+
+void PageLoader::webPageShowCopy(const Load& load) {
+    const auto address = load->targetItem->Address().value_or(std::string());
+    const auto& shown = link->document;
+    if (address != (shown->IsAlternate() ? *shown->unreachableURL : shown->CurrentURL()))
+        NotImplemented_nid_no_patch("NKWebKit page load: a copy of the item that is shown with another address");
+    webPageSaveScaleOfItem();
+    currentItem = load->targetItem;
+    post([address](PageLoader& loader) { loader.didNavigateWithNavigationData(address, address); });
+    post([load](PageLoader&) { load->fields.form.SaveIn(load->targetItem->state.mainFrame); });
+    post([shown](PageLoader& loader) { loader.didPopStateWithinPage(shown); });
+    if (currentItem->pageScaleFactor) webPageSetPageScaleFactor(*currentItem->pageScaleFactor);
+}
+
 void PageLoader::webPageLoadItem(const Load& load) {
+    if (webPageShowsCopyOf(*load->targetItem)) return webPageShowCopy(load);
     if (load->targetItem->processWithCachedPage.lock() == process)
         NotImplemented_nid_no_patch("NKWebKit page load: an item whose page the back-forward cache may hold");
-    if (currentItem && currentItem.Get() != load->targetItem.Get() && currentItem->state.mainFrame.documentSequenceNumber == load->targetItem->state.mainFrame.documentSequenceNumber)
-        NotImplemented_nid_no_patch("NKWebKit page load: a restored copy of the item that is shown");
     provisionalItem = load->targetItem;
     webPageAskPolicy(load);
 }
@@ -2169,7 +2204,7 @@ void PageLoader::webPageCommitDocument(const Load& load) {
         });
     }
     if (load->AddsItem() || (load->type == LoadType::BackForward && isFirstPage && !load->url.empty())) {
-        post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
+        post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load->requestURL, load->url); });
         if (load->readsAddress && load->url != load->requestURL) post([load](PageLoader& loader) { loader.didPerformServerRedirect(load); });
     }
     if (load->type != LoadType::Standard && currentItem) {

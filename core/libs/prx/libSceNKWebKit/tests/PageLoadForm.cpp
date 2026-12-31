@@ -95,10 +95,6 @@ void TestShownEntry() {
     const auto sent = scene.Send();
     scene.Go(0);
     RequireText(TakeText(), sent);
-    scene.Restore(NKWebKit::EncodeSessionState(SavedListOf(scene)).Get());
-    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), 0));
-    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: a restored copy of the item that is shown not implemented");
-    RequireText(TakeText(), "");
 }
 
 void TestEndsWhileAFormIsSent() {

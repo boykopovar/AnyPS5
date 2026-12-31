@@ -173,6 +173,7 @@ struct Scene {
     std::function<void(Scene& scene)> onFail;
     std::string events;
     std::string response;
+    bool hearsMovesInDocument = false;
 };
 
 inline Scene& SceneOf(const void* clientInfo) { return *const_cast<Scene*>(static_cast<const Scene*>(clientInfo)); }
@@ -212,6 +213,12 @@ inline void APS5_VABI Failed(const void*, const void*, const void* error, const 
 inline void APS5_VABI Broken(const void*, const void*, const void* error, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("broken " + TextOfError(error)); }
 inline void APS5_VABI Redirected(const void*, const void*, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("redirect"); }
 
+inline void APS5_VABI MovedInDocument(const void* page, const void* navigation, std::uint32_t type, const void* userData, const void* clientInfo) {
+    auto& scene = SceneOf(clientInfo);
+    Require(page == scene.page && !userData);
+    scene.Add("within " + std::to_string(type) + (navigation ? " of a navigation" : " of no navigation"));
+}
+
 inline void Scene::Listen() {
     WKPageNavigationClientV3 client{};
     client.base = {3, this};
@@ -220,6 +227,7 @@ inline void Scene::Listen() {
     client.didStartProvisionalNavigation = &Started;
     client.didCommitNavigation = &Committed;
     client.didFinishDocumentLoad = &Parsed;
+    if (hearsMovesInDocument) client.didSameDocumentNavigation = &MovedInDocument;
     client.didFinishNavigation = &Finished;
     client.didFailProvisionalNavigation = &Failed;
     client.didFailNavigation = &Broken;

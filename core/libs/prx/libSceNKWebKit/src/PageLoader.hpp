@@ -429,7 +429,8 @@ private:
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(LoadResult result);
     void requireNoWebPageDiagnostics() const;
-    void didNavigateWithNavigationData(const Load& load);
+    void didNavigateWithNavigationData(const std::string& destination, const std::string& original);
+    void didPopStateWithinPage(const Load& shown);
     void didPerformServerRedirect(const Load& load);
     void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
@@ -438,6 +439,8 @@ private:
     void webPageReload(const Retained<Navigation>& navigation, const Retained<BackForwardListItem>& item, LoadType type);
     void webPageGoToItem(const Load& load);
     void webPageLoadItem(const Load& load);
+    bool webPageShowsCopyOf(const BackForwardListItem& item) const;
+    void webPageShowCopy(const Load& load);
     void webPageAskPolicy(const Load& load);
     void webPageRequireNoFragmentOfShownPage(const DocumentLoad& load) const;
     void webPageMoveList(const Retained<BackForwardListItem>& item, Message next);
