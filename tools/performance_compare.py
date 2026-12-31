@@ -113,6 +113,8 @@ def validate(summary):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
         for name, value in counters.items():
             unsigned_count(value, f"{field}.{name}")
+    if not summary["trace_dropped"] and unbound_counts(summary):
+        raise ValueError("unbound counts disagree with trace_dropped")
     return summary
 
 
@@ -206,11 +208,8 @@ def graphics_metrics(summary):
 
 
 def phase_per_present(summary, name):
-    ranked = summary["top_phases_ms_per_frame"]
-    if name in ranked:
-        return ranked[name]
     total = summary.get("phase_totals_ms", {}).get(name)
-    return total / summary["presents"] if total is not None else None
+    return total / summary["presents"] if total is not None else summary["top_phases_ms_per_frame"].get(name)
 
 
 def unbound_counts(summary):
@@ -243,8 +242,12 @@ def compare(baseline, candidate):
     metrics["gpu_busy_ms_per_present"] = delta(baseline["gpu_busy_ms_per_present"], candidate["gpu_busy_ms_per_present"])
     before_phases = baseline["top_phases_ms_per_frame"]
     after_phases = candidate["top_phases_ms_per_frame"]
-    phases = {name: delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
-              for name in sorted(before_phases.keys() | after_phases.keys())}
+    phases = {}
+    for name in sorted(before_phases.keys() | after_phases.keys()):
+        if name in before_phases and name in after_phases:
+            phases[name] = delta(before_phases[name], after_phases[name])
+        else:
+            phases[name] = delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
     before_workers, after_workers = baseline["worker_busy_pct"], candidate["worker_busy_pct"]
     workers = {name: delta(before_workers.get(name), after_workers.get(name))
                for name in sorted(before_workers.keys() | after_workers.keys())}
@@ -266,7 +269,7 @@ def compare(baseline, candidate):
                    if contexts[0].get(key) != contexts[1].get(key)}
     notes = ["Compare captures from the same machine, title, content version and scene; matching recorded metadata cannot verify the physical machine or scene.",
              "Changes are candidate minus baseline. A negative frame-time change means a shorter frame interval.",
-             "Phases outside a capture's top list use its recorded total divided by presents when available.",
+             "When a phase appears in only one top list, both captures use their recorded totals divided by presents when available.",
              "Worker busy changes are percentage points; change (%) is relative to the baseline. "
              "Workers are matched by their recorded names; a missing worker is unreported, not idle."]
     if any(values["baseline"] is not None or values["candidate"] is not None for values in graphics.values()):
@@ -299,7 +302,8 @@ def compare(baseline, candidate):
     return report
 
 
-FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
+FRAME_TIMING_INTERVAL_FIELD = re.compile(r"\bflip_interval_ms=(\S*)")
+INTERVAL_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def load_frame_intervals(path):
@@ -308,6 +312,7 @@ def load_frame_intervals(path):
     if not stripped:
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
+    replay = False
     parsed_whole_json = False
     if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
@@ -329,6 +334,7 @@ def load_frame_intervals(path):
                             raw_values = field
                         elif key == "frame_ms" and isinstance(field, dict) and isinstance(field.get("each"), list):
                             raw_values = field["each"]
+                            replay = True
                         elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(field, bool) and isinstance(field, (int, float)):
                             raw_values = [field]
                         else:
@@ -358,12 +364,15 @@ def load_frame_intervals(path):
                     raise ValueError(f"{path}:{line_number}: missing interval field")
                 continue
             if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                fields = FRAME_TIMING_INTERVAL_FIELD.findall(item)
+                if len(fields) > 1:
+                    raise ValueError(f"{path}:{line_number}: more than one flip_interval_ms field")
+                if fields:
+                    token = fields[0]
+                    value = float(token) if INTERVAL_TOKEN.fullmatch(token) else math.nan
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {token!r}")
+                    raw_values.append(value)
                 continue
             else:
                 for token in re.split(r"[\s,]+", item):
@@ -380,8 +389,9 @@ def load_frame_intervals(path):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{path}: interval[{index}] must be a number")
         val = float(value)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"{path}: interval[{index}] must be finite and positive")
+        if not math.isfinite(val) or val < 0 or (val == 0 and not replay):
+            bound = "non-negative" if replay else "positive"
+            raise ValueError(f"{path}: interval[{index}] must be finite and {bound}")
         intervals.append(val)
     return intervals
 
@@ -392,8 +402,8 @@ def summarize_frame_intervals(intervals_ms):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"interval[{index}] must be a number")
         val = float(value)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"interval[{index}] must be finite and positive")
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"interval[{index}] must be finite and non-negative")
         values.append(val)
     if not values:
         raise ValueError("intervals_ms must not be empty")
@@ -421,12 +431,12 @@ def summarize_frame_intervals(intervals_ms):
         "p99_ms": pct(99.0),
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
-        "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_fps": 1000.0 / slowest_mean_ms if slowest_mean_ms else None,
         "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
-        "hitches_50ms_per_min": hitches_50ms / minutes,
-        "hitches_100ms_per_min": hitches_100ms / minutes,
+        "hitches_50ms_per_min": hitches_50ms / minutes if minutes else None,
+        "hitches_100ms_per_min": hitches_100ms / minutes if minutes else None,
     }
 
 

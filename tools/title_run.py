@@ -1831,6 +1831,7 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     cache = work / "driver-cache"
     settings = {"MESA_SHADER_CACHE_DIR": str(cache), "__GL_SHADER_DISK_CACHE_PATH": str(cache), **extra_env}
     env, removed = performance_capture.clean_environment(os.environ, settings, run_dir, window_kind, window)
+    ab_warnings = performance_capture.ab_schedule_warnings(env)
     cache_settings = {name.upper(): value for name, value in env.items()}
     if (cache_settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
             cache_settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
@@ -1864,6 +1865,7 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     result.update(scene={"description": scene, "source": "operator", "verified": False},
                   removed_instrumentation=removed, cache={"directory": str(cache), "retained_across_restart": restarted,
                                                         "scene_warmed_verified": False})
+    result["warnings"] = [*result.get("warnings", []), *ab_warnings]
     (run_dir / "capture.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return result
 

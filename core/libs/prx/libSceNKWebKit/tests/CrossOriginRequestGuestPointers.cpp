@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +11,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -19,14 +22,11 @@
 #include <unistd.h>
 #endif
 
-#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
-
 namespace {
 
 using NKWebKit::HttpAbi::CommonHeader;
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
-using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
@@ -92,10 +92,8 @@ String MakeString(const char* text) {
     return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text), static_cast<unsigned>(std::strlen(text)));
 }
 
-}  // namespace
-
-int main() {
-    ProgramSdkVersion::Set(0x09000000u);
+template<typename Request>
+void TestGuestPointers() {
     GuardedPages pages;
     constexpr const char* kIsSimple =
         "_ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE";
@@ -148,19 +146,19 @@ int main() {
     }, kIsSimple));
     badHeaderEntry.value.impl = nullptr;
 
-    auto* readOnlyReq = reinterpret_cast<ResourceRequestBase*>(pages.ReadOnly());
-    auto* guardReq = reinterpret_cast<ResourceRequestBase*>(pages.Guard());
-    auto* danglingReq = reinterpret_cast<ResourceRequestBase*>(0x10);
+    auto* readOnlyReq = pages.ReadOnly();
+    auto* guardReq = pages.Guard();
+    auto* danglingReq = reinterpret_cast<void*>(0x10);
     unsigned char* splitReq = pages.ReadOnly() - 32;
     std::memset(splitReq, 0x5A, 32);
 
     Require(ThrowsNotImplemented([&] { _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(readOnlyReq, 0); }, kClean));
     Require(ThrowsNotImplemented([&] { _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(guardReq, 0); }, kClean));
     Require(ThrowsNotImplemented([&] { _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(danglingReq, 0); }, kClean));
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(reinterpret_cast<ResourceRequestBase*>(splitReq), 0); }, kClean));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(splitReq, 0); }, kClean));
     for (std::size_t i = 0; i < 32; ++i) Require(splitReq[i] == 0x5A);
 
-    ResourceRequestBase badHeadersReq{};
+    Request badHeadersReq{};
     badHeadersReq.resourceRequestUpdated = true;
     badHeadersReq.platformRequestUpdated = true;
     auto& reqHeaders = *reinterpret_cast<HTTPHeaderMap*>(&badHeadersReq.httpHeaderFields);
@@ -169,32 +167,51 @@ int main() {
     Require(badHeadersReq.platformRequestUpdated);
     reqHeaders.common = {};
 
-    SecurityOrigin validOrigin{};
-    validOrigin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex;
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(readOnlyReq, &validOrigin, 0); }, kUpdate));
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(guardReq, &validOrigin, 0); }, kUpdate));
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(danglingReq, &validOrigin, 0); }, kUpdate));
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(reinterpret_cast<ResourceRequestBase*>(splitReq), &validOrigin, 0); }, kUpdate));
+    ProgramOrigin validOrigin(ProgramOrigin::OpaqueOriginIdentifier{});
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(readOnlyReq, validOrigin.Get(), 0); }, kUpdate));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(guardReq, validOrigin.Get(), 0); }, kUpdate));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(danglingReq, validOrigin.Get(), 0); }, kUpdate));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(splitReq, validOrigin.Get(), 0); }, kUpdate));
     for (std::size_t i = 0; i < 32; ++i) Require(splitReq[i] == 0x5A);
 
-    ResourceRequestBase validReq{};
+    Request validReq{};
     validReq.allowCookies = true;
     validReq.resourceRequestUpdated = true;
     validReq.platformRequestUpdated = true;
     Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, reinterpret_cast<SecurityOrigin*>(pages.Guard()), 0); }, kUpdate));
     Require(validReq.allowCookies && validReq.platformRequestUpdated);
 
-    SecurityOrigin badTupleOrigin{};
-    badTupleOrigin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
-    badTupleOrigin.data.storage.tuple.protocol.impl = reinterpret_cast<StringImpl*>(pages.Guard());
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, &badTupleOrigin, 0); }, kUpdate));
+    ProgramOrigin badTupleOrigin{String(), String()};
+    const auto setProtocol = [&](StringImpl* protocol) {
+        badTupleOrigin.Edit([&]<typename Origin>(Origin& origin) {
+            if constexpr (std::is_same_v<Origin, SecurityOrigin>) origin.data.storage.tuple.protocol.impl = protocol;
+            else origin.data.protocol.impl = protocol;
+        });
+    };
+    setProtocol(reinterpret_cast<StringImpl*>(pages.Guard()));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, badTupleOrigin.Get(), 0); }, kUpdate));
     Require(validReq.allowCookies && validReq.platformRequestUpdated);
-    badTupleOrigin.data.storage.tuple.protocol.impl = nullptr;
+    setProtocol(nullptr);
 
     validReq.url.impl = reinterpret_cast<StringImpl*>(pages.Guard());
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, &validOrigin, 0); }, kUpdate));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, validOrigin.Get(), 0); }, kUpdate));
     Require(validReq.allowCookies && validReq.platformRequestUpdated);
+    for (const unsigned ownerFlags : {4u | 16u, 4u | 32u}) {
+        StringImpl owner{2, 3, pages.Guard(), ownerFlags};
+        struct {
+            StringImpl header;
+            StringImpl* owner;
+        } substring{{2, 1, "a", 4u | 2u}, &owner};
+        validReq.url.impl = &substring.header;
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(&validReq, validOrigin.Get(), 0); }, kUpdate));
+        Require(validReq.allowCookies && validReq.platformRequestUpdated && substring.header.refCount == 2 && owner.refCount == 2);
+    }
     validReq.url.impl = nullptr;
+}
 
+}  // namespace
+
+int main() {
+    ResourceRequestPrograms::ForEachRequestLayout([]<typename Request>() { TestGuestPointers<Request>(); });
     return 0;
 }

@@ -1,0 +1,47 @@
+#pragma once
+
+#include "prx/libSceNKWebKit/src/LegacyCookieJarAbi.hpp"
+#include "prx/libSceNKWebKit/src/LegacyResourceRequestAbi.hpp"
+#include "prx/libSceNKWebKit/src/NetworkStorageSessionAbi.hpp"
+#include "prx/libSceNKWebKit/src/WtfCompletionHandler.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
+
+#include <cstdint>
+
+extern "C" {
+
+void APS5_VABI _ZN7WebCore21NetworkStorageSessionC1EN3PAL9SessionIDE(void* self, std::uint64_t sessionID);
+void APS5_VABI _ZN7WebCore21NetworkStorageSessionC2EN3PAL9SessionIDE(void* self, std::uint64_t sessionID);
+void APS5_VABI _ZN7WebCore21NetworkStorageSessionD1Ev(void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSessionD2Ev(void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession32setResourceLoadStatisticsEnabledEb(void* self, bool enabled);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession29resourceLoadStatisticsEnabledEv(const void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession44setResourceLoadStatisticsDebugLoggingEnabledEb(void* self, bool enabled);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession41resourceLoadStatisticsDebugLoggingEnabledEv(const void* self);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession28shouldBlockThirdPartyCookiesERKNS_17RegistrableDomainE(const void* self, const NKWebKit::WtfAbi::String* domain);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession55shouldBlockThirdPartyCookiesButKeepFirstPartyCookiesForERKNS_17RegistrableDomainE(const void* self, const NKWebKit::WtfAbi::String* domain);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession33hasHadUserInteractionAsFirstPartyERKNS_17RegistrableDomainE(const void* self, const NKWebKit::WtfAbi::String* domain);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession18shouldBlockCookiesERKN3WTF3URLES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS5_INS6_INS_18PageIdentifierTypeEEEEENS_35ShouldRelaxThirdPartyCookieBlockingE(const void* self, const NKWebKit::WtfAbi::URL* firstPartyForCookies, const NKWebKit::WtfAbi::URL* resource, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* frame, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* page, bool relaxThirdPartyCookieBlocking);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession18shouldBlockCookiesERKNS_15ResourceRequestEN3WTF8OptionalINS4_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS5_INS6_INS_18PageIdentifierTypeEEEEENS_35ShouldRelaxThirdPartyCookieBlockingE(const void* self, const NKWebKit::WebCoreAbi::LegacyResourceRequestBase* request, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* frame, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* page, bool relaxThirdPartyCookieBlocking);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZN7WebCore21NetworkStorageSession14maxAgeCacheCapERKNS_15ResourceRequestE(void* first, void* second, const void* third);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession29setAgeCapForClientSideCookiesEN3WTF8OptionalINS1_7SecondsEEE(void* self, const NKWebKit::NetworkAbi::LegacyOptionalSeconds* seconds);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession38setCacheMaxAgeCapForPrevalentResourcesEN3WTF7SecondsE(void* self, double seconds);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession40resetCacheMaxAgeCapForPrevalentResourcesEv(void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession45setPrevalentDomainsToBlockAndDeleteCookiesForERKN3WTF6VectorINS_17RegistrableDomainELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(void* self, const NKWebKit::WtfAbi::StringVector* domains);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession43setPrevalentDomainsToBlockButKeepCookiesForERKN3WTF6VectorINS_17RegistrableDomainELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(void* self, const NKWebKit::WtfAbi::StringVector* domains);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession41setDomainsWithUserInteractionAsFirstPartyERKN3WTF6VectorINS_17RegistrableDomainELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(void* self, const NKWebKit::WtfAbi::StringVector* domains);
+bool APS5_VABI _ZNK7WebCore21NetworkStorageSession16hasStorageAccessERKNS_17RegistrableDomainES3_N3WTF8OptionalINS4_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS6_INS_18PageIdentifierTypeEEE(const void* self, const NKWebKit::WtfAbi::String* resourceDomain, const NKWebKit::WtfAbi::String* firstPartyDomain, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* frame, std::uint64_t page);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession18grantStorageAccessERKNS_17RegistrableDomainES3_N3WTF8OptionalINS4_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS6_INS_18PageIdentifierTypeEEE(void* self, const NKWebKit::WtfAbi::String* resourceDomain, const NKWebKit::WtfAbi::String* firstPartyDomain, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* frame, std::uint64_t page);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession27removeStorageAccessForFrameEN3WTF16ObjectIdentifierINS_19FrameIdentifierTypeEEENS2_INS_18PageIdentifierTypeEEE(void* self, std::uint64_t frame, std::uint64_t page);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession46clearPageSpecificDataForResourceLoadStatisticsEN3WTF16ObjectIdentifierINS_18PageIdentifierTypeEEE(void* self, std::uint64_t page);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession22removeAllStorageAccessEv(void* self);
+NKWebKit::WtfAbi::StringVector APS5_VABI _ZNK7WebCore21NetworkStorageSession26getAllStorageAccessEntriesEv(const void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession59didCommitCrossSiteLoadWithDataTransferFromPrevalentResourceERKNS_17RegistrableDomainEN3WTF16ObjectIdentifierINS_18PageIdentifierTypeEEE(void* self, const NKWebKit::WtfAbi::String* toDomain, std::uint64_t page);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession47resetCrossSiteLoadsWithLinkDecorationForTestingEv(void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession31setThirdPartyCookieBlockingModeENS_28ThirdPartyCookieBlockingModeE(void* self, std::uint8_t mode);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession18setAppBoundDomainsEON3WTF7HashSetINS_17RegistrableDomainENS1_11DefaultHashIS3_EENS1_10HashTraitsIS3_EEEE(void* self, void* domains);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession20resetAppBoundDomainsEv(void* self);
+void APS5_VABI _ZN7WebCore21NetworkStorageSession29setAllCookiesToSameSiteStrictERKNS_17RegistrableDomainEON3WTF17CompletionHandlerIFvvEEE(void* self, const NKWebKit::WtfAbi::String* domain, NKWebKit::WtfAbi::CompletionHandler<>* completionHandler);
+void APS5_VABI _ZNK7WebCore21NetworkStorageSession10hasCookiesERKNS_17RegistrableDomainEON3WTF17CompletionHandlerIFvbEEE(const void* self, const NKWebKit::WtfAbi::String* domain, NKWebKit::WtfAbi::CompletionHandler<bool>* completionHandler);
+
+}

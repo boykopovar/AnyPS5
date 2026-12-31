@@ -698,6 +698,22 @@ public:
         return SwitchToReadingUnlocked();
     }
 
+    bool ReadyToReadUnlocked() {
+        if (!SwitchToReadingUnlocked()) return false;
+#ifdef _WIN32
+        const bool ended = std::feof(GetHandle()) != 0;
+#else
+        const bool ended = feof_unlocked(GetHandle()) != 0;
+#endif
+        if (ended) RefreshUnlockedStatus();
+        return !ended;
+    }
+
+    bool ReadyToRead() {
+        const NativeStreamLock lock(GetHandle());
+        return ReadyToReadUnlocked();
+    }
+
     bool OpenForReading() {
 #ifdef _WIN32
         constexpr long UcrtReading = 0x0001;

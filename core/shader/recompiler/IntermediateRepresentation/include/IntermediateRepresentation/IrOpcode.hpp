@@ -83,7 +83,7 @@ enum class IrOpcode : std::uint16_t {
     RealtimeClock,
     MeshDrawParameter,
     MeshArgument,
-    MeshRestartStart,
+    MeshRestartWord,
     MeshAllocate,
     MeshCapturedWord,
     TessellationBase,

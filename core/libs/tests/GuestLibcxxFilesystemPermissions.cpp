@@ -128,6 +128,21 @@ void CheckModes() {
         require(0013, Add | NoFollow, 04617);
         require(0600, Remove | NoFollow, 04004);
     });
+    WithForwards([](const char*, std::uint16_t) APS5_VABI -> int { throw std::runtime_error("a link was changed as a file"); }, [&] {
+        auto forwards = *RegisteredFilesystemForwards_nid_no_patch();
+        forwards.posixLstat = [](const char*, FileStat* status) APS5_VABI -> int {
+            status->st_mode = 0120604;
+            return 0;
+        };
+        forwards.lchmod = record;
+        RegisterFilesystemForwards_nid_no_patch(&forwards);
+        require(0751, Replace | NoFollow, 0751);
+        require(0013, Add | NoFollow, 0617);
+        require(0600, Remove | NoFollow, 0004);
+        forwards.lchmod = [](const char*, std::uint16_t) APS5_VABI -> int { return KernelNotPermitted; };
+        RequirePermissions("some file", 0600, Replace | NoFollow, NotPermitted);
+        Require(*__error_nid_postfix() == NotPermitted, "a refused link change must leave its errno");
+    });
     WithForwards([](const char*, std::uint16_t) APS5_VABI -> int { return KernelNotPermitted; }, [] {
         RequirePermissions("some file", 0600, Replace, NotPermitted);
         Require(*__error_nid_postfix() == NotPermitted, "a refused change must leave its errno");
@@ -163,18 +178,22 @@ void CheckFiles() {
     require("file", 0600);
     RequirePermissions("link", 0040, Add, 0);
     require("file", 0640);
-    for (const std::uint8_t options : {Replace, Add, Remove}) {
-        std::string failure;
-        try {
-            ErrorCode error;
-            Permissions(GuestPath("link"), 0777, options | NoFollow, &error);
-        } catch (const std::exception& error) {
-            failure = error.what();
-        }
-        Require(failure == "std::filesystem::permissions: changing a symbolic link not implemented", "unexpected result for a link: " + failure);
-    }
+    const auto requireLink = [](const char* path, unsigned expected) {
+        FileStat status{};
+        Require(lstat_nid_postfix(path, &status) == 0 && status.st_mode == (0120000u | expected),
+            std::string(path) + " has the link mode " + std::to_string(status.st_mode) + " instead of " + std::to_string(0120000u | expected));
+    };
+    RequirePermissions("link", 0640, Replace | NoFollow, 0);
+    requireLink("link", 0640);
+    RequirePermissions("link", 0111, Add | NoFollow, 0);
+    requireLink("link", 0751);
+    RequirePermissions("link", 0050, Remove | NoFollow, 0);
+    requireLink("link", 0701);
     require("file", 0640);
     std::filesystem::create_symlink("nowhere", host / "dangling");
+    RequirePermissions("dangling", 0604, Replace | NoFollow, 0);
+    requireLink("dangling", 0604);
+    requireLink("link", 0701);
     RequirePermissions("dangling", 0600, Replace, NoSuchFile);
     RequirePermissions("dangling", 0600, Add, NoSuchFile);
 }

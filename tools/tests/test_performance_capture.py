@@ -337,6 +337,22 @@ class InvalidTraces(CaptureFixture):
                 self.assertEqual(result["state"], expected, result.get("reason"))
                 if expected == "invalid":
                     self.assertIn("named both 'presenter' and 'gpu'", result["reason"])
+    def test_folded_counters_must_carry_one_ms_value(self):
+        self.write_summary()
+        def folded(args):
+            return {"name": "folded", "ph": "C", "ts": 0.0, "pid": 42, "tid": 1, "args": args}
+        for args, expected in (({"ms": 0}, "complete"), ({"ms": 0.25}, "complete"),
+                               ({"ms": 3, "bytes": 4096}, "invalid"), ({"bytes": 4096}, "invalid"),
+                               ({"ms": True}, "invalid"), ({"ms": -1}, "invalid"),
+                               ({"ms": float("nan")}, "invalid"), ({"ms": "2"}, "invalid")):
+            with self.subTest(args=args):
+                events = copy.deepcopy(self.trace["traceEvents"])
+                events.append(folded(args))
+                self.write_trace({"traceEvents": events})
+                result = self.capture_fixture()
+                self.assertEqual(result["state"], expected, result.get("reason"))
+                if expected == "invalid" and "non-finite" not in result["reason"]:
+                    self.assertIn(f"native trace event {len(events) - 1}: folded C event", result["reason"])
 
     def test_native_frame_times_match_summary(self):
         events = self.trace["traceEvents"]
@@ -573,6 +589,24 @@ class LossEvidence(CaptureFixture):
                 self.summary["trace_dropped_threads"] = {name: {"events_lost": count, "totals_full": False}}
                 self.write_summary(self.summary)
                 self.assertEqual(self.capture_fixture()["state"], expected)
+
+
+class AbScheduleWarnings(unittest.TestCase):
+    def test_active_ab_schedule_from_recipe_or_host_is_warned_and_kept(self):
+        base = {"APS5_AB": "5:APS5_NO_TARGET_MEMO"}
+        environment, removed = performance_capture.clean_environment(base, {}, ".", "seconds", (30, 10))
+        self.assertEqual(environment["APS5_AB"], "5:APS5_NO_TARGET_MEMO")
+        self.assertNotIn("APS5_AB", removed)
+        warnings = performance_capture.ab_schedule_warnings(environment)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("APS5_AB=5:APS5_NO_TARGET_MEMO", warnings[0])
+        recipe_set, _ = performance_capture.clean_environment({}, {"APS5_AB": "2:X"}, ".", "seconds", (30, 10))
+        self.assertEqual(len(performance_capture.ab_schedule_warnings(recipe_set)), 1)
+
+    def test_clean_profile_without_ab_or_with_disabled_ab_has_no_warning(self):
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_TRACE_SECONDS": "30:10"}), [])
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_AB": "0"}), [])
+        self.assertEqual(performance_capture.ab_schedule_warnings({"APS5_AB": " "}), [])
 
 
 if __name__ == "__main__":

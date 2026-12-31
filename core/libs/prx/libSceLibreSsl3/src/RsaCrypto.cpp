@@ -2016,6 +2016,13 @@ LibreSsl3Rsa* APS5_VABI RSA_new_nid_disambig1_nid_postfix() {
     return rsa;
 }
 
+int APS5_VABI RSA_generate_key_ex_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa, int bits, Bignum* exponent, void* callback) {
+    if (!rsa) throw std::invalid_argument(std::string(__func__) + ": null RSA");
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaGenerateKey_nid_no_patch(parent, bits, exponent, callback, __func__);
+    static_assert(offsetof(LibreSsl3Rsa, pss) - offsetof(LibreSsl3Rsa, n) == 8 * sizeof(void*));
+    return LibreSslRsaGenerateKeyFields_nid_no_patch(&rsa->n, bits, exponent, callback, __func__);
+}
+
 int APS5_VABI RSA_size_nid_disambig1_nid_postfix(const LibreSsl3Rsa* rsa) {
     if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaSize_nid_no_patch(parent);
     return LibreSsl3::RsaByteCount_nid_no_patch(rsa);

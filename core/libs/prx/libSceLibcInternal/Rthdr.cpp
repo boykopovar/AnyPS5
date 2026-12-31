@@ -34,9 +34,10 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace {
 
@@ -62,44 +63,30 @@ std::uint32_t CmsgSpace(std::uint32_t length) {
     return CmsgHeaderBytes + CmsgAlign(length);
 }
 
-std::uint8_t* CmsgData(GuestCmsghdr* cmsg) {
-    return reinterpret_cast<std::uint8_t*>(cmsg) + CmsgHeaderBytes;
+std::uint8_t* At(const void* base, std::uintptr_t offset, const char* name) {
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (address == 0 || address > UINTPTR_MAX - offset) GuestFault_nid_no_patch(name);
+    return reinterpret_cast<std::uint8_t*>(address + offset);
 }
 
-const std::uint8_t* CmsgData(const GuestCmsghdr* cmsg) {
-    return reinterpret_cast<const std::uint8_t*>(cmsg) + CmsgHeaderBytes;
+template <typename T>
+T Load(const void* base, std::uintptr_t offset, const char* name) {
+    T value;
+    if (!GuestCopyIn_nid_no_patch(&value, At(base, offset, name), sizeof(value))) GuestFault_nid_no_patch(name);
+    return value;
 }
 
-GuestRthdr ReadRthdr(const GuestCmsghdr* cmsg, const char* name) {
-    GuestRthdr header;
-    const auto address = reinterpret_cast<std::uintptr_t>(cmsg);
-    if (address == 0 || address > UINTPTR_MAX - CmsgHeaderBytes) GuestFault_nid_no_patch(name);
-    if (!GuestCopyIn_nid_no_patch(&header, CmsgData(cmsg), sizeof(header))) GuestFault_nid_no_patch(name);
-    return header;
+void Store(void* base, std::uintptr_t offset, const void* source, std::size_t size, const char* name) {
+    if (!GuestCopyOut_nid_no_patch(At(base, offset, name), source, size)) GuestFault_nid_no_patch(name);
 }
 
-GuestRthdr* Rthdr(void* bytes) {
-    return static_cast<GuestRthdr*>(bytes);
+void Clear(void* base, std::size_t size, const char* name) {
+    constexpr std::array<std::uint8_t, 4096> zeros{};
+    for (std::size_t offset = 0; offset < size; offset += zeros.size()) Store(base, offset, zeros.data(), std::min(zeros.size(), size - offset), name);
 }
 
-const GuestRthdr* Rthdr(const void* bytes) {
-    return static_cast<const GuestRthdr*>(bytes);
-}
-
-GuestRthdr0* Rthdr0(void* bytes) {
-    return static_cast<GuestRthdr0*>(bytes);
-}
-
-const GuestRthdr0* Rthdr0(const void* bytes) {
-    return static_cast<const GuestRthdr0*>(bytes);
-}
-
-GuestInAddr6* AddressAt(GuestRthdr0* header, std::size_t index) {
-    return reinterpret_cast<GuestInAddr6*>(reinterpret_cast<std::uint8_t*>(header) + Rthdr0HeaderBytes) + index;
-}
-
-const GuestInAddr6* AddressAt(const GuestRthdr0* header, std::size_t index) {
-    return reinterpret_cast<const GuestInAddr6*>(reinterpret_cast<const std::uint8_t*>(header) + Rthdr0HeaderBytes) + index;
+std::uintptr_t AddressOffset(std::size_t index) {
+    return Rthdr0HeaderBytes + index * InAddr6Bytes;
 }
 
 }
@@ -115,33 +102,38 @@ extern "C" std::size_t APS5_VABI inet6_rthdr_space_nid_postfix(int type, int seg
 }
 
 extern "C" GuestCmsghdr* APS5_VABI inet6_rthdr_init_nid_postfix(void* bp, int type) {
-    auto* ch = static_cast<GuestCmsghdr*>(bp);
-    auto* rthdr = reinterpret_cast<GuestRthdr*>(CmsgData(ch));
-    ch->cmsg_level = IpProtoIpv6;
-    ch->cmsg_type = Ipv6Rthdr;
+    const std::int32_t kind[] = {IpProtoIpv6, Ipv6Rthdr};
+    static_assert(offsetof(GuestCmsghdr, cmsg_type) == offsetof(GuestCmsghdr, cmsg_level) + sizeof(kind[0]));
+    Store(bp, offsetof(GuestCmsghdr, cmsg_level), kind, sizeof(kind), __func__);
     switch (type) {
-    case Ipv6RthdrTypeZero:
-        ch->cmsg_len = CmsgLen(Rthdr0HeaderBytes);
-        std::memset(rthdr, 0, Rthdr0HeaderBytes);
-        rthdr->ip6r_type = Ipv6RthdrTypeZero;
-        return ch;
+    case Ipv6RthdrTypeZero: {
+        const std::uint32_t length = CmsgLen(Rthdr0HeaderBytes);
+        const GuestRthdr0 header{};
+        static_assert(sizeof(header) == Rthdr0HeaderBytes && Ipv6RthdrTypeZero == 0);
+        Store(bp, offsetof(GuestCmsghdr, cmsg_len), &length, sizeof(length), __func__);
+        Store(bp, CmsgHeaderBytes, &header, sizeof(header), __func__);
+        return static_cast<GuestCmsghdr*>(bp);
+    }
     default:
         return nullptr;
     }
 }
 
 extern "C" int APS5_VABI inet6_rthdr_add_nid_postfix(GuestCmsghdr* cmsg, const GuestInAddr6* addr, unsigned int flags) {
-    auto* rthdr = reinterpret_cast<GuestRthdr*>(CmsgData(cmsg));
-    switch (rthdr->ip6r_type) {
+    auto rthdr = Load<GuestRthdr>(cmsg, CmsgHeaderBytes, __func__);
+    switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        auto* rt0 = reinterpret_cast<GuestRthdr0*>(rthdr);
         if (flags != Ipv6RthdrLoose && flags != Ipv6RthdrStrict) return -1;
-        if (rt0->ip6r0_segleft == MaximumRthdr0Segments) return -1;
+        if (rthdr.ip6r_segleft == MaximumRthdr0Segments) return -1;
         if (flags != Ipv6RthdrLoose) return -1;
-        rt0->ip6r0_segleft++;
-        std::memcpy(reinterpret_cast<std::uint8_t*>(rt0) + ((rt0->ip6r0_len + 1) << 3), addr, InAddr6Bytes);
-        rt0->ip6r0_len += static_cast<std::uint8_t>(InAddr6Bytes >> 3);
-        cmsg->cmsg_len = CmsgLen(static_cast<std::uint32_t>((rt0->ip6r0_len + 1) << 3));
+        rthdr.ip6r_segleft++;
+        Store(cmsg, CmsgHeaderBytes + offsetof(GuestRthdr, ip6r_segleft), &rthdr.ip6r_segleft, sizeof(rthdr.ip6r_segleft), __func__);
+        const auto address = Load<GuestInAddr6>(addr, 0, __func__);
+        Store(cmsg, CmsgHeaderBytes + ((rthdr.ip6r_len + 1u) << 3), &address, sizeof(address), __func__);
+        rthdr.ip6r_len += static_cast<std::uint8_t>(InAddr6Bytes >> 3);
+        const std::uint32_t length = CmsgLen((rthdr.ip6r_len + 1u) << 3);
+        Store(cmsg, CmsgHeaderBytes, &rthdr, sizeof(rthdr), __func__);
+        Store(cmsg, offsetof(GuestCmsghdr, cmsg_len), &length, sizeof(length), __func__);
         break;
     }
     default:
@@ -151,7 +143,7 @@ extern "C" int APS5_VABI inet6_rthdr_add_nid_postfix(GuestCmsghdr* cmsg, const G
 }
 
 extern "C" int APS5_VABI inet6_rthdr_lasthop_nid_postfix(GuestCmsghdr* cmsg, unsigned int flags) {
-    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    const auto rthdr = Load<GuestRthdr>(cmsg, CmsgHeaderBytes, __func__);
     switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero:
         if (rthdr.ip6r_segleft > MaximumRthdr0Segments) return -1;
@@ -164,7 +156,7 @@ extern "C" int APS5_VABI inet6_rthdr_lasthop_nid_postfix(GuestCmsghdr* cmsg, uns
 }
 
 extern "C" int APS5_VABI inet6_rthdr_segments_nid_postfix(const GuestCmsghdr* cmsg) {
-    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    const auto rthdr = Load<GuestRthdr>(cmsg, CmsgHeaderBytes, __func__);
     switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero:
         if (rthdr.ip6r_len % 2 || 46 < rthdr.ip6r_len) return -1;
@@ -175,13 +167,13 @@ extern "C" int APS5_VABI inet6_rthdr_segments_nid_postfix(const GuestCmsghdr* cm
 }
 
 extern "C" GuestInAddr6* APS5_VABI inet6_rthdr_getaddr_nid_postfix(GuestCmsghdr* cmsg, int idx) {
-    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    const auto rthdr = Load<GuestRthdr>(cmsg, CmsgHeaderBytes, __func__);
     switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero: {
         if (rthdr.ip6r_len % 2 || 46 < rthdr.ip6r_len) return nullptr;
         const int naddr = static_cast<int>((rthdr.ip6r_len * 8) / InAddr6Bytes);
         if (idx <= 0 || naddr < idx) return nullptr;
-        return reinterpret_cast<GuestInAddr6*>(CmsgData(cmsg) + Rthdr0HeaderBytes) + (idx - 1);
+        return reinterpret_cast<GuestInAddr6*>(At(cmsg, CmsgHeaderBytes + AddressOffset(static_cast<std::size_t>(idx - 1)), __func__));
     }
     default:
         return nullptr;
@@ -189,7 +181,7 @@ extern "C" GuestInAddr6* APS5_VABI inet6_rthdr_getaddr_nid_postfix(GuestCmsghdr*
 }
 
 extern "C" int APS5_VABI inet6_rthdr_getflags_nid_postfix(const GuestCmsghdr* cmsg, int idx) {
-    const GuestRthdr rthdr = ReadRthdr(cmsg, __func__);
+    const auto rthdr = Load<GuestRthdr>(cmsg, CmsgHeaderBytes, __func__);
     switch (rthdr.ip6r_type) {
     case Ipv6RthdrTypeZero: {
         if (rthdr.ip6r_len % 2 || 46 < rthdr.ip6r_len) return -1;
@@ -217,12 +209,9 @@ extern "C" void* APS5_VABI inet6_rth_init_nid_postfix(void* bp, std::uint32_t bp
     case Ipv6RthdrTypeZero: {
         if (bp_len < inet6_rth_space_nid_postfix(Ipv6RthdrTypeZero, segments)) return nullptr;
         if (segments < 0 || segments > 127) return nullptr;
-        std::memset(bp, 0, bp_len);
-        auto* rth0 = Rthdr0(bp);
-        rth0->ip6r0_len = static_cast<std::uint8_t>(segments * 2);
-        rth0->ip6r0_type = Ipv6RthdrTypeZero;
-        rth0->ip6r0_segleft = 0;
-        rth0->ip6r0_reserved = 0;
+        Clear(bp, bp_len, __func__);
+        const GuestRthdr0 header{.ip6r0_nxt = 0, .ip6r0_len = static_cast<std::uint8_t>(segments * 2), .ip6r0_type = Ipv6RthdrTypeZero, .ip6r0_segleft = 0, .ip6r0_reserved = 0};
+        Store(bp, 0, &header, sizeof(header), __func__);
         break;
     }
     default:
@@ -232,14 +221,14 @@ extern "C" void* APS5_VABI inet6_rth_init_nid_postfix(void* bp, std::uint32_t bp
 }
 
 extern "C" int APS5_VABI inet6_rth_add_nid_postfix(void* bp, const GuestInAddr6* addr) {
-    auto* rth = Rthdr(bp);
-    switch (rth->ip6r_type) {
+    auto rth = Load<GuestRthdr>(bp, 0, __func__);
+    switch (rth.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        auto* rth0 = Rthdr0(bp);
-        if (rth0->ip6r0_segleft == (rth0->ip6r0_len / 2)) return -1;
-        GuestInAddr6* nextaddr = AddressAt(rth0, rth0->ip6r0_segleft);
-        *nextaddr = *addr;
-        rth0->ip6r0_segleft++;
+        if (rth.ip6r_segleft == (rth.ip6r_len / 2)) return -1;
+        const auto address = Load<GuestInAddr6>(addr, 0, __func__);
+        Store(bp, AddressOffset(rth.ip6r_segleft), &address, sizeof(address), __func__);
+        rth.ip6r_segleft++;
+        Store(bp, offsetof(GuestRthdr, ip6r_segleft), &rth.ip6r_segleft, sizeof(rth.ip6r_segleft), __func__);
         break;
     }
     default:
@@ -249,22 +238,18 @@ extern "C" int APS5_VABI inet6_rth_add_nid_postfix(void* bp, const GuestInAddr6*
 }
 
 extern "C" int APS5_VABI inet6_rth_reverse_nid_postfix(const void* in, void* out) {
-    const auto* rth_in = Rthdr(in);
-    switch (rth_in->ip6r_type) {
+    const auto rth = Load<GuestRthdr>(in, 0, __func__);
+    switch (rth.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        const auto* rth0_in = Rthdr0(in);
-        auto* rth0_out = Rthdr0(out);
-        if (rth0_in->ip6r0_len % 2) return -1;
-        const int segments = rth0_in->ip6r0_len / 2;
-        std::memmove(rth0_out, rth0_in, ((rth0_in->ip6r0_len) + 1) << 3);
-        rth0_out->ip6r0_segleft = static_cast<std::uint8_t>(segments);
-        for (int i = 0; i < segments / 2; i++) {
-            GuestInAddr6* addr1 = AddressAt(rth0_out, static_cast<std::size_t>(i));
-            GuestInAddr6* addr2 = AddressAt(rth0_out, static_cast<std::size_t>(segments - i - 1));
-            GuestInAddr6 addrTmp = *addr1;
-            *addr1 = *addr2;
-            *addr2 = addrTmp;
-        }
+        if (rth.ip6r_len % 2) return -1;
+        const std::size_t segments = rth.ip6r_len / 2;
+        std::array<GuestInAddr6, 127> addresses;
+        auto header = Load<GuestRthdr0>(in, 0, __func__);
+        if (segments != 0 && !GuestCopyIn_nid_no_patch(addresses.data(), At(in, Rthdr0HeaderBytes, __func__), segments * InAddr6Bytes)) GuestFault_nid_no_patch(__func__);
+        std::reverse(addresses.begin(), addresses.begin() + static_cast<std::ptrdiff_t>(segments));
+        header.ip6r0_segleft = static_cast<std::uint8_t>(segments);
+        Store(out, 0, &header, sizeof(header), __func__);
+        if (segments != 0) Store(out, Rthdr0HeaderBytes, addresses.data(), segments * InAddr6Bytes, __func__);
         break;
     }
     default:
@@ -274,12 +259,11 @@ extern "C" int APS5_VABI inet6_rth_reverse_nid_postfix(const void* in, void* out
 }
 
 extern "C" int APS5_VABI inet6_rth_segments_nid_postfix(const void* bp) {
-    const auto* rh = Rthdr(bp);
-    switch (rh->ip6r_type) {
+    const auto rth = Load<GuestRthdr>(bp, 0, __func__);
+    switch (rth.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        const auto* rh0 = Rthdr0(bp);
-        int addrs;
-        if ((rh0->ip6r0_len % 2) != 0 || (addrs = (rh0->ip6r0_len >> 1)) < rh0->ip6r0_segleft) return -1;
+        const int addrs = rth.ip6r_len >> 1;
+        if ((rth.ip6r_len % 2) != 0 || addrs < rth.ip6r_segleft) return -1;
         return addrs;
     }
     default:
@@ -288,14 +272,13 @@ extern "C" int APS5_VABI inet6_rth_segments_nid_postfix(const void* bp) {
 }
 
 extern "C" GuestInAddr6* APS5_VABI inet6_rth_getaddr_nid_postfix(const void* bp, int idx) {
-    const auto* rh = Rthdr(bp);
-    switch (rh->ip6r_type) {
+    const auto rth = Load<GuestRthdr>(bp, 0, __func__);
+    switch (rth.ip6r_type) {
     case Ipv6RthdrTypeZero: {
-        const auto* rh0 = Rthdr0(bp);
-        int addrs;
-        if ((rh0->ip6r0_len % 2) != 0 || (addrs = (rh0->ip6r0_len >> 1)) < rh0->ip6r0_segleft) return nullptr;
+        const int addrs = rth.ip6r_len >> 1;
+        if ((rth.ip6r_len % 2) != 0 || addrs < rth.ip6r_segleft) return nullptr;
         if (idx < 0 || addrs <= idx) return nullptr;
-        return const_cast<GuestInAddr6*>(AddressAt(rh0, static_cast<std::size_t>(idx)));
+        return reinterpret_cast<GuestInAddr6*>(At(bp, AddressOffset(static_cast<std::size_t>(idx)), __func__));
     }
     default:
         return nullptr;
