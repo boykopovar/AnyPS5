@@ -17473,6 +17473,8 @@ void meshIndexBufferTests() {
     const AgcDriver::Pm4::DrawParameters indexed{0x123456789a00ull, 5, 2, 1, 0, true};
     const auto words = AgcDriver::Graphics::MeshIndexBufferDescriptor(indexed);
     Require(words[0] == 0x56789a00u && words[1] == 0x1234u && words[2] == 12u && words[3] == 0x31016facu, "an indexed mesh draw's index buffer V# changed");
+    const auto shifted = AgcDriver::Graphics::MeshIndexBufferDescriptor(AgcDriver::Pm4::DrawParameters{0x123456789a02ull, 6, 2, 1, 0, true});
+    Require(shifted[0] == 0x56789a00u && shifted[1] == 0x1234u && shifted[2] == 16u, "a mesh draw's index buffer V# from an odd 16-bit index does not start at the word that holds it");
     expectFailure([] { static_cast<void>(AgcDriver::Graphics::MeshIndexBufferDescriptor(AgcDriver::Pm4::DrawParameters{0, 3, 2, 1, 0, true})); }, "invalid mesh index buffer range");
 }
 

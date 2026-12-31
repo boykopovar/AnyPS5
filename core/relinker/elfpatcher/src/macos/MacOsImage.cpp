@@ -662,7 +662,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     if (input.Executable) segments.push_back({"__PAGEZERO", 0, 0, 0, {}, {}});
     segments.push_back({"__TEXT", 0, LoadRva, VmProtRead | VmProtExecute, {}, {}});
     const auto guestSegments = segments.size();
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
     const auto trampolineRanges = input.Trampolines != nullptr ? TrampolineRanges(*input.Trampolines, image) : std::vector<RvaRange>{};
     for (const auto& trap : tls.GsTraps) {
         const auto target = tls.BranchTargets.upper_bound(trap.Rva);

@@ -6,8 +6,11 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -84,6 +87,18 @@ void ReleaseMessage(const char* message) {
         header->~Message(); std::free(header);
     }
 }
+struct PendingMessage {
+    const char* text;
+    explicit PendingMessage(const char* source) : text(CopyMessage(source)) {}
+    ~PendingMessage() { ReleaseMessage(text); }
+    PendingMessage(const PendingMessage&) = delete;
+    PendingMessage& operator=(const PendingMessage&) = delete;
+    const char* keep() {
+        const char* result = text;
+        text = nullptr;
+        return result;
+    }
+};
 void DestroyPlain(ExceptionObject*) {}
 void DeletePlain(ExceptionObject* object) { _ZdlPv_nid_postfix(object); }
 void DestroyMessage(ExceptionObject* object) { ReleaseMessage(object->message); object->message = nullptr; }
@@ -124,6 +139,78 @@ void Copy(ExceptionObject* object, const ExceptionObject* source, const Exceptio
     object->vtable = &table.destroy;
     object->message = source->message;
     RetainMessage(object->message);
+}
+void LoadGuestBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    const bool loaded = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!loaded) GuestFault_nid_no_patch(function);
+}
+void StoreGuestBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
+    const bool stored = writable && GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!stored) GuestFault_nid_no_patch(function);
+}
+void StoreExceptionVtable(ExceptionObject* self, const void* vtable, const char* function) {
+    StoreGuestBytes(self, &vtable, sizeof(vtable), function);
+}
+std::string ReadGuestMessage(const char* message, const char* function) {
+    std::string text;
+    constexpr std::size_t PageBytes = 4096;
+    char chunk[PageBytes];
+    const int savedErrno = errno;
+    for (std::size_t index = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(message) + index;
+        if (address < reinterpret_cast<std::uintptr_t>(message)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(function);
+        }
+        std::size_t count = PageBytes - address % PageBytes;
+        if (count == 0) count = 1;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(message + index, count);
+        if (!GuestCopyIn_nid_no_patch(chunk, message + index, count)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(function);
+        }
+        for (std::size_t offset = 0; offset < count; ++offset) {
+            if (chunk[offset] == 0) {
+                errno = savedErrno;
+                return text;
+            }
+            text.push_back(chunk[offset]);
+        }
+        index += count;
+    }
+}
+void ConstructChecked(ExceptionObject* self, const ExceptionVtable& table, const char* message, const char* function) {
+    const char* hostMessage = "";
+    std::string copied;
+    if (message != nullptr) {
+        copied = ReadGuestMessage(message, function);
+        hostMessage = copied.c_str();
+    }
+    ExceptionObject built {};
+    built.vtable = &table.destroy;
+    PendingMessage owned(hostMessage);
+    built.message = owned.text;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(built));
+    const bool stored = writable && GuestCopyOut_nid_no_patch(self, &built, sizeof(built));
+    errno = savedErrno;
+    if (!stored) GuestFault_nid_no_patch(function);
+    owned.keep();
+}
+void CopyChecked(ExceptionObject* self, const ExceptionObject* source, const ExceptionVtable& table, const char* function) {
+    ExceptionObject copied {};
+    LoadGuestBytes(&copied, source, sizeof(copied), function);
+    ExceptionObject built {};
+    built.vtable = &table.destroy;
+    built.message = copied.message;
+    StoreGuestBytes(self, &built, sizeof(built), function);
+    RetainMessage(built.message);
 }
 ExceptionObject* Assign(ExceptionObject* object, const ExceptionObject* source) {
     if (object != source) { RetainMessage(source->message); ReleaseMessage(object->message); object->message = source->message; }
@@ -474,8 +561,8 @@ const char* APS5_VABI _ZNKSt9exception4whatEv_nid_postfix(const LibcException::E
 [[noreturn]] void APS5_VABI _ZNKSt9exception6_RaiseEv_nid_postfix(const LibcException::ExceptionObject* self) {
     _ZNKSt9exception6_RaiseEv_nid_no_patch(self);
 }
-void APS5_VABI _ZNSt9exceptionC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt9exception_nid_postfix.destroy; }
-void APS5_VABI _ZNSt9exceptionC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt9exception_nid_postfix.destroy; }
+void APS5_VABI _ZNSt9exceptionC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt9exception_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt9exceptionC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt9exception_nid_postfix.destroy, __func__); }
 
 LibcException::TypeRecord _ZTISt8bad_cast_nid_postfix {LibcException::SingleTypeVtable + 2, "St8bad_cast", &_ZTISt9exception_nid_postfix};
 LibcException::ExceptionVtable _ZTVSt8bad_cast_nid_postfix {0, &_ZTISt8bad_cast_nid_postfix, LibcException::GuestDestroyPlain_nid_no_patch, LibcException::GuestDeletePlain_nid_no_patch, LibcException::GuestPlainWhat_nid_no_patch};
@@ -487,8 +574,8 @@ void APS5_VABI _ZNSt8bad_castD1Ev_nid_postfix(LibcException::ExceptionObject* se
 void APS5_VABI _ZNSt8bad_castD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyPlain(self); }
 void APS5_VABI _ZNSt8bad_castD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeletePlain(self); }
 const char* APS5_VABI _ZNKSt8bad_cast4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::PlainWhat(self); }
-void APS5_VABI _ZNSt8bad_castC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt8bad_cast_nid_postfix.destroy; }
-void APS5_VABI _ZNSt8bad_castC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt8bad_cast_nid_postfix.destroy; }
+void APS5_VABI _ZNSt8bad_castC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt8bad_cast_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt8bad_castC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt8bad_cast_nid_postfix.destroy, __func__); }
 [[noreturn]] void APS5_VABI _ZNKSt8bad_cast8_DoraiseEv_nid_postfix(const LibcException::ExceptionObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
     LibcException::ThrowPlain(_ZTVSt8bad_cast_nid_postfix);
@@ -500,8 +587,8 @@ void APS5_VABI _ZNSt10bad_typeidD1Ev_nid_postfix(LibcException::ExceptionObject*
 void APS5_VABI _ZNSt10bad_typeidD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyPlain(self); }
 void APS5_VABI _ZNSt10bad_typeidD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeletePlain(self); }
 const char* APS5_VABI _ZNKSt10bad_typeid4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::PlainWhat(self); }
-void APS5_VABI _ZNSt10bad_typeidC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt10bad_typeid_nid_postfix.destroy; }
-void APS5_VABI _ZNSt10bad_typeidC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt10bad_typeid_nid_postfix.destroy; }
+void APS5_VABI _ZNSt10bad_typeidC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt10bad_typeid_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt10bad_typeidC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt10bad_typeid_nid_postfix.destroy, __func__); }
 
 LibcException::TypeRecord _ZTISt9bad_alloc_nid_postfix {LibcException::SingleTypeVtable + 2, "St9bad_alloc", &_ZTISt9exception_nid_postfix};
 LibcException::ExceptionVtable _ZTVSt9bad_alloc_nid_postfix {0, &_ZTISt9bad_alloc_nid_postfix, LibcException::GuestDestroyPlain_nid_no_patch, LibcException::GuestDeletePlain_nid_no_patch, LibcException::GuestPlainWhat_nid_no_patch};
@@ -513,8 +600,8 @@ void APS5_VABI _ZNSt9bad_allocD1Ev_nid_postfix(LibcException::ExceptionObject* s
 void APS5_VABI _ZNSt9bad_allocD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyPlain(self); }
 void APS5_VABI _ZNSt9bad_allocD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeletePlain(self); }
 const char* APS5_VABI _ZNKSt9bad_alloc4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::PlainWhat(self); }
-void APS5_VABI _ZNSt9bad_allocC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt9bad_alloc_nid_postfix.destroy; }
-void APS5_VABI _ZNSt9bad_allocC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt9bad_alloc_nid_postfix.destroy; }
+void APS5_VABI _ZNSt9bad_allocC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt9bad_alloc_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt9bad_allocC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt9bad_alloc_nid_postfix.destroy, __func__); }
 [[noreturn]] void APS5_VABI _ZNKSt9bad_alloc8_DoraiseEv_nid_postfix(const LibcException::ExceptionObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
     LibcException::ThrowPlain(_ZTVSt9bad_alloc_nid_postfix);
@@ -526,8 +613,8 @@ void APS5_VABI _ZNSt20bad_array_new_lengthD1Ev_nid_postfix(LibcException::Except
 void APS5_VABI _ZNSt20bad_array_new_lengthD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyPlain(self); }
 void APS5_VABI _ZNSt20bad_array_new_lengthD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeletePlain(self); }
 const char* APS5_VABI _ZNKSt20bad_array_new_length4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::PlainWhat(self); }
-void APS5_VABI _ZNSt20bad_array_new_lengthC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt20bad_array_new_length_nid_postfix.destroy; }
-void APS5_VABI _ZNSt20bad_array_new_lengthC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt20bad_array_new_length_nid_postfix.destroy; }
+void APS5_VABI _ZNSt20bad_array_new_lengthC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt20bad_array_new_length_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt20bad_array_new_lengthC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt20bad_array_new_length_nid_postfix.destroy, __func__); }
 
 static const LibcException::TypeRecord BadExceptionType {LibcException::SingleTypeVtable + 2, "St13bad_exception", &_ZTISt9exception_nid_postfix};
 static const LibcException::ExceptionVtable BadExceptionTable {0, &BadExceptionType, LibcException::GuestDestroyPlain_nid_no_patch, LibcException::GuestDeletePlain_nid_no_patch, LibcException::GuestPlainWhat_nid_no_patch};
@@ -538,8 +625,8 @@ void APS5_VABI _ZNSt17bad_function_callD1Ev_nid_postfix(LibcException::Exception
 void APS5_VABI _ZNSt17bad_function_callD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyPlain(self); }
 void APS5_VABI _ZNSt17bad_function_callD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeletePlain(self); }
 const char* APS5_VABI _ZNKSt17bad_function_call4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::PlainWhat(self); }
-void APS5_VABI _ZNSt17bad_function_callC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt17bad_function_call_nid_postfix.destroy; }
-void APS5_VABI _ZNSt17bad_function_callC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt17bad_function_call_nid_postfix.destroy; }
+void APS5_VABI _ZNSt17bad_function_callC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt17bad_function_call_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt17bad_function_callC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt17bad_function_call_nid_postfix.destroy, __func__); }
 
 LibcException::TypeRecord _ZTISt12bad_weak_ptr_nid_postfix {LibcException::SingleTypeVtable + 2, "St12bad_weak_ptr", &_ZTISt9exception_nid_postfix};
 LibcException::ExceptionVtable _ZTVSt12bad_weak_ptr_nid_postfix {0, &_ZTISt12bad_weak_ptr_nid_postfix, LibcException::GuestDestroyPlain_nid_no_patch, LibcException::GuestDeletePlain_nid_no_patch, LibcException::GuestPlainWhat_nid_no_patch};
@@ -569,8 +656,8 @@ void APS5_VABI _ZNSt19bad_optional_accessD1Ev_nid_postfix(LibcException::Excepti
 void APS5_VABI _ZNSt19bad_optional_accessD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyPlain(self); }
 void APS5_VABI _ZNSt19bad_optional_accessD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeletePlain(self); }
 const char* APS5_VABI _ZNKSt19bad_optional_access4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::PlainWhat(self); }
-void APS5_VABI _ZNSt19bad_optional_accessC1Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt19bad_optional_access_nid_postfix.destroy; }
-void APS5_VABI _ZNSt19bad_optional_accessC2Ev_nid_postfix(LibcException::ExceptionObject* self) { self->vtable = &_ZTVSt19bad_optional_access_nid_postfix.destroy; }
+void APS5_VABI _ZNSt19bad_optional_accessC1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt19bad_optional_access_nid_postfix.destroy, __func__); }
+void APS5_VABI _ZNSt19bad_optional_accessC2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::StoreExceptionVtable(self, &_ZTVSt19bad_optional_access_nid_postfix.destroy, __func__); }
 
 LibcException::TypeRecord _ZTISt11logic_error_nid_postfix {LibcException::SingleTypeVtable + 2, "St11logic_error", &_ZTISt9exception_nid_postfix};
 LibcException::ExceptionVtable _ZTVSt11logic_error_nid_postfix {0, &_ZTISt11logic_error_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
@@ -578,10 +665,10 @@ void APS5_VABI _ZNSt11logic_errorD1Ev_nid_postfix(LibcException::ExceptionObject
 void APS5_VABI _ZNSt11logic_errorD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyMessage(self); }
 void APS5_VABI _ZNSt11logic_errorD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeleteMessage(self); }
 const char* APS5_VABI _ZNKSt11logic_error4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::MessageWhat(self); }
-void APS5_VABI _ZNSt11logic_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::Construct(self, _ZTVSt11logic_error_nid_postfix, message); }
-void APS5_VABI _ZNSt11logic_errorC2EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::Construct(self, _ZTVSt11logic_error_nid_postfix, message); }
-void APS5_VABI _ZNSt11logic_errorC1ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::Copy(self, source, _ZTVSt11logic_error_nid_postfix); }
-void APS5_VABI _ZNSt11logic_errorC2ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::Copy(self, source, _ZTVSt11logic_error_nid_postfix); }
+void APS5_VABI _ZNSt11logic_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::ConstructChecked(self, _ZTVSt11logic_error_nid_postfix, message, __func__); }
+void APS5_VABI _ZNSt11logic_errorC2EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::ConstructChecked(self, _ZTVSt11logic_error_nid_postfix, message, __func__); }
+void APS5_VABI _ZNSt11logic_errorC1ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::CopyChecked(self, source, _ZTVSt11logic_error_nid_postfix, __func__); }
+void APS5_VABI _ZNSt11logic_errorC2ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::CopyChecked(self, source, _ZTVSt11logic_error_nid_postfix, __func__); }
 LibcException::ExceptionObject* APS5_VABI _ZNSt11logic_erroraSERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { return LibcException::Assign(self, source); }
 [[noreturn]] void APS5_VABI _ZNKSt11logic_error8_DoraiseEv_nid_postfix(const LibcException::ExceptionObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
@@ -602,10 +689,10 @@ void APS5_VABI _ZNSt13runtime_errorD2Ev_nid_postfix(LibcException::ExceptionObje
 }
 void APS5_VABI _ZNSt13runtime_errorD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeleteMessage(self); }
 const char* APS5_VABI _ZNKSt13runtime_error4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::MessageWhat(self); }
-void APS5_VABI _ZNSt13runtime_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::Construct(self, _ZTVSt13runtime_error_nid_postfix, message); }
-void APS5_VABI _ZNSt13runtime_errorC2EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::Construct(self, _ZTVSt13runtime_error_nid_postfix, message); }
-void APS5_VABI _ZNSt13runtime_errorC1ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::Copy(self, source, _ZTVSt13runtime_error_nid_postfix); }
-void APS5_VABI _ZNSt13runtime_errorC2ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::Copy(self, source, _ZTVSt13runtime_error_nid_postfix); }
+void APS5_VABI _ZNSt13runtime_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::ConstructChecked(self, _ZTVSt13runtime_error_nid_postfix, message, __func__); }
+void APS5_VABI _ZNSt13runtime_errorC2EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::ConstructChecked(self, _ZTVSt13runtime_error_nid_postfix, message, __func__); }
+void APS5_VABI _ZNSt13runtime_errorC1ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::CopyChecked(self, source, _ZTVSt13runtime_error_nid_postfix, __func__); }
+void APS5_VABI _ZNSt13runtime_errorC2ERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { LibcException::CopyChecked(self, source, _ZTVSt13runtime_error_nid_postfix, __func__); }
 LibcException::ExceptionObject* APS5_VABI _ZNSt13runtime_erroraSERKS__nid_postfix(LibcException::ExceptionObject* self, const LibcException::ExceptionObject* source) { return LibcException::Assign(self, source); }
 
 LibcException::TypeRecord _ZTISt16invalid_argument_nid_postfix {LibcException::SingleTypeVtable + 2, "St16invalid_argument", &_ZTISt11logic_error_nid_postfix};
