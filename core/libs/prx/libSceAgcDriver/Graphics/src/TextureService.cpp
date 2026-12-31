@@ -46,6 +46,14 @@ double Milliseconds(std::uint64_t nanoseconds) {
     return static_cast<double>(nanoseconds) / 1.0e6;
 }
 
+constexpr std::uint32_t ImmediateAllocationRetries = 2u;
+constexpr std::uint32_t LongestRetryShift = 5u;
+
+void delayAllocationRetry(BindlessPrepared& item, std::uint64_t frame) {
+    if (++item.failedAllocations <= ImmediateAllocationRetries) return;
+    item.retryFrame = frame + (std::uint64_t{1} << std::min(item.failedAllocations - ImmediateAllocationRetries - 1u, LongestRetryShift));
+}
+
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "border-table", "other"};
 
 static_assert(TextureService::MaxRejectionDetails + TextureService::MaxRefusalReasons + RefusalKindNames.size() < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
@@ -839,11 +847,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         } catch (const VulkanCallError& error) {
             if (error.AllocationFailed()) {
                 lock.lock();
-                if (retrySampler && dynamic_cast<const SamplerCreationError*>(&error) != nullptr && evictSlots(DescriptorHeap::Array::Samplers, recorder, lock)) {
+                const bool samplersFull = dynamic_cast<const SamplerCreationError*>(&error) != nullptr;
+                if (retrySampler && samplersFull && evictSlots(DescriptorHeap::Array::Samplers, recorder, lock)) {
                     replace(key, recorder, lock, early, producerPending, false);
                     return;
                 }
-                throw;
+                if (samplersFull) throw;
+                deferReplacement(key, recorder);
+                return;
             }
             refusal = error.what();
         } catch (const std::runtime_error& error) {
@@ -1023,6 +1034,10 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 if (deferred != index) prepared[deferred] = std::move(item);
                 ++deferred;
             };
+            if (missed && item.retryFrame > frame) {
+                keep();
+                continue;
+            }
             const auto samplerClass = item.key[Abi::SamplerClassWord];
             if (backgroundMisses && (samplerClass == Heap::TableSamplerKeyClass || samplerClass == Heap::DirectSamplerClass) && samplersBlocked == idleStamp(idleSerial(recorder))) {
                 keep();
@@ -1031,7 +1046,9 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             lock.unlock();
             const auto serial = memory->MappingSerial();
             if (!item.permanent && item.mappingSerial != serial) {
+                const auto failedAllocations = item.failedAllocations;
                 item = prepare(item.key);
+                item.failedAllocations = failedAllocations;
             }
             BindlessResolution resolution;
             std::string refusal = item.refusal;
@@ -1055,6 +1072,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 continue;
             }
             if (samplersFull) samplersBlocked = idleStamp(idleSerial(recorder));
+            const auto evicted = totals.evicted;
             const auto idleFrom = idleSerial(recorder);
             if (again && !samplersFull && refusal.empty() && options.deviceRoomSource && fallbackBytes != 0u && pinnedBytes > fallbackBytes && (idleFrom != dropScanIdle || frame != dropScanFrame || pinnedBytes > dropScanBytes)) {
                 const auto held = pinnedBytes;
@@ -1071,6 +1089,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                     std::fprintf(stderr, "[bindless] a texture allocation failed with %s: the table dropped %llu idle entries (%.1f of %.1f MiB of textures held) before the texture is tried again (%llu times)\n", free, static_cast<unsigned long long>(totals.evicted - before), static_cast<double>(held - std::min(held, pinnedBytes)) / static_cast<double>(1u << 20u), static_cast<double>(held) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(failedAllocationEvictions));
                 }
             }
+            if (again && !samplersFull && totals.evicted == evicted) delayAllocationRetry(item, frame);
             bool retryProducer = false;
             if (!refusal.empty()) {
                 resolution = {};

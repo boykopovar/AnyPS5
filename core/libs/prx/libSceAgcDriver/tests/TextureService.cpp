@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -813,6 +814,12 @@ public:
             --failCommits;
             Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         }
+        if (exhaustedPool != nullptr && image == failImage) {
+            ++poolFailures;
+            VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocation.allocationSize = poolBytes;
+            static_cast<void>(exhaustedPool->AllocateMemory(allocation, "injected image memory"));
+        }
         if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
         if (std::exchange(remapDuringCommit, false)) {
             memory.Remap();
@@ -892,6 +899,9 @@ public:
     std::uint32_t samplerImage = DistinctImages;
     std::uint32_t failCommits = 0;
     std::uint32_t failImage = 0;
+    AgcDriver::Graphics::BufferPool* exhaustedPool = nullptr;
+    std::uint64_t poolFailures = 0;
+    VkDeviceSize poolBytes = 1u << 20u;
     bool remapDuringCommit = false;
     std::function<void()> onCommit;
     std::function<void(const DeviceImageKeys::Key&)> onPrepare;
@@ -3782,6 +3792,69 @@ void splitOtherVariantReadTests(const Device& device) {
     std::cout << "another table's S#: null and reported once, exact from the next serve on\n";
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL refuseMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+
+void exhaustedMemoryTests(const Device& device) {
+    Fixture fixture(device);
+    AgcDriver::Graphics::DeviceFunctions functions{};
+    functions.allocateMemory = refuseMemory;
+    auto exhausted = fixture.context;
+    exhausted.functions = &functions;
+    exhausted.cacheReclaim = nullptr;
+    AgcDriver::Graphics::BufferPool pool(exhausted);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    const auto image = fixture.records[0].image;
+    const auto resident = [&](std::uint32_t record) {
+        const auto value = service.Find(fixture.Key(record));
+        return value.has_value() && value->fault == 0u;
+    };
+    fixture.resolver->failImage = image;
+    fixture.resolver->exhaustedPool = &pool;
+    service.Serve(served, recorder);
+    Require(!service.Find(fixture.Key(0u)).has_value(), "a texture without device memory was kept as a fault instead of being tried again");
+    Require(resident(1u), "a texture without device memory kept another record out");
+    for (unsigned serve = 0; serve != 10u; ++serve) service.Serve(served, recorder);
+    Require(fixture.resolver->poolFailures == 3u, "ten more serves of one frame asked for device memory " + std::to_string(fixture.resolver->poolFailures) + " times in all, not 3");
+    const auto present = [&] {
+        service.AfterPresentWait(recorder, 0u);
+        service.Serve(served, recorder);
+        service.Serve(served, recorder);
+    };
+    for (unsigned frame = 0; frame != 96u; ++frame) present();
+    Require(fixture.resolver->poolFailures == 10u, "96 frames without device memory asked for it " + std::to_string(fixture.resolver->poolFailures) + " times in all, not 10");
+    fixture.resolver->exhaustedPool = nullptr;
+    unsigned waited = 0;
+    for (; waited != 32u && !resident(0u); ++waited) present();
+    Require(resident(0u), "a texture was not tried again within 32 frames after device memory became free");
+    fixture.resolver->exhaustedPool = &pool;
+    fixture.memory->Touch(fixture.resolver->Surface(image), TextureService::PageBytes);
+    service.Serve(served, recorder);
+    Require(fixture.resolver->poolFailures > 10u && !service.Find(fixture.Key(0u)).has_value(), "a changed texture without device memory was kept or became a fault");
+    fixture.resolver->exhaustedPool = nullptr;
+    service.Serve(served, recorder);
+    Require(resident(0u), "a changed texture was not created again after device memory became free");
+    fixture.resolver->failImage = fixture.records[2].image;
+    fixture.resolver->exhaustedPool = &pool;
+    fixture.resolver->poolFailures = 0;
+    fixture.resolver->poolBytes = exhausted.memory.memoryHeaps[exhausted.memory.memoryTypes[0].heapIndex].size + 1u;
+    const std::array<std::uint64_t, 1> oversized{service.Register(fixture.Registration(2u, 1u))};
+    for (unsigned frame = 0; frame != 40u; ++frame) {
+        service.AfterPresentWait(recorder, 0u);
+        service.Serve(oversized, recorder);
+    }
+    const auto refused = service.Find(fixture.Key(2u));
+    Require(refused.has_value() && refused->fault != 0u && fixture.resolver->poolFailures == 1u, "a texture larger than its memory heap was not refused once: " + std::to_string(fixture.resolver->poolFailures) + " tries in 40 frames");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "exhausted device memory: 10 tries in 97 frames, resident " << waited << " frames after memory became free, one try for a texture larger than the heap\n";
+}
+
 void splitDeferredImageTests(const Device& device) {
     Fixture fixture(device);
     const auto image = fixture.records[3u].image;
@@ -4001,6 +4074,7 @@ void fullKeyTableTests(const Device& device) {
     splitUnservedImagesTests(device);
     splitOtherVariantReadTests(device);
     splitDeferredImageTests(device);
+    exhaustedMemoryTests(device);
     splitReturnedImageTests(device);
 }
 
