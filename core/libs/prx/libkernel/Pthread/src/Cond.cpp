@@ -24,8 +24,8 @@ namespace {
 
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
 constexpr std::size_t MaxObjectNameBytes = 32;
-std::mutex& InitializationMutex() {
-    static std::mutex mutex;
+TimedWait::DeferringMutex& InitializationMutex() {
+    static TimedWait::DeferringMutex mutex;
     return mutex;
 }
 

@@ -100,6 +100,31 @@ public:
 
 inline void DeliverDeferred() { TimedWait_DeliverDeferred_nid_no_patch(); }
 
+#ifdef _WIN32
+using DeferringMutex = std::mutex;
+#else
+class DeferringMutex {
+public:
+    DeferringMutex() = default;
+    DeferringMutex(const DeferringMutex&) = delete;
+    DeferringMutex& operator=(const DeferringMutex&) = delete;
+
+    void lock() {
+        TimedWait_DeliveryDeferralEnter_nid_no_patch();
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+        TimedWait_DeliveryDeferralLeave_nid_no_patch();
+        DeliverDeferred();
+    }
+
+private:
+    std::mutex mutex;
+};
+#endif
+
 struct ThreadExitCleanupNode {
     ThreadExitCleanupNode* next = nullptr;
     void (*run)(void*) = nullptr;

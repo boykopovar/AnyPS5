@@ -37,12 +37,12 @@ static bool TraceRing() {
  return mode != 0;
 }
 
-static std::mutex liveSemasMutex;
+static TimedWait::DeferringMutex liveSemasMutex;
 static std::unordered_map<KernelSema, std::shared_ptr<KernelSemaPrivate>> liveSemas;
 static std::uintptr_t lastSemaHandle = 0;
 
 static std::shared_ptr<KernelSemaPrivate> FindSema(KernelSema handle) {
- std::lock_guard<std::mutex> lock(liveSemasMutex);
+ std::lock_guard lock(liveSemasMutex);
  const auto found = liveSemas.find(handle);
  return found == liveSemas.end() ? nullptr : found->second;
 }
@@ -113,12 +113,12 @@ int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t at
   created->priorityQueue = (attr & 3u) == 2u;
   KernelSema handle = nullptr;
   {
-   std::lock_guard<std::mutex> lock(liveSemasMutex);
+   std::lock_guard lock(liveSemasMutex);
    handle = reinterpret_cast<KernelSema>(++lastSemaHandle);
    liveSemas.emplace(handle, std::move(created));
   }
   if (!GuestCopyOut_nid_no_patch(sem, &handle, sizeof(handle))) {
-   std::lock_guard<std::mutex> lock(liveSemasMutex);
+   std::lock_guard lock(liveSemasMutex);
    liveSemas.erase(handle);
    return SCE_KERNEL_ERROR_EFAULT;
   }
@@ -312,7 +312,7 @@ int APS5_VABI sceKernelCancelSema(KernelSema handle, int count, int* threads) {
 int APS5_VABI sceKernelDeleteSema(KernelSema handle) {
  std::shared_ptr<KernelSemaPrivate> sem;
  {
-  std::lock_guard<std::mutex> lock(liveSemasMutex);
+  std::lock_guard lock(liveSemasMutex);
   const auto found = liveSemas.find(handle);
   if (found == liveSemas.end()) {
    return SCE_KERNEL_ERROR_ESRCH;
