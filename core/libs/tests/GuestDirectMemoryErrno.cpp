@@ -136,11 +136,30 @@ void CheckQueries() {
     Check("unlock, unmapped address", sceKernelMunlock_nid_postfix(mapped, Page), SCE_KERNEL_ERROR_ENOMEM, Preset);
 }
 
+void CheckDmemAliasing() {
+    *__error_nid_postfix() = Preset;
+    Check("enable aliasing", sceKernelEnableDmemAliasing(), SCE_KERNEL_ERROR_EPERM, Preset);
+    const auto end = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    std::int64_t physical = -1;
+    Check("allocate aliased memory", sceKernelAllocateDirectMemory(0, end, Page, 0, 0, &physical), 0, Preset);
+    void* first = nullptr;
+    void* second = nullptr;
+    Check("map aliased memory", sceKernelMapDirectMemory(&first, Page, 3, 0, physical, 0), 0, Preset);
+    Check("map aliased memory again", sceKernelMapDirectMemory(&second, Page, 3, 0, physical, 0), 0, Preset);
+    Require(first != nullptr && second != nullptr && first != second);
+    static_cast<unsigned char*>(first)[0] = 42;
+    Require(static_cast<unsigned char*>(second)[0] == 42);
+    Check("unmap aliased memory", sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), Page), 0, Preset);
+    Check("unmap original memory", sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), Page), 0, Preset);
+    Check("release aliased memory", sceKernelReleaseDirectMemory(physical, Page), 0, Preset);
+}
+
 }
 
 int main() {
     CheckAllocation();
     CheckFlexibleNames();
     CheckQueries();
+    CheckDmemAliasing();
     return mismatches == 0 ? 0 : 1;
 }

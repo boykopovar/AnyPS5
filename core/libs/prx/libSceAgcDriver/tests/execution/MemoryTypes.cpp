@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "../AllocationFailure.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -115,7 +116,7 @@ void ReportsTheAllocatedTypeOfAMappedRange() {
 }
 
 void ReportsTheSameTypeAtBothAddressesOfAnAlias() {
-    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Require(sceKernelEnableDmemAliasing() == SCE_KERNEL_ERROR_EPERM, "direct memory aliasing result");
     Allocation b(Page * 2, TypeB);
     Mapping first(b.Physical(), Page * 2);
     Mapping second(b.Physical(), Page * 2);
@@ -446,7 +447,7 @@ void CountsAStoreAnArmedCollectTookBeforeTheFirstCollect() {
 }
 
 void CountsAliasedPagesOnlyOnAStore() {
-    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Require(sceKernelEnableDmemAliasing() == SCE_KERNEL_ERROR_EPERM, "direct memory aliasing result");
     Allocation a(Page * 2, TypeB);
     Mapping first(a.Physical(), Page * 2);
     Mapping second(a.Physical(), Page * 2);
@@ -495,7 +496,7 @@ void LeavesAStoreDuringAnUnwatchingImportUnproven() {
 }
 
 void LeavesADriverStoreThroughOneAliasToTheGpu() {
-    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Require(sceKernelEnableDmemAliasing() == SCE_KERNEL_ERROR_EPERM, "direct memory aliasing result");
     Allocation a(Page, TypeB);
     Mapping first(a.Physical(), Page);
     Mapping second(a.Physical(), Page);
@@ -510,7 +511,7 @@ void LeavesADriverStoreThroughOneAliasToTheGpu() {
 }
 
 void LeavesADemotedMappingUncounted() {
-    Require(sceKernelEnableDmemAliasing() == 0, "cannot enable direct memory aliasing");
+    Require(sceKernelEnableDmemAliasing() == SCE_KERNEL_ERROR_EPERM, "direct memory aliasing result");
     Allocation a(Page * 2, TypeB);
     Mapping first(a.Physical(), Page * 2);
     MemoryTypes::Forget();

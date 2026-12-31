@@ -509,7 +509,7 @@ size_t APS5_VABI sceKernelGetDirectMemorySize(void) {
 }
 
 int APS5_VABI sceKernelEnableDmemAliasing(void) {
- return 0;
+ return SCE_KERNEL_ERROR_EPERM;
 }
 
 int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
