@@ -3630,10 +3630,6 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
         }
         direct = keys == DccKeys::Uncompressed && (HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr || (descriptor.tileMode != TextureTileMode::kLinear && !importSegments().empty()));
         if (alias != nullptr && direct) {
-            // The alias's pending units that nothing stamped since its generation (a CPU store or a
-            // driver store there wins over its results, as at its own write-back) are taken from
-            // its image: every one of them, since its write-back would have stamped them all. Units
-            // already holding them, with nothing recorded in the alias since, stay as they are.
             const bool recordedSince = std::any_of(alias->layerRecorded.begin(), alias->layerRecorded.end(), [&](std::uint64_t order) { return order > borrowedOrder; });
             const bool sameBorrow = borrowedFrom.lock() == alias && !recordedSince && borrowedShift == aliasShift && borrowedUnits.size() == trackedLayers;
             std::vector<std::uint8_t> aliasStamped(trackedLayers);

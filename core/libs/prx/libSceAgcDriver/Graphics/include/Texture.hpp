@@ -1091,7 +1091,6 @@ private:
     std::uint32_t partialStores = 0;
     std::uint64_t partialWindowStart = 0;
     std::uint64_t storeWholeUntil = 0;
-    // Units holding the alias's results (see pendingAlias), as recorded up to borrowedOrder (NextRecordOrder).
     std::weak_ptr<StorageTexture> borrowedFrom;
     std::uint64_t borrowedOrder = 0;
     // The alias's unit of this image's unit u is u - borrowedShift (0 for an alias of the surface).

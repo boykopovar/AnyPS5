@@ -1586,8 +1586,6 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     // walk is memoized per packet, so a texture viewed from a storage image repeats it for free.
     auto generation = GuestMemory::CollectWrites(address, bytes);
     if (source != nullptr && source->Behind(address, bytes)) {
-        // The CPU wrote the memory while results were pending, or another image holds pending results
-        // over it: Refresh merges them the usual way.
         refreshForView(*source, resource);
         scanned.reset();
     }
@@ -5001,12 +4999,6 @@ struct RevalidateProfile {
     std::atomic<std::uint64_t> pendingForeign{0};
     std::atomic<std::uint64_t> pendingSnapshot{0};
     std::atomic<std::uint64_t> pendingT1Eligible{0};
-    // The full walks by the reason of the fast proof that preceded them (fastFails also counts the
-    // Pending failures the own-object refresh resolved), the Pending failures it resolved (with the
-    // objects it refreshed: storage images, view sources) and those it left to the walk by reason;
-    // surfaces a foreign image was still pending over after their own object's refresh (its
-    // alias, a straddling image) that the re-run accepted; proofs the verify switch
-    // checked against the full walk.
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastFail::Count)> fullByReason{};
     std::atomic<std::uint64_t> ownRefreshed{0};
     std::atomic<std::uint64_t> ownStorageRefreshes{0};
@@ -5508,13 +5500,6 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
     }
     if (!pending.empty()) {
         if (!StorageTexture::ScanPending(pending)) return fail(FastFail::ClearedView);
-        // A foreign image over a view is a failure: its results may be newer than the view's own
-        // source. A surface whose own object T1 refreshed in this Revalidate (`refreshed`) is no
-        // failure: a storage element's lookup is that Refresh and
-        // returns the image whatever stays registered over it; a view's lookup hits on the source
-        // when FindPending names it, and views the cached image of its key (the source, proved by
-        // refreshOwnObjects) when FindPending names nothing. Every other overlap is the full
-        // walk's, or T1's (Revalidate).
         const auto refreshedOwner = [&](const PendingOverlap& owner) {
             return std::find_if(refreshed.begin(), refreshed.end(), [&](const PendingOverlap& entry) { return entry.element == owner.element && entry.storage == owner.storage; });
         };
