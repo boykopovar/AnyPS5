@@ -288,6 +288,10 @@ bool HostImportsReconciledUnchanged(const Context& context, const HostImportsPro
 // The table's identity when it is reconciled with the live registry (one lock), else empty.
 HostImportsProof HostImportsIdentity(const Context& context);
 std::uint64_t RetiredImportSerial();
+enum class ImportChangeOverlap : std::uint8_t { Disjoint, Overlapping, Unknown };
+using ImportChangeProbe = bool (*)(const void*, std::uint64_t, std::uint64_t);
+ImportChangeOverlap ImportChangesOverlap(std::uint64_t importSetAfter, bool checkImportSet, std::uint64_t retiredAfter, bool checkRetired, ImportChangeProbe probe, const void* context);
+void NoteImportChangeForTests(std::uint64_t begin, std::uint64_t end, bool retired);
 void SetDeviceLocalFullForTests(bool full);
 std::uint64_t StagingShadowsRefused();
 std::uint64_t ChangedCopySnapshotBytes();

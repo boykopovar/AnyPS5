@@ -6364,6 +6364,55 @@ void ShaderResources::recordFlushRanges() {
     for (const auto& span : GuestMemory::SubscriptionSpans(*writeSubscription)) flushRanges.push_back(span);
 }
 
+bool ShaderResources::ImportOverlapProbe(const void* context, std::uint64_t begin, std::uint64_t end) {
+    return static_cast<const ShaderResources*>(context)->overlapsImportChange(begin, end);
+}
+
+bool ShaderResources::overlapsImportChange(std::uint64_t begin, std::uint64_t end) const {
+    const auto overlaps = [&](std::uint64_t first, std::uint64_t last) { return first < end && begin < last; };
+    if (flushUnscoped) return true;
+    for (const auto& [first, last] : flushRanges) {
+        if (overlaps(first, last)) return true;
+    }
+    for (const auto& region : directRegions) {
+        if (overlaps(region.begin, region.regionEnd != 0 ? std::max(region.end, region.regionEnd) : region.end)) return true;
+    }
+    for (const auto& range : describedRanges) {
+        if (overlaps(range.address, range.address + range.bytes)) return true;
+        if (range.dccAddress != 0) {
+            const auto keyBytes = DccKeyBytes(range.bytes);
+            if (overlaps(range.dccAddress, range.dccAddress + keyBytes)) return true;
+        }
+    }
+    for (const auto& [first, last] : writeOnlyRanges) {
+        if (overlaps(first, last)) return true;
+    }
+    for (const auto& [first, last] : guestMemory.Writes()) {
+        if (overlaps(first, last)) return true;
+    }
+    if (writeSubscription != nullptr) {
+        for (const auto& [first, last] : GuestMemory::SubscriptionSpans(*writeSubscription)) {
+            if (overlaps(first, last)) return true;
+        }
+    }
+    const auto tableBytes = AddressTableBytes();
+    if (!tableBytes.empty()) {
+        ShaderRecompiler::BdaAbi::Header header{};
+        if (tableBytes.size() >= sizeof(header)) {
+            std::memcpy(&header, tableBytes.data(), sizeof(header));
+            if (header.entryBytes == sizeof(ShaderRecompiler::BdaAbi::Range)) {
+                const auto available = (tableBytes.size() - sizeof(header)) / sizeof(ShaderRecompiler::BdaAbi::Range);
+                for (std::size_t index = 0; index < header.count && index < available; ++index) {
+                    ShaderRecompiler::BdaAbi::Range range{};
+                    std::memcpy(&range, tableBytes.data() + sizeof(header) + index * sizeof(range), sizeof(range));
+                    if (overlaps(range.begin, range.end)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool ShaderResources::stalePlanesRead() {
     if (!DepthPlanesStale()) return false;
     if (flushUnscoped) return true;
@@ -6478,7 +6527,30 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         const auto mappings = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const bool remapped = proved.epoch != 0 && imagesRemapped(mappings);
         const bool stalePlanes = proved.epoch != 0 && stalePlanesRead();
-        const bool matched = stamp.epoch != 0 && proved == stamp && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk)) && !guestMemory.ResidentUseUnfinished();
+        const bool fastAllowed = stamp.epoch != 0 && proved.epoch != 0 && !remapped && !stalePlanes && !noFastRevalidate && !(AuditEveryInterval() && TemplateAuditDue(lastFullWalk)) && !guestMemory.ResidentUseUnfinished();
+        bool matched = fastAllowed && proved == stamp;
+        bool narrowedExitInputs = false;
+        if (fastAllowed && !matched && (proved.importSet != stamp.importSet || proved.retired != stamp.retired || proved.allocations != stamp.allocations)) {
+            ExitStamp adjusted = stamp;
+            adjusted.importSet = proved.importSet;
+            adjusted.retired = proved.retired;
+            adjusted.allocations = proved.allocations;
+            if (proved == adjusted) {
+                const bool importsDisjoint = (proved.importSet == stamp.importSet && proved.retired == stamp.retired) || ImportChangesOverlap(proved.importSet, proved.importSet != stamp.importSet, proved.retired, proved.retired != stamp.retired, &ShaderResources::ImportOverlapProbe, this) == ImportChangeOverlap::Disjoint;
+                bool allocationsDisjoint = proved.allocations == stamp.allocations;
+                if (importsDisjoint && !allocationsDisjoint) {
+                    struct AllocationChangesTag {};
+                    auto& changes = ThreadScratch<std::vector<std::pair<std::uint64_t, std::uint64_t>>, AllocationChangesTag>();
+                    changes.clear();
+                    std::uint64_t current = 0;
+                    allocationsDisjoint = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(proved.allocations, changes, current) && current == stamp.allocations && std::none_of(changes.begin(), changes.end(), [&](const auto& span) { return overlapsImportChange(span.first, span.second); });
+                }
+                if (importsDisjoint && allocationsDisjoint) {
+                    matched = true;
+                    narrowedExitInputs = true;
+                }
+            }
+        }
         const bool copies = matched && !refreshPerUseCopies();
         if (matched && !copies) {
             if (verifyingExits()) {
@@ -6492,10 +6564,12 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
                 if (stored) reportVerifiedStore(stamp.proof, startSerial, endSerial, trace);
                 if (worked) reportVerifiedWork(work);
                 noteEpochProof(true, true, !ok, stored, !stored && endSerial != stamp.proof, worked);
+                if (ok && narrowedExitInputs) proved = stamp;
                 return ok;
             }
             if (report != nullptr) *report = {ProofPath::Full, ProofFailure::None};
             noteEpochProof(true, false, false);
+            if (narrowedExitInputs) proved = stamp;
             return true;
         }
         const bool counted = exitMissesCounted();

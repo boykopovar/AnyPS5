@@ -960,6 +960,16 @@ void remappedEpochTests(Context context) {
     const bool exited = reused(*resources, shader, proved);
     std::printf("remapped allocation: a sampled template after an allocation outside its images was replaced in the same collect epoch (exit inputs moved: %s): the next proof %s the exit and %s\n", moved.empty() ? "none" : moved.c_str(), exited ? "took" : "did not take", proved ? "proved current" : "refused");
     Require(exited && proved, "replacing an allocation outside the template's images kept it off the epoch exit");
+    if (context.hostImportAlignment != 0 && HostImportFor(context, elsewhere.Surface(0), SurfaceBytes) != nullptr) {
+        const auto retiredBefore = RetiredImportSerial();
+        replaceRegistry(elsewhere.Surface(0), BlockBytes);
+        Require(RetiredImportSerial() != retiredBefore, "the unrelated host import was not retired before its effect on the template was checked");
+        Require(HostImportFor(context, elsewhere.Surface(0), SurfaceBytes) != nullptr, "the unrelated host import was not remade after its allocation was replaced");
+        bool importProved = false;
+        const bool importExited = reused(*resources, shader, importProved);
+        Require(importExited && importProved, "an unrelated host import retirement kept a texture template off the epoch exit");
+        ClearHostImports(context.device);
+    }
     resources.reset();
     ClearCachedTextures(context.device);
     constexpr std::size_t keyBytes = 65536;

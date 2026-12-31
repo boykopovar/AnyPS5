@@ -273,6 +273,29 @@ static thread_local std::vector<RefreshBlock>* buildingBlocks = nullptr;
 static thread_local std::vector<MirrorPublishEntry>* publishing = nullptr;
 
 std::atomic<std::uint64_t> importSetGeneration{1};
+std::atomic<std::uint64_t> retiredImports{0};
+
+struct ImportChangeRecord {
+    std::uint64_t setSerial;
+    std::uint64_t retiredSerial;
+    std::uint64_t begin;
+    std::uint64_t end;
+    bool retired;
+};
+
+struct ImportChangeHistory {
+    std::mutex mutex;
+    std::array<ImportChangeRecord, 4096> records{};
+    std::size_t head = 0;
+    std::size_t count = 0;
+    std::uint64_t droppedSet = 0;
+    std::uint64_t droppedRetired = 0;
+};
+
+ImportChangeHistory& importChangeHistory() {
+    static auto& history = *new ImportChangeHistory;
+    return history;
+}
 
 struct RetiredImport;
 
@@ -667,13 +690,24 @@ void rememberImport(HostImports& state, const HostImport* entry) {
     state.recentImports[state.recentNext++ % state.recentImports.size()] = entry;
 }
 
-void importSetChanged() {
-    importSetGeneration.fetch_add(1, std::memory_order_release);
-}
-
-void bumpEpoch(HostImports& state) {
-    ++state.epoch;
-    importSetChanged();
+void recordImportChange(std::uint64_t begin, std::uint64_t end, bool retired) {
+    auto& history = importChangeHistory();
+    std::lock_guard lock(history.mutex);
+    const auto setSerial = importSetGeneration.load(std::memory_order_relaxed) + 1u;
+    const auto retiredSerial = retiredImports.load(std::memory_order_relaxed) + (retired ? 1u : 0u);
+    const ImportChangeRecord record{setSerial, retiredSerial, begin, end, retired};
+    if (history.count < history.records.size()) {
+        history.records[(history.head + history.count) % history.records.size()] = record;
+        ++history.count;
+    } else {
+        const auto& oldest = history.records[history.head];
+        history.droppedSet = oldest.setSerial;
+        if (oldest.retired) history.droppedRetired = oldest.retiredSerial;
+        history.records[history.head] = record;
+        history.head = (history.head + 1) % history.records.size();
+    }
+    importSetGeneration.store(setSerial, std::memory_order_release);
+    if (retired) retiredImports.store(retiredSerial, std::memory_order_release);
 }
 
 #ifdef _WIN32
@@ -920,8 +954,6 @@ bool retireFreesAtOnce(bool hold) {
     return recorder == nullptr || (!hold && recorder->Idle());
 }
 
-std::atomic<std::uint64_t> retiredImports{0};
-
 void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, bool hold = true) {
 #ifdef _WIN32
     auto* reading = forgetSettle(state, it->first);
@@ -931,8 +963,8 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     // readable registered range (the import retires because its registration vanished or changed
     // size); the holder below outlives the batch that copies them.
     RetireShadow(device, it->second, [&lease, joined = it->second.joined](std::uint64_t begin, std::uint64_t end) { return runCovers(lease, begin, end) || (joined && joinedCovers(lease, begin, end)); });
-    bumpEpoch(state);
-    retiredImports.fetch_add(1, std::memory_order_release);
+    ++state.epoch;
+    recordImportChange(it->first, it->first + it->second.bytes, true);
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
@@ -3716,7 +3748,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const auto [placed, added] = state.imports.emplace(base, entry);
     if (added) {
         ++state.inserted;
-        importSetChanged();
+        recordImportChange(base, base + bytes, false);
     }
     coverGrowth(state, base, bytes);
     owner.armed = false;
@@ -3822,7 +3854,8 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.heapOwedBytes = 0;
         state.heapOwedFired = false;
         state.refreshedGeneration = 0;
-        bumpEpoch(state);
+        ++state.epoch;
+        recordImportChange(0, std::numeric_limits<std::uint64_t>::max(), false);
     }
     if (state.destroyBuffer == nullptr) state.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
@@ -5998,7 +6031,8 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.reportNoted = 0;
     state.device = VK_NULL_HANDLE;
     state.refreshedGeneration = 0;
-    bumpEpoch(state);
+    ++state.epoch;
+    recordImportChange(0, std::numeric_limits<std::uint64_t>::max(), false);
 }
 
 namespace {
@@ -12573,6 +12607,24 @@ bool HostImportsReconciledUnchanged(const Context& context, const HostImportsPro
 
 std::uint64_t RetiredImportSerial() {
     return retiredImports.load(std::memory_order_acquire);
+}
+
+ImportChangeOverlap ImportChangesOverlap(std::uint64_t importSetAfter, bool checkImportSet, std::uint64_t retiredAfter, bool checkRetired, ImportChangeProbe probe, const void* context) {
+    auto& history = importChangeHistory();
+    std::lock_guard lock(history.mutex);
+    if ((checkImportSet && importSetAfter < history.droppedSet) || (checkRetired && retiredAfter < history.droppedRetired)) return ImportChangeOverlap::Unknown;
+    for (std::size_t index = 0; index < history.count; ++index) {
+        const auto& record = history.records[(history.head + index) % history.records.size()];
+        const bool moved = (checkImportSet && record.setSerial > importSetAfter) || (checkRetired && record.retired && record.retiredSerial > retiredAfter);
+        if (!moved) continue;
+        if (record.begin == 0 && record.end == std::numeric_limits<std::uint64_t>::max()) return ImportChangeOverlap::Overlapping;
+        if (probe(context, record.begin, record.end)) return ImportChangeOverlap::Overlapping;
+    }
+    return ImportChangeOverlap::Disjoint;
+}
+
+void NoteImportChangeForTests(std::uint64_t begin, std::uint64_t end, bool retired) {
+    recordImportChange(begin, end, retired);
 }
 
 void SetDeviceLocalFullForTests(bool full) {

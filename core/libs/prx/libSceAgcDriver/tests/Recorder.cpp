@@ -7283,21 +7283,53 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     AgcDriver::GuestMemory::MarkProofThread();
     recorder.Sync();
     constexpr std::size_t bytes = 4u << 20u;
+    constexpr std::size_t guard = 65536u;
     constexpr std::size_t elementBytes = 1u << 20u;
+    constexpr std::size_t thirdBytes = 65536u;
 #ifdef _WIN32
-    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* allocation = VirtualAlloc(nullptr, 2 * bytes + 2 * guard + thirdBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    void* block = std::aligned_alloc(65536, bytes);
+    void* allocation = std::aligned_alloc(65536, 2 * bytes + 2 * guard + thirdBytes);
 #endif
-    Require(block != nullptr, "cannot allocate the imported epoch reuse block");
+    Require(allocation != nullptr, "cannot allocate the imported epoch reuse block");
+    struct FreeAllocation {
+        void* allocation;
+        ~FreeAllocation() {
+#ifdef _WIN32
+            VirtualFree(allocation, 0, MEM_RELEASE);
+#else
+            std::free(allocation);
+#endif
+        }
+    } freeAllocation{allocation};
+    void* block = allocation;
+    void* other = static_cast<std::byte*>(allocation) + bytes + guard;
+    void* third = static_cast<std::byte*>(allocation) + 2 * bytes + 2 * guard;
     std::memset(block, 0, bytes);
+    std::memset(other, 0, bytes);
+    std::memset(third, 0, thirdBytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto otherAddress = reinterpret_cast<std::uint64_t>(other);
+    const auto thirdAddress = reinterpret_cast<std::uint64_t>(third);
     {
         GuestAllocations::Mutation mutation;
         mutation.Add(block, bytes, true, true, true);
+        mutation.Add(other, bytes, true, true, true);
+        mutation.Add(third, thirdBytes, true, true, true);
     }
-    if (HostImportFor(context, address, bytes) == nullptr) {
+    if (HostImportFor(context, address, bytes) == nullptr || HostImportFor(context, otherAddress, bytes) == nullptr) {
         std::cout << "host import of the imported epoch reuse block refused: not tested\n";
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+            mutation.Remove(other);
+            mutation.Remove(third);
+        }
+        static_cast<void>(HostImportFor(context, address, bytes));
+        static_cast<void>(HostImportFor(context, otherAddress, bytes));
+        static_cast<void>(HostImportFor(context, thirdAddress, thirdBytes));
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
         return false;
     }
     const auto element = address + 65536u;
@@ -7320,14 +7352,43 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     if (!resources->Reusable() || !inPlace) {
         std::cout << "the read-only element was not bound in place from its import in a reusable build: not tested\n";
         resources.reset();
-        GuestAllocations::Mutation mutation;
-        mutation.Remove(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+            mutation.Remove(other);
+            mutation.Remove(third);
+        }
+        static_cast<void>(HostImportFor(context, address, bytes));
+        static_cast<void>(HostImportFor(context, otherAddress, bytes));
+        static_cast<void>(HostImportFor(context, thirdAddress, thirdBytes));
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
         return false;
     }
     Require(resources->Revalidate(compute), "the imported build did not prove current after it was built");
     const auto reusesBefore = EpochProofCounts().resourceReuses.Sum();
     Require(resources->Revalidate(compute), "the imported build did not prove current through the epoch exit");
     Require(EpochProofCounts().resourceReuses.Sum() == reusesBefore + 1, "the imported build did not take the epoch exit before its import was replaced");
+    const auto unrelatedBefore = HostImportSerial(context, otherAddress, bytes, true);
+    Require(unrelatedBefore != 0, "the unrelated block has no import serial before it is replaced");
+    const auto retiredBefore = RetiredImportSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(other);
+    }
+    static_cast<void>(HostImportFor(context, otherAddress, bytes));
+    Require(RetiredImportSerial() != retiredBefore, "removing the unrelated block did not retire its import");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(other, bytes, true, true, true);
+    }
+    const auto unrelatedAfter = HostImportFor(context, otherAddress, bytes);
+    Require(unrelatedAfter != nullptr, "the unrelated block's import was not remade after its allocation was added again");
+    const auto unrelatedSerialAfter = HostImportSerial(context, otherAddress, bytes, true);
+    Require(unrelatedSerialAfter != 0 && unrelatedSerialAfter != unrelatedBefore, "the unrelated block's import kept its identity after it was removed and added again");
+    const auto unrelatedReuses = EpochProofCounts().resourceReuses.Sum();
+    Require(resources->Revalidate(compute), "the imported build did not prove current after an unrelated import was retired");
+    Require(EpochProofCounts().resourceReuses.Sum() == unrelatedReuses + 1, "an unrelated import retirement took the cached build off the epoch exit");
     const auto importBefore = HostImportSerial(context, element, elementBytes, true);
     Require(importBefore != 0, "the imported build's element has no import serial before it is replaced");
     {
@@ -7356,12 +7417,81 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     Require(exited || exitProved || provedAfterExit == provedBefore, "a refused resource proof was counted as proved");
     Require(fullProved || provedAfterFull == provedAfterExit, "a refused full resource proof was counted as proved");
     resources.reset();
+    const auto settleBuild = [&](ShaderResources& build) {
+        for (int round = 0; round < 4; ++round) {
+            const auto uses = EpochProofCounts().resourceReuses.Sum();
+            if (!build.Revalidate(compute)) return false;
+            if (EpochProofCounts().resourceReuses.Sum() != uses) return true;
+        }
+        return false;
+    };
+    {
+        auto allocationOnly = std::make_shared<ShaderResources>(context, compute);
+        Require(allocationOnly->Reusable(), "the allocation-only imported build is not reusable");
+        Require(settleBuild(*allocationOnly), "the allocation-only imported build never took the epoch exit");
+        const auto allocationsBefore = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        const auto importSetBefore = HostImportSetGeneration();
+        const auto retiredBeforeAllocation = RetiredImportSerial();
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(element, elementBytes);
+        Require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocationsBefore, "invalidating the build's allocation did not move the allocation generation");
+        Require(HostImportSetGeneration() == importSetBefore && RetiredImportSerial() == retiredBeforeAllocation, "invalidating the build's allocation moved host imports, so the allocation-only case tests both checks");
+        const auto allocationReuses = EpochProofCounts().resourceReuses.Sum();
+        const bool allocationProved = allocationOnly->Revalidate(compute);
+        const bool allocationExited = EpochProofCounts().resourceReuses.Sum() != allocationReuses;
+        std::cout << "imported epoch reuse: an allocation change over the build's range with no import change " << (allocationExited ? "took the epoch exit and " : "did not take the epoch exit and ") << (allocationProved ? "proved" : "refused") << " the build\n";
+        Require(!allocationExited, "an allocation change over the imported build's range while no import changed took the cached build through the epoch exit");
+    }
+    {
+        auto importOnly = std::make_shared<ShaderResources>(context, compute);
+        Require(importOnly->Reusable(), "the import-only imported build is not reusable");
+        Require(settleBuild(*importOnly), "the import-only imported build never took the epoch exit");
+        const auto allocationsBefore = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        const auto importSetBefore = HostImportSetGeneration();
+        const auto retiredBeforeImport = RetiredImportSerial();
+        {
+            GuestBufferMemory memory(context);
+            memory.AddReadable(otherAddress, 64);
+            memory.Upload(false);
+            memory.WriteBack();
+        }
+        for (int lookup = 0; lookup < 300; ++lookup) static_cast<void>(HostImportFor(context, otherAddress, bytes));
+        NoteHostImportFrame();
+        NoteHostImportFrame();
+        struct RestoreImportBudget {
+            ~RestoreImportBudget() { SetHostImportBudget(0); }
+        } restoreImportBudget;
+        SetHostImportBudget(HostImportLiveBytes() + thirdBytes - 1);
+        const auto* thirdImport = HostImportFor(context, thirdAddress, 16);
+        Require(thirdImport != nullptr, "the third range was not imported to evict the build's import");
+        SetHostImportBudget(0);
+        Require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() == allocationsBefore, "the import-only case changed guest allocations, so it tests both checks");
+        Require(HostImportSetGeneration() != importSetBefore && RetiredImportSerial() != retiredBeforeImport, "the import-only case did not retire an import");
+        Require(ExistingHostImportFor(context, element, elementBytes) == nullptr, "the build's import was not the one retired while its allocation stayed");
+        const auto importReuses = EpochProofCounts().resourceReuses.Sum();
+        const bool importProved = importOnly->Revalidate(compute);
+        const bool importExited = EpochProofCounts().resourceReuses.Sum() != importReuses;
+        std::cout << "imported epoch reuse: an import retired over the build's range with its allocation unchanged " << (importExited ? "took the epoch exit and " : "did not take the epoch exit and ") << (importProved ? "proved" : "refused") << " the build\n";
+        Require(!importExited, "an import retired over the imported build's range while its allocation stayed took the cached build through the epoch exit");
+    }
     {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);
+        mutation.Remove(other);
+        mutation.Remove(third);
     }
     static_cast<void>(HostImportFor(context, address, bytes));
+    static_cast<void>(HostImportFor(context, otherAddress, bytes));
+    static_cast<void>(HostImportFor(context, thirdAddress, thirdBytes));
+    const auto disjointProbe = +[](const void*, std::uint64_t, std::uint64_t) { return false; };
+    const auto ringSet = HostImportSetGeneration();
+    for (int change = 0; change < 4097; ++change) NoteImportChangeForTests(0x1000, 0x2000, false);
+    Require(ImportChangesOverlap(ringSet, true, 0, false, disjointProbe, nullptr) == ImportChangeOverlap::Unknown, "a dropped import-set change newer than the proof still reported the changes disjoint");
+    const auto ringRetired = RetiredImportSerial();
+    for (int change = 0; change < 4097; ++change) NoteImportChangeForTests(0x3000, 0x4000, true);
+    Require(ImportChangesOverlap(HostImportSetGeneration(), false, ringRetired, true, disjointProbe, nullptr) == ImportChangeOverlap::Unknown, "a dropped import retirement newer than the proof still reported the changes disjoint");
+    Require(ImportChangesOverlap(HostImportSetGeneration(), true, RetiredImportSerial(), true, disjointProbe, nullptr) == ImportChangeOverlap::Disjoint, "fresh import change stamps reported an overlap");
     recorder.Sync();
+    recorder.FlushDeferredReleases();
     return true;
 }
 

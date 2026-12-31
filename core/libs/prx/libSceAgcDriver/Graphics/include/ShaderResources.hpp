@@ -1027,6 +1027,8 @@ private:
     template<typename Visit>
     void visitKeySpans(Visit&& visit) const;
     void recordFlushRanges();
+    bool overlapsImportChange(std::uint64_t begin, std::uint64_t end) const;
+    static bool ImportOverlapProbe(const void* context, std::uint64_t begin, std::uint64_t end);
     bool stalePlanesRead();
     bool imagesRemapped(std::uint64_t generation);
     std::string rangeOwner(std::uint64_t address, std::uint64_t bytes) const;
