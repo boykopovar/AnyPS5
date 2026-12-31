@@ -161,10 +161,15 @@ void PollSleep() {
 }
 
 bool OwnStoreRejects(std::span<const std::uint32_t> packet, std::uint64_t awaited, std::size_t bytes, std::uint32_t queue) {
-    const auto own = Graphics::Recorder::UnlandedOwnLabel(awaited, bytes, queue);
-    if (own.mask == 0) return false;
-    const std::uint64_t memory = Pm4::LoadLabel(awaited, bytes);
-    return !Pm4::WaitComparesValue(packet, (memory & ~own.mask) | own.value);
+    auto own = Graphics::Recorder::UnlandedOwnLabel(awaited, bytes, queue);
+    auto& [low, high] = own.sinceCovered;
+    if (own.mask == 0 && low.empty() && high.empty()) return false;
+    const std::uint64_t memory = (Pm4::LoadLabel(awaited, bytes) & ~own.mask) | own.value;
+    if (low.empty()) low.push_back(static_cast<std::uint32_t>(memory));
+    if (high.empty()) high.push_back(static_cast<std::uint32_t>(memory >> 32u));
+    return std::ranges::none_of(high, [&](std::uint64_t upper) {
+        return std::ranges::any_of(low, [&](std::uint64_t lower) { return Pm4::WaitComparesValue(packet, upper << 32u | lower); });
+    });
 }
 
 int Driver::waitTimeoutMs() {
