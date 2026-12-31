@@ -3594,6 +3594,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         add_test(NAME guest_raise_in_host_code COMMAND guest_raise_in_host_code_tests)
         set_tests_properties(guest_raise_in_host_code PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        add_test_executable(guest_raise_in_host_stub_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseInHostStub.cpp)
+        target_include_directories(guest_raise_in_host_stub_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_raise_in_host_stub_tests PRIVATE libkernel libkernel_sys libc)
+        configure_windows_unwind(guest_raise_in_host_stub_tests)
+        add_test(NAME guest_raise_in_host_stub COMMAND guest_raise_in_host_stub_tests)
+        set_tests_properties(guest_raise_in_host_stub PROPERTIES TIMEOUT 60 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         add_test_executable(guest_raise_leaves_host_code_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseLeavesHostCode.cpp)
         target_include_directories(guest_raise_leaves_host_code_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_raise_leaves_host_code_tests PRIVATE libkernel libc)

@@ -3520,6 +3520,25 @@ void storeRunTests(const Device& device, Recorder& recorder) {
     Require(recorder.Recording(), "a store did not open a batch");
     Require(recorder.HasQueuedStores() == perBatch, "per-batch runs do not queue (or inline runs do)");
     Require(recorder.QueuedStoreOverlaps(address, 8) == perBatch && recorder.QueuedStoreOverlaps(address + 16, 4) == perBatch && !recorder.QueuedStoreOverlaps(address + 8, 8), "queued store ranges are wrong");
+    auto indirect = context;
+    indirect.recorder = &recorder;
+    const auto pendingWhileLocked = [&](std::size_t word) {
+        const bool held = GpuMutex().HeldByThisThread();
+        if (!held) GpuMutex().lock();
+        auto pending = std::async(std::launch::async, [&] { return IndirectRecordsPending(indirect, std::array{std::pair<std::uint64_t, std::uint64_t>{address + word * 4, address + word * 4 + 4}}); });
+        const bool answered = pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        GpuMutex().unlock();
+        const bool found = pending.get();
+        if (held) GpuMutex().lock();
+        return std::pair{found, answered};
+    };
+    Require(pendingWhileLocked(1024) == std::pair{false, true}, "indirect arguments no GPU work writes were checked under the GPU mutex");
+    if (perBatch) Require(pendingWhileLocked(4) == std::pair{true, false}, "indirect arguments a queued store writes were read before the store");
+    std::vector<std::shared_ptr<ShaderResources>> writers;
+    AddCopiedWriter(writers, nullptr);
+    Require(pendingWhileLocked(1024) == std::pair{false, false}, "indirect arguments were checked without the GPU mutex while a copied writer was listed");
+    DropCopiedWriter(writers, nullptr);
+    Require(writers.empty() && pendingWhileLocked(1024) == std::pair{false, true}, "a dropped copied writer still counts");
     const auto before = Recorder::StoreCounts();
     // A reader or writer of untouched bytes forces nothing; one over a queued store records the run.
     recorder.FlushStoresOverlapping(address + 8, 8);
@@ -17661,6 +17680,16 @@ void writeDuringPublish(std::uint64_t begin, std::uint64_t end) {
     AgcDriver::GuestMemory::CollectWritesUncached(begin, bytes);
 }
 
+const Context* publishCheckContext = nullptr;
+std::future<bool> publishCheck;
+bool publishCheckAnswered = false;
+
+void checkIndirectDuringPublish(std::uint64_t begin, std::uint64_t) {
+    SetPublishSelectedHook(nullptr);
+    publishCheck = std::async(std::launch::async, [begin] { return IndirectRecordsPending(*publishCheckContext, std::array{std::pair<std::uint64_t, std::uint64_t>{begin, begin + 4}}); });
+    publishCheckAnswered = publishCheck.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+}
+
 void idleWriteBackRaceTests(const Device& device, Recorder& recorder) {
     Require(AgcDriver::GuestMemory::WriteWatched(), "(v) kept-unit settle tests require host write watching");
     const auto& base = device.GetContext();
@@ -17748,10 +17777,11 @@ void idleWriteBackRaceTests(const Device& device, Recorder& recorder) {
         }
         Require(direct || HostImportFor(context, address, surfaceBytes) == nullptr, "(v) watched memory was imported although host imports are off for it");
         std::string failures;
-        for (const char* scenario : {"idle", "publish:idle", "publish:idle-race"}) {
+        for (const char* scenario : {"idle", "publish:idle", "publish:idle-race", "publish:indirect"}) {
             const bool publish = std::strncmp(scenario, "publish:", 8) == 0;
             const bool race = std::strcmp(scenario, "publish:idle-race") == 0;
-            if (race && !direct) continue;
+            const bool indirect = std::strcmp(scenario, "publish:indirect") == 0;
+            if ((race || indirect) && !direct) continue;
             std::memset(memory, 0x11, surfaceBytes);
             AgcDriver::GuestMemory::CollectWritesUncached(address, surfaceBytes);
             auto image = StorageTexture::Create(context, detiler, resource, 0);
@@ -17764,6 +17794,32 @@ void idleWriteBackRaceTests(const Device& device, Recorder& recorder) {
                 context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
                 image->MarkDirty();
+            }
+            if (indirect) {
+                StorageTexture::FlushPending(address, surfaceBytes, nullptr, "storage refresh", PublishScope::None);
+                recorder.Submit();
+                device.WaitQueue();
+                recorder.Sync();
+                Require(AnyShadowedOverlaps(address, surfaceBytes) && !StorageTexture::AnyPendingOverlaps(std::array{std::pair<std::uint64_t, std::uint64_t>{address, address + surfaceBytes}}), "(v) " + what + " " + scenario + ": the results are not held by unit shadows alone");
+                auto indirectContext = context;
+                indirectContext.recorder = &recorder;
+                publishCheckContext = &indirectContext;
+                const bool held = GpuMutex().HeldByThisThread();
+                if (!held) GpuMutex().lock();
+                SetPublishSelectedHook(checkIndirectDuringPublish);
+                const auto published = PublishShadow(address, surfaceBytes, PublishScope::Whole, PublishReason::Address);
+                SetPublishSelectedHook(nullptr);
+                GpuMutex().unlock();
+                const bool checked = publishCheck.valid();
+                const bool pending = checked && publishCheck.get();
+                if (held) GpuMutex().lock();
+                Require(published != 0 && checked, "(v) " + what + " " + scenario + ": the publish selected no unit");
+                Require(!publishCheckAnswered && pending, "(v) " + what + " " + scenario + ": indirect arguments a publish in progress writes were taken as settled");
+                recorder.Submit();
+                device.WaitQueue();
+                recorder.Sync();
+                std::cout << "(v) " << what << " " << scenario << ": ok\n";
+                continue;
             }
             std::memset(memory, 0x3c, 19 * unitBytes);
             if (publish) {

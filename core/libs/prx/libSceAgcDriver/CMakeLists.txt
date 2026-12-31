@@ -46,6 +46,7 @@ function(ensure_agc_glslang)
     set(ENABLE_GLSLANG_BINARIES ON)
     set(ENABLE_SPIRV ON)
     set(ENABLE_SPVREMAPPER OFF)
+    set(ENABLE_HLSL OFF)
     set(ENABLE_OPT OFF)
 
     add_subdirectory(
@@ -1423,6 +1424,20 @@ target_include_directories(agc_compute_pipeline_replay PRIVATE
 target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
+
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+target_include_directories(agc_pipeline_warm PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_warm PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_warm)
+if(WIN32)
+    target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
 
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
     tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)

@@ -56,6 +56,8 @@ struct BindlessPrepared {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<void> state;
+    std::uint32_t failedAllocations = 0;
+    std::uint64_t retryFrame = 0;
 };
 
 struct BindlessResolution {
