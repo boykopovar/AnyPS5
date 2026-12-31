@@ -1,8 +1,10 @@
 #include "Optimization/GotoPhiRefiner.hpp"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -20,6 +22,7 @@ constexpr std::size_t MaxRefinementDepth = 64;
 constexpr std::size_t MaxRefinementRounds = 32;
 constexpr std::uint32_t None = static_cast<std::uint32_t>(-1);
 constexpr std::uint32_t DenseIdLimit = 8192u;
+constexpr std::uint32_t MaxAdjustments = 4u;
 
 struct Fact {
     const IrValue* condition = nullptr;
@@ -234,12 +237,14 @@ private:
     std::uint32_t RestrictDescriptorPhis() {
         std::uint32_t replaced = 0;
         for (std::size_t position = 0; position < m_nodes.size(); ++position) {
-            for (IrValue* inst : m_nodes[position].block->Instructions()) {
-                if (inst->HasImmediate() || !DescriptorHandle(*inst)) continue;
+            std::vector<IrValue*> handles;
+            std::ranges::copy_if(m_nodes[position].block->Instructions(), std::back_inserter(handles), [](const IrValue* inst) { return !inst->HasImmediate() && DescriptorHandle(*inst); });
+            for (IrValue* inst : handles) {
                 for (std::size_t operand = 0; operand < inst->ArgumentCount(); ++operand) {
                     if (inst->Argument(operand) == nullptr) continue;
                     IrValue* value = inst->Argument(operand)->Resolve();
-                    if (IrValue* restricted = value->HasImmediate() ? nullptr : Restricted(*value, static_cast<std::uint32_t>(position))) {
+                    const bool adjustable = inst->Opcode() == IrOpcode::GetSamplerResource && operand == 3u;
+                    if (IrValue* restricted = RestrictedWord(*value, *inst, static_cast<std::uint32_t>(position), adjustable ? MaxAdjustments : 0u)) {
                         inst->ReplaceArgument(operand, restricted);
                         ++replaced;
                     }
@@ -247,6 +252,24 @@ private:
             }
         }
         return replaced;
+    }
+
+    IrValue* RestrictedWord(IrValue& value, IrValue& handle, std::uint32_t use, std::uint32_t adjustments) {
+        if (value.HasImmediate()) return nullptr;
+        if (adjustments == 0u || value.Opcode() != IrOpcode::BitwiseOr32) return Restricted(value, use);
+        std::array<IrValue*, 2> operands{value.Argument(0)->Resolve(), value.Argument(1)->Resolve()};
+        bool changed = false;
+        for (IrValue*& operand : operands) {
+            if (IrValue* restricted = RestrictedWord(*operand, handle, use, adjustments - 1u)) {
+                operand = restricted;
+                changed = true;
+            }
+        }
+        if (!changed) return nullptr;
+        IrValue& word = m_program.CreateValue(IrOpcode::BitwiseOr32, IrType::U32);
+        for (IrValue* operand : operands) word.AddArgument(operand);
+        handle.Parent()->InsertInstructionBefore(&handle, &word);
+        return &word;
     }
 
     IrValue* Restricted(IrValue& value, std::uint32_t use) {

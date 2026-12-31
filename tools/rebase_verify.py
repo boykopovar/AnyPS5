@@ -20,18 +20,34 @@ def git(root, *arguments, raw=False):
     return result.stdout
 
 
+def repository_location(root):
+    original = Path(root)
+    current = Path.cwd()
+    for index, part in enumerate(original.parts):
+        if index == 0 and original.anchor:
+            current = Path(original.anchor)
+        elif part == "..":
+            current = current.resolve().parent
+        elif part not in ("", "."):
+            current = current / part
+            if not current.is_dir():
+                raise ValueError(f"{original}: repository directory does not exist")
+    return current.resolve()
+
+
 def default_onto(root, name=None):
     if name:
         return name
+    location = repository_location(root)
     for candidate in CANDIDATES:
-        found = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
+        found = subprocess.run(["git", "-C", str(location), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
                                capture_output=True, encoding="utf-8", errors="replace")
         if found.returncode == 0:
             return candidate
         if found.returncode != 1:
             detail = found.stderr.strip() or f"exit status {found.returncode}"
-            raise ValueError(f"{root}: Git could not resolve the base branch: {detail}")
-    raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
+            raise ValueError(f"{location}: Git could not resolve the base branch: {detail}")
+    raise ValueError(f"{location}: no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
 
 
 def people(root, base, tip):
@@ -542,9 +558,10 @@ def main(argv=None):
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     args = parser.parse_args(argv)
     try:
-        onto = default_onto(args.repo, args.onto)
+        repository = repository_location(args.repo)
+        onto = default_onto(repository, args.onto)
         old_base, count_old, count_new, problems = verify(
-            args.repo, args.old, args.new, onto, require_onto_ancestor=args.require_onto_ancestor
+            repository, args.old, args.new, onto, require_onto_ancestor=args.require_onto_ancestor
         )
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))

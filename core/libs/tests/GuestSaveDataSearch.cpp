@@ -167,6 +167,9 @@ static void OtherTitle() {
 static void SearchAndMount() {
     const std::array names{std::string(31, 'A'), std::string(31, 'B')};
     for (const auto& name : names) std::filesystem::create_directories(std::filesystem::path("_sd") / name);
+    const auto longer = std::filesystem::path("_sd") / (names[0] + "1");
+    std::filesystem::create_directories(longer);
+    std::ofstream(longer / "data") << "other save";
 
     alignas(SceSaveDataDirName) std::array<char, 80> buffer;
     buffer.fill('!');
@@ -179,7 +182,7 @@ static void SearchAndMount() {
     infos.fill(0x21);
     result.infos = reinterpret_cast<SaveDataSearchInfo*>(infos.data());
     Require(sceSaveDataDirNameSearch(&cond, &result) == 0, "search failed");
-    Require(result.hit_num == 2 && result.set_num == 2, "search must return both saves");
+    Require(result.hit_num == 2 && result.set_num == 2, "a name too long to mount must not displace a save or count as a hit");
     for (std::size_t i = 64; i < buffer.size(); ++i) {
         Require(buffer[i] == '!', "directory search overran two 32-byte guest records");
     }

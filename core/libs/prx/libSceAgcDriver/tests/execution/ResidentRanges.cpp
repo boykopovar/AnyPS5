@@ -287,8 +287,9 @@ int main(int argc, char** argv) {
         SetInputs(400);
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(Data), BlockBytes);
         counts = Build(400, "the build after the pages were forgotten");
-        check(counts.skipped == 0 && counts.promoted == 1 && counts.copied == 1, "the build after ForgetPages reported skipped " + std::to_string(counts.skipped) + ", promoted " + std::to_string(counts.promoted) + ", copied " + std::to_string(counts.copied) + ", expected 0 / 1 / 1");
-        std::puts("resident ranges: forgetting the range's pages dropped the resident copy");
+        const bool deferred = large && AgcDriver::Graphics::ResidentDeferEnabled();
+        check(counts.skipped == 0 && counts.promoted == (deferred ? 0u : 1u) && counts.copied == 1, "the build after ForgetPages reported skipped " + std::to_string(counts.skipped) + ", promoted " + std::to_string(counts.promoted) + ", copied " + std::to_string(counts.copied) + (deferred ? ", expected 0 / 0 / 1" : ", expected 0 / 1 / 1"));
+        std::puts(deferred ? "resident ranges: forgetting the range's pages copied it into its deferred buffer again" : "resident ranges: forgetting the range's pages dropped the resident copy");
 
         LibcRunShutdown_nid_postfix();
         counts = AgcDriver::Graphics::ResidentCounts();

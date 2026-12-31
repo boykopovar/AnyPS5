@@ -327,6 +327,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::RuntimeGraphicsFields
+            PipelineSpecialization::RuntimeGraphicsFieldsValue
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
@@ -389,6 +390,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::PipelineJournalName
             ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::ReadScope
+            ShaderDiskCache::ReleaseRead
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
             ShaderDiskCache::SwitchKey

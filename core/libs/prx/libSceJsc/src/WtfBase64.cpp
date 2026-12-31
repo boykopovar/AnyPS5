@@ -24,11 +24,14 @@
 
 #include "prx/libSceJsc/include/WtfBase64Exports.hpp"
 #include "prx/libSceJsc/src/WtfFastMalloc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <vector>
@@ -108,24 +111,84 @@ bool DecodeInternal(const T* data, unsigned length, std::vector<std::uint8_t>& o
     return true;
 }
 
-void StoreGuestVector(CharVector& vector, unsigned grownLength, const std::vector<std::uint8_t>& bytes) {
+void CopyGuestInOrFault(void* destination, const void* source, std::size_t size, const char* function) {
+    if (size == 0) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0 || size - 1 > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(function);
+    auto* target = static_cast<std::uint8_t*>(destination);
+    for (std::size_t offset = 0; offset < size;) {
+        const auto current = base + offset;
+        const std::size_t step = std::min(std::size_t{4096} - current % std::size_t{4096}, size - offset);
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(target + offset, reinterpret_cast<const void*>(current), step);
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+        offset += step;
+    }
+}
+
+template<typename T>
+void AppendGuestElements(std::vector<T>& destination, const T* source, std::size_t count, const char* function) {
+    if (count == 0) return;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) GuestFault_nid_no_patch(function);
+    const std::size_t totalBytes = count * sizeof(T);
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0 || totalBytes - 1 > std::numeric_limits<std::uintptr_t>::max() - base) GuestFault_nid_no_patch(function);
+    T chunk[4096 / sizeof(T)];
+    for (std::size_t elements = 0; elements < count;) {
+        const auto current = base + elements * sizeof(T);
+        const std::size_t pageRemaining = std::size_t{4096} - current % std::size_t{4096};
+        std::size_t step = pageRemaining / sizeof(T);
+        if (step == 0) step = 1;
+        step = std::min(step, std::min(std::size(chunk), count - elements));
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), step * sizeof(T));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(function);
+        destination.insert(destination.end(), chunk, chunk + step);
+        elements += step;
+    }
+}
+
+bool CopyGuestOutPreservingErrno(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return ok;
+}
+
+CharVector ReadWritableVector(CharVector* target, const char* function) {
+    CharVector existing{};
+    CopyGuestInOrFault(&existing, target, sizeof(existing), function);
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(target, sizeof(existing));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(function);
+    return existing;
+}
+
+void StoreGuestVector(CharVector* target, const CharVector& existing, unsigned grownLength, const std::vector<std::uint8_t>& bytes, const char* function) {
     const auto* allocator = Jsc::WtfAbi::RegisteredFastMalloc();
-    if ((vector.buffer || grownLength) && (!allocator || !allocator->allocate || !allocator->deallocate))
+    if ((existing.buffer || grownLength) && (!allocator || !allocator->allocate || !allocator->deallocate))
         throw std::runtime_error("WTF::base64URLDecode: Vector storage requires libSceNKWebKit fastMalloc");
 
-    if (vector.buffer) allocator->deallocate(vector.buffer);
-    vector.buffer = nullptr;
-    vector.capacity = 0;
-    vector.size = 0;
+    if (existing.buffer) allocator->deallocate(existing.buffer);
+    const CharVector empty{};
+    if (!CopyGuestOutPreservingErrno(target, &empty, sizeof(empty))) GuestFault_nid_no_patch(function);
     if (!grownLength) return;
 
     const unsigned capacity = std::max(grownLength, VectorMinCapacity);
     auto* buffer = static_cast<std::uint8_t*>(allocator->allocate(capacity));
     if (!buffer) throw std::bad_alloc();
-    if (!bytes.empty()) std::memcpy(buffer, bytes.data(), bytes.size());
-    vector.buffer = buffer;
-    vector.capacity = capacity;
-    vector.size = static_cast<unsigned>(bytes.size());
+    if (!bytes.empty() && !CopyGuestOutPreservingErrno(buffer, bytes.data(), bytes.size())) {
+        allocator->deallocate(buffer);
+        GuestFault_nid_no_patch(function);
+    }
+    const CharVector updated{buffer, capacity, static_cast<unsigned>(bytes.size())};
+    if (!CopyGuestOutPreservingErrno(target, &updated, sizeof(updated))) {
+        allocator->deallocate(buffer);
+        GuestFault_nid_no_patch(function);
+    }
 }
 
 }
@@ -136,20 +199,31 @@ bool APS5_VABI _ZN3WTF15base64URLDecodeERKNS_6StringENS_33SignedOrUnsignedCharVe
     if (!in) throw std::invalid_argument("WTF::base64URLDecode requires a string");
     if (!out.vector) throw std::invalid_argument("WTF::base64URLDecode requires a vector");
 
-    const auto* impl = in->impl;
-    const unsigned length = impl ? impl->length : 0;
-    if (length && !impl->data) throw std::invalid_argument("WTF::base64URLDecode: string has no characters");
+    Jsc::WtfAbi::StringHandle handle{};
+    CopyGuestInOrFault(&handle, in, sizeof(handle), __func__);
+
+    Jsc::WtfAbi::StringImpl impl{};
+    if (handle.impl) CopyGuestInOrFault(&impl, handle.impl, sizeof(impl), __func__);
+
+    const unsigned length = handle.impl ? impl.length : 0;
+    if (length && !impl.data) throw std::invalid_argument("WTF::base64URLDecode: string has no characters");
 
     std::vector<std::uint8_t> bytes;
     bool decoded = true;
     if (length) {
-        if (impl->hashAndFlags & StringImplFlag8Bit)
-            decoded = DecodeInternal(static_cast<const std::uint8_t*>(impl->data), length, bytes);
-        else
-            decoded = DecodeInternal(static_cast<const char16_t*>(impl->data), length, bytes);
+        if (impl.hashAndFlags & StringImplFlag8Bit) {
+            std::vector<std::uint8_t> source;
+            AppendGuestElements(source, static_cast<const std::uint8_t*>(impl.data), length, __func__);
+            decoded = DecodeInternal(source.data(), length, bytes);
+        } else {
+            std::vector<char16_t> source;
+            AppendGuestElements(source, static_cast<const char16_t*>(impl.data), length, __func__);
+            decoded = DecodeInternal(source.data(), length, bytes);
+        }
     }
 
-    StoreGuestVector(*out.vector, length, bytes);
+    const CharVector existing = ReadWritableVector(out.vector, __func__);
+    StoreGuestVector(out.vector, existing, length, bytes, __func__);
     return decoded;
 }
 
