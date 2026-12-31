@@ -209,7 +209,7 @@ void TestCookiesOfProgram() {
         Put(priv, hostname, cookie);
         Put(other, hostname, "other=1");
         RunUntilIdle();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        PreciseSleepUs(2000);
         RequireText(scene.CookiesFor("a.html"), sent);
         RequireText(scene.CookiesFor("deep/a.html"), sentDeep);
         Forget(priv.Get());
@@ -257,7 +257,7 @@ void TestMaximumAge() {
              Row{"Max-Age=9223372036854775808" + past, false}, Row{"Max-Age=-1x; Max-Age=", !IsOld()}}) {
         Put(priv, "http://127.0.0.1/", "a=1; " + attributes);
         RunUntilIdle();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        PreciseSleepUs(2000);
         RequireText(attributes + " " + scene.CookiesFor("a.html"), attributes + (isSent ? " a=1" : " -"));
         Forget(priv.Get());
     }
@@ -278,7 +278,7 @@ void TestCookiesWithoutName() {
              Row{{"a="}, "a=", "a="}, Row{{"x; Max-Age=-1"}, "-", "-"}, Row{{"x", "=y"}, "=y", "y"}, Row{{"x", "="}, "=", "x"}, Row{{"x", "=; Max-Age=-1"}, "-", "x"}, Row{{"x", "a=1"}, "=x; a=1", "x; a=1"}, Row{{"=__Secure-x"}, "=__Secure-x", "__Secure-x"}}) {
         for (const auto& cookie : cookies) Put(priv, "http://127.0.0.1/", cookie);
         RunUntilIdle();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        PreciseSleepUs(2000);
         RequireText(cookies.back() + " " + scene.CookiesFor("a.html"), cookies.back() + " " + (IsOld() ? sentBefore600 : sent));
         Forget(priv.Get());
     }
@@ -331,7 +331,6 @@ void TestProxy() {
         const char* ignoredHosts;
         bool isUsed;
     };
-    const auto wrong = UnusedAddress();
     for (const auto& [proxy, ignoredHosts, isUsed] : {Row{server->root, nullptr, true}, Row{server->root, "example.invalid", true}, Row{server->root, "example.invalid,127.0.0.1", false}, Row{server->root, "*", false}, Row{host, nullptr, true},
              Row{"http://name:word@" + host, nullptr, true}, Row{"ftp://" + host, nullptr, false}, Row{"file:///a", nullptr, false}, Row{"", nullptr, false}}) {
         SetProxy(priv, proxy.empty() ? nullptr : proxy.c_str(), ignoredHosts);
@@ -350,7 +349,7 @@ void TestProxy() {
         Require(scene.RequestsFor("a.html").front().starts_with("GET " + server->root));
     }
     Require(scene.RequestsFor("a.html").front().starts_with(Program() == ProgramSdk::Sdk800 ? "GET /" : "GET " + server->root));
-    SetProxy(priv, wrong.c_str(), nullptr);
+    SetProxy(priv, "http://127.0.0.1:0/", nullptr);
     RequirePart(scene.RunURL("a.html"), "\nfail CurlErrorDomain 7 ");
     WKWebsiteDataStoreEnableDefaultNetworkProxySettings(priv.Get());
     Require(scene.RequestsFor("a.html").front().starts_with("GET /a.html HTTP/1.1\r\n"));
@@ -513,14 +512,14 @@ void TestCallsOfAnotherThread() {
     Require(IsOld() ? now.empty() && then == "first second " : now == "second elsewhere " && then == "first ");
 }
 
-void AnswerFirstRequest(bool turns) {
+void AnswerFirstRequest(bool turns, std::chrono::milliseconds arrival) {
     const auto end = std::chrono::steady_clock::now() + kLongestWait;
     while (server->TakeRequests().empty()) {
         Require(std::chrono::steady_clock::now() < end);
         if (turns) TurnOnce();
-        std::this_thread::sleep_for(1ms);
+        WaitShortly();
     }
-    server->SendRest();
+    server->SendRest(arrival);
 }
 
 void TestLateAnswers() {
@@ -531,7 +530,7 @@ void TestLateAnswers() {
         server->TakeRequests();
         inside.onStart = [&](Scene& scene) {
             TurnOnce();
-            AnswerFirstRequest(false);
+            AnswerFirstRequest(false, 50ms);
             static_cast<NetworkScene&>(scene).EndAndLoad("b.html");
             for (int turn = 0; turn < 10; ++turn) TurnOnce();
         };
@@ -540,7 +539,7 @@ void TestLateAnswers() {
         Require(TitleOf(inside) == "B");
         server->TakeRequests();
         outside.LoadURL("late");
-        AnswerFirstRequest(true);
+        AnswerFirstRequest(true, 50ms);
         OnAnotherThread([&] { outside.EndAndLoad("b.html"); });
         outside.RunUntil({"\nfinish"});
         Require(TitleOf(outside) == "B" && outside.events.find("\nfail") == std::string::npos);
@@ -555,14 +554,13 @@ void TestCookiesOfLateAnswers() {
         server->Serve("late", {{"", false, answer.text}});
         for (const End end : {End(&WKPageTerminate), End(&WKPageClose), End(&WKPageStopLoading), End(nullptr)}) {
             std::string cookies = "-";
-            for (auto wait = 1ms; cookies == "-" && wait < 10s; wait *= 4) {
+            for (auto wait = 10ms; cookies == "-" && wait < 10s; wait *= 4) {
                 const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
                 StoreScene next(context, priv.Get());
                 std::optional<StoreScene> ended(std::in_place, context, priv.Get());
                 server->TakeRequests();
                 ended->LoadURL("late");
-                AnswerFirstRequest(true);
-                std::this_thread::sleep_for(wait);
+                AnswerFirstRequest(true, wait);
                 if (end) end(ended->page);
                 if (isReleased) ended.reset();
                 cookies = next.CookiesFor("a.html");

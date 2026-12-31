@@ -14,6 +14,7 @@
 
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -45,6 +46,8 @@ inline void CloseSocket(Socket socket) { close(socket); }
 constexpr auto kNoSocket = static_cast<Socket>(-1);
 constexpr char kTlsHandshake = 0x16;
 constexpr auto kLongestWait = 120s;
+
+inline void WaitShortly() { PreciseSleepUs(1000); }
 
 struct Listener {
     Listener() {
@@ -100,9 +103,9 @@ public:
         replies[target] = std::move(list);
     }
 
-    void SendRest() {
+    void SendRest(std::chrono::milliseconds arrival = 200ms) {
         ++releases;
-        std::this_thread::sleep_for(200ms);
+        std::this_thread::sleep_for(arrival);
     }
 
     std::vector<std::string> TakeRequests() {
@@ -139,7 +142,7 @@ private:
 #endif
         if (!reply.text.empty()) send(client, reply.text.data(), static_cast<int>(reply.text.size()), flags);
         if (!reply.rest.empty()) {
-            while (releases == release && !isClosing) std::this_thread::sleep_for(1ms);
+            while (releases == release && !isClosing) WaitShortly();
             send(client, reply.rest.data(), static_cast<int>(reply.rest.size()), flags);
         }
         if (reply.staysOpen) {
@@ -209,7 +212,7 @@ struct NetworkScene : Scene {
         while (!isReached()) {
             if (std::chrono::steady_clock::now() > end) ExpectText(events, *parts.begin(), __LINE__);
             RunUntilIdle();
-            std::this_thread::sleep_for(1ms);
+            WaitShortly();
         }
         RunUntilIdle();
     }
@@ -229,7 +232,7 @@ struct NetworkScene : Scene {
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
         while (std::chrono::steady_clock::now() < end) {
             if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
-            std::this_thread::sleep_for(1ms);
+            WaitShortly();
         }
         return "no stop";
     }
