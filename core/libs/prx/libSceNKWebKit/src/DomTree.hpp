@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/src/DocumentAbi.hpp"
+#include "prx/libSceNKWebKit/src/HtmlElementAbi.hpp"
 #include "prx/libSceNKWebKit/src/MarkupNames.hpp"
 #include "prx/libSceNKWebKit/src/NodeAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
@@ -20,6 +21,7 @@ using Markup::ElementName;
 using Markup::Name;
 using Markup::Namespace;
 using Markup::NodeName;
+using WebCoreAbi::Attr;
 using WebCoreAbi::Attribute;
 using WebCoreAbi::CharacterData;
 using WebCoreAbi::CompatibilityMode;
@@ -39,6 +41,7 @@ using WtfAbi::StringImpl;
 enum class NodeType : std::uint16_t {
     Unknown = 0,
     Element = 1,
+    Attribute = 2,
     Text = 3,
     Comment = 8,
     Document = 9,
@@ -94,6 +97,8 @@ struct LoadedPage {
     String mimeType;
     String encoding;
     OriginSettings originSettings;
+    bool isHttpEquivEnabled{true};
+    std::vector<std::string> secureSchemes{};
 };
 
 struct ParserEnvironment {
@@ -101,14 +106,19 @@ struct ParserEnvironment {
     bool isScriptingEnabled{false};
     std::string caller;
     std::optional<LoadedPage> page{};
+    WebCoreAbi::Settings* settings{};
     std::function<void(const Document& document)> willRemoveBody{};
 };
+
+enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };
 
 struct UnsupportedState {
     bool hasContentSecurityPolicy{};
     bool isBaseUrlUnknown{};
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
+    bool hasUncertainFormAction{};
+    InsecureContent insecureContent{};
 };
 
 NodeType TypeOf(const Node& node);
@@ -174,6 +184,7 @@ struct NewAttribute {
 
 Ref<Document> CreateDocument(bool isHtmlDocument, const ParserEnvironment& environment, const WtfAbi::URL& url);
 Ref<Element> CreateElement(Document& document, const Name& name);
+Ref<Attr> CreateAttributeNode(Element& element, const Name& name);
 Ref<CharacterData> CreateTextNode(Document& document, const String& data);
 Ref<CharacterData> CreateComment(Document& document, const String& data);
 Ref<DocumentType> CreateDocumentType(Document& document, const String& name, const String& publicId, const String& systemId);
@@ -205,6 +216,7 @@ Element* ElementById(const TreeScope& scope, const StringImpl& id);
 Element* ElementByName(const TreeScope& scope, const StringImpl& name);
 
 String TextContent(const Node& node, bool convertBreaksToNewlines);
+String ChildTextContent(const ContainerNode& parent);
 std::u16string UnitsOf(const StringImpl* string);
 
 }

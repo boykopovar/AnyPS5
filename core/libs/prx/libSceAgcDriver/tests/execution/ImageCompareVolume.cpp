@@ -15,6 +15,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -267,12 +268,16 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
 }
 
 void RequireNoNativeComparison(std::span<const std::uint32_t> words, const std::string& name) {
-    constexpr std::uint32_t OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90;
+    constexpr std::uint32_t OpTypeImage = 25, OpTypeSampledImage = 27, OpSampledImage = 86, OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, Dim3D = 2;
+    std::set<std::uint32_t> volumes;
     for (std::size_t offset = 5; offset < words.size();) {
         const auto count = words[offset] >> 16u;
         const auto opcode = words[offset] & 0xffffu;
         Require(count != 0u && offset + count <= words.size(), name + ": the SPIR-V module is malformed");
-        Require(opcode != OpImageSampleDrefImplicitLod && opcode != OpImageSampleDrefExplicitLod, name + ": the module holds a native comparison of a 3D image, which Vulkan forbids (VUID-StandaloneSpirv-OpImage-04777)");
+        if (opcode == OpTypeImage && words[offset + 3u] == Dim3D) volumes.insert(words[offset + 1u]);
+        if (opcode == OpTypeSampledImage && volumes.contains(words[offset + 2u])) volumes.insert(words[offset + 1u]);
+        if (opcode == OpSampledImage && volumes.contains(words[offset + 1u])) volumes.insert(words[offset + 2u]);
+        Require((opcode != OpImageSampleDrefImplicitLod && opcode != OpImageSampleDrefExplicitLod) || !volumes.contains(words[offset + 3u]), name + ": the module holds a native comparison of a 3D image, which Vulkan forbids (VUID-StandaloneSpirv-OpImage-04777)");
         offset += count;
     }
 }

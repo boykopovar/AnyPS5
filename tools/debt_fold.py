@@ -44,6 +44,13 @@ class Operation:
     body: str
 
 
+class Line(str):
+    def __new__(cls, text, origin):
+        line = super().__new__(cls, text)
+        line.origin = origin
+        return line
+
+
 def _parse_file(path, name, exists):
     try:
         text = path.read_text(encoding="utf-8-sig")
@@ -275,7 +282,16 @@ def bytes_to_text(raw, name):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _fold_operations(operations, read):
+def _locate_added(lines, found, operation, first):
+    added = [(line, first + number - 1) for number, entry in units(operation.body).items() for line in [entry.partition("\n")[0]]]
+    for begin, _, _ in found:
+        if not isinstance(lines[begin], Line):
+            index = next(index for index, (line, _) in enumerate(added) if line == lines[begin])
+            line, number = added.pop(index)
+            lines[begin] = Line(line, (operation.fragment, number))
+
+
+def _fold_lines(operations, read, first_line=None):
     states, claimed, problems = {}, {}, []
     for operation in operations:
         if operation.library not in states:
@@ -286,6 +302,8 @@ def _fold_operations(operations, read):
                 states[operation.library] = None
                 continue
             found, lines = spans(text)
+            if first_line is not None:
+                lines = [Line(line, (debt_file(operation.library), number)) for number, line in enumerate(lines, 1)]
             states[operation.library] = [lines, found]
         if states[operation.library] is None:
             continue
@@ -305,8 +323,14 @@ def _fold_operations(operations, read):
         raise FoldError("\n".join(problems))
     for operation in operations:
         lines, found = states[operation.library]
-        states[operation.library] = list(_apply_state(lines, found, operation))
-    return {library: "\n".join(lines) for library, (lines, _) in states.items()}
+        states[operation.library] = lines, found = list(_apply_state(lines, found, operation))
+        if first_line is not None and operation.kind != "remove":
+            _locate_added(lines, found, operation, first_line(operation))
+    return {library: lines for library, (lines, _) in states.items()}
+
+
+def _fold_operations(operations, read):
+    return {library: "\n".join(lines) for library, lines in _fold_lines(operations, read).items()}
 
 
 def fold_blobs(blobs):
@@ -315,13 +339,17 @@ def fold_blobs(blobs):
     return _fold_operations(operations, lambda name: bytes_to_text(blobs[name], name))
 
 
-def fold(root, write):
+def _pending(root):
     @cache
     def exists(name):
         return os.path.isfile(os.path.join(root, name))
 
     fragments = sorted((root / DEBT_CHANGES).glob("*.md"))
-    operations = [operation for path in fragments for operation in _parse_file(path, f"{DEBT_CHANGES}{path.name}", exists)]
+    return fragments, [operation for path in fragments for operation in _parse_file(path, f"{DEBT_CHANGES}{path.name}", exists)]
+
+
+def fold(root, write):
+    fragments, operations = _pending(root)
     texts = _fold_operations(operations, lambda name: read_debt(root / name, name))
     if write:
         for library, text in texts.items():
@@ -330,6 +358,20 @@ def fold(root, write):
         for path in fragments:
             path.unlink()
     return texts, fragments
+
+
+def fold_origins(root):
+    fragments, operations = _pending(root)
+    sources = {f"{DEBT_CHANGES}{path.name}": path.read_text(encoding="utf-8-sig") for path in fragments}
+
+    def first_line(operation):
+        _, end = _operation_lines(sources[operation.fragment], operation)
+        return end - operation.body.count("\n")
+
+    folded = _fold_lines(operations, lambda name: read_debt(root / name, name), first_line)
+    texts = {library: "\n".join(lines) for library, lines in folded.items()}
+    origins = {library: {number: line.origin for number, line in enumerate(lines, 1) if isinstance(line, Line)} for library, lines in folded.items()}
+    return texts, origins
 
 
 def _git(root, *args, data=None):

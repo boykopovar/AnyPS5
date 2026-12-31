@@ -1241,6 +1241,18 @@ void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size
     return WindowsMappings::Get().MapAlias(address, bytes, boundsRefused);
 }
 
+bool GuestArenaAliasable_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().Aliasable(address, bytes);
+}
+
+void GuestArenaKeepTracking_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().KeepTracking(address, bytes);
+}
+
+bool GuestArenaMappedOnce_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().MappedOnce(address, bytes);
+}
+
 void GuestArenaUnmapAlias_nid_postfix(void* alias) {
     WindowsMappings::Get().UnmapAlias(alias);
 }
@@ -1278,6 +1290,10 @@ void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t by
 
 void GuestArenaTakeUnreportedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count) {
     WindowsMappings::Get().ComparedPages(address, bytes, pages, count, true);
+}
+
+void GuestArenaSetCollectEvidenceHook_nid_no_patch(CollectEvidenceHook hook) {
+    WindowsMappings::Get().SetCollectEvidenceHook(hook);
 }
 
 void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
@@ -1638,8 +1654,8 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 }
 
 #ifdef _WIN32
-bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
-    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes, bool fence) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes, fence);
 }
 
 void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
