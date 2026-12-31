@@ -178,32 +178,54 @@ struct PhysicalMemoryPool {
         return _releaseWaiters;
     }
 
-    void WakeReleaseClaims() {
-        std::lock_guard<std::mutex> lock(_mutex);
+    void _notifyClaimFinishedLocked() noexcept {
+#ifndef _WIN32
+        TimedWait::DeliveryDeferral deferral;
+#endif
         _claimFinished.NotifyAll();
+    }
+
+    void WakeReleaseClaims() {
+#ifndef _WIN32
+        struct DeliverAfterUnlock {
+            ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+        } deliverAfterUnlock;
+#endif
+        std::lock_guard<std::mutex> lock(_mutex);
+        _notifyClaimFinishedLocked();
     }
 
     void FinishRelease(uint64_t start, size_t len) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return;
+#ifndef _WIN32
+        struct DeliverAfterUnlock {
+            ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+        } deliverAfterUnlock;
+#endif
         std::lock_guard<std::mutex> lock(_mutex);
         try {
             (void)_releaseLocked(lo, hi, false);
         } catch (...) {
             DirectMemoryRemoveReleaseClaim(lo);
-            _claimFinished.NotifyAll();
+            _notifyClaimFinishedLocked();
             throw;
         }
         DirectMemoryRemoveReleaseClaim(lo);
-        _claimFinished.NotifyAll();
+        _notifyClaimFinishedLocked();
     }
 
     void AbandonRelease(uint64_t start, size_t len) noexcept {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return;
+#ifndef _WIN32
+        struct DeliverAfterUnlock {
+            ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+        } deliverAfterUnlock;
+#endif
         std::lock_guard<std::mutex> lock(_mutex);
         DirectMemoryRemoveReleaseClaim(lo);
-        _claimFinished.NotifyAll();
+        _notifyClaimFinishedLocked();
     }
 
     std::unique_lock<std::mutex> Lock() { return std::unique_lock<std::mutex>(_mutex); }
