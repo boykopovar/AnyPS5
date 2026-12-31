@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
@@ -163,6 +164,19 @@ void TestTitles() {
     Require(titles({"<title>T\xc3"}) == "'T' 'T\xef\xbf\xbd' ");
 }
 
+void TestInsecureContent() {
+    const DocumentSource source{{}, u"utf-8", ParseURL("https://a.test/").url, true, u"text/html"};
+    DocumentReader reader(source, {}, nullptr, "Document reader tests");
+    std::vector<std::uint8_t> bytes;
+    const auto read = [&](std::string_view text) {
+        bytes.insert(bytes.end(), text.begin(), text.end());
+        return reader.Read(bytes, false).insecureContent;
+    };
+    Require(read("<p>x") == Dom::InsecureContent::None);
+    Require(read("<form action=http://b.test/></form>") == Dom::InsecureContent::ShownBeforeTitle);
+    Require(read("<p>y") == Dom::InsecureContent::None);
+}
+
 void TestStops() {
     const auto stop = [](std::string_view text, std::string_view encoding = "utf-8") -> std::string {
         Page page(encoding);
@@ -190,6 +204,7 @@ int main() {
             TestPieces();
             TestTreeWhileReading();
             TestTitles();
+            TestInsecureContent();
             TestStops();
         }
         ProgramSdkVersion::Set(0);
