@@ -1406,7 +1406,13 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
         fan.userConfig[0x25b] = 0x4020;
         fan.userConfig[0x242] = 3;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
+        const auto lineStrip = AgcDriver::Graphics::DecodeState(fan);
+        Require(lineStrip.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP && lineStrip.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && lineStrip.stages.mesh, "a line-strip input did not decode as geometry");
+        const auto& lineStripMesh = *lineStrip.stages.mesh;
+        Require(lineStripMesh.inputPrimitive == 3 && lineStripMesh.primitivesPerGroup == 31 && lineStripMesh.verticesPerGroup == 32 && lineStripMesh.maxVertices == 256 && lineStripMesh.maxPrimitives == 192 && lineStripMesh.threadsPerGroup == 256 && lineStripMesh.esgsItemSize == 4, "line-strip subgroup assembly changed");
+        fan.userConfig[0x25b] = (1u << 9u) | 3u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "invalid geometry subgroup");
+        fan.userConfig[0x25b] = 0x4020;
     }
     {
         auto rect = makeState();
@@ -1787,6 +1793,8 @@ void NggVertexWorkgroupTests() {
     queue.userConfig[0x242] = 17;
     expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly");
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "unsupported geometry input or output assembly");
+    queue.userConfig[0x242] = 3;
+    expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly (VGT_PRIMITIVE_TYPE=3 ");
 }
 
 constexpr std::array<std::uint8_t, 8> IdentityExports{0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
@@ -5949,11 +5957,49 @@ void multisampleTests() {
     queue.context[0x202] = 0x00cc0060;
     const auto decompressPass = DecodeColorMetadataPass(queue);
     Require(decompressPass.has_value() && decompressPass->mode == ColorMetadataPass::Mode::DccDecompress && decompressPass->targets.size() == 1 && decompressPass->targets[0].samples == 4 && decompressPass->targets[0].dccAddress != 0, "a DCC decompress of a 4x multisampled target did not decode");
+    queue.context[0x2f8] = 0x00208002u;
+    for (const auto [control, mode] : {std::pair{0x00cc0020u, ColorMetadataPass::Mode::EliminateFastClear}, std::pair{0x00cc0050u, ColorMetadataPass::Mode::FmaskDecompress}, std::pair{0x00cc0060u, ColorMetadataPass::Mode::DccDecompress}}) {
+        const auto name = "the CB_COLOR_CONTROL 0x" + std::to_string(control >> 4u & 7u) + "0 pass over a 4x target ";
+        queue.context[0x202] = control;
+        for (const auto config : {0x00208002u, 0x20208002u}) {
+            auto rasterized = queue;
+            rasterized.context[0x2f8] = config;
+            const auto multisampledPass = DecodeColorMetadataPass(rasterized);
+            Require(multisampledPass.has_value() && multisampledPass->mode == mode && multisampledPass->targets.size() == 1 && multisampledPass->targets[0].samples == 4, name + "did not decode with a 4x rasterizer");
+        }
+        auto masked = queue;
+        masked.context.erase(0x30e);
+        masked.context.erase(0x30f);
+        Require(DecodeColorMetadataPass(masked).has_value(), name + "did not decode with a 4x rasterizer and unwritten sample masks");
+        for (const auto offset : {0x30eu, 0x30fu}) {
+            masked = queue;
+            masked.context[offset] = 0xfffffffeu;
+            expectFailure([&] { DecodeColorMetadataPass(masked); }, "CB metadata pass with a sample mask");
+        }
+        for (const auto config : {0x00100001u, 0x00300003u}) {
+            auto differing = queue;
+            differing.context[0x2f8] = config;
+            expectFailure([&] { DecodeColorMetadataPass(differing); }, "CB metadata pass over a target whose sample count differs from the rasterizer's");
+        }
+        auto converted = queue;
+        converted.context[0x2f8] |= 0x10u;
+        expectFailure([&] { DecodeColorMetadataPass(converted); }, "coverage conversion or nonstandard multisampling");
+        converted.context[0x2f8] = 0x00108002u;
+        expectFailure([&] { DecodeColorMetadataPass(converted); }, "exposing fewer samples than are rasterized");
+        converted.context[0x2f8] = 0x00200000u;
+        expectFailure([&] { DecodeColorMetadataPass(converted); }, "multisampling or coverage conversion");
+    }
     queue = multisampled();
     queue.context[0x2f8] = 0;
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0060;
     expectFailure([&] { DecodeColorMetadataPass(queue); }, "DCC decompress of a multisampled target without a DCC address");
+    queue = makeState();
+    queue.context[0x0] = 0;
+    queue.context[0x202] = 0x00cc0020;
+    Require(DecodeColorMetadataPass(queue).has_value(), "a fast-clear eliminate of a single-sample target did not decode");
+    queue.context[0x2f8] = 0x00208002u;
+    expectFailure([&] { DecodeColorMetadataPass(queue); }, "CB metadata pass over a target whose sample count differs from the rasterizer's");
     queue = makeState();
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0050;
@@ -17465,6 +17511,8 @@ void meshIndexBufferTests() {
     const AgcDriver::Pm4::DrawParameters indexed{0x123456789a00ull, 5, 2, 1, 0, true};
     const auto words = AgcDriver::Graphics::MeshIndexBufferDescriptor(indexed);
     Require(words[0] == 0x56789a00u && words[1] == 0x1234u && words[2] == 12u && words[3] == 0x31016facu, "an indexed mesh draw's index buffer V# changed");
+    const auto shifted = AgcDriver::Graphics::MeshIndexBufferDescriptor(AgcDriver::Pm4::DrawParameters{0x123456789a02ull, 6, 2, 1, 0, true});
+    Require(shifted[0] == 0x56789a00u && shifted[1] == 0x1234u && shifted[2] == 16u, "a mesh draw's index buffer V# from an odd 16-bit index does not start at the word that holds it");
     expectFailure([] { static_cast<void>(AgcDriver::Graphics::MeshIndexBufferDescriptor(AgcDriver::Pm4::DrawParameters{0, 3, 2, 1, 0, true})); }, "invalid mesh index buffer range");
 }
 
@@ -17837,6 +17885,14 @@ void compactListRestartTests() {
     Require(CompactListRestart(std::as_writable_bytes(std::span(tail)), 2, 3) == 3, "the incomplete last triangle was kept");
     std::array<std::uint16_t, 2> restartOnly{0xffff, 0xffff};
     Require(CompactListRestart(std::as_writable_bytes(std::span(restartOnly)), 2, 3) == 0, "a draw of only restart indices kept an index");
+}
+
+void meshStripRestartTableTests() {
+    using AgcDriver::Graphics::MeshStripRestartTable;
+    const std::array<std::uint16_t, 6> lines{0, 1, 2, 0xffff, 3, 4};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(lines)), 2, 2) == std::vector<std::uint32_t>{6, 0, 0, 0, 4, 4, 4, 0, 1, 2, 2, 2, 3}, "the lines after a restart in a line strip are numbered wrong");
+    const std::array<std::uint32_t, 8> triangles{0, 1, 2, 3, 0xffffffffu, 4, 5, 6};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(triangles)), 4, 3) == std::vector<std::uint32_t>{8, 0, 0, 0, 0, 5, 5, 5, 5, 0, 1, 2, 2, 2, 2, 3, 3}, "the triangles after a restart in a triangle strip are numbered wrong");
 }
 
 void storeAtFlipTests() {
@@ -20428,6 +20484,25 @@ void pipelineJournalTests(bool longPath = false, bool extended = false, bool pri
                 const auto discarded = PipelineJournalTotals();
                 Require(discarded.loadedRecipes == 0 && discarded.loadedModules == 0, "a journal in previous format " + std::to_string(previousFormat) + " was loaded");
             }
+            {
+                std::ofstream file(journalFile, std::ios::binary | std::ios::trunc);
+                file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
+                const std::array<char, 8> tornTail{};
+                file.write(tornTail.data(), tornTail.size());
+                file.close();
+                Require(file.good(), "cannot write the journal of another process with a torn tail");
+            }
+            auto shared = module(6);
+            shared.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
+            const auto beforeShared = PipelineJournalTotals();
+            RecordComputePipeline(shared, false);
+            FlushPipelineJournal();
+            const auto afterShared = PipelineJournalTotals();
+            std::vector<std::byte> sharedJournal;
+            Require(ShaderRecompiler::ReadWholeFile(journalFile, sharedJournal), "cannot read the shared journal");
+            Require(afterShared.writeFailures == beforeShared.writeFailures && afterShared.recordedCompute == beforeShared.recordedCompute + 1, "the pipeline was not recorded into the journal another process started");
+            Require(sharedJournal.size() == currentJournal.size() + afterShared.writtenBytes - beforeShared.writtenBytes && std::ranges::equal(std::span(sharedJournal).first(currentJournal.size()), currentJournal),
+                    "the append replaced the journal another process started or kept its torn tail");
         }
         ClearCachedPipelines(context.device);
     }
@@ -21798,6 +21873,81 @@ void deferredRelinkAfterClearTests() {
     Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
 }
 
+void setJournalEnvironment(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", directory.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", directory.string().c_str(), 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+#endif
+}
+
+void startAbsentJournal() {
+    std::filesystem::create_directories(AgcDriver::Graphics::PipelineJournalPath().parent_path());
+    const auto replay = AgcDriver::Graphics::StartPipelineJournalReplay({}, 0x5eed'0000'0000'0003ull, {});
+    Require(replay != nullptr, "the replay of the absent journal did not start");
+    replay->Wait();
+    Require(!std::filesystem::exists(AgcDriver::Graphics::PipelineJournalPath()), "the journal exists before a process recorded a pipeline");
+}
+
+ShaderRecompiler::PipelineIdentity recordJournalModule(std::uint32_t salt) {
+    using namespace AgcDriver::Graphics;
+    ShaderRecompiler::RecompileResult result{};
+    result.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    result.spirv = {0x07230203u, 0x00010300u, salt, 1u, 0u};
+    const auto before = PipelineJournalTotals();
+    RecordComputePipeline(result, false);
+    FlushPipelineJournal();
+    const auto after = PipelineJournalTotals();
+    Require(after.recordedCompute == before.recordedCompute + 1 && after.writeFailures == before.writeFailures, "the compute pipeline was not recorded");
+    return DescribedPipelineIdentity(result);
+}
+
+void pipelineJournalSharedStartPeer() {
+    startAbsentJournal();
+    static_cast<void>(recordJournalModule(1u));
+}
+
+void pipelineJournalSharedStartTests(const std::string& program) {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-shared-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+    setJournalEnvironment(root);
+    startAbsentJournal();
+    const auto path = PipelineJournalPath();
+    Require(std::system(("\"" + program + "\" --pipeline-journal-shared-start-peer").c_str()) == 0, "the other process did not record its pipeline");
+    std::vector<std::byte> started;
+    Require(ShaderRecompiler::ReadWholeFile(path, started) && !started.empty(), "cannot read the journal the other process started");
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::app);
+        const std::array<char, 8> tornTail{};
+        file.write(tornTail.data(), tornTail.size());
+        file.close();
+        Require(file.good(), "cannot append a torn tail to the journal of the other process");
+    }
+    const auto before = PipelineJournalTotals();
+    const auto identity = recordJournalModule(2u);
+    const auto written = PipelineJournalTotals().writtenBytes - before.writtenBytes;
+    std::vector<std::byte> shared;
+    Require(ShaderRecompiler::ReadWholeFile(path, shared) && shared.size() >= started.size() && std::ranges::equal(std::span(shared).first(started.size()), started),
+            "the append replaced the journal the other process started");
+    Require(shared.size() == started.size() + written, "the append kept the torn tail of the other process");
+    const auto recipes = ReadJournalPipelineRecipes(path);
+    Require(recipes && recipes->keys.size() == 2 && std::ranges::any_of(recipes->keys, [&](const auto& key) { return key.first == identity; }), "the shared journal does not hold the pipelines of both processes");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -21971,6 +22121,15 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--command-batch-fence-failure") {
             commandBatchFenceFailureTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-shared-start-peer") {
+            pipelineJournalSharedStartPeer();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-shared-start") {
+            pipelineJournalSharedStartTests(argv[0]);
+            std::puts("pipeline journal shared start tests passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-private-graphics") {
@@ -22628,6 +22787,7 @@ int main(int argc, char** argv) {
         highestDrawIndexTests();
         drawIndexRangeTests();
         compactListRestartTests();
+        meshStripRestartTableTests();
         storeAtFlipTests();
         storeAtLabelTests();
         nullVertexDescriptorTests();
