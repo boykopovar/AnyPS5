@@ -123,6 +123,40 @@ void run() {
     auto untouchedRva = endRva;
     WindowsTrampolineBuilder().Build({}, image, untouched, untouchedRva);
     require(untouched.size() == fresh.size() && untouchedRva == endRva, "Empty site list changed the image");
+
+    auto joinMain = site(0x1002);
+    joinMain.Body = {0x90, 0x90, 0x90, 0xE9, 0x00, 0x00, 0x00, 0x00};
+    joinMain.ReturnBranchOffset = 3;
+    auto joinPad = site(0x1010);
+    joinPad.Body.clear();
+    joinPad.ReturnBranchOffset = 0;
+    joinPad.JoinBack = 1;
+    joinPad.JoinOffset = 2;
+    auto joinSections = image.BuildSections();
+    auto joinRva = endRva;
+    WindowsTrampolineBuilder().Build({joinMain, joinPad}, image, joinSections, joinRva);
+    require(joinSections.size() == 3 && joinSections.back().Data.size() == joinMain.Body.size(), "Join site allocated an extra stub body");
+    require(joinSections[0].Data[0x10] == 0xE9 && joinSections[0].Data[0x15] == 0x90, "Join site was not patched with a jump");
+    std::int32_t joinDisp = 0;
+    std::memcpy(&joinDisp, joinSections[0].Data.data() + 0x11, sizeof(joinDisp));
+    const auto padRva = image.GetRva(0x1010, joinPad.Length);
+    require(static_cast<std::int64_t>(padRva) + 5 + joinDisp == static_cast<std::int64_t>(endRva) + 2, "Join site does not jump to the sibling stub offset");
+
+    auto badBack = joinPad;
+    badBack.JoinBack = 2;
+    requireRejected(image, {joinMain, badBack}, fresh, endRva, "Invalid AMD-only trampoline site");
+    auto badOffset = joinPad;
+    badOffset.JoinOffset = joinMain.ReturnBranchOffset;
+    requireRejected(image, {joinMain, badOffset}, fresh, endRva, "Invalid AMD-only trampoline site");
+    auto badBody = joinPad;
+    badBody.Body = StubBody;
+    requireRejected(image, {joinMain, badBody}, fresh, endRva, "Invalid AMD-only trampoline site");
+    auto chained = site(0x1002);
+    chained.Body.clear();
+    chained.ReturnBranchOffset = 0;
+    chained.JoinBack = 1;
+    chained.JoinOffset = 0;
+    requireRejected(image, {chained}, fresh, endRva, "Invalid AMD-only trampoline site");
 }
 
 }

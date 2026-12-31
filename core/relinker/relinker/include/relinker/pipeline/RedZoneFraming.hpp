@@ -20,7 +20,7 @@ struct RedZoneCoverage {
     bool Complete() const { return Unframed == 0 && ImagesWithoutBounds == 0; }
 };
 
-std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, bool required = false);
+std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, bool required = false, const std::vector<std::uint8_t>& relaData = {});
 
 std::vector<std::uint8_t> RedZoneCoverageRecord(const RedZoneCoverage& coverage);
 
