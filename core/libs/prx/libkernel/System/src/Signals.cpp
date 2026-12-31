@@ -174,8 +174,17 @@ bool SignalBlocked(ThreadSignals& self, int guest) {
     return BlockedByMask(self, guest) || HeldByHandler(self, guest);
 }
 bool SignalBlocked(int guest) { return currentSignals != nullptr && SignalBlocked(*currentSignals, guest); }
+#ifdef ANYPS5_RAISE_TESTING
+std::atomic<void (*)(RaiseStep)> raiseRace{nullptr};
+void RaiseRace(RaiseStep step) {
+    if (const auto hook = raiseRace.load()) hook(step);
+}
+#else
+void RaiseRace(RaiseStep) {}
+#endif
 void AddRaise(PthreadPrivate& thread, ThreadSignals* signals) {
     int raised = thread.raised.load();
+    RaiseRace(RaiseStep::Counting);
     const auto merges = [&] { return raised != 0 && (thread.suspended.load() || (signals != nullptr && BlockedByMask(*signals, RaisedSignal))); };
     while (!thread.raised.compare_exchange_weak(raised, merges() ? raised : raised + 1)) {}
 }
@@ -1268,6 +1277,12 @@ bool TakeUnblockedRaise() {
     return thread != nullptr && !SignalBlocked(RaisedSignal) && TakeRaise(*thread);
 }
 
+#ifdef ANYPS5_RAISE_TESTING
+extern "C" void RaiseRaceForTests_nid_no_patch(void (*hook)(RaiseStep step)) {
+    raiseRace.store(hook);
+}
+#endif
+
 bool RunRaiseHandler(void (*run)(void*), void* argument) {
     auto& self = CurrentSignals();
     std::uint32_t mask[4]{};
@@ -1276,6 +1291,7 @@ bool RunRaiseHandler(void (*run)(void*), void* argument) {
         run(argument);
         return 0;
     });
+    RaiseRace(RaiseStep::Released);
     return TakeUnblockedRaise();
 }
 

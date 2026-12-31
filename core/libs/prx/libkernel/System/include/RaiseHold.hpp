@@ -6,6 +6,7 @@
 struct PthreadPrivate;
 
 constexpr int RaisedSignal = 30;
+enum class RaiseStep { None, Counting, Released };
 
 bool HoldRaisedException(PthreadPrivate& thread);
 #ifdef _WIN32
@@ -19,5 +20,6 @@ bool RunRaiseHandler(Call&& call) {
     return RunRaiseHandler([](void* argument) { (*static_cast<Function*>(argument))(); }, &call);
 }
 void DeliverHeldException(int guest);
+extern "C" void RaiseRaceForTests_nid_no_patch(void (*hook)(RaiseStep step));
 
 #endif
