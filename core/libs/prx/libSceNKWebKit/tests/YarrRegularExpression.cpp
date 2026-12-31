@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,8 @@ using NKWebKit::WtfAbi::String;
 namespace {
 
 const auto Construct = &_ZN3JSC4Yarr17RegularExpressionC1ERKN3WTF6StringENS0_19TextCaseSensitivityENS0_13MultilineModeENS0_11UnicodeModeE;
+const auto Copy = &_ZN3JSC4Yarr17RegularExpressionC1ERKS1_;
+const auto CopyBase = &_ZN3JSC4Yarr17RegularExpressionC2ERKS1_;
 const auto Match = &_ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi;
 const auto Destroy = &_ZN3JSC4Yarr17RegularExpressionD1Ev;
 const auto DestroyBase = &_ZN3JSC4Yarr17RegularExpressionD2Ev;
@@ -292,6 +295,76 @@ void TestGuestPointers() {
     Require(live.empty());
 }
 
+void TestCopyConstruction() {
+    RegularExpression source = Make("a+");
+    RegularExpressionPrivate* const state = source.d;
+    Require(live.size() == 1 && state->refCount == 1);
+
+    RegularExpression firstCopy{reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10})};
+    Copy(&firstCopy, &source);
+    Require(firstCopy.d == state && source.d == state && state->refCount == 2);
+    Require(MatchIn(firstCopy, "xaa") == 1 && MatchedLength(&source) == 2);
+
+    RegularExpression secondCopy{};
+    CopyBase(&secondCopy, &firstCopy);
+    Require(secondCopy.d == state && state->refCount == 3);
+
+    RegularExpression empty{};
+    RegularExpression emptyCopy{reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10})};
+    Copy(&emptyCopy, &empty);
+    Require(emptyCopy.d == nullptr && state->refCount == 3);
+
+    Require(ThrowsInvalid([&] { Copy(nullptr, &source); }));
+    Require(ThrowsInvalid([&] { CopyBase(nullptr, &source); }));
+    Require(ThrowsInvalid([&] { Copy(&emptyCopy, nullptr); }));
+    Require(ThrowsInvalid([&] { CopyBase(&emptyCopy, nullptr); }));
+    Require(ThrowsInvalid([&] { Copy(reinterpret_cast<RegularExpression*>(std::uintptr_t{0x10}), &source); }));
+    Require(ThrowsInvalid([&] { Copy(&emptyCopy, reinterpret_cast<const RegularExpression*>(std::uintptr_t{0x10})); }));
+
+    RegularExpression broken{reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10})};
+    Require(ThrowsInvalid([&] { Copy(&emptyCopy, &broken); }));
+    RegularExpressionPrivate zeroState{};
+    RegularExpression zeroSource{&zeroState};
+    Require(ThrowsInvalid([&] { Copy(&emptyCopy, &zeroSource); }));
+    RegularExpressionPrivate unownedState{};
+    unownedState.refCount = 1;
+    RegularExpression unownedSource{&unownedState};
+    Require(ThrowsInvalid([&] { Copy(&emptyCopy, &unownedSource); }));
+    Require(unownedState.refCount == 1);
+
+    unsigned char* page = MapReadOnlyPage(empty);
+    auto* readOnly = reinterpret_cast<RegularExpression*>(page);
+    Require(ThrowsInvalid([&] { Copy(readOnly, &source); }));
+    Require(state->refCount == 3);
+    UnmapPage(page);
+
+    g_throwingWriteAddress = reinterpret_cast<std::uintptr_t>(&emptyCopy);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingWriteHook);
+    bool threw = false;
+    try {
+        Copy(&emptyCopy, &source);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    g_throwingWriteAddress = 0;
+    Require(threw);
+    Require(emptyCopy.d == nullptr && state->refCount == 3);
+
+    const std::uint32_t savedRefCount = state->refCount;
+    state->refCount = std::numeric_limits<std::uint32_t>::max();
+    Require(ThrowsInvalid([&] { Copy(&emptyCopy, &source); }));
+    Require(emptyCopy.d == nullptr && state->refCount == std::numeric_limits<std::uint32_t>::max());
+    state->refCount = savedRefCount;
+
+    Destroy(&secondCopy);
+    Require(state->refCount == 2 && live.size() == 1);
+    Destroy(&firstCopy);
+    Require(state->refCount == 1 && live.size() == 1);
+    Destroy(&source);
+    Require(live.empty());
+}
+
 }
 
 int main() {
@@ -303,6 +376,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     TestDestructors();
     TestAssignment();
+    TestCopyConstruction();
     TestGuestPointers();
     TestMatchedLength();
     TestReplaceReleasesTheOldString();

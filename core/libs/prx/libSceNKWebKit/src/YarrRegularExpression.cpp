@@ -89,6 +89,7 @@ bool CopyOutAtOffset(void* base, std::size_t offset, const void* source, std::si
 bool IncrementReference(RegularExpressionPrivate* state, std::uint32_t& previous) {
     if (!CopyInBytes(&previous, reinterpret_cast<const std::byte*>(state) + offsetof(RegularExpressionPrivate, refCount), sizeof(previous)))
         return false;
+    if (previous == std::numeric_limits<std::uint32_t>::max()) return false;
     const std::uint32_t next = previous + 1;
     return CopyOutAtOffset(state, offsetof(RegularExpressionPrivate, refCount), &next, sizeof(next));
 }
@@ -113,6 +114,28 @@ struct ReferenceGuard {
 }
 
 extern "C" {
+
+void APS5_VABI _ZN3JSC4Yarr17RegularExpressionC1ERKS1_(RegularExpression* self, const RegularExpression* other) {
+    if (!self) throw std::invalid_argument("JSC::Yarr::RegularExpression::RegularExpression: null this");
+    if (!other) throw std::invalid_argument("JSC::Yarr::RegularExpression::RegularExpression: null source");
+    RegularExpression source{};
+    if (!CopyIn(other, source))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::RegularExpression: unreadable source");
+    if (source.d && !JscRegularExpressionValidate_nid_no_patch(source.d))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::RegularExpression: invalid source state");
+    std::uint32_t previousRefCount = 0;
+    if (source.d && !IncrementReference(source.d, previousRefCount))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::RegularExpression: invalid source state");
+    const RegularExpression copied{source.d};
+    ReferenceGuard guard{source.d, previousRefCount};
+    if (!CopyOut(self, copied))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::RegularExpression: unwritable this");
+    guard.Disarm();
+}
+
+void APS5_VABI _ZN3JSC4Yarr17RegularExpressionC2ERKS1_(RegularExpression* self, const RegularExpression* other) {
+    _ZN3JSC4Yarr17RegularExpressionC1ERKS1_(self, other);
+}
 
 void APS5_VABI _ZN3JSC4Yarr17RegularExpressionD1Ev(RegularExpression* self) {
     if (!self) throw std::invalid_argument("JSC::Yarr::RegularExpression::~RegularExpression: null this");
