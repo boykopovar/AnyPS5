@@ -248,6 +248,67 @@ void TestStop() {
     Require(scene.events.find("\nparsed") == std::string::npos);
 }
 
+void TestLocalPageAfterAnOpenFile() {
+    const Folder folder;
+    folder.Write("next.html", "<title>Next</title>");
+    server->Serve("never.png", {Never()});
+    server->Serve("never.html", {PageOf("<title>Never</title><img src=never.png>")});
+    NetworkScene scene;
+    scene.LoadURL("never.html");
+    scene.RunUntil({"\nparsed"});
+    WaitUntil([] { return server->waitingAnswers == 1; }, __LINE__);
+    scene.Take();
+    scene.Load("file:///page/next.html");
+    scene.RunUntil({"\nfinish"});
+    RequirePart(scene.events, "\ncommit | file:///page/next.html - file:///page/next.html - 0.50");
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+}
+
+void TestMergedStyles() {
+    for (const std::string name : {"html", "body"}) {
+        const auto start = "<!doctype html><meta charset=utf-8><title>T</title><body><p>x" + std::string(2000, ' ');
+        const auto rest = "<" + name + " style='background: url(http://four.localhost/a.png)'>";
+        server->Serve("merged.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(start.size() + rest.size()) + "\r\n\r\n" + start, false, rest}});
+        NetworkScene scene;
+        scene.LoadURL("merged.html");
+        scene.RunUntil({"\ncommit"});
+        RequireText(DomainsOf(scene), "domains");
+        server->Release();
+        scene.RunUntil({"\nfinish"});
+        std::string text;
+        RequireText(Stopped([&] {
+            WKPageLoadedSubresourceDomains(scene.page, &TakeDomains, &text);
+            RunUntilIdle();
+        }), "WKPageLoadedSubresourceDomains: a sheet that names a file of another domain not implemented");
+    }
+}
+
+void TestUnknownMedia() {
+    NetworkScene scene;
+    server->Serve("media.html", {PageOf("<picture><source media='(min-width: 1px)' srcset=a.png><img src=b.png></picture>")});
+    RequireText(scene.StopReason("media.html"), "NKWebKit page load with a picture source for the media \"(min-width: 1px)\" not implemented");
+}
+
+void APS5_VABI CountData(const void* data, const void*, void* context) {
+    *static_cast<std::string*>(context) += "data " + std::to_string(WKDataGetSize(data)) + " ";
+}
+
+void TestDataOfFiles() {
+    ServeFiles();
+    server->Serve("data.html", {PageOf("<img src=a.png><link rel=stylesheet href=b.css><img src=missing.png>")});
+    NetworkScene scene;
+    RequirePart(scene.RunURL("data.html"), "\nfinish");
+    std::string sizes;
+    const auto ask = [&](const std::string& address) {
+        const Owned addressRef(WKURLCreateWithUTF8CString((server->root + address).c_str()));
+        WKFrameGetResourceData(WKPageGetMainFrame(scene.page), addressRef.Get(), &CountData, &sizes);
+        return Stopped(&RunUntilIdle);
+    };
+    RequireText(ask("other.png") + "|" + ask("data.html"), "no error|no error");
+    RequireText(sizes, "data 0 data 0 ");
+    for (const char* name : {"a.png", "a.png#x", "b.css"}) RequireText(ask(name), "WKFrameGetResourceData: the content of a style sheet or an image not implemented");
+}
+
 void TestLocalFiles() {
     const Folder folder;
     server->Serve("b.css", {SheetOf("")});
@@ -286,5 +347,5 @@ void TestImagesOff() {
 }  // namespace
 
 int main() {
-    RunFileTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalFiles, &TestImagesOff});
+    RunFileTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalPageAfterAnOpenFile, &TestMergedStyles, &TestUnknownMedia, &TestDataOfFiles, &TestLocalFiles, &TestImagesOff});
 }
