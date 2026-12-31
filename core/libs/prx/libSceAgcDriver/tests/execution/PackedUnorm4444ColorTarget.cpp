@@ -402,19 +402,20 @@ std::uint64_t UnormElement(const UnormTarget& target, std::array<float, 4> rgba,
     return element;
 }
 
-void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target) {
+void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target, bool truncatePacked = false) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, target.elementBytes);
     Block block(layout.Bytes());
     constexpr float belowOne = 0.999999940f;
-    const std::array<std::pair<std::uint32_t, std::array<float, 4>>, 5> cases{{
+    const std::array<std::pair<std::uint32_t, std::array<float, 4>>, 6> cases{{
         {Float32Export, {belowOne, belowOne, belowOne, belowOne}},
         {Float32Export, {belowOne, 0.71f, 0.91f, belowOne}},
         {Float32Export, {0.31f, belowOne, 2.0f, 0.62f}},
         {Float32Export, {1.0f, 0.0f, -1.0f, 1.0f}},
         {Float16Export, {0.9990234375f, 0.75f, 0.625f, 0.9990234375f}},
+        {Float32Export, {0.5f, 0.5f, 0.5f, 0.5f}},
     }};
     for (const bool truncate : {false, true}) {
-        if (truncate && target.packed) continue;
+        if (target.packed && truncate != truncatePacked) continue;
         const auto color = DecodeTargetInfo(block, LinearAttrib3, BlendClampBit | (target.format << 2u) | (target.swap << 11u) | (truncate ? RoundModeBit : 0u));
         for (const auto& [exportFormat, rgba] : std::span(cases).first(truncate || target.packed ? cases.size() : 1u)) {
             std::memset(block.data, 0x5a, block.bytes);
@@ -438,16 +439,27 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
         const auto opaque = AgcDriver::Graphics::ExportPackings(state)[0];
         state.blends[0].blendEnable = VK_TRUE;
         const auto blended = AgcDriver::Graphics::ExportPackings(state)[0];
-        Require(ShaderRecompiler::TruncatesUnorm(opaque) == truncate && blended == (target.packed ? ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 : ShaderRecompiler::ColorExportPacking::None), std::string("a ") + target.name + " unorm target truncates a draw it must round, or rounds one it must truncate");
+        if (target.packed) {
+            Require(opaque == color.packing && blended == color.packing, "the draw lost the packed target's export mode");
+        } else {
+            Require(ShaderRecompiler::TruncatesUnorm(opaque) == truncate && blended == ShaderRecompiler::ColorExportPacking::None, std::string("a ") + target.name + " unorm target did not select its rounding mode");
+        }
     }
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "round-mode-1010102") {
+            for (std::uint32_t swap = 0; swap < 4; ++swap) {
+                UnormTargetTests(*device, {"10_10_10_2", 8, 4, {2, 10, 10, 10}, swap, true}, true);
+            }
+            std::puts("10_10_10_2 UNORM ROUND_MODE full writes passed for all four component swaps");
+            return 0;
+        }
         Block linear(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
         TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, "linear", false);
         TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, "linear ROUND_MODE 1", true);

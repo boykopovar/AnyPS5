@@ -16038,7 +16038,11 @@ void unorm10_10_10_2TargetTests() {
     }
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets");
+    const auto truncated = AgcDriver::Graphics::DecodeState(changed);
+    Require(truncated.color.format == VK_FORMAT_R32_UINT && truncated.color.packing == ColorExportPacking::Unorm10_10_10_2Truncated && AgcDriver::Graphics::ExportPackings(truncated)[0] == truncated.color.packing, "ROUND_MODE changed the attachment type or lost the truncating packed export");
+    changed.context[0x8e] = 1u;
+    const auto merges = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(changed));
+    Require(merges.size() == 1u && merges[0].mask == 0x3u && merges[0].packing == truncated.color.packing, "a partial write lost the truncating packing or the two-bit field mask");
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;
     changed.context[0x325] = 0x1234;
@@ -16052,6 +16056,10 @@ void unorm10_10_10_2TargetTests() {
     const auto request = packedExportRequest(queue, state, code);
     const ShaderRecompiler::RequestSerializer serializer;
     Require(serializer.Deserialize(serializer.Serialize(request)).request.context.pixel->targetExportPacking == request.context.pixel->targetExportPacking, "the 10_10_10_2 unorm packing was lost in serialization");
+    changed = queue;
+    changed.context[0x31c] |= 0x40000u;
+    const auto truncatingRequest = packedExportRequest(changed, truncated, code);
+    Require(serializer.Deserialize(serializer.Serialize(truncatingRequest)).request.context.pixel->targetExportPacking[0] == ColorExportPacking::Unorm10_10_10_2Truncated, "the truncating 10_10_10_2 unorm packing was lost in serialization");
 }
 
 void unorm4_4_4_4TargetTests() {

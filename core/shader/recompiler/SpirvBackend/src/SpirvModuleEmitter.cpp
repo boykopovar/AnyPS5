@@ -597,10 +597,12 @@ std::uint32_t SelectExportPacking(SpirvEmitterState& state, std::uint32_t target
     const auto floating = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Float11_11_10));
     const auto rounded = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm4_4_4_4));
     const auto truncated = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm4_4_4_4Truncated));
-    const auto tens = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_10_10_2));
+    const auto tensTruncated = EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_10_10_2Truncated));
+    const auto tens = Binary(state, spv::OpLogicalOr, TypeBool(state), EmitCompareU32Constant(state, spv::OpIEqual, packing, static_cast<std::uint32_t>(ColorExportPacking::Unorm10_10_10_2)), tensTruncated);
     const auto small = Binary(state, spv::OpLogicalOr, TypeBool(state), rounded, truncated);
     const auto unormWord = Select(state, TypeU32(state), unormTruncated, PackExport(state, IrBufferFormat::Format11_11_10UNorm, color, true), PackExport(state, IrBufferFormat::Format11_11_10UNorm, color, false));
-    const auto normalized = Select(state, TypeU32(state), tens, PackExport(state, IrBufferFormat::Format2_10_10_10UNorm, color, false), unormWord);
+    const auto tensWord = Select(state, TypeU32(state), tensTruncated, PackExport(state, IrBufferFormat::Format2_10_10_10UNorm, color, true), PackExport(state, IrBufferFormat::Format2_10_10_10UNorm, color, false));
+    const auto normalized = Select(state, TypeU32(state), tens, tensWord, unormWord);
     const auto wide = Select(state, TypeU32(state), floating, PackExport(state, IrBufferFormat::Format10_11_11Float, color, false), normalized);
     const auto nibbles = Select(state, TypeU32(state), truncated, PackExport(state, IrBufferFormat::Format4_4_4_4UNorm, color, true), PackExport(state, IrBufferFormat::Format4_4_4_4UNorm, color, false));
     const auto word = Select(state, TypeU32(state), small, nibbles, wide);
@@ -865,8 +867,8 @@ void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), stored, EmitStorageImageRead(state, resource, coord, sample), 0u);
     const bool floating = merge.packing == ColorExportPacking::Float11_11_10;
     const bool unorm = merge.packing == ColorExportPacking::Unorm10_11_11 || merge.packing == ColorExportPacking::Unorm10_11_11Truncated;
-    const bool tens = merge.packing == ColorExportPacking::Unorm10_10_10_2;
-    const bool truncated = merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated || merge.packing == ColorExportPacking::Unorm10_11_11Truncated;
+    const bool tens = IsPackedUnorm10_10_10_2(merge.packing);
+    const bool truncated = merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated || merge.packing == ColorExportPacking::Unorm10_11_11Truncated || merge.packing == ColorExportPacking::Unorm10_10_10_2Truncated;
     if (!floating && !unorm && !tens && !truncated && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
     const auto format = floating ? IrBufferFormat::Format10_11_11Float : unorm ? IrBufferFormat::Format11_11_10UNorm : tens ? IrBufferFormat::Format2_10_10_10UNorm : IrBufferFormat::Format4_4_4_4UNorm;
     if (merge.blendControl != 0u) {

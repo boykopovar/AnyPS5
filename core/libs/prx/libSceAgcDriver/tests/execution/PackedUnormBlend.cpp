@@ -288,7 +288,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const std::uint32_t channels = color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 ? 0xfu : 7u;
+    const std::uint32_t channels = ShaderRecompiler::IsPackedUnorm10_10_10_2(color.packing) ? 0xfu : 7u;
     const bool merged = (blendControl != 0u || (exportedMask & channels) != channels);
     color.mergeBlend = blendControl == 0u || !merged ? 0u : AgcDriver::Graphics::PackedBlendControl(color.packing, blendControl);
     color.partialWriteMask = merged ? AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, exportedMask & channels) : 0u;
@@ -437,14 +437,16 @@ void SameDrawOverdraw(AgcDriver::VulkanDevice& device, Block& block, const Color
     ExpectWords(device, block, layout, expected, ties, before, what);
 }
 
-void TwoBitAlphaPartialWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout) {
+void TwoBitAlphaPartialWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, bool truncate = false) {
     struct Order {
         std::uint32_t wordMask;
         std::uint32_t word;
     };
-    constexpr std::array<Order, 4> orders{{{0xffc00003u, 0xaa800001u}, {0xffc00003u, 0xaa800001u}, {0xffc00003u, 0x55400002u}, {0x00000fffu, 0x00000556u}}};
+    constexpr std::array<Order, 4> rounded{{{0xffc00003u, 0xaa800001u}, {0xffc00003u, 0xaa800001u}, {0xffc00003u, 0x55400002u}, {0x00000fffu, 0x00000556u}}};
+    constexpr std::array<Order, 4> truncated{{{0xffc00003u, 0x7fc00001u}, {0xffc00003u, 0x7fc00002u}, {0xffc00003u, 0x7fc00001u}, {0x00000fffu, 0x000007fdu}}};
     constexpr std::array<std::uint32_t, 4> masks{0x9u, 0xcu, 0x9u, 0x9u};
-    const auto program = Float32Program({1.0f / 3.0f, 1.0f, 1.0f / 3.0f, 2.0f / 3.0f});
+    const auto& orders = truncate ? truncated : rounded;
+    const auto program = Float32Program(truncate ? std::array{0.5f, 0.25f, 0.75f, 0.5f} : std::array{1.0f / 3.0f, 1.0f, 1.0f / 3.0f, 2.0f / 3.0f});
     for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
         const auto& order = orders[swap];
         const auto before = Fill(block, 80u + swap);
@@ -455,15 +457,16 @@ void TwoBitAlphaPartialWrites(AgcDriver::VulkanDevice& device, Block& block, con
                 word = (word & ~order.wordMask) | order.word;
             }
         }
-        const auto what = "a partial write of a 10_10_10_2 unorm target with component swap " + std::to_string(swap);
-        Require(Draw(device, DecodeTargetInfo(block, Unorm10_10_10_2Info | (swap << 11u)), 0u, masks[swap], program) == order.wordMask, what + " merges the wrong bits");
+        const auto what = "a partial write of a 10_10_10_2 unorm target with component swap " + std::to_string(swap) + " and ROUND_MODE " + std::to_string(truncate);
+        const auto info = Unorm10_10_10_2Info | (swap << 11u) | (truncate ? 0x40000u : 0u);
+        Require(Draw(device, DecodeTargetInfo(block, info), 0u, masks[swap], program) == order.wordMask, what + " merges the wrong bits");
         ExpectWords(device, block, layout, expected, std::vector<std::uint8_t>(expected.size()), before, what);
     }
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -477,6 +480,11 @@ int main() {
         }
         const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 4);
         Block block(layout.Bytes());
+        if (argc == 2 && std::string_view(argv[1]) == "round-mode-1010102") {
+            TwoBitAlphaPartialWrites(*device, block, layout, true);
+            std::puts("10_10_10_2 UNORM ROUND_MODE partial writes passed for all four component swaps");
+            return 0;
+        }
         const auto color = DecodeTarget(block);
         Require(AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, 1u) == 0x000007ffu && AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, 2u) == 0x003ff800u && AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, 4u) == 0xffc00000u, "the export components did not map to the guest fields (red in 10..0, green in 21..11, blue in 31..22)");
         const std::array<Case, 16> cases{{

@@ -430,7 +430,7 @@ bool validConservativeZ(std::uint8_t value) {
 }
 
 bool validColorExportPacking(std::uint8_t value) {
-    return value <= static_cast<std::uint8_t>(ShaderRecompiler::LastColorExportPacking);
+    return ShaderRecompiler::IsValidColorExportPacking(value);
 }
 
 bool validRasterPrimitive(std::uint8_t value) {
