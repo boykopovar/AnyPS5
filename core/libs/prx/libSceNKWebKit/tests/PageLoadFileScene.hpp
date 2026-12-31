@@ -52,7 +52,7 @@ inline void WaitUntil(const std::function<bool()>& isReached, int line) {
     while (!isReached()) {
         Check(std::chrono::steady_clock::now() < end, line);
         RunUntilIdle();
-        std::this_thread::sleep_for(1ms);
+        std::this_thread::yield();
     }
 }
 

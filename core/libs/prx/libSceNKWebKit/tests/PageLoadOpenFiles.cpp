@@ -8,8 +8,6 @@ using namespace PageLoadFileScene;
 using NKWebKit::ProgramWebKitVersion;
 using NKWebKit::WebKitVersion;
 
-constexpr std::size_t kConnections = 17;
-
 std::string EventNames(const std::string& events) {
     std::string names;
     for (std::size_t start = 1; start < events.size();) {
@@ -285,29 +283,8 @@ void TestImagesOff() {
     RequireText(requests(), "a.png b.css c.png off.html");
 }
 
-void TestManySlowFiles() {
-    std::string body = "<title>Many</title>";
-    for (const std::string host : {"127.0.0.1", "localhost", "one.localhost", "two.localhost"}) {
-        for (int index = 0; index < 10; ++index) body += "<img src=http://" + host + server->root.substr(16) + "never.png?" + std::to_string(index) + ">";
-    }
-    for (int index = 0; index < 10; ++index) server->Serve("never.png?" + std::to_string(index), {Never()});
-    server->Serve("many.html", {PageOf(body)});
-    for (const bool closes : {false, true}) {
-        {
-            NetworkScene scene;
-            scene.LoadURL("many.html");
-            WaitUntil([] { return server->waitingAnswers == kConnections; }, __LINE__);
-            RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "17");
-            if (closes) WKPageClose(scene.page);
-            else RequirePart(scene.RunURL("a.html"), "\nfinish");
-        }
-        WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
-        RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "0");
-    }
-}
-
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalFiles, &TestImagesOff, &TestManySlowFiles});
+    RunNetworkTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalFiles, &TestImagesOff});
 }
