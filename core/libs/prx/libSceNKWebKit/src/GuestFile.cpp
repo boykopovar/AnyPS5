@@ -80,6 +80,7 @@ std::optional<std::filesystem::path> MountOf(const std::vector<std::string>& nam
     for (std::size_t i = 0; i < names.size(); ++i) {
         guest += "/" + names[i];
         if (ResolvePathError_nid_no_patch(guest.c_str(), host) != 0) return std::nullopt;
+        host = WithoutLastSeparator(host);
         const bool isFolderOfRoot = i == 0 && names.size() > 1;
         if (isFolderOfRoot || host.parent_path() != parent) mount = host;
         parent = host;
