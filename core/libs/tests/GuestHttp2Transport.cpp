@@ -4021,6 +4021,8 @@ void WebSocketFailure(int ssl, const std::string& url, int expected) {
     Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "repeated WebSocket submission");
     client.ExpectFailure(expected, 2);
     client.ExpectNotConnected();
+    int status = -1;
+    Require(sceHttp2GetStatusCode(client.request, &status) == 0 && status == 0, "status of a failed WebSocket");
 }
 
 void WebSocketHandshakeFailure(int ssl, Mode mode, int expected) {
@@ -4053,6 +4055,7 @@ void WebSocketStopped(int ssl, WebSocketStop stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     client.ExpectNotConnected();
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1061), "synchronous send on a connecting WebSocket");
     if (stop == WebSocketStop::Abort) {
         Require(sceHttp2AbortRequest(client.request) == 0, "abort a connecting WebSocket");
         client.ExpectFailure(static_cast<int>(0x817b1080));
@@ -4093,37 +4096,79 @@ void WebSocketUnsupported(int ssl) {
         Require(mbedtls_net_recv_timeout(&peer, &byte, 1, 5000) == 0, "an accepted WebSocket connection is closed without a request");
         mbedtls_net_free(&peer);
     }
-    {
-        WebSocketClient client(ssl, "ws:/bad");
-        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "submission of a WebSocket URL without an authority");
+    for (const char* url : {"ws:/bad", "ws://user:secret@nonexistent.invalid/", "wss://user@nonexistent.invalid/", "ws://nonexistent.invalid:0/"}) {
+        std::fprintf(stderr, "HTTP2 WebSocket unsupported URL scenario %s\n", url);
+        WebSocketClient client(ssl, url);
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "submission of an unsupported WebSocket URL");
         client.ExpectFailure(unsupported);
     }
-    {
-        WebSocketClient client(ssl, "ws://nonexistent.invalid/");
+    WebSocketClient client(ssl, "ws://" + RefusedAuthority() + "/");
+    const auto refuse = [&](std::size_t calls) {
         Require(sceHttp2SendRequest(client.request, nullptr, 0) == unsupported, "synchronous send on a WebSocket request");
-        Require(client.observation.Count() == 0, "a synchronous send reports no WebSocket error");
-        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "submission after a synchronous send");
-        client.ExpectFailure(unsupported);
+        Require(sceHttp2SendRequestAsync(client.request, "body", 4, nullptr, nullptr) == 0, "WebSocket submission with a body");
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0 && result.event_type == 0 && result.result == unsupported, "WebSocket request with a body");
+        Require(client.observation.Count() == calls, "a refused WebSocket send reports no error");
+        int status = -1;
+        Require(sceHttp2GetStatusCode(client.request, &status) == 0 && status == 0, "status after a refused WebSocket send");
+    };
+    refuse(0);
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "submission after refused sends");
+    client.ExpectFailure(static_cast<int>(0x8041013d));
+    refuse(1);
+}
+
+struct OverlappingReports {
+    std::atomic<int> entered{0};
+    std::atomic<bool> released{false};
+    std::atomic<bool> left{false};
+};
+
+void APS5_VABI OverlappingError(std::int32_t, std::int32_t, void* argument) {
+    auto& reports = *static_cast<OverlappingReports*>(argument);
+    if (++reports.entered == 1) {
+        while (reports.entered < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return;
     }
-    WebSocketClient client(ssl, "ws://nonexistent.invalid/");
-    Require(sceHttp2SendRequestAsync(client.request, "body", 4, nullptr, nullptr) == 0, "WebSocket submission with a body");
+    while (!reports.released) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    reports.left = true;
+}
+
+void WebSocketOverlappingCallbacks(int ssl) {
+    std::fprintf(stderr, "HTTP2 WebSocket overlapping error callbacks scenario\n");
+    Client client(ssl);
+    OverlappingReports reports;
+    std::array<std::uint8_t, 64> buffer{};
+    const std::string url = "ws://" + RefusedAuthority() + "/";
+    client.request = sceHttp2WebSocketCreateRequest(client.tmpl, url.c_str(), UnexpectedText, UnexpectedData, UnexpectedClose, OverlappingError, buffer.data(), buffer.size(), &reports, nullptr);
+    Require(client.request > 0 && sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "first overlapping submission");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!reports.entered) {
+        Require(std::chrono::steady_clock::now() < deadline, "overlapping callback deadline");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "second overlapping submission");
     Http2AsyncResult result{};
-    Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0 && result.event_type == 0 && result.result == unsupported, "WebSocket request with a body");
-    Require(client.observation.Count() == 0, "a WebSocket request with a body reports no error");
+    std::uint32_t timeout = 10000000;
+    Require(sceHttp2WaitAsync(client.request, &result, &timeout, nullptr) == 0, "first overlapping completion");
+    reports.released = true;
+    Require(sceHttp2DeleteRequest(client.request) == 0 && reports.left, "a delete waits for every error callback");
 }
 
 void WebSocketDeletedDuringCallback(int ssl) {
     std::fprintf(stderr, "HTTP2 WebSocket deleted during its error callback scenario\n");
-    for (const int kind : {0, 1, 2}) {
+    for (const int kind : {0, 1, 2, 3, 4}) {
         WebSocketClient client(ssl, "ws://" + RefusedAuthority() + "/");
         client.observation.holds = true;
+        client.observation.deletes = kind > 2;
         Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, nullptr, nullptr) == 0, "held callback submission");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!client.observation.entered) {
             Require(std::chrono::steady_clock::now() < deadline, "held callback deadline");
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        Require((kind == 0 ? sceHttp2DeleteRequest(client.request) : kind == 1 ? sceHttp2DeleteTemplate(client.tmpl) : sceHttp2Term(std::exchange(client.context, 0))) == 0, "delete during an error callback");
+        Require((kind == 0 ? sceHttp2DeleteRequest(client.request) : kind % 2 ? sceHttp2DeleteTemplate(client.tmpl) : sceHttp2Term(std::exchange(client.context, 0))) == 0, "delete during an error callback");
         Require(client.observation.left && client.observation.Count() == 1, "no error callback runs after a delete");
     }
 }
@@ -4276,6 +4321,7 @@ int main(int argc, char** argv) {
         for (const auto stop : {WebSocketStop::Abort, WebSocketStop::Delete, WebSocketStop::DeleteTemplate}) WebSocketStopped(ssl, stop);
         WebSocketDeletedByCallback(ssl);
         WebSocketDeletedDuringCallback(ssl);
+        WebSocketOverlappingCallbacks(ssl);
         WebSocketUnsupported(ssl);
         WebSocketOffline(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--async") {

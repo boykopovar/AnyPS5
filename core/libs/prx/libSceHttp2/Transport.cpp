@@ -169,15 +169,14 @@ bool SupportedScheme(std::string_view url) {
     return Secure(url) || Plain(url);
 }
 
-Url Parse(std::string_view text) {
+const char* ReadUrl(std::string_view text, Url& url) {
     const bool secure = Secure(text);
-    Require(secure || Plain(text), "sceHttp2: unsupported URL scheme");
-    for (const unsigned char c : text) Require(c > 0x20 && c != 0x7f, "sceHttp2: invalid URL character");
+    if (!SupportedScheme(text)) return "sceHttp2: unsupported URL scheme";
+    for (const unsigned char c : text) if (c <= 0x20 || c == 0x7f) return "sceHttp2: invalid URL character";
     text.remove_prefix(secure ? 8 : 7);
     const auto end = text.find_first_of("/?#");
     const auto authority = text.substr(0, end);
-    Require(!authority.empty() && authority.find('@') == std::string_view::npos, "sceHttp2: empty authority or URL credentials");
-    Url url;
+    if (authority.empty() || authority.find('@') != std::string_view::npos) return "sceHttp2: empty authority or URL credentials";
     url.secure = secure;
     url.port = secure ? 443 : 80;
     url.authority = authority;
@@ -185,28 +184,34 @@ Url Parse(std::string_view text) {
     std::string_view port;
     if (host.starts_with('[')) {
         const auto closing = host.find(']');
-        Require(closing != std::string_view::npos, "sceHttp2: invalid IPv6 authority");
+        if (closing == std::string_view::npos) return "sceHttp2: invalid IPv6 authority";
         if (closing + 1 != host.size()) {
-            Require(host[closing + 1] == ':', "sceHttp2: invalid authority suffix");
+            if (host[closing + 1] != ':') return "sceHttp2: invalid authority suffix";
             port = host.substr(closing + 2);
-            Require(!port.empty(), "sceHttp2: empty URL port");
+            if (port.empty()) return "sceHttp2: empty URL port";
         }
         host = host.substr(1, closing - 1);
     } else if (const auto colon = host.find(':'); colon != std::string_view::npos) {
         port = host.substr(colon + 1);
-        Require(!port.empty() && port.find(':') == std::string_view::npos, "sceHttp2: invalid URL port");
+        if (port.empty()) return "sceHttp2: empty URL port";
         host = host.substr(0, colon);
     }
-    Require(!host.empty(), "sceHttp2: empty host");
+    if (host.empty()) return "sceHttp2: empty host";
     url.host = host;
     if (!port.empty()) {
-        const auto value = Number(port);
-        Require(value > 0 && value <= 65535, "sceHttp2: invalid URL port");
-        url.port = static_cast<std::uint16_t>(value);
+        const auto result = std::from_chars(port.data(), port.data() + port.size(), url.port);
+        if (result.ec != std::errc{} || result.ptr != port.data() + port.size() || url.port == 0) return "sceHttp2: invalid URL port";
     }
     text = end == std::string_view::npos ? std::string_view{} : text.substr(end);
     text = text.substr(0, text.find('#'));
     url.path = text.starts_with('/') ? std::string(text) : "/" + std::string(text);
+    return nullptr;
+}
+
+Url Parse(std::string_view text) {
+    Url url;
+    const char* refusal = ReadUrl(text, url);
+    Require(!refusal, refusal);
     return url;
 }
 
@@ -368,6 +373,11 @@ void CheckNg(int result) {
     Require(result >= 0, "sceHttp2: HTTP/2 protocol failure; console error mapping is unknown");
 }
 
+}
+
+bool AcceptsUrl(const std::string& url) {
+    Url accepted;
+    return ReadUrl(url, accepted) == nullptr;
 }
 
 int AddHeader(Settings& settings, const char* name, const char* value, std::uint32_t mode) {
@@ -1262,6 +1272,13 @@ struct Request::State {
         return lock;
     }
 
+    int Finish(int result) {
+        networkResult = result;
+        upload = nullptr;
+        Close();
+        return result;
+    }
+
     void Fail() {
         failure = std::current_exception();
         upload = nullptr;
@@ -1419,16 +1436,18 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
         if (state->ended && state->body.empty()) state->Close();
         return 0;
     } catch (const RequestFailure& failure) {
-        state->networkResult = failure.code;
-        state->upload = nullptr;
-        state->Close();
-        return failure.code;
+        return state->Finish(failure.code);
     } catch (...) { state->Fail(); throw; }
+}
+
+void Request::ExpectWebSocket() {
+    state->ignoresTotalTimeout = true;
+    state->Finish(UnsupportedScheme);
 }
 
 int Request::OpenWebSocket() {
     auto lock = state->Lock();
-    if (state->networkResult) return state->networkResult;
+    if (state->started) return state->networkResult;
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
@@ -1440,9 +1459,7 @@ int Request::OpenWebSocket() {
         if (const int result = state->Connect(); result < 0) state->Raise(result, "sceHttp2: WebSocket connection failed");
         state->Raise(UnsupportedScheme, "sceHttp2: WebSocket handshake is not implemented");
     } catch (const RequestFailure& failure) {
-        state->networkResult = failure.code;
-        state->Close();
-        return failure.code;
+        return state->Finish(failure.code);
     } catch (...) { state->Fail(); throw; }
 }
 
