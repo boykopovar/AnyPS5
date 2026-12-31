@@ -10315,6 +10315,18 @@ void verifyLaneImageTable() {
     require(sampleColumn.laneKey && !sampleColumn.implicitDerivatives, "lane image table: a compute sample without a LOD was marked as using implicit derivatives");
     require(fault(CompileTable(sampled)) == Abi::PoisonReason::Count, "lane image table: different records under a compute sample without a LOD faulted");
 
+    auto firstLaneCode = std::vector<std::uint32_t>(sampleCode.begin(), sampleCode.begin() + 4);
+    firstLaneCode.insert(firstLaneCode.end(), {0x7e040280u, 0x7e060280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100280u, 0x7e120280u});
+    firstLaneCode.insert(firstLaneCode.end(), {0xbf078010u, 0xbf840001u, 0x7daa0080u});
+    firstLaneCode.insert(firstLaneCode.end(), {0x7e200280u, 0xbf078010u, 0xbf840001u, 0x7e200210u, 0x34222088u, 0x38222211u, 0x7e220511u});
+    firstLaneCode.insert(firstLaneCode.end(), sampleCode.begin() + 4, sampleCode.end());
+    const auto firstLane = CompileTable(request(firstLaneCode, 4u));
+    const auto& firstLaneInfo = firstLane.capture->plan->info;
+    require(firstLaneInfo.images.size() == 1u && firstLaneInfo.images[0].table == 0u && firstLane.capture->plan->descriptorSources.at(firstLaneInfo.images[0].source).tableColumn->laneKey, "lane image table: a waterfall T# beside an S# split by its first lane lost its table");
+    const auto& firstLaneSamplers = firstLane.capture->snapshot.samplers;
+    require(firstLaneInfo.samplers.size() == 2u && firstLaneSamplers.size() == 2u && std::min(firstLaneSamplers[0].dwords[1], firstLaneSamplers[1].dwords[1]) == 0x00fff000u && std::max(firstLaneSamplers[0].dwords[1], firstLaneSamplers[1].dwords[1]) == 0x00fff200u, "lane image table: an S# split by its first lane beside a waterfall T# was not planned as the two paths' S#s");
+    require(fault(firstLane) == Abi::PoisonReason::Count, "lane image table: a waterfall T# beside an S# split by its first lane faulted");
+
     const auto mixed = request(lodCode, 4u);
     const auto lodPlan = GetResourcePlan(mixed);
     require(lodPlan->descriptorSources.at(lodPlan->info.images.at(0).source).tableColumn->implicitDerivatives, "lane image table: an LOD query did not mark the table");
