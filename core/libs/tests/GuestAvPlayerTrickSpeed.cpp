@@ -69,11 +69,46 @@ void CheckAudioOnlyFastForwardEnds() {
     Check(sceAvPlayerClose(player) == 0, "audio-only player close failed");
 }
 
+void CheckAudioOnlyCancelledLoopFastForwardEnds() {
+    WriteShortAudioMovie();
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "audio-only loop initialization failed");
+    const auto close = [](AvPlayerInternal* handle) { sceAvPlayerClose(handle); };
+    std::unique_ptr<AvPlayerInternal, decltype(close)> cleanup(player, close);
+    Check(sceAvPlayerAddSource(player, "/app0/short-audio.mp4") == 0, "audio-only loop source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "audio-only loop ready missing");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "audio-only loop stream failed");
+    Check(sceAvPlayerSetLooping(player, true) == 0, "audio-only loop enable failed");
+    Check(sceAvPlayerStart(player) == 0, "audio-only loop start failed");
+    AvPlayerFrameInfo sound{};
+    std::uint64_t queued = 0;
+    Check(WaitFor([&] {
+        if (events.Count(EventWarning, LoopingBack) != 0) return true;
+        sceAvPlayerGetAudioData(player, &sound);
+        return events.Count(EventWarning, LoopingBack) != 0;
+    }), "audio-only loop warning missing");
+    Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == 0,
+          "pass-2 audio not queued at loop warning");
+    Check(sceAvPlayerSetLooping(player, false) == 0, "audio-only loop disable failed");
+    Check(sceAvPlayerSetTrickSpeed(player, 400) == AvPlayer::SCE_OK, "audio-only loop trick speed rejected");
+    bool delivered = false;
+    const bool ended = WaitFor([&] {
+        delivered = sceAvPlayerGetAudioData(player, &sound) || delivered;
+        return !sceAvPlayerIsActive(player);
+    }, 3000);
+    Check(!delivered, "sound was handed out at trick speed after loop cancel");
+    Check(ended && WaitFor([&] { return events.Seen(EventStop); }),
+          "an audio-only cancelled loop did not end at trick speed");
+}
+
 }
 
 int main() {
     try {
         CheckLoopAudioAtTrickSpeed();
+        CheckAudioOnlyCancelledLoopFastForwardEnds();
         WriteMovie();
         WriteWebmMovie();
         std::filesystem::create_directories("app0/archive.mp4");
