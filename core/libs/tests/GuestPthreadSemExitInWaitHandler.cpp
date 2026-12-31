@@ -217,20 +217,26 @@ struct DeliveryState {
 
 void* APS5_VABI DeliveryLoop(void* opaque) {
     auto& state = *static_cast<DeliveryState*>(opaque);
-    state.started.store(true, std::memory_order_release);
     int burstId = 0;
+    int burstWaits = 0;
     while (!state.stop.load(std::memory_order_acquire)) {
-        if (!state.burst.load(std::memory_order_acquire)) {
+        if (!state.burst.load(std::memory_order_acquire) || burstWaits >= 10000) {
+            while (burstWaits >= 10000 && state.burst.load(std::memory_order_acquire) && !state.stop.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
             state.pausedBurst.store(burstId, std::memory_order_release);
+            if (burstId == 0) state.started.store(true, std::memory_order_release);
             while (!state.burst.load(std::memory_order_acquire) && !state.stop.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
             if (state.stop.load(std::memory_order_acquire)) break;
             ++burstId;
+            burstWaits = 0;
             state.enteredBurst.store(burstId, std::memory_order_release);
         }
         const int result = state.timed ? scePthreadSemTimedwait(state.sem, WaitUsec) : scePthreadSemWait(state.sem);
         Check(result == 0, "delivery wait");
+        ++burstWaits;
     }
     return nullptr;
 }
@@ -239,7 +245,7 @@ void RunDelivery(bool timed) {
     constexpr int Raises = 200;
     deliveredRaises.store(0, std::memory_order_release);
     PthreadSem sem = nullptr;
-    Check(scePthreadSemInit(&sem, 0, 1000000, "psem_delivery") == 0, "init");
+    Check(scePthreadSemInit(&sem, 0, 0x7fffffffu, "psem_delivery") == 0, "init");
     DeliveryState state{};
     state.sem = &sem;
     state.timed = timed;
