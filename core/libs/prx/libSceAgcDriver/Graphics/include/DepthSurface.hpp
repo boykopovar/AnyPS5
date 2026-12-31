@@ -38,6 +38,9 @@ std::uint64_t NextRecordOrder();
 std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std::uint64_t recorded, const std::function<std::uint64_t()>& stamp);
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
 bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
+bool StencilUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes);
+void SetStencilUnwatchHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool checked));
 std::uint64_t StalePlanesSerial();
 struct DepthResultsQuery {
     std::uint64_t begin = 0;
@@ -124,6 +127,7 @@ struct HtileFillNote {
     std::size_t copyBytes = 0u;
     std::uint64_t copiesBefore = 0u;
     std::uint64_t spanId = 0u;
+    std::uint64_t surfaceNote = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);
@@ -213,6 +217,7 @@ void NoteMemoryValueFill(const MemoryValueFill& fill);
 bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resource, const Texture* texture);
 void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32_t pattern);
 std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, std::uint32_t pattern);
+bool NativeStencilPlaneOver(std::uint64_t address, std::size_t bytes);
 void NoteDepthRenderControl(const DepthRenderControl& draw);
 bool DepthRenderControlDrains(const DepthRenderControl& draw);
 VkImageAspectFlags HtileFillClears(std::uint32_t pattern, bool stencilInHtile);

@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Storage image stores to pages that cannot keep them](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver) - a storage image unit written while part of its guest range is uncommitted or read-only is stored and uploaded again at its next lookup, waiting for both, so later dispatches read zeros or the guest bytes there, as under Vulkan's `residencyNonResidentStrict`. A load after such a store in the same dispatch returns the stored value. Commitment is checked when the store is recorded; pages missing then are never written back, and a page decommitted later keeps its value in the image. A write-back over unreadable pages stores the readable ones only if an unreadable page's allocation is readable elsewhere in it (in the image, for named blocks or beside CPU writes); else it drops all its results. Registration is checked before the GPU wait, not the write. What the console returns for a page decommitted outside `sceKernelSetPrtAperture` is not measured.

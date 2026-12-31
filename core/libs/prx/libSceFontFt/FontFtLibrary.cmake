@@ -3,6 +3,7 @@ function(add_sce_font_ft_library target)
     add_library(${target} SHARED EXCLUDE_FROM_ALL
             ${fontDir}/Export.cpp
             ${fontDir}/src/Driver.cpp
+            ${LIBS_INCLUDE_DIR}/prx/libSceFreeType/src/ClassicTrueType.cpp
     )
     target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(${target} PRIVATE freetype libc libSceFont)

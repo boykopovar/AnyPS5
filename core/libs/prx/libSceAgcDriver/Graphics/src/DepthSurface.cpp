@@ -63,8 +63,11 @@ std::uint64_t RegisteredBacking(std::uint64_t address) {
     return range != nullptr ? range->backingSerial : 0;
 }
 
-std::pair<std::uint32_t, std::uint32_t> DepthBlockExtent(std::uint32_t bytesPerTexel) {
-    return {bytesPerTexel == 4 ? 128u : 256u, bytesPerTexel == 1 ? 256u : 128u};
+std::pair<std::uint32_t, std::uint32_t> DepthBlockExtent(std::uint32_t bytesPerTexel, std::uint32_t samples = 1u) {
+    const auto sampleBits = static_cast<std::uint32_t>(std::countr_zero(samples));
+    const auto pixelBits = 16u - static_cast<std::uint32_t>(std::countr_zero(bytesPerTexel)) - sampleBits;
+    const auto widthBits = (pixelBits + ((sampleBits & 1u) == 0u ? 1u : 0u)) / 2u;
+    return {1u << widthBits, 1u << (pixelBits - widthBits)};
 }
 
 Recorder* RecorderFor(const Context& context) {
@@ -248,7 +251,7 @@ struct DepthGuard {
     std::shared_ptr<std::atomic<bool>> hostEverWritten;
 };
 
-std::shared_mutex& depthGuardMutex() {
+PrimedSharedMutex& depthGuardMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
@@ -1050,12 +1053,20 @@ bool StencilShadowCopyWorks(const Context& context, VkFormat format, std::uint32
     return works;
 }
 
+struct SampledHtileClears {
+    std::uint64_t depth = 0;
+    std::uint64_t stencil = 0;
+
+    bool operator==(const SampledHtileClears&) const = default;
+};
+
 class DepthSurface;
 std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& surface);
 void noteStalePlane(std::uint64_t begin, std::uint64_t end);
 bool sameDepthPlaneLayout(const DepthTarget& a, const DepthTarget& b);
 void retireStencil(DepthSurface& surface);
 bool stencilMirrorable(const DepthTarget& target);
+GuestTextureResource mirrorResource(const DepthTarget& target);
 bool readsPlaneLayout(const DepthSurface& surface, const GuestTextureResource& resource, std::uint32_t layer, VkImageAspectFlagBits aspect);
 std::uint64_t nextPlaneSerial();
 void noteDepthProducer();
@@ -1226,6 +1237,10 @@ public:
             if (!storesUnchangedMapped(plane, plane.generation)) return false;
         }
         return true;
+    }
+
+    const GuestMemory::UnchangedQuery* SeparateStencilPlane() const {
+        return samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && sampling.initial.size() > 2u ? &sampling.initial[2] : nullptr;
     }
 
     void CheckCurrent() {
@@ -1411,6 +1426,7 @@ public:
         }
         const auto aspects = pendingClear & (VK_IMAGE_ASPECT_DEPTH_BIT | (target.stencilAddress != 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
         pendingClear = 0;
+        SettleShaderClear();
         if (aspects == 0) return;
         RecordClear(aspects);
     }
@@ -1563,9 +1579,36 @@ public:
         return {firstSample, texture.get()};
     }
 
+    void NoteShaderClear(std::uint64_t note) {
+        const ShaderClearUndo before{note, pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT, depthFill, shaderCleared, shaderClearSettled, writtenSinceClear};
+        NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
+        shaderCleared = true;
+        if (note != 0u) shaderClearUndo = before;
+    }
+
+    void DropShaderClear(std::uint64_t note) {
+        if (!shaderClearUndo.has_value() || shaderClearUndo->note != note) return;
+        const auto before = *shaderClearUndo;
+        ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
+        pendingClear |= before.pending;
+        depthFill = before.fill;
+        shaderCleared = before.cleared;
+        shaderClearSettled = before.settled;
+        writtenSinceClear = before.written;
+    }
+
+    void SettleShaderClear() {
+        shaderClearUndo.reset();
+        shaderClearSettled = shaderClearSettled || shaderCleared;
+        shaderCleared = false;
+    }
+
     void ForgetClear(VkImageAspectFlags aspects) {
         pendingClear &= ~aspects;
-        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) depthFill.reset();
+        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+            depthFill.reset();
+            SettleShaderClear();
+        }
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) stencilFill.reset();
     }
 
@@ -1573,6 +1616,7 @@ public:
         const auto [begin, end] = staleStencilRange(*this);
         const auto bytes = static_cast<std::size_t>(end - begin);
         if (GuestMemory::Watched(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
+            StorageTexture::InstallUnwatchHook();
             stencilBaseline.clear();
             return;
         }
@@ -1580,11 +1624,24 @@ public:
         GuestMemory::Read(begin, stencilBaseline);
     }
 
+    void DropStencilReload() {
+        if (!StencilMirrorable()) unloadedPlanes &= ~static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT);
+    }
+
     void MarkStencilStale(bool written = false, std::optional<std::uint64_t> position = std::nullopt) {
-        if (written) stencilWrittenSinceClear = true;
+        if (written) {
+            stencilWrittenSinceClear = true;
+            DropStencilReload();
+        }
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
-        if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
+        const auto bytes = static_cast<std::size_t>(end - begin);
+        if (stencilBaseline.size() != bytes || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
+        if (written && stencilBaseline.empty() && GuestMemory::Rewatched(begin, bytes)) {
+            GuestMemory::CollectWrites(begin, bytes);
+            const auto now = GuestMemory::TrackerGeneration();
+            if (GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) stencilGeneration = now;
+        }
         const bool raised = !stencilStale;
         stencilStale = true;
         if (raised) noteDepthProducer();
@@ -1593,10 +1650,15 @@ public:
         noteStalePlane(begin, end);
     }
 
+    VkImageAspectFlags MetadataClears() const {
+        return pendingClear & ((depthFill.has_value() ? 0u : VK_IMAGE_ASPECT_DEPTH_BIT) | (stencilFill.has_value() ? 0u : VK_IMAGE_ASPECT_STENCIL_BIT));
+    }
+
     void ForgetMetadataClear() {
         replacedHtile = true;
         replacementClear = 0;
-        ForgetClear(pendingClear & ((depthFill.has_value() ? 0u : VK_IMAGE_ASPECT_DEPTH_BIT) | (stencilFill.has_value() ? 0u : VK_IMAGE_ASPECT_STENCIL_BIT)));
+        ForgetClear(MetadataClears());
+        shaderClearSettled = false;
         expanded = false;
     }
 
@@ -1611,6 +1673,7 @@ public:
         }
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) {
             MarkStencilStale();
+            DropStencilReload();
             stencilWrittenSinceClear = false;
         }
     }
@@ -1622,6 +1685,7 @@ public:
         if (raised) noteDepthProducer();
         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
             depthFill = depth;
+            SettleShaderClear();
             NoteDepthWork();
         } else {
             stencilFill = stencil;
@@ -1686,7 +1750,8 @@ public:
     }
 
     bool SampledElsewhere() const {
-        return std::any_of(textures.begin(), textures.end(), [](const auto& entry) { return entry.second.use_count() > 1; });
+        const auto sampled = [](const auto& entry) { return entry.second.use_count() > 1; };
+        return std::any_of(textures.begin(), textures.end(), sampled) || std::any_of(stencilCopy.textures.begin(), stencilCopy.textures.end(), sampled);
     }
 
     void NoteHostWrite() {
@@ -1782,11 +1847,11 @@ public:
 
     bool PlaneCoveredBy(bool stencilPlane, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
         const auto reaches = [&](std::uint64_t address, std::uint32_t bytesPerTexel) {
-            const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel);
+            const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel, target.samples);
             const std::array<std::uint32_t, 3> block{65536u, blockWidth, blockHeight};
             const auto blocksPerRow = (target.extent.width + blockWidth - 1u) / blockWidth;
             return std::any_of(extents.begin(), extents.end(), [&](const auto& extent) {
-                return extent.address == address && extent.bytesPerElement == bytesPerTexel && extent.block == block && extent.blocksPerRow == blocksPerRow && extent.width >= target.extent.width && extent.height >= target.extent.height;
+                return extent.address == address && extent.bytesPerElement == bytesPerTexel * target.samples && extent.block == block && extent.blocksPerRow == blocksPerRow && extent.width >= target.extent.width && extent.height >= target.extent.height;
             });
         };
         const auto covers = [&](std::uint64_t begin, std::uint64_t end) {
@@ -1798,9 +1863,9 @@ public:
             }
             return false;
         };
-        if (stencilPlane) return target.stencilAddress != 0 && ((target.samples == 1u && reaches(target.stencilAddress, 1u)) || covers(target.stencilAddress, target.stencilAddress + stencilBytes()));
+        if (stencilPlane) return target.stencilAddress != 0 && (reaches(target.stencilAddress, 1u) || covers(target.stencilAddress, target.stencilAddress + stencilBytes()));
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
-        return (target.samples == 1u && reaches(target.address, d16 ? 2u : 4u)) || covers(target.address, target.address + depthBytes());
+        return reaches(target.address, d16 ? 2u : 4u) || covers(target.address, target.address + depthBytes());
     }
 
     bool CoveredBy(std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
@@ -1873,6 +1938,18 @@ public:
     }
 
     VkImageAspectFlags pendingClear = 0;
+    bool shaderCleared = false;
+    bool shaderClearSettled = false;
+    SampledHtileClears sampledClears;
+    struct ShaderClearUndo {
+        std::uint64_t note;
+        VkImageAspectFlags pending;
+        std::optional<float> fill;
+        bool cleared;
+        bool settled;
+        bool written;
+    };
+    std::optional<ShaderClearUndo> shaderClearUndo;
     float clearDepth = 0.0f;
     std::uint8_t clearStencil = 0;
     std::optional<float> depthFill;
@@ -2039,6 +2116,23 @@ public:
         return false;
     }
 
+    void StoreForeignStencil(bool cleared) {
+        if (StorageTexture::EightBitWrites() == stencilWritesSeen) return;
+        const bool clearing = cleared || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+        if (stencilStale && !clearing) return;
+        const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
+        const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
+        if (storage == nullptr || storage == stencilMirror.storage || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+        Syncing guard{syncing};
+        if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
+        if (!clearing) {
+            unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            return;
+        }
+        GuestMemory::CollectWrites(target.stencilAddress, bytes);
+        NoteStencilStored(GuestMemory::TrackerGeneration());
+    }
+
     void TakeStencilStorage(bool cleared) {
         if (target.samples != 1 || target.stencilAddress == 0) return;
         const auto writes = StorageTexture::EightBitWrites();
@@ -2067,6 +2161,13 @@ public:
         auto storage = StorageTexture::FindPending(target.address, bytes);
         if (storage == nullptr) storage = StorageTexture::FindLive(target.address, bytes);
         if (storage == nullptr || !storageFits(target, storage->Descriptor())) return;
+        if (!readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            StorePendingImages(mirrorResource(target));
+            if (StorageTexture::FindPending(target.address, bytes) != storage) {
+                unloadedPlanes |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                return;
+            }
+        }
         storage->Refresh();
         if (fallbackDepthFormat(target.format, hostFormat)) {
             copyPlaneConverted(depthPlane, storage, true, RecorderFor(context) == nullptr, nullptr);
@@ -2366,6 +2467,7 @@ public:
                     if (GuestMemory::CollectWritesUncached(pageAddress, pageLength) != 0u && unitGeneration[unit] != 0u && writtenSince(pageAddress, pageLength, unitGeneration[unit])) mark(unit);
                     page += pageLength;
                 }
+                if (GuestMemory::CpuStoredSince(address, length, unitGeneration[unit])) mark(unit);
             }
             generation = GuestMemory::TrackerGeneration();
         } else if (unitGeneration.size() == 1u) {
@@ -2418,7 +2520,58 @@ public:
         return changed;
     }
 
-    void SyncFromMemory(const GuestTextureResource& resource, bool storing = false, bool depthCleared = false) {
+    static constexpr std::uint32_t MemoryLoadRounds = 4;
+
+    struct LoadedUnits {
+        std::vector<bool> units;
+        std::uint64_t generation = 0u;
+        bool inSnapshot = true;
+
+        void Add(const LoadedUnits& next) {
+            units.resize(std::max(units.size(), next.units.size()));
+            for (std::size_t unit = 0; unit < next.units.size(); ++unit) {
+                if (next.units[unit]) units[unit] = true;
+            }
+            generation = next.generation;
+            inSnapshot = inSnapshot && next.inSnapshot;
+        }
+    };
+
+    void SyncFromMemory(const GuestTextureResource& resource, bool storing = false) {
+        static_cast<void>(LoadFromMemory(resource, storing, false));
+    }
+
+    void SyncForDraw(const GuestTextureResource& resource, bool depthCleared) {
+        LoadedUnits loaded;
+        for (std::uint32_t round = 0; round < MemoryLoadRounds; ++round) {
+            loaded.Add(LoadFromMemory(resource, false, depthCleared));
+            if (!StoredDuringLoad(resource.baseAddress, loaded)) return;
+        }
+    }
+
+    static std::uint64_t CollectStores(std::uint64_t address, std::size_t bytes) {
+        if (GuestMemory::Watched(address, bytes)) GuestMemory::CollectWritesUncached(address, bytes);
+        else GuestMemory::CollectWatchedParts(address, bytes);
+        return GuestMemory::TrackerGeneration();
+    }
+
+    static bool StoredSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+        return GuestMemory::WrittenSince(address, bytes, generation) || GuestMemory::CpuStoredSince(address, bytes, generation);
+    }
+
+    bool StoredDuringLoad(std::uint64_t address, const LoadedUnits& loaded) {
+        if (!anyUnit(loaded.units)) return false;
+        const auto now = CollectStores(address, static_cast<std::size_t>(planeBytes));
+        bool missed = false;
+        for (std::size_t unit = 0; unit < loaded.units.size(); ++unit) {
+            if (!loaded.units[unit] || !StoredSince(address + unit * unitBytes, unitLength(unit), loaded.generation)) continue;
+            if (loaded.inSnapshot && snapshotHolds(address + unit * unitBytes, unitLength(unit))) unitGeneration[unit] = now;
+            else missed = true;
+        }
+        return missed;
+    }
+
+    LoadedUnits LoadFromMemory(const GuestTextureResource& resource, bool storing, bool depthCleared) {
         StorePendingImages(resource);
         Syncing guard{syncing};
         std::uint64_t generation = 0;
@@ -2441,7 +2594,7 @@ public:
             commitGuestSnapshot(changed, observed);
             unitGeneration.assign(unitGeneration.size(), generation);
             unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
-            return;
+            return {std::move(changed), generation};
         }
         StorageTexture::NoteRefreshWork();
         if (clearing) {
@@ -2476,7 +2629,7 @@ public:
                 }
                 unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
                 written = ++depthWrites;
-                return;
+                return {std::move(changed), generation, false};
             }
         }
         if (StoresUnits(*mirror)) {
@@ -2489,6 +2642,7 @@ public:
         commitGuestSnapshot(changed, observed);
         unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         written = ++depthWrites;
+        return {std::move(changed), generation};
     }
 
     void DropMirror() {
@@ -2500,11 +2654,31 @@ public:
     }
 
     void SyncStencilFromMemory(const GuestTextureResource& resource) {
+        static_cast<void>(LoadStencilFromMemory(resource));
+    }
+
+    void SyncStencilForDraw(const GuestTextureResource& resource) {
+        for (std::uint32_t round = 0; round < MemoryLoadRounds; ++round) {
+            if (!LoadStencilFromMemory(resource) || !StencilStoredDuringLoad(resource.baseAddress)) return;
+        }
+    }
+
+    bool StencilStoredDuringLoad(std::uint64_t address) {
+        const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
+        const auto now = CollectStores(address, bytes);
+        if (!StoredSince(address, bytes, stencilGeneration)) return false;
+        if (stencilBaseline.size() != bytes || !GuestMemory::EqualsCommittedUnsynced(address, stencilBaseline)) return true;
+        stencilGeneration = now;
+        return false;
+    }
+
+    bool LoadStencilFromMemory(const GuestTextureResource& resource) {
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const bool watched = GuestMemory::Watched(resource.baseAddress, bytes);
         if (!watched) {
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
+            GuestMemory::CollectWatchedParts(resource.baseAddress, bytes);
         }
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
@@ -2513,7 +2687,7 @@ public:
         unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         const auto previousGeneration = stencilGeneration;
         stencilGeneration = generation;
-        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
+        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return false;
         auto previousBaseline = std::move(stencilBaseline);
         const bool previousStale = stencilStale;
         try {
@@ -2539,12 +2713,18 @@ public:
             throw;
         }
         written = ++depthWrites;
+        return true;
     }
 
     std::shared_ptr<StorageTexture> StoreStencilPlane(const GuestTextureResource& resource) {
         ApplyFastClear();
         if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
         copyPlane(stencilMirror, stencilMirror.storage, true, true, true);
+        const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
+        const auto taken = stencilTaken.lock();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> stored{{{target.stencilAddress, target.stencilAddress + bytes}}};
+        const bool readBetween = taken != nullptr && AgcDriver::DriverDetail::DrawPipeline::HeldReads(target.stencilAddress, bytes, stencilPosition, taken->WritePosition());
+        if (taken != nullptr && !readBetween && stencilTakenVersion == taken->Version() && StorageTexture::FindPending(target.stencilAddress, bytes) == taken && StorageTexture::DiscardPendingCovered(stored, stencilMirror.storage.get()) != 0) taken->ForgetUpload();
         stencilMirror.storage->MarkWholeWritten(stencilPosition);
         stencilStale = false;
         return stencilMirror.storage;
@@ -2556,10 +2736,11 @@ public:
             if (stencilGeneration == 0u || !GuestMemory::WrittenSince(begin, bytes, stencilGeneration)) return false;
             if (!compared) return !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration);
             if (!GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) return true;
+            if (GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline)) return false;
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
         }
-        return compared && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline);
+        return (compared && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline)) || GuestMemory::CpuStoredSince(begin, bytes, stencilGeneration);
     }
 
     void NoteStencilStored(std::uint64_t generation) {
@@ -2601,6 +2782,7 @@ public:
 
     const Context context;
     const DepthTarget target;
+    DepthTarget htileTarget = target;
     const VkFormat hostFormat;
     const std::uint32_t layer;
     VkImage image = VK_NULL_HANDLE;
@@ -4222,7 +4404,6 @@ PlaneOwners& stencilOwners() {
 }
 
 bool mirrorable(const DepthTarget& target);
-GuestTextureResource mirrorResource(const DepthTarget& target);
 GuestTextureResource stencilResource(const DepthTarget& target);
 std::uint32_t planeSliceXor(const GuestTextureResource& resource, std::uint32_t slice);
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect);
@@ -4233,6 +4414,22 @@ bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImag
     return !mirrorable(target) || !mirrorable(owner) || mirrorResource(owner).pipeBankXor == mirrorResource(target).pipeBankXor;
 }
 
+bool ownsPlane(const DepthSurface& surface);
+void retireStoringStale(DepthSurface& surface);
+
+bool storePendingDepth(const DepthSurface& surface, const DepthSurface* inherited) {
+    if (!mirrorable(surface.target)) return false;
+    bool stored = false;
+    for (const auto& other : surfaces()) {
+        if (other.get() == &surface || other.get() == inherited || other->context.device != surface.context.device || other->target.address != surface.target.address) continue;
+        if (!other->active->load(std::memory_order_acquire) || !other->AnyStale()) continue;
+        if (ownsPlane(*other)) storePlane(*other, VK_IMAGE_ASPECT_DEPTH_BIT);
+        else retireStoringStale(*other);
+        stored = true;
+    }
+    return stored;
+}
+
 bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address, VkImageAspectFlagBits aspect, bool created, VkImageAspectFlags clearAspects) {
     auto& entry = owners[{surface.context.device, address}];
     auto* owner = entry.surface;
@@ -4240,12 +4437,16 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
     const bool compatible = sameImage && samePlaneLayout(owner->target, surface.target, aspect);
     if (sameImage && !compatible) {
         const bool filled = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value();
-        const bool sharesHtile = surface.target.htileAddress != 0u && surface.target.htileAddress == owner->target.htileAddress;
+        const bool sharesHtile = surface.htileTarget.htileAddress != 0u && surface.htileTarget.htileAddress == owner->htileTarget.htileAddress;
         const bool ownerStoresClear = sharesHtile && (aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? owner->stencilWrittenSinceClear : owner->writtenSinceClear);
         if ((owner->pendingClear & aspect) == 0 && (surface.pendingClear & aspect) != 0 && (filled || ownerStoresClear)) {
             surface.ForgetClear(aspect);
             if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) retireStencil(surface);
         }
+    }
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && owner != nullptr && owner != &surface && !sameImage && (owner->pendingClear & aspect) == 0 && surface.depthFill.has_value()) surface.ForgetClear(aspect);
+    const bool stored = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && owner != &surface && storePendingDepth(surface, compatible && sameDepthPlaneLayout(surface.target, owner->target) ? owner : nullptr);
+    if (sameImage && !compatible) {
         storePlane(*owner, aspect);
         if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     }
@@ -4259,7 +4460,7 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
                 surface.depthPosition = std::max(surface.depthPosition, owner->depthPosition);
             } else {
                 surface.stencilFill = owner->stencilFill;
-                if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
+                if (surface.target.samples == 1u && (!surface.htileTarget.htileStencil || surface.htileTarget.htileAddress != owner->htileTarget.htileAddress) && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
                 surface.stencilWrittenSinceClear = false;
                 surface.stencilPosition = std::max(surface.stencilPosition, owner->stencilPosition);
@@ -4285,11 +4486,11 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         surface.MarkStencilStale(false, (clearAspects & aspect) != 0 ? std::nullopt : std::optional(owner->stencilPosition));
         retireStencil(*owner);
     }
+    const bool retiled = compatible && !sameDepthPlaneLayout(surface.target, owner->target);
+    if (stored && created && !retiled && !surface.AnyStale() && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     entry = {&surface, ++planeBinds};
     return compatible;
 }
-
-void retireStoringStale(DepthSurface& surface);
 
 bool ownsPlane(const DepthSurface& surface) {
     const auto owns = [&](const PlaneOwners& owners) { return std::any_of(owners.begin(), owners.end(), [&](const auto& entry) { return entry.second.surface == &surface; }); };
@@ -4391,6 +4592,35 @@ void publishRegisteredHtileFills() {
     const auto& cleared = clearedHtiles();
     std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first); });
     registeredHtileFills.store(cleared.size(), std::memory_order_release);
+}
+
+void forgetClearedHtiles(std::uint64_t address, std::size_t bytes) {
+    struct Kept {
+        std::uint64_t begin;
+        std::size_t size;
+        HtileFillState state;
+    };
+    auto& cleared = clearedHtiles();
+    auto& states = htileFillStates();
+    const auto end = address + bytes;
+    std::vector<Kept> kept;
+    const auto overlapped = std::erase_if(cleared, [&](const auto& entry) {
+        const auto entryEnd = entry.first + entry.second;
+        if (entry.first >= end || address >= entryEnd) return false;
+        const auto found = states.find(entry.first);
+        const auto state = found != states.end() ? found->second : HtileFillState{};
+        if (entry.first < address) kept.push_back({entry.first, static_cast<std::size_t>(address - entry.first), state});
+        if (entryEnd > end) kept.push_back({end, static_cast<std::size_t>(entryEnd - end), state});
+        return true;
+    });
+    if (overlapped == 0u) return;
+    for (const auto& part : kept) {
+        const auto beside = cleared.find(part.begin);
+        if (beside != cleared.end() && (part.state.pending || beside->second >= part.size)) continue;
+        cleared[part.begin] = part.size;
+        states[part.begin] = part.state;
+    }
+    publishRegisteredHtileFills();
 }
 
 std::map<std::uint64_t, std::size_t>::iterator findClearedHtile(const DepthTarget& target) {
@@ -4826,6 +5056,8 @@ struct HtileRead {
     std::uint64_t generation = 0;
     bool stencil = false;
     bool depthOnlyExpanded = false;
+    std::uint64_t pendingRecorderId = 0;
+    std::uint64_t pendingNote = 0;
 };
 
 std::map<std::uint64_t, HtileRead>& htileReads() {
@@ -4854,10 +5086,48 @@ void cutDepthOnlyExpanded(std::uint64_t address, std::uint64_t end) {
     }
 }
 
+using UntrackedHtileStamp = std::array<std::uint64_t, 5>;
+
+struct SampledHtileLook {
+    std::uint64_t epoch = 0;
+    std::uint64_t stamp = 0;
+    std::uint64_t writeNote = 0;
+
+    bool operator==(const SampledHtileLook&) const = default;
+};
+
+struct SampledHtileRead {
+    std::size_t bytes = 0;
+    std::uint64_t generation = 0;
+    bool stencil = false;
+    SampledHtileLook look;
+    std::optional<UntrackedHtileStamp> untracked;
+    SampledHtileClears clears;
+};
+
+std::map<std::uint64_t, SampledHtileRead>& sampledHtileReads() {
+    static auto* reads = new std::map<std::uint64_t, SampledHtileRead>();
+    return *reads;
+}
+
+struct HtileChanges {
+    std::size_t bytes = 0;
+    std::uint64_t count = 0;
+};
+
+std::map<std::uint64_t, HtileChanges>& htileChanges() {
+    static auto* changes = new std::map<std::uint64_t, HtileChanges>();
+    return *changes;
+}
+
 void noteHtileRead(std::uint64_t address, const HtileRead& read) {
+    auto& changes = htileChanges()[address];
+    changes.bytes = std::max(changes.bytes, read.bytes);
+    ++changes.count;
     auto end = address + read.bytes;
     cutDepthOnlyExpanded(address, end);
     htileReads()[address] = read;
+    sampledHtileReads().erase(address);
     if (!read.depthOnlyExpanded || read.bytes == 0u) return;
     auto& ranges = depthOnlyExpandedRanges();
     auto next = ranges.lower_bound(address);
@@ -4868,8 +5138,6 @@ void noteHtileRead(std::uint64_t address, const HtileRead& read) {
     if (next != ranges.begin() && std::prev(next)->second == address) std::prev(next)->second = end;
     else ranges.emplace(address, end);
 }
-
-using UntrackedHtileStamp = std::array<std::uint64_t, 5>;
 
 struct UntrackedHtileScan {
     std::size_t bytes = 0;
@@ -4904,8 +5172,12 @@ void forgetOverlapping(Memo& memo, std::uint64_t address, std::size_t bytes) {
 void forgetHtileReads(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(htileReadsMutex());
     forgetOverlapping(htileReads(), address, bytes);
+    forgetOverlapping(sampledHtileReads(), address, bytes);
     cutDepthOnlyExpanded(address, address + bytes);
     forgetOverlapping(untrackedHtileScans(), address, bytes);
+    for (auto changes = htileChanges().begin(), end = htileChanges().lower_bound(address + bytes); changes != end; ++changes) {
+        if (changes->first + changes->second.bytes > address) ++changes->second.count;
+    }
 }
 
 bool overlapsDepthGuard(std::uint64_t address, std::uint64_t bytes) {
@@ -4947,11 +5219,24 @@ std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, st
     }
     if (!landed.has_value()) return std::nullopt;
     stored.insert(stored.end(), unwritten.begin(), unwritten.end());
+    std::array<std::uint64_t, 64> chunk{};
+    const std::uint64_t expectedPair = (static_cast<std::uint64_t>(*landed) << 32) | *landed;
     for (const auto& [from, to] : stored) {
         if (from % 4u != 0 || to % 4u != 0) return std::nullopt;
-        const auto* words = reinterpret_cast<const volatile std::uint32_t*>(from);
-        for (std::uint64_t index = 0; index < (to - from) / 4u; ++index) {
-            if (words[index] != *landed) return std::nullopt;
+        std::uint64_t cursor = from;
+        while (cursor < to) {
+            const auto span = static_cast<std::size_t>(std::min<std::uint64_t>(to - cursor, sizeof(chunk)));
+            std::memcpy(chunk.data(), reinterpret_cast<const void*>(cursor), span);
+            const auto pairs = span / 8u;
+            for (std::size_t index = 0; index < pairs; ++index) {
+                if (chunk[index] != expectedPair) return std::nullopt;
+            }
+            if ((span % 8u) != 0u) {
+                std::uint32_t tail = 0;
+                std::memcpy(&tail, reinterpret_cast<const std::uint8_t*>(chunk.data()) + pairs * 8u, sizeof(tail));
+                if (tail != *landed) return std::nullopt;
+            }
+            cursor += span;
         }
     }
     return landed;
@@ -5470,31 +5755,43 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             if (scanned != untrackedHtileScans().end() && scanned->second.bytes == bytes && scanned->second.stencil == target.htileStencil && scanned->second.stamp == *untracked) return 0;
         }
     }
+    {
+        std::lock_guard lock(htileReadsMutex());
+        sampledHtileReads().erase(target.htileAddress);
+    }
     const bool readExpanded = readAsDepthOnlyExpanded(target.htileAddress, bytes);
     bool depthOnlyExpanded = readExpanded || (!pending && insideDepthOnlyExpanded(target.htileAddress, bytes));
     const auto clears = [&](std::uint32_t word) { return depthOnlyExpanded && word == DepthOnlyExpandedHtile ? 0u : HtileFillClears(word, target.htileStencil); };
     static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
     if (pending && pendingFills) {
         std::lock_guard gpu(GuestMemory::GpuMutex());
+        const auto pendingNote = recorder->NewestWriteNote(target.htileAddress, bytes);
+        {
+            std::lock_guard lock(htileReadsMutex());
+            const auto found = htileReads().find(target.htileAddress);
+            if (found != htileReads().end() && found->second.bytes == bytes && (found->second.stencil || !target.htileStencil) && found->second.pendingRecorderId == recorder->Id() && found->second.pendingNote != 0 && found->second.pendingNote == pendingNote && found->second.generation != 0 && GuestMemory::UnchangedSince(target.htileAddress, bytes, found->second.generation)) return 0;
+        }
         bool fromHiZPatch = false;
         if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & clears(*landed);
             if (cleared == 0) {
                 std::lock_guard lock(htileReadsMutex());
-                noteHtileRead(target.htileAddress, {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile});
+                noteHtileRead(target.htileAddress, {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile, recorder->Id(), pendingNote});
                 return 0;
             }
             if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared, target.htileVrsEncoding == 1u))) {
                 const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
+                const auto storedNote = recorder->NewestWriteNote(target.htileAddress, bytes);
                 std::lock_guard lock(htileReadsMutex());
-                noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
+                noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil, recorder->Id(), storedNote});
                 return cleared;
             }
         } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes, &fromHiZPatch); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
             if (fromHiZPatch) hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
             const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
+            const auto storedNote = recorder->NewestWriteNote(target.htileAddress, bytes);
             std::lock_guard lock(htileReadsMutex());
-            noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
+            noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil, recorder->Id(), storedNote});
             return known->first;
         } else if (htileKeptByHiZPatch(*recorder, target, bytes)) {
             hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
@@ -5521,6 +5818,80 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     if (cleared == 0 && untracked) untrackedHtileScans()[target.htileAddress] = {bytes, target.htileStencil, *untracked};
     else untrackedHtileScans().erase(target.htileAddress);
     return cleared;
+}
+
+void forgetSampledHtileRead(std::uint64_t address, const SampledHtileClears& clears) {
+    std::lock_guard lock(htileReadsMutex());
+    if (const auto read = sampledHtileReads().find(address); read != sampledHtileReads().end() && read->second.clears == clears) sampledHtileReads().erase(read);
+}
+
+std::uint64_t htileChangeCount(const DepthTarget& target) {
+    std::lock_guard lock(htileReadsMutex());
+    auto& changes = htileChanges()[target.htileAddress];
+    changes.bytes = std::max(changes.bytes, static_cast<std::size_t>(DepthHtileBytes(target)));
+    return changes.count;
+}
+
+bool htileWordsSampled(const DepthTarget& target) {
+    const auto bytes = static_cast<std::size_t>(DepthHtileBytes(target));
+    return !RoutesToNativeDepthOwner(target) && GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes) && !copiedOver(target.htileAddress, bytes);
+}
+
+SampledHtileClears readSampledHtileClears(const Context& context, const DepthTarget& target) {
+    const auto address = target.htileAddress;
+    const auto bytes = static_cast<std::size_t>(DepthHtileBytes(target));
+    auto* recorder = RecorderFor(context);
+    const auto lookNow = [&] { return SampledHtileLook{GuestMemory::CollectEpoch(), GuestMemory::NewestStamp(address, bytes), recorder != nullptr ? recorder->NewestWriteNote(address, bytes) : 0u}; };
+    const auto covers = [&](const auto& read) { return read.bytes == bytes && (read.stencil || !target.htileStencil); };
+    if (const auto look = lookNow(); look.epoch != 0) {
+        std::lock_guard lock(htileReadsMutex());
+        if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look == look) return sampled->second.clears;
+    }
+    if (!htileWordsSampled(target)) return {};
+    const auto collected = GuestMemory::CollectWrites(address, bytes);
+    const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes);
+    if (pending && recorder->NewestStoreNote(address, bytes) < recorder->NewestWriteNote(address, bytes)) return {};
+    const auto untracked = !pending && collected == 0 ? untrackedHtileStamp(recorder, address, bytes) : std::nullopt;
+    const auto look = lookNow();
+    const auto stillRead = [&](const auto& read) { return covers(read) && read.generation != 0 && GuestMemory::UnchangedSince(address, bytes, read.generation); };
+    {
+        std::lock_guard lock(htileReadsMutex());
+        if (const auto bound = htileReads().find(address); !pending && bound != htileReads().end() && stillRead(bound->second)) {
+            auto& read = sampledHtileReads()[address];
+            read = {bytes, collected, bound->second.stencil, look, untracked, {0u, bound->second.stencil || read.bytes != bytes ? 0u : read.clears.stencil}};
+            return read.clears;
+        }
+        if (const auto sampled = sampledHtileReads().find(address); sampled != sampledHtileReads().end() && covers(sampled->second) && sampled->second.look.writeNote == look.writeNote && (stillRead(sampled->second) || (untracked && sampled->second.untracked == untracked))) {
+            sampled->second.look = look;
+            return sampled->second.clears;
+        }
+    }
+    const bool readExpanded = readAsDepthOnlyExpanded(address, bytes);
+    bool depthOnlyExpanded = readExpanded || (!pending && insideDepthOnlyExpanded(address, bytes));
+    const auto clears = [&](std::uint32_t word) { return depthOnlyExpanded && word == DepthOnlyExpandedHtile ? 0u : HtileFillClears(word, target.htileStencil); };
+    VkImageAspectFlags cleared = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    bool known = false;
+    if (pending) {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        known = true;
+        if (const auto landed = htileAfterPendingFills(*recorder, address, bytes)) cleared &= clears(*landed);
+        else if (const auto masked = htileAfterMaskClear(*recorder, target, bytes)) cleared &= masked->first;
+        else if (htileKeptByHiZPatch(*recorder, target, bytes)) cleared = 0;
+        else known = false;
+    }
+    if (!known) {
+        std::vector<std::uint32_t> words(bytes / sizeof(std::uint32_t));
+        GuestMemory::Read(address, std::as_writable_bytes(std::span(words)), 4);
+        if (!readExpanded && depthOnlyExpanded) depthOnlyExpanded = std::ranges::all_of(words, [](std::uint32_t word) { return word == DepthOnlyExpandedHtile; });
+        for (const auto word : words) cleared &= clears(word);
+    }
+    std::lock_guard lock(htileReadsMutex());
+    static std::uint64_t newestClear = 0;
+    auto& read = sampledHtileReads()[address];
+    const auto before = read.bytes == bytes ? read.clears : SampledHtileClears{};
+    const auto clearOf = [&](VkImageAspectFlags aspect, std::uint64_t known) { return (cleared & aspect) == 0u ? 0u : known != 0u ? known : ++newestClear; };
+    read = {bytes, collected, target.htileStencil, look, untracked, {clearOf(VK_IMAGE_ASPECT_DEPTH_BIT, before.depth), target.htileStencil ? clearOf(VK_IMAGE_ASPECT_STENCIL_BIT, before.stencil) : before.stencil}};
+    return read.clears;
 }
 
 struct StalePlanes {
@@ -5750,6 +6121,7 @@ bool storeMirror(const StorageTexture& mirror, std::uint64_t begin, std::uint64_
 
 bool stencilWrittenSinceBaseline(DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
     if (GuestMemory::Watched(begin, bytes)) GuestMemory::CollectWritesUncached(begin, bytes);
+    else GuestMemory::CollectWatchedParts(begin, bytes);
     return surface.StencilWrittenSinceBaseline(begin, bytes);
 }
 
@@ -5793,13 +6165,15 @@ void keepCommitted(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t 
     }
 }
 
-std::vector<bool> storableUnits(const DepthSurface& surface, std::vector<bool> units, const std::vector<bool>& written) {
+std::vector<bool> storableUnits(const DepthSurface& surface, const std::vector<bool>& written) {
+    const bool clearing = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    auto units = clearing ? std::vector<bool>(surface.staleUnits.size(), true) : surface.staleUnits;
     const auto removed = unmappedUnits(surface.target.address, surface.MirrorBytes(), surface.unitBytes, units.size(), surface.depthMark);
     const auto reused = surface.ChangedBackingUnits();
     for (std::size_t unit = 0; unit < units.size(); ++unit) {
         if ((unit < written.size() && written[unit]) || removed[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
     }
-    if ((surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && anyUnit(written)) units.assign(units.size(), false);
+    if (clearing && anyUnit(written)) units.assign(units.size(), false);
     return units;
 }
 
@@ -5813,7 +6187,7 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     std::uint64_t generation = 0;
     GuestMemory::CollectWritesUncached(surface.target.address, static_cast<std::size_t>(planeBytes));
     const auto written = surface.WrittenUnits(resource, generation);
-    auto units = storableUnits(surface, surface.staleUnits, written);
+    auto units = storableUnits(surface, written);
     std::shared_ptr<StorageTexture> mirror;
     if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
     release(surface);
@@ -5834,6 +6208,12 @@ void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
 void retireStoringStale(DepthSurface& surface) {
     if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
     storeStaleDepth(surface, retire);
+}
+
+void retireReplaced(DepthSurface& surface, bool depthReplaced, bool stencilReplaced) {
+    if (!stencilReplaced) storeStaleStencil(surface);
+    if (depthReplaced) retire(surface);
+    else storeStaleDepth(surface, retire);
 }
 }
 
@@ -5859,11 +6239,7 @@ std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel) {
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples) {
     Require(extent.width != 0u && extent.width <= 16384u && extent.height != 0u && extent.height <= 16384u, "invalid multisample depth extent");
     Require((bytesPerTexel == 1u || bytesPerTexel == 2u || bytesPerTexel == 4u) && (samples == 2u || samples == 4u || samples == 8u), "unsupported multisample depth footprint");
-    const auto sampleBits = std::countr_zero(samples);
-    const auto pixelBits = 16u - std::countr_zero(bytesPerTexel) - sampleBits;
-    const auto widthBits = (pixelBits + ((sampleBits & 1u) == 0u ? 1u : 0u)) / 2u;
-    const auto blockWidth = 1u << widthBits;
-    const auto blockHeight = 1u << (pixelBits - widthBits);
+    const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel, samples);
     const auto width = static_cast<std::uint64_t>((extent.width + blockWidth - 1u) / blockWidth * blockWidth);
     const auto height = static_cast<std::uint64_t>((extent.height + blockHeight - 1u) / blockHeight * blockHeight);
     return width * height * bytesPerTexel * samples;
@@ -6044,7 +6420,7 @@ static bool surfaceFootprintOverlaps(const DepthSurface& surface, std::uint64_t 
     const auto& target = surface.target;
     const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
     const auto planeBytes = [&](std::uint32_t bytesPerTexel) { return DepthPlaneBytes(target, bytesPerTexel); };
-    return overlaps(target.address, planeBytes(d16 ? 2u : 4u)) || overlaps(target.stencilAddress, planeBytes(1u)) || (metadata && overlaps(target.htileAddress, DepthHtileBytes(target)));
+    return overlaps(target.address, planeBytes(d16 ? 2u : 4u)) || overlaps(target.stencilAddress, planeBytes(1u)) || (metadata && overlaps(surface.htileTarget.htileAddress, DepthHtileBytes(surface.htileTarget)));
 }
 
 RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
@@ -6056,14 +6432,12 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
     forgetReplacedCopies(address, end);
-    std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
-    publishRegisteredHtileFills();
+    forgetClearedHtiles(address, bytes);
     for (const auto& surface : surfaces()) {
-        const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
-        if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) {
-            if (keepsMetadata && surfaceFootprintOverlaps(*surface, address, end)) surface->ForgetMetadataClear();
-            continue;
-        }
+        const bool singleSample = surface->target.samples == 1u;
+        const auto& htile = surface->htileTarget;
+        if (singleSample && htile.htileAddress != 0u && htile.htileAddress < end && address < htile.htileAddress + DepthHtileBytes(htile)) surface->ForgetMetadataClear();
+        if (!surfaceFootprintOverlaps(*surface, address, end, !singleSample || !surface->retired)) continue;
         surface->active->store(false, std::memory_order_release);
         surface->hostWritten->store(false, std::memory_order_release);
         if (surface->retired) continue;
@@ -6151,7 +6525,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     auto* surface = drawnDepths.size() == 1u ? drawnDepths.front() : nullptr;
-    if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
+    if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || (depthWritten && surface->shaderClearSettled) || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
     surface->written = ++depthWrites;
     if (depthWritten && !mirrorable(target)) surface->depthUnstored = true;
     if (depthWritten && mirrorable(target)) {
@@ -6192,7 +6566,9 @@ const char* DepthTargetObligation(const Context& context, const DepthTarget& tar
         }
     }
     if (surface == nullptr || drawnDepths.size() != 1u || surface != drawnDepths.front()) return "another depth surface";
+    if (surface->htileTarget.htileAddress != target.htileAddress || surface->htileTarget.htileStencil != target.htileStencil) return "another HTILE";
     if (surface->pendingClear != 0u) return "a pending depth clear";
+    if (depthWritten && surface->shaderClearSettled) return "a shader clear to end for the other surfaces of the HTILE";
     if (depthWritten && mirrorable(target) && !surface->AnyStale()) return "marking a depth write";
     if (target.htileAddress != 0u) {
         const auto& cleared = clearedHtiles();
@@ -6287,6 +6663,47 @@ void claimTargetPlanes(const DepthTarget& target) {
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, DepthHtileBytes(target));
 }
 
+bool shaderClearsNoted = false;
+
+bool sharesShaderClear(const DepthSurface& surface, const DepthTarget& bound) {
+    if (!shaderClearsNoted || bound.htileAddress == 0u || bound.samples != 1u) return false;
+    return std::ranges::any_of(surfaces(), [&](const auto& other) {
+        const auto& htile = other->htileTarget;
+        return other.get() != &surface && other->shaderCleared && (other->MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && other->context.device == surface.context.device && htile.htileAddress == bound.htileAddress && HtileFillCovers(bound, htile.htileAddress, static_cast<std::size_t>(DepthHtileBytes(htile)));
+    });
+}
+
+void endShaderClears(const DepthSurface& surface, const DepthTarget& bound) {
+    if (!shaderClearsNoted || bound.htileAddress == 0u) return;
+    shaderClearsNoted = false;
+    for (const auto& other : surfaces()) {
+        const auto& htile = other->htileTarget;
+        if (other.get() != &surface && other->context.device == surface.context.device && htile.htileAddress == bound.htileAddress) {
+            if (other->shaderCleared && htile.samples == 1u && HtileFillCovers(htile, bound.htileAddress, static_cast<std::size_t>(DepthHtileBytes(bound)))) other->ForgetClear(other->MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT);
+            other->shaderCleared = false;
+        }
+        shaderClearsNoted = shaderClearsNoted || other->shaderCleared;
+    }
+}
+
+void publishShaderClear(const DepthTarget& bound) {
+    auto& covered = clearedHtiles()[bound.htileAddress];
+    covered = std::max(covered, static_cast<std::size_t>(DepthHtileBytes(bound)));
+    htileFillStates()[bound.htileAddress] = {++htileFillSerial, false};
+    publishRegisteredHtileFills();
+}
+
+void bindHtile(DepthSurface& surface, const DepthTarget& target) {
+    auto& bound = surface.htileTarget;
+    if (bound.htileAddress != target.htileAddress) {
+        const auto clears = surface.MetadataClears();
+        if (surface.shaderCleared && (clears & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) publishShaderClear(bound);
+        surface.ForgetClear(clears);
+        surface.shaderClearSettled = false;
+    }
+    bound = target;
+}
+
 bool startsFromMemory(const Context& context, const DepthTarget& target) {
     if (context.detiler == nullptr || !mirrorable(target) || aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT) != 2u) return false;
     const auto bytes = static_cast<std::size_t>(DepthPlaneBytes(target, 2u));
@@ -6310,16 +6727,28 @@ void storeResultsOverPlane(const DepthTarget& target) {
 }
 
 void bindSurface(const Context& context, DepthSurface* surface, const DepthTarget& target, bool created, bool cleared, VkImageAspectFlags htileCleared, bool depthWritten, bool stencilTested, bool stencilWritten, std::span<DepthSurface* const> drawing, bool retiled = false) {
-    if (surface->retired) surfacesSerial.fetch_add(1, std::memory_order_release);
+    const bool wasRetired = surface->retired;
+    if (wasRetired) surfacesSerial.fetch_add(1, std::memory_order_release);
     surface->retired = false;
     const auto owner = depthOwners().find({context.device, target.address});
     const bool inherits = owner != depthOwners().end() && owner->second.surface->active->load(std::memory_order_acquire) && !owner->second.surface->retired;
+    const bool joinsHtile = created || surface->htileTarget.htileAddress != target.htileAddress;
+    if (target.samples == 1u && !joinsHtile && surface->htileTarget.htileStencil && !target.htileStencil && (surface->MetadataClears() & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) surface->stencilFill = surface->clearStencil;
+    if (cleared && !joinsHtile && !wasRetired && surface->shaderClearSettled) {
+        cleared = false;
+        if (!depthWritten) publishShaderClear(target);
+    }
     surface->clearDepth = target.clearDepth;
     surface->clearStencil = target.clearStencil;
+    if (target.samples == 1u) bindHtile(*surface, target);
+    cleared = cleared || (joinsHtile && !surface->shaderCleared && sharesShaderClear(*surface, target));
+    const bool takesClear = cleared || surface->shaderCleared || (depthWritten && surface->shaderClearSettled) || (htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
     const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
+    const bool stencilResized = stencilRebound && stencilOwner != stencilOwners().end() && (stencilOwner->second.surface->target.extent.width != target.extent.width || stencilOwner->second.surface->target.extent.height != target.extent.height);
     const bool depthSupplied = takePlanes(*surface, created, clearAspects);
+    if (takesClear && depthWritten) endShaderClears(*surface, target);
     if (cleared || htileCleared != 0u) surface->expanded = false;
     retiled = retiled && !surface->AnyStale();
     if (created && !inherits && target.htileAddress == 0) surface->TakeStorage();
@@ -6335,11 +6764,16 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (created && (retiled || (!depthSupplied && !depthCleared && startsFromMemory(context, target)))) surface->unloadedPlanes |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (mirrorable(target)) {
         if (unorm16 && (surface->unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) storeResultsOverPlane(target);
-        surface->SyncFromMemory(mirrorResource(target), false, depthCleared);
+        surface->SyncForDraw(mirrorResource(target), depthCleared);
     }
-    if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
-    surface->TakeStencilStorage(created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
+    const bool stencilCleared = created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+    if (surface->StencilMirrorable()) {
+        if (!stencilResized) surface->StoreForeignStencil(stencilCleared);
+        surface->SyncStencilForDraw(stencilResource(target));
+    }
+    surface->TakeStencilStorage(stencilCleared);
     surface->ApplyFastClear();
+    if (takesClear) surface->shaderClearSettled = !depthWritten;
     if (stencilTested && surface->samplingActive) surface->RequireStencilProven();
     for (auto* previous : drawnDepths) {
         if (std::find(drawing.begin(), drawing.end(), previous) == drawing.end()) previous->written = ++depthWrites;
@@ -6472,7 +6906,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     if (htileCleared != 0u) {
         for (const auto& candidate : surfaces()) {
             if (candidate.get() == surface || candidate->context.device != context.device || !candidate->replacedHtile || !candidate->retired || !candidate->active->load(std::memory_order_acquire)) continue;
-            const auto& other = candidate->target;
+            const auto& other = candidate->htileTarget;
             if (other.htileAddress == target.htileAddress && other.htileStencil == target.htileStencil && DepthHtileBytes(other) == DepthHtileBytes(target)) {
                 candidate->replacementClear |= htileCleared;
                 if ((htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && mirrorable(other)) candidate->replacementDepthGeneration = GuestMemory::TrackerGeneration();
@@ -6482,6 +6916,8 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     }
     if (surface != nullptr) {
         auto savedClear = std::exchange(surface->replacementClear, 0u);
+        if (surface->htileTarget.htileAddress != target.htileAddress) savedClear = 0u;
+        if (!target.htileStencil) savedClear &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         if ((savedClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && surface->replacementDepthGeneration != 0u &&
             GuestMemory::OverwrittenAllSince_nid_no_patch(surface->target.address, static_cast<std::size_t>(surface->MirrorBytes()), surface->replacementDepthGeneration)) {
             savedClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -6917,6 +7353,47 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     return ranges;
 }
 
+bool StencilUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    return std::ranges::any_of(ranges, [](const auto& range) { return range.first < range.second && overlapsStalePlane(range.first, range.second); });
+}
+
+static std::atomic<void (*)(std::uint64_t address, std::size_t bytes, bool checked)> stencilUnwatchHookForTest{nullptr};
+
+void SetStencilUnwatchHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool checked)) {
+    stencilUnwatchHookForTest.store(hook, std::memory_order_release);
+}
+
+void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    if (!overlapsStalePlane(address, end)) return;
+    RequireGpuLockBeforeImports("the stencil unwatch hook");
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (!surface->stencilStale) continue;
+        const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
+        const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
+        if (stencilBegin >= end || address >= stencilEnd || !GuestMemory::Watched(stencilBegin, stencilBytes)) continue;
+        std::vector<std::byte> leaving;
+        if (GuestMemory::Accessible(reinterpret_cast<const void*>(stencilBegin), stencilBytes)) {
+            leaving.resize(stencilBytes);
+            GuestMemory::ReadCommittedUnsynced(stencilBegin, leaving);
+        }
+        const auto hook = stencilUnwatchHookForTest.load(std::memory_order_acquire);
+        if (hook != nullptr) hook(stencilBegin, stencilBytes, false);
+        const bool written = stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes);
+        if (hook != nullptr) hook(stencilBegin, stencilBytes, true);
+        if (written) {
+            retireStencil(*surface);
+            surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            surface->stencilGeneration = GuestMemory::TrackerGeneration();
+        } else if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) {
+            continue;
+        }
+        surface->stencilBaseline = std::move(leaving);
+    }
+}
+
 DepthPlaneStoreStatistics DepthPlaneStoreCounts() {
     const auto& counters = depthPlaneStoreCounters();
     DepthPlaneStoreStatistics statistics;
@@ -6973,8 +7450,7 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
         std::uint64_t generation = 0;
         GuestMemory::CollectWritesUncached(target.address, bytes);
         const auto written = surface.WrittenUnits(resource, generation);
-        const bool clearing = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-        auto units = storableUnits(surface, clearing ? std::vector<bool>(surface.staleUnits.size(), true) : surface.staleUnits, written);
+        auto units = storableUnits(surface, written);
         keepCommitted(target.address, bytes, surface.unitBytes, units);
         if (anyUnit(units)) read(surface, false, surface.unitBytes, units);
     };
@@ -7562,9 +8038,12 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
     forgetHtileReads(htileAddress, bytes);
     bool existing = false;
     bool completionCandidate = false;
+    const auto surfaceNote = pending != nullptr ? ++htileFillSerial : 0u;
+    if (pending != nullptr) pending->surfaceNote = surfaceNote;
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
-        if (surface->target.htileAddress != 0u && htileAddress < surface->target.htileAddress + DepthHtileBytes(surface->target) && surface->target.htileAddress < htileAddress + bytes) surface->expanded = false;
+        const auto& htile = surface->htileTarget;
+        if (htile.htileAddress != 0u && htileAddress < htile.htileAddress + DepthHtileBytes(htile) && htile.htileAddress < htileAddress + bytes) surface->expanded = false;
         if (surface->samplingActive && surface->target.htileAddress == htileAddress) {
             const auto& metadata = surface->sampling.initial[1];
             if (surface->target.stencilAddress != 0u) surface->sampling.Refuse("native multisample depth HTILE mask clear of a stencil surface is not implemented");
@@ -7585,9 +8064,10 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
             existing = true;
             continue;
         }
-        if (!HtileFillCovers(surface->target, htileAddress, bytes)) continue;
+        if (!HtileFillCovers(htile, htileAddress, bytes)) continue;
         if (surface->target.samples != 1u) surface->sampling.Refuse("native multisample depth fast-clear transition is not implemented");
-        surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
+        surface->NoteShaderClear(surfaceNote);
+        shaderClearsNoted = true;
         existing = true;
     }
     if (!existing) {
@@ -7597,6 +8077,7 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
             const auto previous = cleared.find(htileAddress);
             *pending = {htileAddress, ++htileFillSerial, previous != cleared.end() ? std::optional(previous->second) : std::nullopt, state.serial, state.pending};
             pending->spanId = spanId;
+            pending->surfaceNote = surfaceNote;
             state = {pending->serial, true};
         } else {
             state = {++htileFillSerial, false};
@@ -7627,8 +8108,9 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
 void CommitHtileFill(HtileFillNote& note) {
     if (note.serial != 0u) {
         std::lock_guard lock(surfacesMutex());
-        auto& states = htileFillStates();
-        if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) found->second.pending = false;
+        for (auto& [address, state] : htileFillStates()) {
+            if (state.serial == note.serial) state.pending = false;
+        }
     }
     if (note.copyBytes != 0u) forgetCopiesInside(note.copyAddress, note.copyBytes, note.copiesBefore);
     forgetPendingFillSpan(note.spanId);
@@ -7637,22 +8119,28 @@ void CommitHtileFill(HtileFillNote& note) {
 
 void DropHtileFill(HtileFillNote& note) noexcept {
     forgetPendingFillSpan(note.spanId);
+    if (note.surfaceNote != 0u) {
+        std::lock_guard lock(surfacesMutex());
+        for (const auto& surface : surfaces()) surface->DropShaderClear(note.surfaceNote);
+    }
     if (note.serial == 0u) {
         note = {};
         return;
     }
     {
         std::lock_guard lock(surfacesMutex());
+        auto& cleared = clearedHtiles();
         auto& states = htileFillStates();
-        if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) {
-            if (note.previousBytes.has_value()) {
-                clearedHtiles()[note.address] = *note.previousBytes;
-                found->second = {note.previousSerial, note.previousPending};
-            } else {
-                clearedHtiles().erase(note.address);
-            }
-            publishRegisteredHtileFills();
+        const auto found = states.find(note.address);
+        const auto whole = cleared.find(note.address);
+        if (note.previousBytes.has_value() && found != states.end() && found->second.serial == note.serial && whole != cleared.end()) {
+            whole->second = whole->second < note.copyBytes ? std::min(*note.previousBytes, whole->second) : *note.previousBytes;
+            found->second = {note.previousSerial, note.previousPending};
         }
+        for (const auto& [address, state] : states) {
+            if (state.serial == note.serial) cleared.erase(address);
+        }
+        publishRegisteredHtileFills();
     }
     note = {};
 }
@@ -7846,6 +8334,63 @@ namespace {
 
 thread_local bool depthCopySourceActive = false;
 
+struct SampledHtileTarget {
+    DepthTarget target;
+    SampledHtileClears taken;
+};
+
+std::vector<SampledHtileTarget> sampledHtileTargets(const Context& context, const GuestTextureResource& resource) {
+    std::vector<SampledHtileTarget> targets;
+    if (resource.dccAddress == 0u || resource.tileMode != TextureTileMode::kZ64KBX || !resource.dccPipeAligned || resource.mipCount != 1u) return targets;
+    const bool cube = resource.dimension == TextureDimension::kCube;
+    const bool layered = cube || (resource.dimension == TextureDimension::k2DArray && resource.depthOrLastArray != 0);
+    if (!layered && resource.dimension != TextureDimension::k2D && resource.dimension != TextureDimension::k2DArray) return targets;
+    std::lock_guard lock(surfacesMutex());
+    const auto take = [&](std::uint64_t address, std::uint64_t layer) {
+        const auto* surface = planeSurface(context.device, address);
+        if (surface == nullptr || surface->retired || surface->target.samples != 1u || surface->htileTarget.htileAddress == 0u) return;
+        const auto& target = surface->htileTarget;
+        const auto slicePitch = target.htileSlicePitch != 0u ? target.htileSlicePitch : DepthHtileBytes(target);
+        if (target.htileAddress == resource.dccAddress + layer * slicePitch) targets.push_back({target, surface->sampledClears});
+    };
+    if (!layered) {
+        take(resource.baseAddress, 0u);
+        return targets;
+    }
+    const auto geometry = DescribeSurface(resource);
+    const auto layers = cube ? std::max(resource.depthOrLastArray + 1u, 6u) : resource.depthOrLastArray + 1u;
+    for (auto layer = resource.baseArray; layer < layers; ++layer) take(resource.baseAddress + geometry.GuestLayerOffset(layer), layer);
+    return targets;
+}
+
+void takeSampledHtileClears(const Context& context, const GuestTextureResource& resource) {
+    for (const auto& [target, taken] : sampledHtileTargets(context, resource)) {
+        const auto changes = htileChangeCount(target);
+        const auto clears = readSampledHtileClears(context, target);
+        const bool takesStencil = target.htileStencil && target.stencilAddress != 0u;
+        if ((clears.depth == 0u || clears.depth == taken.depth) && (!takesStencil || clears.stencil == 0u || clears.stencil == taken.stencil)) continue;
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        const bool sampled = htileWordsSampled(target);
+        std::lock_guard lock(surfacesMutex());
+        if (!sampled || htileChangeCount(target) != changes) {
+            forgetSampledHtileRead(target.htileAddress, clears);
+            continue;
+        }
+        for (const auto& surface : surfaces()) {
+            const auto& htile = surface->htileTarget;
+            if (!surface->active->load(std::memory_order_acquire) || surface->retired || surface->context.device != context.device || surface->target.samples != 1u || htile.htileAddress != target.htileAddress || DepthHtileBytes(htile) != DepthHtileBytes(target)) continue;
+            const bool stencil = takesStencil && htile.htileStencil && surface->target.stencilAddress == target.stencilAddress;
+            const auto takes = [](std::uint64_t clear, std::uint64_t& taken) { return clear != 0u && std::exchange(taken, clear) != clear; };
+            VkImageAspectFlags aspects = 0u;
+            if (surface->target.address == target.address && takes(clears.depth, surface->sampledClears.depth)) aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (stencil && takes(clears.stencil, surface->sampledClears.stencil)) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (aspects == 0u) continue;
+            surface->expanded = false;
+            surface->NoteHtileClear(aspects);
+        }
+    }
+}
+
 }
 
 std::shared_ptr<Texture> DepthSurfaceFirstSample(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components) {
@@ -7867,6 +8412,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
         std::lock_guard lock(surfacesMutex());
         if (std::none_of(surfaces().begin(), surfaces().end(), held)) return nullptr;
     }
+    takeSampledHtileClears(context, resource);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, resource.baseAddress);
     std::unique_lock lock(surfacesMutex());
@@ -7983,12 +8529,13 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
 
 bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resource, const Texture* texture) {
     if ((resource.dimension != TextureDimension::k2D && resource.dimension != TextureDimension::k2DMsaa) || resource.baseArray != 0) return false;
+    takeSampledHtileClears(context, resource);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto address = resource.baseAddress;
     settlePendingHtileClear(context, address);
     std::lock_guard lock(surfacesMutex());
     auto* found = planeSurface(context.device, address);
-    if (found == nullptr || !found->Holds(texture)) return false;
+    if (found == nullptr || !found->Holds(texture) || (found->target.samples == 1u && found->pendingClear != 0u)) return false;
     if (!depthCopySourceActive) found->CheckCurrent();
     found->CheckResource(resource);
     return true;
@@ -8113,14 +8660,16 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
     settleImportsUnderFill(address, bytes);
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
+    if (HtileFillClears(pattern, false) == 0u) forgetClearedHtiles(address, bytes);
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
         const auto& target = surface->target;
         const bool touched = std::any_of(surface->sampling.initial.begin(), surface->sampling.initial.end(), [&](const auto& range) { return address < range.address + range.bytes && range.address < address + bytes && planeMappedUnder(surface->active, range, address, bytes); });
         const bool htileUnmapped = surface->samplingActive && surface->sampling.initial.size() > 1u && !planeMappedUnder(surface->active, surface->sampling.initial[1], address, bytes);
-        if (touched || surface->Overlaps(address, bytes) || (target.htileAddress != 0u && address < target.htileAddress + DepthHtileBytes(target) && target.htileAddress < address + bytes && !htileUnmapped)) surface->expanded = false;
-        if (surface->samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && surface->sampling.initial.size() > 2u) {
-            const auto& plane = surface->sampling.initial[2];
+        const auto& htile = surface->htileTarget;
+        if (touched || surface->Overlaps(address, bytes) || (htile.htileAddress != 0u && address < htile.htileAddress + DepthHtileBytes(htile) && htile.htileAddress < address + bytes && !htileUnmapped)) surface->expanded = false;
+        if (const auto* separate = surface->SeparateStencilPlane()) {
+            const auto& plane = *separate;
             if (address < plane.address + plane.bytes && plane.address < address + bytes && planeMappedUnder(surface->active, plane, address, bytes)) {
                 const auto value = StencilFillValue(pattern);
                 if (!PlaneFillCovers(plane.address, plane.bytes, address, bytes)) surface->sampling.Refuse("native multisample stencil plane partial fill transition is not implemented");
@@ -8188,10 +8737,10 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
             surface->sampling.Refuse("native multisample depth metadata fill transition is not implemented");
             if (!HtileFillCovers(target, address, bytes)) surface->htilePartlyFilled = true;
         }
-        if (HtileFillCovers(target, address, bytes)) {
-            const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+        if (HtileFillCovers(htile, address, bytes)) {
+            const VkImageAspectFlags written = VK_IMAGE_ASPECT_DEPTH_BIT | (htile.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
             surface->ForgetClear(written);
-            surface->NoteHtileClear(HtileFillClears(pattern, target.htileStencil));
+            surface->NoteHtileClear(HtileFillClears(pattern, htile.htileStencil));
             continue;
         }
         if (target.samples != 1) continue;
@@ -8226,6 +8775,14 @@ std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, s
     planes.ranges = std::move(remaining);
     publishStaleHull(planes);
     return discarded;
+}
+
+bool NativeStencilPlaneOver(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard lock(surfacesMutex());
+    return std::ranges::any_of(surfaces(), [&](const auto& surface) {
+        const auto* plane = surface->active->load(std::memory_order_acquire) ? surface->SeparateStencilPlane() : nullptr;
+        return plane != nullptr && address < plane->address + plane->bytes && plane->address < address + bytes;
+    });
 }
 
 void NoteDepthRenderControl(const DepthRenderControl& draw) {
@@ -8429,9 +8986,9 @@ void RetireDepthSurfaces(VkDevice device, std::uint64_t address, std::uint64_t b
     for (const auto& plane : overlapping) {
         auto* surface = plane.surface;
         if (surface->retired) continue;
+        const auto replaced = [&](std::uint64_t begin, std::uint64_t end) { return address <= begin && end <= address + bytes; };
         const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
-        if (!(address <= stencilBegin && stencilEnd <= address + bytes)) storeStaleStencil(*surface);
-        retire(*surface);
+        retireReplaced(*surface, replaced(surface->target.address, surface->DepthEnd()), replaced(stencilBegin, stencilEnd));
     }
 }
 
@@ -8620,8 +9177,7 @@ void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
         if (surface->context.device != device || surface->retired || !surface->CoveredBy(written, extents)) continue;
-        if (!surface->PlaneCoveredBy(true, written, extents)) storeStaleStencil(*surface);
-        retire(*surface);
+        retireReplaced(*surface, surface->PlaneCoveredBy(false, written, extents), surface->PlaneCoveredBy(true, written, extents));
         if (surface->target.samples == 1u || !surface->samplingActive || surface->hostWritten->load(std::memory_order_acquire)) continue;
         std::unique_lock guardLock(depthGuardMutex());
         surface->active->store(false, std::memory_order_release);

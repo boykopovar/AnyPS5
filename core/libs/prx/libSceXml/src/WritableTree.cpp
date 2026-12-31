@@ -21,8 +21,11 @@ bool IsSkippedTextType(std::uint32_t type) {
     return (~type & 7u) == 0;
 }
 
-void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, SeenOffsets& seenNodes) {
-    for (std::uint64_t current = offset; current != 0; current = reader.Sibling(current)) {
+void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* root, std::uint64_t offset, SeenOffsets& seenNodes) {
+    std::vector<std::pair<DomNode*, std::uint64_t>> pending{{root, offset}};
+    while (!pending.empty()) {
+        const auto [parent, current] = pending.back();
+        pending.pop_back();
         if (!seenNodes.Insert(current)) throw std::logic_error("libSceXml: a node cycle was not measured");
         const std::uint32_t type = reader.NodeType(current);
         DomNode* node = tree.CreateNode(type);
@@ -56,8 +59,10 @@ void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, s
         }
         node->parent = parent;
         parent->children.push_back(node);
+        const std::uint64_t sibling = reader.Sibling(current);
+        if (sibling != 0) pending.emplace_back(parent, sibling);
         const std::uint64_t child = reader.FirstChild(current);
-        if (child != 0) ConvertSubtree(tree, reader, node, child, seenNodes);
+        if (child != 0) pending.emplace_back(node, child);
     }
 }
 
@@ -69,8 +74,8 @@ DomNode* WritableTree::FlatNodeOwnerTable::Find(const DomNode* key) const noexce
     std::size_t index = Hash(key) & mask;
     for (;;) {
         const DomNode* cur = slots[index].get();
-        if (cur == key) return slots[index].get();
         if (cur == nullptr) return nullptr;
+        if (cur == key) return cur->type == InvalidNodeTypeValue ? nullptr : slots[index].get();
         index = (index + 1) & mask;
     }
 }
@@ -102,26 +107,23 @@ bool WritableTree::FlatNodeOwnerTable::Erase(const DomNode* key) noexcept {
     const std::size_t mask = slots.size() - 1;
     std::size_t index = Hash(key) & mask;
     for (;;) {
-        const DomNode* cur = slots[index].get();
+        DomNode* cur = slots[index].get();
         if (cur == nullptr) return false;
         if (cur == key) break;
         index = (index + 1) & mask;
     }
-    --count;
-    std::unique_ptr<DomNode> removed = std::move(slots[index]);
-    std::size_t hole = index;
-    for (;;) {
-        index = (index + 1) & mask;
-        if (!slots[index]) {
-            (void)removed;
-            return true;
-        }
-        const std::size_t ideal = Hash(slots[index].get()) & mask;
-        if (((hole - ideal) & mask) < ((index - ideal) & mask)) {
-            slots[hole] = std::move(slots[index]);
-            hole = index;
-        }
-    }
+    DomNode* node = slots[index].get();
+    if (node->type == InvalidNodeTypeValue) return false;
+    node->type = InvalidNodeTypeValue;
+    std::string().swap(node->name);
+    std::string().swap(node->value);
+    node->entityType = 0;
+    node->hasEntityText = false;
+    std::string().swap(node->entityText);
+    node->parent = nullptr;
+    std::vector<DomNode*>().swap(node->children);
+    std::vector<DomNode*>().swap(node->attributes);
+    return true;
 }
 
 WritableTree::WritableTree() {
@@ -311,7 +313,7 @@ bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* chil
             status = ErrorInvalidParameter;
             return false;
         }
-        if (refChild->parent != parent) {
+        if (refChild->parent != parent || std::find(parent->children.begin(), parent->children.end(), refChild) == parent->children.end()) {
             status = StatusNodeNotFound;
             return false;
         }
@@ -321,10 +323,6 @@ bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* chil
         parent->children.insert(parent->children.begin(), child);
     } else {
         const auto it = std::find(parent->children.begin(), parent->children.end(), refChild);
-        if (it == parent->children.end()) {
-            status = StatusNodeNotFound;
-            return false;
-        }
         parent->children.insert(it + 1, child);
     }
     child->parent = parent;
@@ -353,7 +351,7 @@ bool WritableTree::RemoveChild(DomNode* child, DomNode* parent, int& status) {
         status = ErrorInvalidParameter;
         return false;
     }
-    if (child->parent != parent) {
+    if (child->parent != parent || child->type == NodeTypeAttribute) {
         status = StatusNodeNotFound;
         return false;
     }

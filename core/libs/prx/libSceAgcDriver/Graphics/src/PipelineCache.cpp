@@ -219,6 +219,8 @@ PipelineCache::File PipelineCache::readFile(const std::filesystem::path& from) c
     return file;
 }
 
+static constexpr const char* StoppedGrowing = "it reached 4 GiB, where this driver stops adding pipelines";
+
 void PipelineCache::check(File& file) const {
     file.state = FileState::Invalid;
     if (file.contents.size() < sizeof(FileHeader)) {
@@ -232,6 +234,10 @@ void PipelineCache::check(File& file) const {
     }
     if (file.header.dataBytes != file.contents.size() - sizeof(FileHeader)) {
         file.invalidReason = "truncated";
+        return;
+    }
+    if (StopsGrowing(properties.vendorID, file.header.dataBytes)) {
+        file.invalidReason = StoppedGrowing;
         return;
     }
     const auto data = file.Payload();
@@ -569,8 +575,9 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return false;
     };
     const bool readsFile = !fileUnchanged || !pendingSeed.empty();
-    if (readsFile && onDisk.has_value() && !affordable(onDisk->dataBytes, onDisk->dataBytes)) return;
-    auto disk = readsFile ? readFile() : File{};
+    const bool dropped = readsFile && onDisk.has_value() && StopsGrowing(properties.vendorID, onDisk->dataBytes);
+    if (readsFile && !dropped && onDisk.has_value() && !affordable(onDisk->dataBytes, onDisk->dataBytes)) return;
+    auto disk = dropped ? File{FileState::Invalid, StoppedGrowing} : readsFile ? readFile() : File{};
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return;
@@ -725,6 +732,17 @@ std::uint64_t PipelineCache::MappedSaves() {
 
 std::uint64_t PipelineCache::MappedSaveWindows() {
     return mappedWindows.load(std::memory_order_relaxed);
+}
+
+bool PipelineCache::StopsGrowing(std::uint32_t vendorID, std::uint64_t dataBytes) {
+#ifdef _WIN32
+    constexpr std::uint32_t AmdVendor = 0x1002u;
+    return vendorID == AmdVendor && dataBytes > std::numeric_limits<std::uint32_t>::max();
+#else
+    static_cast<void>(vendorID);
+    static_cast<void>(dataBytes);
+    return false;
+#endif
 }
 
 std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, unsigned shift) {

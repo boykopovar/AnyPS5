@@ -428,6 +428,7 @@ struct Sock {
     std::uint64_t connectAttempt = 0;
 #endif
     bool aborted = false;
+    std::uint32_t aborts = 0;
     bool unboundReceiveStopped = false;
     bool oobInline = false;
     int reported_error = 0;
@@ -1072,7 +1073,16 @@ int connect_within(NativeSocket native, const sockaddr* address, NativeLength le
 #endif
 
 #ifdef _WIN32
-int wait_for_connect(NativeSocket native, int microseconds) {
+constexpr int CONNECT_ENDED = -2;
+
+bool socket_ended(int s, const Sock& socket) {
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    return current == g_socks.end() || current->second.native != socket.native || current->second.aborts != socket.aborts;
+}
+
+int wait_for_connect(int s, const Sock& socket, int microseconds) {
+    const NativeSocket native = socket.native->value;
     constexpr std::int64_t slice = 10000;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
     for (;;) {
@@ -1087,18 +1097,19 @@ int wait_for_connect(NativeSocket native, int microseconds) {
         const timeval limit{0, static_cast<long>(wait)};
         const int ready = ::select(0, nullptr, &writable, &failed, &limit);
         if (ready != 0 || wait == 0) return ready;
+        if (socket_ended(s, socket)) return CONNECT_ENDED;
         KernelReapRaisedDeliveries_nid_no_patch();
     }
 }
 
-short closed_stream_events(const Sock& socket, short native, short requested) {
-    if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
+short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
     native = static_cast<short>(native | (requested & POLLRDNORM));
-    return (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
+    return (owner.shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
 }
 #elif defined(__APPLE__)
-short closed_stream_events(const Sock& socket, short native, short requested) {
-    if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
+short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (owner.shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
     return static_cast<short>((native & ~POLLHUP) | (requested & POLLOUT));
 }
 #endif
@@ -1887,6 +1898,7 @@ int APS5_VABI sceNetSocketAbort(int s, int flags) {
         auto it = g_socks.find(s);
         if (it == g_socks.end()) return fail(NET_EBADF);
         it->second.aborted = true;
+        ++it->second.aborts;
         native = it->second.native;
     }
 #ifdef _WIN32
@@ -2045,6 +2057,13 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
             result = ::accept(listener.native->value,
                 addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
         } while (result == INVALID_NATIVE_SOCKET && host_timeout_ended_accept(*listener.native));
+#ifdef _WIN32
+        if (result == INVALID_NATIVE_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !listener.native->nonblock) {
+            const bool ended = socket_ended(s, listener);
+            WSASetLastError(ended ? WSAECONNABORTED : WSAEWOULDBLOCK);
+            if (ended) return result;
+        }
+#endif
         if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
 #ifdef _WIN32
         readShut = WSAGetLastError() == WSAEWOULDBLOCK;
@@ -2439,7 +2458,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     WSASetLastError(connectError);
     if (connectError == WSAEWOULDBLOCK) {
         if (socket.native->nonblock) return fail(NET_EINPROGRESS);
-        const int ready = wait_for_connect(socket.native->value, connectTimeout);
+        const int ready = wait_for_connect(s, socket, connectTimeout);
+        if (ready == CONNECT_ENDED) return fail(NET_ECONNABORTED);
         if (ready < 0) return fail(native_error());
         if (ready == 0) {
             socket.native->connectExpired = true;
@@ -3191,6 +3211,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             return fail(native_error());
     } else if (optname == NET_SO_SCE_CONNECTTIMEO) {
         if (value < 0) return fail(NET_EINVAL);
+        value = value > 2147483647 - 999 ? 2147483647 : (value + 999) / 1000 * 1000;
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
@@ -3936,6 +3957,10 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         Sock socket;
         std::shared_ptr<void> kernelOwner;
         NativeSocket native = INVALID_NATIVE_SOCKET;
+
+        const KernelSocketPoll::NativeOwner* Owner() const {
+            return kernelOwner ? static_cast<const KernelSocketPoll::NativeOwner*>(kernelOwner.get()) : socket.native.get();
+        }
     };
     const auto deadline = timeout > 0
         ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
@@ -3966,6 +3991,8 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             std::uintptr_t native = 0;
             if (KernelLookupSocketNative_nid_no_patch(watch.descriptor, &watch.kernelOwner, &native)) {
                 watch.native = static_cast<NativeSocket>(native);
+                KernelSocketPoll::Description description{};
+                if (KernelDescribeSocket_nid_no_patch(watch.descriptor, &description)) watch.socket.type = description.type;
                 watches.push_back(std::move(watch));
             } else {
                 closedWatches.push_back(std::move(watch));
@@ -4026,14 +4053,14 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
 #ifdef _WIN32
         const int ready_count = descriptors.empty() ? 0 : WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
         for (std::size_t index = 0; index < descriptors.size(); ++index)
-            if (!watches[index].kernelOwner)
-                descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
 #else
         const int ready_count = descriptors.empty() ? 0 : ::poll(descriptors.data(), descriptors.size(), wait_ms);
 #ifdef __APPLE__
         for (std::size_t index = 0; index < descriptors.size(); ++index)
-            if (!watches[index].kernelOwner)
-                descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
 #endif
 #endif
         if (ready_count < 0) return fail(native_error());

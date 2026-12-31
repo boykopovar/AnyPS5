@@ -287,11 +287,13 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/FirstError.hpp"
+#include "prx/libSceNKWebKit/src/HistoryItemAbi.hpp"
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
+#include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 #include "prx/libSceNKWebKit/src/WtfRunLoopAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
@@ -419,6 +421,10 @@ ProcessPool& PoolOf(const Page& page) {
     return static_cast<ProcessPool&>(page.loader->Context());
 }
 
+Preferences& PreferencesOf(const Page& page) {
+    return static_cast<Preferences&>(*page.preferences);
+}
+
 void DidFinishLaunching(ProcessPool& pool, WebProcess& process) {
     if (!process.running) return;
     process.identifier = NextProcessIdentifier();
@@ -450,8 +456,31 @@ void RunOnMainRunLoop(std::function<void()> task) {
     else DispatchOnMainRunLoop(std::move(task));
 }
 
+void LeavePage(const DocumentLoad& load) {
+    if (load.content.document) Dom::LeavePage(*load.content.document);
+}
+
+void Drop(std::shared_ptr<DocumentLoad>& load) {
+    if (load) LeavePage(*load);
+    load = nullptr;
+}
+
 std::shared_ptr<DocumentLoad> MakeLoad() {
-    return {new DocumentLoad, [](DocumentLoad* load) { RunOnMainRunLoop([load] { delete load; }); }};
+    return {new DocumentLoad, [](DocumentLoad* load) {
+        RunOnMainRunLoop([load] {
+            LeavePage(*load);
+            delete load;
+        });
+    }};
+}
+
+std::shared_ptr<WebCoreAbi::Settings> MakeSettings() {
+    return {WebCoreAbi::CreateSettings().release(), [](WebCoreAbi::Settings* settings) { RunOnMainRunLoop([settings] { WebCoreAbi::SettingsRelease()(settings); }); }};
+}
+
+void ReadContent(DocumentLoad& load, const char* function) {
+    LeavePage(load);
+    load.content = ReadDocument(load.source, load.settings, load.pageSettings ? &load.pageSettings->Started() : nullptr, function);
 }
 
 template <typename TAccess>
@@ -462,19 +491,37 @@ auto Locked(std::mutex& mutex, TAccess access) {
 
 void Read(DocumentLoad& load, const std::string& address, const char* function) {
     load.source.url = ParseURL(address).url;
-    load.content = ReadDocument(load.source, load.settings, function);
+    ReadContent(load, function);
     if (!load.content.decoded.usesDefaultEncoding) RequireEncoding(load, function);
 }
 
+void InsertInOrder(std::deque<NumberedMessage>& messages, NumberedMessage message) {
+    const auto later = std::ranges::upper_bound(messages, message.number, {}, &NumberedMessage::number);
+    messages.insert(later, std::move(message));
+}
+
+bool HasEnded(const std::weak_ptr<WebProcess>& process) {
+    const auto existing = process.lock();
+    return !existing || !existing->running;
+}
+
+bool IsSameProcess(const std::weak_ptr<WebProcess>& first, const std::weak_ptr<WebProcess>& second) {
+    return !first.owner_before(second) && !second.owner_before(first);
+}
+
 }  // namespace
+
+bool WebProcess::MustWait(std::uint64_t message) const {
+    return synchronousMessages != 0 || (!waitingMessages.empty() && waitingMessages.front().number < message);
+}
 
 void WebProcess::DidAnswerSynchronousMessage() {
     --synchronousMessages;
     FirstError error;
     while (synchronousMessages == 0 && !waitingMessages.empty()) {
-        const auto deliver = std::move(waitingMessages.front());
+        const auto message = std::move(waitingMessages.front());
         waitingMessages.pop_front();
-        error.Keep(deliver);
+        error.Keep(message.deliver);
     }
     error.Throw();
 }
@@ -483,6 +530,21 @@ WebProcess::~WebProcess() {
     FirstError error;
     error.Keep([this] { AnswerOpenQuestions(); });
     ThrowOnMainRunLoop(error);
+}
+
+void WebProcess::Join(Page& page) {
+    const std::lock_guard lock(questionsMutex);
+    pages.push_back(&page);
+}
+
+void WebProcess::Leave(Page& page) {
+    const std::lock_guard lock(questionsMutex);
+    std::erase(pages, &page);
+}
+
+bool WebProcess::IsReadable() const {
+    const std::lock_guard lock(questionsMutex);
+    return running && !pages.empty();
 }
 
 std::optional<std::uint64_t> WebProcess::Ask(Answer& answer) {
@@ -509,36 +571,84 @@ void WebProcess::AnswerOpenQuestions() {
     error.Throw();
 }
 
+WebCoreAbi::Settings& LaunchSettings::Started() {
+    if (!settings) settings = MakeSettings();
+    if (const auto apply = std::exchange(start, nullptr)) apply(*settings);
+    return *settings;
+}
+
+void PageLoader::Link::Show(Load load) {
+    if (document) LeavePage(*document);
+    document = std::move(load);
+}
+
 void PageLoader::Link::ForgetDocuments() {
-    document = nullptr;
+    Show(nullptr);
     if (!page) return;
-    page->loader->policyLoad = nullptr;
-    page->loader->provisionalLoad = nullptr;
+    Drop(page->loader->policyLoad);
+    Drop(page->loader->provisionalLoad);
     page->loader->loadWithWaitingTitle = nullptr;
 }
 
 void PageLoader::Link::Dispatch(std::shared_ptr<Link> link, std::function<void()> message) {
-    DispatchOnMainRunLoop([link = std::move(link), message = std::move(message)] {
-        link->heldMessages.push_back(message);
-        link->DeliverHeldMessage();
-    });
+    DispatchOnMainRunLoop([link = std::move(link), message = std::move(message)] { link->Receive(message); });
+}
+
+void PageLoader::Link::Receive(std::function<void()> message) {
+    static std::uint64_t lastMessage = 0;
+    heldMessages.push_back({++lastMessage, std::move(message)});
+    DeliverHeldMessage();
 }
 
 void PageLoader::Link::DeliverHeldMessage() {
     if (messageHolds || heldMessages.empty()) return;
     const auto message = std::move(heldMessages.front());
     heldMessages.pop_front();
-    message();
+    deliveredMessage = message.number;
+    message.deliver();
 }
 
 void PageLoader::Link::Release(const std::shared_ptr<Link>& link) {
-    if (--link->messageHolds) return;
+    if (!--link->messageHolds) DispatchDeliveries(link);
+}
+
+void PageLoader::Link::DispatchDeliveries(const std::shared_ptr<Link>& link) {
     for (; link->pendingDeliveries < link->heldMessages.size(); ++link->pendingDeliveries) {
         DispatchOnMainRunLoop([link] {
             --link->pendingDeliveries;
             link->DeliverHeldMessage();
         });
     }
+}
+
+void PageLoader::Link::DeliverToWebProcess(const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, const std::function<void()>& message) {
+    const auto receiving = receiver.lock();
+    const auto number = link->deliveredMessage;
+    if (HasEnded(receiver) || !receiving->MustWait(number)) return message();
+    InsertInOrder(receiving->waitingMessages, {number, [link, receiver, message, number] {
+        auto& held = link->heldMessages;
+        if (!HasEnded(receiver) && (link->messageHolds || (!held.empty() && held.front().number < number))) {
+            InsertInOrder(held, {number, [link, receiver, message] { DeliverToWebProcess(link, receiver, message); }});
+            if (!link->messageHolds) DispatchDeliveries(link);
+            return;
+        }
+        link->deliveredMessage = number;
+        message();
+    }});
+}
+
+void PageLoader::Link::RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, std::function<void()> task) {
+    const auto number = link->deliveredMessage;
+    const auto& waiting = other->heldMessages;
+    if (HasEnded(receiver) || waiting.empty() || waiting.front().number > number) return task();
+    ++link->messageHolds;
+    const auto finish = [link, task = std::move(task)] {
+        Release(link);
+        task();
+        while (!link->messageHolds && !link->heldMessages.empty()) link->DeliverHeldMessage();
+    };
+    InsertInOrder(other->heldMessages, {number, [other, receiver, finish] { DeliverToWebProcess(other, receiver, finish); }});
+    if (!other->messageHolds) DispatchDeliveries(other);
 }
 
 void PageLoader::Link::Present() {
@@ -548,6 +658,10 @@ void PageLoader::Link::Present() {
     if (canAskAgainInside) presentationCallback.reset();
     callback(nullptr, context);
     if (!canAskAgainInside) presentationCallback.reset();
+}
+
+bool PageLoader::Link::CanPresent(const std::weak_ptr<WebProcess>& asked) const {
+    return page && !page->isClosed && !HasEnded(asked);
 }
 
 void PageLoader::Link::EndPresentation() {
@@ -571,9 +685,10 @@ PageLoader::MessageHold::~MessageHold() noexcept(false) {
 
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
     : page(page), pageLoadState(page), process(std::move(process)), isAttachedToProcess(this->process->running), link(std::make_shared<Link>(&page)) {
-    this->process->pages.push_back(&page);
+    this->process->Join(page);
     static_cast<PageGroup&>(*page.configuration->pageGroup).pages.push_back(&page);
     page.preferences = page.configuration->preferences;
+    PreferencesOf(page).AddPage(*this);
     page.inspector = Make<Inspector>();
     page.inspector->page = &page;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).page = &page;
@@ -586,6 +701,7 @@ PageLoader::~PageLoader() {
     activeListener = nullptr;
     FirstError error;
     if (!page.isClosed) error.Keep([this] { Close(); });
+    PreferencesOf(page).RemovePage(*this);
     std::erase(static_cast<PageGroup&>(*page.configuration->pageGroup).pages, &page);
     replaceProcess(std::make_shared<WebProcess>());
     ThrowOnMainRunLoop(error);
@@ -604,9 +720,32 @@ PageLoader& PageLoader::OfMutable(const void* pageRef, const char* function) {
 
 void PageLoader::InitializeWebPage() {
     if (!hasRunningProcess()) return;
+    startSettings();
     post([isFocused = page.view && page.view->isFocused, defaultEncoding = documentSettings().defaultEncoding](PageLoader& loader) {
         loader.didCreateMainFrame(isFocused, defaultEncoding);
     });
+}
+
+void PageLoader::SetPreferences(Retained<Object> preferences) {
+    if (page.preferences.Get() == preferences.Get()) return;
+    PreferencesOf(page).RemovePage(*this);
+    page.preferences = std::move(preferences);
+    PreferencesOf(page).AddPage(*this);
+    PreferencesDidChange();
+}
+
+void PageLoader::PreferencesDidChange() {
+    changeSettings([preferences = PreferencesOf(page).ExactCopy(), supportsAsyncScrolling = supportsAsyncScrolling](WebCoreAbi::Settings& changed) {
+        WebCoreAbi::ApplyPreferences(changed, *preferences, supportsAsyncScrolling);
+    });
+}
+
+void PageLoader::BackgroundExtendsBeyondPageDidChange() {
+    changeSettings([extends = page.backgroundExtendsBeyondPage](WebCoreAbi::Settings& changed) { changed.values.backgroundShouldExtendBeyondPage = extends; });
+}
+
+void PageLoader::UseFixedLayoutDidChange() {
+    changeSettings([isFixed = page.useFixedLayout](WebCoreAbi::Settings& changed) { changed.values.fixedElementsLayoutRelativeToFrame = isFixed; });
 }
 
 void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function) {
@@ -614,10 +753,11 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     const auto protectedPage = Retained<Page>::Share(&page);
     if (baseURL.empty()) baseURL = "about:blank";
     const auto load = loadOfData(data, mimeType, encoding, baseURL, function);
-    const auto start = startOf(load, baseURL, function);
+    readBeforeStart(*load, baseURL, function);
 
     const MessageHold hold({link});
     if (!hasRunningProcess()) launchProcess(function);
+    const auto start = startOf(load, baseURL, function);
     load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
@@ -630,13 +770,14 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
     const auto protectedPage = Retained<Page>::Share(&page);
     if (baseURL.empty()) baseURL = "about:blank";
     const auto load = loadOfData(data, "text/html", encoding, baseURL, function);
-    const auto start = startOf(load, baseURL, function);
+    readBeforeStart(*load, baseURL, function);
     const auto unreachable = unreachableURL ? std::optional(ParseURL(*unreachableURL).text) : std::nullopt;
     if (unreachable && !unreachable->empty()) load->unreachableURL = unreachable;
 
     const MessageHold hold({link});
     isLoadingAlternateHTMLForFailedLoad = isHandlingFailedLoad;
     if (!hasRunningProcess()) launchProcess(function);
+    const auto start = startOf(load, baseURL, function);
 
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.SetPendingAPIRequest({0, unreachable});
@@ -661,12 +802,12 @@ void PageLoader::GoToItem(const Retained<BackForwardListItem>& item, const char*
     if (!current) GuestFault_nid_no_patch(function);
 
     const auto load = MakeLoad();
-    load->url = item->url.value_or(std::string());
+    load->url = item->Address().value_or(std::string());
     load->targetItem = item;
     if (current.Get() != item.Get()) load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({load->navigation ? load->navigation->navigationID : 0, item->url});
+    pageLoadState.SetPendingAPIRequest({load->navigation ? load->navigation->navigationID : 0, item->Address()});
     const bool isKnownToWebProcess = std::ranges::any_of(process->pages, [&item](const Page* other) {
         return static_cast<const BackForwardList&>(*other->backForwardList).Contains(*item);
     });
@@ -685,15 +826,22 @@ PageLoader::Load PageLoader::loadOfData(const std::vector<std::uint8_t>& data, c
     auto load = MakeLoad();
     load->url = request.text;
     load->mimeType = mimeType;
-    load->source = {data, encoding ? *encoding : std::u16string(), {}, isMarkup};
+    load->source = {data, encoding ? *encoding : std::u16string(), {}, isMarkup, std::u16string(mimeType.begin(), mimeType.end())};
     load->settings = documentSettings();
     load->usesNetwork = IsOfNetwork(request);
     return load;
 }
 
-PageLoader::Message PageLoader::startOf(const Load& load, const std::string& address, const char* function) {
-    const bool isRead = _ZN3WTF13isMainRunLoopEv();
-    if (isRead) Read(*load, address, function);
+void PageLoader::readBeforeStart(DocumentLoad& load, const std::string& address, const char* function) {
+    if (!_ZN3WTF13isMainRunLoopEv()) return;
+    if (!hasRunningProcess()) startSettings();
+    load.pageSettings = settings;
+    Read(load, address, function);
+}
+
+PageLoader::Message PageLoader::startOf(const Load& load, const std::string& address, const char* function) const {
+    const bool isRead = _ZN3WTF13isMainRunLoopEv() && load->pageSettings == settings;
+    load->pageSettings = settings;
     return [load, address, function, isRead](PageLoader& loader) {
         if (!isRead) Read(*load, address, function);
         loader.webPageLoadData(load);
@@ -713,18 +861,26 @@ void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFun
         const auto error = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<Error>(u"", 0, u"", "");
         return callback(error.Get(), context);
     }
-    runInOrder([link = link, asked = std::weak_ptr(process), callback, context] {
-        const auto isAwaited = [link, asked] {
-            const auto presenting = asked.lock();
-            return link->page && !link->page->isClosed && presenting && presenting->running;
-        };
-        link->presentationCallback.emplace(callback, context);
-        if (!isAwaited()) return link->EndPresentation();
-        FireTimerOnMainRunLoop([link, isAwaited, timer = ++link->lastPresentationTimer] {
-            if (link->waitingTasks || !isAwaited() || link->lastPresentationTimer != timer) return;
-            const auto protectedPage = Retained<Page>::Share(link->page);
-            link->Present();
-        });
+    runInOrder([link = link, asked = currentProcess(), callback, context] {
+        const bool isLate = link->presentationCallback && !IsSameProcess(link->presentingProcess, asked) && !link->CanPresent(asked);
+        if (!isLate) {
+            link->presentationCallback.emplace(callback, context);
+            link->presentingProcess = asked;
+            if (!link->CanPresent(asked)) return link->EndPresentation();
+        }
+        if (!isLate || link->presentationIsDue) {
+            link->presentationIsDue = false;
+            FireTimerOnMainRunLoop([link, timer = ++link->lastPresentationTimer] {
+                if (link->lastPresentationTimer != timer || !link->CanPresent(link->presentingProcess)) return;
+                if (link->waitingTasks) {
+                    link->presentationIsDue = true;
+                    return;
+                }
+                const auto protectedPage = Retained<Page>::Share(link->page);
+                link->Present();
+            });
+        }
+        if (isLate && ProgramWebKitVersion() == WebKitVersion::V616) callback(nullptr, context);
     });
 }
 
@@ -744,10 +900,21 @@ void PageLoader::DidChangeBackForwardList(const Retained<BackForwardListItem>& a
         const auto removedItems = removed.empty() ? nullptr : Make<Array>(std::move(removed));
         loaderClient->didChangeBackForwardList(&page, added.Get(), removedItems.Get(), loaderClient->base.clientInfo);
     }
+    updateCanGoBackAndForward();
+}
+
+void PageLoader::RestoreBackForwardList(SessionHistory history) {
+    if (!history.currentIndex) return;
+    const auto protectedPage = Retained<Page>::Share(&page);
+    static_cast<BackForwardList&>(*page.backForwardList).Restore(std::move(history.items), *history.currentIndex);
+    updateCanGoBackAndForward();
+}
+
+void PageLoader::updateCanGoBackAndForward() {
     const PageLoadState::Transaction transaction(pageLoadState);
     const auto& list = static_cast<const BackForwardList&>(*page.backForwardList);
     pageLoadState.SetCanGoBack(list.BackCount() != 0);
-    pageLoadState.SetCanGoForward(list.ForwardCount() != 0);
+    pageLoadState.SetCanGoForward(list.ItemFromCurrent(1).Get() != nullptr);
 }
 
 void PageLoader::LogBackNavigation(std::size_t delta) {
@@ -824,9 +991,31 @@ void PageLoader::Terminate() {
 }
 
 DocumentSettings PageLoader::documentSettings() const {
-    const auto& preferences = static_cast<const Preferences&>(*page.preferences);
+    const Preferences& preferences = PreferencesOf(page);
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
-        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled")};
+        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
+        {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
+            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))},
+        PoolOf(page).secureSchemes};
+}
+
+void PageLoader::startSettings() {
+    if (ProgramWebKitVersion() != WebKitVersion::V613) return;
+    const Preferences& preferences = PreferencesOf(page);
+    supportsAsyncScrolling = WebCoreAbi::SupportsAsyncScrolling(preferences);
+    if (!settings) settings = std::make_shared<LaunchSettings>();
+    settings->SetStart([preferences = preferences.ExactCopy(), page = WebCoreAbi::PageStart{page.backgroundExtendsBeyondPage, page.useFixedLayout}](WebCoreAbi::Settings& started) {
+        WebCoreAbi::StartPage(started, *preferences, page);
+    });
+    if (_ZN3WTF13isMainRunLoopEv()) settings->Started();
+}
+
+void PageLoader::changeSettings(LaunchSettings::Change change) {
+    if (!hasRunningProcess() || !settings) return;
+    dispatchToWebPage([settings = settings, sender = std::weak_ptr(process), change = std::move(change)] {
+        const auto sending = sender.lock();
+        if (sending && sending->running) change(settings->Started());
+    });
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -869,9 +1058,11 @@ bool PageLoader::HasUserStyle() const {
 
 void PageLoader::AskForDocument(const PageLoader* shown, DocumentAnswer answer, bool endsWithCommit) {
     const auto read = std::make_shared<AskedDocument>();
-    if (shown && shown->process == process) {
-        dispatchToWebPage([shown = shown->link, userContent = shown->page.configuration->userContentController, read] {
-            *read = {shown->document, shown->page ? shown->page->loader->provisionalLoad : nullptr, shown->emptyDocument, HasStyleSheets(userContent.Get())};
+    if (shown && isInProcessOf(*shown)) {
+        dispatchToWebPage([link = link, shown = shown->link, receiver = currentProcess(), userContent = shown->page.configuration->userContentController, read] {
+            Link::RunAfterEarlierMessagesOf(shown, link, receiver, [shown, userContent, read] {
+                *read = {shown->document, shown->page ? shown->page->loader->provisionalLoad : nullptr, shown->emptyDocument, HasStyleSheets(userContent.Get())};
+            });
         });
     }
     AskWebPage([read, answer = std::move(answer)](bool isFromWebPage) { answer(isFromWebPage, isFromWebPage ? *read : AskedDocument()); }, endsWithCommit);
@@ -935,14 +1126,23 @@ bool PageLoader::hasRunningProcess() const {
     return !page.isClosed && isAttachedToProcess;
 }
 
+std::weak_ptr<WebProcess> PageLoader::currentProcess() const {
+    const std::lock_guard lock(questionsMutex);
+    return process;
+}
+
 std::shared_ptr<WebProcess> PageLoader::replaceProcess(std::shared_ptr<WebProcess> next) {
     const std::lock_guard lock(questionsMutex);
     return std::exchange(process, std::move(next));
 }
 
+bool PageLoader::isInProcessOf(const PageLoader& other) const {
+    return IsSameProcess(currentProcess(), other.currentProcess());
+}
+
 bool PageLoader::HasReadableWebPage() const {
     if (ProgramWebKitVersion() == WebKitVersion::V610) return hasRunningProcess();
-    return process->running && !process->pages.empty() && !isWebPageClosed;
+    return !isWebPageClosed && Locked(questionsMutex, [this] { return process->IsReadable(); });
 }
 
 void PageLoader::dispatchInOrder(std::function<void()> message) {
@@ -960,7 +1160,7 @@ void PageLoader::runInOrder(std::function<void()> task) {
 }
 
 std::function<void()> PageLoader::deliveryOf(Message message) const {
-    return [link = link, sender = std::weak_ptr(process), message = std::move(message)] {
+    return [link = link, sender = currentProcess(), message = std::move(message)] {
         const auto sending = sender.lock();
         if (!link->page || link->page->isClosed || !sending || !sending->running) return;
         const auto protectedPage = Retained<Page>::Share(link->page);
@@ -973,11 +1173,7 @@ void PageLoader::post(Message message) {
 }
 
 void PageLoader::dispatchToWebPage(std::function<void()> message) {
-    dispatchInOrder([receiver = std::weak_ptr(process), message = std::move(message)] {
-        const auto receiving = receiver.lock();
-        if (receiving && receiving->synchronousMessages != 0) receiving->waitingMessages.push_back(message);
-        else message();
-    });
+    dispatchInOrder([link = link, receiver = currentProcess(), message = std::move(message)] { Link::DeliverToWebProcess(link, receiver, message); });
 }
 
 void PageLoader::postToWebPage(Message message) {
@@ -1039,6 +1235,7 @@ void PageLoader::launchProcess(const char* function) {
         launched->running = true;
         launched->context = Retained<Object>::Share(&pool);
         launched->connection = Make<Connection>();
+        launched->objectIdentifier = WtfAbi::GenerateObjectIdentifier();
         dispatchInOrder([launching = std::weak_ptr(launched), sharedPool = Retained<ProcessPool>::Share(&pool)] {
             if (const auto process = launching.lock()) DidFinishLaunching(*sharedPool, *process);
         });
@@ -1052,7 +1249,7 @@ void PageLoader::launchProcess(const char* function) {
     previous = nullptr;
     if (page.isClosed) return error.Throw();
     const bool hasJoined = std::ranges::find(process->pages, &page) != process->pages.end();
-    if (!hasJoined) process->pages.push_back(&page);
+    if (!hasJoined) process->Join(page);
     Locked(questionsMutex, [this] { isAttachedToProcess = true; });
     if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
@@ -1062,7 +1259,7 @@ void PageLoader::launchProcess(const char* function) {
 
 void PageLoader::leaveProcess() {
     const auto left = process;
-    std::erase(left->pages, &page);
+    left->Leave(page);
     left->MaybeShutDown();
 }
 
@@ -1082,6 +1279,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.activeDOMObjectsAndAnimationsSuspended = false;
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
+    settings = nullptr;
     FirstError error;
     error.Keep([this] { endPresentation(); });
     page.inspector->page = nullptr;
@@ -1349,6 +1547,12 @@ void PageLoader::didFinishLoad(const Load& load) {
     if (!tellsClientInTransaction) tellClient();
 }
 
+void PageLoader::didDisplayInsecureContent() {
+    const PageLoadState::Transaction transaction(pageLoadState);
+    pageLoadState.DidDisplayInsecureContent();
+    pageLoadState.CommitChanges();
+}
+
 void PageLoader::logDiagnosticMessage(std::u16string_view message, std::u16string_view description) {
     const auto client = diagnosticLoggingClient;
     if (!client.logDiagnosticMessage) return;
@@ -1406,7 +1610,7 @@ void PageLoader::webPageLoadData(const Load& load) {
     const auto& shown = link->document;
     if (shown && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(shown->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
-    const auto isOfCurrentItem = [this](const std::optional<std::string>& url) { return currentItem && (url == currentItem->url || url == currentItem->originalURL); };
+    const auto isOfCurrentItem = [this](const std::optional<std::string>& url) { return currentItem && (url == currentItem->Address() || url == currentItem->OriginalAddress()); };
     load->reloadsCurrentItem = isOfCurrentItem(load->url);
     load->isBlobOfShownDocument = shown && IsBlobOf(ParseURL(load->url), ParseURL(shown->url));
     if (load->IsAlternate()) {
@@ -1415,7 +1619,9 @@ void PageLoader::webPageLoadData(const Load& load) {
         const bool reloadsItemOfQuestion = policyLoad && policyLoad->targetItem && load->unreachableURL == policyLoad->url;
         if (reloadsItemOfQuestion || (webPageReloads && !load->reloadsCurrentItem && isOfCurrentItem(load->unreachableURL))) load->targetItem = nextItem;
     }
-    if (std::exchange(policyLoad, load)) webPageReloads = false;
+    if (policyLoad) webPageReloads = false;
+    Drop(policyLoad);
+    policyLoad = load;
     webPageCancelProvisionalLoad();
     if (load->IsAlternate()) {
         webPageTellWaitingTitle();
@@ -1455,13 +1661,15 @@ void PageLoader::webPageLoadItem(const Load& load) {
     load->isFirstPageOfProcess = !link->document;
     if (load->isFirstPageOfProcess && ParseURL(load->url).scheme == "about")
         NotImplemented_nid_no_patch("NKWebKit page load: an item with an about address as the first page of a process");
+    Drop(policyLoad);
     policyLoad = load;
     webPageCancelProvisionalLoad();
     post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
 }
 
 void PageLoader::webPageIgnorePolicyLoad(Message next) {
-    const auto ignored = std::exchange(policyLoad, nullptr);
+    const auto ignored = policyLoad;
+    Drop(policyLoad);
     if (ignored) webPageReloads = false;
     if (ignored && ignored->targetItem && currentItem) webPageMoveList(currentItem, std::move(next));
     else next(*this);
@@ -1475,8 +1683,9 @@ void PageLoader::webPageStopLoading(Message next) {
 }
 
 void PageLoader::webPageCancelProvisionalLoad() {
-    const auto load = std::exchange(provisionalLoad, nullptr);
+    const auto load = provisionalLoad;
     if (!load) return;
+    Drop(provisionalLoad);
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFailProvisionalLoad(load); });
     post(&PageLoader::didFinishProgress);
@@ -1500,18 +1709,23 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     const auto& userContent = static_cast<const UserContentController&>(*page.configuration->userContentController);
     if (!userContent.userScripts.empty()) NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
-    if (auto settings = documentSettings(); settings != load->settings) {
-        load->settings = std::move(settings);
-        load->content = ReadDocument(load->source, load->settings, "NKWebKit page load");
+    if (auto current = documentSettings(); current != load->settings) {
+        load->settings = std::move(current);
+        ReadContent(*load, "NKWebKit page load");
     }
     RequireEncoding(*load, "NKWebKit page load");
     if (currentItem && link->document && !link->document->IsAlternate()) currentItem->processWithCachedPage = process;
     provisionalLoad = nullptr;
-    link->document = load;
+    link->Show(load);
     if (load->targetItem) {
         currentItem = load->targetItem;
     } else if (load->IsAlternate() && !load->reloadsCurrentItem) {
-        currentItem = Make<BackForwardListItem>(load->unreachableURL, nullptr, load->unreachableURL);
+        const auto left = std::exchange(currentItem, Make<BackForwardListItem>(load->unreachableURL, nullptr, load->unreachableURL));
+        currentItem->state.processIdentifier = process->objectIdentifier;
+        currentItem->state.itemIdentifier = ++process->lastItemIdentifier;
+        currentItem->state.mainFrame.itemSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+        currentItem->state.mainFrame.documentSequenceNumber = WebCoreAbi::GenerateSequenceNumber();
+        if (left) post([left, scale = webPageScaleFactor](PageLoader&) { left->state.mainFrame.pageScaleFactor = scale; });
         post([item = currentItem](PageLoader& loader) { static_cast<BackForwardList&>(*loader.page.backForwardList).AddItem(item); });
         post([load](PageLoader& loader) { loader.didNavigateWithNavigationData(load); });
     }
@@ -1519,10 +1733,16 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     if (!load->reloadsCurrentItem && !load->targetItem) webPageSetPageScaleFactor(1.0);
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
+    const auto tellWhatParsingFinds = [&] {
+        const auto insecureContent = load->content.insecureContent;
+        if (insecureContent == Dom::InsecureContent::ShownBeforeTitle) post(&PageLoader::didDisplayInsecureContent);
+        if (load->content.title && tellsTitleWhileParsing) webPageUpdateTitle(load);
+        if (insecureContent == Dom::InsecureContent::ShownAfterTitle) post(&PageLoader::didDisplayInsecureContent);
+    };
     const bool isReadAtEnd = load->content.decoded.isReadAtEnd;
-    if (load->content.title && tellsTitleWhileParsing && !isReadAtEnd) webPageUpdateTitle(load);
+    if (!isReadAtEnd) tellWhatParsingFinds();
     if (load->usesNetwork && !load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
-    if (load->content.title && tellsTitleWhileParsing && isReadAtEnd) webPageUpdateTitle(load);
+    if (isReadAtEnd) tellWhatParsingFinds();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
     if (load->targetItem) post([scale = webPageScaleFactor](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
@@ -1546,7 +1766,7 @@ void PageLoader::webPageTellWaitingTitle() {
 void PageLoader::webPageUpdateTitle(const Load& load) {
     if (link->document != load) return;
     const auto itemTitleLength = ProgramWebKitVersion() == WebKitVersion::V616 ? kMaximumTitleLength : load->content.title->size();
-    if (currentItem) post([item = currentItem, title = load->content.title->substr(0, itemTitleLength)](PageLoader&) { item->title = Make<String>(title); });
+    if (currentItem) post([item = currentItem, title = load->content.title->substr(0, itemTitleLength)](PageLoader&) { item->state.title = ToSessionText(title); });
     post([load](PageLoader& loader) { loader.didUpdateHistoryTitle(load); });
     post([load](PageLoader& loader) { loader.didReceiveTitle(load->content.title->substr(0, kMaximumTitleLength)); });
 }

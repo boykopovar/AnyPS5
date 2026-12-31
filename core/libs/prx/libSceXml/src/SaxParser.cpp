@@ -15,6 +15,10 @@
 #include <utility>
 #include <vector>
 
+namespace XmlDom {
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function);
+}
+
 namespace XmlSax {
 
 namespace {
@@ -91,7 +95,6 @@ struct ParserState {
     void* coreBlock = nullptr;
     void* adapterBlock = nullptr;
     void* handler = nullptr;
-    bool handlerSet = false;
     void* userData = nullptr;
     bool skipWhiteSpace = true;
     bool resolveEntity = false;
@@ -388,15 +391,21 @@ bool CallReference(ParserState* state, int kind, std::string_view text) {
 bool CallStartElement(ParserState* state, const Tag& tag) {
     XmlHandle list{nullptr};
     const int status = XmlDom::ContainerInitialize(&list, state->initializer);
-    if (status == 0) {
-        for (const auto& attribute : tag.attributes) {
-            const XmlString name = Make(attribute.first);
-            const XmlString value = Make(attribute.second);
-            XmlDom::ContainerAddAttribute(&list, &name, &value);
+    int result = 0;
+    try {
+        if (status == 0) {
+            for (const auto& attribute : tag.attributes) {
+                const XmlString name = Make(attribute.first);
+                const XmlString value = Make(attribute.second);
+                XmlDom::ContainerAddAttribute(&list, &name, &value);
+            }
         }
+        const XmlString name = Make(tag.name);
+        result = Vtable(state).startElement(state->handler, state->userData, &name, &list);
+    } catch (...) {
+        XmlDom::ContainerTerminate(&list);
+        throw;
     }
-    const XmlString name = Make(tag.name);
-    const int result = Vtable(state).startElement(state->handler, state->userData, &name, &list);
     XmlDom::ContainerTerminate(&list);
     return result != 0;
 }
@@ -431,13 +440,16 @@ int ParserInitialize(XmlHandle* self, const XmlHandle* initializer) {
     state->initializer = initializer;
     state->implBlock = Allocate(state.get(), ImplSize);
     if (state->implBlock == nullptr) return ErrorNoMemory;
-    state->engineBlock = Allocate(state.get(), EngineSize);
-    if (state->engineBlock == nullptr) {
+    try {
+        state->engineBlock = Allocate(state.get(), EngineSize);
+        if (state->engineBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: the 13.42 module leaves the object pointing at the released block when the second allocation fails");
+        state->coreBlock = Allocate(state.get(), CoreSize);
+        if (state->coreBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: a failure of the third allocation leaves a partial engine that is not measured");
+    } catch (...) {
+        if (state->engineBlock != nullptr) Deallocate(state.get(), state->engineBlock);
         Deallocate(state.get(), state->implBlock);
-        throw std::logic_error("sce::Xml::Sax::Parser::initialize: the 13.42 module leaves the object pointing at the released block when the second allocation fails");
+        throw;
     }
-    state->coreBlock = Allocate(state.get(), CoreSize);
-    if (state->coreBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::initialize: a failure of the third allocation leaves a partial engine that is not measured");
     ParserState* owned = state.release();
     const int writeErrno = errno;
     const bool wroteBlock = GuestCopyOut_nid_no_patch(owned->implBlock, &owned, sizeof(owned));
@@ -497,13 +509,12 @@ int ParserSetDocumentHandler(XmlHandle* self, void* handler) {
     if (impl == nullptr) return 0;
     ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::setDocumentHandler");
     if (state->adapterBlock != nullptr) {
-        Deallocate(state, state->adapterBlock);
-        state->adapterBlock = nullptr;
+        state->handler = nullptr;
+        Deallocate(state, std::exchange(state->adapterBlock, nullptr));
     }
     state->adapterBlock = Allocate(state, AdapterSize);
     if (state->adapterBlock == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::setDocumentHandler: the 13.42 module keeps the released adapter when its allocation fails");
     state->handler = handler;
-    state->handlerSet = true;
     return 0;
 }
 
@@ -530,28 +541,23 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::parse: null object");
     void* impl = LoadHandleImpl(self, "sce::Xml::Sax::Parser::parse");
     if (impl == nullptr) return ErrorNotInitialized;
-    if (text == nullptr) return ErrorInvalidParameter;
-    XmlString localText{};
-    const int savedErrno = errno;
-    const bool copiedText = GuestCopyIn_nid_no_patch(&localText, text, sizeof(localText));
-    errno = savedErrno;
-    if (!copiedText) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable string");
-    if (localText.buffer == nullptr || localText.size == 0) return ErrorInvalidParameter;
+    const XmlString input = XmlDom::ReadGuestStringDescriptor(text, "sce::Xml::Sax::Parser::parse");
+    if (input.buffer == nullptr || input.size == 0) return ErrorInvalidParameter;
     ParserState* state = StateOf(impl, "sce::Xml::Sax::Parser::parse");
     if (!state->inProgress) state->document = DocumentState{};
-    if (!state->handlerSet) {
+    if (state->adapterBlock == nullptr) {
         state->inProgress = false;
         return ErrorHandlerNotSet;
     }
     if (state->handler == nullptr) Unmeasured("a null document handler is dereferenced by the 13.42 module and is not measured");
     const int readErrno = errno;
-    const bool readable = GuestReadable_nid_no_patch(localText.buffer, localText.size);
+    const bool readable = GuestReadable_nid_no_patch(input.buffer, input.size);
     errno = readErrno;
     if (!readable) throw std::logic_error("sce::Xml::Sax::Parser::parse: reading an unreadable buffer");
 
     DocumentState& doc = state->document;
     std::string combined;
-    std::string_view in(localText.buffer, localText.size);
+    std::string_view in(input.buffer, input.size);
     if (!doc.pending.empty()) {
         combined = std::move(doc.pending);
         doc.pending.clear();
