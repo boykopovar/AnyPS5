@@ -2,10 +2,12 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_FRAMECAPTURE_HPP
 
 #include "SceShaders.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <list>
 #include <map>
 #include <memory>
@@ -55,13 +57,86 @@ struct FrameCall {
 
 enum class FrameMemoryKind : std::uint32_t { Range = 1, Snapshot, Delta, Reference };
 
-enum class FrameRangeKind : std::uint32_t { Watched = 1, Unwatched, Section, Alias, File, Host };
+enum class FrameRangeKind : std::uint32_t { Watched = 1, Unwatched, Section, Alias, File, Host, DirectAlias };
+
+class FrameAliasViews {
+public:
+    void Add(std::uint64_t address, std::uint64_t bytes, std::uint64_t canonical) {
+        if (views.emplace(address, View{address + bytes, canonical}).second) {
+            auto& group = groups[canonical];
+            group.end = canonical + bytes;
+            group.addresses.push_back(address);
+        }
+    }
+
+    std::uint64_t Address(std::uint64_t address) const {
+        const auto next = views.upper_bound(address);
+        if (next != views.begin()) {
+            const auto view = std::prev(next);
+            if (address < view->second.end) return view->second.canonical + (address - view->first);
+        }
+        return address;
+    }
+
+    bool Covers(std::uint64_t address, std::uint64_t bytes) const {
+        const auto next = views.upper_bound(address);
+        if (next == views.begin()) return false;
+        const auto end = std::prev(next)->second.end;
+        return address < end && bytes <= end - address;
+    }
+
+    template <typename Visit>
+    void ForEach(std::uint64_t address, std::uint64_t bytes, Visit&& visit) const {
+        const auto end = address + bytes;
+        auto next = views.upper_bound(address);
+        if (next != views.begin() && address < std::prev(next)->second.end) --next;
+        for (auto begin = address; begin < end;) {
+            if (next != views.end() && next->first <= begin) {
+                const auto stop = std::min(end, next->second.end);
+                visit(next->second.canonical + (begin - next->first), begin - address, stop - begin);
+                begin = stop;
+                ++next;
+            } else {
+                const auto stop = next == views.end() ? end : std::min(end, next->first);
+                visit(begin, begin - address, stop - begin);
+                begin = stop;
+            }
+        }
+    }
+
+    template <typename Visit>
+    void ForEachView(std::uint64_t address, std::uint64_t bytes, Visit&& visit) const {
+        ForEach(address, bytes, [&](auto canonical, auto offset, auto length) {
+            auto group = groups.upper_bound(canonical);
+            if (group == groups.begin() || canonical >= std::prev(group)->second.end) {
+                visit(address + offset, length);
+                return;
+            }
+            --group;
+            for (const auto view : group->second.addresses) visit(view + (canonical - group->first), length);
+        });
+    }
+
+private:
+    struct View {
+        std::uint64_t end;
+        std::uint64_t canonical;
+    };
+    struct Group {
+        std::uint64_t end = 0;
+        std::vector<std::uint64_t> addresses;
+    };
+    std::map<std::uint64_t, View> views;
+    std::map<std::uint64_t, Group> groups;
+};
 
 struct FrameRangeAccess {
     static constexpr std::uint32_t Readable = 1;
     static constexpr std::uint32_t Writable = 2;
     static constexpr std::uint32_t Gpu = 4;
     static constexpr std::uint32_t GpuWritable = 8;
+    static constexpr std::uint32_t AliasWatched = 16;
+    static constexpr std::uint32_t AliasUnread = 32;
 };
 
 struct FrameMemoryChunk {
@@ -77,6 +152,10 @@ struct FrameMemoryChunk {
     std::uint64_t bytes = 0;
     std::uint64_t compressedBytes = 0;
     std::uint64_t offset = 0;
+
+    bool IsAliasUnread() const {
+        return kind == FrameMemoryKind::Range && (access & FrameRangeAccess::AliasUnread) != 0;
+    }
 
     bool UnreadAtStart() const {
         constexpr std::uint32_t ExecuteOnly = 0x10;
@@ -114,7 +193,7 @@ public:
     FrameCaptureWriter& operator=(const FrameCaptureWriter&) = delete;
 
     void WriteCall(const FrameCall& call);
-    std::streamoff WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace = -1);
+    std::streamoff WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace = -1, std::uint64_t directOffset = 0);
     std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes);
     void WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes);
     void WriteReference(std::uint64_t index, std::uint64_t address, std::span<const std::byte> pixels);
