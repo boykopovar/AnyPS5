@@ -93,6 +93,7 @@
 #include "prx/libSceNKWebKit/include/SecurityOriginFromStringExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/FormData.hpp"
+#include "prx/libSceNKWebKit/src/GuestFile.hpp"
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -162,6 +163,14 @@ bool ChangesToGet(std::int32_t statusCode) {
     return statusCode == 301 || statusCode == 302 || statusCode == 303;
 }
 
+WtfAbi::String FileToSend(const SessionText& path) {
+    const auto text = StringOf(CharactersOf(path));
+    const auto name = text.impl ? Text(WtfAbi::ViewOf(text.impl)) : std::string();
+    const std::string guestPath = name.c_str();
+    if (IsGuestDevice(guestPath)) NotImplemented_nid_no_patch(("NKWebKit page load: a form with the device " + guestPath).c_str());
+    return StaysInGuestFolder(guestPath) ? text : WtfAbi::String();
+}
+
 SessionForm WithJoinedData(const SessionForm& saved) {
     SessionForm form{saved.contentType, {}};
     for (const auto& element : saved.elements) {
@@ -170,7 +179,8 @@ SessionForm WithJoinedData(const SessionForm& saved) {
             auto& bytes = form.elements.back().data;
             bytes.insert(bytes.end(), element.data.begin(), element.data.end());
         } else {
-            form.elements.push_back(element);
+            auto& added = form.elements.emplace_back(element);
+            if (added.fileLength == kToEndOfFile) added.fileLength.reset();
         }
     }
     return form;
@@ -254,7 +264,7 @@ std::shared_ptr<const RequestBody> RequestForm::Body() const {
         if (element.kind == SessionFormElement::Kind::Data) {
             _ZN7WebCore8FormData10appendDataEPKvm(formData.m_ptr, element.data.data(), element.data.size());
         } else if (element.kind == SessionFormElement::Kind::File) {
-            AppendFileRange(*formData.m_ptr, StringOf(CharactersOf(element.filePath)).impl, element.fileStart, element.fileLength.value_or(kToEndOfFile), element.fileModificationTime);
+            AppendFileRange(*formData.m_ptr, FileToSend(element.filePath).impl, element.fileStart, element.fileLength.value_or(kToEndOfFile), element.fileModificationTime);
         }
     }
     RequestBody body;
