@@ -74,6 +74,7 @@ struct SignInScene : NetworkScene {
     }
 
     std::string Visit(const std::string& address, std::deque<SignInAnswer> given = {}) {
+        Take();
         answers = std::move(given);
         server->TakeRequests();
         const auto reached = RunURL(address);
@@ -410,7 +411,7 @@ void TestClear() {
     ServeRefused("k/a.html", "k");
     scene.Visit("k/a.html", {Use("name", "word")});
     const auto clear = [&scene] { WKContextClearCachedCredentials(scene.context.Get()); };
-    if (Program() >= 0x06000000) return RequireText(Stopped(clear), "WKContextClearCachedCredentials not implemented");
+    if (Program() >= 0x06000000) return RequireText(Stopped(clear), "WKContextClearCachedCredentials: a program for 6.00 or later not implemented");
     const Owned unused(WKContextCreate());
     WKContextClearCachedCredentials(unused.Get());
     RunUntilIdle();
