@@ -44,6 +44,68 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
 
+    def test_cache_record_boundaries(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_bytes(b" \t//Test PADDED\r\n// continuation\r\n PADDED:INTERNAL=1\r\n"
+                             b"//Test OLD\r\nOLD:INTERNAL=1\r\n\tOLD:STRING=manual\r\n")
+        candidate.write_bytes(b"")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["removed"], [
+            {"name": " PADDED", "value": "1", "help": "Test PADDED continuation"},
+        ])
+
+    def test_compare_flag_with_value(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        checks = "//Test FLAG\nFLAG:INTERNAL=1\n//Test FLAG=2\nFLAG=2:INTERNAL="
+        probe = "//Result of TRY_COMPILE\nPROBE=2:INTERNAL="
+        baseline.write_text(checks + "1\n" + probe + "TRUE\n", encoding="utf-8")
+        candidate.write_text(checks + "\n" + probe + "FALSE\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FLAG=2",
+            "before": {"value": "1", "help": "Test FLAG=2"},
+            "after": {"value": "", "help": "Test FLAG=2"},
+        }, {
+            "name": "PROBE=2",
+            "before": {"value": "TRUE", "help": "Result of TRY_COMPILE"},
+            "after": {"value": "FALSE", "help": "Result of TRY_COMPILE"},
+        }])
+
+    def test_compare_equals_names(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        prefix = "P" * 65
+        for name, help_lines in (("=PROBE", "//Test =PROBE"), (f"{prefix} =2", f"//Test {prefix}\n// =2"),
+                                 ('"A"=PROBE', '//Test "A"=PROBE'), ('FOO":bar=2', '//Test FOO":bar=2')):
+            with self.subTest(name=name):
+                key = f'"{name}"' if ":" in name else name
+                entry = f"{help_lines}\n{key}:INTERNAL="
+                baseline.write_text(entry + "TRUE\n", encoding="utf-8")
+                candidate.write_text(entry + "FALSE\n", encoding="utf-8")
+                result = self.run_tool(baseline, candidate)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["changed"], [{
+                    "name": name,
+                    "before": {"value": "TRUE", "help": f"Test {name}"},
+                    "after": {"value": "FALSE", "help": f"Test {name}"},
+                }])
+
+    def test_untyped_assignments_replace_checks(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        checks = '//Test A\nA:INTERNAL=1\n//Test B\n"B=C":INTERNAL=0\n//Test =C\n=C:INTERNAL=1\n'
+        baseline.write_text(checks, encoding="utf-8")
+        candidate.write_text(checks + '//Test A\nA=manual:INTERNAL=1\n"B=C"=manual\n=C=manual\n', encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "changed": [], "removed": [
+                {"name": "=C", "value": "1", "help": "Test =C"},
+                {"name": "A", "value": "1", "help": "Test A"},
+                {"name": "B=C", "value": "0", "help": "Test B"},
+            ],
+        })
+
     def test_empty_and_invalid_inputs(self):
         a,b=self.root/"a",self.root/"b"
         a.write_text("OPT:BOOL=ON\n",encoding="utf-8")
@@ -73,6 +135,26 @@ class Tests(unittest.TestCase):
                         "after": {"value": after, "help": "Test FEATURE"},
                     }],
                 })
+
+    def test_value_padding_does_not_change_checks(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_bytes(b"//Test A\nA:INTERNAL=1\n//Test B\nB:INTERNAL='text '\n")
+        candidate.write_bytes(b"//Test A\r\nA:INTERNAL=1 \t\r\n//Test B\r\nB:INTERNAL='text ' \t\r\n")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
+
+    def test_embedded_carriage_returns_are_reported(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_bytes(b"//Test FEATURE\nFEATURE:INTERNAL=prefix\rold\n")
+        candidate.write_bytes(b"//Test FEATURE\r\nFEATURE:INTERNAL=prefix\rnew\r\n")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FEATURE",
+            "before": {"value": "prefix\rold", "help": "Test FEATURE"},
+            "after": {"value": "prefix\rnew", "help": "Test FEATURE"},
+        }])
 
     def test_missing_file_is_a_usage_error(self):
         a = self.root / "a"

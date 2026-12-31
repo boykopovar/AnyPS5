@@ -242,6 +242,24 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(interval["one_pct_low_fps"]["unit"], "fps")
         self.assertEqual(interval["hitches_100ms_per_min"]["unit"], "events/min")
 
+    def test_replay_intervals_include_zero_milliseconds(self):
+        base = self.root / "base.json"
+        cand = self.root / "cand.json"
+        base.write_text(json.dumps({"frame_ms": {"each": [0, 0, 16, 52]}}), encoding="utf-8")
+        cand.write_text(json.dumps({"frame_ms": {"each": [0, 0]}}), encoding="utf-8")
+        args = ("--frame-intervals-base", str(base), "--frame-intervals-candidate", str(cand))
+        rows = {row["name"]: row for row in self.rows(self.run_csv(*args)) if row["kind"] == "interval"}
+        self.assertEqual(float(rows["count"]["baseline"]), 4)
+        self.assertEqual(float(rows["mean_ms"]["baseline"]), 17)
+        self.assertEqual(float(rows["p50_ms"]["baseline"]), 0)
+        self.assertAlmostEqual(float(rows["hitches_50ms_per_min"]["baseline"]), 60000 / 68)
+        self.assertAlmostEqual(float(rows["one_pct_low_fps"]["baseline"]), 1000 / 52)
+        self.assertEqual(float(rows["hitches_50ms"]["candidate"]), 0)
+        for name in ("hitches_50ms_per_min", "hitches_100ms_per_min", "one_pct_low_fps"):
+            self.assertEqual([rows[name][key] for key in ("candidate", "change", "change_pct")], ["", "", ""])
+        base.write_text("0,16", encoding="utf-8")
+        self.assertEqual(self.run_csv(*args).returncode, 2)
+
     def test_one_interval_file_is_refused_without_csv(self):
         base = self.root / "base.json"
         base.write_text(json.dumps([16, 100]), encoding="utf-8")
