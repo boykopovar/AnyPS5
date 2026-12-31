@@ -807,7 +807,8 @@ void StoreAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHa
     const std::size_t planeBytes = stencil ? Block : 4u * Block;
     const auto surface = [&] { return stencil ? Surface{allocate(), plane, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle} : Surface{plane, 0, 0, false, VK_FORMAT_D32_SFLOAT, slice, 0, any.swizzle}; };
     const auto first = surface();
-    const auto second = sameSurface ? first : surface();
+    const auto second = sameSurface ? first : stencil ? surface() : Surface{plane, allocate(), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    Require(sameSurface || first.depth != second.depth || first.stencil != second.stencil, "the held draw does not use another surface");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto draw = [&](const Surface& target, std::uint32_t value, float depth, bool writes) {
         const auto compare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL;
@@ -823,6 +824,7 @@ void StoreAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHa
         Require(draw(second, 11u, 0.75f, true) == whole, "the held draw did not cover" + where);
         store(stencil ? StoreSecondStencilCode : StoreSecondDepthCode);
     }
+    if (!stencil && !sameSurface && slice != 0u) static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(plane, planeBytes));
     const auto stored = draw(first, 5u, 0.5f, false);
     const auto drawn = draw(first, 11u, 0.75f, false);
     Require(stored == LoadThreads && drawn == whole - LoadThreads, std::to_string(stored) + " samples hold the store and " + std::to_string(drawn) + " the draw" + where);

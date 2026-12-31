@@ -546,24 +546,24 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     }
     std::vector<std::byte> stored(SurfaceBytes);
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
-    if (pair.innerNewer && pair.guestWrites) {
-        const auto kept = std::ranges::count(std::span<const std::byte>(stored).subspan(guestOffset, 0x1000), std::byte{GuestPattern});
-        std::printf("overlapping pending images, %s, %s: %td of 4096 bytes hold the guest's write\n", pair.name, together ? "one flush of both" : "one of the two stored", kept);
-        Require(kept == 0x1000, "overlapping pending images: the newer image replaced a guest write made during the older one's store");
-        return;
-    }
-    if (pair.guestInOlderStore) {
-        std::array<std::size_t, 3> held{};
+    if ((pair.innerNewer && pair.guestWrites) || pair.guestInOlderStore) {
+        std::size_t kept = 0;
+        std::size_t replaced = 0;
+        std::array<std::size_t, 2> image{};
         std::size_t foreign = 0;
         for (std::size_t at = 0; at < SurfaceBytes; ++at) {
-            const bool guest = at >= guestOffset && at < guestOffset + 0x1000;
-            if (stored[at] == outerTexels[at]) ++held[0];
-            else if (guest && stored[at] == std::byte{GuestPattern}) ++held[1];
-            else if (inside[at] && stored[at] == innerTexels[at - pair.innerOffset]) ++held[2];
+            const bool fromOuter = stored[at] == outerTexels[at];
+            const bool fromInner = inside[at] && stored[at] == innerTexels[at - pair.innerOffset];
+            if (at >= guestOffset && at < guestOffset + 0x1000) ++(stored[at] == std::byte{GuestPattern} ? kept : fromOuter ? replaced : foreign);
+            else if (fromOuter || fromInner) ++image[fromOuter ? 0 : 1];
             else ++foreign;
         }
-        std::printf("overlapping pending images, %s, %s: %zu bytes hold the newer image, %zu the guest's write, %zu the older image, %zu neither\n", pair.name, together ? "one flush of both" : "one of the two stored", held[0], held[1], held[2], foreign);
+        std::printf("overlapping pending images, %s, %s: %zu bytes hold the guest's write, %zu of its page the outer image, %zu other bytes the outer image, %zu the inner one, %zu none of them\n", pair.name, together ? "one flush of both" : "one of the two stored", kept, replaced, image[0], image[1], foreign);
+        const bool newerMayReplace = pair.guestInOlderStore && !together;
+        Require(StorageTexture::FindPending(surface.Address(), SurfaceBytes) == nullptr, "overlapping pending images: a store beside a guest write left an image pending");
         Require(foreign == 0, "overlapping pending images: a guest write during the older image's store brought back bytes from before both images");
+        Require(kept == 0x1000 || (newerMayReplace && kept + replaced == 0x1000), "overlapping pending images: the newer image replaced a guest write made during the older one's store");
+        Require(DroppedResults() - dropped == (replaced == 0 ? 1u : 0u), "overlapping pending images: " + std::to_string(DroppedResults() - dropped) + " stores counted results dropped for the guest's write");
         return;
     }
     std::array<std::size_t, 2> wrong{};
