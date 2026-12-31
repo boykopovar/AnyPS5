@@ -176,6 +176,34 @@ Outcome RepeatsAreElidedUntilTheRangeChanges(AgcDriver::VulkanDevice& device, co
     return Outcome::Passed;
 }
 
+void PendingRepeatsBelongToTheirQueue(AgcDriver::VulkanDevice& device) {
+    WatchedBlock guest;
+    const auto address = guest.Address() + FillOffset;
+    constexpr std::uint32_t First = 0x28, Second = 0;
+    const auto owns = [&](std::uint32_t queue) {
+        const auto own = Graphics::Recorder::UnlandedOwnLabel(address, sizeof(std::uint32_t), queue);
+        return own.mask == 0xffffffffu && own.value == 0;
+    };
+    std::uint64_t stamp = 0;
+    const auto fill = [&](std::uint32_t queue) {
+        Require(device.FillBuffer(address, FillBytes, Zero, Graphics::Recorder::StoreOrigin{queue, ++stamp}), "repeated fill elision: a fill of a queue was not stored on the GPU");
+    };
+    {
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        fill(First);
+        Require(owns(First), "repeated fill elision: a pending fill is not its queue's own store");
+        fill(First);
+        Require(owns(First), "repeated fill elision: a repeat took the pending fill from its queue");
+        fill(Second);
+        Require(owns(Second), "repeated fill elision: a repeat of another queue's pending fill is not the repeating queue's own store");
+        device.WaitIdle();
+        Require(!owns(First) && !owns(Second), "repeated fill elision: a fill in memory is still pending for its queue");
+    }
+    RequireFilled(guest, FillOffset, FillBytes, Zero, "the fills of two queues");
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    Graphics::ClearHostImports(device.Device());
+}
+
 void FillSpanningAdjacentAllocations(AgcDriver::VulkanDevice& device) {
     WatchedBlock guest;
     const std::size_t half = BlockBytes / 2;
@@ -245,12 +273,14 @@ int main() {
                 std::printf("skipped, the device does not import guest memory\n");
                 return VulkanTestSkipped;
             }
+            PendingRepeatsBelongToTheirQueue(*device);
         }
 #else
         if (RepeatsAreElidedUntilTheRangeChanges(*device, "imports as decided") == Outcome::NoImport) {
             std::printf("skipped, the device does not import guest memory\n");
             return VulkanTestSkipped;
         }
+        PendingRepeatsBelongToTheirQueue(*device);
 #endif
         FillSpanningAdjacentAllocations(*device);
         std::puts("repeated fill elision tests passed");

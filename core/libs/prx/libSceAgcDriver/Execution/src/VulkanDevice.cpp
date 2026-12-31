@@ -1160,6 +1160,7 @@ struct VulkanDevice::State {
         std::uint64_t generation = 0;
         std::uint64_t importSerial = 0;
         std::uint64_t unwatchSerial = 0;
+        std::optional<std::uint32_t> queue;
     };
     std::unordered_map<std::uint64_t, RepeatedFill> repeatedFills;
     VkDescriptorSetLayout workgroupMemoryLayout = VK_NULL_HANDLE;
@@ -4772,7 +4773,8 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     const auto unwatchSerial = GuestMemory::UnwatchSerial();
     if (elideRepeats) {
         const auto found = state->repeatedFills.find(address);
-        if (found != state->repeatedFills.end() && found->second.bytes == bytes && found->second.pattern == patternWords && found->second.importSerial == importSerial && found->second.unwatchSerial == unwatchSerial && !Graphics::LeaseWorkPending() && GuestMemory::CollectWritesUncached(address, bytes) != 0 && GuestMemory::UnchangedSince(address, bytes, found->second.generation)) {
+        const auto belongsToAnotherQueue = [&] { return origin.has_value() && found->second.queue != origin->queue && recorder.PendingWriteOverlaps(address, bytes); };
+        if (found != state->repeatedFills.end() && found->second.bytes == bytes && found->second.pattern == patternWords && found->second.importSerial == importSerial && found->second.unwatchSerial == unwatchSerial && !Graphics::LeaseWorkPending() && GuestMemory::CollectWritesUncached(address, bytes) != 0 && GuestMemory::UnchangedSince(address, bytes, found->second.generation) && !belongsToAnotherQueue()) {
             ++elidedFills;
             elidedBytes += bytes;
             found->second.generation = GuestMemory::MarkWritten(address, bytes);
@@ -4882,7 +4884,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     if (elideRepeats && generation != 0) {
         constexpr std::size_t RepeatedFillsKept = 256;
         if (state->repeatedFills.size() >= RepeatedFillsKept && !state->repeatedFills.contains(address)) state->repeatedFills.clear();
-        state->repeatedFills[address] = {bytes, patternWords, generation, importSerial, unwatchSerial};
+        state->repeatedFills[address] = {bytes, patternWords, generation, importSerial, unwatchSerial, origin.has_value() ? std::optional(origin->queue) : std::nullopt};
     }
     phase(notesMs);
     return true;
