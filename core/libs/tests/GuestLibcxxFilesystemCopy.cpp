@@ -1,7 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/FilesystemForwards.hpp"
-#include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 
 #include <array>
@@ -16,11 +17,17 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 namespace {
 
 constexpr auto Copy = _ZNSt3__14__fs10filesystem6__copyERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE_nid_postfix;
 constexpr auto CopyFile_ = _ZNSt3__14__fs10filesystem11__copy_fileERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE_nid_postfix;
 
+constexpr int Overflow = 84;
+constexpr int NameTooLong = 63;
 constexpr int NoSuchFile = 2;
 constexpr int IoError = 5;
 constexpr int BadDescriptor = 9;
@@ -39,10 +46,8 @@ constexpr std::uint16_t Recursive = 8;
 constexpr std::uint16_t DirectoriesOnly = 64;
 constexpr std::uint16_t CreateSymlinks = 128;
 constexpr std::uint16_t CreateHardLinks = 256;
-#ifndef _WIN32
 constexpr std::uint16_t CopySymlinks = 16;
 constexpr std::uint16_t SkipSymlinks = 32;
-#endif
 
 std::filesystem::path host;
 
@@ -286,41 +291,6 @@ void CheckDispatch() {
     RequireMissing("copy");
 }
 
-template <typename TOperation>
-void RequireNotImplemented(TOperation operation, const std::string& name) {
-    std::string failure;
-    try {
-        operation();
-    } catch (const std::exception& error) {
-        failure = error.what();
-    }
-    Require(failure == "std::filesystem::copy: " + name + " not implemented", name + " must report that it is not implemented: " + failure);
-}
-
-void CheckLinks() {
-    ErrorCode code;
-    RequireNotImplemented([&] { Copy(GuestPath("source"), GuestPath("copy"), CreateSymlinks, &code); }, "copy_options::create_symlinks");
-    RequireNotImplemented([&] { Copy(GuestPath("source"), GuestPath("copy"), CreateHardLinks, &code); }, "copy_options::create_hard_links");
-    RequireMissing("copy");
-#ifndef _WIN32
-    std::filesystem::create_symlink("source", host / "link");
-    RequireCopy("link", "followed", None, 0);
-    Require(std::filesystem::is_regular_file(std::filesystem::symlink_status(host / "followed")), "a followed link was not copied as a file");
-    RequireContents("followed", "new");
-    RequireCopy("link", "copy", SkipSymlinks, 0);
-    RequireMissing("copy");
-    RequireCopy("link", "followed", CopySymlinks, Exists);
-    RequireCopy("link", "source", None, FunctionNotSupported);
-    RequireCopy("link", "link", SkipSymlinks, FunctionNotSupported);
-    std::filesystem::create_symlink("source", host / "link2");
-    RequireCopy("link", "link2", SkipSymlinks, 0);
-    RequireNotImplemented([&] { Copy(GuestPath("link"), GuestPath("copy"), CopySymlinks, &code); }, "copying a symbolic link");
-    RequireMissing("copy");
-    std::filesystem::create_symlink("nowhere", host / "dangling");
-    RequireCopy("dangling", "copy", None, NoSuchFile);
-#endif
-}
-
 #ifndef _WIN32
 void CheckPermissions() {
     using std::filesystem::perms;
@@ -370,6 +340,145 @@ void CheckExceptions() {
     RequireContents("without error", "new");
 }
 #endif
+
+void CheckLinkProvider() {
+    const auto* links = RegisteredFilesystemLinkForwards_nid_no_patch();
+    Require(links && links->link && links->symlink && links->readlink, "missing link calls");
+    RegisterFilesystemLinkForwards_nid_no_patch(nullptr);
+    RequireCopy("source", "ordinary", None, 0);
+    RequireContents("ordinary", "new");
+    RequireCopy("source", "copy", DirectoriesOnly | CreateHardLinks, 0);
+    RequireCopy("missing", "copy", CreateSymlinks, NoSuchFile);
+    bool rejected = false;
+    try {
+        RequireCopy("source", "copy", CreateHardLinks, 0);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string(error.what()) == "libc++ filesystem: libkernel_sys link calls are not registered";
+    }
+    RegisterFilesystemLinkForwards_nid_no_patch(links);
+    Require(rejected, "creating a link without libkernel_sys must fail");
+    RequireMissing("copy");
+}
+
+void CheckHardLinks() {
+    Write("original", "before");
+    RequireCopy("original", "hard", CreateHardLinks, 0);
+    Require(std::filesystem::equivalent(host / "original", host / "hard"), "hard link has a different identity");
+    Write("hard", "after");
+    RequireContents("original", "after");
+    RequireCopy("original", "hard", CreateHardLinks, FunctionNotSupported);
+    RequireCopy("original", "single", CreateHardLinks, Exists);
+    RequireContents("single", "new");
+    RequireCopy("original", "missing/hard", CreateHardLinks, NoSuchFile);
+    RequireCopy("original", "directory", CreateHardLinks, Exists);
+    RequireMissing("directory/original");
+    RequireCopy("tree", "hard-tree", Recursive | CreateHardLinks, 0);
+    Require(std::filesystem::equivalent(host / "tree/inner/two", host / "hard-tree/inner/two"), "nested file is not a hard link");
+#ifndef __APPLE__
+    RequireThrown([] { Copy(GuestPath("original"), GuestPath("single"), CreateHardLinks, nullptr); },
+        "filesystem error: in create_hard_link: File exists [\"original\"] [\"single\"]");
+#endif
+}
+
+void RequireLink(const char* path, const std::string& expected) {
+    char buffer[128];
+    const auto length = readlink_nid_postfix(path, buffer, sizeof(buffer));
+    Require(length == static_cast<std::int64_t>(expected.size()) && std::memcmp(buffer, expected.data(), expected.size()) == 0,
+        std::string("unexpected link target for ") + path);
+}
+
+void CheckReadFailures() {
+    const auto* links = RegisteredFilesystemLinkForwards_nid_no_patch();
+    auto forwards = *links;
+    forwards.readlink = [](const char*, char*, std::size_t) APS5_VABI -> std::int64_t {
+        *__error_nid_postfix() = IoError;
+        return -1;
+    };
+    RegisterFilesystemLinkForwards_nid_no_patch(&forwards);
+    RequireCopy("link", "copy", CopySymlinks, IoError);
+    RequireCopy("link", "copy", SkipSymlinks, 0);
+    RequireCopy("link", "single", CopySymlinks, Exists);
+#ifndef __APPLE__
+    RequireThrown([] { Copy(GuestPath("link"), GuestPath("copy"), CopySymlinks, nullptr); },
+        "filesystem error: in read_symlink: Input/output error [\"link\"]");
+#endif
+    forwards.readlink = [](const char*, char* buffer, std::size_t size) APS5_VABI -> std::int64_t {
+        Require(size == 1025, "unexpected readlink capacity");
+        std::memset(buffer, 'x', size);
+        return 1024;
+    };
+    RequireCopy("link", "copy", CopySymlinks, NameTooLong);
+    RequireMissing("copy");
+    forwards.readlink = [](const char*, char* buffer, std::size_t size) APS5_VABI -> std::int64_t {
+        std::memset(buffer, 'x', size);
+        return static_cast<std::int64_t>(size);
+    };
+    forwards.symlink = [](const char*, const char*) APS5_VABI -> int {
+        throw std::runtime_error("attempt to create a truncated symbolic link");
+    };
+    RequireCopy("link", "copy", CopySymlinks, Overflow);
+    RegisterFilesystemLinkForwards_nid_no_patch(links);
+    RequireMissing("copy");
+}
+
+void CheckLinks() {
+    CheckLinkProvider();
+    CheckHardLinks();
+    RequireCopy("original", "directory", CreateSymlinks, Exists);
+    RequireMissing("directory/original");
+    RequireCopy("source", "missing/link", CreateSymlinks, NoSuchFile);
+    if (symlink_nid_postfix("source", "link") != 0) {
+#ifdef _WIN32
+        Require(*__error_nid_postfix() == 1, "unexpected symlink setup failure");
+        RequireCopy("source", "copy", CreateSymlinks, 1);
+        RequireMissing("copy");
+        std::puts("SKIP remaining symlink checks because Windows denied symlink creation (guest EPERM)");
+        return;
+#else
+        Require(false, "symlink setup failed");
+#endif
+    }
+    RequireCopy("source", "created", CreateSymlinks, 0);
+    RequireLink("created", "source");
+    RequireCopy("link", "followed", None, 0);
+    Require(std::filesystem::is_regular_file(std::filesystem::symlink_status(host / "followed")), "a followed link was not copied as a file");
+    RequireContents("followed", "new");
+    RequireCopy("link", "copy", SkipSymlinks, 0);
+    RequireMissing("copy");
+    RequireCopy("link", "followed", CopySymlinks, Exists);
+    RequireCopy("link", "source", None, FunctionNotSupported);
+    RequireCopy("link", "link", SkipSymlinks, FunctionNotSupported);
+    RequireCopy("link", "created", SkipSymlinks, 0);
+    CheckReadFailures();
+    RequireCopy("link", "copy", CopySymlinks, 0);
+    RequireLink("copy", "source");
+    RequireCopy("link", "missing/copy", CopySymlinks, NoSuchFile);
+#ifndef __APPLE__
+    RequireThrown([] { Copy(GuestPath("link"), GuestPath("missing/copy"), CopySymlinks, nullptr); },
+        "filesystem error: in create_symlink: No such file or directory [\"source\"] [\"missing/copy\"]");
+#endif
+#ifndef _WIN32
+    constexpr char target[] = "missing//child";
+    Require(symlink_nid_postfix(target, "repeated") == 0, "repeated separator link setup failed");
+    RequireCopy("repeated", "repeated-copy", CopySymlinks, 0);
+    char bytes[sizeof(target)];
+    const auto length = ::readlink((host / "repeated-copy").c_str(), bytes, sizeof(bytes));
+    Require(length == static_cast<ssize_t>(sizeof(target) - 1) && std::memcmp(bytes, target, sizeof(target) - 1) == 0,
+        "copy changed the stored symlink target");
+    Require(unlink_nid_postfix("repeated-copy") == 0 && unlink_nid_postfix("repeated") == 0, "repeated separator link cleanup failed");
+#endif
+    std::filesystem::create_directory(host / "links");
+    Require(symlink_nid_postfix("nowhere", "links/dangling") == 0, "dangling link setup failed");
+    RequireCopy("links/dangling", "missing-target", None, NoSuchFile);
+    RequireCopy("links", "links-copy", Recursive | CopySymlinks, 0);
+    RequireLink("links-copy/dangling", "nowhere");
+    std::filesystem::create_directory(host / "links-existing");
+    Write("links-existing/dangling", "kept");
+    RequireCopy("links", "links-existing", Recursive | CopySymlinks, Exists);
+    RequireContents("links-existing/dangling", "kept");
+    for (const auto* path : {"links-copy/dangling", "links/dangling", "copy", "created", "link"})
+        Require(unlink_nid_postfix(path) == 0, std::string("failed to remove ") + path);
+}
 
 }
 

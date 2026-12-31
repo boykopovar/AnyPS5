@@ -5,6 +5,15 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_event_flag_clear_all_queue_tests)
     add_test(NAME guest_event_flag_clear_all_queue COMMAND guest_event_flag_clear_all_queue_tests)
     set_tests_properties(guest_event_flag_clear_all_queue PROPERTIES TIMEOUT 20)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME guest_event_flag_trace COMMAND ${Python3_EXECUTABLE}
+            ${LIBS_INCLUDE_DIR}/tests/test_event_flag_trace.py $<TARGET_FILE:guest_event_flag_clear_all_queue_tests>)
+        set_tests_properties(guest_event_flag_trace PROPERTIES TIMEOUT 75)
+        if(WIN32)
+            set_tests_properties(guest_event_flag_trace PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        endif()
+    endif()
     if(WIN32)
         set_tests_properties(guest_event_flag_clear_all_queue PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
