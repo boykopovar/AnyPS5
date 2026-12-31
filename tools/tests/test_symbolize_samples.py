@@ -731,6 +731,42 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertIn("13 260.0%  libSceAgcDriver.prx!short", inclusive[0])
         self.assertIn("5 100.0%  libSceAgcDriver.prx!AgcDriver_long_function_name", inclusive[1])
 
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
     def test_address_file_rejects_nonhexadecimal_offsets(self):
         samples = self.root / "bad-address.txt"
         for offset in ("0xNOTHEX", "0x", "0x101g", "1011"):
@@ -858,6 +894,35 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertIn("different data formats", errors.getvalue())
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(out.read_bytes(), b"previous profile")
+
+    def test_since_rejects_single_thread_and_process_thread_address_snapshots(self):
+        single = self.root / "single.txt"
+        process = self.root / "process.txt"
+        single.write_text("# 10 samples\nworker.dll 0x1010 10 10\n", encoding="utf-8")
+        process.write_text("thread 1 samples 6\nworker.dll 0x1010 6 6\n"
+                           "thread 2 samples 7\nworker.dll 0x1010 7 7\n", encoding="utf-8")
+        for source, baseline in ((process, single), (single, process)):
+            with self.subTest(source=source.name):
+                result = subprocess.run([sys.executable, symbolize_samples.__file__, str(source),
+                                         "--since", str(baseline), "--libs", str(self.libs), "--json"],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(single.name, result.stderr)
+                self.assertIn(process.name, result.stderr)
+                self.assertIn("different data formats", result.stderr)
+
+        earlier = self.root / "single-earlier.txt"
+        later = self.root / "single-later.txt"
+        earlier.write_text("# 10 samples\nworker.dll 0x1010 10 10\n", encoding="utf-8")
+        later.write_text("# 13 samples\nworker.dll 0x1010 13 13\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, symbolize_samples.__file__, str(later),
+                                 "--since", str(earlier), "--libs", str(self.libs), "--json"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["samples"], 3)
+        self.assertEqual(report["self"][0]["count"], 3)
 
     def test_a_symbol_does_not_reach_into_a_later_code_section(self):
         build_pe(self.libs / "two.prx", second_code=True)
@@ -1074,8 +1139,7 @@ class SymbolizeSamplesTests(unittest.TestCase):
 
         address = self.root / "unicode-address.txt"
         address.write_text(
-            "# 9 samples\n"
-            + header
+            header
             + "thread 7 samples 9\n"
             + f"  {unicode_name} 0x1011 4 9\n"
             + f"  {unicode_name} 0x1045 0 5\n",
@@ -2229,6 +2293,101 @@ class CompareCapturesTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertIn(expected, result.stderr)
+
+
+class DemangleBatchTests(unittest.TestCase):
+    def test_demangles_unique_symbols_in_bounded_batches(self):
+        symbolizer = symbolize_samples.Symbolizer([], {}, demangle=False)
+        symbolizer.demangle = True
+        names = [f"_Z{index}sample" for index in range(200)]
+        names[0] = "~" + names[0]
+        calls = []
+
+        def demangler(command, input, **kwargs):
+            calls.append(input.splitlines())
+            output = "\n".join(f"demangled {name}" for name in input.splitlines())
+            return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+        with patch("symbolize_samples.subprocess.run", side_effect=demangler):
+            symbolizer.demangle_symbols(names + names + ["plain_name"])
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([len(batch) for batch in calls], [128, 72])
+        self.assertEqual(symbolizer.pretty(names[0]), "~demangled " + names[0][1:])
+        self.assertEqual(symbolizer.pretty(names[-1]), "demangled " + names[-1])
+        self.assertEqual(symbolizer.pretty("plain_name"), "plain_name")
+
+    def test_missing_demangler_output_keeps_the_original_symbol(self):
+        symbolizer = symbolize_samples.Symbolizer([], {}, demangle=False)
+        symbolizer.demangle = True
+        names = ["_Zfirst", "_Zsecond"]
+        result = subprocess.CompletedProcess(["c++filt"], 0, stdout="first_name\n", stderr="")
+        with patch("symbolize_samples.subprocess.run", return_value=result):
+            symbolizer.demangle_symbols(names)
+
+        self.assertEqual(symbolizer.pretty(names[0]), "first_name")
+        self.assertEqual(symbolizer.pretty(names[1]), names[1])
+
+    def test_sample_counts_batches_resolved_symbols_before_formatting(self):
+        symbolizer = symbolize_samples.Symbolizer([], {}, demangle=False)
+        symbolizer.demangle = True
+        samples = symbolize_samples.Samples()
+        frames = [f"module+0x{index:x}" for index in range(200)]
+        samples.stacks[";".join(frames)] = 1
+        symbolizer.resolve_frame = lambda frame: ("module", "_Z" + frame.rsplit("0x", 1)[1])
+        calls = []
+
+        def demangler(command, input, **kwargs):
+            calls.append(input.splitlines())
+            return subprocess.CompletedProcess(command, 0,
+                                               stdout="\n".join(input.splitlines()), stderr="")
+
+        with patch("symbolize_samples.subprocess.run", side_effect=demangler):
+            _, self_counts, _ = symbolize_samples.sample_counts(symbolizer, samples)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(self_counts), 1)
+        self.assertEqual(next(iter(self_counts.values())), 1)
+
+
+class ThreadWindowValidationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.earlier = self.root / "earlier.txt"
+        self.later = self.root / "later.txt"
+        self.header = "# module game.prx 0x3000 0x6ad92ac4\n"
+
+    def test_strict_window_rejects_thread_total_reset_hidden_by_another_thread(self):
+        self.earlier.write_text(self.header +
+                                "thread 1 samples 8\n  game.prx 0x1010 8 8\n"
+                                "thread 2 samples 2\n  game.prx 0x1010 2 2\n", encoding="utf-8")
+        self.later.write_text(self.header +
+                              "thread 1 samples 3\n  game.prx 0x1010 3 3\n"
+                              "thread 2 samples 10\n  game.prx 0x1010 10 10\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "thread 1: sample total decreased"):
+            symbolize_samples.window(symbolize_samples.load(self.later), symbolize_samples.load(self.earlier),
+                                     require_matching=True)
+
+        earlier_thread = symbolize_samples.load(self.earlier, thread="2")
+        later_thread = symbolize_samples.load(self.later, thread="2")
+        result = symbolize_samples.window(later_thread, earlier_thread, require_matching=True)
+        self.assertEqual(result.total["threads"], 8)
+        self.assertEqual(result.self_counts[("game.prx", "0x1010")], 8)
+
+    def test_strict_window_rejects_per_thread_inclusive_count_reset(self):
+        self.earlier.write_text(self.header +
+                                "thread 1 samples 10\n  game.prx 0x1010 4 8\n"
+                                "thread 2 samples 10\n  game.prx 0x1010 2 2\n", encoding="utf-8")
+        self.later.write_text(self.header +
+                              "thread 1 samples 10\n  game.prx 0x1010 4 6\n"
+                              "thread 2 samples 10\n  game.prx 0x1010 2 4\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, r"thread 1: inclusive count for game.prx\+0x1010 decreased"):
+            symbolize_samples.window(symbolize_samples.load(self.later), symbolize_samples.load(self.earlier),
+                                     require_matching=True)
 
 
 if __name__ == "__main__":
