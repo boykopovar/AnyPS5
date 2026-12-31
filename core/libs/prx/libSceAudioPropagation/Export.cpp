@@ -325,8 +325,8 @@ bool readSystemState(AudioPropagationHandle system, SystemState& configuration) 
 
 bool liveSystem(Registry& state, AudioPropagationHandle system) {
     if (!state.systems.contains(system)) return false;
-    SystemState configuration{};
-    return readSystemState(system, configuration) && configuration.magic == SystemMagic;
+    std::uint64_t magic = 0;
+    return copyGuestIn(magic, reinterpret_cast<const std::uint64_t*>(system)) && magic == SystemMagic;
 }
 
 void requireSystem(Registry& state, AudioPropagationHandle system, const char* function) {

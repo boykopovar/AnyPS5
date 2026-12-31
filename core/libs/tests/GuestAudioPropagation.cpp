@@ -1431,13 +1431,13 @@ public:
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
         pageSize = info.dwPageSize;
-        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         Require(base != nullptr, "system state page allocation");
 #else
         const long page = sysconf(_SC_PAGESIZE);
         Require(page > 0, "system state page size");
         pageSize = static_cast<std::size_t>(page);
-        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapping = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(mapping != MAP_FAILED, "system state page mapping");
         base = static_cast<std::uint8_t*>(mapping);
 #endif
@@ -1447,24 +1447,34 @@ public:
 #ifdef _WIN32
         VirtualFree(base, 0, MEM_RELEASE);
 #else
-        munmap(base, pageSize);
+        munmap(base, pageSize * 2);
 #endif
     }
 
     void SetProtection(bool writable, bool readable) {
-#ifdef _WIN32
-        const DWORD protection = !readable ? PAGE_NOACCESS : writable ? PAGE_READWRITE : PAGE_READONLY;
-        DWORD previous = 0;
-        Require(VirtualProtect(base, pageSize, protection, &previous) != 0, "system state page protection");
-#else
-        const int protection = !readable ? PROT_NONE : writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
-        Require(mprotect(base, pageSize, protection) == 0, "system state page protection");
-#endif
+        SetPageProtection(base, writable, readable);
     }
+
+    void SetSecondProtection(bool writable, bool readable) {
+        SetPageProtection(base + pageSize, writable, readable);
+    }
+
+    std::uint8_t* SecondPage() const { return base + pageSize; }
 
     std::uint8_t* base = nullptr;
 
 private:
+    void SetPageProtection(std::uint8_t* address, bool writable, bool readable) {
+#ifdef _WIN32
+        const DWORD protection = !readable ? PAGE_NOACCESS : writable ? PAGE_READWRITE : PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(address, pageSize, protection, &previous) != 0, "system state page protection");
+#else
+        const int protection = !readable ? PROT_NONE : writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+        Require(mprotect(address, pageSize, protection) == 0, "system state page protection");
+#endif
+    }
+
     std::size_t pageSize = 0;
 };
 
@@ -1492,6 +1502,14 @@ void TestSystemStateMemory() {
     Require(sceAudioPropagationSystemDestroy(system) == ErrorInvalidHandle && errno == 71, "unreadable system state was destroyed");
     page.SetProtection(true, true);
     Require(sceAudioPropagationSystemDestroy(system) == 0, "guarded system destroy failed");
+    memory.p_cpu_mem = page.SecondPage() - sizeof(std::uint64_t);
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "boundary system create failed");
+    page.SetSecondProtection(false, false);
+    AudioPropagationHandle room = 0;
+    Require(sceAudioPropagationRoomCreate(system, &room) == 0 && room != 0, "a readable magic keeps the system live");
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == ErrorInvalidHandle,
+            "query info requires the full system state");
+    Require(sceAudioPropagationSystemDestroy(system) == 0, "destroy clears only the readable magic");
 }
 
 }
