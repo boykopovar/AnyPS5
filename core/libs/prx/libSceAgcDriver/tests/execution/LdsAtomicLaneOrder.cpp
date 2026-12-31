@@ -344,6 +344,7 @@ Mismatches CheckOperation(AgcDriver::VulkanDevice& device, const ShaderRecompile
     const auto& operation = Operations[index];
     Dispatch(device, ProgramFor(index, waveSize), waveSize, MaxThreads, target, ldsDwords, [&](std::uint32_t group, std::uint32_t thread) { return OperationLane(operation, waveSize, group, thread); });
     std::uint32_t wrongReturns = 0;
+    std::uint32_t wrongValues = 0;
     std::uint32_t wrongMemory = 0;
     std::string example;
     for (std::uint32_t group = 0; group < Groups; ++group) {
@@ -371,13 +372,13 @@ Mismatches CheckOperation(AgcDriver::VulkanDevice& device, const ShaderRecompile
                 std::snprintf(text, sizeof(text), " (group %u lane %u returned 0x%08x, expected 0x%08x)", group, thread, At(Output, group, 0, thread), expectedLow);
                 example = text;
             }
-            wrongReturns += same ? 0u : 1u;
+            if (!same) ++(lane.active ? wrongReturns : wrongValues);
         }
         for (std::uint32_t thread = 0; thread < MaxThreads; ++thread) wrongMemory += At(Output, group, 1, thread) == memory[thread] ? 0u : 1u;
     }
-    std::printf("%s: %s, wave%u, %u threads: %u of %u returns and %u of %u final LDS dwords differ from lane order%s\n", label.c_str(), operation.name, waveSize, MaxThreads, wrongReturns, Groups * MaxThreads, wrongMemory, Groups * MaxThreads, example.c_str());
-    if (FinalValueIgnoresOrder(operation.opcode)) return {wrongReturns, wrongMemory};
-    return {wrongReturns + wrongMemory, 0u};
+    std::printf("%s: %s, wave%u, %u threads: %u of %u returns and %u of %u final LDS dwords differ from lane order%s\n", label.c_str(), operation.name, waveSize, MaxThreads, wrongReturns + wrongValues, Groups * MaxThreads, wrongMemory, Groups * MaxThreads, example.c_str());
+    if (FinalValueIgnoresOrder(operation.opcode)) return {wrongReturns, wrongValues + wrongMemory};
+    return {wrongReturns + wrongMemory, wrongValues};
 }
 
 constexpr std::uint32_t WrxchgRtnB32 = 0x2du;
@@ -733,6 +734,7 @@ Mismatches CheckSkippedLanes(AgcDriver::VulkanDevice& device, const ShaderRecomp
     std::uint32_t skipped = 0;
     std::uint32_t stored = 0;
     std::uint32_t wrongReturns = 0;
+    std::uint32_t wrongValues = 0;
     std::uint32_t wrongMemory = 0;
     std::string example;
     for (std::uint32_t group = 0; group < Groups; ++group) {
@@ -755,21 +757,22 @@ Mismatches CheckSkippedLanes(AgcDriver::VulkanDevice& device, const ShaderRecomp
                 expectedLow = static_cast<std::uint32_t>(old);
                 expectedHigh = static_cast<std::uint32_t>(old >> 32u);
             }
-            const bool same = guest.Stored(group, 0, thread) == expectedLow && (!operation.wide || guest.Stored(group, 2, thread) == expectedHigh) && guest.Stored(group, 3, thread) == (shape.ended ? 0u : LoadedValue);
+            const bool loaded = guest.Stored(group, 3, thread) == (shape.ended ? 0u : LoadedValue);
+            const bool same = loaded && guest.Stored(group, 0, thread) == expectedLow && (!operation.wide || guest.Stored(group, 2, thread) == expectedHigh);
             if (!same && example.empty()) {
                 char text[160];
                 std::snprintf(text, sizeof(text), " (group %u lane %u returned 0x%08x, expected 0x%08x)", group, thread, guest.Stored(group, 0, thread), expectedLow);
                 example = text;
             }
-            wrongReturns += same ? 0u : 1u;
+            if (!same) ++(loaded && values.active ? wrongReturns : wrongValues);
         }
         for (std::uint32_t thread = 0; thread < MaxThreads; ++thread) {
             if (!lane(group, thread).skipped) wrongMemory += guest.Stored(group, 1, thread) == memory[thread] ? 0u : 1u;
         }
     }
-    std::printf("%s: %s beside %u lanes %s, wave%u, %u threads: %u of %u returns and %u final LDS dwords differ from lane order, %u stores by those lanes%s\n", label.c_str(), shape.name, skipped, shape.ended ? "of ended waves" : "whose load faulted", waveSize, MaxThreads, wrongReturns, Groups * MaxThreads - skipped, wrongMemory, stored, example.c_str());
-    if (FinalValueIgnoresOrder(operation.opcode)) return {wrongReturns, wrongMemory + stored};
-    return {wrongReturns + wrongMemory, stored};
+    std::printf("%s: %s beside %u lanes %s, wave%u, %u threads: %u of %u returns and %u final LDS dwords differ from lane order, %u stores by those lanes%s\n", label.c_str(), shape.name, skipped, shape.ended ? "of ended waves" : "whose load faulted", waveSize, MaxThreads, wrongReturns + wrongValues, Groups * MaxThreads - skipped, wrongMemory, stored, example.c_str());
+    if (FinalValueIgnoresOrder(operation.opcode)) return {wrongReturns, wrongValues + wrongMemory + stored};
+    return {wrongReturns + wrongMemory, wrongValues + stored};
 }
 
 std::uint32_t RunSkippedLanes(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& wave64, const ShaderRecompiler::SpirvTarget& wave32, GuestBlock& guest, const char* label) {
