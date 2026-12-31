@@ -940,6 +940,10 @@ bool GuestSockets::Sendable(int descriptor) {
     return socket->type == 2 || PeerConnected(*socket);
 }
 
+bool GuestSockets::Transfers(int descriptor) {
+    return IsOpen(descriptor) || ForwardsFor(descriptor).forwards != nullptr;
+}
+
 extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
     return GuestSockets::IsOpen(descriptor);
 }
@@ -3711,8 +3715,12 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (total < 0) return -1;
     unsigned char name[255];
     if (header.name && !ReadGuest(name, header.name, std::min<std::size_t>(header.nameLength, sizeof(name)))) return Fail(14);
-    if (!Lookup(descriptor)) return -1;
     const bool control = header.control && header.controlLength;
+    if (ForwardsFor(descriptor).forwards == nullptr) {
+        if (!Lookup(descriptor)) return -1;
+    } else if (control) {
+        throw std::runtime_error("sendmsg: control data on a sceNetSocket socket is not implemented");
+    }
     std::shared_ptr<Socket> passing;
     bool streamControl = false;
     if (control) {
@@ -3886,6 +3894,46 @@ static std::vector<unsigned char> ArrivalTimestamps(const Socket& socket, int ke
     if (micro) append(2, seconds, nanoseconds / 1000);
     return records;
 }
+static std::int64_t ReceiveForwardedMessage(const KernelSocketPoll::Forwards& forwards, int descriptor, GuestMsghdr* message, GuestMsghdr& header,
+    const std::vector<KernelIovec>& vectors, std::int64_t total, int flags) {
+    if ((flags & ~GuestReceiveFlags) != 0) return Fail(45);
+    int type = 0;
+    std::uint32_t typeSize = sizeof(type);
+    if (getsockopt_nid_postfix(descriptor, 0xffff, 0x1008, &type, &typeSize) != 0) return -1;
+    std::vector<char> buffer;
+    try {
+        buffer.resize(static_cast<std::size_t>(total) + (type == 1 ? 0u : 1u));
+    } catch (const std::bad_alloc&) {
+        return Fail(55);
+    }
+    unsigned char name[28]{};
+    std::uint32_t nameLength = sizeof(name);
+    int error = 0;
+    auto received = forwards.recvfrom(descriptor, buffer.data(), buffer.size(), flags, name, &nameLength, &error);
+    if (error != 0) return Fail(error);
+    header.flags = flags;
+    if (received > total) {
+        received = total;
+        header.flags |= 0x10;
+    }
+    std::size_t offset = 0;
+    for (const auto& vector : vectors) {
+        if (offset >= static_cast<std::size_t>(received)) break;
+        const auto count = std::min<std::size_t>(vector.length, static_cast<std::size_t>(received) - offset);
+        if (!WriteGuest(vector.base, buffer.data() + offset, count)) return Fail(14);
+        offset += count;
+    }
+    if (header.name) {
+        header.nameLength = std::min(header.nameLength, nameLength);
+        if (!WriteGuest(header.name, name, header.nameLength)) return Fail(14);
+        if (!WriteGuest(&message->nameLength, &header.nameLength, sizeof(header.nameLength))) return Fail(14);
+    }
+    header.controlLength = 0;
+    constexpr auto results = offsetof(GuestMsghdr, controlLength);
+    if (!WriteGuest(reinterpret_cast<char*>(message) + results, reinterpret_cast<const char*>(&header) + results, sizeof(header) - results)) return Fail(14);
+    return received;
+}
+
 std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
     QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
     GuestMsghdr header{};
@@ -3896,6 +3944,8 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
     header.iov = vectors.data();
     const auto total = MessageLength(&header);
     if (total < 0) return -1;
+    if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr)
+        return ReceiveForwardedMessage(*forwards, descriptor, message, header, vectors, total, flags);
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
     const std::size_t controlCapacity = header.controlLength;
@@ -4657,7 +4707,7 @@ extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
 }
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
-    if (length == 0) return IsOpen(descriptor) ? 0 : Fail(9);
+    if (length == 0) return Transfers(descriptor) ? 0 : Fail(9);
     return recv_nid_postfix(descriptor, buffer, std::min<std::size_t>(length, INT_MAX), 0);
 }
 
@@ -4672,7 +4722,7 @@ std::int64_t GuestSockets::Readv(int descriptor, const Iovec* iov, int iovcnt) {
         if (iov[i].length > static_cast<std::size_t>(INT_MAX) - total) return Fail(22);
         total += iov[i].length;
     }
-    if (total == 0) return IsOpen(descriptor) ? 0 : Fail(9);
+    if (total == 0) return Transfers(descriptor) ? 0 : Fail(9);
     std::vector<char> buffer;
     try {
         buffer.resize(total);
