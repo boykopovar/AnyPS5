@@ -1,5 +1,8 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -225,6 +228,53 @@ void UnicodeStrings() {
     Require(utext_close(&stack) == &stack, "close a caller UText");
 }
 
+template <class F>
+void RequireFault(F call, const char* message) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        Require(std::strstr(error.what(), "utext_extract_nid_postfix") != nullptr && errno == 71, message);
+        return;
+    }
+    Require(false, message);
+}
+
+void InaccessibleExtracts() {
+    const char16_t units[] = {u'a', u'b', u'c', u'd'};
+    const GuestString string = StackString(units, 4);
+    std::int32_t status = Success;
+    UText* text = utext_openConstUnicodeString_nid_postfix(nullptr, &string, &status);
+    Require(status == Success, "open the text for inaccessible extracts");
+    char16_t buffer[8]{};
+    RequireFault([&] { utext_extract_nid_postfix(text, 0, 4, reinterpret_cast<char16_t*>(std::uintptr_t{0x10}), 8, &status); }, "extract to an unmapped buffer");
+    Require(status == Success, "an unmapped buffer leaves the status");
+
+    GuardedBuffer pages;
+    auto* const edge = pages.At<char16_t>(4);
+    Require(utext_extract_nid_postfix(text, 0, 4, edge, 4, &status) == 4 && status == NotTerminated, "extract to a buffer before a guard page");
+    Require(std::memcmp(edge, units, sizeof(units)) == 0, "extracted units before a guard page");
+    status = Success;
+    RequireFault([&] { utext_extract_nid_postfix(text, 0, 4, edge + 1, 8, &status); }, "extract into a guard page");
+
+    GuardedBuffer fixed;
+    auto* const fixedStatus = fixed.At<std::int32_t>(1);
+    *fixedStatus = Success;
+    fixed.ReadOnly();
+    Require(utext_extract_nid_postfix(text, 0, 4, buffer, 8, fixedStatus) == 4 && buffer[3] == u'd', "an unchanged status is not written");
+    RequireFault([&] { utext_extract_nid_postfix(text, 0, 1, nullptr, 1, fixedStatus); }, "a null buffer with a read-only status");
+    RequireFault([&] { utext_extract_nid_postfix(text, 3, 1, buffer, 8, fixedStatus); }, "a reversed range with a read-only status");
+    Require(*fixedStatus == Success, "a read-only status is unchanged");
+
+    char16_t shared[] = {u'a', u'b', u'c', u'd', u'e', 0, 0};
+    const GuestString alias = AliasString(shared, 5);
+    status = Success;
+    Require(utext_openConstUnicodeString_nid_postfix(text, &alias, &status) == text && status == Success, "open an overlapping string");
+    Require(utext_extract_nid_postfix(text, 0, 5, shared + 1, 6, &status) == 5 && status == Success, "extract over the source");
+    Require(std::memcmp(shared, u"aabcde", 7 * sizeof(char16_t)) == 0, "an overlapping extract moves the units");
+    Require(utext_close(text) == nullptr, "close the text for inaccessible extracts");
+}
+
 }
 
 int main() {
@@ -233,6 +283,7 @@ int main() {
     Require(status == Success, "memory functions");
     ChunkEnd();
     UnicodeStrings();
+    InaccessibleExtracts();
     std::puts("ICU text provider tests passed");
     return 0;
 }
