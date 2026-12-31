@@ -2420,8 +2420,12 @@ std::uint32_t StorageReadSwizzled(SpirvEmitterState& state, std::uint32_t resour
     return numericClass == IrTextureNumericClass::Uint ? swizzled : Unary(state, spv::OpBitcast, ImageVectorType(state, numericClass, 4), swizzled);
 }
 
+bool FlatLineAddress(const ImageEmitAccess& access) {
+    return access.image.dimension == RdnaImageDimension::Dim1D && (access.mem.imageDimension == RdnaImageDimension::Dim2D || access.mem.imageDimension == RdnaImageDimension::Dim2DArray);
+}
+
 StorageReadAlias StorageReadAliasFor(SpirvEmitterState& state, const ImageEmitAccess& access) {
-    if (state.registrationModules || access.mem.imagePacked || access.mem.imageHasMip || access.mem.imageDimension != access.image.dimension || access.image.table != NoTable) return {};
+    if (state.registrationModules || access.mem.imagePacked || access.mem.imageHasMip || (access.mem.imageDimension != access.image.dimension && !FlatLineAddress(access)) || access.image.table != NoTable) return {};
     const bool formatless = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) != state.supportedCapabilities.end();
     const auto& info = state.program.Info();
     StorageReadAlias alias;
@@ -2535,7 +2539,7 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imageDimension == RdnaImageDimension::Dim3D && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), AddressU32(ctx, access, 2u), ConstantU32(state, 0u)));
     }
-    if (VolumeLineAddress(access)) {
+    if (VolumeLineAddress(access) || FlatLineAddress(access)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, LineTexelInRange(ctx, access));
     }
     const bool layeredAddress = access.mem.imageDimension == RdnaImageDimension::Dim1DArray || access.mem.imageDimension == RdnaImageDimension::Dim2DArray;
