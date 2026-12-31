@@ -11026,7 +11026,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         }
     }
     const std::array wholeSurface{std::pair{descriptor.baseAddress, descriptor.baseAddress + guestBytes}};
-    const bool registered = std::all_of(stores.begin(), stores.end(), [](const auto& range) { return RegisteredReadableCovers(range.first, static_cast<std::size_t>(range.second - range.first)); }) || RegisteredAroundUnreadable(stores) || (leftPending && RegisteredAroundUnreadable(wholeSurface));
+    const bool registered = std::all_of(stores.begin(), stores.end(), [](const auto& range) { return RegisteredReadableCovers(range.first, static_cast<std::size_t>(range.second - range.first)); }) || RegisteredAroundUnreadable(stores) || ((leftPending || besideCpuWrites) && RegisteredAroundUnreadable(wholeSurface));
     if (unregisteredDrop && !overhang && !registered) {
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx+0x%llx: memory no longer registered; %zu pending ranges dropped\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), stores.size());

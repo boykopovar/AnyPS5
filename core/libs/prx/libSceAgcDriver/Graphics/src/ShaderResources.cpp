@@ -2370,6 +2370,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = viewed.baseAddress == whole.baseAddress ? wholeBytes : SurfaceGuestBytes(viewed);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(whole.baseAddress, static_cast<std::size_t>(wholeBytes));
     RequireNoMultisampleTarget(whole.baseAddress, static_cast<std::size_t>(wholeBytes), "a storage image access", DepthReadCause::Reuse);
     if (auto depth = DepthSurfaceStorage(context, words, whole, mip)) return depth;
     if (viewedBytes >= (1ull << 30u)) {
@@ -3144,6 +3145,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     const auto viewed = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
     const auto viewedBytes = SurfaceGuestBytes(viewed);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(viewed.baseAddress, static_cast<std::size_t>(viewedBytes));
     RequireNoMultisampleTarget(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), "a storage image access", DepthReadCause::Reuse);
     if (DepthSurfaceStorage(context, {}, viewed, 0) != nullptr) return nullptr;
     if (DepthPlanesStale()) static_cast<void>(FlushDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), DepthPlaneScope::Overlapped, PublishScope::None));
@@ -8148,7 +8150,12 @@ void ShaderResources::addImageBinding(const ShaderRecompiler::DescriptorBinding&
             std::array<std::uint32_t, 4> normalizedWords{};
             if (element < binding.samplerCoordinatesIgnored.size() && binding.samplerCoordinatesIgnored[element]) {
                 std::copy(guestWords.begin(), guestWords.end(), normalizedWords.begin());
-                normalizedWords[0] &= ~(1u << 15u);
+                normalizedWords[0] &= ~((7u << 9u) | (1u << 15u) | (3u << 29u));
+                normalizedWords[2] &= ~(0x3fffu | (3u << 26u));
+                for (const std::uint32_t shift : {0u, 3u, 6u}) {
+                    const auto clamp = (normalizedWords[0] >> shift) & 7u;
+                    if (!context.samplerMirrorClampToEdge && clamp >= 3u && (clamp & 1u) != 0u) normalizedWords[0] = (normalizedWords[0] & ~(7u << shift)) | (2u << shift);
+                }
                 guestWords = normalizedWords;
             }
             if (element < binding.samplerAnisotropyScaled.size() && binding.samplerAnisotropyScaled[element]) {

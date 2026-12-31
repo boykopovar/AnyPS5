@@ -248,7 +248,7 @@ struct DepthGuard {
     std::shared_ptr<std::atomic<bool>> hostEverWritten;
 };
 
-std::shared_mutex& depthGuardMutex() {
+PrimedSharedMutex& depthGuardMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
@@ -5081,6 +5081,8 @@ struct HtileRead {
     std::uint64_t generation = 0;
     bool stencil = false;
     bool depthOnlyExpanded = false;
+    std::uint64_t pendingRecorderId = 0;
+    std::uint64_t pendingNote = 0;
 };
 
 std::map<std::uint64_t, HtileRead>& htileReads() {
@@ -5202,11 +5204,24 @@ std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, st
     }
     if (!landed.has_value()) return std::nullopt;
     stored.insert(stored.end(), unwritten.begin(), unwritten.end());
+    std::array<std::uint64_t, 64> chunk{};
+    const std::uint64_t expectedPair = (static_cast<std::uint64_t>(*landed) << 32) | *landed;
     for (const auto& [from, to] : stored) {
         if (from % 4u != 0 || to % 4u != 0) return std::nullopt;
-        const auto* words = reinterpret_cast<const volatile std::uint32_t*>(from);
-        for (std::uint64_t index = 0; index < (to - from) / 4u; ++index) {
-            if (words[index] != *landed) return std::nullopt;
+        std::uint64_t cursor = from;
+        while (cursor < to) {
+            const auto span = static_cast<std::size_t>(std::min<std::uint64_t>(to - cursor, sizeof(chunk)));
+            std::memcpy(chunk.data(), reinterpret_cast<const void*>(cursor), span);
+            const auto pairs = span / 8u;
+            for (std::size_t index = 0; index < pairs; ++index) {
+                if (chunk[index] != expectedPair) return std::nullopt;
+            }
+            if ((span % 8u) != 0u) {
+                std::uint32_t tail = 0;
+                std::memcpy(&tail, reinterpret_cast<const std::uint8_t*>(chunk.data()) + pairs * 8u, sizeof(tail));
+                if (tail != *landed) return std::nullopt;
+            }
+            cursor += span;
         }
     }
     return landed;
@@ -5731,25 +5746,33 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
     if (pending && pendingFills) {
         std::lock_guard gpu(GuestMemory::GpuMutex());
+        const auto pendingNote = recorder->NewestWriteNote(target.htileAddress, bytes);
+        {
+            std::lock_guard lock(htileReadsMutex());
+            const auto found = htileReads().find(target.htileAddress);
+            if (found != htileReads().end() && found->second.bytes == bytes && (found->second.stencil || !target.htileStencil) && found->second.pendingRecorderId == recorder->Id() && found->second.pendingNote != 0 && found->second.pendingNote == pendingNote && found->second.generation != 0 && GuestMemory::UnchangedSince(target.htileAddress, bytes, found->second.generation)) return 0;
+        }
         bool fromHiZPatch = false;
         if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & clears(*landed);
             if (cleared == 0) {
                 std::lock_guard lock(htileReadsMutex());
-                noteHtileRead(target.htileAddress, {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile});
+                noteHtileRead(target.htileAddress, {bytes, collected, target.htileStencil || *landed == DepthOnlyExpandedHtile, *landed == DepthOnlyExpandedHtile, recorder->Id(), pendingNote});
                 return 0;
             }
             if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared, target.htileVrsEncoding == 1u))) {
                 const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
+                const auto storedNote = recorder->NewestWriteNote(target.htileAddress, bytes);
                 std::lock_guard lock(htileReadsMutex());
-                noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
+                noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil, recorder->Id(), storedNote});
                 return cleared;
             }
         } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes, &fromHiZPatch); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
             if (fromHiZPatch) hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
             const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
+            const auto storedNote = recorder->NewestWriteNote(target.htileAddress, bytes);
             std::lock_guard lock(htileReadsMutex());
-            noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil});
+            noteHtileRead(target.htileAddress, {bytes, generation, true, !target.htileStencil, recorder->Id(), storedNote});
             return known->first;
         } else if (htileKeptByHiZPatch(*recorder, target, bytes)) {
             hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
@@ -6058,13 +6081,15 @@ void keepCommitted(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t 
     }
 }
 
-std::vector<bool> storableUnits(const DepthSurface& surface, std::vector<bool> units, const std::vector<bool>& written) {
+std::vector<bool> storableUnits(const DepthSurface& surface, const std::vector<bool>& written) {
+    const bool clearing = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    auto units = clearing ? std::vector<bool>(surface.staleUnits.size(), true) : surface.staleUnits;
     const auto removed = unmappedUnits(surface.target.address, surface.MirrorBytes(), surface.unitBytes, units.size(), surface.depthMark);
     const auto reused = surface.ChangedBackingUnits();
     for (std::size_t unit = 0; unit < units.size(); ++unit) {
         if ((unit < written.size() && written[unit]) || removed[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
     }
-    if ((surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && anyUnit(written)) units.assign(units.size(), false);
+    if (clearing && anyUnit(written)) units.assign(units.size(), false);
     return units;
 }
 
@@ -6078,7 +6103,7 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     std::uint64_t generation = 0;
     GuestMemory::CollectWritesUncached(surface.target.address, static_cast<std::size_t>(planeBytes));
     const auto written = surface.WrittenUnits(resource, generation);
-    auto units = storableUnits(surface, surface.staleUnits, written);
+    auto units = storableUnits(surface, written);
     std::shared_ptr<StorageTexture> mirror;
     if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
     const bool owner = ownsDepthPlane(surface);
@@ -6100,6 +6125,12 @@ void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
 void retireStoringStale(DepthSurface& surface) {
     if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
     storeStaleDepth(surface, retire);
+}
+
+void retireReplaced(DepthSurface& surface, bool depthReplaced, bool stencilReplaced) {
+    if (!stencilReplaced) storeStaleStencil(surface);
+    if (depthReplaced) retire(surface);
+    else storeStaleDepth(surface, retire);
 }
 }
 
@@ -7355,8 +7386,7 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
         std::uint64_t generation = 0;
         GuestMemory::CollectWritesUncached(target.address, bytes);
         const auto written = surface.WrittenUnits(resource, generation);
-        const bool clearing = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-        auto units = storableUnits(surface, clearing ? std::vector<bool>(surface.staleUnits.size(), true) : surface.staleUnits, written);
+        auto units = storableUnits(surface, written);
         keepCommitted(target.address, bytes, surface.unitBytes, units);
         if (anyUnit(units)) read(surface, false, surface.unitBytes, units);
     };
@@ -8828,9 +8858,9 @@ void RetireDepthSurfaces(VkDevice device, std::uint64_t address, std::uint64_t b
     for (const auto& plane : overlapping) {
         auto* surface = plane.surface;
         if (surface->retired) continue;
+        const auto replaced = [&](std::uint64_t begin, std::uint64_t end) { return address <= begin && end <= address + bytes; };
         const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
-        if (!(address <= stencilBegin && stencilEnd <= address + bytes)) storeStaleStencil(*surface);
-        retire(*surface);
+        retireReplaced(*surface, replaced(surface->target.address, surface->DepthEnd()), replaced(stencilBegin, stencilEnd));
     }
 }
 
@@ -9019,8 +9049,7 @@ void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
         if (surface->context.device != device || surface->retired || !surface->CoveredBy(written, extents)) continue;
-        if (!surface->PlaneCoveredBy(true, written, extents)) storeStaleStencil(*surface);
-        retire(*surface);
+        retireReplaced(*surface, surface->PlaneCoveredBy(false, written, extents), surface->PlaneCoveredBy(true, written, extents));
         if (surface->target.samples == 1u || !surface->samplingActive || surface->hostWritten->load(std::memory_order_acquire)) continue;
         std::unique_lock guardLock(depthGuardMutex());
         surface->active->store(false, std::memory_order_release);
