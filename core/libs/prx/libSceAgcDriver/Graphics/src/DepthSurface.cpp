@@ -4687,7 +4687,8 @@ void releaseRetired(const Context& context) {
     for (auto it = list.begin(); it != list.end();) {
         auto& surface = **it;
         const bool nativeReleased = surface.target.samples != 1u && !surface.active->load(std::memory_order_acquire) && !surface.hostWritten->load(std::memory_order_acquire);
-        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere()) {
+        const bool displacedClean = surface.target.samples == 1u && !surface.retired && !ownsPlane(surface) && !surface.AnyStale() && !surface.stencilStale;
+        if ((!surface.retired && !nativeReleased && !displacedClean) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere()) {
             ++it;
             continue;
         }
@@ -8046,9 +8047,8 @@ void ClearDepthSurfaces(VkDevice device) {
 
 std::optional<VkExtent2D> ActiveDepthExtent(VkDevice device, std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
-    for (const auto& surface : surfaces()) {
-        if (surface->active->load(std::memory_order_acquire) && surface->context.device == device && !surface->retired && surface->target.address == address && surface->target.samples == 1u) return surface->target.extent;
-    }
+    auto* owner = planeSurface(device, address);
+    if (owner != nullptr && owner->active->load(std::memory_order_acquire) && !owner->retired && owner->target.address == address && owner->target.samples == 1u) return owner->target.extent;
     return std::nullopt;
 }
 
@@ -8756,7 +8756,13 @@ void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass) {
         {
             std::lock_guard lock(surfacesMutex());
             if (planeSurface(context.device, address) == nullptr) continue;
-            if (stencil && std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface->context.device == context.device && !surface->retired && surface->target.stencilAddress == address && (surface->AnyStale() || !mirrorable(surface->target)); })) throw failure(address, "into the stencil plane of a live depth surface whose host-only depth it does not write");
+            if (stencil) {
+                const auto stencilOwner = stencilOwners().find({context.device, address});
+                if (stencilOwner != stencilOwners().end()) {
+                    auto* owner = stencilOwner->second.surface;
+                    if (!owner->retired && owner->target.stencilAddress == address && (owner->AnyStale() || !mirrorable(owner->target))) throw failure(address, "into the stencil plane of a live depth surface whose host-only depth it does not write");
+                }
+            }
         }
         RetireCoveredDepthSurfaces(context.device, {}, extents);
         std::lock_guard lock(surfacesMutex());

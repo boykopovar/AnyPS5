@@ -97,6 +97,8 @@ public:
     }
 
     const std::string& Name() const { return format.name; }
+    std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(memory); }
+    VkDevice Device() const { return device.Device(); }
 
     VkExtent2D Blocks(std::uint32_t across, std::uint32_t down) const { return {format.block.width * across, format.block.height * down}; }
 
@@ -234,6 +236,26 @@ void TestFillBetweenSizes(SharedPlane plane) {
     plane.ExpectStored("after a fill of the plane and draws into two targets");
 }
 
+void TestDisplacedExtentAndRelease(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
+    SharedPlane plane{device, shaders, format};
+    const auto large = plane.Blocks(2, 2);
+    const auto wide = plane.Blocks(2, 1);
+    const auto small = plane.Blocks(1, 1);
+    plane.Draw(large, All(large), Near);
+    plane.Draw(wide, All(wide), Between);
+    plane.Draw(small, All(small), Far);
+    const auto extent = AgcDriver::Graphics::ActiveDepthExtent(plane.Device(), plane.Address());
+    Require(extent.has_value() && extent->width == small.width && extent->height == small.height,
+            "ActiveDepthExtent for " + format.name + " did not return the current small owner after a 2x2 -> 2x1 -> 1x1 handover");
+    plane.ExpectStored("after a stencil-less 2x2 -> 2x1 -> 1x1 handover");
+    const auto releasedBefore = AgcDriver::Graphics::DepthSurfacesReleased();
+    SharedPlane other{device, shaders, format};
+    other.Draw(small, All(small), Near);
+    const auto releasedAfter = AgcDriver::Graphics::DepthSurfacesReleased();
+    Require(releasedAfter >= releasedBefore + 2u,
+            "displaced clean " + format.name + " surfaces were not released after FlushDepthPlanes (" + std::to_string(releasedAfter - releasedBefore) + " released)");
+}
+
 }
 
 int main() {
@@ -248,6 +270,7 @@ int main() {
             TestLargerOverSmaller({*device, shaders, format});
             TestBackAndForth({*device, shaders, format});
             TestFillBetweenSizes({*device, shaders, format});
+            TestDisplacedExtentAndRelease(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");
         return 0;
