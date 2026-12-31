@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <new>
@@ -261,7 +262,10 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                     throw;
                 }
             }
-            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) buildingWords = std::max(buildingWords, result->spirv.size());
+            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) {
+                buildingWords = std::max(buildingWords, result->spirv.size());
+                NoteSplitTableCallPartBuilding(split, part);
+            }
         }
         ForEachSplitTableCallPart(now.size(), [&](std::size_t index) {
             try {
@@ -270,12 +274,25 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             }
         });
     };
+    const auto prepare = [&](std::span<const std::size_t> which, bool skippable) {
+        if (skippable) {
+            const auto first = SplitTableCallPartsToTryFirst(split, which);
+            if (!first.empty()) {
+                compile(first, true);
+                if (buildingWords != 0) return;
+                NoteSplitTableCallPartBuilding(split, std::nullopt);
+            }
+        }
+        std::vector<std::size_t> rest;
+        std::ranges::copy_if(which, std::back_inserter(rest), [&](std::size_t part) { return parts[part].result == nullptr; });
+        if (!rest.empty()) compile(rest, skippable);
+    };
     const auto repeat = SplitTableCallRepeatPart(split);
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
         if (part == 0 || part + 1u == partCount || part == repeat) first.push_back(part);
     }
-    compile(first, ahead);
+    prepare(first, ahead);
     if (buildingWords != 0) {
         NotePipelineSkip(address, buildingWords);
         return;
@@ -419,7 +436,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (const auto part : served) {
                 if (parts[part].result == nullptr) missing.push_back(part);
             }
-            if (!missing.empty()) compile(missing, skippable);
+            if (!missing.empty()) prepare(missing, skippable);
             if (buildingWords != 0) {
                 NotePipelineSkip(address, buildingWords);
                 return;

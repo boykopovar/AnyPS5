@@ -1496,6 +1496,7 @@ struct SplitTableCallParts {
     std::mutex mutex;
     std::vector<std::shared_ptr<const ShaderRecompiler::SourceHandle>> handles;
     std::vector<std::pair<bool, bool>> samples;
+    std::optional<std::size_t> building;
 };
 
 namespace {
@@ -1677,6 +1678,25 @@ std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts
     return found->second;
 }
 
+void NoteSplitTableCallPartBuilding(SplitTableCallParts& parts, std::optional<std::size_t> part) {
+    std::lock_guard lock(parts.mutex);
+    parts.building = part;
+}
+
+std::vector<std::size_t> SplitTableCallPartsToTryFirst(SplitTableCallParts& parts, std::span<const std::size_t> which) {
+    std::vector<std::size_t> first;
+    std::lock_guard lock(parts.mutex);
+    if (!parts.building || std::ranges::find(which, *parts.building) == which.end()) return first;
+    std::ranges::copy_if(which, std::back_inserter(first), [&](std::size_t part) { return part == *parts.building || parts.handles[part] == nullptr; });
+    return first;
+}
+
+static std::atomic<std::uint64_t> splitTableCallPartsPrepared{0};
+
+std::uint64_t SplitTableCallPartsPrepared() {
+    return splitTableCallPartsPrepared.load(std::memory_order_relaxed);
+}
+
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts) {
     return ShaderRecompiler::SplitStateAbi::TargetSlot(parts.vectorCount);
 }
@@ -1823,6 +1843,7 @@ SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCal
 
 std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation) {
     require(memories.size() == which.size(), "split table call parts and their memories differ in count");
+    splitTableCallPartsPrepared.fetch_add(which.size(), std::memory_order_relaxed);
     std::vector<SplitTableCallPart> compiled(memories.size());
     std::vector<std::optional<ShaderRecompiler::PreparedShaderInvocation>> invocations(memories.size());
     std::vector<char> retry(memories.size(), 0);
