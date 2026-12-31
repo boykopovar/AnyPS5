@@ -363,7 +363,7 @@ int main() {
         for (const auto& operation : pixelOperations) run(operation);
         RequireRefused(*device, {operations[1], Format8888UNorm}, "incompatible with the static runtime image interface");
         RequireRefused(*device, {operations[1], Format16UNorm, 1u, Wrap, false, Type1DArray}, "incompatible with the static runtime image interface");
-        RequireRefused(*device, {{"image_gather4_c_lz", GatherCLz}}, "image instruction has no supported runtime modes");
+        RequireRefused(*device, {{"image_gather4_c_lz", GatherCLz}}, "incompatible with the static runtime image interface");
         std::puts("image volume compare on line tests passed");
         return 0;
     } catch (const std::exception& error) {
