@@ -2054,6 +2054,7 @@ if(BUILD_TESTING)
     add_test_executable(MemoryPoolTest
         tests/MemoryPoolTest.cpp
         prx/libkernel/DirectMemory/MemoryPool.cpp
+        prx/libkernel/Time/TimedWait.cpp
     )
     target_include_directories(MemoryPoolTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(MINGW)
