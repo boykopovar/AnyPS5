@@ -1,5 +1,4 @@
 // Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/page/csp/ContentSecurityPolicy.cpp
-// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/page/csp/ContentSecurityPolicyResponseHeaders.cpp
 // Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/page/csp/ContentSecurityPolicyClient.h
 /*
  * Copyright (C) 2011 Google, Inc. All rights reserved.
@@ -27,7 +26,6 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 /*
- * Copyright (C) 2016 Apple Inc. All rights reserved.
  * Copyright (C) 2018 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -55,8 +53,6 @@
 #include "prx/libSceNKWebKit/include/ContentSecurityPolicyExports.hpp"
 
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
-#include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
-#include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/ContentPolicyText.hpp"
@@ -84,17 +80,15 @@ using NKWebKit::ContentPolicy::Directive;
 using NKWebKit::ContentPolicy::HeaderType;
 using NKWebKit::ContentPolicy::IsSpace;
 using NKWebKit::ContentPolicy::ReadPolicy;
-using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::WebCoreAbi::ContentPolicyHeaders;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicy;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicyClient;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicyHead;
-using NKWebKit::WebCoreAbi::ContentSecurityPolicyResponseHeaders;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicySdk300;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicySdk500;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicyState;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
-using NKWebKit::WebCoreAbi::ResourceResponseBase;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
@@ -117,18 +111,6 @@ const ClientTable<4> ClientTable616{0, nullptr, {Slot(&__cxa_pure_virtual_nid_po
 
 void ConstructClient(ContentSecurityPolicyClient* self, const char* function) {
     CheckedGuest(self, function).table = ProgramWebKitVersion() == WebKitVersion::V616 ? ClientTable616.slots.data() : ClientTableBefore616.slots.data();
-}
-
-void ConstructResponseHeaders(ContentSecurityPolicyResponseHeaders* self, const ResourceResponseBase* response, const char* function) {
-    ContentSecurityPolicyResponseHeaders headers;
-    const auto add = [&](HTTPHeaderName name, HeaderType type) {
-        String text = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(response, name);
-        if (text.impl && text.impl->length) headers.headers.Append({std::move(text), type});
-    };
-    add(HTTPHeaderName::ContentSecurityPolicy, HeaderType::Enforce);
-    add(HTTPHeaderName::ContentSecurityPolicyReportOnly, HeaderType::Report);
-    headers.httpStatusCode = _ZNK7WebCore20ResourceResponseBase14httpStatusCodeEv(response);
-    std::construct_at(&CheckedGuest(self, function), std::move(headers));
 }
 
 template<typename TOperation>
@@ -181,7 +163,7 @@ private:
 };
 
 template<typename TPolicy>
-void ReceiveHeader(TPolicy& policy, const ContentSecurityPolicyResponseHeaders::Header& header) {
+void ReceiveHeader(TPolicy& policy, const ContentPolicyHeaders::Header& header) {
     ContentSecurityPolicyState& state = policy.state;
     state.referrer = {};
     state.httpStatusCode = 0;
@@ -201,7 +183,7 @@ void ReceiveHeader(TPolicy& policy, const ContentSecurityPolicyResponseHeaders::
     }
 }
 
-void ReceiveHeaders(void* self, const ContentSecurityPolicyResponseHeaders& headers, String& referrer, bool shouldReport, const char* function) {
+void ReceiveHeaders(void* self, const ContentPolicyHeaders& headers, String& referrer, bool shouldReport, const char* function) {
     WithPolicy(self, function, [&](auto& policy) {
         const ReportingScope reporting(policy.state.isReportingEnabled, shouldReport);
         for (const auto& header : headers.headers) ReceiveHeader(policy, header);
@@ -210,9 +192,9 @@ void ReceiveHeaders(void* self, const ContentSecurityPolicyResponseHeaders& head
     });
 }
 
-ContentSecurityPolicyResponseHeaders ResponseHeadersOf(ContentSecurityPolicyState& state) {
+ContentPolicyHeaders ResponseHeadersOf(ContentSecurityPolicyState& state) {
     if (!state.cachedResponseHeaders.HasValue()) {
-        ContentSecurityPolicyResponseHeaders headers;
+        ContentPolicyHeaders headers;
         headers.headers.Reserve(state.policies.Size());
         for (const auto& policy : state.policies) headers.headers.Append({policy->header, policy->type});
         headers.httpStatusCode = state.httpStatusCode;
@@ -272,14 +254,6 @@ void APS5_VABI _ZN7WebCore27ContentSecurityPolicyClientD0Ev(ContentSecurityPolic
     GuestFault_nid_no_patch(__func__);
 }
 
-void APS5_VABI _ZN7WebCore36ContentSecurityPolicyResponseHeadersC1ERKNS_16ResourceResponseE(ContentSecurityPolicyResponseHeaders* self, const ResourceResponseBase* response) {
-    ConstructResponseHeaders(self, response, __func__);
-}
-
-void APS5_VABI _ZN7WebCore36ContentSecurityPolicyResponseHeadersC2ERKNS_16ResourceResponseE(ContentSecurityPolicyResponseHeaders* self, const ResourceResponseBase* response) {
-    ConstructResponseHeaders(self, response, __func__);
-}
-
 void APS5_VABI _ZN7WebCore21ContentSecurityPolicyC1EON3WTF3URLEPNS_27ContentSecurityPolicyClientE(void* self, URL* protectedURL, ContentSecurityPolicyClient* client) {
     ConstructPolicy(self, CheckedGuest(protectedURL, __func__), client, __func__);
 }
@@ -296,11 +270,11 @@ void APS5_VABI _ZN7WebCore21ContentSecurityPolicyD2Ev(void* self) {
     DestroyPolicy(self, __func__);
 }
 
-void APS5_VABI _ZN7WebCore21ContentSecurityPolicy17didReceiveHeadersERKNS_36ContentSecurityPolicyResponseHeadersEON3WTF6StringENS0_19ReportParsingErrorsE(void* self, const ContentSecurityPolicyResponseHeaders* headers, String* referrer, int reportParsingErrors) {
+void APS5_VABI _ZN7WebCore21ContentSecurityPolicy17didReceiveHeadersERKNS_36ContentSecurityPolicyResponseHeadersEON3WTF6StringENS0_19ReportParsingErrorsE(void* self, const ContentPolicyHeaders* headers, String* referrer, int reportParsingErrors) {
     ReceiveHeaders(self, CheckedGuest(headers, __func__), CheckedGuest(referrer, __func__), reportParsingErrors != 0, __func__);
 }
 
-ContentSecurityPolicyResponseHeaders APS5_VABI _ZNK7WebCore21ContentSecurityPolicy15responseHeadersEv(void* self) {
+ContentPolicyHeaders APS5_VABI _ZNK7WebCore21ContentSecurityPolicy15responseHeadersEv(void* self) {
     return WithPolicy(self, __func__, [](auto& policy) { return ResponseHeadersOf(policy.state); });
 }
 

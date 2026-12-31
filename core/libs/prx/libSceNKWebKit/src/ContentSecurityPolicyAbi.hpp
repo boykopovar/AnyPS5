@@ -15,7 +15,7 @@ struct ContentSecurityPolicyClient {
     const void* const* table;
 };
 
-struct ContentSecurityPolicyResponseHeaders {
+struct ContentPolicyHeaders {
     struct Header {
         WtfAbi::String text;
         ContentPolicy::HeaderType type;
@@ -25,9 +25,9 @@ struct ContentSecurityPolicyResponseHeaders {
     int httpStatusCode{};
     bool isEmptyForMarkable{};
 
-    ContentSecurityPolicyResponseHeaders() = default;
-    ContentSecurityPolicyResponseHeaders(ContentSecurityPolicyResponseHeaders&&) noexcept = default;
-    ContentSecurityPolicyResponseHeaders(const ContentSecurityPolicyResponseHeaders& other)
+    ContentPolicyHeaders() = default;
+    ContentPolicyHeaders(ContentPolicyHeaders&&) noexcept = default;
+    ContentPolicyHeaders(const ContentPolicyHeaders& other)
         : httpStatusCode(other.httpStatusCode), isEmptyForMarkable(other.isEmptyForMarkable) {
         headers.Reserve(other.headers.Size());
         for (const Header& header : other.headers) headers.Append(header);
@@ -56,7 +56,7 @@ struct ContentSecurityPolicyState {
     std::uint32_t scriptHashAlgorithms{};
     std::uint32_t styleHashAlgorithms{};
     void* insecureNavigationRequestsToUpgrade{};
-    WtfAbi::ProgramOptional<ContentSecurityPolicyResponseHeaders> cachedResponseHeaders;
+    WtfAbi::ProgramOptional<ContentPolicyHeaders> cachedResponseHeaders;
 };
 
 struct ContentSecurityPolicySdk300 {
@@ -78,10 +78,10 @@ struct ContentSecurityPolicy {
 };
 
 static_assert(sizeof(ContentSecurityPolicyClient) == 8);
-static_assert(sizeof(ContentSecurityPolicyResponseHeaders::Header) == 16);
-static_assert(sizeof(ContentSecurityPolicyResponseHeaders) == 24);
-static_assert(offsetof(ContentSecurityPolicyResponseHeaders, httpStatusCode) == 16);
-static_assert(offsetof(ContentSecurityPolicyResponseHeaders, isEmptyForMarkable) == 20);
+static_assert(sizeof(ContentPolicyHeaders::Header) == 16);
+static_assert(sizeof(ContentPolicyHeaders) == 24);
+static_assert(offsetof(ContentPolicyHeaders, httpStatusCode) == 16);
+static_assert(offsetof(ContentPolicyHeaders, isEmptyForMarkable) == 20);
 static_assert(sizeof(ContentSecurityPolicyHead) == 56);
 static_assert(offsetof(ContentSecurityPolicyHead, client) == 8);
 static_assert(offsetof(ContentSecurityPolicyHead, protectedURL) == 16);
