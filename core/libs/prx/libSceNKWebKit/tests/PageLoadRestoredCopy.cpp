@@ -125,6 +125,25 @@ void TestCopyWhileAnotherLoadWaits() {
     scene.ExpectList("1 b.html from b.html", true, false);
 }
 
+void TestCopyBeforeAnotherLoadFinishes() {
+    server->Serve("slow", {{"", true, PageOf("<title>Slow</title>").text}});
+    CopyScene scene({"a.html", "b.html"});
+    const Owned state(CopyOf(scene));
+    scene.LoadURL("slow");
+    scene.RunUntil({"\nstart"});
+    while (server->TakeRequests().empty()) RunUntilIdle();
+    scene.Take();
+    RequirePart(scene.RestoreAndLoad(state.Get()), "\nwithin 3 of ");
+    server->SendRest();
+    const auto told = scene.Wait();
+    RequirePart(told, "\nfinish");
+    const bool replacesEntry = Program() >= ProgramSdk::Sdk900;
+    Require((told.find("\nnavigated slow") == std::string::npos) == replacesEntry);
+    scene.ExpectList(replacesEntry ? "1 slow from slow" : "2 slow from slow", true, false);
+    scene.Expect("Slow", 1);
+    Require(SavedListOf(scene).items.back().mainFrame.pageScaleFactor == 0);
+}
+
 void TestCopyWhileAQuestionIsOpen() {
     CopyScene scene({"a.html", "b.html"});
     const Owned state(CopyOf(scene));
@@ -168,5 +187,5 @@ void TestCopiesThatAreNoCopies() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCopyOfTheShownPage, &TestCopyWithoutALoad, &TestSameStateTwiceInAnotherPage, &TestCopyOfAForm, &TestScaleOfACopy, &TestCopyWhileAnotherLoadWaits, &TestCopyWhileAQuestionIsOpen, &TestCopyOfAnErrorPage, &TestCopiesThatAreNoCopies});
+    RunNetworkTests({&TestCopyOfTheShownPage, &TestCopyWithoutALoad, &TestSameStateTwiceInAnotherPage, &TestCopyOfAForm, &TestScaleOfACopy, &TestCopyWhileAnotherLoadWaits, &TestCopyBeforeAnotherLoadFinishes, &TestCopyWhileAQuestionIsOpen, &TestCopyOfAnErrorPage, &TestCopiesThatAreNoCopies});
 }

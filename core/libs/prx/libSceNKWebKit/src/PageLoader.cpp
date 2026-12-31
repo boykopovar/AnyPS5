@@ -2026,6 +2026,7 @@ void PageLoader::webPageShowCopy(const Load& load) {
         NotImplemented_nid_no_patch("NKWebKit page load: a copy of the item that is shown with another address");
     webPageSaveScaleOfItem();
     currentItem = load->targetItem;
+    if (ProgramWebKitVersion() == WebKitVersion::V616) webPageLoadType = LoadType::BackForward;
     post([address, shown](PageLoader& loader) { loader.didNavigateWithNavigationData(address, address, shown->firstForm); });
     post([load](PageLoader&) { load->fields.form.SaveIn(load->targetItem->state.mainFrame); });
     post([shown](PageLoader& loader) { loader.didPopStateWithinPage(shown); });
@@ -2176,6 +2177,7 @@ void PageLoader::webPageReadSource(DocumentLoad& load) const {
 }
 
 void PageLoader::webPageCommitDocument(const Load& load) {
+    load->type = webPageLoadType;
     const auto& userContent = static_cast<const UserContentController&>(*page.configuration->userContentController);
     if (!userContent.userScripts.empty()) NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
@@ -2191,7 +2193,7 @@ void PageLoader::webPageCommitDocument(const Load& load) {
     provisionalLoad = nullptr;
     const bool isFirstPage = !link->document;
     link->Show(load);
-    if (currentItem && (load->type == LoadType::BackForward || load->AddsItem())) webPageSaveScaleOfItem();
+    if (currentItem && ((load->type == LoadType::BackForward && provisionalItem) || load->AddsItem())) webPageSaveScaleOfItem();
     if (provisionalItem && (load->type == LoadType::BackForward || (load->IsAlternate() && load->SavesScaleOfItem()))) currentItem = std::exchange(provisionalItem, nullptr);
     if (load->AddsItem()) {
         SessionItem state;
