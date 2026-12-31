@@ -3105,6 +3105,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     out.elements[*index].samplers |= directSamplers[resource];
                     record[Abi::ImageRecordFlags] = decoded << Abi::ModeShift;
+                    if (image.resourceClass == ImageResourceClass::Storage && image.written) record[Abi::ImageRecordFlags] |= StoreChannelClass((words.dwords[1] >> 20u) & 0x1ffu) << Abi::StoreChannelsShift;
                     record[Abi::ImageRecordElement] = *index;
                 }
             }
