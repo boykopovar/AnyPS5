@@ -672,6 +672,15 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete")
         self.assertIn("0 recorded lost events", filtered.read_text(encoding="utf8"))
 
+    def test_timeline_preserves_fractional_slice_ends(self):
+        events = [{"ph": "X", "tid": 1, "name": "last", "ts": 20000.1, "dur": 1.1}]
+        self.trace.write_bytes(gzip.compress(json.dumps(events).encode()))
+        output = self.folder / "fractional.html"
+        self.assertEqual(self.cli("timeline", self.trace, "--output", output)["bars"], 1)
+        page = output.read_text(encoding="utf8")
+        self.assertIn("<title>last (", page)
+        self.assertNotIn("clipped", page)
+
     def test_timeline(self):
         output = self.folder / "page.html"
         self.assertGreater(self.cli("timeline", self.trace, "--output", output)["bars"], 0)
