@@ -531,6 +531,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MemoryTypes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BdaFeatures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubgroupClock.cpp
@@ -939,7 +940,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
-            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
+            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"
+            OR agcExecutionTestName STREQUAL "MemoryTypes"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
