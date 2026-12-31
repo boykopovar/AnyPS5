@@ -3170,6 +3170,46 @@ void queueFillWaitTests(Recorder& recorder) {
     recorder.SyncThrough(at(60), 4);
     Require(recorder.PendingLabels() == 0 && !ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's fill after an earlier batch with the same fill was reaped");
     recorder.Sync();
+    fill(4, 0, 413, consumer);
+    recorder.NotePendingWrite(at(2), 12);
+    recorder.NotePendingWrite(at(10), 8);
+    recorder.NotePendingWrite(at(20) + 2, 4);
+    recorder.NotePendingWrite(at(34), 16);
+    std::string held;
+    for (std::size_t word = 0; word < 40; ++word) held += ownStoreWaitPasses(wait(word), consumer) ? '.' : 'H';
+    Require(held == ".....HHHHH..HHHHHHHH..HHHHHHHHHHHH......", ("writes into parts of an own fill changed its hold over other dwords: " + held).c_str());
+    recorder.Submit();
+    fill(24, 0, 414, consumer);
+    recorder.Sync();
+    held.clear();
+    for (std::size_t word = 0; word < 64; ++word) held += ownStoreWaitPasses(wait(word), consumer) ? '.' : 'H';
+    Require(held == std::string(64, '.'), ("a part of an own fill held a wait after its batch finished: " + held).c_str());
+}
+
+void queueFillNoteOrderTests(Recorder& recorder) {
+    constexpr std::uint32_t consumer = 0x28;
+    constexpr std::size_t Rounds = 400;
+    alignas(16) static std::array<std::uint32_t, Rounds * 4> memory{};
+    std::atomic<std::size_t> ready{0}, looked{0};
+    std::atomic<std::size_t> missed{0};
+    recorder.Sync();
+    std::thread poller([&] {
+        for (std::size_t round = 0; round < Rounds; ++round) {
+            const auto before = Recorder::WriteGeneration();
+            ready.store(round + 1, std::memory_order_release);
+            while (Recorder::WriteGeneration() == before) {}
+            if (Recorder::UnlandedOwnLabel(reinterpret_cast<std::uint64_t>(&memory[round * 4]), 4, consumer).mask == 0) missed.fetch_add(1, std::memory_order_relaxed);
+            looked.store(round + 1, std::memory_order_release);
+        }
+    });
+    for (std::size_t round = 0; round < Rounds; ++round) {
+        while (ready.load(std::memory_order_acquire) != round + 1) {}
+        recorder.NotePendingQueueFill(reinterpret_cast<std::uint64_t>(&memory[round * 4]), 16, 0, {consumer, 500 + round});
+        while (looked.load(std::memory_order_acquire) != round + 1) {}
+    }
+    poller.join();
+    recorder.Sync();
+    Require(missed.load() == 0, ("a poller that saw a fill's write generation did not find its entry in " + std::to_string(missed.load()) + " of " + std::to_string(Rounds) + " rounds").c_str());
 }
 
 void coveredOwnStoreWaitTests(Recorder& recorder) {
@@ -25918,6 +25958,7 @@ int main(int argc, char** argv) {
             unlandedOwnStoreWaitTests(recorder);
             coveredOwnStoreWaitTests(recorder);
             queueFillWaitTests(recorder);
+            queueFillNoteOrderTests(recorder);
             std::cout << "Completion label storage and ordering tests passed\n";
             return 0;
         }
@@ -26422,6 +26463,7 @@ int main(int argc, char** argv) {
         unlandedOwnStoreWaitTests(recorder);
         coveredOwnStoreWaitTests(recorder);
         queueFillWaitTests(recorder);
+        queueFillNoteOrderTests(recorder);
         unchangedSinceTests();
         closeRaceTests(device, recorder);
         keyProofTests(device, recorder);

@@ -1026,7 +1026,7 @@ private:
         // Dword addresses this batch noted in the label table (removed when it finishes).
         std::vector<std::uint64_t> labelDwords;
         std::vector<std::multimap<std::uint64_t, WideLabel>::iterator> wideLabels;
-        std::vector<std::uint64_t> queueFills;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> queueFills;
         // Labels stored by this batch's completion actions (see AfterCompletions); subtracted from
         // the lock-free pending count when the batch finishes, whether or not its completions ran.
         std::uint32_t completionLabelCount = 0;
@@ -1278,6 +1278,7 @@ private:
     // `ownLabel`: the range is a label's own store (NoteLabel, AfterCompletions), which does not
     // overwrite the table entries it covers; any other range flags them (table mutex, briefly).
     bool noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel = false, int value = -1, std::int64_t word = -1, bool openNote = true);
+    void notePendingWordFill(std::uint64_t address, std::size_t bytes, std::uint32_t word, bool ownLabel);
     void notePendingRanges(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, int value);
     std::uint64_t newestNote(std::uint64_t address, std::size_t bytes, bool reach) const;
     // Appends one range to `batch` (open or in flight) and publishes the snapshot if needed.
