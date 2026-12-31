@@ -177,6 +177,10 @@ VkRect2D LeftHalf(VkExtent2D extent) {
     return {{0, 0}, {extent.width / 2u, extent.height}};
 }
 
+VkRect2D RightHalf(VkExtent2D extent) {
+    return {{static_cast<std::int32_t>(extent.width / 2u), 0}, {extent.width / 2u, extent.height}};
+}
+
 VkRect2D Middle(VkExtent2D extent) {
     return {{static_cast<std::int32_t>(extent.width / 4u), static_cast<std::int32_t>(extent.height / 4u)}, {extent.width / 2u, extent.height / 2u}};
 }
@@ -255,6 +259,35 @@ void TestHtileClearAfterPartialStore(AgcDriver::VulkanDevice& device, const Dept
     plane.ExpectStored("after storing unit " + std::to_string(unit) + ", clearing through HTILE, and drawing a smaller target");
 }
 
+void TestPartialStoreBeforeSmallerTarget(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
+    SharedPlane plane{device, shaders, format};
+    const auto large = plane.Blocks(2, 2);
+    const auto small = plane.Blocks(1, 1);
+    plane.Draw(large, All(large), Near);
+    AgcDriver::Graphics::FlushDepthPlanes(plane.Address(), Unit);
+    plane.Draw(small, LeftHalf(small), Far);
+    plane.ExpectStored("after storing the first unit and drawing half of a smaller target");
+}
+
+void TestHtileClearWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format, bool smallFirst, bool handoverAfter, bool partialFlush = false) {
+    SharedPlane plane{device, shaders, format};
+    const auto large = plane.Blocks(2, 2);
+    const auto small = plane.Blocks(1, 1);
+    if (smallFirst) plane.Draw(small, All(small), Near, 0, true);
+    plane.Draw(large, All(large), Near, 0, true);
+    plane.Draw(small, All(small), Far, 0, true);
+    plane.ClearHtile();
+    plane.Draw(small, All(small), Between, 0, true);
+    if (handoverAfter) {
+        const auto wide = plane.Blocks(2, 1);
+        plane.Draw(wide, RightHalf(wide), Near, 0, true);
+    }
+    if (partialFlush) AgcDriver::Graphics::FlushDepthPlanes(plane.Address(), Unit);
+    const std::string order = smallFirst ? "small-first" : "large-first";
+    const std::string suffix = std::string(handoverAfter ? " and a handover to a third target" : "") + (partialFlush ? " after a partial flush" : "");
+    plane.ExpectStored("after a clear and a draw into the smaller target while the larger one is displaced (" + order + ")" + suffix);
+}
+
 void TestDisplacedExtentAndRelease(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
     SharedPlane plane{device, shaders, format};
     const auto large = plane.Blocks(2, 2);
@@ -291,6 +324,13 @@ int main() {
             TestFillBetweenSizes({*device, shaders, format});
             TestHtileClearAfterPartialStore(*device, shaders, format, 3u);
             TestHtileClearAfterPartialStore(*device, shaders, format, 0u);
+            TestPartialStoreBeforeSmallerTarget(*device, shaders, format);
+            TestHtileClearWhileDisplaced(*device, shaders, format, true, false);
+            TestHtileClearWhileDisplaced(*device, shaders, format, false, false);
+            TestHtileClearWhileDisplaced(*device, shaders, format, true, true);
+            TestHtileClearWhileDisplaced(*device, shaders, format, false, true);
+            TestHtileClearWhileDisplaced(*device, shaders, format, true, false, true);
+            TestHtileClearWhileDisplaced(*device, shaders, format, false, false, true);
             TestDisplacedExtentAndRelease(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");

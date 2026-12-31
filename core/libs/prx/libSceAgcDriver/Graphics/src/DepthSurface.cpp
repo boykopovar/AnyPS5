@@ -4435,19 +4435,21 @@ bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImag
 bool ownsPlane(const DepthSurface& surface);
 void storeStaleStencil(DepthSurface& surface);
 void retireStoringStale(DepthSurface& surface);
-bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint64_t end, PublishScope publish, bool retireIfClean);
+bool storePendingDepthRanges(std::span<DepthSurface* const> pending, std::uint64_t begin, std::uint64_t end);
 std::pair<std::uint64_t, std::uint64_t> stalePlaneRange(const DepthSurface& surface);
 
 bool storePendingDepth(const DepthSurface& surface, const DepthSurface* inherited) {
     if (!mirrorable(surface.target)) return false;
     const auto [begin, end] = stalePlaneRange(surface);
-    bool stored = false;
+    std::vector<DepthSurface*> pending;
     for (const auto& other : surfaces()) {
         if (other.get() == &surface || other.get() == inherited || other->context.device != surface.context.device || other->target.address != surface.target.address) continue;
         if (!other->active->load(std::memory_order_acquire) || !other->AnyStale()) continue;
-        if (storeStaleDepthRange(*other, begin, end, PublishScope::Whole, !ownsPlane(*other))) stored = true;
+        pending.push_back(other.get());
     }
-    return stored;
+    if (pending.empty()) return false;
+    std::ranges::sort(pending, {}, &DepthSurface::written);
+    return storePendingDepthRanges(pending, begin, end);
 }
 
 bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address, VkImageAspectFlagBits aspect, bool created, VkImageAspectFlags clearAspects) {
@@ -6222,41 +6224,106 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     if (storeMirror(*mirror, begin, end, "depth plane store")) surface.NoteStored(units, GuestMemory::TrackerGeneration());
 }
 
-bool storeStaleDepthRange(DepthSurface& surface, std::uint64_t begin, std::uint64_t end, PublishScope publish, bool retireIfClean) {
-    if (!surface.AnyStale() || !mirrorable(surface.target)) {
-        if (retireIfClean) {
-            if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
-            retire(surface);
-        }
-        return false;
-    }
-    const auto resource = mirrorResource(surface.target);
-    const auto planeBytes = surface.MirrorBytes();
-    const bool clearing = (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-    if (clearing) std::tie(begin, end) = stalePlaneRange(surface);
-    auto overlap = surface.StaleUnitsIn(planeBytes, begin, end);
-    if (!anyUnit(overlap)) return false;
-    std::uint64_t generation = 0;
-    const auto [overlapBegin, overlapEnd] = clearing ? stalePlaneRange(surface) : surface.UnitHull(overlap, planeBytes);
-    GuestMemory::CollectWritesUncached(overlapBegin, static_cast<std::size_t>(overlapEnd - overlapBegin));
-    const auto written = surface.WrittenUnits(resource, generation);
-    auto units = storableUnits(surface, written);
-    if (!clearing) std::transform(units.begin(), units.end(), overlap.begin(), units.begin(), std::logical_and<>());
-    std::shared_ptr<StorageTexture> mirror;
-    if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.MirrorForStore(resource)))) mirror = surface.StoreDepthPlane(resource, units);
-    surface.ClearStale(overlap);
-    if (!surface.AnyStale()) {
-        forgetStaleRange(stalePlaneRange(surface));
-        if (retireIfClean) {
-            if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
-            retire(surface);
-        }
-    }
-    if (mirror != nullptr) {
-        const auto [storeBegin, storeEnd] = surface.UnitHull(units, planeBytes);
-        if (storeMirror(*mirror, storeBegin, storeEnd, "depth plane store", publish)) surface.NoteStored(units, GuestMemory::TrackerGeneration());
+bool unitCoveredBy(std::uint64_t begin, std::uint64_t end, std::uint64_t otherPlane, std::uint64_t otherBytes, std::uint64_t otherUnitBytes, const std::vector<bool>& otherUnits) {
+    if (otherUnitBytes == 0u || begin >= end || begin < otherPlane || end > otherPlane + otherBytes) return false;
+    const auto first = (begin - otherPlane) / otherUnitBytes;
+    const auto last = (end - 1u - otherPlane) / otherUnitBytes;
+    if (last >= otherUnits.size()) return false;
+    for (auto unit = first; unit <= last; ++unit) {
+        if (!otherUnits[static_cast<std::size_t>(unit)]) return false;
     }
     return true;
+}
+
+bool storePendingDepthRanges(std::span<DepthSurface* const> pending, std::uint64_t begin, std::uint64_t end) {
+    struct PreparedDepthRange {
+        DepthSurface* surface;
+        GuestTextureResource resource;
+        std::uint64_t planeBytes;
+        std::vector<bool> written;
+        std::vector<bool> overlap;
+        std::vector<bool> units;
+        bool retireIfClean;
+    };
+    struct StagedDepthRange {
+        DepthSurface* surface;
+        std::shared_ptr<StorageTexture> mirror;
+        std::vector<bool> units;
+        std::uint64_t begin;
+        std::uint64_t end;
+    };
+    std::vector<PreparedDepthRange> prepared;
+    bool stored = false;
+    for (auto* const surface : pending) {
+        const bool retireIfClean = !ownsPlane(*surface);
+        if (!surface->AnyStale() || !mirrorable(surface->target)) {
+            if (retireIfClean) {
+                if (!surface->StencilWrittenInMemory()) storeStaleStencil(*surface);
+                retire(*surface);
+            }
+            continue;
+        }
+        const auto resource = mirrorResource(surface->target);
+        const auto planeBytes = surface->MirrorBytes();
+        const bool clearing = (surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+        const auto [rangeBegin, rangeEnd] = clearing ? stalePlaneRange(*surface) : std::pair{begin, end};
+        auto overlap = surface->StaleUnitsIn(planeBytes, rangeBegin, rangeEnd);
+        if (!anyUnit(overlap)) {
+            stored = true;
+            continue;
+        }
+        std::uint64_t generation = 0;
+        const auto [overlapBegin, overlapEnd] = clearing ? stalePlaneRange(*surface) : surface->UnitHull(overlap, planeBytes);
+        GuestMemory::CollectWritesUncached(overlapBegin, static_cast<std::size_t>(overlapEnd - overlapBegin));
+        auto written = surface->WrittenUnits(resource, generation);
+        auto units = storableUnits(*surface, written);
+        if (!clearing) std::transform(units.begin(), units.end(), overlap.begin(), units.begin(), std::logical_and<>());
+        prepared.push_back({surface, resource, planeBytes, std::move(written), std::move(overlap), std::move(units), retireIfClean});
+        stored = true;
+    }
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+        const auto plane = prepared[i].surface->target.address;
+        const auto unitBytes = prepared[i].surface->unitBytes;
+        for (std::size_t u = 0; u < prepared[i].units.size(); ++u) {
+            if (!prepared[i].units[u]) continue;
+            const auto uBegin = plane + u * unitBytes;
+            const auto uEnd = std::min(plane + prepared[i].planeBytes, uBegin + unitBytes);
+            for (std::size_t j = i + 1; j < prepared.size(); ++j) {
+                if (prepared[i].surface->context.device != prepared[j].surface->context.device) continue;
+                if (unitCoveredBy(uBegin, uEnd, prepared[j].surface->target.address, prepared[j].planeBytes, prepared[j].surface->unitBytes, prepared[j].units)) {
+                    prepared[i].units[u] = false;
+                    break;
+                }
+            }
+        }
+    }
+    std::vector<StagedDepthRange> staged;
+    for (auto& entry : prepared) {
+        std::shared_ptr<StorageTexture> mirror;
+        if (anyUnit(entry.units) && (!anyUnit(entry.written) || entry.surface->StoresUnits(*entry.surface->MirrorForStore(entry.resource)))) {
+            mirror = entry.surface->StoreDepthPlane(entry.resource, entry.units);
+        } else if ((entry.surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+            entry.surface->ApplyFastClear();
+        }
+        entry.surface->ClearStale(entry.overlap);
+        if (!entry.surface->AnyStale()) {
+            forgetStaleRange(stalePlaneRange(*entry.surface));
+            if (entry.retireIfClean) {
+                if (!entry.surface->StencilWrittenInMemory()) storeStaleStencil(*entry.surface);
+                retire(*entry.surface);
+            }
+        }
+        if (mirror != nullptr) {
+            const auto [storeBegin, storeEnd] = entry.surface->UnitHull(entry.units, entry.planeBytes);
+            staged.push_back({entry.surface, std::move(mirror), std::move(entry.units), storeBegin, storeEnd});
+        }
+    }
+    for (const auto& entry : staged) {
+        if (storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", PublishScope::Whole)) {
+            entry.surface->NoteStored(entry.units, GuestMemory::TrackerGeneration());
+        }
+    }
+    return stored;
 }
 
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
@@ -7324,7 +7391,18 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         std::lock_guard lock(surfacesMutex());
         std::vector<std::pair<std::uint64_t, std::uint64_t>> remaining;
         std::vector<UnmappedPlane> marked;
-        for (const auto& surface : surfaces()) {
+        struct ReadyDepth {
+            DepthSurface* surface;
+            GuestTextureResource resource;
+            std::uint64_t planeBytes;
+            std::vector<bool> units;
+        };
+        std::vector<DepthSurface*> ordered;
+        ordered.reserve(surfaces().size());
+        for (const auto& surface : surfaces()) ordered.push_back(surface.get());
+        std::ranges::sort(ordered, {}, &DepthSurface::written);
+        std::vector<ReadyDepth> ready;
+        for (auto* const surface : ordered) {
             if (surface->stencilStale && !surface->syncing) {
                 const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
                 if (stencilBegin < end && address < stencilEnd) {
@@ -7336,8 +7414,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     } else {
                         auto mirror = surface->StoreStencilPlane(stencilResource(surface->target));
                         ranges.emplace_back(stencilBegin, stencilEnd - stencilBegin);
-                        storedStencils.push_back({surface.get(), std::move(mirror), stencilBegin, stencilEnd, false});
-                        if (drawn(surface.get())) drawnPlaneStored.store(true, std::memory_order_release);
+                        storedStencils.push_back({surface, std::move(mirror), stencilBegin, stencilEnd, false});
+                        if (drawn(surface)) drawnPlaneStored.store(true, std::memory_order_release);
                     }
                 }
             }
@@ -7350,13 +7428,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
             const auto plane = surface->target.address;
             const auto planeBytes = surface->MirrorBytes();
             const bool overlapped = !surface->syncing && plane < end && address < plane + planeBytes;
-            if (overlapped && Recorder::InCompletion() && !surface->GuestSnapshotReady()) {
-                if (surface->AnyStale()) {
-                    remaining.emplace_back(plane, plane + planeBytes);
-                    marked.push_back({plane, plane + planeBytes, surface->depthMark});
-                }
-                continue;
-            }
+            if (overlapped && Recorder::InCompletion() && !surface->GuestSnapshotReady()) continue;
             if (overlapped && (surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) surface->MarkAllStale(planeBytes);
             if (overlapped && (scope == DepthPlaneScope::Whole || anyUnit(surface->StaleUnitsIn(planeBytes, address, end)))) {
                 const auto removed = unmappedUnits(plane, planeBytes, surface->unitBytes, surface->staleUnits.size(), surface->depthMark);
@@ -7378,19 +7450,44 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                 GuestMemory::CollectWritesUncached(plane, static_cast<std::size_t>(planeBytes));
                 surface->SyncFromMemory(resource, true);
                 auto units = scope == DepthPlaneScope::Whole ? surface->staleUnits : surface->StaleUnitsIn(planeBytes, address, end);
-                if (anyUnit(units)) {
-                    auto mirror = surface->StoreDepthPlane(resource, units);
-                    surface->ClearStale(units);
-                    const auto hull = surface->UnitHull(units, planeBytes);
-                    ranges.emplace_back(hull.first, hull.second - hull.first);
-                    stored.push_back({surface.get(), std::move(mirror), std::move(units), hull.first, hull.second, false});
-                    if (drawn(surface.get())) drawnPlaneStored.store(true, std::memory_order_release);
+                if (anyUnit(units)) ready.push_back({surface, resource, planeBytes, std::move(units)});
+            }
+        }
+        for (std::size_t i = 0; i < ready.size(); ++i) {
+            auto& entry = ready[i];
+            auto storeUnits = entry.units;
+            const auto plane = entry.surface->target.address;
+            const auto unitBytes = entry.surface->unitBytes;
+            for (std::size_t u = 0; u < storeUnits.size(); ++u) {
+                if (!storeUnits[u]) continue;
+                const auto uBegin = plane + u * unitBytes;
+                const auto uEnd = std::min(plane + entry.planeBytes, uBegin + unitBytes);
+                for (std::size_t j = i + 1; j < ready.size(); ++j) {
+                    if (entry.surface->context.device != ready[j].surface->context.device) continue;
+                    if (unitCoveredBy(uBegin, uEnd, ready[j].surface->target.address, ready[j].planeBytes, ready[j].surface->unitBytes, ready[j].units)) {
+                        storeUnits[u] = false;
+                        break;
+                    }
                 }
             }
-            if (surface->AnyStale()) {
-                remaining.emplace_back(plane, plane + planeBytes);
-                marked.push_back({plane, plane + planeBytes, surface->depthMark});
+            if (anyUnit(storeUnits)) {
+                auto mirror = entry.surface->StoreDepthPlane(entry.resource, storeUnits);
+                entry.surface->ClearStale(entry.units);
+                const auto hull = entry.surface->UnitHull(storeUnits, entry.planeBytes);
+                ranges.emplace_back(hull.first, hull.second - hull.first);
+                stored.push_back({entry.surface, std::move(mirror), std::move(storeUnits), hull.first, hull.second, false});
+                if (drawn(entry.surface)) drawnPlaneStored.store(true, std::memory_order_release);
+            } else {
+                if ((entry.surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) entry.surface->ApplyFastClear();
+                entry.surface->ClearStale(entry.units);
             }
+        }
+        for (auto* const surface : ordered) {
+            if (!surface->AnyStale()) continue;
+            const auto plane = surface->target.address;
+            const auto planeBytes = surface->MirrorBytes();
+            remaining.emplace_back(plane, plane + planeBytes);
+            marked.push_back({plane, plane + planeBytes, surface->depthMark});
         }
         auto& planes = stalePlanes();
         std::lock_guard staleLock(planes.mutex);
