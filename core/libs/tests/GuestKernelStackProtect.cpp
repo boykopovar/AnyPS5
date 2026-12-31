@@ -208,8 +208,12 @@ static void* APS5_VABI WaitForPeerRemap(void* arg) {
 
 static void CheckPeerStackRemap() {
     PeerStack context;
+    PthreadAttr attr = nullptr;
+    Require(scePthreadAttrInit(&attr) == SCE_OK);
+    Require(scePthreadAttrSetstacksize(&attr, 1u << 20) == SCE_OK);
     Pthread thread = nullptr;
-    Require(scePthreadCreate(&thread, nullptr, WaitForPeerRemap, &context, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&thread, &attr, WaitForPeerRemap, &context, nullptr) == SCE_OK);
+    Require(scePthreadAttrDestroy(&attr) == SCE_OK);
     context.phase.wait(0);
     Require(context.phase.load() == 1);
     CheckFixedStackRemap(context.low, context.start);
