@@ -2973,6 +2973,27 @@ static void CheckPushbackStateAfterAliasReopen() {
     Require(fclose_nid_postfix(&stream) == 0 && !alias.IsOpen(), "Closing the reopened source must detach its alias");
 }
 
+static void CheckAliasPositionedWriteAfterRead(const std::string& base) {
+#ifdef __GLIBC__
+    const std::string path = base + ".alias-positioned";
+    FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
+    Require(stream != nullptr && fputs_nid_postfix("0123456789", stream) >= 0 && fclose_nid_postfix(stream) == 0,
+        "Creating the alias positioned-write file");
+    stream = fopen_nid_postfix(path.c_str(), "r+b");
+    Require(stream != nullptr, "Opening the alias positioned-write file");
+    FileStream alias(stream->GetHandle());
+    Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0,
+        "Reading before a positioned alias write");
+    Require(fputs_nid_postfix("XY", &alias) >= 0 && ferror_nid_postfix(stream) == 0,
+        "Writing through an alias after a positioned read");
+    Require(fclose_nid_postfix(stream) == 0 && !alias.IsOpen(), "Closing a stream after a positioned write through its alias");
+    Require(ReadWhole(path) == "01XY456789", "Positioned write through an alias landed at the wrong offset");
+    Require(std::remove(path.c_str()) == 0, "Removing the alias positioned-write file");
+#else
+    static_cast<void>(base);
+#endif
+}
+
 static void CheckAliasSynchronizationSkipsLaterRegistrations() {
     FileStream stream(std::tmpfile());
     FileStream alias(stream.GetHandle());
@@ -3261,6 +3282,7 @@ int main(int argc, char** argv) {
     CheckZeroSizedTransfersOnNullStream();
     CheckWideStateAfterAliasReopen(argv[1]);
     CheckPushbackStateAfterAliasReopen();
+    CheckAliasPositionedWriteAfterRead(argv[1]);
     CheckAliasSynchronizationSkipsLaterRegistrations();
     CheckUpdateStreamReadsAfterWrites(argv[1]);
     CheckUnbufferedStreamReadsAfterWrites(argv[1]);

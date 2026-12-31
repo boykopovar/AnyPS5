@@ -142,6 +142,12 @@ struct FileStreamGate {
     std::recursive_mutex mutex;
     std::FILE* pushbackHandle = nullptr;
     std::string pushedBackBytes;
+#ifdef __GLIBC__
+    bool positionedForWrite = false;
+    const char* positionedReadBase = nullptr;
+    const char* positionedReadPtr = nullptr;
+    const char* positionedReadEnd = nullptr;
+#endif
 };
 
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
@@ -185,12 +191,6 @@ class FileStream {
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
-#ifdef __GLIBC__
-    bool positionedForWrite = false;
-    const char* positionedReadBase = nullptr;
-    const char* positionedReadPtr = nullptr;
-    const char* positionedReadEnd = nullptr;
-#endif
     FileStream* _nextStream_nid_no_patch = nullptr;
     std::shared_ptr<FileStreamGate> _gate_nid_no_patch;
     std::uint64_t _registryId_nid_no_patch = 0;
@@ -276,29 +276,35 @@ public:
     void ClearPushback() { ClearPushbackFor(LoadHandleAtomic_nid_no_patch()); }
 #ifdef __GLIBC__
     void ClearPositioned() {
-        positionedForWrite = false;
-        positionedReadBase = nullptr;
-        positionedReadPtr = nullptr;
-        positionedReadEnd = nullptr;
+        if (!_gate_nid_no_patch) return;
+        auto& gate = *_gate_nid_no_patch;
+        gate.positionedForWrite = false;
+        gate.positionedReadBase = nullptr;
+        gate.positionedReadPtr = nullptr;
+        gate.positionedReadEnd = nullptr;
     }
     void NotePositioned() {
+        if (!_gate_nid_no_patch) return;
+        auto& gate = *_gate_nid_no_patch;
         auto* native = LoadHandleAtomic_nid_no_patch();
         if (native && !::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr) {
-            positionedForWrite = true;
-            positionedReadBase = native->_IO_read_base;
-            positionedReadPtr = native->_IO_read_ptr;
-            positionedReadEnd = native->_IO_read_end;
+            gate.positionedForWrite = true;
+            gate.positionedReadBase = native->_IO_read_base;
+            gate.positionedReadPtr = native->_IO_read_ptr;
+            gate.positionedReadEnd = native->_IO_read_end;
         } else {
             ClearPositioned();
         }
     }
     bool PositionedSinceReadUnlocked(std::FILE* native) const {
-        return positionedForWrite &&
+        if (!_gate_nid_no_patch) return false;
+        const auto& gate = *_gate_nid_no_patch;
+        return gate.positionedForWrite &&
             (native->_flags & 0x100) == 0 &&
             native->_IO_save_base == nullptr &&
-            native->_IO_read_base == positionedReadBase &&
-            native->_IO_read_ptr == positionedReadPtr &&
-            native->_IO_read_end == positionedReadEnd;
+            native->_IO_read_base == gate.positionedReadBase &&
+            native->_IO_read_ptr == gate.positionedReadPtr &&
+            native->_IO_read_end == gate.positionedReadEnd;
     }
 #endif
 
