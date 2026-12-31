@@ -101,6 +101,10 @@ int main(int argc, char** argv) {
     *error() = 13;
     Require(writeAt(descriptor, "XY", 2, 5) == 2 && *error() == 13);
     Require(seek(descriptor, 0, SEEK_CUR) == 3);
+    for (const int whence : {3, 4}) {
+        Require(seek(descriptor, 0, whence) == -1 && *error() == 22);
+        Require(seek(descriptor, 0, SEEK_CUR) == 3);
+    }
     char contents[8]{};
     Require(readAt(descriptor, contents, sizeof(contents), 0) == 8 && std::memcmp(contents, "abcdeXYh", 8) == 0);
     constexpr std::int64_t largeOffset = (std::int64_t{1} << 32) + 17;

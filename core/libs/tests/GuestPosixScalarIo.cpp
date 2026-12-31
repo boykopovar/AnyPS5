@@ -57,16 +57,6 @@ static void CheckPosixFailure(Operation operation, int expectedError, int line) 
 
 static constexpr int SeekData = 3;
 static constexpr int SeekHole = 4;
-static constexpr int GuestEnxio = 6;
-static constexpr int GuestEnotty = 25;
-
-static void CheckRegion(int descriptor, std::int64_t offset, int whence, std::int64_t expected, int line) {
-    for (const bool posix : {false, true}) {
-        Check(sceKernelLseek(descriptor, 0, SEEK_SET) == 0, line);
-        Check((posix ? lseek_nid_postfix(descriptor, offset, whence) : sceKernelLseek(descriptor, offset, whence)) == expected, line);
-        Check(sceKernelLseek(descriptor, 0, SEEK_CUR) == expected, line);
-    }
-}
 
 static void CheckRegionFailure(int descriptor, std::int64_t offset, int whence, int error, int line) {
     const std::int64_t position = sceKernelLseek(descriptor, 0, SEEK_CUR);
@@ -75,46 +65,26 @@ static void CheckRegionFailure(int descriptor, std::int64_t offset, int whence, 
     Check(sceKernelLseek(descriptor, 0, SEEK_CUR) == position, line);
 }
 
-#define RequireRegion(descriptor, offset, whence, expected) CheckRegion((descriptor), (offset), (whence), (expected), __LINE__)
 #define RequireRegionFailure(descriptor, offset, whence, error) CheckRegionFailure((descriptor), (offset), (whence), (error), __LINE__)
 
-static bool HostKeepsHoles(const std::filesystem::path& file) {
-#ifdef _WIN32
-    DWORD flags = 0;
-    std::array<wchar_t, 1024> volume{};
-    Require(GetVolumePathNameW(std::filesystem::absolute(file).c_str(), volume.data(), static_cast<DWORD>(volume.size())));
-    Require(GetVolumeInformationW(volume.data(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0));
-    return (flags & FILE_SUPPORTS_SPARSE_FILES) != 0;
-#else
-    const int host = ::open(file.c_str(), O_RDONLY);
-    Require(host >= 0);
-    const auto hole = ::lseek(host, 0, SEEK_HOLE);
-    const auto size = ::lseek(host, 0, SEEK_END);
-    Require(::close(host) == 0);
-    return hole >= 0 && hole < size;
-#endif
-}
-
-static void SeeksDataAndHoles(const std::filesystem::path& root) {
+static void RefusesSeekDataAndHole(const std::filesystem::path& root) {
     const auto file = root / "regions.bin";
     const auto name = file.string();
     const int descriptor = open_nid_postfix(name.c_str(), SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT, 0600);
     Require(descriptor >= 0);
     for (const int whence : {SeekData, SeekHole}) {
-        RequireRegionFailure(descriptor, 0, whence, GuestEnxio);
+        for (const std::int64_t offset : {std::int64_t{0}, std::int64_t{4}, std::int64_t{-1}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
+            RequireRegionFailure(descriptor, offset, whence, EINVAL);
+        }
     }
     Require(write_nid_postfix(descriptor, "abc", 3) == 3);
     const int writer = open_nid_postfix(name.c_str(), SCE_KERNEL_O_WRONLY, 0);
     Require(writer >= 0);
     for (const int opened : {descriptor, writer}) {
-        RequireRegion(opened, 0, SeekData, 0);
-        RequireRegion(opened, 2, SeekData, 2);
-        RequireRegion(opened, 0, SeekHole, 3);
-        RequireRegion(opened, 2, SeekHole, 3);
         Require(sceKernelLseek(opened, 1, SEEK_SET) == 1);
         for (const int whence : {SeekData, SeekHole}) {
-            for (const std::int64_t offset : {std::int64_t{3}, std::int64_t{4}, std::int64_t{-1}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
-                RequireRegionFailure(opened, offset, whence, GuestEnxio);
+            for (const std::int64_t offset : {std::int64_t{0}, std::int64_t{2}, std::int64_t{3}, std::int64_t{4}, std::int64_t{-1}, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()}) {
+                RequireRegionFailure(opened, offset, whence, EINVAL);
             }
         }
     }
@@ -123,21 +93,10 @@ static void SeeksDataAndHoles(const std::filesystem::path& root) {
     constexpr std::int64_t end = std::int64_t{8} << 20;
     Require(ftruncate_nid_postfix(descriptor, end) == 0);
     Require(pwrite_nid_disambig1_nid_postfix(descriptor, "island", 6, island) == 6);
-    RequireRegion(descriptor, 0, SeekData, 0);
-    RequireRegion(descriptor, island + 3, SeekData, island + 3);
-    if (HostKeepsHoles(file)) {
-        const std::int64_t first = sceKernelLseek(descriptor, 0, SeekHole);
-        Require(first >= 3 && first < island);
-        RequireRegion(descriptor, first, SeekHole, first);
-        RequireRegion(descriptor, first + 1, SeekHole, first + 1);
-        const std::int64_t data = sceKernelLseek(descriptor, first, SeekData);
-        Require(data > first && data <= island);
-        RequireRegion(descriptor, first + 1, SeekData, data);
-        const std::int64_t second = sceKernelLseek(descriptor, island, SeekHole);
-        Require(second >= island + 6 && second < end);
-        RequireRegionFailure(descriptor, second, SeekData, GuestEnxio);
-    } else {
-        RequireRegion(descriptor, 0, SeekHole, end);
+    for (const int whence : {SeekData, SeekHole}) {
+        for (const std::int64_t offset : {std::int64_t{0}, island, end}) {
+            RequireRegionFailure(descriptor, offset, whence, EINVAL);
+        }
     }
     Require(close_nid_postfix(descriptor) == 0);
     Require(std::filesystem::remove(file));
@@ -148,8 +107,8 @@ static void SeeksDataAndHoles(const std::filesystem::path& root) {
     const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
     Require(shared >= 0 && ftruncate_nid_postfix(shared, 16) == 0);
     for (const int whence : {SeekData, SeekHole}) {
-        RequireRegionFailure(directory, 0, whence, GuestEnotty);
-        RequireRegionFailure(directory, -1, whence, GuestEnotty);
+        RequireRegionFailure(directory, 0, whence, EINVAL);
+        RequireRegionFailure(directory, -1, whence, EINVAL);
         RequireRegionFailure(shared, 0, whence, EINVAL);
         RequireRegionFailure(shared, 16, whence, EINVAL);
     }
@@ -161,7 +120,7 @@ int main() {
     const auto root = std::filesystem::path("anyps5-posix-scalar-io-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
-    SeeksDataAndHoles(root);
+    RefusesSeekDataAndHole(root);
     const auto file = root / "scalar.txt";
     { std::ofstream stream(file, std::ios::binary); stream << "posix"; }
     const auto fileName = file.string();
@@ -201,8 +160,9 @@ int main() {
     RequirePosixFailure([&] { return write_nid_postfix(-1, payload, 1); }, EBADF);
     RequirePosixFailure([&] { return _write_nid_postfix(-1, payload, 1); }, EBADF);
     RequirePosixFailure([&] { return lseek_nid_postfix(-1, 0, SEEK_SET); }, EBADF);
-    RequirePosixFailure([&] { return lseek_nid_postfix(descriptor, 0, -1); }, EINVAL);
-    RequirePosixFailure([&] { return lseek_nid_postfix(descriptor, 0, 5); }, EINVAL);
+    for (const int whence : {-1, 3, 4, 5}) {
+        RequirePosixFailure([&] { return lseek_nid_postfix(descriptor, 0, whence); }, EINVAL);
+    }
     RequirePosixFailure([&] { return read_nid_postfix(descriptor, nullptr, 1); }, EFAULT);
     RequirePosixFailure([&] { return _read_nid_postfix(descriptor, nullptr, 1); }, EFAULT);
     RequirePosixFailure([&] { return write_nid_postfix(descriptor, nullptr, 1); }, EFAULT);
@@ -253,23 +213,25 @@ int main() {
     Require(sceKernelRead(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelWrite(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelLseek(-1, 0, 0) == static_cast<std::int32_t>(0x80020009u));
-    Require(sceKernelLseek(-1, 0, 5) == static_cast<std::int32_t>(0x80020009u));
-    Require(sceKernelLseek(-1, 0, 3) == static_cast<std::int32_t>(0x80020009u));
-    Require(sceKernelLseek(descriptor, 0, 5) == static_cast<std::int32_t>(0x80020016u));
-    Require(sceKernelLseek(descriptor, 0, -1) == static_cast<std::int32_t>(0x80020016u));
-    RequirePosixFailure([&] { return lseek_nid_postfix(-1, 0, 5); }, EBADF);
+    for (const int whence : {-1, 3, 4, 5}) {
+        Require(sceKernelLseek(-1, 0, whence) == static_cast<std::int32_t>(0x80020009u));
+        RequirePosixFailure([&] { return lseek_nid_postfix(-1, 0, whence); }, EBADF);
+        Require(sceKernelLseek(descriptor, 0, whence) == static_cast<std::int32_t>(0x80020016u));
+    }
     const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
     Require(shared >= 0);
-    Require(sceKernelLseek(shared, 0, 5) == static_cast<std::int32_t>(0x80020016u));
-    RequirePosixFailure([&] { return lseek_nid_postfix(shared, 0, -1); }, EINVAL);
+    for (const int whence : {-1, 3, 4, 5}) {
+        Require(sceKernelLseek(shared, 0, whence) == static_cast<std::int32_t>(0x80020016u));
+        RequirePosixFailure([&] { return lseek_nid_postfix(shared, 0, whence); }, EINVAL);
+    }
     Require(close_nid_postfix(shared) == 0);
     for (const char* path : {"/dev/urandom", "/dev/random", "/dev/null"}) {
         const int device = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
         Require(device >= 0);
         for (const int whence : {3, 4}) {
             for (const std::int64_t offset : {std::int64_t{0}, std::int64_t{7}, std::int64_t{-1}}) {
-                Require(sceKernelLseek(device, offset, whence) == static_cast<std::int32_t>(0x80020019u));
-                RequirePosixFailure([&] { return lseek_nid_postfix(device, offset, whence); }, 25);
+                Require(sceKernelLseek(device, offset, whence) == static_cast<std::int32_t>(0x80020016u));
+                RequirePosixFailure([&] { return lseek_nid_postfix(device, offset, whence); }, EINVAL);
             }
         }
         Require(sceKernelLseek(device, 0, 5) == static_cast<std::int32_t>(0x80020016u));
@@ -279,8 +241,10 @@ int main() {
     {
         const int null = sceKernelOpen("/dev/null", SCE_KERNEL_O_RDWR, 0);
         Require(null >= 0);
-        Require(sceKernelLseek(null, 0, 3) == static_cast<std::int32_t>(0x80020019u));
-        RequirePosixFailure([&] { return lseek_nid_postfix(null, 0, 4); }, 25);
+        for (const int whence : {3, 4}) {
+            Require(sceKernelLseek(null, 0, whence) == static_cast<std::int32_t>(0x80020016u));
+            RequirePosixFailure([&] { return lseek_nid_postfix(null, 0, whence); }, EINVAL);
+        }
         Require(sceKernelClose(null) == 0);
     }
     Require(sceKernelRead(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));

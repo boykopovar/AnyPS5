@@ -24,12 +24,12 @@ constexpr int PosixEfault = 14;
 constexpr int PosixEisdir = 21;
 constexpr int PosixEinval = 22;
 constexpr int PosixEspipe = 29;
-constexpr int PosixEnotty = 25;
 #ifdef _WIN32
 constexpr int PosixEfbig = 27;
 constexpr int PosixEnospc = 28;
 #endif
 constexpr int GuestSeekData = 3;
+constexpr int GuestSeekHole = 4;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -194,15 +194,19 @@ void AuditDescriptorValidation(const std::string& readOnlyPath, const std::strin
         "sceKernelPread on a duplicate of /dev/null must return 0");
     Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
         "sceKernelPwrite on a duplicate of /dev/null must return the length");
-    Require(lseek_nid_postfix(dupFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
-        "SEEK_DATA on a duplicate of /dev/null must fail with ENOTTY, as on the original descriptor");
+    for (const int whence : {GuestSeekData, GuestSeekHole}) {
+        Require(lseek_nid_postfix(dupFd, 0, whence) == -1 && *__error_nid_postfix() == PosixEinval,
+            "SEEK_DATA and SEEK_HOLE on a duplicate of /dev/null must fail with EINVAL, as on the original descriptor");
+    }
     const int targetFd = open_nid_postfix("/dev/null", SCE_KERNEL_O_RDWR, 0);
     Require(targetFd >= 0, "open /dev/null for dup2 failed");
     Require(dup2_nid_postfix(nullFd, targetFd) == targetFd, "dup2 of /dev/null failed");
     Require(sceKernelPwrite(targetFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
         "sceKernelPwrite on a dup2 target of /dev/null must return the length");
-    Require(lseek_nid_postfix(targetFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
-        "SEEK_DATA on a dup2 target of /dev/null must fail with ENOTTY");
+    for (const int whence : {GuestSeekData, GuestSeekHole}) {
+        Require(lseek_nid_postfix(targetFd, 0, whence) == -1 && *__error_nid_postfix() == PosixEinval,
+            "SEEK_DATA and SEEK_HOLE on a dup2 target of /dev/null must fail with EINVAL");
+    }
     Require(close_nid_postfix(targetFd) == 0, "close dup2 target of /dev/null failed");
     Require(close_nid_postfix(nullFd) == 0, "close /dev/null failed");
     Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
@@ -288,6 +292,11 @@ void AuditOffsetIndependenceFromCursor(int descriptor) {
     Require(sceKernelPread(descriptor, chunk, 4, 16) == 0, "sceKernelPread at EOF must return 0");
     Require(sceKernelPread(descriptor, chunk, 4, 100) == 0, "sceKernelPread beyond EOF must return 0");
     Require(lseek_nid_postfix(descriptor, 0, SEEK_CUR) == 8, "cursor modified by pread at/beyond EOF");
+    for (const int whence : {GuestSeekData, GuestSeekHole}) {
+        Require(lseek_nid_postfix(descriptor, 0, whence) == -1 && *__error_nid_postfix() == PosixEinval,
+            "lseek with SEEK_DATA or SEEK_HOLE must fail with EINVAL on a regular file");
+        Require(lseek_nid_postfix(descriptor, 0, SEEK_CUR) == 8, "failed SEEK_DATA or SEEK_HOLE moved the cursor");
+    }
 }
 
 void AuditDirectoryAndLimitBounds(const std::string& directoryPath, int regularFd) {

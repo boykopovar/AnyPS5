@@ -432,13 +432,13 @@ void Reads() {
     Check(sceKernelRead(fd, buffer.data(), 100) == 0);
     Check(sceKernelLseek(fd, -1, 0) == SCE_KERNEL_ERROR_EINVAL);
     Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
-    Check(sceKernelLseek(fd, 100, 3) == 100 && sceKernelLseek(fd, 0, 1) == 100);
-    Check(lseek_nid_postfix(fd, BigSize - 1, 3) == static_cast<std::int64_t>(BigSize - 1));
     for (const int whence : {3, 4}) {
-        for (const std::int64_t offset : {static_cast<std::int64_t>(BigSize), std::int64_t{-1}}) Check(sceKernelLseek(fd, offset, whence) == SCE_KERNEL_ERROR_ENXIO);
+        for (const std::int64_t offset : {std::int64_t{0}, std::int64_t{100}, static_cast<std::int64_t>(BigSize - 1), static_cast<std::int64_t>(BigSize), std::int64_t{-1}, std::numeric_limits<std::int64_t>::max()}) {
+            Check(sceKernelLseek(fd, offset, whence) == SCE_KERNEL_ERROR_EINVAL);
+            Check(lseek_nid_postfix(fd, offset, whence) == -1 && *__error_nid_postfix() == 22);
+        }
+        Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
     }
-    Check(sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize - 1));
-    Check(sceKernelLseek(fd, 100, 4) == static_cast<std::int64_t>(BigSize) && sceKernelLseek(fd, 0, 1) == static_cast<std::int64_t>(BigSize));
     Check(sceKernelWrite(fd, "x", 1) == SCE_KERNEL_ERROR_EBADF);
 
     FileStat status{};
