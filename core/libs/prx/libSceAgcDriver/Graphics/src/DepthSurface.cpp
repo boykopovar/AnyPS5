@@ -63,8 +63,11 @@ std::uint64_t RegisteredBacking(std::uint64_t address) {
     return range != nullptr ? range->backingSerial : 0;
 }
 
-std::pair<std::uint32_t, std::uint32_t> DepthBlockExtent(std::uint32_t bytesPerTexel) {
-    return {bytesPerTexel == 4 ? 128u : 256u, bytesPerTexel == 1 ? 256u : 128u};
+std::pair<std::uint32_t, std::uint32_t> DepthBlockExtent(std::uint32_t bytesPerTexel, std::uint32_t samples = 1u) {
+    const auto sampleBits = static_cast<std::uint32_t>(std::countr_zero(samples));
+    const auto pixelBits = 16u - static_cast<std::uint32_t>(std::countr_zero(bytesPerTexel)) - sampleBits;
+    const auto widthBits = (pixelBits + ((sampleBits & 1u) == 0u ? 1u : 0u)) / 2u;
+    return {1u << widthBits, 1u << (pixelBits - widthBits)};
 }
 
 Recorder* RecorderFor(const Context& context) {
@@ -1236,6 +1239,10 @@ public:
         return true;
     }
 
+    const GuestMemory::UnchangedQuery* SeparateStencilPlane() const {
+        return samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && sampling.initial.size() > 2u ? &sampling.initial[2] : nullptr;
+    }
+
     void CheckCurrent() {
         if (target.samples == 1u) return;
         ProveOverwrite();
@@ -1843,11 +1850,11 @@ public:
 
     bool PlaneCoveredBy(bool stencilPlane, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
         const auto reaches = [&](std::uint64_t address, std::uint32_t bytesPerTexel) {
-            const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel);
+            const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel, target.samples);
             const std::array<std::uint32_t, 3> block{65536u, blockWidth, blockHeight};
             const auto blocksPerRow = (target.extent.width + blockWidth - 1u) / blockWidth;
             return std::any_of(extents.begin(), extents.end(), [&](const auto& extent) {
-                return extent.address == address && extent.bytesPerElement == bytesPerTexel && extent.block == block && extent.blocksPerRow == blocksPerRow && extent.width >= target.extent.width && extent.height >= target.extent.height;
+                return extent.address == address && extent.bytesPerElement == bytesPerTexel * target.samples && extent.block == block && extent.blocksPerRow == blocksPerRow && extent.width >= target.extent.width && extent.height >= target.extent.height;
             });
         };
         const auto covers = [&](std::uint64_t begin, std::uint64_t end) {
@@ -1859,9 +1866,9 @@ public:
             }
             return false;
         };
-        if (stencilPlane) return target.stencilAddress != 0 && ((target.samples == 1u && reaches(target.stencilAddress, 1u)) || covers(target.stencilAddress, target.stencilAddress + stencilBytes()));
+        if (stencilPlane) return target.stencilAddress != 0 && (reaches(target.stencilAddress, 1u) || covers(target.stencilAddress, target.stencilAddress + stencilBytes()));
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
-        return (target.samples == 1u && reaches(target.address, d16 ? 2u : 4u)) || covers(target.address, target.address + depthBytes());
+        return reaches(target.address, d16 ? 2u : 4u) || covers(target.address, target.address + depthBytes());
     }
 
     bool CoveredBy(std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
@@ -6283,11 +6290,7 @@ std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel) {
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples) {
     Require(extent.width != 0u && extent.width <= 16384u && extent.height != 0u && extent.height <= 16384u, "invalid multisample depth extent");
     Require((bytesPerTexel == 1u || bytesPerTexel == 2u || bytesPerTexel == 4u) && (samples == 2u || samples == 4u || samples == 8u), "unsupported multisample depth footprint");
-    const auto sampleBits = std::countr_zero(samples);
-    const auto pixelBits = 16u - std::countr_zero(bytesPerTexel) - sampleBits;
-    const auto widthBits = (pixelBits + ((sampleBits & 1u) == 0u ? 1u : 0u)) / 2u;
-    const auto blockWidth = 1u << widthBits;
-    const auto blockHeight = 1u << (pixelBits - widthBits);
+    const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel, samples);
     const auto width = static_cast<std::uint64_t>((extent.width + blockWidth - 1u) / blockWidth * blockWidth);
     const auto height = static_cast<std::uint64_t>((extent.height + blockHeight - 1u) / blockHeight * blockHeight);
     return width * height * bytesPerTexel * samples;
@@ -8737,8 +8740,8 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
         const bool htileUnmapped = surface->samplingActive && surface->sampling.initial.size() > 1u && !planeMappedUnder(surface->active, surface->sampling.initial[1], address, bytes);
         const auto& htile = surface->htileTarget;
         if (touched || surface->Overlaps(address, bytes) || (htile.htileAddress != 0u && address < htile.htileAddress + DepthHtileBytes(htile) && htile.htileAddress < address + bytes && !htileUnmapped)) surface->expanded = false;
-        if (surface->samplingActive && target.stencilAddress != 0u && !target.htileStencil && target.htileDepthOnly && surface->sampling.initial.size() > 2u) {
-            const auto& plane = surface->sampling.initial[2];
+        if (const auto* separate = surface->SeparateStencilPlane()) {
+            const auto& plane = *separate;
             if (address < plane.address + plane.bytes && plane.address < address + bytes && planeMappedUnder(surface->active, plane, address, bytes)) {
                 const auto value = StencilFillValue(pattern);
                 if (!PlaneFillCovers(plane.address, plane.bytes, address, bytes)) surface->sampling.Refuse("native multisample stencil plane partial fill transition is not implemented");
@@ -8844,6 +8847,14 @@ std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, s
     planes.ranges = std::move(remaining);
     publishStaleHull(planes);
     return discarded;
+}
+
+bool NativeStencilPlaneOver(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard lock(surfacesMutex());
+    return std::ranges::any_of(surfaces(), [&](const auto& surface) {
+        const auto* plane = surface->active->load(std::memory_order_acquire) ? surface->SeparateStencilPlane() : nullptr;
+        return plane != nullptr && address < plane->address + plane->bytes && plane->address < address + bytes;
+    });
 }
 
 void NoteDepthRenderControl(const DepthRenderControl& draw) {

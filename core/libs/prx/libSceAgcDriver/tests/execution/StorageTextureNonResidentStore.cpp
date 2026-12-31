@@ -462,7 +462,6 @@ void Run() {
             continue;
         }
         for (const auto commit : {Commit::AfterFlush, Commit::BeforeFlush, Commit::BeforeCpuStore}) {
-            if (commit == Commit::BeforeCpuStore && tile != TileLinear) continue;
             for (const bool otherBlock : {false, true}) {
                 for (const bool late : {false, true}) TestCpuStoreBesideDiscarded(rows, commit, otherBlock, late);
             }

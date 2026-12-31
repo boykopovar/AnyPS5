@@ -633,6 +633,46 @@ struct ReopenCleanup {
 
 }
 
+static int ArchivedOpenError(const std::filesystem::path& path, const GuestFileMode& parsed) {
+    if (AppArchiveOnly_nid_no_patch(path)) return parsed.exclusive ? 17 : parsed.writes ? 30 : 0;
+    return parsed.native.front() == 'r' ? 0 : AppArchiveCreateError_nid_no_patch(path);
+}
+
+#ifdef _WIN32
+static int OpenArchivedDescriptor(const std::filesystem::path& path, const std::string&) {
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("freopen: " + path.string() + " left app0.zar while opening");
+    return AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
+}
+#endif
+
+static bool ReopenArchived(FileStream* stream, const std::filesystem::path& path) {
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("freopen: " + path.string() + " left app0.zar while opening");
+#ifdef _WIN32
+    if (!stream->Reopen(path, "rb", node.Directory ? OpenDirectoryDescriptor : OpenArchivedDescriptor, node.Directory)) return false;
+    const int attached = ::_fileno(stream->GetHandle());
+#else
+    if (!stream->Reopen(NullDevicePath, "r", OpenNullDeviceForReopen)) return false;
+    const int attached = ::fileno(stream->GetHandle());
+    if (!node.Directory) {
+        const int source = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
+        const int moved = source < 0 ? -1 : ::dup2(source, attached);
+        const int error = errno;
+        if (source >= 0) ::close(source);
+        if (moved < 0) {
+            static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
+            errno = error;
+            return false;
+        }
+    }
+#endif
+    if (node.Directory) stream->MarkArchivedDirectory();
+    else AppArchiveAttachMaterialized_nid_no_patch(attached, node);
+    SynchronizeFileStreamAliases_nid_no_patch(stream, stream->RawHandle_nid_no_patch());
+    return true;
+}
+
 FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode, FileStream* stream) {
     if (!stream || !mode) { errno = 22; return nullptr; }
     auto lease = AcquireFileStreamLease_nid_no_patch(stream, true);
@@ -667,14 +707,20 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
         }
         std::filesystem::path path;
         const bool nullDevice = IsNullDevicePath(filename);
+        int openError = 0;
         if (nullDevice) path = NullDevicePath;
-        else if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, path) : 2) {
+        else {
+            openError = *filename ? ResolvePathError_nid_no_patch(filename, path, false, true) : 2;
+            if (!openError) openError = ArchivedOpenError(path, *parsed);
+        }
+        if (openError) {
             if (stream->IsHostStandard()) stream->Detach();
             else if (stream->IsOpen()) static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
             RetireFileStream_nid_no_patch(stream);
-            errno = error;
+            errno = openError;
             return nullptr;
         }
+        const bool archived = !nullDevice && AppArchiveOnly_nid_no_patch(path);
         const auto reservation = ReserveFileStreamReopen_nid_no_patch(stream);
         if (!reservation) { errno = 9; return nullptr; }
         ReopenCleanup cleanup(stream, *reservation);
@@ -683,13 +729,14 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
             std::error_code status;
             return std::filesystem::is_directory(path, status);
         }();
-        bool reopened = stream->Reopen(path, parsed->native.c_str(), directory ? OpenDirectoryDescriptor : OpenNativeDescriptor, directory);
+        bool reopened = archived ? ReopenArchived(stream, path)
+            : stream->Reopen(path, parsed->native.c_str(), directory ? OpenDirectoryDescriptor : OpenNativeDescriptor, directory);
         if (reopened && directory) {
             stream->MarkDirectory();
             SynchronizeFileStreamAliases_nid_no_patch(stream, stream->RawHandle_nid_no_patch());
         }
 #else
-        bool reopened = stream->Reopen(path, parsed->native.c_str(), OpenNative);
+        bool reopened = archived ? ReopenArchived(stream, path) : stream->Reopen(path, parsed->native.c_str(), OpenNative);
 #endif
         cleanup.armed = reopened;
         int captured = 0;
@@ -1093,6 +1140,7 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
         cur->randomDevice = source->randomDevice;
         cur->_orientation.store(source->_orientation.load(std::memory_order_relaxed), std::memory_order_relaxed);
         cur->directory = source->directory;
+        cur->archivedDirectory = source->archivedDirectory;
         cur->lowSurrogate = source->lowSurrogate;
         cur->pushedBack = source->pushedBack;
         cur->seekableCache = source->seekableCache;

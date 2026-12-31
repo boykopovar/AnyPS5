@@ -344,9 +344,10 @@ analysis succeeded. The app's exit is a separate field.
 
 **Open folder** takes one run directory. **Compare folder** selects the second run.
 **Refresh** rescans installed tools. Double-click a row in **Additional Diagnostics** to see its
-details. The Evidence and Raw JSON views show up to 250000 characters. Sanitization masks common
-path, token, identity and environment patterns. Free text and unknown fields may still contain
-personal data. Keep original logs and captures private.
+details. The Evidence and Raw JSON views show up to 250,000 characters. For longer results, a
+notice above the preview gives the full character count. This limit does not affect copying or
+exporting. Sanitization masks common path, token, identity and environment patterns. Free text and
+unknown fields may still contain personal data. Keep original logs and captures private.
 
 ### Built-in investigation guide
 
