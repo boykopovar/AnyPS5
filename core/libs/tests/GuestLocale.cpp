@@ -1,7 +1,9 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include <array>
+#include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +16,16 @@
 #include <limits>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" {
 extern GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix;
@@ -68,6 +80,61 @@ static void RequireException(TAction action) {
     }
     Require(caught);
 }
+
+template<typename TAction>
+static void RequireGuestFault(TAction action) {
+    bool caught = false;
+    try {
+        action();
+    } catch (const GuestFaultError&) {
+        caught = true;
+    }
+    Require(caught);
+}
+
+class ProtectedPages {
+public:
+    ProtectedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = static_cast<char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous{};
+        Require(VirtualProtect(base + size, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* const mapped = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<char*>(mapped);
+        Require(mprotect(base + size, size, PROT_NONE) == 0);
+#endif
+    }
+    ~ProtectedPages() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size * 2);
+#endif
+    }
+    ProtectedPages(const ProtectedPages&) = delete;
+    ProtectedPages& operator=(const ProtectedPages&) = delete;
+    char* Start() const { return base; }
+    char* End() const { return base + size; }
+    void MakeReadOnly() const {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_READ) == 0);
+#endif
+    }
+
+private:
+    char* base = nullptr;
+    std::size_t size = 0;
+};
 
 static void CheckInputFacetObjects() {
     Require(_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix == 0 && _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix == 0);
@@ -378,6 +445,68 @@ static void CheckCharacterConversions() {
     RequireException([&] { _Mbtowcx_nid_postfix(&wide, "]", 1, nullptr); });
     RequireException([&] { _Wctombx_nid_postfix(nullptr, ']', &state); });
     RequireException([&] { _Wctombx_nid_postfix(&byte, ']', nullptr); });
+}
+
+static void CheckCharacterConversionFaults() {
+    std::mbstate_t state{};
+    char byte{};
+    std::uint16_t wide{};
+    auto* const unmapped = reinterpret_cast<void*>(0x10);
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(static_cast<std::uint16_t*>(unmapped), "]", 1, &state); });
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(&wide, static_cast<const char*>(unmapped), 1, &state); });
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(&wide, "]", 1, static_cast<std::mbstate_t*>(unmapped)); });
+    RequireGuestFault([&] { _Wctombx_nid_postfix(static_cast<char*>(unmapped), ']', &state); });
+    RequireGuestFault([&] { _Wctombx_nid_postfix(&byte, ']', static_cast<std::mbstate_t*>(unmapped)); });
+
+    const ProtectedPages source;
+    source.End()[-1] = ']';
+    Require(_Mbtowcx_nid_postfix(&wide, source.End() - 1, 2, &state) == 1 && wide == ']');
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(&wide, source.End(), 1, &state); });
+    auto* const lastWide = reinterpret_cast<std::uint16_t*>(source.End()) - 1;
+    Require(_Mbtowcx_nid_postfix(lastWide, "]", 1, &state) == 1 && *lastWide == ']');
+    Require(_Wctombx_nid_postfix(source.End() - 1, '[', &state) == 1 && source.End()[-1] == '[');
+
+    const ProtectedPages readOnly;
+    readOnly.MakeReadOnly();
+    auto* const readOnlyState = reinterpret_cast<std::mbstate_t*>(readOnly.Start());
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(&wide, "]", 1, readOnlyState); });
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(reinterpret_cast<std::uint16_t*>(readOnly.Start()), "]", 1, &state); });
+    RequireGuestFault([&] { _Wctombx_nid_postfix(&byte, ']', readOnlyState); });
+    RequireGuestFault([&] { _Wctombx_nid_postfix(readOnly.Start(), ']', &state); });
+}
+
+static void CheckMultibyteCharacterConversions() {
+    const char* const current = std::setlocale(LC_CTYPE, nullptr);
+    Require(current != nullptr);
+    const std::string previous = current;
+#ifdef _WIN32
+    const char* const utf8 = ".UTF-8";
+#else
+    const char* const utf8 = "C.UTF-8";
+#endif
+    if (std::setlocale(LC_CTYPE, utf8) == nullptr) {
+        std::cout << "Multibyte conversion checks skipped: no " << utf8 << " host locale\n";
+        return;
+    }
+    std::mbstate_t state{};
+    std::uint16_t wide = 0x1234;
+    Require(_Mbtowcx_nid_postfix(&wide, "\xc3\xa9", 2, &state) == 2 && wide == 0xe9 && std::mbsinit(&state) != 0);
+    wide = 0x1234;
+    RequireException([&] { _Mbtowcx_nid_postfix(&wide, "\xc3", 1, &state); });
+    Require(wide == 0x1234 && std::mbsinit(&state) == 0);
+    Require(_Mbtowcx_nid_postfix(&wide, "\xa9", 1, &state) == 1 && wide == 0xe9 && std::mbsinit(&state) != 0);
+    Require(_Mbtowcx_nid_postfix(&wide, "\xe2\x82\xac", 3, &state) == 3 && wide == 0x20ac);
+#ifndef _WIN32
+    wide = 0x1234;
+    std::mbstate_t wideState{};
+    RequireException([&] { _Mbtowcx_nid_postfix(&wide, "\xf0\x9f\x98\x80", 4, &wideState); });
+    Require(wide == 0x1234);
+#endif
+    std::array<char, 3> bytes{'!', '!', '!'};
+    std::mbstate_t encodeState{};
+    Require(_Wctombx_nid_postfix(bytes.data(), 0xe9, &encodeState) == 2);
+    Require(bytes[0] == '\xc3' && bytes[1] == '\xa9' && bytes[2] == '!');
+    Require(std::setlocale(LC_CTYPE, previous.c_str()) != nullptr);
 }
 
 static void CheckStreamDestruction() {
@@ -950,6 +1079,8 @@ int main() {
     CheckLocinfoAlignment();
     CheckCharacterTables();
     CheckCharacterConversions();
+    CheckCharacterConversionFaults();
+    CheckMultibyteCharacterConversions();
     CheckStreamDestruction();
     CheckStreamWidth();
     CheckStreamPrecision();

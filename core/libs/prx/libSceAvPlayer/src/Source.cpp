@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -193,6 +194,7 @@ struct Frame {
     AvPlayerFrameInfoEx info{};
     std::uint64_t epoch = 0;
     bool seamless = false;
+    std::uint64_t skipBefore = 0;
 };
 
 struct Decoder {
@@ -691,7 +693,7 @@ private:
 
     bool takeVideo(AvPlayerFrameInfoEx& info) {
         if (!started || video.stream < 0 || speed < 0 || (reposition && reposition->announce)) return false;
-        if (speed != NormalSpeed) dropLateAudio();
+        if (!paused && speed != NormalSpeed) dropLateAudio();
         auto& frames = video.frames;
         const bool synced = syncMode == SyncModeDefault;
         const auto stale = synced ? std::max(minEpoch, clockEpoch) : minEpoch;
@@ -699,11 +701,12 @@ private:
         if (frames.empty() || cancelledLoop(frames.front().epoch)) return false;
         const auto& front = frames.front();
         if (paused && video.current && video.current->epoch >= minEpoch) return false;
-        if (front.epoch > clockEpoch) {
+        const bool firstPicture = front.epoch > clockEpoch;
+        if (firstPicture) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
-            const auto timestamp = static_cast<double>(front.info.timestamp);
+            const auto timestamp = static_cast<double>(std::max(front.info.timestamp, front.skipBefore));
             const bool pausedPreview = paused && front.epoch == minEpoch;
             presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
             const bool nextPass = clockEpoch >= minEpoch;
@@ -714,7 +717,8 @@ private:
             const auto now = presentationClock.Now();
             const double syncTolerance = static_cast<double>(frameDuration()) * 0.75;
             if (synced && static_cast<double>(front.info.timestamp) > now + syncTolerance) return false;
-            while (frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
+            const bool atSeekTarget = firstPicture && front.info.timestamp < front.skipBefore && std::floor(now) == static_cast<double>(front.skipBefore);
+            while (!atSeekTarget && frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
         }
         present(video, info);
         presented = true;
@@ -953,11 +957,25 @@ private:
         resamplerRate = 0;
     }
 
+    bool canSeekFromAudio(int index) const {
+        const auto* sound = format->streams[index];
+        const std::string_view demuxer = format->iformat->name;
+        if (demuxer != "mov,mp4,m4a,3gp,3g2,mj2" && (demuxer != "matroska,webm" || sound->codecpar->codec_id == AV_CODEC_ID_AAC)) return false;
+        const int picture = video.stream.load();
+        if (picture < 0) return true;
+        const auto* image = format->streams[picture];
+        return sound->start_time != AV_NOPTS_VALUE && image->start_time != AV_NOPTS_VALUE &&
+               av_compare_ts(sound->start_time, sound->time_base, image->start_time, image->time_base) <= 0;
+    }
+
     int seek(std::uint64_t milliseconds) {
         const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
         const auto origin = SourceStart(*format);
-        const auto target = av_sat_add64(origin, position);
-        const auto result = avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0);
+        int reference = position == 0 ? audio.stream.load() : -1;
+        if (reference >= 0 && !canSeekFromAudio(reference)) reference = -1;
+        auto target = reference >= 0 ? av_sat_sub64(origin, AV_TIME_BASE) : av_sat_add64(origin, position);
+        if (reference >= 0) target = av_rescale_q(target, AVRational{1, AV_TIME_BASE}, format->streams[reference]->time_base);
+        const auto result = avformat_seek_file(format, reference, std::numeric_limits<std::int64_t>::min(), target, target, 0);
         if (result >= 0) return result;
         return avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
     }
@@ -1021,7 +1039,13 @@ private:
     void dropLateAudio() {
         if (audio.stream < 0) return;
         const auto now = presentationClock.Now();
-        while (!audio.frames.empty() && !cancelledLoop(audio.frames.front().epoch) && (audio.frames.front().epoch < clockEpoch || static_cast<double>(audio.frames.front().info.timestamp) <= now)) recycleFront(audio);
+        const auto current = std::max(minEpoch, clockEpoch);
+        while (!audio.frames.empty()) {
+            const auto& frame = audio.frames.front();
+            if (cancelledLoop(frame.epoch) || (video.stream >= 0 && frame.epoch > current)) break;
+            if (frame.epoch >= current && static_cast<double>(frame.info.timestamp) > now) break;
+            recycleFront(audio);
+        }
     }
 
     bool demuxerSaturated() const {
@@ -1363,6 +1387,7 @@ private:
         for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};
+        output.skipBefore = skipBefore;
         auto& info = output.info;
         const auto alignedWidth = AlignUp(width, VideoHeightAlignment);
         info.p_data = buffer;

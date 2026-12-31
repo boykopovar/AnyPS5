@@ -98,7 +98,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             functions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
         }
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
-        if (options.ToIntel) dataTables = tables;
+        dataTables = tables;
         auto loweredData = tables;
         for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;

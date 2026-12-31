@@ -974,6 +974,9 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
     twoEntries[1].data.resize(6);
     auto badTransparencyCrc = palette;
     badTransparencyCrc[2].badCrc = true;
+    auto longTransparency = palette;
+    longTransparency[1].data.resize(768);
+    longTransparency[2].data.resize(256);
     const std::vector<std::tuple<std::vector<std::uint8_t>, std::uint32_t, std::vector<std::uint8_t>>> paletteImages = {
         {JoinChunks({twoEntries[0], twoEntries[1], twoEntries[3], twoEntries[4]}), 0, shortPalette},
         {JoinChunks(twoEntries), 0, shortPalette},
@@ -982,6 +985,7 @@ static void CheckChunkRules(void* handle, const std::vector<std::uint8_t>& rgbPn
         {JoinChunks({palette[0], palette[2], palette[1], palette[3], palette[4]}), 0, opaque},
         {JoinChunks(WithChunk(palette, 3, {"tRNS", {0, 0, 0, 0}})), 2, transparent},
         {JoinChunks(WithChunk(badTransparencyCrc, 3, palette[2])), 2, transparent},
+        {JoinChunks(longTransparency), 2, transparent},
     };
     for (const auto& [png, flag, expected] : paletteImages) {
         Require(ParseWith(png, info) == 0 && info.image_flag == flag);

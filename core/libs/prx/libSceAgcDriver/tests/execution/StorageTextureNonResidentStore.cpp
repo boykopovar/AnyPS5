@@ -163,10 +163,11 @@ void ReleaseSurface(std::uint32_t* texels) {
 
 class Surface {
 public:
-    explicit Surface(std::uint32_t fill) : texels(MapSurface()) {
+    explicit Surface(std::uint32_t fill, std::size_t firstAllocation = SurfaceBytes) : texels(MapSurface()), second(firstAllocation < SurfaceBytes ? texels + firstAllocation / 4u : nullptr) {
         Require(texels != nullptr, "non-resident storage store: cannot allocate a guest surface");
         std::fill(texels, texels + SurfaceBytes / 4u, fill);
-        GuestAllocations::Mutation().Add(texels, SurfaceBytes, true, true, true);
+        GuestAllocations::Mutation().Add(texels, firstAllocation, true, true, true);
+        if (second != nullptr) GuestAllocations::Mutation().Add(second, SurfaceBytes - firstAllocation, true, true, true);
         Require(AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels))).guestBytes == SurfaceBytes, "non-resident storage store: unexpected surface size");
     }
     ~Surface() {
@@ -176,11 +177,13 @@ public:
         } catch (...) {
         }
         GuestAllocations::Mutation().Remove(texels);
+        if (second != nullptr) GuestAllocations::Mutation().Remove(second);
         ReleaseSurface(texels);
     }
     Surface(const Surface&) = delete;
     Surface& operator=(const Surface&) = delete;
     std::uint32_t* texels;
+    std::uint32_t* second;
 };
 
 void Load(const std::uint32_t* texels, std::uint32_t view = Type2D) {
@@ -409,6 +412,36 @@ void TestCpuStoreBesideDiscarded(const StoredRows& rows, Commit commit, bool oth
     }
 }
 
+void TestCpuWriteInOtherAllocation() {
+    constexpr std::uint32_t FromCpu = 0x0badf00du;
+    Surface surface(Untouched, Block);
+    Protect(surface.texels, Page, Block - Page, false);
+    Dispatch(surface.texels, StoreTwoBlocksCode, Type2D, TileLinear);
+    surface.texels[Threads] = FromCpu;
+    Flush();
+    Protect(surface.texels, Page, Block - Page, true);
+    Require(surface.texels[Threads] == FromCpu, "non-resident storage store: the CPU's word in the only committed page of an allocation holds " + Hex(surface.texels[Threads]));
+    for (std::uint32_t x = 0; x < Threads; ++x) {
+        const auto value = surface.texels[Block / 4u + x];
+        Require(value == Stored, "non-resident storage store: guest memory of texel " + std::to_string(x) + " in the second allocation holds " + Hex(value) + " after the CPU wrote the only committed page of the first");
+    }
+}
+
+void TestCpuWriteBeforeFree() {
+    const std::string after = " after the second allocation was freed";
+    constexpr std::uint32_t FromCpu = 0x0badf00du;
+    Surface surface(Untouched, Block);
+    Protect(surface.texels, Page, Block - Page, false);
+    Dispatch(surface.texels, StoreTwoBlocksCode, Type2D, TileLinear);
+    surface.texels[Threads] = FromCpu;
+    auto* freed = std::exchange(surface.second, nullptr);
+    GuestAllocations::Mutation().Remove(freed);
+    Flush();
+    Protect(surface.texels, Page, Block - Page, true);
+    Require(surface.texels[Threads] == FromCpu, "non-resident storage store: the CPU's word holds " + Hex(surface.texels[Threads]) + after);
+    for (std::size_t word = 0; word < (SurfaceBytes - Block) / 4u; ++word) Require(freed[word] == Untouched, "non-resident storage store: word " + std::to_string(word) + " of the second allocation holds " + Hex(freed[word]) + after);
+}
+
 void Run() {
     const auto offsets = TexelOffsets();
     for (const auto view : {Type2D, Type2DArray}) {
@@ -428,12 +461,17 @@ void Run() {
             continue;
         }
         for (const auto commit : {Commit::AfterFlush, Commit::BeforeFlush, Commit::BeforeCpuStore}) {
-            if (commit == Commit::BeforeCpuStore && tile != TileLinear) continue;
             for (const bool otherBlock : {false, true}) {
                 for (const bool late : {false, true}) TestCpuStoreBesideDiscarded(rows, commit, otherBlock, late);
             }
         }
     }
+    if (!AgcDriver::GuestMemory::WriteWatched()) {
+        std::puts("non-resident storage store, CPU writes beside a pending store: not run, the device lacks a write watch for guest memory");
+        return;
+    }
+    TestCpuWriteInOtherAllocation();
+    TestCpuWriteBeforeFree();
 }
 
 }

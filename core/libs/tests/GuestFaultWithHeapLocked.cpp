@@ -109,6 +109,57 @@ static bool HostThreadFaults(HANDLE thread, Round& round) {
     return Report("a host thread", ran);
 }
 
+struct HostWait {
+    HANDLE event = nullptr;
+    std::atomic<bool> entered{false};
+};
+
+static void* APS5_VABI WaitInHostCode(void* opaque) {
+    auto& wait = *static_cast<HostWait*>(opaque);
+    wait.entered.store(true);
+    Require(WaitForSingleObject(wait.event, INFINITE) == WAIT_OBJECT_0);
+    return nullptr;
+}
+
+static bool ReturnBreakArmed(HANDLE native) {
+    alignas(16) CONTEXT context{};
+    context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    Require(SuspendThread(native) != static_cast<DWORD>(-1));
+    const bool read = GetThreadContext(native, &context) != 0;
+    Require(ResumeThread(native) != static_cast<DWORD>(-1));
+    Require(read);
+    return (context.Dr7 & 1u) != 0;
+}
+
+static bool RaiseAtHostCallReturn() {
+    HostWait wait;
+    wait.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Require(wait.event != nullptr);
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, WaitInHostCode, &wait, "in a host call") == 0);
+    while (!wait.entered.load()) std::this_thread::yield();
+    Sleep(50);
+    const int before = raises.load();
+    Require(sceKernelRaiseException(thread, SigUsr1) == 0);
+    const ULONGLONG armedBy = GetTickCount64() + BudgetMillis;
+    while (!ReturnBreakArmed(static_cast<HANDLE>(thread->nativeHandle))) {
+        Require(GetTickCount64() < armedBy);
+        Sleep(1);
+    }
+    Require(raises.load() == before);
+    Require(HeapLock(GetProcessHeap()) != 0);
+    Require(SetEvent(wait.event) != 0);
+    const ULONGLONG deadline = GetTickCount64() + BudgetMillis;
+    while (raises.load() == before && GetTickCount64() < deadline) Sleep(1);
+    const bool ran = raises.load() != before;
+    Require(HeapUnlock(GetProcessHeap()) != 0);
+    Require(scePthreadJoin(thread, nullptr) == 0);
+    Require(raises.load() == before + 1);
+    Require(CloseHandle(wait.event) != 0);
+    if (!ran) std::fprintf(stderr, "a raise at the return from a host call did not reach its handler while another thread held the heap lock\n");
+    return ran;
+}
+
 static bool MainThreadFaults() {
     Round round;
     Prepare(round);
@@ -141,6 +192,7 @@ int main() {
     RaiseAtAnotherThread();
     const bool guest = GuestThreadFaults();
     const bool foreign = HostThreadFaults(host, hostRound);
+    const bool returned = RaiseAtHostCallReturn();
     const bool initial = MainThreadFaults();
-    return guest && foreign && initial ? 0 : 1;
+    return guest && foreign && returned && initial ? 0 : 1;
 }
