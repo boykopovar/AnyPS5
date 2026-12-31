@@ -1229,7 +1229,8 @@ void TestInsecureFormActions() {
                 continue;
             }
             load();
-            const bool usesNetwork = form.address && !std::string_view(form.address).starts_with("file:") && !std::string_view(form.address).starts_with("blob:");
+            const std::string_view address(form.address ? form.address : "");
+            const bool usesNetwork = address.starts_with("http") && address.find(' ') == std::string_view::npos;
             const std::string states = std::string(form.security == Insecure ? " wSec dSec" : "") + (version == 0x05500000 ? " wTitle dTitle" : "") + (usesNetwork ? " wNet dNet" : "");
             ExpectEvents(EventsOfParsing(scene), states.empty() ? states : "\n." + states, __LINE__);
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
