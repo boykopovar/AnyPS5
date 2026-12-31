@@ -434,8 +434,8 @@ int main(int argc, char** argv) {
                     const auto offset = (y * 64u + x) * 4u;
                     texels[offset] = static_cast<std::uint8_t>(x * 4u);
                     texels[offset + 1u] = static_cast<std::uint8_t>(y * 80u);
-                    texels[offset + 2u] = static_cast<std::uint8_t>((x * 37u + y * 53u + 11u) & 255u);
-                    texels[offset + 3u] = 255u;
+                    texels[offset + 2u] = static_cast<std::uint8_t>(((x * 37u + y * 53u + 11u) & 63u) * 4u);
+                    texels[offset + 3u] = 252u;
                 }
             }
             const auto address = reinterpret_cast<std::uintptr_t>(texels.data());
