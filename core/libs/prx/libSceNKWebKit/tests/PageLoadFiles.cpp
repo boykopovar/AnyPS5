@@ -173,6 +173,9 @@ void TestProgressAfterAnEndedFile() {
     server->Release();
     scene.RunUntil({"\nparsed"});
     Require(WKPageGetEstimatedProgress(scene.page) == 0.5);
+    WaitUntil([] { return server->waitingAnswers == 1; }, __LINE__);
+    WKPageStopLoading(scene.page);
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
 }
 
 void TestProgressOfEndedFiles() {
