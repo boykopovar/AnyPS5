@@ -470,6 +470,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
             refusal = "stencil plane";
         } else {
 
+            localDevice->LandCopiesBeforeFill(base, bytes);
             Graphics::StorageTexture::FlushPending(base, bytes, coverage.image.get(), "buffer fill", Graphics::PublishScope::PartialUnits);
             cleared = coverage.image->FillClear(pattern, coverage.layer, refusal, false, [&](std::uint64_t address, std::size_t size) {
                 if (localDevice->FillBuffer(address, size, pattern)) FrameRecorder::NoteGpuFill(address, size, pattern);
