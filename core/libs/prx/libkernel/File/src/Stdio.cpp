@@ -463,7 +463,7 @@ bool File::IsDiskHandle(void* handle) {
     return ::GetFileType(handle) == FILE_TYPE_DISK;
 }
 bool File::RefusesConsoleSource(int descriptor, void* handle, const void* buf, std::size_t nbytes) {
-    if ((descriptor > 2 && IsDiskHandle(handle)) || GuestReadable_nid_no_patch(buf, nbytes) || File::IsNullDevice(descriptor)) return false;
+    if ((descriptor > 2 && IsDiskHandle(handle)) || nbytes == 0 || File::IsNullDevice(descriptor) || ReadableForHostTransfer_nid_no_patch(buf, nbytes)) return false;
     errno = EFAULT;
     return true;
 }
