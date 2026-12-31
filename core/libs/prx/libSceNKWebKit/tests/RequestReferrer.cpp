@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -51,8 +52,28 @@ void TestPolicies() {
     }
 }
 
+void TestHeaders() {
+    using enum RequestReferrerPolicy;
+    const auto require = [](std::string_view header, std::optional<RequestReferrerPolicy> expected) {
+        const auto textOf = [](const std::optional<RequestReferrerPolicy>& policy) { return policy ? std::to_string(static_cast<int>(*policy)) : "none"; };
+        RequireText(textOf(NKWebKit::RequestReferrerPolicyOf(header)), textOf(expected), "header " + std::string(header));
+    };
+    require("no-referrer", NoReferrer);
+    require("no-referrer-when-downgrade", NoReferrerWhenDowngrade);
+    require("same-origin", SameOrigin);
+    require("origin", Origin);
+    require("strict-origin", StrictOrigin);
+    require("origin-when-cross-origin", OriginWhenCrossOrigin);
+    require("strict-origin-when-cross-origin", StrictOriginWhenCrossOrigin);
+    require("unsafe-url", UnsafeUrl);
+    require(" Origin ,\tNO-REFERRER ", NoReferrer);
+    require("no-referrer,, origin, other,", Origin);
+    for (const std::string_view header : {"", ",", "other", "never", "default", "always", "no referrer"}) require(header, std::nullopt);
+}
+
 }  // namespace
 
 int main() {
+    TestHeaders();
     TestPolicies();
 }
