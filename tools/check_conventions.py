@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import functools
 import html
 import io
 import itertools
@@ -992,7 +993,7 @@ def links(path, text):
 
 
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+MARKDOWN_LINK = re.compile(r"\[((?:[^\[\]]|\[[^\[\]]*\](?!\())*)\]\([^)]*\)")
 HEADING_LITERAL = re.compile(r"(?<=\]\()(?P<destination>[ \t]*(?:<[^<>\r\n]*>|(?:\\.|[^\s()\\]|\([^()]*\))+)"
                              r"""(?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?)(?=[ \t]*\))"""
                              r"|\\(?P<escaped>[!-/:-@\[-`{-~])|(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)|(?P<unpaired>`+)"
@@ -1002,7 +1003,16 @@ HEADING_LITERAL = re.compile(r"(?<=\]\()(?P<destination>[ \t]*(?:<[^<>\r\n]*>|(?
                              r"|(?P<marker>[\ue000\ue001])|(?P<entity>&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]*);)")
 
 
-LINK_LABEL = re.compile(r"\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\](?:\([^()]*\))?)*\]\($")
+@functools.lru_cache(maxsize=1)
+def label_ends(text):
+    depth, ends = 0, set()
+    for match in re.finditer(r"\\.|[\[\]]", text):
+        if match[0] == "[":
+            depth += 1
+        elif match[0] == "]" and depth:
+            depth -= 1
+            ends.add(match.start())
+    return ends
 
 
 def drop_emphasis(text):
@@ -1051,7 +1061,7 @@ def heading_text(title):
     def literal(match):
         if match["unpaired"]:
             return match[0]
-        if match["destination"] is not None and not LINK_LABEL.search(match.string, 0, match.start()):
+        if match["destination"] is not None and match.start() - 2 not in label_ends(match.string):
             return HEADING_LITERAL.sub(literal, match[0])
         code = match["code"]
         if code and code.startswith(" ") and code.endswith(" ") and code.strip(" "):

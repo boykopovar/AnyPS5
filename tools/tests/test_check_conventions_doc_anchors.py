@@ -99,6 +99,13 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_a_destination_without_a_link_label_keeps_its_markup_rules(self):
         self.assertEqual(feature("heading_anchors")("## a](_x_)\n\n## [b] c](_y_)\n"), {"ax", "b-cy"})
 
+    def test_nested_brackets_in_a_link_label(self):
+        text = "## [a [b] c](u)\n\n## [d [e] f](_u_) g\n\n## [h [i](j) k](l)\n"
+        self.assertEqual(feature("heading_anchors")(text), {"a-b-c", "d-e-f-g", "h-i-kl"})
+
+    def test_an_unclosed_label_after_many_links(self):
+        self.assertEqual(feature("heading_anchors")("## [" + "[a](b)" * 4000 + "[[](u)\n"), {"a" * 4000})
+
     def test_a_code_span_after_an_escaped_backtick(self):
         self.assertEqual(feature("heading_anchors")("## \\``_foo_`\n"), {"_foo_"})
 
