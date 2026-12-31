@@ -411,6 +411,12 @@ int Is(std::uint32_t c, std::uint64_t mask) {
     return (type & mask) != 0;
 }
 
+std::uint64_t ExtendedType(std::int32_t rune) {
+    const RangeEntry* entry = FindEntry(ActiveLocale()->typeRanges, rune);
+    if (entry == nullptr) return 0;
+    return entry->types != nullptr ? entry->types[rune - entry->min] : static_cast<std::uint64_t>(static_cast<std::int64_t>(entry->map));
+}
+
 std::uint32_t MapCase(std::uint32_t c, const std::int32_t (Locale::*table)[256], const Range Locale::*ranges) {
     const Locale* locale = ActiveLocale();
     if (c < 256) return static_cast<std::uint32_t>((locale->*table)[c]);
@@ -439,6 +445,8 @@ int APS5_VABI iswupper_nid_postfix(std::uint32_t c) { return GuestRune::Is(c, Gu
 int APS5_VABI iswxdigit_nid_postfix(std::uint32_t c) { return GuestRune::Is(c, GuestRune::Hex); }
 int APS5_VABI iswascii_nid_postfix(std::uint32_t c) { return (c & ~0x7Fu) == 0; }
 int APS5_VABI iswctype_nid_postfix(std::uint32_t c, std::uint64_t mask) { return GuestRune::Is(c, mask); }
+std::uint64_t APS5_VABI ___runetype_nid_postfix(std::int32_t rune) { return GuestRune::ExtendedType(rune); }
+const void* APS5_VABI __getCurrentRuneLocale_nid_postfix() { return GuestRune::ActiveLocale(); }
 
 int APS5_VABI _Iswctype_nid_no_patch(std::uint32_t c, std::uint64_t type) {
     static constexpr std::uint64_t masks[] = {

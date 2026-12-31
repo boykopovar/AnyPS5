@@ -188,11 +188,15 @@ protected:
 
     bool hasOpenContext() const { return context && avcodec_is_open(context); }
 
-    bool tryReopen(std::vector<std::uint8_t> replacement) {
+    void reopen(std::vector<std::uint8_t> replacement) {
         avcodec_free_context(&context);
         extradata = std::move(replacement);
+        open();
+    }
+
+    bool tryReopen(std::vector<std::uint8_t> replacement) {
         try {
-            open();
+            reopen(std::move(replacement));
             return true;
         } catch (const std::runtime_error& error) {
             APS5_LOG_ERR("%s", error.what());
@@ -412,10 +416,10 @@ public:
     void Reset() override {
         if (layoutUncertain && hasOpenContext()) return FfmpegDecoder::Reset();
         const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
-        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
+        if (adts && layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
         layouts = createdLayouts;
         sbr = createdSbr;
-        tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
+        reopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
     }
 
     DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {

@@ -26,11 +26,11 @@ void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std
 #endif
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable = false);
+enum class Protection : std::uint8_t { Host, Logical };
 // CheckRange without throwing: whether the whole range is mapped with the requested access.
-bool Accessible(const void* pointer, std::size_t bytes, bool writable = false);
-#ifdef _WIN32
+bool Accessible(const void* pointer, std::size_t bytes, bool writable = false, Protection protection = Protection::Host);
 bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes);
-#endif
+void SetClosedRunHookForTest(void (*hook)());
 // The accessible parts [begin, end) of a range, in address order. GPU heaps are often bound whole while
 // the guest commits their pages on demand, so a binding can cover reserved but uncommitted pages.
 std::vector<std::pair<std::uint64_t, std::uint64_t>> CommittedRanges(std::uint64_t address, std::size_t bytes, bool writable = false);
@@ -41,7 +41,7 @@ struct Commitment {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     bool whole = false;
 };
-Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writable = false);
+Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writable = false, Protection protection = Protection::Host);
 void CopyGuestBytes(void* destination, const void* source, std::size_t bytes);
 void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t alignment = 1);
 std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);
@@ -180,6 +180,8 @@ struct UnchangedQuery {
     std::uint64_t generation;
 };
 bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+void CollectWatchedParts(std::uint64_t address, std::size_t bytes);
+bool CpuStoredSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
 bool StoreUnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);

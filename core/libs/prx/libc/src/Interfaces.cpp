@@ -451,11 +451,11 @@ std::uint16_t LinkIndex(const Entry& link) {
     return index;
 }
 
-std::string RequestedName(const char* name) {
+std::string RequestedName(const char* name, const char* caller) {
     std::string requested;
     for (; requested.size() < guestNameCapacity - 1; ++name) {
         char character = 0;
-        if (!GuestCopyIn_nid_no_patch(&character, name, sizeof(character))) GuestFault_nid_no_patch("if_nametoindex: unreadable name");
+        if (!GuestCopyIn_nid_no_patch(&character, name, sizeof(character))) GuestFault_nid_no_patch(caller);
         if (character == 0) break;
         requested += character;
     }
@@ -526,7 +526,7 @@ void APS5_VABI freeifaddrs_nid_postfix(GuestInterfaceAddress* list) {
 }
 
 std::uint32_t APS5_VABI if_nametoindex_nid_postfix(const char* name) {
-    const auto requested = RequestedName(name);
+    const auto requested = RequestedName(name, __func__);
     try {
         const auto link = FindLink([&](const Entry& entry) { return entry.name == requested; });
         return link ? LinkIndex(*link) : 0;
@@ -539,7 +539,7 @@ char* APS5_VABI if_indextoname_nid_postfix(std::uint32_t index, char* name) {
         if (!link) return nullptr;
         std::array<char, guestNameCapacity> padded{};
         std::copy(link->name.begin(), link->name.end(), padded.begin());
-        if (!GuestCopyOut_nid_no_patch(name, padded.data(), padded.size())) GuestFault_nid_no_patch("if_indextoname: unwritable name");
+        if (!GuestCopyOut_nid_no_patch(name, padded.data(), padded.size())) GuestFault_nid_no_patch(__func__);
         *__error_nid_postfix() = 0;
         return name;
     } catch (const std::bad_alloc&) { *__error_nid_postfix() = 12; return nullptr; }

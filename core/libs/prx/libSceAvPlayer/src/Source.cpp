@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -193,6 +194,7 @@ struct Frame {
     AvPlayerFrameInfoEx info{};
     std::uint64_t epoch = 0;
     bool seamless = false;
+    std::uint64_t skipBefore = 0;
 };
 
 struct Decoder {
@@ -589,9 +591,10 @@ private:
 
     bool finishedLocked() const {
         if (!started || reposition || demuxBusy) return false;
+        const bool atEnd = demuxState == DemuxState::End || (demuxState == DemuxState::Reading && cancelledLoop(demuxEpoch));
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
-            if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && demuxState == DemuxState::End &&
+            if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && atEnd &&
                 !looping && followsClockLocked() && duration != 0 && clockMillis() >= duration) continue;
             if (pendingLocked(*decoder, minEpoch)) return false;
         }
@@ -690,7 +693,7 @@ private:
 
     bool takeVideo(AvPlayerFrameInfoEx& info) {
         if (!started || video.stream < 0 || speed < 0 || (reposition && reposition->announce)) return false;
-        if (speed != NormalSpeed) dropLateAudio();
+        if (!paused && speed != NormalSpeed) dropLateAudio();
         auto& frames = video.frames;
         const bool synced = syncMode == SyncModeDefault;
         const auto stale = synced ? std::max(minEpoch, clockEpoch) : minEpoch;
@@ -698,11 +701,12 @@ private:
         if (frames.empty() || cancelledLoop(frames.front().epoch)) return false;
         const auto& front = frames.front();
         if (paused && video.current && video.current->epoch >= minEpoch) return false;
-        if (front.epoch > clockEpoch) {
+        const bool firstPicture = front.epoch > clockEpoch;
+        if (firstPicture) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
-            const auto timestamp = static_cast<double>(front.info.timestamp);
+            const auto timestamp = static_cast<double>(std::max(front.info.timestamp, front.skipBefore));
             const bool pausedPreview = paused && front.epoch == minEpoch;
             presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
             const bool nextPass = clockEpoch >= minEpoch;
@@ -713,7 +717,8 @@ private:
             const auto now = presentationClock.Now();
             const double syncTolerance = static_cast<double>(frameDuration()) * 0.75;
             if (synced && static_cast<double>(front.info.timestamp) > now + syncTolerance) return false;
-            while (frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
+            const bool atSeekTarget = firstPicture && front.info.timestamp < front.skipBefore && std::floor(now) == static_cast<double>(front.skipBefore);
+            while (!atSeekTarget && frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
         }
         present(video, info);
         presented = true;
@@ -1362,6 +1367,7 @@ private:
         for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};
+        output.skipBefore = skipBefore;
         auto& info = output.info;
         const auto alignedWidth = AlignUp(width, VideoHeightAlignment);
         info.p_data = buffer;

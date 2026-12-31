@@ -79,6 +79,8 @@ struct DirectionalString {
     std::uint8_t direction{};
 };
 
+struct Settings;
+
 struct Timer {
     const void* vtable{};
     double unalignedNextFireTime{};
@@ -192,7 +194,7 @@ struct DocumentMembers {
     void* supplements{};
     const void* loggerObserverVtable{};
     const void* canvasObserverVtable{};
-    void* settings{};
+    Settings* settings{};
     void* quirks{};
     void* domWindow{};
     WeakNode contextDocument{};

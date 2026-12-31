@@ -572,7 +572,9 @@ if(BUILD_TESTING)
     set_tests_properties(guest_module_info PROPERTIES
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:guest_module_fixture>")
     if(WIN32)
-        set_tests_properties(guest_module_info PROPERTIES ENVIRONMENT_MODIFICATION
+        add_test(NAME guest_module_info_host_unloads COMMAND guest_module_info_tests --host-unloads)
+        set_tests_properties(guest_module_info_host_unloads PROPERTIES TIMEOUT 60)
+        set_tests_properties(guest_module_info guest_module_info_host_unloads PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_file_timestamp_tests ${LIBS_INCLUDE_DIR}/tests/GuestFileTimestamps.cpp)
@@ -864,6 +866,10 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_kernel_pthread_once_tests)
     add_test(NAME guest_kernel_pthread_once COMMAND guest_kernel_pthread_once_tests)
     set_tests_properties(guest_kernel_pthread_once PROPERTIES TIMEOUT 20)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME guest_kernel_pthread_once_syscall COMMAND guest_kernel_pthread_once_tests)
+        set_tests_properties(guest_kernel_pthread_once_syscall PROPERTIES TIMEOUT 40 ENVIRONMENT "APS5_GUEST_COPY_SYSCALL=1")
+    endif()
     if(WIN32)
         set_tests_properties(guest_kernel_pthread_once PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")

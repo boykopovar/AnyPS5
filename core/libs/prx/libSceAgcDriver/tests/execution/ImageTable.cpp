@@ -814,6 +814,7 @@ private:
 };
 
 bool expectBindlessTables = true;
+std::uint32_t tableLowBits = 0u;
 
 template <typename Visit>
 void ForEachSpirvInstruction(std::span<const std::uint32_t> words, Visit&& visit) {
@@ -987,7 +988,8 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
 
 template <std::size_t CodeWords>
 Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups, std::uint32_t threads, std::uint32_t waveSize, bool outputIntoTable = false) {
-    const auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    table[0] |= tableLowBits;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
     const auto output = outputIntoTable ? Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table))) : Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(table.begin(), table.end(), Srt.begin());
@@ -1048,7 +1050,8 @@ Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32
 
 template <std::size_t CodeWords>
 Outcome RunIndirectRecords(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups) {
-    const auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    table[0] |= tableLowBits;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
     const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(table.begin(), table.end(), Srt.begin());
@@ -1559,6 +1562,21 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(classes), "image table: valid entries faulted:\n" + classes.log);
     Require(classes.bindlessHeap || classes.imageTableCount == 3u, "image table: the table binding does not hold one element per distinct T# (" + std::to_string(classes.imageTableCount) + ")");
 
+    const auto adjustedCode = [] {
+        constexpr std::size_t sample = 19u;
+        static_assert(TableCode[sample] == 0xf09c8f08u);
+        std::array<std::uint32_t, TableCode.size() + 2u> code{};
+        std::copy_n(TableCode.begin(), sample, code.begin());
+        code[sample] = 0x8823ff23u;
+        code[sample + 1u] = 0x1000u;
+        std::copy(TableCode.begin() + sample, TableCode.end(), code.begin() + sample + 2u);
+        code[sample + 2u] = 0xf0808f09u;
+        return code;
+    }();
+    const auto adjusted = Run(device, adjustedCode, 6, Lanes, 64);
+    Require(!Faulted(adjusted), "adjusted sampler table: a valid record faulted:\n" + adjusted.log);
+    Require(adjusted.words == classes.words, "adjusted sampler table: the reference texels changed");
+
     const auto invariantPhiCode = [] {
         std::array<std::uint32_t, 39> code{};
         std::copy_n(TableCode.begin(), 19, code.begin());
@@ -1590,6 +1608,13 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     RequireRed(classes, 1, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "uint texels");
     RequireRed(classes, 2, Lanes, [](std::uint32_t x) { return static_cast<std::uint32_t>(SintTexels[x]); }, "sint texels");
     RequireRed(classes, 4, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "uint texels through a linear sampler");
+    for (tableLowBits = 1u; tableLowBits < 4u; ++tableLowBits) {
+        const auto with = "image table: a table V# with a base " + std::to_string(tableLowBits) + " bytes past a dword";
+        const auto unaligned = Run(device, TableCode, 6, Lanes, 64);
+        Require(!Faulted(unaligned), with + " faulted:\n" + unaligned.log);
+        Require(unaligned.words == classes.words, with + " was not read from the dword below");
+    }
+    tableLowBits = 0u;
 
     Keys[0] = 6;
     Keys[1] = 1000;
@@ -2525,6 +2550,13 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(indirect), "image table: a T# behind a pointer in its record faulted:\n" + indirect.log);
     Require(indirect.bindlessHeap || indirect.imageTableCount == 3u, "image table: T#s behind pointers in their records do not hold one element per distinct T# (" + std::to_string(indirect.imageTableCount) + ")");
     for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], std::string(names[2u - group]) + " texels of a T# behind a pointer in its record");
+    for (tableLowBits = 1u; tableLowBits < 4u; ++tableLowBits) {
+        const auto with = "image table: a record V# with a base " + std::to_string(tableLowBits) + " bytes past a dword";
+        const auto unaligned = RunIndirectRecords(device, IndirectRecordCode, 3);
+        Require(!Faulted(unaligned), with + " faulted:\n" + unaligned.log);
+        Require(unaligned.words == indirect.words, with + " was not read from the dword below");
+    }
+    tableLowBits = 0u;
 
     for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
         for (std::uint32_t record = 0; record < 3; ++record) Table[record * (Stride / 4u) + 2u] |= lowBits;
@@ -3034,6 +3066,11 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(original, group, Lanes, sampled(keys[group * 2u], keys[group * 2u + 1u]), "nested sampler table: the sampler selected through record, pointer and V#");
     const auto wave32 = run(NestedSamplerCode, 32u);
     Require(!Faulted(wave32) && wave32.words == original.words, "nested sampler table: wave32 and wave64 disagree");
+    auto adjusted = std::vector<std::uint32_t>(NestedSamplerCode.begin(), NestedSamplerCode.end());
+    *std::find(adjusted.begin(), adjusted.end(), 0xf09c0f08u) = 0xf0800f09u;
+    adjusted.insert(std::find(adjusted.begin(), adjusted.end(), 0xf428080cu) + 2, {0x7d8a0080u, 0x872eff6au, 0x000000ffu, 0x8f2e8c2eu, 0x88232e23u});
+    const auto adjustedRun = run(adjusted);
+    Require(!Faulted(adjustedRun) && adjustedRun.words == original.words, "nested sampler table: a reserved fourth-word adjustment changed the sample through a runtime V#: " + adjustedRun.log);
     std::copy(PointWrap.begin(), PointWrap.end(), palettes[1].begin());
     const auto edited = run();
     Require(!Faulted(edited) && Group(edited, 2) == Group(original, 0) && Group(edited, 3) == Group(original, 3), "nested sampler table: changing only a child S# retained a stale sampler");
@@ -3063,6 +3100,10 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     }};
     const auto consumed = run(consumer, 64u, live);
     Require(!Faulted(consumed) && !AddressFaulted(consumed), "nested sampler table: an S# with another consumer faulted:\n" + consumed.log);
+    auto adjustedConsumer = adjusted;
+    adjustedConsumer.insert(std::find(adjustedConsumer.begin(), adjustedConsumer.end(), 0xf0800f09u) + 2, 0x7e0e0221u);
+    const auto adjustedConsumed = run(adjustedConsumer, 64u, live);
+    Require(!Faulted(adjustedConsumed) && !AddressFaulted(adjustedConsumed) && adjustedConsumed.words == consumed.words, "nested sampler table: an adjusted S# with another consumer changed the sample or the consumer: " + adjustedConsumed.log);
     for (std::uint32_t group = 0; group < 4u; ++group) {
         const auto words = Group(consumed, group);
         const auto expected = Group(original, group);
@@ -4276,7 +4317,7 @@ void RunPointerFixedVsharpTests(AgcDriver::VulkanDevice& device, std::uint32_t d
     std::puts((name + ": a T# read at a fixed offset of a V# loaded through a record pointer checked, by the records' values").c_str());
 }
 
-void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bool raw = false) {
+void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bool raw = false, bool sampler = false) {
     Fill();
     alignas(256) std::array<std::array<std::uint32_t, 64>, 2> records{};
     alignas(256) std::array<std::array<std::uint32_t, 320>, 2> palettes{};
@@ -4293,7 +4334,9 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bo
     };
     for (std::uint32_t palette = 0; palette < 2u; ++palette) {
         std::copy(images[palette].begin(), images[palette].end(), palettes[palette].begin());
-        std::copy(images[1u - palette].begin(), images[1u - palette].end(), palettes[palette].begin() + 0x4c0u / 4u);
+        const auto& wrapping = palette != 0u ? PointClamp : PointWrap;
+        if (sampler) std::copy(wrapping.begin(), wrapping.end(), palettes[palette].begin() + 0x4c0u / 4u);
+        else std::copy(images[1u - palette].begin(), images[1u - palette].end(), palettes[palette].begin() + 0x4c0u / 4u);
         point(palette, palette);
         records[palette][4] = 0x51000000u + palette;
     }
@@ -4311,8 +4354,20 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bo
         {behindAddress(0u), std::as_bytes(std::span(behind[0]))},
         {behindAddress(1u), std::as_bytes(std::span(behind[1]))},
     }};
-    const std::string name = reuse ? "pointer V# table with two T#s whose second T#'s words also reach the record pointer's registers" : raw ? "pointer V# table with two T#s read through one V#, the second at a byte offset read from memory" : "pointer V# table with two T#s read through one V#";
-    const std::span<const std::uint32_t> shader = reuse ? std::span<const std::uint32_t>(PointerSharedVsharpReuseCode) : raw ? std::span<const std::uint32_t>(PointerSharedVsharpRawCode) : std::span<const std::uint32_t>(PointerSharedVsharpCode);
+    const std::string name = sampler ? "pointer V# table with a T# and an adjusted S# read through one V#" : reuse ? "pointer V# table with two T#s whose second T#'s words also reach the record pointer's registers" : raw ? "pointer V# table with two T#s read through one V#, the second at a byte offset read from memory" : "pointer V# table with two T#s read through one V#";
+    auto adjusted = std::vector<std::uint32_t>(PointerSharedVsharpCode.begin(), PointerSharedVsharpCode.end());
+    if (sampler) {
+        const auto load = std::find(adjusted.begin(), adjusted.end(), 0xf42c0e1au);
+        const auto sample = std::find(adjusted.begin(), adjusted.end(), 0x010e0b01u);
+        const auto back = std::find(adjusted.begin(), adjusted.end(), 0xbf89ffe4u);
+        Require(load != adjusted.end() && sample != adjusted.end() && back != adjusted.end(), "pointer V# tables: the shader lost its second T#");
+        *load = 0xf4280e1au;
+        sample[-1] = 0xf0800f09u;
+        *sample = 0x01c90b01u;
+        *back -= 5u;
+        adjusted.insert(load + 2, {0x7d8a0080u, 0x873cff6au, 0x000000ffu, 0x8f3c8c3cu, 0x883b3c3bu});
+    }
+    const std::span<const std::uint32_t> shader = sampler ? std::span<const std::uint32_t>(adjusted) : reuse ? std::span<const std::uint32_t>(PointerSharedVsharpReuseCode) : raw ? std::span<const std::uint32_t>(PointerSharedVsharpRawCode) : std::span<const std::uint32_t>(PointerSharedVsharpCode);
     const auto run = [&](std::span<const std::uint32_t> code) {
         const auto table = Buffer(Table.data(), 64u);
         const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
@@ -4362,7 +4417,7 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bo
                 const auto palette = paletteOf[record];
                 const auto x = lane % Width;
                 const auto blue = !reuse ? 0u : Keys[group * 4u + 3u] != 0u ? behind[1u - palette][0] : records[targetOf[record]][4];
-                const std::array<std::uint32_t, 4> expected{std::bit_cast<std::uint32_t>(palette != 0u ? OtherFloatTexels[x] : FloatTexels[x]), std::bit_cast<std::uint32_t>(palette != 0u ? FloatTexels[x] : OtherFloatTexels[x]), blue, 0x3f800000u};
+                const std::array<std::uint32_t, 4> expected{std::bit_cast<std::uint32_t>(palette != 0u ? OtherFloatTexels[x] : FloatTexels[x]), std::bit_cast<std::uint32_t>(sampler ? (palette != 0u ? OtherFloatTexels[Width - 1u] : FloatTexels[x]) : palette != 0u ? FloatTexels[x] : OtherFloatTexels[x]), blue, 0x3f800000u};
                 const auto* actual = outcome.words.data() + (group * Lanes + lane) * 4u;
                 Require(std::equal(expected.begin(), expected.end(), actual), name + ": " + what + ": group " + std::to_string(group) + " lane " + std::to_string(lane) + " is " + Hex(actual[0]) + " " + Hex(actual[1]) + " " + Hex(actual[2]) + " " + Hex(actual[3]) + ", expected " + Hex(expected[0]) + " " + Hex(expected[1]) + " " + Hex(expected[2]) + " 0x3f800000");
             }
@@ -4390,6 +4445,10 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bo
     }
     if (raw) {
         std::puts((name + ": the T# at offset 0 and the T# at the byte offset 0x4c0 read from the keys buffer checked, by the records' values").c_str());
+        return;
+    }
+    if (sampler) {
+        std::puts((name + ": the T# and the S# with its reserved bits adjusted read at their own offsets of one V# loaded through a record pointer checked, by the sampled texels").c_str());
         return;
     }
     std::puts((name + ": both T#s read at their own offsets of one V# loaded through a record pointer checked, by the records' values").c_str());
@@ -6024,6 +6083,10 @@ int main(int argc, char** argv) {
             RunPointerSharedVsharpTests(*device, false);
             return 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-shared-sampler") == 0) {
+            RunPointerSharedVsharpTests(*device, false, false, true);
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-shared-reuse") == 0) {
             RunPointerSharedVsharpTests(*device, true);
             return 0;
@@ -6053,7 +6116,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--mesh-pixel") == 0) {
-            if (!device->Target().mesh.has_value() || device->DeviceName().starts_with("llvmpipe")) {
+            if (!device->Target().mesh.has_value()) {
                 std::puts("mesh image table: skipped, the device has no mesh shader path for these programs");
                 return VulkanTestSkipped;
             }
