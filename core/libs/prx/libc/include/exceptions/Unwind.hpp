@@ -261,6 +261,7 @@ struct Frame {
     std::intptr_t dataAlign {};
     unsigned returnRegister {};
     bool signal {};
+    Byte pointerEncoding {};
 #ifdef __APPLE__
     bool useCompact {};
     std::uint32_t compactEncoding {};
@@ -273,7 +274,7 @@ struct Frame {
 #endif
 };
 
-inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const char*& augmentation, Byte& lsdaEncoding) {
+inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const char*& augmentation, Byte& lsdaEncoding, bool resolveIndirect = true) {
     if (!query.fde) return false;
     p = query.fde;
     if (query.fdeBegin && p < query.fdeBegin) return false;
@@ -353,7 +354,7 @@ inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const
             case 'P': {
                 Byte encoding {};
                 if (!TryRead(c, end, encoding)) return false;
-                if (!TryEncoded(c, end, encoding, frame.personality, query.data, 0, query.text)) return false;
+                if (!TryEncoded(c, end, encoding, frame.personality, query.data, 0, query.text, resolveIndirect)) return false;
                 break;
             }
             case 'S': frame.signal = true; break;
@@ -363,7 +364,8 @@ inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const
         c = end;
     } else if (augmentation < augmentationEnd) return false;
     frame.cieBegin = c;
-    if (!TryEncoded(p, frame.end, pointerEncoding, frame.start, query.data, 0, query.text)) return false;
+    frame.pointerEncoding = pointerEncoding;
+    if (!TryEncoded(p, frame.end, pointerEncoding, frame.start, query.data, 0, query.text, resolveIndirect)) return false;
     if (!TryEncoded(p, frame.end, pointerEncoding & 15, frame.length)) return false;
     return true;
 }
@@ -469,7 +471,13 @@ inline bool Instructions(const Byte* p, const Byte* end, const Frame& frame, Wor
             break;
         }
         case 10: if (depth == 16) return false; saved[depth++] = state; break;
-        case 11: if (!depth) return false; state = saved[--depth]; break;
+        case 11: {
+            if (!depth) return false;
+            const auto argumentsSize = state.argumentsSize;
+            state = saved[--depth];
+            state.argumentsSize = argumentsSize;
+            break;
+        }
         case 12: case 18: {
             Word reg {};
             if (!TryUleb(p, end, reg)) return false;
@@ -540,9 +548,11 @@ void* HostUnwinder(void* returnAddress, const char* name, void* own);
 
 extern "C" {
     _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
+    _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_no_patch(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
     _Unwind_Reason_Code APS5_VABI __gcc_personality_v0_nid_postfix(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
     _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception*);
     [[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception*);
+    [[noreturn]] void APS5_VABI _Unwind_Resume_nid_no_patch(_Unwind_Exception*);
     _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception*);
     void APS5_VABI _Unwind_DeleteException_nid_postfix(_Unwind_Exception*);
 }

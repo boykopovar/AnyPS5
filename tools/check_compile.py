@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache
 from pathlib import Path, PureWindowsPath
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import base_ref
@@ -18,8 +19,10 @@ CPP =(".cpp", ".cc", ".cxx", ".c")
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
 DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
         "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
-        "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
+        "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj",
+        "-fstack-usage", "-fcallgraph-info")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-aux-info",
+                   "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -234,18 +237,27 @@ def index(build, root):
     return commands
 
 
+class ChangedFiles(NamedTuple):
+    paths: list[Path]
+    deleted_sources: set[str]
+
+
 def changed(root, base, suffixes=CPP):
     fork = capture(["git", "-C", str(root), "merge-base", base, "HEAD"])
     if fork.returncode != 0:
         raise ValueError(f"git merge-base {base}: {fork.stderr.strip()}")
-    result = capture(["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", "-z", fork.stdout.strip()])
+    result = capture(["git", "-C", str(root), "diff", "--name-status", "--no-renames", "--diff-filter=ADM",
+                      "-z", fork.stdout.strip()])
     if result.returncode != 0:
         raise ValueError(f"git diff {base}: {result.stderr.strip()}")
     untracked = capture(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
     if untracked.returncode != 0:
         raise ValueError(f"git ls-files: {untracked.stderr.strip()}")
-    names = dict.fromkeys(result.stdout.split("\0") + untracked.stdout.split("\0"))
-    return [name for name in names if name.endswith(suffixes)]
+    fields = iter(result.stdout.split("\0"))
+    changes = {name: status for status, name in zip(fields, fields) if name.endswith(suffixes)}
+    changes.update((name, "A") for name in untracked.stdout.split("\0") if name.endswith(suffixes))
+    deleted = {name for name, status in changes.items() if status == "D" and name.endswith(CPP)}
+    return ChangedFiles([root / name for name in changes if name not in deleted], deleted)
 
 
 def command_arguments(command):
@@ -544,7 +556,8 @@ def syntax_arguments(arguments, directory, source):
             raise ValueError(f"missing operand for {argument}")
         if not positional and (argument in (*DROP, *PREPROCESSING)
                                or is_joined_output_option(argument, clang=clang)
-                               or argument.startswith(("--output=", "-MT", "-MF", "-MQ", "-MJ"))):
+                               or argument.startswith(("--output=", "-aux-info=", "-fcallgraph-info=",
+                                                       "-MT", "-MF", "-MQ", "-MJ"))):
             index += 1
             continue
         if not positional and argument in ("-fdiagnostics-format=json-file", "-fdiagnostics-format=sarif-file"):
@@ -591,7 +604,7 @@ def check_source(task):
         return 0, 0, f"{name}: no compile command in {build}\n"
     failed = False
     diagnostics = []
-    for entry in configurations:
+    for ordinal, entry in enumerate(configurations, 1):
         command = (syntax_arguments(entry["arguments"], Path(entry["directory"]), source)
                    if "arguments" in entry else syntax_only(entry, source))
         result = subprocess.run(command, cwd=entry["directory"],
@@ -600,7 +613,11 @@ def check_source(task):
             continue
         failed = True
         output = (result.stdout or "") + (result.stderr or "")
-        diagnostics.append(output if output.endswith("\n") else output + "\n")
+        object_output = compilation_output(entry)
+        configuration = f"configuration {ordinal} (output {object_output})" if object_output else f"configuration {ordinal}"
+        diagnostics.append(f"{name}: {configuration} failed with exit code {result.returncode}\n")
+        if output:
+            diagnostics.append(output if output.endswith("\n") else output + "\n")
     return 1, int(failed), "".join(diagnostics)
 
 
@@ -720,6 +737,10 @@ def header_configurations(build, commands, headers):
 
 def compile_tasks(root, build, files, headers=False):
     commands = index(build, root)
+    if isinstance(files, ChangedFiles):
+        for name in files.deleted_sources:
+            commands.pop(name, None)
+        files = files.paths
     tasks = []
     requested_headers = []
     direct = set()
@@ -727,6 +748,8 @@ def compile_tasks(root, build, files, headers=False):
         source, name = resolve_source(file, root)
         if headers and file.suffix in HEADERS:
             requested_headers.append(source)
+            continue
+        if name in direct:
             continue
         direct.add(name)
         tasks.append((source, name, build, commands.get(name)))
@@ -778,8 +801,8 @@ def main(argv=None):
         else:
             base = base_ref.resolve(root, args.base)
             suffixes = CPP + HEADERS if args.headers else CPP
-            files = [root / path for path in changed(root, base, suffixes)]
-            if not files:
+            files = changed(root, base, suffixes)
+            if not files.paths:
                 print(json.dumps({"translation_units": []}) if args.dry_run else f"no changed translation unit against {base}")
                 return 0
         if args.dry_run:

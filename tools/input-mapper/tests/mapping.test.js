@@ -195,6 +195,15 @@ test('controller-only files keep guide, paddles, touchpad and shared destination
     assert.equal(serialize(imported.entries, imported.settings, imported.controllerRemaps), source);
 });
 
+test('touchpad halves are destinations for controller buttons and triggers only', () => {
+    const parsed = parseIni('SDLButton:back = touchleft\nSDLAxis:P2:righttrigger = TOUCHRIGHT\n');
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:back = TouchLeft\nSDLAxis:P2:righttrigger = TouchRight\n');
+    const invalid = parseIni('SDLAxis:leftx = TouchLeft\nScreenshot = PAD:TouchRight\nToggleActions = TouchLeft\n');
+    assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
+});
+
 test('unknown, malformed and duplicate controller remaps report their line', () => {
     const source = 'SDLButton:a = Cross\nSDLButton:A = Circle\nSDLButton:leftx = Cross\nSDLButton:b = Cross+Circle\nSDLButton:x = ToggleFullscreen\nSDLButton:y =\nSDLButton: = None\n';
     const imported = parseIni(source);
@@ -210,6 +219,49 @@ test('unknown, malformed and duplicate controller remaps report their line', () 
     assert.throws(() => serialize([], [], [{button: 'leftx', destination: 'Cross'}]), /Unknown SDL controller button/);
     assert.throws(() => serialize([], [], [{button: 'a', destination: 'Cross+Circle'}]), /expected a PlayStation button or None/);
     assert.throws(() => serialize([], [], [{button: 'a', destination: 'Cross'}, {button: 'A', destination: 'None'}]), /set more than once/);
+});
+
+test('controller axis remaps survive editing and exporting an imported INI', () => {
+    const source = 'sdlaxis: LEFTX = rightstickx\nSDLAxis:righty = -RIGHTSTICKY\nSDLAxis:rightx = none\nSDLAxis:lefttrigger = r2\nSDLAxis:righttrigger = Cross\nSDLButton:a = Circle\n';
+    const imported = parseIni(source);
+    assert.deepEqual(imported.errors, []);
+    assert.deepEqual(imported.axisRemaps, [
+        {axis: 'leftx', destination: 'RightStickX'}, {axis: 'righty', destination: '-RightStickY'}, {axis: 'rightx', destination: 'None'},
+        {axis: 'lefttrigger', destination: 'R2'}, {axis: 'righttrigger', destination: 'Cross'}
+    ]);
+    const exported = serialize([], [], imported.controllerRemaps, imported.axisRemaps);
+    assert.equal(exported, 'SDLButton:a = Circle\nSDLAxis:leftx = RightStickX\nSDLAxis:righty = -RightStickY\nSDLAxis:rightx = None\nSDLAxis:lefttrigger = R2\nSDLAxis:righttrigger = Cross\n');
+    assert.deepEqual(parseIni(exported).axisRemaps, imported.axisRemaps);
+});
+
+test('slot remaps are canonicalized and duplicates are rejected within a scope', () => {
+    const source = 'SDLButton:a = Cross\nSDLButton:p1: A = Circle\nSDLAxis:p2:righty = -RightStickY\nSDLAxis:P4:righty = None\n';
+    const parsed = parseIni(source);
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:a = Cross\nSDLButton:P1:a = Circle\nSDLAxis:P2:righty = -RightStickY\nSDLAxis:P4:righty = None\n');
+    const invalid = parseIni(source + 'SDLAxis:P2:RIGHTY = None\nSDLButton:P5:a = Cross\n');
+    assert.deepEqual(invalid.errors, [
+        {line: 5, message: 'SDLAxis:P2:righty is set more than once.'},
+        {line: 6, message: 'Controller slot must be P1, P2, P3 or P4.'}
+    ]);
+});
+
+test('unknown, malformed and duplicate controller axis remaps report their line', () => {
+    const source = 'SDLAxis:leftx = LeftStickX\nSDLAxis:LeftX = None\nSDLAxis:a = LeftStickX\nSDLAxis:-lefty = LeftStickY\nSDLAxis:lefty = Cross\nSDLAxis:rightx = --RightStickX\nSDLAxis:lefttrigger = LeftStickX\nSDLAxis:righttrigger = -R2\n';
+    const imported = parseIni(source);
+    assert.deepEqual(imported.errors, [
+        {line: 2, message: 'SDLAxis:leftx is set more than once.'},
+        {line: 3, message: "Unknown SDL controller axis 'a'."},
+        {line: 4, message: "Unknown SDL controller axis '-lefty'."},
+        {line: 5, message: 'SDLAxis:lefty: expected a stick axis or None.'},
+        {line: 6, message: 'SDLAxis:rightx: expected a stick axis or None.'},
+        {line: 7, message: 'SDLAxis:lefttrigger: expected a PlayStation button or None.'},
+        {line: 8, message: 'SDLAxis:righttrigger: expected a PlayStation button or None.'}
+    ]);
+    assert.deepEqual(imported.axisRemaps, [{axis: 'leftx', destination: 'LeftStickX'}]);
+    assert.throws(() => serialize([], [], [], [{axis: 'a', destination: 'Cross'}]), /Unknown SDL controller axis/);
+    assert.throws(() => serialize([], [], [], 'leftx'), /must be a list/);
 });
 
 test('binding errors name the action without the spaces around it', () => {
@@ -272,7 +324,7 @@ test('out-of-range and malformed setting values report their line', () => {
 test('setting values that underflow to zero are refused like the native parser', () => {
     for (const value of ['1e-400', '-1e-400', '0.5E-400', '.1e-999', '10e-401']) {
         const message = 'MouseSmoothingMs must be a number from 0 to 500.';
-        assert.deepEqual(parseIni(`MouseSmoothingMs = ${value}`), {entries: [], settings: [], controllerRemaps: [], errors: [{line: 1, message}], warnings: []}, value);
+        assert.deepEqual(parseIni(`MouseSmoothingMs = ${value}`), {entries: [], settings: [], controllerRemaps: [], axisRemaps: [], errors: [{line: 1, message}], warnings: []}, value);
         assert.deepEqual(validateSettings([{name: 'MouseSmoothingMs', value}]), {errors: [{index: 0, message}], settings: []}, value);
         assert.throws(() => serialize([], [{name: 'MouseSmoothingMs', value}]), {message}, value);
     }
@@ -598,4 +650,22 @@ test('PAD chords with the same buttons are one binding, as the native parser com
     assert.equal(result.warnings.length, 1);
     assert.match(validate([binding('Screenshot', 'PAD', 'L1+R1'), binding('VolumeUp', 'PAD', 'R1+L1')]).warnings[0].message,
         /^PAD:L1\+R1 controls Screenshot and VolumeUp\.$/u);
+});
+
+test('a larger PAD chord warns about actions on contained chords in either binding order', () => {
+    const {entries} = parseIni('Screenshot = PAD:R1+L1+l1\nToggleMute = PAD:L1\n');
+    for (const order of [entries, entries.toReversed()]) {
+        assert.deepEqual(validate(order).warnings, [{message: 'PAD:L1+R1 controls Screenshot and ToggleMute.'}]);
+        assert.equal(serialize(order), 'Screenshot = PAD:L1+R1\nToggleMute = PAD:L1\n');
+    }
+});
+
+test('shared PAD chords list each action once across exact and shorter alternatives', () => {
+    const {entries} = parseIni('Screenshot = PAD:L1+R1+TouchPad\nVolumeUp = PAD:TouchPad+R1+L1\nToggleMute = PAD:L1+TouchPad\nToggleMute = PAD:R1\n');
+    assert.deepEqual(validate(entries).warnings, [{message: 'PAD:L1+R1+TouchPad controls Screenshot and VolumeUp and ToggleMute.'}]);
+});
+
+test('PAD alternatives for one action and partially overlapping chords are not conflicts', () => {
+    const {entries} = parseIni('Screenshot = PAD:L1+R1\nScreenshot = PAD:L1\nToggleMute = PAD:R1+Options\n');
+    assert.deepEqual(validate(entries).warnings, []);
 });

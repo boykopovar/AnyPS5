@@ -78,6 +78,37 @@ Spill SpillWrittenInBranch(bool storedBeforeBranch, bool prefixBeforeRead = fals
     return spill;
 }
 
+Spill SpillBehindSelects(std::size_t selects, bool throughPhi) {
+    Spill spill;
+    auto& b = spill.b;
+    IrBlock& entry = *b.block;
+    auto& initial = b.unknown();
+    spill.stored = &b.unknown();
+    auto* slot = &b.emit(IrOpcode::WriteLane, IrType::U32, {spill.stored, &b.constant(5u), &initial});
+    auto& selected = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)});
+    IrBlock* written = nullptr;
+    IrValue* spilled = slot;
+    if (throughPhi) {
+        written = &b.newBlock();
+        entry.AddBranch(written);
+        b.block = written;
+    }
+    for (std::size_t index = 0; index < selects; ++index) slot = &b.emit(IrOpcode::SelectU32, IrType::U32, {&selected, &b.unknown(), slot});
+    if (throughPhi) {
+        IrBlock& merge = b.newBlock();
+        entry.AddBranch(&merge);
+        written->AddBranch(&merge);
+        b.block = &merge;
+        auto& merged = b.emit(IrOpcode::Phi, IrType::U32, {});
+        merged.AddPhiOperand(&entry, spilled);
+        merged.AddPhiOperand(written, slot);
+        slot = &merged;
+    }
+    spill.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {slot, &b.constant(5u)});
+    b.keep(*spill.read);
+    return spill;
+}
+
 bool expect(const char* name, bool condition) {
     if (!condition) std::fprintf(stderr, "%s\n", name);
     return condition;
@@ -92,6 +123,58 @@ bool run(const char* name, const std::function<bool()>& test) {
     }
 }
 
+
+struct LoopSpill {
+    Builder b;
+    IrBlock* entry = nullptr;
+    IrBlock* loop = nullptr;
+    IrBlock* then = nullptr;
+    IrBlock* merge = nullptr;
+    IrValue* stored = nullptr;
+    IrValue* read = nullptr;
+};
+
+LoopSpill SpillWrittenInSomeIterations(bool maskedWrite, bool loadedFromUserData = false) {
+    LoopSpill spill;
+    auto& b = spill.b;
+    spill.entry = b.block;
+    spill.loop = &b.newBlock();
+    spill.then = &b.newBlock();
+    spill.merge = &b.newBlock();
+    IrBlock& exit = b.newBlock();
+    spill.entry->AddBranch(spill.loop);
+    spill.loop->AddBranch(spill.then);
+    spill.loop->AddBranch(spill.merge);
+    spill.then->AddBranch(spill.merge);
+    spill.merge->AddBranch(spill.loop);
+    spill.merge->AddBranch(&exit);
+    b.block = spill.loop;
+    auto& carried = b.emit(IrOpcode::Phi, IrType::U32, {});
+    if (loadedFromUserData) spill.stored = &b.emit(IrOpcode::LoadAddressU32, IrType::U32, {&b.emit(IrOpcode::GetUserData, IrType::U32, {&b.constant(0u)}), &b.constant(0u), &b.constant(0u)});
+    else spill.stored = &b.unknown();
+    b.block = spill.then;
+    IrValue* written = &b.emit(IrOpcode::WriteLane, IrType::U32, {spill.stored, &b.constant(5u), &carried});
+    if (maskedWrite) {
+        auto& active = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)});
+        written = &b.emit(IrOpcode::SelectU32, IrType::U32, {&active, written, &carried});
+    }
+    b.block = spill.merge;
+    auto& slot = b.emit(IrOpcode::Phi, IrType::U32, {});
+    slot.AddPhiOperand(spill.loop, &carried);
+    slot.AddPhiOperand(spill.then, written);
+    spill.read = &b.emit(IrOpcode::ReadLane, IrType::U32, {&slot, &b.constant(5u)});
+    b.keep(*spill.read);
+    carried.AddPhiOperand(spill.entry, &b.constant(0u));
+    carried.AddPhiOperand(spill.merge, &slot);
+    return spill;
+}
+
+IrValue* incoming(const IrValue& phi, const IrBlock* predecessor) {
+    for (std::size_t index = 0; index < phi.ArgumentCount(); index++) {
+        if (phi.PhiBlock(index) == predecessor) return phi.Argument(index)->Resolve();
+    }
+    return nullptr;
+}
 
 struct Election {
     Builder b;
@@ -246,6 +329,12 @@ int main() {
         return stats.rewrittenReads == 1u && spill.read->Opcode() == IrOpcode::Identity && spill.read->Argument(0) == spill.stored;
     });
 
+    passed &= run("a value loaded from user data in every loop iteration replaces the read of its lane", [] {
+        auto spill = SpillWrittenInSomeIterations(false, true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        return stats.rewrittenReads == 1u && spill.read->Opcode() == IrOpcode::Identity && spill.read->Argument(0) == spill.stored;
+    });
+
     passed &= run("a loop read before its same-block store uses the preceding iteration value", [] {
         Builder b;
         IrBlock& entry = *b.block;
@@ -276,6 +365,43 @@ int main() {
             backedgeStore = backedgeStore || (reaching->PhiBlock(index) == &loop && operand == &stored);
         }
         return entryUndefined && backedgeStore;
+    });
+
+    passed &= run("a lane written in some loop iterations keeps the value of the last write", [] {
+        auto spill = SpillWrittenInSomeIterations(false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        if (stats.rewrittenReads != 1u || spill.read->Opcode() != IrOpcode::Identity) return false;
+        const IrValue* merged = spill.read->Resolve();
+        if (!merged->IsPhi() || merged->Parent() != spill.merge || incoming(*merged, spill.then) != spill.stored) return false;
+        const IrValue* carried = incoming(*merged, spill.loop);
+        return carried != nullptr && carried->IsPhi() && carried->Parent() == spill.loop && incoming(*carried, spill.merge) == merged;
+    });
+
+    passed &= run("a lane written under a select in some loop iterations is read from the register", [] {
+        auto spill = SpillWrittenInSomeIterations(true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 64u, 64u);
+        return stats.rewrittenReads == 0u && spill.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("a lane whose register passes thousands of selects keeps its only scalar", [] {
+        for (const std::size_t selects : {8u, 3000u, 30000u}) {
+            auto spill = SpillBehindSelects(selects, true);
+            const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 32u, 32u);
+            if (stats.rewrittenReads != 1u || spill.read->Opcode() != IrOpcode::Identity || spill.read->Argument(0) != spill.stored) return false;
+        }
+        return true;
+    });
+
+    passed &= run("a lane behind more selects than the search visits is read from the register", [] {
+        auto spill = SpillBehindSelects(40000u, true);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 32u, 32u);
+        return stats.rewrittenReads == 0u && spill.read->Opcode() == IrOpcode::ReadLane;
+    });
+
+    passed &= run("a lane whose register is selected from an unspilled value is read from the register", [] {
+        auto spill = SpillBehindSelects(1u, false);
+        const auto stats = ReadLaneEliminator{}.Eliminate(spill.b.program, 32u, 32u);
+        return stats.rewrittenReads == 0u && spill.read->Opcode() == IrOpcode::ReadLane;
     });
 
     passed &= run("an election readlane whose ballot is in a different block than the read is not rewritten", [] {

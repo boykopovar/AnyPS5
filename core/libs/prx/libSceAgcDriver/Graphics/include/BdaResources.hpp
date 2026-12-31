@@ -32,7 +32,6 @@ public:
     VkDescriptorBufferInfo Fault() const;
     void CheckFault(const GuestBufferMemory* memory = nullptr) const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeCoarseWrittenPages() const;
     std::uint64_t TakeWrittenPagesGeneration() const { return std::exchange(writtenPagesGeneration, 0); }
     bool TakeWrittenPagesComplete() const { return std::exchange(writtenPagesComplete, true); }
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
@@ -43,6 +42,7 @@ public:
     void NoteUse(std::uint64_t serial);
     bool TakeFaultSlot(const Context& context);
     bool HoldsFaultSlot() const { return faultChunk != nullptr; }
+    void KeepBytes(Recorder& recorder) const;
     static void NoteFinished(VkDevice device, std::uint64_t serial);
     struct FaultSlotCounts {
         std::uint64_t chunks = 0;
@@ -113,12 +113,12 @@ private:
     mutable bool pagesOverflowed = false;
     mutable std::vector<GuestBufferMemory::StorePage> storePages;
     std::size_t tableBytes = 0;
+    std::uint32_t writtenWords = 0;
     std::uint64_t tableGuardSerial = 0;
     std::vector<ImageTableFaults> imageTables;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
-    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseWrittenPages;
     mutable std::uint64_t writtenPagesGeneration = 0;
     mutable bool writtenPagesComplete = true;
 };

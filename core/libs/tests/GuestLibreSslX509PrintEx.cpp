@@ -65,28 +65,6 @@ constexpr std::uint64_t XnFlagRfc2253 = XnFlagRfc2253Strings | XnFlagSepCommaPlu
 constexpr std::uint64_t XnFlagOneline = XnFlagRfc2253Strings | XnFlagEscQuote | XnFlagSepCplusSpc | XnFlagSpcEq;
 constexpr std::uint64_t XnFlagMultiline = XnFlagEscCtrl | XnFlagEscMsb | XnFlagSepMultiline | XnFlagSpcEq | XnFlagFnLn | XnFlagFnAlign;
 
-struct TestAsn1Type {
-    std::int32_t type;
-    std::int32_t padding;
-    const void* value;
-};
-
-struct TestX509Algor {
-    const LibreSslAsn1Object* algorithm;
-    const TestAsn1Type* parameter;
-};
-
-struct TestX509Validity {
-    const Asn1String* notBefore;
-    const Asn1String* notAfter;
-};
-
-struct TestX509Pubkey {
-    const TestX509Algor* algor;
-    const Asn1String* publicKey;
-    const void* pkey;
-};
-
 struct TestEvpPkey {
     std::int32_t type;
     std::int32_t saveType;
@@ -284,11 +262,11 @@ struct CertificateFixture {
     LibreSslAsn1Object commonNameObj{nullptr, nullptr, 13, sizeof(OidCommonName), OidCommonName, 0};
     LibreSslAsn1Object countryObj{nullptr, nullptr, 14, sizeof(OidCountry), OidCountry, 0};
 
-    TestAsn1Type pubParam{6, 0, &curveObj};
-    TestX509Algor sigAlg{&sigAlgObj, nullptr};
-    TestX509Algor pubAlg{&pubAlgObj, nullptr};
-    TestX509Pubkey pubkey{&pubAlg, &pubKeyBits, nullptr};
-    TestX509Validity validity{&notBefore, &notAfter};
+    LibreSslAsn1Type pubParam{6, &curveObj};
+    LibreSslX509Algorithm sigAlg{&sigAlgObj, nullptr};
+    LibreSslX509Algorithm pubAlg{&pubAlgObj, nullptr};
+    LibreSslX509PublicKey pubkey{&pubAlg, &pubKeyBits, nullptr};
+    LibreSslX509Validity validity{&notBefore, &notAfter};
 
     Asn1String issuerCn{9, 12, const_cast<unsigned char*>(IssuerCommonNameBytes), 0};
     Asn1String subjectCn{13, 12, const_cast<unsigned char*>(CommonNameBytes), 0};
@@ -356,11 +334,11 @@ struct CertificateFixture {
         extPtrs[1] = &extList[1];
         extStack = LibreSslStack{2, reinterpret_cast<char**>(extPtrs), 0, 2, nullptr};
 
-        sigAlg = TestX509Algor{&sigAlgObj, nullptr};
+        sigAlg = LibreSslX509Algorithm{&sigAlgObj, nullptr};
         pubAlg.algorithm = &pubAlgObj;
-        pubkey.algor = &pubAlg;
+        pubkey.algorithm = &pubAlg;
         pubkey.publicKey = &pubKeyBits;
-        validity = TestX509Validity{&notBefore, &notAfter};
+        validity = LibreSslX509Validity{&notBefore, &notAfter};
 
         info = LibreSslX509CertInfo{
             &version, &serial, &sigAlg, &issuer, &validity, &subject, &pubkey,
@@ -416,7 +394,7 @@ void CheckFullRsaAndAttachedPkey() {
     rsa.e = &eBn;
     TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
     fixture.pubkey.publicKey = nullptr;
-    fixture.pubkey.pkey = &pkey;
+    fixture.pubkey.key = &pkey;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
     Require(printed == ExpectedRsaFull(), "attached EVP_PKEY RSA certificate literal mismatch");
@@ -509,6 +487,26 @@ void CheckEcCertificate() {
     Require(printed.find("ASN1 OID: secp224k1\n") != std::string::npos);
 }
 
+void CheckUnsignedRsaPublicKey() {
+    CertificateFixture fixture;
+    const unsigned char rsaDer[] = {0x30, 0x09, 0x02, 0x02, 0x80, 0x01, 0x02, 0x03, 0xff, 0x00, 0x01};
+    std::memcpy(fixture.pubKeyData, rsaDer, sizeof(rsaDer));
+    fixture.pubKeyBits.length = sizeof(rsaDer);
+    CaptureBio bio;
+    printed.clear();
+    const std::uint64_t pubOnly = X509FlagNoHeader | X509FlagNoVersion | X509FlagNoSerial |
+        X509FlagNoSigName | X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject |
+        X509FlagNoExtensions | X509FlagNoSigDump | X509FlagNoAux;
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(printed ==
+        "        Subject Public Key Info:\n"
+        "            Public Key Algorithm: rsaEncryption\n"
+        "                Public-Key: (16 bit)\n"
+        "                Modulus: 32769 (0x8001)\n"
+        "                Exponent: 16711681 (0xff0001)\n",
+        "RSA public key integers are read unsigned");
+}
+
 void CheckDsaSignature() {
     CertificateFixture fixture;
     std::memcpy(fixture.sigAlgOid, OidDsaWithSha1, sizeof(OidDsaWithSha1));
@@ -530,9 +528,18 @@ void CheckDsaSignature() {
     const std::string expectedDsa =
         "    Signature Algorithm: dsaWithSHA1\n"
         "         r:    4660 (0x1234)\n"
-        "         s:    (Negative)\n"
-        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n";
+        "         s:   \n"
+        "             00:80:01:02:03:04:05:06:07:08:09:0a:0b\n";
     Require(printed == expectedDsa, "DSA DER signature r/s literal mismatch");
+
+    printed.clear();
+    Require(LibreSslX509PrintEx_nid_no_patch(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly, nullptr, true) == 1);
+    Require(printed ==
+        "    Signature Algorithm: dsaWithSHA1\n"
+        "         r:    4660 (0x1234)\n"
+        "         s:    (Negative)\n"
+        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n",
+        "4.0.0 reads DSA signature integers signed");
 
     const unsigned char badDsaSig[] = {0x01, 0x02, 0x03};
     std::memcpy(fixture.signatureBytes, badDsaSig, sizeof(badDsaSig));
@@ -553,8 +560,8 @@ void CheckDsaSignature() {
     const std::string expectedDsa256 =
         "    Signature Algorithm: dsa_with_SHA256\n"
         "         r:    4660 (0x1234)\n"
-        "         s:    (Negative)\n"
-        "             7f:fe:fd:fc:fb:fa:f9:f8:f7:f6:f5:f5\n";
+        "         s:   \n"
+        "             00:80:01:02:03:04:05:06:07:08:09:0a:0b\n";
     Require(printed == expectedDsa256, "DSA-SHA256 DER signature r/s literal mismatch");
 }
 
@@ -581,12 +588,12 @@ void CheckRsaPssSignature() {
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
     Require(printed == invalidLine, "RSA-PSS null parameter name mismatch");
 
-    TestAsn1Type nullParam{5, 0, nullptr};
+    LibreSslAsn1Type nullParam{5, nullptr};
     fixture.sigAlg.parameter = &nullParam;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
     Require(printed == invalidLine + dump, "RSA-PSS NULL-type parameter mismatch");
-    TestAsn1Type oidParam{6, 0, &fixture.sigAlgObj};
+    LibreSslAsn1Type oidParam{6, &fixture.sigAlgObj};
     fixture.sigAlg.parameter = &oidParam;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
@@ -612,7 +619,7 @@ void CheckRsaPssSignature() {
     Require(printed == expectedFull, "RSA-PSS full certificate mismatch");
 
     Asn1String sequence{0, 16, nullptr, 0};
-    TestAsn1Type sequenceParam{16, 0, &sequence};
+    LibreSslAsn1Type sequenceParam{16, &sequence};
     fixture.sigAlg.parameter = &sequenceParam;
     RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly); }, "RSA-PSS SEQUENCE parameters");
     Require(liveBlocks == 0);
@@ -790,7 +797,7 @@ void CheckSerialVersionTimeAndUnloadableKey() {
         std::memcpy(nullKey.pubKeyAlgOid, alg.oid, alg.length);
         nullKey.pubAlgObj.length = static_cast<int>(alg.length);
         nullKey.pubkey.publicKey = nullptr;
-        nullKey.pubkey.pkey = nullptr;
+        nullKey.pubkey.key = nullptr;
         printed.clear();
         Require(X509_print_ex_nid_postfix(&bio.bio, &nullKey.cert, X509FlagCompat, pubOnly) == 1);
         Require(printed ==
@@ -935,7 +942,7 @@ void CheckErrorsAndGuardPages() {
     Require(errno == 33, "errno preserved on null BIO with unmapped cert");
     {
         CertificateFixture badSerial;
-        badSerial.info.serialNumber = guardPage;
+        badSerial.info.serialNumber = static_cast<Asn1String*>(guardPage);
         Require(X509_print_ex_nid_postfix(nullptr, &badSerial.cert, X509FlagCompat, X509FlagNoHeader | X509FlagNoVersion) == 0);
     }
 
@@ -947,14 +954,14 @@ void CheckErrorsAndGuardPages() {
 
     {
         CertificateFixture bad;
-        bad.info.issuer = guardPage;
+        bad.info.issuer = static_cast<LibreSslX509Name*>(guardPage);
         errno = 77;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped issuer");
         Require(errno == 77, "errno preserved on guard page issuer");
     }
     {
         CertificateFixture bad;
-        bad.pubkey.publicKey = static_cast<const Asn1String*>(guardPage);
+        bad.pubkey.publicKey = static_cast<Asn1String*>(guardPage);
         errno = 99;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped spk");
         Require(errno == 99, "errno preserved on guard page publicKey");
@@ -988,7 +995,7 @@ void CheckErrorsAndGuardPages() {
         rsa.e = &eBn;
         TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
         bad.pubkey.publicKey = nullptr;
-        bad.pubkey.pkey = &pkey;
+        bad.pubkey.key = &pkey;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "bn top > dmax");
         nBn.top = -1;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative bn top");
@@ -1028,7 +1035,7 @@ void CheckErrorsAndGuardPages() {
         rsa.e = &eBn;
         TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
         bad.pubkey.publicKey = nullptr;
-        bad.pubkey.pkey = &pkey;
+        bad.pubkey.key = &pkey;
         errno = 53;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge bn guard");
         Require(errno == 53, "errno preserved on huge bn guard");
@@ -1042,6 +1049,7 @@ int main() {
     RegisterGuestHeap();
     CheckFullRsaAndAttachedPkey();
     CheckEcCertificate();
+    CheckUnsignedRsaPublicKey();
     CheckDsaSignature();
     CheckRsaPssSignature();
     CheckFlagsAndNameFormats();

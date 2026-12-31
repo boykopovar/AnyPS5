@@ -14,6 +14,18 @@
 #include <string>
 #include <vector>
 #include "prx/libc/include/PageZeroAlias.hpp"
+#ifdef _WIN32
+#include <atomic>
+#include <chrono>
+#include <thread>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
@@ -53,7 +65,46 @@ static ModuleInfoEx Query(const void* address, int expected) {
     Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(address), 1, &info) == expected);
     return info;
 }
+#ifdef _WIN32
+static int QueryWhileHostModulesUnload() {
+    constexpr const wchar_t* HostModules[] = {L"mscms.dll", L"msimg32.dll", L"avrt.dll", L"cabinet.dll"};
+    std::atomic<bool> stop = false;
+    std::atomic<unsigned> unloads = 0;
+    std::thread loader([&] {
+        while (!stop) {
+            for (const auto* name : HostModules) {
+                const auto module = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (module == nullptr) continue;
+                FreeLibrary(module);
+                if (GetModuleHandleW(name) == nullptr) ++unloads;
+            }
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    unsigned queries = 0;
+    const unsigned unloadsBefore = unloads;
+    std::string failure;
+    try {
+        for (; std::chrono::steady_clock::now() < deadline || unloads < unloadsBefore + 100 || queries < 100; ++queries) {
+            std::size_t available = 0, count = 0;
+            Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
+            std::vector<KernelModule> handles(256);
+            Require(sceKernelGetModuleList(handles.data(), handles.size(), &count) == 0 && count != 0);
+        }
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    stop = true;
+    loader.join();
+    std::printf("%u queries during %u unloads: %s\n", queries, unloads.load(), failure.empty() ? "passed" : failure.c_str());
+    return failure.empty() ? 0 : 1;
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "--host-unloads") == 0) return QueryWhileHostModulesUnload();
+#endif
     Require(argc == 2);
     void* module = dlopen_nid_postfix(argv[1], 2);
     Require(module != nullptr);
@@ -156,7 +207,7 @@ int main(int argc, char** argv) {
     InternalSegmentInfo segment{};
     Require(sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(&segment) == 0);
     Require(segment.address == program.segments[0].address && segment.size == program.segments[0].size);
-    Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
+    Require(Faults("sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix", [] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
     errno = 71;
     Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(reinterpret_cast<InternalSegmentInfo*>(0x10)); }));
     Require(errno == 71);
@@ -215,7 +266,8 @@ int main(int argc, char** argv) {
         Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, &invalid) == SCE_KERNEL_ERROR_EINVAL);
         Require(std::all_of(reinterpret_cast<const unsigned char*>(&invalid), reinterpret_cast<const unsigned char*>(&invalid + 1), [](unsigned char value) { return value == 0; }));
     }
-    Require(ThrowsInvalidArgument([&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), 0, nullptr); }));
+    for (const int flags : {-1, 0, 3, 4, 8})
+        Require(Faults("sceKernelGetModuleInfoFromAddr", [&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, nullptr); }));
     std::vector<KernelModule> everyModule(64);
     std::vector<KernelModule> titleOnlyModules(64);
     std::size_t everyCount = 0;

@@ -7,9 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
-#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -553,10 +553,10 @@ void unwindRangeInsideInstruction() {
     rejects([&] { converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1205)), options); }, "Instruction truncated after prefixes");
     converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1200)), options);
     const auto bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x120f}, {0x1209, 0x120f}});
-    std::set<Domain::VirtualAddress> roots;
+    std::vector<Domain::VirtualAddress> roots;
     CodeInstructionCollector().Collect(bytes, ElfReader(bytes).ReadProgramHeaders(), {}, &roots);
-    require(!roots.contains(0x1205), "an unwind entry inside an instruction was kept");
-    require(roots.contains(0x1209), "a valid unwind entry was lost to a dropped enclosing range");
+    require(!std::binary_search(roots.begin(), roots.end(), 0x1205), "an unwind entry inside an instruction was kept");
+    require(std::binary_search(roots.begin(), roots.end(), 0x1209), "a valid unwind entry was lost to a dropped enclosing range");
 }
 
 void framedLeafPatches() {
@@ -773,6 +773,25 @@ void manifest() {
     rejectsText(entryWith("description", "12"), 3, "description must be a string: `12`");
 }
 
+void rejectedValues() {
+    rejectsText("format = 2\n", 1, "unsupported format: `2`");
+    rejectsText("format = \"1\"\n", 1, "format must be an integer: `1`");
+    rejectsText(header("main_target = 5\n"), 2, "main_target must be a nonempty string: `5`");
+    rejectsText(header("linux_base = -1\n"), 2, "linux_base must be a non-negative integer: `-1`");
+    const auto untyped = [](const std::string& expected, const std::string& value) {
+        return header("[[patch]]\ntarget = \"a\"\nva = 1\nexpected = " + expected + "\nvalue = " + value + "\n");
+    };
+    rejectsText(untyped("0x10", "\"01\""), 5, "expected must be a hex byte string without a type: `0x10`");
+    rejectsText(untyped("\"00\"", "17"), 6, "value must be a hex byte string without a type: `17`");
+    rejectsText(untyped("\"00\"", "\"0102\""), 6, "expected and value must have the same width: `0102`");
+    rejects([] { ParsePatchFile(typedEntry("u8", "256", "0")); }, "expected does not fit u8: `256`");
+    rejects([] { ParsePatchFile(typedEntry("i8", "0", "-129")); }, "value does not fit i8: `-129`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "7", "min = 8\n")); }, "value is below min: `7`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "0x9", "max = 8\n")); }, "value is above max: `0x9`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "8", "align = -4\n")); }, "align must be positive: `-4`");
+    rejects([] { ParsePatchFile(typedEntry("u32", "0", "12", "align = 8\n")); }, "value is not a multiple of align: `12`");
+}
+
 void reservedNames() {
     for (const char* reserved : {"format", "relinker_version", "relinker_commit", "config", "config_sha256", "main_target", "linux_base", "settings", "settings_sha256"})
         rejects([&] { ParsePatchFile(namedEntry(reserved)); }, "line 3: name is reserved");
@@ -792,6 +811,11 @@ void relocationOverlap() {
     rejects([&] { CheckOverlaps("t", before, {.RelaPltData = table}); }, "RelaPltData");
     CheckOverlaps("t", adjacent, {.RelaData = table, .RelaPltData = table});
     CheckOverlaps("t", {{0x1010, 2, 0x200c}}, {.RelaData = table});
+    for (const auto& [type, extent] : {std::pair<std::uint64_t, std::uint64_t>{2, 4}, {10, 4}, {1, 8}, {8, 8}, {36, 16}}) {
+        Io::WriteU64(table, 8, type);
+        rejects([&] { CheckOverlaps("t", {{0x1010, 1, 0x2010 + extent - 1}}, {.RelaData = table}); }, "relocation target at va=0x2010");
+        CheckOverlaps("t", {{0x1010, 1, 0x2010 + extent}}, {.RelaData = table});
+    }
 }
 
 void manifestConfig() {
@@ -873,6 +897,7 @@ int main() {
         rangeFailureInVerify();
         verifyWindowsOutput();
         manifest();
+        rejectedValues();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 silent waveform blocks]
+
+- [NGS2 silent waveform blocks](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) (libSceNgs2.native): PPSA04867 submits a block with flags `0x11`, `data_size` 0 and `num_samples` 16385, then a 0x800-byte, 1024-sample mono block with the same flags. On PS5 F32L voices a dataless block with flags 0 or `0x10`, no skips and no repeats ends on the first render with no frames. Dataless F32L blocks declaring samples with `0x11`, skips or repeats still throw here. I16L with bit `0x10` set outputs `num_samples` silent frames counted in `decoded_data_size`. A plain dataless I16L block without that bit and dataless PCM with flag `0x10` in other formats throw. The name `SILENCE` for bit `0x10` is local. Its interaction with ATRAC9 and repeats and the value of `waveform_data` for silent blocks remain unmeasured. The F32L result comes from the PS5 firmware 3.20 and 4.03 modules run on a PC, not a console. No firmware is in the repository

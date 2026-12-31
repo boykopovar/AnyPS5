@@ -1,9 +1,12 @@
 """Inspect local AnyPS5 reports and optional native recipe/pad pairs without launching a title."""
 
 import argparse
+import errno
 import gzip
 import hashlib
+import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -58,16 +61,21 @@ def investigation_recipe(recipe, run, commit):
 def observation(paths):
     raw = read_capture(paths[0])
     report = document(raw)
-    run, identity, record = triage_record(report)
+    run, identity, record = triage_record(report, validate_red_zone=False)
     title, version, commit, _, modified = identity
-    outcome, coverage, recovered, incomplete, functions = record
+    outcome, coverage, recovered, incomplete, functions, *_ = record
+    exit_kind, stage, stop_kind, stop_reason = outcome
+    exit_code = report["run"].get("exitCode")
+    if exit_code is not None and (type(exit_code) is not int or not -2147483648 <= exit_code <= 4294967295):
+        raise ValueError("invalid report field 'run.exitCode'")
     system = report["system"]
     host = system.get("os")
     if host not in ("linux", "windows", "macos"):
         host = None
     public = dict(report_sha256=hashlib.sha256(raw).hexdigest(), title=title, version=version,
-                  commit=commit, modified=modified, host=host, stage=outcome[1], exit=outcome[0],
-                  stop=outcome[2], coverage=coverage, partial=bool(recovered or incomplete),
+                  commit=commit, modified=modified, host=host, stage=stage, exit=exit_kind,
+                  exit_code=exit_code, stop=stop_kind, stop_reason=stop_reason,
+                  coverage=coverage, partial=bool(recovered or incomplete),
                   recording="no-recipe")
     private = {"system": system}
     if len(paths) > 1:
@@ -122,6 +130,8 @@ def report_matrix(inputs):
         output["changed_fields"] += [k for k in ("title", "version", "host", "recording", "pad_sha256")
                                      if a.get(k) != b.get(k)]
         reasons = list(output["changed_fields"])
+        if (a["stop_reason"] == "quit-requested") != (b["stop_reason"] == "quit-requested"):
+            reasons.append("host requested quit in only one run")
         for row in results:
             if (not all(row[k] for k in ("title", "version", "host", "commit")) or row["modified"] is not False
                     or row["partial"] or row["stage"] == "unknown" or row["coverage"] != "complete"):
@@ -142,7 +152,10 @@ def regression_plan(output):
     if len(output["runs"]) != 2 or output["comparison_limits"]:
         raise ValueError("need two distinct runs without known comparison gaps")
     a, b = output["runs"]
-    if all(a[k] == b[k] for k in ("stage", "exit", "stop")):
+    guest_codes = all(row.get("stop_reason") == "guest-exit" and row.get("exit_code") is not None
+                      for row in (a, b))
+    if (all(a.get(k) == b.get(k) for k in ("stage", "exit", "stop", "stop_reason"))
+            and not (guest_codes and a["exit_code"] != b["exit_code"])):
         raise ValueError("no observed stage, exit or stop change")
     old, new = a["commit"], b["commit"]
     if old == new or any(not re.fullmatch("[0-9a-f]{40}", sha) for sha in (old, new)):
@@ -154,6 +167,32 @@ def regression_plan(output):
     return dict(baseline=old, candidate=new, untested=candidates,
                 action="Confirm endpoints twice in the same scene before testing the midpoint. No cause established." if candidates else
                        "No intermediate commit selected. Verify both endpoints.")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main():
@@ -168,7 +207,7 @@ def main():
         output = report_matrix(args.run)
         if args.plan:
             output["plan"] = regression_plan(output)
-        print(json.dumps(output, indent=2))
+        write_stdout(json.dumps(output, indent=2) + "\n")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
             OverflowError, zlib.error, subprocess.SubprocessError):
         parser.error("invalid, mismatched or unreadable inputs, or no comparable local revision range")

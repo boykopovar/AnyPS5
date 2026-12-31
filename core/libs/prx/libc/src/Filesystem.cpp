@@ -10,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <unistd.h>
@@ -42,12 +43,19 @@ static std::filesystem::path FollowedPath(const std::filesystem::path& path) {
 }
 #endif
 
-extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
+extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     if (mode < 0 || (mode & ~7)) { errno = 22; return -1; }
     if (!path) { errno = 14; return -1; }
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return -1; }
     if (copy.empty()) { errno = 2; return -1; }
+    const bool randomDevice = copy == "/dev/random" || copy == "/dev/urandom";
+    if (randomDevice || copy == "/dev/null") {
+        constexpr int ExecuteAccess = 1;
+        constexpr int WriteAccess = 2;
+        if ((mode & (randomDevice ? ExecuteAccess | WriteAccess : ExecuteAccess)) != 0) { errno = 13; return -1; }
+        return 0;
+    }
     try {
         const auto resolved = ResolveArchivedPath_nid_no_patch(copy.c_str());
         if (AppArchiveOnly_nid_no_patch(resolved)) {
@@ -118,6 +126,10 @@ extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
     }
 }
 
+extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
+    return GuestAccess_nid_no_patch(path, mode);
+}
+
 extern "C" bool ExecutePermission_nid_no_patch(const std::filesystem::path& native) {
 #ifdef _WIN32
     const auto target = FollowedPath(native);
@@ -178,8 +190,10 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
             const DWORD writable = attributes & ~FILE_ATTRIBUTE_READONLY;
             const bool unlocked = writable != attributes &&
                 SetFileAttributesW(targetPath.c_str(), writable ? writable : FILE_ATTRIBUTE_NORMAL);
-            removed = (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
-                RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            removed = File::RetryWhileHeld([&] {
+                return (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
+                    RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            }, [](bool deleted) { return !deleted && GetLastError() == ERROR_SHARING_VIOLATION; });
             if (!removed && unlocked) {
                 const DWORD nativeError = GetLastError();
                 SetFileAttributesW(targetPath.c_str(), attributes);

@@ -118,6 +118,12 @@ void UnregisterBitmap_nid_no_patch(const GuestBitmap* bitmap) {
 
 extern "C" {
 
+bool FreeTypeIsRegisteredBitmap_nid_no_patch(const GuestBitmap* bitmap) {
+    auto& owners = Owners();
+    std::lock_guard lock(owners.mutex);
+    return owners.bitmaps.contains(bitmap);
+}
+
 bool FreeTypeSyncBitmap_nid_no_patch(GuestBitmap* guest, const FT_Bitmap& bitmap) {
     const GuestBitmap record = GuestRecord(bitmap);
     if (!GuestCopyOut_nid_no_patch(guest, &record, sizeof(record))) return false;
@@ -205,7 +211,8 @@ int APS5_VABI FT_Bitmap_Embolden_nid_postfix(GuestLibrary* library, GuestBitmap*
 
 int APS5_VABI FT_GlyphSlot_Own_Bitmap_nid_postfix(GuestGlyphSlotRec* slot) {
     GuestFace* owner = FaceOf(slot);
-    const FT_Error error = FT_GlyphSlot_Own_Bitmap(owner ? owner->host->glyph : nullptr);
+    if (owner && owner->host->glyph->format != FT_GLYPH_FORMAT_BITMAP) return FT_Err_Ok;
+    const FT_Error error = FT_GlyphSlot_Own_Bitmap(FreeTypeGlyphSlotHost_nid_no_patch(slot));
     if (owner) SyncSlot(*owner);
     return error;
 }

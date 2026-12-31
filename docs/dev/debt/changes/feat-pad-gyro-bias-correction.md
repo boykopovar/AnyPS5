@@ -1,0 +1,5 @@
+# libScePad
+
+## change [scePadSetAngularVelocityBiasCorrectionState]
+
+- [scePadSetAngularVelocityBiasCorrectionState](../../../core/libs/prx/libScePad/include/PadGyroBias.hpp) (libScePad) - read from the disassembly of the 13.60 module and Sony's Windows libScePad 1.9, not measured on a console: the correction starts on, a window whose samples stay within about 1 degree per second of their mean moves the offset to that mean by at most 6 degrees per second, and after six windows without one at least four within about 3 degrees per second move it by at most 0.5. Both libraries count 250 reports per DualSense window. Here a window spans one second of controller polls and restarts after a gap over 0.25 s. Republishing cached motion for another input event does not add a sample. Separate polls may read the same report. A slow steady turn can become an offset. Disabling correction retains it. Disconnecting or switching device kind clears it. `scePadClose` clears it and enables correction. Unlike the module, the host also learns while no title has the pad open

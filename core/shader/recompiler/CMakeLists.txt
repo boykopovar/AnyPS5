@@ -4,7 +4,7 @@ function(add_shader_recompiler target runtimeTarget)
         message(FATAL_ERROR "Shader recompiler requires an existing runtime target: ${runtimeTarget}")
     endif()
 
-    if(ANYPS5_ENABLE_SPIRV_TOOLS AND NOT TARGET SPIRV-Tools-opt)
+    if(NOT TARGET SPIRV-Tools-static)
         set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         set(SPIRV_SKIP_EXECUTABLES ON)
         set(SPIRV_SKIP_TESTS ON)
@@ -44,6 +44,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/StereoGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaOpcode.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaProgram.cpp
@@ -212,7 +213,10 @@ function(add_shader_recompiler target runtimeTarget)
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/*.cmake"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CMakeLists.txt"
     )
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/RequestFields.cmake")
+    add_request_fields(${target} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/src/RequestFields")
     get_target_property(shaderCacheCompiledSources ${target} SOURCES)
+    list(REMOVE_ITEM shaderCacheCompiledSources "${CMAKE_CURRENT_BINARY_DIR}/${target}_generated/RequestFieldTable.cpp")
     list(APPEND shaderCacheRecompilerSources ${shaderCacheCompiledSources})
     list(REMOVE_DUPLICATES shaderCacheRecompilerSources)
     set(shaderCacheKeySources
@@ -238,9 +242,7 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheSubmoduleStamps)
     if(NOT ANYPS5_USE_SYSTEM_DEPS)
         set(shaderCacheSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}" "${ANYPS5_GLSLANG_SOURCE_DIR}")
-        if(ANYPS5_ENABLE_SPIRV_TOOLS)
-            list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
-        endif()
+        list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
         foreach(submodule IN LISTS shaderCacheSubmodules)
             list(APPEND shaderCacheSubmoduleStamps "${submodule}/CMakeLists.txt")
             if(NOT GIT_FOUND)
@@ -279,12 +281,16 @@ function(add_shader_recompiler target runtimeTarget)
     set(shaderCacheReviewedNames
             BdaAbi::AssignWrittenBlocks
             BdaAbi::DecodeWrittenBlock
-            BdaAbi::EncodeWrittenBlock
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
-            BdaAbi::WrittenBlockWords
-            BdaAbi::WrittenGranules
+            BdaAbi::WrittenBufferBytes
+            BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
+            TryBuildBarycentricGeometryShader
+            BuildStereoGeometryShader
+            StereoGeometryRoute
+            SharedStereoGeometryShader
+            SharedStereoGeometryShaderCount
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
             BuildRectListShaders
@@ -304,10 +310,12 @@ function(add_shader_recompiler target runtimeTarget)
             NoteNanSpeculationFallback
             RestoreNanSpeculation
             InjectNanSpeculationFailures
+            InjectSpecializedModuleFault
             NanSpeculationRetry
             NanSpeculationStageCount
             NanSpeculationStats
             NativeCachePath_nid_no_patch
+            ImageTableAbi::OwnExtentCode
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader
@@ -315,16 +323,22 @@ function(add_shader_recompiler target runtimeTarget)
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
+            PipelineSpecialization::IsPipelineAddress
+            PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
+            PipelineSpecialization::RuntimeGraphicsFields
+            PipelineSpecialization::RuntimeGraphicsFieldsValue
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
+            BorderKeepingSamplerWord
             PointFilteredSamplerWord
+            SamplerUsesBorderColorTable
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
-            RelocateVertexLayerOutput
+            RelocateVertexOutputs
             RetargetTableCallPointer
             SamplerMaxLod
             SamplerMinLod
@@ -342,6 +356,7 @@ function(add_shader_recompiler target runtimeTarget)
             MaterializeShader
             RegistrationResult
             ResolveSource
+            RethrowWithText
             ResourceMaterializer::EvaluateNanoseconds
             ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
@@ -350,24 +365,39 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::RequireVersion
             GcnGuestShaders
             SetGcnGuestShaders
+            ExchangeThreadGcnGuestShadersOverride
+            GcnImageArrayDepth
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
+            GcnImageWords
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
+            IsConvertedSignedTextureFormat
+            IsConvertedScaledTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
             ShaderDiskCache::Shutdown
             ShaderStage
+            SpecializationConstantName
             HashSpirvWords
             ShaderDiskCache::DecodeResult
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineJournalName
+            ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::ReadScope
+            ShaderDiskCache::ReleaseRead
+            ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::SwitchKey
+            RecompileCacheKey::Build
+            PipelineSpecialization::RuntimeDescriptorFields
+            ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
@@ -384,6 +414,8 @@ function(add_shader_recompiler target runtimeTarget)
             SplitTableCall
             BuildSplitTableCallPrograms
             ContinueTableCall
+            MergeTableCalls
+            TableCallSitesMergeable
             BuildTableCallContinuation
             PrepareTableCallContinuation
             BuildTableCallContinuationCallee
@@ -438,10 +470,13 @@ function(add_shader_recompiler target runtimeTarget)
             ${runtimeTarget}
             glslang
             SPIRV
+            SPIRV-Tools-static
     )
+    target_link_libraries(${target} PRIVATE libzstd_static)
+    target_include_directories(${target} SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/3rdparty/zstd/lib")
 
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
-        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
+        target_link_libraries(${target} PRIVATE SPIRV-Tools-opt)
     endif()
     target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)
@@ -534,6 +569,58 @@ function(add_shader_recompiler target runtimeTarget)
             set_tests_properties(shader_f16_min_max_key_domain PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+    endif()
+    if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET spirv_specialization_timing_tests)
+        add_test_executable(spirv_specialization_timing_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvSpecializationTiming.cpp")
+        target_link_libraries(spirv_specialization_timing_tests PRIVATE ${target} ${runtimeTarget} SPIRV-Tools-static)
+        target_include_directories(spirv_specialization_timing_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Translation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include")
+        set_target_properties(spirv_specialization_timing_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_specialization_timing_tests)
+        add_test(NAME spirv_specialization_timing COMMAND spirv_specialization_timing_tests)
+        set_tests_properties(spirv_specialization_timing PROPERTIES TIMEOUT 30
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+        if(MINGW)
+            target_link_libraries(spirv_specialization_timing_tests PRIVATE libc)
+            set_tests_properties(spirv_specialization_timing PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET spirv_specialization_integration_tests)
+        add_test_executable(spirv_specialization_integration_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvSpecializationIntegration.cpp")
+        target_link_libraries(spirv_specialization_integration_tests PRIVATE ${target} ${runtimeTarget} SPIRV-Tools-static)
+        target_include_directories(spirv_specialization_integration_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Translation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include")
+        set_target_properties(spirv_specialization_integration_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_specialization_integration_tests)
+        if(MINGW)
+            target_link_libraries(spirv_specialization_integration_tests PRIVATE libc)
+        endif()
+        foreach(spirvMode IN ITEMS default full none)
+            if(spirvMode STREQUAL "default")
+                set(spirvTestName "spirv_specialization_integration")
+                set(spirvModeEnvironment "--unset=APS5_SPIRV_OPT")
+            else()
+                set(spirvTestName "spirv_specialization_integration_${spirvMode}")
+                set(spirvModeEnvironment "APS5_SPIRV_OPT=${spirvMode}")
+            endif()
+            add_test(NAME ${spirvTestName} COMMAND ${CMAKE_COMMAND} -E env
+                    ${spirvModeEnvironment} "$<TARGET_FILE:spirv_specialization_integration_tests>")
+            set_tests_properties(${spirvTestName} PROPERTIES TIMEOUT 30
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+            if(MINGW)
+                set_tests_properties(${spirvTestName} PROPERTIES ENVIRONMENT_MODIFICATION
+                        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            endif()
+        endforeach()
     endif()
     if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET spirv_validator_exit_tests)
         add_test_executable(spirv_validator_exit_tests "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvValidatorExit.cpp")

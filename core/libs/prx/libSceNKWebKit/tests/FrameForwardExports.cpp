@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -44,11 +45,11 @@ static void Set(Object& object, std::size_t offset, const void* pointer) {
     std::memcpy(object.bytes + offset, &pointer, sizeof(pointer));
 }
 
-template<typename F> static bool Throws(F f) {
+template<typename F> static bool Faults(F f) {
     try {
         f();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
@@ -73,9 +74,9 @@ static void TestFrame(Call call, std::size_t slot) {
     seen = {};
     Require(call(&frame, 0x1234) == ForwardedResult);
     Require(seen.calls == 1 && seen.self == &client && seen.arg == 0x1234);
-    Require(Throws([&] { call(nullptr, 0); }));
+    Require(Faults([&] { call(nullptr, 0); }));
     Set(frame, 0xa0, nullptr);
-    Require(Throws([&] { call(&frame, 0); }));
+    Require(Faults([&] { call(&frame, 0); }));
 }
 
 static void TestDocument() {
@@ -94,15 +95,15 @@ static void TestDocument() {
     seen = {};
     Require(call(&document, 0x4321) == ForwardedResult);
     Require(seen.calls == 1 && seen.self == &client && seen.arg == 0x4321);
-    Require(Throws([&] { call(nullptr, 0); }));
+    Require(Faults([&] { call(nullptr, 0); }));
     Set(document, 0x188, nullptr);
-    Require(Throws([&] { call(&document, 0); }));
+    Require(Faults([&] { call(&document, 0); }));
     Set(document, 0x188, &weak);
     Set(weak, 0x8, nullptr);
-    Require(Throws([&] { call(&document, 0); }));
+    Require(Faults([&] { call(&document, 0); }));
     Set(weak, 0x8, &frame);
     Set(frame, 0xa0, nullptr);
-    Require(Throws([&] { call(&document, 0); }));
+    Require(Faults([&] { call(&document, 0); }));
 }
 
 static void TestTiledBacking() {
@@ -134,12 +135,12 @@ static void TestTiledBacking() {
         Require(call(&view, 1) == 0 && seen.calls == 0);
         Set(*owners[level], offsets[level], saved);
     }
-    Require(Throws([&] { call(nullptr, 0); }));
+    Require(Faults([&] { call(nullptr, 0); }));
     Set(view, 0x128, nullptr);
-    Require(Throws([&] { call(&view, 0); }));
+    Require(Faults([&] { call(&view, 0); }));
     Set(view, 0x128, &frame);
     Set(renderView, 0xa0, nullptr);
-    Require(Throws([&] { call(&view, 0); }));
+    Require(Faults([&] { call(&view, 0); }));
 }
 
 int main() {

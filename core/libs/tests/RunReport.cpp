@@ -16,6 +16,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -311,16 +312,16 @@ void FlagFromTemporaryTest() {
 
 void FinishWhileProviderBlockedTest() {
     Directory executable, user;
-    std::mutex metadata;
+    const auto metadata = std::make_shared<std::mutex>();
     auto settings = SettingsFor(executable.path, user.path, IdA);
-    settings.game = [&metadata] {
-        std::lock_guard guard(metadata);
+    settings.game = [metadata] {
+        std::lock_guard guard(*metadata);
         RunReport::GameInfo game;
         game.titleId = "PPSA12345";
         return game;
     };
     RunReport::Collector collector(std::move(settings));
-    std::unique_lock held(metadata);
+    std::unique_lock held(*metadata);
     std::thread starter([&collector] { collector.Start(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     auto done = std::async(std::launch::async, [&collector] { collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Assert, RunReport::Reason::Crash, std::nullopt}, std::nullopt); });
@@ -332,12 +333,38 @@ void FinishWhileProviderBlockedTest() {
     Require(Contains(Read(collector.ReportPath()), "\"kind\": \"assert\""), "the report of the assertion was not written");
 }
 
+void StartDoesNotWaitForGameTest() {
+    Directory executable, user;
+    std::promise<void> loaded;
+    const auto calls = std::make_shared<std::atomic<int>>(0);
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.game = [calls, ready = loaded.get_future().share()] {
+        RunReport::GameInfo game;
+        if (++*calls == 1) {
+            ready.wait();
+        } else {
+            game.titleId = "PPSA12345";
+        }
+        return game;
+    };
+    RunReport::Collector collector(std::move(settings));
+    const auto begin = std::chrono::steady_clock::now();
+    const bool started = collector.Start();
+    collector.NoteGame();
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    loaded.set_value();
+    collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Assert, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
+    Require(started, "the collector did not start");
+    Require(elapsed < std::chrono::milliseconds(900), "loading waited for a game provider that cannot answer yet");
+    Require(*calls == 2 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a registration during a read did not read the game again");
+}
+
 void CleanFinishReadsGameOnceTest() {
     Directory executable, user;
-    std::atomic<int> calls{0};
+    const auto calls = std::make_shared<std::atomic<int>>(0);
     auto settings = SettingsFor(executable.path, user.path, IdA);
-    settings.game = [&calls] {
-        ++calls;
+    settings.game = [calls] {
+        ++*calls;
         RunReport::GameInfo game;
         game.titleId = "PPSA12345";
         game.name = "Example Game";
@@ -346,7 +373,7 @@ void CleanFinishReadsGameOnceTest() {
     RunReport::Collector collector(std::move(settings));
     Require(collector.Start(), "the collector did not start");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
-    Require(calls == 1 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a clean finish did not read the game once");
+    Require(*calls == 1 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a clean finish did not read the game once");
 }
 
 void ParentLinkTest() {
@@ -1109,6 +1136,7 @@ void ObservationPrivacyTest() {
 
 void ObservationsTest() {
     Directory executable, user;
+    const auto started = std::chrono::steady_clock::now();
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
     Require(collector.Start(), "the collector did not start");
     collector.NoteMilestone(0);
@@ -1142,6 +1170,13 @@ void ObservationsTest() {
     collector.NoteImageFormat(12, "GuestFormat12", RunReport::Status::Rejected, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
+    Require(!collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed.graphicsWarnings, "a run without a graphics library claims to have counted graphics warnings");
+    RunReportGraphicsWarning warnings[5];
+    collector.SetGraphicsWarnings({"once", "never", "Not An Id", "often", "past-the-limit"}, warnings);
+    for (const auto& [index, count] : {std::pair{0, 1ull}, {2, 9ull}, {3, 7ull}, {4, ~0ull}}) {
+        warnings[index].count = count;
+        warnings[index].first = std::chrono::steady_clock::now().time_since_epoch().count();
+    }
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     const auto callerReport = Read(collector.ReportPath());
     Require(Contains(callerReport, "KnownGuest+0x112c"),
@@ -1166,6 +1201,14 @@ void ObservationsTest() {
                              "\"kind\": \"none\"", "\"reason\": \"guest-exit\"", "\"missing\": true", "\"descriptors\": true"}) {
         Require(Contains(text, part), std::string("the report lacks ") + part + ": " + text);
     }
+    Require(Contains(text, "\"graphics\": {\n    \"warnings\": [\n      {\n        \"id\": \"past-the-limit\",\n        \"count\": 9007199254740991,"), "a count above the schema's maximum was written: " + text);
+    const std::string often = "\"id\": \"often\",\n        \"count\": 7,\n        \"firstSeconds\": ";
+    const auto warningsAt = text.find(often);
+    Require(warningsAt != std::string::npos, "a graphics warning is missing: " + text);
+    const auto firstSeconds = std::strtod(text.c_str() + warningsAt + often.size(), nullptr);
+    Require(firstSeconds >= 0.0 && firstSeconds <= std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() + 0.001, "a graphics warning has a time outside the run: " + text);
+    Require(text.find("\"id\": \"once\",\n        \"count\": 1,", warningsAt) != std::string::npos, "the graphics warnings are not sorted by count: " + text);
+    Require(!Contains(text, "\"never\"") && !Contains(text, "Not An Id"), "a graphics warning that did not happen or has no valid id was written: " + text);
     Require(!Contains(text, "\"averageFps\": null") && !Contains(text, "\"fpsWindowSeconds\": null"), "five presented frames gave no frame rate: " + text);
 }
 
@@ -1303,6 +1346,29 @@ void LongestFrameTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
 }
 
+void RedZoneRecordTest() {
+    Require(!RunReport::ParseRedZoneRecord(nullptr, 12u).has_value(), "a null red-zone record must be rejected");
+    const std::array<std::uint8_t, 11> tooShort{};
+    Require(!RunReport::ParseRedZoneRecord(tooShort.data(), tooShort.size()).has_value(), "a short red-zone record must be rejected");
+    const std::array<std::uint8_t, 16> raw{
+        0xf8, 0x02, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00,
+        0xaa, 0xbb, 0xcc, 0xdd,
+    };
+    const auto parsed = RunReport::ParseRedZoneRecord(raw.data(), raw.size());
+    Require(parsed && parsed->leaves == 760u && parsed->unframed == 6u && parsed->imagesWithoutBounds == 1u,
+            "red-zone record fields were not parsed as little-endian u32s");
+    auto report = SampleReport();
+    Require(!Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"redZone\""),
+            "redZone must be omitted when absent");
+    report.redZone = parsed;
+    const auto text = RunReport::Serialize(report, RunReport::HostIdentifiers{});
+    Require(Contains(text, "\"redZone\": {") && Contains(text, "\"leaves\": 760")
+            && Contains(text, "\"unframed\": 6") && Contains(text, "\"imagesWithoutBounds\": 1"),
+            "redZone object was not serialized properly: " + text);
+}
+
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1362,7 +1428,7 @@ void RecipeEnvironmentTest() {
 #else
     Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
 #endif
-    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
+    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE", "ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_pad_player_2_serial"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
     const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
@@ -1433,8 +1499,10 @@ void RecipeSerializeTest() {
     Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
             "the input settings are missing: " + input);
     Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
-    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
-    Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
+    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}, {"ANYPS5_PAD_PLAYER_1_SERIAL", "10a2b3c4d5e6"}};
+    const auto filtered = RunReport::SerializeRecipe(recipe, host);
+    Require(!Contains(filtered, "hidden"), "a secret variable value reached the recipe");
+    Require(!Contains(filtered, "10a2b3c4d5e6") && !Contains(filtered, "ANYPS5_PAD_PLAYER_1_SERIAL"), "a controller serial variable reached the recipe");
 }
 
 void InputSetupTest() {
@@ -1573,16 +1641,76 @@ void Dump(const fs::path& directory) {
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+int RunChild(const fs::path& executable, const fs::path& directory, const std::string& mode) {
+    std::wstring environment;
+    if (wchar_t* strings = GetEnvironmentStringsW()) {
+        for (const wchar_t* entry = strings; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, L"APS5_REPORT=", 12) != 0) environment.append(entry).push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(strings);
+    }
+    environment.append(L"APS5_REPORT=1").push_back(L'\0');
+    environment.push_back(L'\0');
+    std::wstring command = L"\"" + executable.wstring() + L"\" --child " + fs::path(mode).wstring();
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const HANDLE null = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    Require(null != INVALID_HANDLE_VALUE, "could not open NUL");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = null;
+    startup.hStdError = null;
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(executable.wstring().c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT, environment.data(),
+        directory.wstring().c_str(), &startup, &process);
+    CloseHandle(null);
+    Require(created != FALSE, "could not start the child process");
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(code);
+}
+
+bool EndedThroughAbort(int status) {
+    return status == 3 || static_cast<DWORD>(status) == 0xC0000409u;
+}
+
+bool ExitedWith(int status, int code) {
+    return status == code;
+}
+
+void RunOnThread(void* (*body)(void*)) {
+    std::thread(body, nullptr).join();
+}
+#else
+void RunOnThread(void* (*body)(void*)) {
+    pthread_t thread;
+    pthread_create(&thread, nullptr, body, nullptr);
+    pthread_join(thread, nullptr);
+}
+
 int RunChild(const fs::path& executable, const fs::path& directory, const std::string& mode, const std::string& arguments = "", const std::string& environment = "APS5_REPORT=1") {
     const auto command = "cd '" + directory.string() + "' && " + environment + " exec '" + executable.string() + "' --child " + mode + " " + arguments + " 2>/dev/null";
     return std::system(command.c_str());
 }
 
+bool EndedThroughAbort(int status) {
+    return (WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT);
+}
+
+bool ExitedWith(int status, int code) {
+    return WIFEXITED(status) && WEXITSTATUS(status) == code;
+}
+#endif
+
 fs::path Self;
 
 fs::path CopySelf(const Directory& directory) {
-    const auto copy = directory.path / "game";
+    const auto copy = directory.path / ("game" + Self.extension().string());
     fs::copy_file(Self, copy);
     return copy;
 }
@@ -1590,6 +1718,36 @@ fs::path CopySelf(const Directory& directory) {
 std::string Report(const Directory& directory) {
     return Read(directory.path / "anyps5-report.json");
 }
+
+void UncaughtMissingFunctionTest(const std::string& mode) {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, mode);
+    Require(EndedThroughAbort(status), "the " + mode + " run did not end through abort");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
+        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
+    }
+}
+
+void ChildUncaughtMissingFunctionTest() {
+    UncaughtMissingFunctionTest("uncaught-missing-function");
+}
+
+void ChildRestoredTerminateHandlerTest() {
+    UncaughtMissingFunctionTest("restored-terminate-handler");
+}
+
+void ChildTerminateHandlerExitTest() {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
+    Require(ExitedWith(status, 3), "the run whose own terminate handler exits with 3 did not exit with 3");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
+        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
+    }
+}
+
+#ifndef _WIN32
 
 void ChildExitTest() {
     Directory directory;
@@ -1618,34 +1776,6 @@ void ChildMissingFunctionTest() {
     }
 }
 
-void UncaughtMissingFunctionTest(const std::string& mode) {
-    Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, mode);
-    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the " + mode + " run did not end through abort");
-    const auto text = Report(directory);
-    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
-        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
-    }
-}
-
-void ChildUncaughtMissingFunctionTest() {
-    UncaughtMissingFunctionTest("uncaught-missing-function");
-}
-
-void ChildRestoredTerminateHandlerTest() {
-    UncaughtMissingFunctionTest("restored-terminate-handler");
-}
-
-void ChildTerminateHandlerExitTest() {
-    Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
-    Require(WIFEXITED(status) && WEXITSTATUS(status) == 3, "the run whose own terminate handler exits with 3 did not exit with 3");
-    const auto text = Report(directory);
-    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
-        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
-    }
-}
-
 void ChildEnabledTest() {
     Directory directory;
     const auto copy = CopySelf(directory);
@@ -1661,7 +1791,7 @@ void ChildGpuTest() {
     Directory directory;
     RunChild(CopySelf(directory), directory.path, "gpu");
     const auto text = Report(directory);
-    for (const char* part : {"\"vendor\": \"NVIDIA\"", "\"name\": \"Test GPU 4090\"", "\"driver\": \"NVIDIA 575.64.03\"", "\"vulkan\": \"1.3.280\""}) {
+    for (const char* part : {"\"vendor\": \"NVIDIA\"", "\"name\": \"Test GPU 4090\"", "\"driver\": \"NVIDIA 575.64.03\"", "\"vulkan\": \"1.3.280\"", "\"id\": \"snapshot-changed\",\n        \"count\": 5"}) {
         Require(Contains(text, part), std::string("the GPU the device code reported is not in the report: ") + part + ": " + text);
     }
     const auto probe = RunReport::ProbeHost();
@@ -1759,12 +1889,30 @@ int main(int argc, char** argv) {
             Dump(argv[2]);
             return 0;
         }
-#ifndef _WIN32
         const std::string first = argc > 1 ? argv[1] : "";
         if (first == "--child" && argc > 2) {
+#ifdef _WIN32
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#else
             const rlimit noCore{1, 1};
             setrlimit(RLIMIT_CORE, &noCore);
+#endif
             const std::string mode = argv[2];
+            if (mode == "uncaught-missing-function") {
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; });
+                return 0;
+            }
+            if (mode == "restored-terminate-handler") {
+                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; });
+                return 0;
+            }
+            if (mode == "terminate-handler-exits") {
+                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
+                RunOnThread([](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; });
+                return 0;
+            }
+#ifndef _WIN32
             if (mode == "exit") LibcExit_nid_no_patch(7);
             if (mode == "library-path") {
                 LibcRunReportMissingFunction_nid_no_patch("fnX_nid_postfix", "/home/x/core/libs/prx/libA/sub/prx/libB/c.cpp", 5);
@@ -1806,28 +1954,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (mode == "gpu") {
+                const char* const id = "snapshot-changed";
+                auto* const warning = LibcRunReportGraphicsWarnings_nid_no_patch(&id, 1);
+                warning->first = std::chrono::steady_clock::now().time_since_epoch().count();
+                warning->count = 5;
                 LibcRunReportSetGpu_nid_no_patch(0x10deu, "Test GPU 4090", "NVIDIA 575.64.03", (1u << 22u) | (3u << 12u) | 280u);
                 LibcRunReportFinishExit_nid_no_patch(0);
-                return 0;
-            }
-            if (mode == "uncaught-missing-function") {
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
-            if (mode == "restored-terminate-handler") {
-                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
-                return 0;
-            }
-            if (mode == "terminate-handler-exits") {
-                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
-                pthread_t thread;
-                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; }, nullptr);
-                pthread_join(thread, nullptr);
                 return 0;
             }
             if (mode == "caught-missing-function") {
@@ -1836,10 +1968,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
             std::raise(SIGKILL);
+#else
+            TerminateProcess(GetCurrentProcess(), 137);
+#endif
             return 3;
         }
         Self = fs::absolute(argv[0]);
-#endif
         Run("toggle", ToggleTests);
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
@@ -1851,6 +1985,7 @@ int main(int argc, char** argv) {
         Run("canary", CanaryTests);
         Run("flag-from-temporary", FlagFromTemporaryTest);
         Run("finish-while-provider-blocked", FinishWhileProviderBlockedTest);
+        Run("start-does-not-wait-for-game", StartDoesNotWaitForGameTest);
         Run("clean-finish-reads-game-once", CleanFinishReadsGameOnceTest);
         Run("parent-link", ParentLinkTest);
         Run("privacy-isolated", PrivacyIsolatedTest);
@@ -1894,6 +2029,7 @@ int main(int argc, char** argv) {
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
         Run("longest-frame", LongestFrameTest);
+        Run("red-zone-record", RedZoneRecordTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
@@ -1903,6 +2039,9 @@ int main(int argc, char** argv) {
         Run("recipe-file", RecipeFileTest);
         Run("input-setup", InputSetupTest);
         Run("pad-input-file", PadInputFileTest);
+        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
+        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #ifndef _WIN32
         Run("child-exit", ChildExitTest);
         Run("child-flag", ChildFlagTest);
@@ -1912,9 +2051,6 @@ int main(int argc, char** argv) {
         Run("child-gpu", ChildGpuTest);
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
-        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
-        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
-        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);
         if (passed + failed + notRun == 0) {
