@@ -63,8 +63,11 @@ std::uint64_t RegisteredBacking(std::uint64_t address) {
     return range != nullptr ? range->backingSerial : 0;
 }
 
-std::pair<std::uint32_t, std::uint32_t> DepthBlockExtent(std::uint32_t bytesPerTexel) {
-    return {bytesPerTexel == 4 ? 128u : 256u, bytesPerTexel == 1 ? 256u : 128u};
+std::pair<std::uint32_t, std::uint32_t> DepthBlockExtent(std::uint32_t bytesPerTexel, std::uint32_t samples = 1u) {
+    const auto sampleBits = static_cast<std::uint32_t>(std::countr_zero(samples));
+    const auto pixelBits = 16u - static_cast<std::uint32_t>(std::countr_zero(bytesPerTexel)) - sampleBits;
+    const auto widthBits = (pixelBits + ((sampleBits & 1u) == 0u ? 1u : 0u)) / 2u;
+    return {1u << widthBits, 1u << (pixelBits - widthBits)};
 }
 
 Recorder* RecorderFor(const Context& context) {
@@ -1832,11 +1835,11 @@ public:
 
     bool PlaneCoveredBy(bool stencilPlane, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
         const auto reaches = [&](std::uint64_t address, std::uint32_t bytesPerTexel) {
-            const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel);
+            const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel, target.samples);
             const std::array<std::uint32_t, 3> block{65536u, blockWidth, blockHeight};
             const auto blocksPerRow = (target.extent.width + blockWidth - 1u) / blockWidth;
             return std::any_of(extents.begin(), extents.end(), [&](const auto& extent) {
-                return extent.address == address && extent.bytesPerElement == bytesPerTexel && extent.block == block && extent.blocksPerRow == blocksPerRow && extent.width >= target.extent.width && extent.height >= target.extent.height;
+                return extent.address == address && extent.bytesPerElement == bytesPerTexel * target.samples && extent.block == block && extent.blocksPerRow == blocksPerRow && extent.width >= target.extent.width && extent.height >= target.extent.height;
             });
         };
         const auto covers = [&](std::uint64_t begin, std::uint64_t end) {
@@ -1848,9 +1851,9 @@ public:
             }
             return false;
         };
-        if (stencilPlane) return target.stencilAddress != 0 && ((target.samples == 1u && reaches(target.stencilAddress, 1u)) || covers(target.stencilAddress, target.stencilAddress + stencilBytes()));
+        if (stencilPlane) return target.stencilAddress != 0 && (reaches(target.stencilAddress, 1u) || covers(target.stencilAddress, target.stencilAddress + stencilBytes()));
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
-        return (target.samples == 1u && reaches(target.address, d16 ? 2u : 4u)) || covers(target.address, target.address + depthBytes());
+        return reaches(target.address, d16 ? 2u : 4u) || covers(target.address, target.address + depthBytes());
     }
 
     bool CoveredBy(std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents) const {
@@ -6105,11 +6108,7 @@ std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel) {
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples) {
     Require(extent.width != 0u && extent.width <= 16384u && extent.height != 0u && extent.height <= 16384u, "invalid multisample depth extent");
     Require((bytesPerTexel == 1u || bytesPerTexel == 2u || bytesPerTexel == 4u) && (samples == 2u || samples == 4u || samples == 8u), "unsupported multisample depth footprint");
-    const auto sampleBits = std::countr_zero(samples);
-    const auto pixelBits = 16u - std::countr_zero(bytesPerTexel) - sampleBits;
-    const auto widthBits = (pixelBits + ((sampleBits & 1u) == 0u ? 1u : 0u)) / 2u;
-    const auto blockWidth = 1u << widthBits;
-    const auto blockHeight = 1u << (pixelBits - widthBits);
+    const auto [blockWidth, blockHeight] = DepthBlockExtent(bytesPerTexel, samples);
     const auto width = static_cast<std::uint64_t>((extent.width + blockWidth - 1u) / blockWidth * blockWidth);
     const auto height = static_cast<std::uint64_t>((extent.height + blockHeight - 1u) / blockHeight * blockHeight);
     return width * height * bytesPerTexel * samples;
