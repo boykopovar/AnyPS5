@@ -93,9 +93,13 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchReadRanges(const Sh
             } else if (binding.role == ShaderRecompiler::DescriptorRole::GuestImages) {
                 if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) break;
                 const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
-                if (Graphics::IsNullTextureResource(words)) continue;
-                const auto resource = Graphics::DecodeTextureResource(words);
-                ranges.emplace_back(resource.baseAddress, resource.baseAddress + std::max<std::uint64_t>(Graphics::SurfaceGuestBytes(resource), 1u));
+                const bool sampled = binding.kind == ShaderRecompiler::DescriptorKind::SampledImage;
+                if (sampled ? Graphics::IsNullSampledTextureResource(words) : Graphics::IsNullTextureResource(words)) continue;
+                try {
+                    const auto resource = Graphics::DecodeTextureResource(words);
+                    ranges.emplace_back(resource.baseAddress, resource.baseAddress + std::max<std::uint64_t>(Graphics::SurfaceGuestBytes(resource), 1u));
+                } catch (const std::runtime_error&) {
+                }
             }
         }
     }

@@ -280,6 +280,15 @@ int main() {
         missingWords.bindings[0].count = 3;
         const auto dispatchReads = AgcDriver::DriverDetail::DispatchReadRanges(program);
         Require(Contains(dispatchReads, written, written + surfaceBytes), "an image a dispatch binds is not a dispatch read range");
+        for (const std::uint32_t format : {0u, 0x1ffu}) {
+            for (const auto kind : {ShaderRecompiler::DescriptorKind::SampledImage, ShaderRecompiler::DescriptorKind::StorageImage}) {
+                auto empty = program;
+                empty.bindings[0].kind = kind;
+                empty.bindings[0].count = 1;
+                empty.bindings[0].guestDescriptor[1] = (empty.bindings[0].guestDescriptor[1] & ~(0x1ffu << 20u)) | format << 20u;
+                Require(AgcDriver::DriverDetail::DispatchReadRanges(empty).empty(), "an image without a usable format is a dispatch read range");
+            }
+        }
         AgcDriver::DriverDetail::SkippedWrites skipped;
         constexpr std::uint64_t writer = 0x1000;
         constexpr std::uint64_t reader = 0x2000;
