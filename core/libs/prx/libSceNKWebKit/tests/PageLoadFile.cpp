@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -84,13 +85,21 @@ void TestLinks(const Folder& folder) {
     Link(links[2], other);
     AddPathAlias_nid_no_patch("/linked", linked.c_str());
     AddPathAlias_nid_no_patch("/separated", separated.c_str());
-    const auto titleOf = [](const char* address) {
+    const auto titleOf = [](const std::string& address) {
         Scene scene;
-        const auto events = scene.Run(address, nullptr);
+        const auto events = scene.Run(address.c_str(), nullptr);
         return TitleOf(scene) + (events.find("\nfail CurlErrorDomain 37 ") == std::string::npos ? "" : " 37");
     };
     RequireText(titleOf("file:///page/out/a.html"), "Network Error 37");
     RequireText(titleOf("file:///separated/out/a.html"), "Network Error 37");
+    for (const std::string start : {"file:////", "file://///", "file:///%2F", "file:///%5C", "file:///%5C%5C/"}) {
+        RequireText(titleOf(start + "page/a.html"), "A");
+        RequireText(titleOf(start + "page/out/a.html"), "Network Error 37");
+    }
+    auto share = std::filesystem::path(other).generic_string();
+    std::ranges::replace(share, ':', '$');
+    RequireText(titleOf("file:////localhost/" + share + "/a.html"), "Network Error 37");
+    RequireText(titleOf("file:///dev/none.html"), "Network Error 37");
     RequireText(titleOf("file:///page/within/b.html"), "B");
     RequireText(titleOf("file:///separated/a.html"), "A");
     RequireText(titleOf("file:///linked/a.html"), "Other");

@@ -36,6 +36,7 @@
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 #include <utility>
@@ -59,6 +60,11 @@ bool HasParentSegment(std::string_view path) {
         path.remove_prefix(end + 1);
     }
     return false;
+}
+
+std::string WithOneSlashAtStart(const std::string& path) {
+    const auto start = path.find_first_not_of("/\\");
+    return start == 0 ? path : "/" + path.substr(std::min(start, path.size()));
 }
 
 bool IsDevice(const FileStat& status) {
@@ -119,18 +125,19 @@ std::string MimeTypeOfLocalFile(const WtfAbi::URL& url) {
 }
 
 LocalFile ReadLocalFile(const WtfAbi::URL& url, const char* caller) {
-    const auto path = PathOfLocalFile(url);
+    auto path = PathOfLocalFile(url);
     if (!path || path->find('\0') != std::string::npos) return {{}, CurlError(3, u"URL using bad/illegal format or missing URL")};
     if (HasParentSegment(*path)) NotImplemented_nid_no_patch((std::string(caller) + ": a file address with an encoded parent directory").c_str());
+    path = WithOneSlashAtStart(*path);
     const auto refuseDevice = [&] { NotImplemented_nid_no_patch((std::string(caller) + ": the device " + *path).c_str()); };
     const auto unreadable = [] { return LocalFile{{}, CurlError(37, u"Couldn't read a file:// file")}; };
-    if (IsGuestDevice(*path)) refuseDevice();
-    if (!StaysInGuestFolder(*path)) return unreadable();
-    const WtfAbi::String systemPath = _ZNK3WTF3URL14fileSystemPathEv(&url);
+    const bool isGuestDevice = IsGuestDevice(*path);
+    if (!isGuestDevice && !StaysInGuestFolder(*path)) return unreadable();
+    const WtfAbi::String systemPath = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>(path->c_str()));
     if (IsDeviceFile(systemPath)) refuseDevice();
     const OpenFile file(systemPath);
     if (!file.IsOpen()) return unreadable();
-    if (file.IsDevice()) refuseDevice();
+    if (isGuestDevice || file.IsDevice()) refuseDevice();
     return {file.ReadAll(), std::nullopt};
 }
 
