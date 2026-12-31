@@ -44,7 +44,7 @@ inline void CloseSocket(Socket socket) { close(socket); }
 
 constexpr auto kNoSocket = static_cast<Socket>(-1);
 constexpr char kTlsHandshake = 0x16;
-constexpr auto kLongestWait = 120s;
+constexpr auto kLongestWait = 60s;
 
 struct Listener {
     Listener() {
@@ -135,13 +135,13 @@ private:
 #else
         constexpr int flags = 0;
 #endif
+        if (reply.staysOpen) ++waitingAnswers;
         if (!reply.text.empty()) send(client, reply.text.data(), static_cast<int>(reply.text.size()), flags);
         if (!reply.rest.empty()) {
             while (releases == release && !isClosing) std::this_thread::sleep_for(1ms);
             send(client, reply.rest.data(), static_cast<int>(reply.rest.size()), flags);
         }
         if (reply.staysOpen) {
-            ++waitingAnswers;
             recv(client, buffer, sizeof(buffer), 0);
             --waitingAnswers;
         }
