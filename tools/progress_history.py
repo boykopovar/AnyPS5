@@ -102,11 +102,13 @@ def measure(sha, require_shaders=True):
                 raise ValueError(f"{sha}: could not scan library sources: {error}") from error
             try:
                 shader_source = progress.collect_shader_source(root)
-            except (OSError, AttributeError, progress.shader_scan.ScanError):
+            except (AttributeError, progress.shader_scan.ScanError):
                 shader_source = None
             if not shader_source and (require_shaders or progress.OPCODES.exists()):
                 legacy = progress.collect_shaders()
-        except (OSError, AttributeError):
+        except OSError as error:
+            raise ValueError(f"{sha}: could not scan shaders: {error}") from error
+        except AttributeError:
             return None
         finally:
             progress.PRX, progress.OPCODES = saved
