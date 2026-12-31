@@ -67,12 +67,15 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace {
 
 using NKWebKit::CheckedGuest;
+using NKWebKit::LoadGuest;
 using NKWebKit::ProgramBuiltBefore;
 using NKWebKit::ProgramWebKitVersion;
+using NKWebKit::RequireReadableGuest;
 using NKWebKit::WebKitVersion;
 using NKWebKit::ContentPolicy::Directive;
 using NKWebKit::ContentPolicy::HeaderType;
@@ -87,6 +90,7 @@ using NKWebKit::WebCoreAbi::ContentSecurityPolicyState;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
 using ProgramURL = NKWebKit::NetworkAbi::URL;
 
@@ -158,6 +162,29 @@ private:
     std::uint8_t m_previous;
 };
 
+String CopyGuestString(const StringImpl* impl, const char* function) {
+    if (!impl) return {};
+    const StringImpl header = LoadGuest(impl, function);
+    if (!header.length) return {};
+    const auto view = NKWebKit::WtfAbi::ViewOf(&header);
+    const std::size_t size = std::size_t{view.length} * (view.is8Bit ? sizeof(char) : sizeof(char16_t));
+    RequireReadableGuest(view.data, size, function);
+    void* characters = nullptr;
+    String copy(NKWebKit::WtfAbi::CreateUninitialized(view.length, view.is8Bit, characters));
+    if (!GuestCopyIn_nid_no_patch(characters, view.data, size)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return copy;
+}
+
+std::vector<ContentPolicyHeaders::Header> CopyGuestHeaders(const ContentPolicyHeaders& headers, const char* function) {
+    using Header = ContentPolicyHeaders::Header;
+    std::vector<Header> copies;
+    if (!headers.headers.Size()) return copies;
+    RequireReadableGuest(headers.headers.begin(), headers.headers.Size() * sizeof(Header), function);
+    copies.reserve(headers.headers.Size());
+    for (const Header& header : headers.headers) copies.push_back({CopyGuestString(LoadGuest(&header.text.impl, function), function), LoadGuest(&header.type, function)});
+    return copies;
+}
+
 template<typename TPolicy>
 void ReceiveHeader(TPolicy& policy, const ContentPolicyHeaders::Header& header) {
     ContentSecurityPolicyState& state = policy.state;
@@ -171,9 +198,10 @@ void ReceiveHeader(TPolicy& policy, const ContentPolicyHeaders::Header& header) 
 }
 
 void ReceiveHeaders(void* self, const ContentPolicyHeaders& headers, String& referrer, bool shouldReport, const char* function) {
+    const auto received = CopyGuestHeaders(headers, function);
     WithPolicy(self, function, [&](auto& policy) {
         const ReportingScope reporting(policy.state.isReportingEnabled, shouldReport);
-        for (const auto& header : headers.headers) ReceiveHeader(policy, header);
+        for (const auto& header : received) ReceiveHeader(policy, header);
         policy.state.referrer = std::move(referrer);
         policy.state.httpStatusCode = headers.httpStatusCode;
     });
