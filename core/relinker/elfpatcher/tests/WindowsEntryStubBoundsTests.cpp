@@ -1,10 +1,12 @@
 #include <elfpatcher/windows/WindowsEntryStubBuilder.hpp>
+#include <elfpatcher/windows/WindowsPeWriter.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace WindowsEntryStubAllocation {
 extern std::size_t largest;
@@ -22,6 +24,26 @@ void checkNormalAllocation(const Elfpatcher::Windows::WindowsImports& imports, c
         dataRva, 0x1000, imports, {}, {}, ".", false, false);
     require(!stub.Data.Data.empty(), "Normal entry-stub allocation was empty");
     require(WindowsEntryStubAllocation::largest > 4096, "The allocation tracker missed the startup buffers");
+}
+
+void checkImageLimitBeforeAllocation() {
+    using namespace Elfpatcher::Windows;
+    constexpr std::uint32_t limit = 0x77000000;
+    std::vector<PeSection> sections{{".text", LoadRva, SectionRead | SectionExecute, {0xc3}, limit - LoadRva}};
+    const auto file = WindowsPeWriter().Write(sections, LoadRva, {});
+    require(file.size() == LoadRva + FileAlignment, "The virtual tail was written to disk");
+    ++sections.front().VirtualSize;
+    WindowsEntryStubAllocation::largest = 0;
+    try {
+        WindowsPeWriter().Write(sections, LoadRva, {});
+    } catch (const Domain::RelinkerException& error) {
+        const auto largest = WindowsEntryStubAllocation::largest;
+        require(std::string(error.what()) == "PE image exceeds the Windows image size limit" &&
+            error.FailureOffset == limit + SectionAlignment, "Unexpected PE image limit diagnostic");
+        require(largest < LoadRva, "Oversized PE allocated " + std::to_string(largest) + " bytes before rejection");
+        return;
+    }
+    throw std::runtime_error("Oversized PE image accepted");
 }
 
 void checkBoundaryBeforeAllocation(const Elfpatcher::Windows::WindowsImports& imports) {
@@ -50,6 +72,7 @@ int main() {
         checkNormalAllocation(imports, 0x10000);
         checkNormalAllocation(imports, std::numeric_limits<std::int32_t>::max() - 1024 * 1024);
         checkBoundaryBeforeAllocation(imports);
+        checkImageLimitBeforeAllocation();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
