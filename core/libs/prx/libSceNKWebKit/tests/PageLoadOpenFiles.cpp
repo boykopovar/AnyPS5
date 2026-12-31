@@ -1,0 +1,246 @@
+#include "prx/libSceNKWebKit/tests/PageLoadFileScene.hpp"
+
+#include <memory>
+
+namespace {
+
+using namespace PageLoadFileScene;
+using NKWebKit::ProgramWebKitVersion;
+using NKWebKit::WebKitVersion;
+
+constexpr std::size_t kConnections = 17;
+
+std::string EventNames(const std::string& events) {
+    std::string names;
+    for (std::size_t start = 1; start < events.size();) {
+        const auto end = std::min(events.find('\n', start), events.size());
+        names += (names.empty() ? "" : ", ") + events.substr(start, events.find(" |", start) - start);
+        start = end + 1;
+    }
+    return names;
+}
+
+void APS5_VABI TakeDomains(const void* domains, void* context) {
+    auto& text = *static_cast<std::string*>(context);
+    text = "domains";
+    for (std::size_t index = 0; index < WKArrayGetSize(domains); ++index) text += " " + TextOf(Owned(WKRetain(WKArrayGetItemAtIndex(domains, index))));
+}
+
+std::string DomainsOf(const NetworkScene& scene) {
+    std::string text;
+    WKPageLoadedSubresourceDomains(scene.page, &TakeDomains, &text);
+    Require(ProgramWebKitVersion() == WebKitVersion::V610 || text.empty());
+    WaitUntil([&] { return !text.empty(); }, __LINE__);
+    return text;
+}
+
+void TestDomains() {
+    ServeFiles();
+    const auto port = server->root.substr(16);
+    server->Serve("away/a.png", {RedirectTo("http://two.localhost" + port + "a.png")});
+    server->Serve("domains.html", {PageOf("<img src=a.png><img src=http://localhost" + port + "a.png><img src=http://sub.one.localhost" + port + "missing.png><img src=away/a.png><img src=data:image/png,x><img src=http://three.localhost:25/a.png>")});
+    server->Serve("plain.html", {PageOf("<title>Plain</title>")});
+    NetworkScene scene;
+    RequireText(DomainsOf(scene), "domains");
+    scene.RunURL("domains.html");
+    const auto domains = DomainsOf(scene);
+    for (const char* domain : {" localhost", " one.localhost", " two.localhost", " nullOrigin"}) RequirePart(domains, domain);
+    Require(domains.find("127.0.0.1") == std::string::npos && (domains.find(" three.localhost") != std::string::npos) == (Program() < 0x05000000));
+    WKPageClearLoadedSubresourceDomains(scene.page);
+    RequireText(DomainsOf(scene), "domains");
+    scene.RunURL("domains.html");
+    scene.RunURL("plain.html");
+    RequireText(DomainsOf(scene), "domains");
+    server->Serve("named.html", {PageOf("<style>p { background: url(a.png) } q { background: url(http://four.localhost/a.png) }</style>")});
+    scene.RunURL("named.html");
+    std::string text;
+    RequireText(Stopped([&] {
+        WKPageLoadedSubresourceDomains(scene.page, &TakeDomains, &text);
+        RunUntilIdle();
+    }), "WKPageLoadedSubresourceDomains: a sheet that names a file of another domain not implemented");
+    WKPageClose(scene.page);
+    RequireText(DomainsOf(scene), "domains");
+}
+
+void TestHeadersOfFiles() {
+    ServeFiles();
+    const auto port = server->root.substr(16);
+    server->Serve("dir/page.html?q", {PageOf("<img src=../a.png><img referrerpolicy=no-referrer src=../b.png><img src=http://localhost" + port + "c.png><img crossorigin src=http://localhost" + port
+        + "d.png><link rel=stylesheet href=../a.css><img crossorigin src=../e.png><meta name=referrer content=origin><img src=../f.png>", "Content-Type: text/html\r\nSet-Cookie: page=1; Path=/\r\n")});
+    server->TakeRequests();
+    NetworkScene scene;
+    scene.RunURL("dir/page.html?q#f");
+    const auto requests = server->TakeRequests();
+    const auto page = server->root + "dir/page.html?q", origin = server->root.substr(0, server->root.size() - 1);
+    const bool knowsWebP = Program() >= 0x05000000, tellsMetadata = ProgramWebKitVersion() == WebKitVersion::V616;
+    const std::string images = std::string(knowsWebP ? "image/webp," : "") + "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
+    RequireText(HeaderOf(requests, "a.png", "Accept"), images);
+    RequireText(HeaderOf(requests, "a.css", "Accept"), "text/css,*/*;q=0.1");
+    RequireText(HeaderOf(requests, "a.png", "Referer"), page);
+    RequireText(HeaderOf(requests, "b.png", "Referer"), "none");
+    RequireText(HeaderOf(requests, "c.png", "Referer"), page);
+    RequireText(HeaderOf(requests, "f.png", "Referer"), server->root);
+    RequireText(HeaderOf(requests, "a.png", "User-Agent"), HeaderOf(requests, "dir/page.html?q", "User-Agent"));
+    RequireText(HeaderOf(requests, "a.png", "Cookie"), "page=1");
+    Require(HeaderOf(requests, "c.png", "Cookie") != "page=1");
+    RequireText(HeaderOf(requests, "e.png", "Cookie"), "page=1");
+    RequireText(HeaderOf(requests, "a.png", "Origin"), "none");
+    RequireText(HeaderOf(requests, "d.png", "Origin"), origin);
+    RequireText(HeaderOf(requests, "e.png", "Origin"), origin);
+    RequireText(HeaderOf(requests, "a.png", "Upgrade-Insecure-Requests"), "none");
+    RequireText(HeaderOf(requests, "a.png", "Sec-Fetch-Dest"), tellsMetadata ? "image" : "none");
+    RequireText(HeaderOf(requests, "a.css", "Sec-Fetch-Dest"), tellsMetadata ? "style" : "none");
+    RequireText(HeaderOf(requests, "a.png", "Sec-Fetch-Mode"), tellsMetadata ? "no-cors" : "none");
+    RequireText(HeaderOf(requests, "d.png", "Sec-Fetch-Mode"), tellsMetadata ? "cors" : "none");
+    RequireText(HeaderOf(requests, "a.png", "Sec-Fetch-Site"), tellsMetadata ? "same-origin" : "none");
+    RequireText(HeaderOf(requests, "c.png", "Sec-Fetch-Site"), tellsMetadata ? "cross-site" : "none");
+
+    server->Serve("cookie.png", {ImageOf("Set-Cookie: file=1; Path=/\r\n")});
+    server->Serve("cookie.html", {PageOf("<img src=http://localhost" + port + "cookie.png>")});
+    server->Serve("after.html", {PageOf("<img src=http://localhost" + port + "c.png><img crossorigin src=http://localhost" + port + "d.png>")});
+    scene.RunURL("cookie.html");
+    server->TakeRequests();
+    scene.RunURL("after.html");
+    const auto later = server->TakeRequests();
+    RequireText(HeaderOf(later, "c.png", "Cookie"), "file=1");
+    RequireText(HeaderOf(later, "d.png", "Cookie"), "none");
+}
+
+void TestProgramsBefore500() {
+    if (Program() != 0x05000000) return;
+    ProgramSdk::Use(0x03000000);
+    TestDomains();
+    TestHeadersOfFiles();
+    ProgramSdk::Use(0x05000000);
+}
+
+void TestOpenFiles() {
+    ServeFiles();
+    const auto runWith = [](const std::string& file, std::string_view body) {
+        server->Serve(file, {Later(file.ends_with("css") ? SheetOf("@import 'b.css';") : ImageOf())});
+        server->Serve("open.html", {PageOf(body)});
+        server->TakeRequests();
+        auto scene = std::make_unique<NetworkScene>();
+        scene->LoadURL("open.html");
+        scene->RunUntil({"\nparsed"});
+        std::string seen;
+        WaitUntil([&] { return (seen += " " + Sorted(server->TakeRequests())).find(file) != std::string::npos; }, __LINE__);
+        return scene;
+    };
+    for (const auto& [file, body] : {std::pair{"late.png", "<img src=late.png>"}, {"late.css", "<link rel=stylesheet href=late.css>"}, {"late.css", "<style>@import 'late.css';</style>"}}) {
+        const auto scene = runWith(file, body);
+        Require(scene->events.find("\nfinish") == std::string::npos);
+        Require(WKPageGetEstimatedProgress(scene->page) < 1);
+        server->Release();
+        scene->RunUntil({"\nfinish"});
+        RequireText(EventNames(scene->Take()), "action, start, response shown, commit, parsed, finish");
+        RequireText(Sorted(server->TakeRequests()), std::string_view(file) == "late.css" ? "b.css" : "");
+    }
+    const auto scene = runWith("late.png", "<link rel=preload as=image href=late.png>");
+    scene->RunUntil({"\nfinish"});
+    server->Release();
+}
+
+void TestStop() {
+    server->Serve("never.png", {Never()});
+    server->Serve("never.html", {PageOf("<title>Never</title><img src=never.png>")});
+    server->Serve("a.html", {PageOf("<title>A</title><p>a")});
+    const auto open = [](NetworkScene& scene) {
+        scene.LoadURL("never.html");
+        scene.RunUntil({"\nparsed"});
+        WaitUntil([] { return server->waitingAnswers == 1; }, __LINE__);
+        scene.Take();
+    };
+    NetworkScene scene;
+    scene.ListenToState();
+    open(scene);
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+    RequirePart(scene.events, "\nbroken WebKitErrorDomain 302 'Load request cancelled' never.html | never.html - never.html - 1.00");
+    RequirePart(scene.events, "\nloading");
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+    RequireText(TitleOf(scene), "Never");
+
+    open(scene);
+    const auto events = scene.RunURL("a.html");
+    Require(events.find("\nbroken") == std::string::npos && events.find("\nfail") == std::string::npos);
+    RequirePart(events, "\nstart | a.html a.html never.html - 0.50");
+    RequirePart(events, "\nfinish | a.html - a.html - 1.00");
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+
+    server->Serve("cut.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n<title>T</title><img src=late.png>" + std::string(1100, ' ')}});
+    server->Serve("late.png", {Later(ImageOf())});
+    server->TakeRequests();
+    scene.Take();
+    scene.LoadURL("cut.html");
+    std::string seen;
+    WaitUntil([&] { return (seen += " " + Sorted(server->TakeRequests())).find("late.png") != std::string::npos; }, __LINE__);
+    RunUntilIdle();
+    Require(scene.events.find("\nbroken") == std::string::npos);
+    server->Release();
+    scene.RunUntil({"\nbroken"});
+    RequirePart(scene.events, "\nbroken CurlErrorDomain 18 'Transferred a partial file' cut.html | cut.html - cut.html - 1.00");
+    Require(scene.events.find("\nparsed") == std::string::npos);
+}
+
+void TestLocalFiles() {
+    const Folder folder;
+    server->Serve("b.css", {SheetOf("")});
+    folder.Write("local.html", "<title>Local</title><link rel=stylesheet href=in/local.css><img src=a.png><img src=missing.png>");
+    folder.Write("in/local.css", "@import '" + server->root + "b.css'; @import 'next.css'; @import 'missing.css';");
+    folder.Write("in/next.css", "@import url(" + server->root + "b.css?next);");
+    server->Serve("b.css?next", {SheetOf("")});
+    server->TakeRequests();
+    NetworkScene scene;
+    scene.Load("file:///page/local.html");
+    scene.RunUntil({"\nfinish"});
+    const auto requests = server->TakeRequests();
+    RequireText(Sorted(requests), "b.css b.css?next");
+    for (const auto& request : requests) RequireText(HeaderOf({request}, PathOf(request), "Referer"), "none");
+    RequireText(TitleOf(scene), "Local");
+}
+
+void TestImagesOff() {
+    ServeFiles();
+    server->Serve("off.html", {PageOf("<title>Off</title><img src=a.png><img src=http://one.localhost:1/a.png><link rel=stylesheet href=b.css><noscript><img src=c.png></noscript>")});
+    NetworkScene scene;
+    const auto* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+    const auto requests = [&] {
+        server->TakeRequests();
+        RequirePart(scene.RunURL("off.html"), "\nfinish");
+        return Sorted(server->TakeRequests());
+    };
+    WKPreferencesSetLoadsImagesAutomatically(preferences, false);
+    RequireText(requests(), "b.css off.html");
+    WKPreferencesSetLoadsImagesAutomatically(preferences, true);
+    RequireText(requests(), "a.png b.css off.html");
+    WKPreferencesSetJavaScriptEnabled(preferences, false);
+    RequireText(requests(), "a.png b.css c.png off.html");
+}
+
+void TestManySlowFiles() {
+    std::string body = "<title>Many</title>";
+    for (const std::string host : {"127.0.0.1", "localhost", "one.localhost", "two.localhost"}) {
+        for (int index = 0; index < 10; ++index) body += "<img src=http://" + host + server->root.substr(16) + "never.png?" + std::to_string(index) + ">";
+    }
+    for (int index = 0; index < 10; ++index) server->Serve("never.png?" + std::to_string(index), {Never()});
+    server->Serve("many.html", {PageOf(body)});
+    for (const bool closes : {false, true}) {
+        {
+            NetworkScene scene;
+            scene.LoadURL("many.html");
+            WaitUntil([] { return server->waitingAnswers == kConnections; }, __LINE__);
+            RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "17");
+            if (closes) WKPageClose(scene.page);
+            else RequirePart(scene.RunURL("a.html"), "\nfinish");
+        }
+        WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+        RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "0");
+    }
+}
+
+}  // namespace
+
+int main() {
+    RunNetworkTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestStop, &TestLocalFiles, &TestImagesOff, &TestManySlowFiles});
+}
