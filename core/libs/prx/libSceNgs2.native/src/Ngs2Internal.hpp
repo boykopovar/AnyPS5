@@ -547,6 +547,8 @@ const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, c
 void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl control);
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id);
 std::uint32_t Ngs2CustomChannelMixerIndex(const Ngs2Voice& voice, std::uint32_t id);
+bool Ngs2IsCustomModuleFilter(const Ngs2Voice& voice, std::uint32_t index);
+Ngs2SamplerVoiceFilterParam Ngs2CustomFilterParam(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 void Ngs2CheckMasteringModuleParam(const Ngs2VoiceParamHeader& param);
 bool Ngs2IsMasteringModuleParam(const Ngs2Voice& voice, std::uint32_t id);
 bool Ngs2HasCustomModule(const Ngs2Rack& rack, std::uint32_t moduleId);

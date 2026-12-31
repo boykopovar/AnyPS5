@@ -915,6 +915,11 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         Ngs2CustomChannelMixerIndex(voice, param.id);
         return CopyParam(param);
     }
+    if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER) {
+        const auto filter = Ngs2CustomFilterParam(voice, param);
+        if (!Ngs2IsCustomModuleFilter(voice, filter.index)) CheckFilter(voice, filter);
+        return CopyParam(param);
+    }
     throw std::runtime_error("NGS2: this buffered voice parameter is not implemented");
 }
 

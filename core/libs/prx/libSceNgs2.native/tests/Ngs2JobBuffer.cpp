@@ -1319,6 +1319,17 @@ static void TestBufferedCustomChannelMixer() {
     });
 }
 
+static void TestBufferedCustomFilter() {
+    RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_FILTER, [](std::uintptr_t voice, bool first) {
+        Ngs2CustomVoiceFilterParam filter{};
+        filter.type = 1;
+        filter.param.fcq.frequency = first ? 800.0f : 3000.0f;
+        filter.param.fcq.q = 0.707f;
+        filter.param.fcq.level = 1.0f;
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER, filter);
+    });
+}
+
 static void TestBufferedExitLoop() {
     static const auto pcm = [] {
         std::array<std::int16_t, 192> values{};
@@ -1464,7 +1475,8 @@ int main(int argc, char** argv) {
     TestBufferedEmptyMatrixLevels();
     TestBufferedPortDelay();
     TestBufferedCustomChannelMixer();
-    cases += 10;
+    TestBufferedCustomFilter();
+    cases += 11;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
     return 0;
 }
