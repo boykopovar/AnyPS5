@@ -558,6 +558,12 @@ std::optional<RegisterMove> quadRegisterMove(const std::uint8_t* code, const Ins
     return info.Opcode == 0x89 ? RegisterMove{rm, reg} : RegisterMove{reg, rm};
 }
 
+bool isPadding(const Insn& insn) {
+    const auto& info = insn.Info;
+    if (info.IsTwoByteOpcode) return info.Opcode == 0x1f || info.Opcode == 0x0b;
+    return info.Opcode == 0xcc || (info.Opcode == 0x90 && (info.RexPrefix & 1) == 0);
+}
+
 bool switchDispatch(const std::vector<std::uint8_t>& seg, const std::vector<Insn>& body, const std::size_t k) {
     const auto& jump = body[k].Info;
     if (jump.IsTwoByteOpcode || jump.Opcode != 0xff || !jump.HasModRm || ((jump.ModRmByte >> 3) & 7) != 4) return false;
@@ -770,6 +776,11 @@ std::optional<TrampolineSite> relocateLeaf(
                 return std::nullopt;
             }
             indirectExits.insert(k);
+        }
+        for (std::size_t k = 0; !indirectExits.empty() && k < body.size(); ++k) {
+            if (depthAt[k] || isPadding(body[k])) continue;
+            refusal = "switch dispatch, whose cases would run in the original code unframed";
+            return std::nullopt;
         }
         if (rspFromRegister && !poppedSlots.empty()) {
             refusal = "rsp set from a register below a pushed register";
@@ -1375,15 +1386,18 @@ void frameSegment(
         const auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd);
         return table == dataRanges.end() || table->Begin >= end ? end : static_cast<std::size_t>(std::max<std::uint64_t>(table->Begin, begin));
     };
-    std::vector<std::pair<std::size_t, std::size_t>> taken;
+    std::vector<bool> taken(segSize);
+    const auto take = [&](const std::size_t begin, const std::size_t length) {
+        std::fill_n(taken.begin() + static_cast<std::ptrdiff_t>(begin), std::min(length, segSize - begin), true);
+    };
     for (const auto& site : existing) {
         if (site.Address < ph.MappedAddress || site.Address - ph.MappedAddress >= segSize) continue;
-        const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
-        taken.emplace_back(at, at + site.Length);
+        take(static_cast<std::size_t>(site.Address - ph.MappedAddress), site.Length);
     }
+    for (const auto& [begin, end] : reserved) take(begin, end - begin);
     const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
-        const auto overlaps = [&](const auto& range) { return begin < range.second && range.first < end; };
-        return std::any_of(taken.begin(), taken.end(), overlaps) || std::any_of(reserved.begin(), reserved.end(), overlaps);
+        const auto last = taken.begin() + static_cast<std::ptrdiff_t>(end);
+        return std::find(taken.begin() + static_cast<std::ptrdiff_t>(begin), last, true) != last;
     };
     const auto targetInside = [&](const std::size_t begin, const std::size_t end) {
         const auto hit = targets.upper_bound(begin);
@@ -1418,7 +1432,7 @@ void frameSegment(
         site.ReturnBranchOffset = code.size();
         code.insert(code.end(), std::begin(kJumpBack), std::end(kJumpBack));
         site.Body = std::move(code);
-        taken.emplace_back(begin, end);
+        take(begin, end - begin);
         sites.push_back(std::move(site));
     };
     for (const auto& function : functions) {
@@ -2514,8 +2528,8 @@ void frameSegment(
                     islandEnd = body[last].Offset + body[last].Length;
                 }
                 addSite(*g.Island, islandEnd, std::move(stub.first), std::move(stub.second));
-                if (g.Moved) taken.emplace_back(body[g.Moved->first].Offset, body[g.Moved->second - 1].Offset + body[g.Moved->second - 1].Length);
-                taken.emplace_back(g.Begin, g.End);
+                if (g.Moved) take(body[g.Moved->first].Offset, body[g.Moved->second - 1].Offset + body[g.Moved->second - 1].Length - body[g.Moved->first].Offset);
+                take(g.Begin, g.End - g.Begin);
                 displacements.push_back({ph.Offset + g.Begin, ShortJumpOver(g.End - g.Begin, static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin))});
                 ++report.IslandStubs;
             }
@@ -2578,7 +2592,7 @@ void frameSegment(
         std::size_t operands = 0;
         if (refusal == nullptr) {
             if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {
-                taken.emplace_back(start, site->Length + start);
+                take(start, site->Length);
                 sites.push_back(std::move(*site));
                 ++report.Relocated;
                 report.RelocatedOperands += operands;

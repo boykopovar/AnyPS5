@@ -997,6 +997,45 @@ void packedFloatDccClearTests() {
     }
 }
 
+void packed16DccClearTests() {
+    alignas(64) std::array<std::uint8_t, 4> keys{};
+    GuestTextureResource resource{};
+    resource.width = 16;
+    resource.height = 16;
+    resource.dccAddress = reinterpret_cast<std::uint64_t>(keys.data());
+    const auto check = [&](std::uint32_t format, bool alphaOnMsb, std::uint8_t key, std::uint16_t expected) {
+        resource.format = format;
+        resource.dccAlphaOnMsb = alphaOnMsb;
+        keys.fill(key);
+        const auto name = "guest format " + std::to_string(format) + " under DCC key " + std::to_string(key) + (alphaOnMsb ? " with alpha on the MSB" : " with alpha on the LSB");
+        const auto proved = TextureClearKeys(resource, 1024);
+        Require(proved != DccKeys::Uncompressed, name + " is read as stored");
+        std::array<std::uint16_t, 8> texels{};
+        texels.fill(0x5a5au);
+        ReadTextureSurface(resource, proved, std::as_writable_bytes(std::span(texels)));
+        for (const auto texel : texels) Require(texel == expected, name + " read the wrong clear texel");
+    };
+    for (const auto alphaOnMsb : {false, true}) {
+        for (const std::uint32_t format : {133u, 135u, 136u}) {
+            check(format, alphaOnMsb, 0x00, 0x0000u);
+            check(format, alphaOnMsb, 0xc0, 0xffffu);
+        }
+    }
+    check(135u, false, 0x40, 0x0001u);
+    check(135u, false, 0x80, 0xfffeu);
+    check(135u, true, 0x40, 0xf800u);
+    check(135u, true, 0x80, 0x07ffu);
+    check(136u, false, 0x40, 0x000fu);
+    check(136u, false, 0x80, 0xfff0u);
+    check(136u, true, 0x40, 0xf000u);
+    check(136u, true, 0x80, 0x0fffu);
+    resource.format = 133u;
+    for (const std::uint8_t key : {std::uint8_t{0x40}, std::uint8_t{0x80}}) {
+        keys.fill(key);
+        Require(TextureClearKeys(resource, 1024) == DccKeys::Uncompressed, "a 5_6_5 texture, which has no alpha channel, encoded a DCC clear code that sets alpha apart from color");
+    }
+}
+
 void fillContractTests() {
     std::array<std::uint32_t, 4> texels;
     texels.fill(0xdeadbeefu);
@@ -1227,6 +1266,7 @@ void RunTextureFormatTests() {
     replacedCopyTests();
     htileDescriptorProofTests();
     packedFloatDccClearTests();
+    packed16DccClearTests();
     fillContractTests();
     singleComponentDccClearTests();
     gcnBufferFormatTests();

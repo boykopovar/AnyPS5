@@ -925,8 +925,8 @@ class ProgressTests(unittest.TestCase):
             self.assertNotIn("shared_sources", groups[dummy.name])
             self.assertEqual((data["done"], data["total"]), (1, 1))
             html = progress.table("Libraries", "Library", data)
-            self.assertIn(f'<td>{alias.name}</td><td colspan="3">Shared sources:', html)
-            self.assertIn(f'<td>{dummy.name}</td><td colspan="3">No exports</td>', html)
+            self.assertIn(f'<th scope="row">{alias.name}</th><td colspan="3">Shared sources:', html)
+            self.assertIn(f'<th scope="row">{dummy.name}</th><td colspan="3">No exports</td>', html)
             self.assertNotIn("<td>0</td>", html)
 
 
@@ -954,6 +954,19 @@ class ProgressTests(unittest.TestCase):
         ])
         shaders = {"done": 2, "total": 4, "percent": 50.0, "groups": [], "extra": []}
         return libraries, shaders
+
+    def test_page_describes_the_map_and_names_the_library_of_each_count(self):
+        page = progress.summary(*self.library_snapshot())
+        description = re.search(r'<img src="progress\.svg" alt="([^"]+)">', page)[1]
+        self.assertIn("System libraries: 66.67% (4/6)", description)
+        self.assertIn("System libraries table", description)
+        rows = page.partition("<h2>System libraries</h2>")[2].partition("</table>")[0].split("<tr")[2:]
+        cells = [re.findall(r'<(th scope="row"|t[hd])[^>]*>(.*?)</t[hd]>', row) for row in rows]
+        self.assertEqual([row[0] for row in cells],
+                         [('th scope="row"', name) for name in ("libScePad", "libScePad.native", "libSceVideoOut", "Total")])
+        self.assertEqual([value for _, value in cells[2]], ["libSceVideoOut", "3", "4", "75%"])
+        self.assertEqual([value for _, value in cells[3]], ["Total", "4", "6", "66.67%"])
+        self.assertTrue(all(tag == "td" for row in cells for tag, _ in row[1:]))
 
     def run_main(self, argv, libraries, shaders):
         stdout = io.StringIO()
@@ -1013,6 +1026,18 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("the output directory is required", stderr.getvalue())
 
+    def test_progress_map_links_to_standalone_svg(self):
+        libraries, shaders = self.library_snapshot()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            progress.write_site(output, libraries, shaders)
+            page = (output / "progress.html").read_text(encoding="utf-8")
+            link = re.search(r'<a href="([^"]+)"><img src="progress\.svg" alt="([^"]+)"></a>', page)
+            self.assertIsNotNone(link)
+            self.assertEqual(link[1], "progress.svg")
+            self.assertIn("progress map", link[2].lower())
+            self.assertIn("<title>libScePad:", (output / link[1]).read_text(encoding="utf-8"))
+
     def test_module_filter_is_what_the_site_writes(self):
         libraries, shaders = self.library_snapshot()
         with tempfile.TemporaryDirectory() as directory:
@@ -1032,6 +1057,14 @@ class ProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.run_main(["--root", directory, "--json"], libraries, shaders)
         self.assertEqual(progress.PRX, original)
+
+    def test_progress_tables_keep_counts_readable_at_narrow_widths(self):
+        page = progress.summary(*self.library_snapshot())
+        css = page.partition("<style>")[2].partition("</style>")[0]
+        narrow = css.partition("@media(max-width:1032px)")[2]
+        self.assertIn("table{overflow-wrap:anywhere}", narrow)
+        self.assertIn("td:not(:first-child,[colspan],.names){white-space:nowrap}", narrow)
+        self.assertIn("@media(max-width:480px){th,td{padding:2px}}", narrow)
 
     def test_compare_stays_a_report_of_two_snapshots(self):
         def snapshot(names):
