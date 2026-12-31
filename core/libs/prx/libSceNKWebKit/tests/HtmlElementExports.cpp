@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/tests/ElementTestSupport.hpp"
 
 #include <iterator>
+#include <thread>
 
 namespace {
 
@@ -23,6 +24,18 @@ void TestTitleAndDirection() {
     for (const std::string_view id : {"b", "c", "f", "g"}) Require(!direction(id)->string.impl);
     Require(!_ZNK7WebCore11HTMLElement3dirEv(CreateWith(*document, ElementName::HTML_div, NodeName::dirAttr, WtfAbi::MakeString(u"\u017ftr")).Get())->string.impl);
     Require(!_ZNK7WebCore11HTMLElement3dirEv(CreateWith(*document, ElementName::HTML_div, NodeName::dirAttr, WtfAbi::MakeString(u"\u0012tl")).Get())->string.impl);
+}
+
+void TestDirectionOfWideAtoms() {
+    std::thread([] {
+        const auto wideAtom = [](std::u16string_view text) { return WtfAbi::AtomFrom(_ZN3WTF10StringImpl6createEPKDsj(text.data(), static_cast<unsigned>(text.size()))); };
+        const String leftToRight = wideAtom(u"ltr"), rightToLeft = wideAtom(u"rtl"), automatic = wideAtom(u"auto");
+        for (const String* const atom : {&leftToRight, &rightToLeft, &automatic}) Require(!WtfAbi::ViewOf(atom->impl).is8Bit);
+        const auto document = Parse(u"<div id=a dir=LTR></div><div id=b dir=rtl></div><div id=c dir=auto></div><div id=d dir=x></div>");
+        const auto direction = [&](std::string_view id) { return _ZNK7WebCore11HTMLElement3dirEv(ById(*document, id))->string.impl; };
+        Require(direction("a") == leftToRight.impl && direction("b") == rightToLeft.impl && direction("c") == automatic.impl && !direction("d"));
+        Require(_ZNK7WebCore8Document3dirEv(Parse(u"<html dir=RTL>").Get())->string.impl == rightToLeft.impl);
+    }).join();
 }
 
 void TestInheritedStates() {
@@ -132,6 +145,7 @@ void TestStops() {
 
 void Tests() {
     TestTitleAndDirection();
+    TestDirectionOfWideAtoms();
     TestInheritedStates();
     TestContentEditable();
     TestKeyboardHints();
