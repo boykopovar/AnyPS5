@@ -636,7 +636,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     if (input.Executable) segments.push_back({"__PAGEZERO", 0, 0, 0, {}, {}});
     segments.push_back({"__TEXT", 0, LoadRva, VmProtRead | VmProtExecute, {}, {}});
     const auto guestSegments = segments.size();
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
     for (const auto& trap : tls.GsTraps) {
         const auto target = tls.BranchTargets.upper_bound(trap.Rva);
         if (target != tls.BranchTargets.end() && *target < trap.Rva + trap.Length)

@@ -42,7 +42,7 @@ void TranslationContext::bufferLoadToLds(const RdnaInstruction& inst, const Memo
     IrValue& target = ir.IAdd(ir.IAdd(base, ir.ShiftLeftLogical(lane, ir.Constant(2u))), ir.Constant(inst.memoryOffset));
     IrValue& active = ir.LogicalAnd(ir.GetExec(), ir.ULessThan(target, ir.Constant(bufferLdsBytes)));
     MemoryInfo ldsMemory = memory;
-    ldsMemory.lds = true;
+    ldsMemory.ignoresPrevious = true;
     IrValue* previous = &ir.Constant(0u);
     IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &active}, addMemoryInfo(ldsMemory, inst.programCounter));
     IrValue& dword = memory.dataBits == 32u ? loaded : widenSubdword(&loaded, memory.dataBits, memory.dataSigned).Value();
@@ -59,6 +59,7 @@ bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
     if (inst.addr64) return flatLoad(inst);
     MemoryInfo memory = bufferMemoryInfoFromInstruction(inst);
     memory.coherent = inst.glc || inst.dlc;
+    memory.ignoresPrevious = bufferLoadsIgnorePrevious;
     IrOpcode opcode;
     switch (memory.dataBits) {
     case 8u:
@@ -99,7 +100,7 @@ bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
     IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &exec}, addMemoryInfo(memory, inst.programCounter));
     if (memory.dataBits != 32u) {
         IrU32 widened = widenSubdword(&loaded, memory.dataBits, memory.dataSigned);
-        if (!GcnGuestShaders()) {
+        if (!memory.ignoresPrevious && !GcnGuestShaders()) {
             IrValue& type = ir.BitwiseAnd(ir.ShiftRightLogical(*resource->Argument(3u), ir.Constant(30u)), ir.Constant(3u));
             widened = IrU32(ir.Select(ir.IEqual(type, ir.Constant(2u)), *previous, widened.Value()));
         }
@@ -118,6 +119,7 @@ bool TranslationContext::bufferLoadFormatD16(const RdnaInstruction& inst) {
     MemoryInfo memory = bufferMemoryInfoFromInstruction(inst);
     memory.coherent = inst.glc || inst.dlc;
     memory.d16 = true;
+    memory.ignoresPrevious = bufferLoadsIgnorePrevious;
     static constexpr std::array<IrOpcode, 4> opcodes{IrOpcode::LoadBufferU32, IrOpcode::LoadBufferU32x2, IrOpcode::LoadBufferU32x3, IrOpcode::LoadBufferU32x4};
     const std::uint32_t count = memory.dataDwords;
     if (count == 0u || count > opcodes.size()) {
@@ -150,11 +152,12 @@ bool TranslationContext::bufferLoadFormatD16(const RdnaInstruction& inst) {
 }
 
 IrValue* TranslationContext::bufferPreviousValue(const RdnaInstruction& inst, const MemoryInfo& memory) {
+    const auto previousWord = [&](const RdnaOperand& operand) { return memory.ignoresPrevious ? &ir.Constant(0u) : readOperand(operand, IrType::U32); };
     if (!memory.d16) {
-        if (memory.dataDwords <= 1u) return readOperand(inst.destination, IrType::U32);
+        if (memory.dataDwords <= 1u) return previousWord(inst.destination);
         std::array<IrValue*, 4> previous{};
         for (std::uint32_t component = 0u; component < memory.dataDwords; ++component) {
-            previous[component] = readOperand(offsetOperand(inst.destination, component), IrType::U32);
+            previous[component] = previousWord(offsetOperand(inst.destination, component));
         }
         switch (memory.dataDwords) {
         case 2u:
@@ -165,10 +168,10 @@ IrValue* TranslationContext::bufferPreviousValue(const RdnaInstruction& inst, co
             return &ir.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {previous[0], previous[1], previous[2], previous[3]});
         }
     }
-    if (memory.dataDwords <= 1u) return readOperand(inst.destination, IrType::U32);
+    if (memory.dataDwords <= 1u) return previousWord(inst.destination);
     std::array<IrValue*, 4> halves{};
     for (std::uint32_t half = 0u; half < memory.dataDwords; ++half) {
-        IrValue& word = *readOperand(plainOperand(offsetOperand(inst.destination, half / 2u)), IrType::U32);
+        IrValue& word = *previousWord(plainOperand(offsetOperand(inst.destination, half / 2u)));
         halves[half] = half % 2u == 0u
             ? &ir.BitwiseAnd(word, ir.Constant(0xffffu))
             : &ir.ShiftRightLogical(word, ir.Constant(16u));
