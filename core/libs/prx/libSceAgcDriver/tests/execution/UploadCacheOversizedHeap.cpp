@@ -23,11 +23,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -318,6 +320,50 @@ void WithinCollectEpoch(const Context& context) {
     Expect(context, *memories.back(), heap);
 }
 
+class DuringRead {
+public:
+    DuringRead(std::uint64_t address, std::function<void()> run) : previous(AgcDriver::GuestMemory::CurrentFlushHook()) {
+        at = address;
+        action = std::move(run);
+        AgcDriver::GuestMemory::SetFlushHook(&Flush);
+    }
+
+    ~DuringRead() {
+        AgcDriver::GuestMemory::SetFlushHook(previous);
+        action = nullptr;
+    }
+
+    DuringRead(const DuringRead&) = delete;
+    DuringRead& operator=(const DuringRead&) = delete;
+
+    static bool Ran() { return !action; }
+
+private:
+    static void Flush(std::uint64_t address, std::size_t bytes) {
+        if (!action || at < address || at - address >= bytes) return;
+        std::exchange(action, nullptr)();
+    }
+
+    void (*previous)(std::uint64_t, std::size_t);
+    static inline std::uint64_t at = 0;
+    static inline std::function<void()> action;
+};
+
+void WrittenDuringCopy(const Context& context) {
+    Heap heap;
+    GuestBufferMemory first(context), second(context);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    VkBuffer old = VK_NULL_HANDLE;
+    {
+        const DuringRead store(heap.Address() + LastPage, [&] { heap.Words(0)[5] = Stored; });
+        old = Upload(first, heap);
+        Require(DuringRead::Ran(), "the test did not store into the heap while it was copied");
+    }
+    Expect(context, first, heap);
+    Require(Upload(second, heap) != old, "a heap written while it was copied kept that copy within a collect epoch");
+    Expect(context, second, heap, 20);
+}
+
 void OnOwnThread(const Context& context, void (*run)(const Context&)) {
     std::exception_ptr failure;
     std::thread([&] {
@@ -445,6 +491,7 @@ int main(int argc, char** argv) {
             {"heap read through addresses", Addressed},
             {"heap on a device without buffer addresses", WithoutAddresses},
             {"heap used again within a collect epoch", [](const Context& context) { OnOwnThread(context, WithinCollectEpoch); }},
+            {"heap written while it is copied", [](const Context& context) { OnOwnThread(context, WrittenDuringCopy); }},
             {"heap beside an unwatched one", BesideUnwatched},
             {"heap beside small uploads", BesideSmall},
             {"heap beside as many small uploads as are kept", AtEntryLimit},
