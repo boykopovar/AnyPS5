@@ -608,6 +608,17 @@ class SafeCopyWrapperTests(unittest.TestCase):
             ("sceExampleTemplateCall", "info", ["member"]),
         ])
 
+    def test_a_namespace_qualified_address_only_name_keeps_the_exemption_off(self):
+        source = (
+            "int APS5_VABI sceExampleQualified(Info* info) { return Other::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleGlobal(Info* info) { return ::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleNested(Info* info) { return Other::Inner::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleQualified", "info", ["member"]),
+            ("sceExampleNested", "info", ["member"]),
+        ])
+
     def test_an_object_like_macro_named_like_an_address_only_callee_is_not_exempt(self):
         files = {
             "libSceExample/Export.cpp": (
