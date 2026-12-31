@@ -194,7 +194,7 @@ void ProcessMetaElement(const Element& meta) {
         document.contentLanguage = String(content);
     }
     const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(header, "content-security-policy");
-    if (isPolicy && IsDescendantOf(meta, HeadOf(document))) ApplyMetaPolicy(document, *content);
+    if (isPolicy && IsDescendantOf(meta, HeadOf(document))) ApplyMetaPolicy(meta, *content);
 }
 
 }

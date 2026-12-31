@@ -14,6 +14,7 @@ struct Address {
     std::string host;
     std::optional<std::uint16_t> port;
     std::u16string path;
+    bool isRedirected{};
 };
 
 enum class Answer : std::uint8_t { Blocked, Allowed, Unknown };
@@ -21,6 +22,7 @@ enum class Answer : std::uint8_t { Blocked, Allowed, Unknown };
 std::u16string DecodePath(const WtfAbi::StringView& path);
 Address AddressOf(const WtfAbi::URL& url);
 void UpgradeScheme(WtfAbi::URL& url);
+bool MatchesIntegrity(const WtfAbi::StringView& metadata, std::string_view content);
 
 class PolicySet {
 public:
@@ -38,7 +40,9 @@ public:
     bool AllowsStyleAttribute(std::u16string_view nonce, std::string_view content) const;
     Answer AllowsScript(const Address& address, std::u16string_view nonce, std::span<const Digest> integrity) const;
     Answer AllowsStyleSheet(const Address& address, std::u16string_view nonce) const;
+    Answer AllowsImage(const Address& address) const;
     Answer AllowsBase(const Address& address) const;
+    bool BlocksMixedContent() const;
 
 private:
     using Directives = std::initializer_list<Directive>;

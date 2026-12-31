@@ -90,6 +90,7 @@
 #include "prx/libSceNKWebKit/include/HtmlSpaceTrimExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -143,6 +144,15 @@ bool HasTitleText(const Document& document) {
     return false;
 }
 
+}
+
+ContentPolicy::Answer IsAddressSecure(const Document& document, const WtfAbi::URL& url) {
+    const auto* page = LoadedPageOf(document);
+    if (!page || !MayHaveHttpsOrigin(document)) return ContentPolicy::Answer::Allowed;
+    const auto security = SecurityOf(*page, url);
+    if (security == Security::Secure) return ContentPolicy::Answer::Allowed;
+    const bool isUnknown = security == Security::Unknown || UnsupportedStateOf(document).isOriginUnknown;
+    return isUnknown ? ContentPolicy::Answer::Unknown : ContentPolicy::Answer::Blocked;
 }
 
 void CheckFormAction(const Element& form) {

@@ -14,13 +14,17 @@ struct DocumentPolicy {
     ContentPolicy::PolicySet policies;
     bool isHeaderDelivered{};
     bool upgradesRequests{};
+    const Element* upgradingMeta{};
 };
 
 DocumentPolicy& PolicyOf(Document& document);
 
 void ApplyResponsePolicies(Document& document);
-void ApplyMetaPolicy(Document& document, const StringImpl& content);
+void ApplyMetaPolicy(const Element& meta, const StringImpl& content);
 
+ContentPolicy::Answer IsAddressSecure(const Document& document, const WtfAbi::URL& url);
+std::u16string NonceForLink(const Element& link);
+ContentPolicy::Address RequestAddressOf(const DocumentPolicy& policy, WebCoreAbi::OwnedUrl url);
 ContentPolicy::Answer AllowsBaseUrl(Document& document, const WtfAbi::URL& url);
 ScriptDecision DecideScript(const Element& script, const StringImpl* address, bool isModule);
 

@@ -160,7 +160,7 @@ bool MatchesPort(const Source& source, const Address& address) {
 }
 
 bool MatchesPath(const Source& source, const Address& address) {
-    if (source.path.empty()) return true;
+    if (source.path.empty() || address.isRedirected) return true;
     return source.path.back() == '/' ? address.path.starts_with(source.path) : address.path == source.path;
 }
 
@@ -206,6 +206,13 @@ void UpgradeScheme(WtfAbi::URL& url) {
         return true;
     };
     if (!replace("http", "https")) replace("ws", "wss");
+}
+
+bool MatchesIntegrity(const WtfAbi::StringView& metadata, std::string_view content) {
+    const auto digests = ReadWholeIntegrity(metadata);
+    if (digests.empty()) return true;
+    const auto strongest = std::ranges::max(digests, {}, &Digest::algorithm).algorithm;
+    return std::ranges::find(digests, DigestOf(content, strongest)) != digests.end();
 }
 
 bool PolicySet::ChecksScriptsEarly() const {
@@ -259,6 +266,24 @@ Answer PolicySet::AllowsStyleSheet(const Address& address, std::u16string_view n
     if (bypasses(address) || allowsNonce(StyleElementDirectives, nonce)) return Answer::Allowed;
     const bool isBefore613 = ProgramWebKitVersion() == WebKitVersion::V610;
     return askEnforced(StyleDirectives, [&](const SourceList& list) { return !isBefore613 && HasNonce(list, nonce) ? Answer::Allowed : match(list, address); });
+}
+
+Answer PolicySet::AllowsImage(const Address& address) const {
+    if (bypasses(address)) return Answer::Allowed;
+    Answer result = Answer::Allowed;
+    for (const auto& policy : m_policies) {
+        if (policy->type != HeaderType::Enforce) continue;
+        const SourceList* const list = FindList(*policy, {Directive::ImageSource, Directive::DefaultSource});
+        if (!list || (list->allowsStar && address.scheme == "data" && policy->sourceLists.contains(Directive::ImageSource))) continue;
+        const Answer answer = match(*list, address);
+        if (answer == Answer::Blocked) return answer;
+        if (answer == Answer::Unknown) result = answer;
+    }
+    return result;
+}
+
+bool PolicySet::BlocksMixedContent() const {
+    return std::ranges::any_of(m_policies, [](const auto& policy) { return policy->type == HeaderType::Enforce && policy->Has(Directive::BlockAllMixedContent); });
 }
 
 Answer PolicySet::AllowsBase(const Address& address) const {

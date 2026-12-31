@@ -217,12 +217,6 @@ bool IsEmpty(const WtfAbi::URL& url) {
     return !url.impl || !url.impl->length;
 }
 
-OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding = nullptr) {
-    OwnedUrl result;
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
-    return result;
-}
-
 const void* UrlEncodingOf(const Document& document) {
     if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
     const LoadedPage* page = LoadedPageOf(document);
@@ -379,6 +373,12 @@ void SetDocumentUrl(Document& document, const WtfAbi::URL& url) {
     document.url = std::move(newUrl);
     document.documentURI = StringOf(document.url);
     UpdateBaseUrl(document);
+}
+
+OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding) {
+    OwnedUrl result;
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
+    return result;
 }
 
 void UpdateBaseUrl(Document& document) {

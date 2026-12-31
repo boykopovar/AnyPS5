@@ -234,13 +234,8 @@ std::u16string NonceForPolicy(const Element& element) {
     return UnitsOf(IsBefore613() ? AttributeValue(element, NodeName::nonceAttr) : NonceOf(element));
 }
 
-std::u16string NonceForSheet(const Element& link) {
-    return ProgramWebKitVersion() == WebKitVersion::V616 ? NonceForPolicy(link) : UnitsOf(AttributeValue(link, NodeName::nonceAttr));
-}
-
-Address RequestAddressOf(const DocumentPolicy& policy, OwnedUrl url) {
-    if (policy.upgradesRequests) ContentPolicy::UpgradeScheme(url);
-    return ContentPolicy::AddressOf(url);
+bool IsPreload(const Element& link) {
+    return WtfAbi::EqualsLettersIgnoringAsciiCase(AttributeValue(link, NodeName::relAttr), "preload");
 }
 
 bool IsInlineScriptAllowed(const Element& script, const PolicySet& policies) {
@@ -256,6 +251,16 @@ bool IsHandler(const Attribute& attribute) {
 
 }
 
+Address RequestAddressOf(const DocumentPolicy& policy, OwnedUrl url) {
+    if (policy.upgradesRequests) ContentPolicy::UpgradeScheme(url);
+    return ContentPolicy::AddressOf(url);
+}
+
+std::u16string NonceForLink(const Element& link) {
+    if (ProgramWebKitVersion() == WebKitVersion::V616) return NonceForPolicy(link);
+    return IsPreload(link) ? std::u16string() : UnitsOf(AttributeValue(link, NodeName::nonceAttr));
+}
+
 void ApplyResponsePolicies(Document& document) {
     const LoadedPage* const page = LoadedPageOf(document);
     if (!page) return;
@@ -269,8 +274,12 @@ void ApplyResponsePolicies(Document& document) {
     apply(page->reportOnlyPolicy, HeaderType::Report);
 }
 
-void ApplyMetaPolicy(Document& document, const StringImpl& content) {
+void ApplyMetaPolicy(const Element& meta, const StringImpl& content) {
+    Document& document = DocumentOf(meta);
+    DocumentPolicy& policy = PolicyOf(document);
+    const bool upgradedBefore = policy.upgradesRequests;
     Receive(document, &content, HeaderType::Enforce, false);
+    if (policy.upgradesRequests && !upgradedBefore) policy.upgradingMeta = &meta;
 }
 
 Answer AllowsBaseUrl(Document& document, const WtfAbi::URL& url) {
@@ -330,7 +339,9 @@ void DecideLinkedSheet(Element& link) {
     if (policy.policies.IsEmpty() || !address || UnsupportedStateOf(document).isBaseUrlUnknown) return;
     const String trimmed = _ZN7WebCore33stripLeadingAndTrailingHTMLSpacesERKN3WTF6StringE(ValueOf(link, NodeName::hrefAttr).string);
     const Address request = RequestAddressOf(policy, CompleteUrl(document, trimmed, false));
-    if (policy.policies.AllowsStyleSheet(request, NonceForSheet(link)) == Answer::Blocked) RefuseSheet(link);
+    const bool isImage = IsPreload(link) && WtfAbi::EqualsLettersIgnoringAsciiCase(AttributeValue(link, NodeName::asAttr), "image");
+    const Answer answer = isImage ? policy.policies.AllowsImage(request) : policy.policies.AllowsStyleSheet(request, NonceForLink(link));
+    if (answer == Answer::Blocked) RefuseSheet(link);
     else AcceptSheet(link);
 }
 

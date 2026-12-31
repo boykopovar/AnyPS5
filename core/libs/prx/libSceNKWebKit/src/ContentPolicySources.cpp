@@ -357,7 +357,7 @@ SourceList ReadSources(const String& directiveName, const StringView& value, IPo
     return SourceReader(directiveName, host).Read(value);
 }
 
-std::vector<Digest> ReadIntegrity(const StringView& metadata) {
+std::vector<Digest> ReadWholeIntegrity(const StringView& metadata) {
     std::vector<Digest> digests;
     Cursor text(metadata);
     for (text.SkipWhile(IsHTMLSpace); !text.AtEnd(); text.SkipWhile(IsHTMLSpace)) {
@@ -366,8 +366,14 @@ std::vector<Digest> ReadIntegrity(const StringView& metadata) {
         const unsigned end = text.Position();
         text.SkipWhile(IsNotHTMLSpace);
         if (!encoded || text.Position() != end) continue;
-        if (std::optional<Digest> digest = DecodeDigest(*encoded)) digests.push_back(std::move(*digest));
+        digests.push_back(DecodeDigest(*encoded).value_or(Digest{encoded->algorithm, {}}));
     }
+    return digests;
+}
+
+std::vector<Digest> ReadIntegrity(const StringView& metadata) {
+    auto digests = ReadWholeIntegrity(metadata);
+    std::erase_if(digests, [](const Digest& digest) { return digest.bytes.empty(); });
     return digests;
 }
 

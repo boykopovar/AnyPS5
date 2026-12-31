@@ -113,6 +113,7 @@ std::unique_ptr<Policy> ReadPolicy(const WtfAbi::StringView& header, HeaderType 
 void ReadPolicies(const WtfAbi::StringView& headers, HeaderType type, IPolicyHost& host, const std::function<void(std::unique_ptr<Policy>)>& add);
 SourceList ReadSources(const WtfAbi::String& directiveName, const WtfAbi::StringView& value, IPolicyHost& host);
 std::vector<Digest> ReadIntegrity(const WtfAbi::StringView& metadata);
+std::vector<Digest> ReadWholeIntegrity(const WtfAbi::StringView& metadata);
 bool IsReportedAsSource(const WtfAbi::StringView& name);
 
 }  // namespace NKWebKit::ContentPolicy
