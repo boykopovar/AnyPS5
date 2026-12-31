@@ -1064,6 +1064,10 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
         return float64Unary(inst, IrOpcode::FPRcp64);
     case RdnaOpcode::VRsqF64:
         return float64Unary(inst, IrOpcode::FPRsq64);
+    case RdnaOpcode::VRcpClampF64:
+        return float64Unary(inst, IrOpcode::FPRcp64, true);
+    case RdnaOpcode::VRsqClampF64:
+        return float64Unary(inst, IrOpcode::FPRsq64, true);
     case RdnaOpcode::VSqrtF64:
         return float64Unary(inst, IrOpcode::FPSqrt64);
     case RdnaOpcode::VTrigPreopF64:

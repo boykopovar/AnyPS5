@@ -26,6 +26,8 @@ constexpr std::uint32_t LinkedCallSopk = 0x16u;
 constexpr std::uint32_t CodeEndSopp = 0x1fu;
 constexpr std::uint32_t SetRegImmSopk = 0x15u;
 constexpr std::uint32_t DppSource = 0xfau;
+constexpr std::uint32_t CvtPkaccumVop2 = 0x2cu;
+constexpr std::uint32_t CvtPkaccumVop3 = 0x12cu;
 
 template <std::size_t N>
 std::optional<std::uint32_t> mapOpcode(const std::array<std::pair<std::uint16_t, std::uint16_t>, N>& table, std::uint32_t opcode) {
@@ -206,7 +208,8 @@ Encoded encodeVop3(std::span<const std::uint32_t> code, std::uint32_t index, std
     const auto mapped = opcode < 0x40u ? mapOpcode(GcnTables::Vopc, opcode) : mapOpcode(GcnTables::Vop3, opcode);
     if (!mapped) unsupported("VOP3", opcode, programCounter);
     if (opcode >= 0x200u && ((word0 >> 12u) & 0xfu) != 0u) throw UnsupportedInstructionError("GCN VOP3 opcode " + std::to_string(opcode) + " at program counter " + std::to_string(programCounter) + " sets OP_SEL bits 15:12, which are not implemented", "VOP3", opcode, __FILE__, __LINE__);
-    auto out = encodeVop3Words(word0, code[index + 1], *mapped, gcnVop3bCarryOut(opcode));
+    const auto word1 = opcode == CvtPkaccumVop3 ? replaceBits(code[index + 1], 18, 9, 0x100u + (word0 & 0xffu)) : code[index + 1];
+    auto out = encodeVop3Words(word0, word1, *mapped, gcnVop3bCarryOut(opcode));
     if (compareWritesExec(opcode)) out.compareDestination = word0 & 0xffu;
     return out;
 }
@@ -250,7 +253,7 @@ Encoded encodeVop2(std::span<const std::uint32_t> code, std::uint32_t index, std
     const auto vsrc1 = (word >> 9u) & 0xffu;
     const bool laneSelect = opcode == 0x01u || opcode == 0x02u;
     const bool carryOut = opcode == 0x25u || opcode == 0x26u || opcode == 0x27u;
-    return promoteToVop3(0x100u + opcode, vdst, src0, laneSelect ? vsrc1 : 0x100u + vsrc1, 0, carryOut, code, index, programCounter);
+    return promoteToVop3(0x100u + opcode, vdst, src0, laneSelect ? vsrc1 : 0x100u + vsrc1, opcode == CvtPkaccumVop2 ? 0x100u + vdst : 0u, carryOut, code, index, programCounter);
 }
 
 Encoded encodeVop1(std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
@@ -415,6 +418,8 @@ std::optional<RdnaOpcode> gcnOnlyOpcode(std::uint32_t word) {
         case 0x1a9u: return RdnaOpcode::VRcpLegacyF32;
         case 0x1acu: return RdnaOpcode::VRsqClampF32;
         case 0x1adu: return RdnaOpcode::VRsqLegacyF32;
+        case 0x1b0u: return RdnaOpcode::VRcpClampF64;
+        case 0x1b2u: return RdnaOpcode::VRsqClampF64;
         default: return std::nullopt;
     }
 }

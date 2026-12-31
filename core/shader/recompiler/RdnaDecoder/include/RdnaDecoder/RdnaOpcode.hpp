@@ -1172,6 +1172,8 @@ enum class RdnaOpcode : std::uint16_t {
     VRcpLegacyF32,
     VRsqLegacyF32,
     VLogClampF32,
+    VRcpClampF64,
+    VRsqClampF64,
     Count
 };
 
