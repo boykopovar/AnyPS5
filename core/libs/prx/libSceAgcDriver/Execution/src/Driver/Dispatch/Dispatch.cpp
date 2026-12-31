@@ -71,11 +71,13 @@ void NotePipelineReady(std::uint64_t address) {
 }
 
 bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader) {
+    const auto total = 2 * AsyncComputeWait();
+    if (device.ComputePipelineWaitSpent(shader, total)) return false;
     auto& budget = ComputePipelineWaitBudget();
     const auto start = std::chrono::steady_clock::now();
     const auto grant = budget.Take(start);
     if (grant.allowed <= std::chrono::steady_clock::duration{}) return false;
-    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed);
+    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed, total);
     budget.Finish(grant, std::chrono::steady_clock::now());
     return settled;
 }

@@ -1185,6 +1185,7 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesAdmitting;
+    std::map<ComputePipelineKey, std::chrono::steady_clock::duration> computePipelineWaits;
     std::set<ComputePipelineKey> computePipelinesFailed;
     ComputeFirstUses computeFirstUses;
     std::set<ComputePipelineKey> computeReplayJoins;
@@ -1685,6 +1686,7 @@ struct VulkanDevice::State {
                 computePipelines.clear();
                 computePipelinesBuilding.clear();
                 computePipelinesQueued.clear();
+                computePipelineWaits.clear();
                 computePipelinesFailed.clear();
             }
             copiedWriters->clear();
@@ -4299,30 +4301,53 @@ void VulkanDevice::ReleaseComputePipelineAhead(const ShaderRecompiler::Recompile
     state->computePipelinesQueued.erase(key);
 }
 
-bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline) {
+bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline, std::chrono::steady_clock::duration total) {
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
     if (key.identity.Empty()) return true;
-    while (true) {
-        std::shared_future<std::shared_ptr<ComputePipelineObjects>> building;
-        {
-            std::lock_guard pipelines(state->computePipelinesMutex);
-            if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key)) return true;
-            if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second.result;
-            else if (!state->computePipelinesQueued.contains(key)) return true;
-            else if (state->computePipelinesAdmitting.contains(key)) return false;
-        }
-        if (building.valid()) {
-            if (building.wait_until(deadline) == std::future_status::timeout) return false;
-            continue;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-#ifdef _WIN32
-        PreciseSleepUs(1000);
-#else
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-#endif
+    const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration reserved{};
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        auto& waited = state->computePipelineWaits[key];
+        reserved = std::max(std::min(deadline - start, total - waited), reserved);
+        waited += reserved;
     }
+    deadline = start + reserved;
+    const bool settled = [&] {
+        while (true) {
+            std::shared_future<std::shared_ptr<ComputePipelineObjects>> building;
+            {
+                std::lock_guard pipelines(state->computePipelinesMutex);
+                if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key)) return true;
+                if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second.result;
+                else if (!state->computePipelinesQueued.contains(key)) return true;
+                else if (state->computePipelinesAdmitting.contains(key)) return false;
+            }
+            if (building.valid()) {
+                if (building.wait_until(deadline) == std::future_status::timeout) return false;
+                continue;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+#ifdef _WIN32
+            PreciseSleepUs(1000);
+#else
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+        }
+    }();
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    if (settled) state->computePipelineWaits.erase(key);
+    else if (const auto waited = state->computePipelineWaits.find(key); waited != state->computePipelineWaits.end()) waited->second += std::chrono::steady_clock::now() - start - reserved;
+    return settled;
+}
+
+bool VulkanDevice::ComputePipelineWaitSpent(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::duration total) {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    const auto waited = state->computePipelineWaits.find(key);
+    return waited != state->computePipelineWaits.end() && waited->second >= total;
 }
 
 VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand) {
