@@ -238,7 +238,7 @@ void TestVolumeBoundsAndMuting(AudioOut2ContextHandle ctx) {
 
     badAttr.value = nullptr;
     badAttr.value_size = sizeof(vol2);
-    Require(sceAudioOut2PortSetAttributes(stereoPort, &badAttr, 1) == errorInvalidParam);
+    Require(sceAudioOut2PortSetAttributes(stereoPort, &badAttr, 1) == 0);
     read2[0] = 99.0f;
     read2[1] = 99.0f;
     Require(sceAudioOut2LoPortGetAttributes(stereoPort, &getAttr, 1) == 0 && read2[0] == 0.25f && read2[1] == 0.75f);

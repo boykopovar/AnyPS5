@@ -136,34 +136,16 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
     attrData.value_size = sizeof(pcmPtr);
     Require(sceAudioOut2LoPortSetAttributesEx(port, &attrData, 1) == 0);
 
-    const std::uint32_t checkerValue = 1;
-    AudioOut2Attribute checker{};
-    checker.value = &checkerValue;
-    checker.value_size = sizeof(checkerValue);
-    for (const std::uint32_t accepted : {0x0du, 0x20u, 0x36u}) {
-        checker.attribute_id = accepted;
-        Require(sceAudioOut2PortSetAttributes(port, &checker, 1) == 0);
-        Require(sceAudioOut2PortSetAttributesEx(port, &checker, 1) == 0);
-    }
-    for (const std::uint32_t extendedOnly : {0x37u, 0x38u, 0x39u}) {
-        checker.attribute_id = extendedOnly;
-        Require(sceAudioOut2PortSetAttributes(port, &checker, 1) == audioOut2ErrorInvalidParam);
-        Require(sceAudioOut2LoPortSetAttributes(port, &checker, 1) == audioOut2ErrorInvalidParam);
-        Require(sceAudioOut2PortSetAttributesEx(port, &checker, 1) == 0);
-        Require(sceAudioOut2LoPortSetAttributesEx(port, &checker, 1) == audioOut2ErrorInvalidParam);
-    }
-    for (const std::uint32_t rejected : {0x0eu, 0x1fu, 0x3au}) {
-        checker.attribute_id = rejected;
-        Require(sceAudioOut2PortSetAttributes(port, &checker, 1) == audioOut2ErrorInvalidParam);
-        Require(sceAudioOut2PortSetAttributesEx(port, &checker, 1) == audioOut2ErrorInvalidParam);
-    }
-    checker.attribute_id = 6;
-    checker.value = nullptr;
-    Require(sceAudioOut2PortSetAttributes(port, &checker, 1) == 0);
-    Require(sceAudioOut2PortSetAttributesEx(port, &checker, 1) == 0);
-    for (const std::uint32_t needsValue : {0u, 1u, 2u, 3u, 5u, 8u, 0x36u, 0x37u}) {
-        checker.attribute_id = needsValue;
-        Require(sceAudioOut2PortSetAttributesEx(port, &checker, 1) == audioOut2ErrorInvalidParam);
+    const std::uint32_t attributeValue = 1;
+    AudioOut2Attribute ignored{};
+    ignored.value = &attributeValue;
+    ignored.value_size = sizeof(attributeValue);
+    for (const std::uint32_t id : {0x0eu, 0x1fu, 0x37u, 0x38u, 0x39u, 0x3au}) {
+        ignored.attribute_id = id;
+        Require(sceAudioOut2PortSetAttributes(port, &ignored, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributes(port, &ignored, 1) == 0);
+        Require(sceAudioOut2PortSetAttributesEx(port, &ignored, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributesEx(port, &ignored, 1) == 0);
     }
     errno = 73;
     Require(sceAudioOut2PortSetAttributes(port, reinterpret_cast<const AudioOut2Attribute*>(std::uintptr_t{0x10}), 1) == audioOut2ErrorInvalidArgument);
@@ -175,17 +157,29 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
     orderingVolume.value = orderingBefore;
     orderingVolume.value_size = sizeof(orderingBefore);
     Require(sceAudioOut2PortSetAttributes(port, &orderingVolume, 1) == 0);
+    AudioOut2Attribute nullValue{};
+    nullValue.attribute_id = 1;
+    nullValue.value = nullptr;
+    nullValue.value_size = sizeof(orderingBefore);
+    Require(sceAudioOut2PortSetAttributes(port, &nullValue, 1) == 0);
+    queryVolume[0] = 0.0f;
+    queryVolume[1] = 0.0f;
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0 && queryVolume[0] == 0.25f && queryVolume[1] == 0.75f);
+    nullValue.attribute_id = 6;
+    Require(sceAudioOut2PortSetAttributes(port, &nullValue, 1) == 0);
+    nullValue.attribute_id = 0x37;
+    Require(sceAudioOut2PortSetAttributesEx(port, &nullValue, 1) == 0);
     AudioOut2Attribute orderingPair[2]{};
     orderingPair[0].attribute_id = 1;
     orderingPair[0].value = orderingAfter;
     orderingPair[0].value_size = sizeof(orderingAfter);
     orderingPair[1].attribute_id = 0x3a;
-    orderingPair[1].value = &checkerValue;
-    orderingPair[1].value_size = sizeof(checkerValue);
-    Require(sceAudioOut2PortSetAttributes(port, orderingPair, 2) == audioOut2ErrorInvalidParam);
+    orderingPair[1].value = &attributeValue;
+    orderingPair[1].value_size = sizeof(attributeValue);
+    Require(sceAudioOut2PortSetAttributes(port, orderingPair, 2) == 0);
     queryVolume[0] = 0.0f;
     queryVolume[1] = 0.0f;
-    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0 && queryVolume[0] == 0.25f && queryVolume[1] == 0.75f);
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0 && queryVolume[0] == 0.5f && queryVolume[1] == 0.5f);
 
     Require(sceAudioOut2PortDestroy(port) == 0);
     Require(sceAudioOut2ContextDestroy(ctx) == 0);

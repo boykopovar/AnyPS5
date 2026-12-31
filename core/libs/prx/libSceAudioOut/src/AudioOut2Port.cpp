@@ -33,11 +33,6 @@ static constexpr std::uint32_t ATTRIBUTE_VOLUME = 1;
 static constexpr std::uint32_t ATTRIBUTE_POSITION = 3;
 static constexpr std::uint32_t ATTRIBUTE_PASSTHROUGH = 5;
 static constexpr std::uint32_t ATTRIBUTE_AMBISONICS = 8;
-static constexpr std::uint32_t ATTRIBUTE_ID_MAX = 0x36;
-static constexpr std::uint32_t ATTRIBUTE_ID_MAX_EXTENDED = 0x39;
-static constexpr std::uint32_t ATTRIBUTE_ID_REJECTED_FIRST = 0x0e;
-static constexpr std::uint32_t ATTRIBUTE_ID_REJECTED_LAST = 0x1f;
-static constexpr std::uint32_t ATTRIBUTE_ID_WITHOUT_VALUE = 6;
 static constexpr std::uint16_t PORT_TYPE_CLASS_MASK = 0xFF00;
 static constexpr std::uint16_t PORT_TYPE_CLASS_OBJECT = 0x100;
 static constexpr std::size_t QUEUED_DATA_MAX = 16;
@@ -204,19 +199,6 @@ static bool ReadGuestPortBytes(void* destination, const void* source, std::size_
     return ok;
 }
 
-static int CheckPortAttributes(const AudioOut2Attribute* attributes, uint32_t num, bool extended) {
-    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
-    const auto maxId = extended ? ATTRIBUTE_ID_MAX_EXTENDED : ATTRIBUTE_ID_MAX;
-    for (uint32_t index = 0; index < num; index++) {
-        AudioOut2Attribute attribute{};
-        if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-        const auto id = attribute.attribute_id;
-        if (id > maxId || (id >= ATTRIBUTE_ID_REJECTED_FIRST && id <= ATTRIBUTE_ID_REJECTED_LAST)) return ErrorInvalidParam;
-        if (id != ATTRIBUTE_ID_WITHOUT_VALUE && attribute.value == nullptr) return ErrorInvalidParam;
-    }
-    return 0;
-}
-
 static bool ReadPortGrain(std::vector<std::byte>& pcm, const AudioOut2Port& port, const void* data, std::uint32_t frames) {
     if (frames > port.context->grain || port.channels > AUDIO_OUT2_PORT_CHANNELS_MAX) return false;
     const auto sampleBytes = port.int16 ? sizeof(std::int16_t) : sizeof(float);
@@ -324,67 +306,6 @@ static void TraceAttribute(AudioOut2PortHandle handle, const AudioOut2Port& port
         static_cast<unsigned long long>(port.dataSets));
 }
 
-static int SetPortAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num, bool extended) try {
-    const AudioOutCall call;
-    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
-    if (num == 0 || attributes == nullptr) return ErrorInvalidParam;
-    std::lock_guard lock(g_portsLock);
-    auto* entry = FromHandle(port);
-    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
-    const int checked = CheckPortAttributes(attributes, num, extended);
-    if (checked != 0) return checked;
-    for (uint32_t index = 0; index < num; index++) {
-        AudioOut2Attribute attribute{};
-        if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-        const char* verdict = "ignored";
-        if (attribute.value == nullptr) {
-            verdict = "null value";
-        } else if (attribute.attribute_id == ATTRIBUTE_DATA && attribute.value_size == sizeof(entry->data)) {
-            void* nextData = nullptr;
-            if (!ReadGuestPortBytes(&nextData, attribute.value, sizeof(nextData))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-            AudioOut2QueuedData queued{nextData, {}};
-            if (nextData != nullptr && !ReadPortGrain(queued.pcm, *entry, nextData, entry->context->grain)) {
-                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-            }
-            entry->data = nextData;
-            queued.reused = MarkBufferReused(*entry);
-            entry->repeatedData = entry->data != nullptr && entry->lastBuffer == nullptr ? entry->data : nullptr;
-            entry->repeatedPcm = queued.pcm;
-            entry->repeatedReused = false;
-            entry->queuedData.push_back(std::move(queued));
-            if (entry->queuedData.size() > QUEUED_DATA_MAX) entry->queuedData.pop_front();
-            entry->lastBuffer = entry->data;
-            entry->dataSets++;
-            verdict = "pcm data pointer";
-        } else if (attribute.attribute_id == ATTRIBUTE_VOLUME && entry->channels != 0 && attribute.value_size == entry->channels * sizeof(float)) {
-            float nextVolume[AUDIO_OUT2_PORT_CHANNELS_MAX]{};
-            if (attribute.value_size > sizeof(nextVolume) || !ReadGuestPortBytes(nextVolume, attribute.value, attribute.value_size)) {
-                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-            }
-            std::memcpy(entry->volume, nextVolume, attribute.value_size);
-            verdict = "volume";
-        } else if (IsMonoObjectPort(*entry) && attribute.attribute_id == ATTRIBUTE_POSITION && attribute.value_size == sizeof(AudioOut2Position)) {
-            AudioOut2Position nextPosition{};
-            if (!ReadGuestPortBytes(&nextPosition, attribute.value, sizeof(nextPosition))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-            entry->placement.position = nextPosition;
-            entry->objectGain = AudioOut2ObjectGain(entry->placement);
-            verdict = "position";
-        } else if (IsMonoObjectPort(*entry) && (attribute.attribute_id == ATTRIBUTE_PASSTHROUGH || attribute.attribute_id == ATTRIBUTE_AMBISONICS) && attribute.value_size == sizeof(std::uint32_t)) {
-            const bool passthrough = attribute.attribute_id == ATTRIBUTE_PASSTHROUGH;
-            std::uint32_t nextValue = 0;
-            if (!ReadGuestPortBytes(&nextValue, attribute.value, sizeof(nextValue))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-            (passthrough ? entry->placement.passthrough : entry->placement.ambisonics) = nextValue;
-            entry->objectGain = AudioOut2ObjectGain(entry->placement);
-            verdict = passthrough ? "passthrough" : "ambisonics";
-        }
-        const auto traces = entry->attributeTraces++;
-        if (traces < ATTRIBUTE_TRACE_FULL || traces % ATTRIBUTE_TRACE_EVERY == 0) TraceAttribute(port, *entry, attribute, verdict);
-    }
-    return 0;
-} catch (const ProcessShutdown&) {
-    LibcAwaitExit_nid_postfix();
-}
-
 extern "C" {
 
 int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2PortParam* params, AudioOut2PortHandle* port) try {
@@ -480,12 +401,67 @@ int APS5_VABI sceAudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortSt
     LibcAwaitExit_nid_postfix();
 }
 
-int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) {
-    return SetPortAttributes(port, attributes, num, false);
+int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) try {
+    const AudioOutCall call;
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (num == 0 || attributes == nullptr) return ErrorInvalidParam;
+    std::lock_guard lock(g_portsLock);
+    auto* entry = FromHandle(port);
+    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    for (uint32_t index = 0; index < num; index++) {
+        AudioOut2Attribute attribute{};
+        if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+        const char* verdict = "ignored";
+        if (attribute.value == nullptr) {
+            verdict = "null value";
+        } else if (attribute.attribute_id == ATTRIBUTE_DATA && attribute.value_size == sizeof(entry->data)) {
+            void* nextData = nullptr;
+            if (!ReadGuestPortBytes(&nextData, attribute.value, sizeof(nextData))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            AudioOut2QueuedData queued{nextData, {}};
+            if (nextData != nullptr && !ReadPortGrain(queued.pcm, *entry, nextData, entry->context->grain)) {
+                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            }
+            entry->data = nextData;
+            queued.reused = MarkBufferReused(*entry);
+            entry->repeatedData = entry->data != nullptr && entry->lastBuffer == nullptr ? entry->data : nullptr;
+            entry->repeatedPcm = queued.pcm;
+            entry->repeatedReused = false;
+            entry->queuedData.push_back(std::move(queued));
+            if (entry->queuedData.size() > QUEUED_DATA_MAX) entry->queuedData.pop_front();
+            entry->lastBuffer = entry->data;
+            entry->dataSets++;
+            verdict = "pcm data pointer";
+        } else if (attribute.attribute_id == ATTRIBUTE_VOLUME && entry->channels != 0 && attribute.value_size == entry->channels * sizeof(float)) {
+            float nextVolume[AUDIO_OUT2_PORT_CHANNELS_MAX]{};
+            if (attribute.value_size > sizeof(nextVolume) || !ReadGuestPortBytes(nextVolume, attribute.value, attribute.value_size)) {
+                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            }
+            std::memcpy(entry->volume, nextVolume, attribute.value_size);
+            verdict = "volume";
+        } else if (IsMonoObjectPort(*entry) && attribute.attribute_id == ATTRIBUTE_POSITION && attribute.value_size == sizeof(AudioOut2Position)) {
+            AudioOut2Position nextPosition{};
+            if (!ReadGuestPortBytes(&nextPosition, attribute.value, sizeof(nextPosition))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            entry->placement.position = nextPosition;
+            entry->objectGain = AudioOut2ObjectGain(entry->placement);
+            verdict = "position";
+        } else if (IsMonoObjectPort(*entry) && (attribute.attribute_id == ATTRIBUTE_PASSTHROUGH || attribute.attribute_id == ATTRIBUTE_AMBISONICS) && attribute.value_size == sizeof(std::uint32_t)) {
+            const bool passthrough = attribute.attribute_id == ATTRIBUTE_PASSTHROUGH;
+            std::uint32_t nextValue = 0;
+            if (!ReadGuestPortBytes(&nextValue, attribute.value, sizeof(nextValue))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            (passthrough ? entry->placement.passthrough : entry->placement.ambisonics) = nextValue;
+            entry->objectGain = AudioOut2ObjectGain(entry->placement);
+            verdict = passthrough ? "passthrough" : "ambisonics";
+        }
+        const auto traces = entry->attributeTraces++;
+        if (traces < ATTRIBUTE_TRACE_FULL || traces % ATTRIBUTE_TRACE_EVERY == 0) TraceAttribute(port, *entry, attribute, verdict);
+    }
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceAudioOut2PortSetAttributesEx(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) {
-    return SetPortAttributes(port, attributes, num, true);
+    return sceAudioOut2PortSetAttributes(port, attributes, num);
 }
 
 int APS5_VABI sceAudioOut2LoPortGetAttributes(AudioOut2PortHandle port, AudioOut2Attribute* attributes, uint32_t num) try {
