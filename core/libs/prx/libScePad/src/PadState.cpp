@@ -880,6 +880,7 @@ void ForgetGyroBias(PadSlot& slot) {
 
 void LearnGyroBias(PadSlot& slot, const PadInputState& input) {
     if (input.deviceKind != slot.state.deviceKind) ForgetGyroBias(slot);
+    if (input.hasMotion && slot.output.motionEnabled && input.gyroSource == PadGyroSource::CachedController) return;
     if (!input.hasMotion || input.gyroSource != PadGyroSource::Controller || !slot.output.motionEnabled) {
         slot.gyroBias.Skip();
         return;
