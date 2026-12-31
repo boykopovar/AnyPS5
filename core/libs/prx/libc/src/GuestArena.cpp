@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/HostRegionIndex.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/WindowsMappings.hpp"
 #include <algorithm>
 #include <array>
@@ -125,10 +126,18 @@ struct KeptListing {
     WriteRecord record;
 };
 
-KeptListing& keptListing(std::uintptr_t address, std::size_t bytes) {
-    static thread_local std::vector<KeptListing> kept(KeptListings);
-    const auto mixed = (static_cast<std::uint64_t>(address >> 8) ^ (static_cast<std::uint64_t>(bytes) << 20)) * 0x9e3779b97f4a7c15ull;
-    return kept[mixed >> 54];
+struct KeptListingsStorage;
+
+KeptListing* keptListing(std::uintptr_t address, std::size_t bytes) noexcept {
+    const auto lastError = GetLastError();
+    KeptListing* found = nullptr;
+    try {
+        const auto mixed = (static_cast<std::uint64_t>(address >> 8) ^ (static_cast<std::uint64_t>(bytes) << 20)) * 0x9e3779b97f4a7c15ull;
+        found = &HostThreadLocal<std::array<KeptListing, KeptListings>, KeptListingsStorage>()[(mixed >> 32) % KeptListings];
+    } catch (...) {
+    }
+    SetLastError(lastError);
+    return found;
 }
 #endif
 
@@ -138,7 +147,7 @@ WriteRecord rangedRecord(std::uintptr_t address, std::size_t bytes, bool hostWri
 #ifdef _WIN32
     auto& mappings = WindowsMappings::Get();
     const auto serial = mappings.AliasSerial();
-    auto* const kept = bytes >= KeptListingBytes ? &keptListing(address, bytes) : nullptr;
+    auto* const kept = bytes >= KeptListingBytes ? keptListing(address, bytes) : nullptr;
     if (kept != nullptr && kept->aliasSerial == serial && kept->address == address && kept->bytes == bytes) {
         record = kept->record;
         record.hostWrite = hostWrite;
