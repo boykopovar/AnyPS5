@@ -339,6 +339,45 @@ void TestNamesInAddresses() {
     RequireText(scene.Visit("k/a.html", {&Reject}), AskedIn("k/a.html", "k") + "/k/a.html\nRefused");
 }
 
+void TestRedirectsOfNamedAddresses() {
+    const Store store;
+    SignInScene scene(store.Get());
+    const auto wrong = "http://name:wrong@" + server->root.substr(7);
+    ServeRefused("kept/a.html", "kept");
+    scene.Visit("kept/a.html", {Use("name", "word")});
+    for (const auto& base : {std::string("/"), server->root}) {
+        const std::string area = base == "/" ? "relative" : "absolute";
+        server->Serve("to/" + area, {RedirectTo(base + area + "/a.html")});
+        ServeRefused(area + "/a.html", area);
+        RequireText(scene.Visit(AddressWithName("to/" + area), {&Reject}), "redirect\n" + AskedIn(area + "/a.html", area) + "/to/" + area + "\n/" + area + "/a.html\nRefused");
+        server->Serve("to/kept", {RedirectTo(base + "kept/a.html")});
+        RequireText(scene.Visit(wrong + "to/kept"), "redirect\n/to/kept\n/kept/a.html" + Known() + "\nIn");
+    }
+}
+
+void TestFailuresOfNamedAddresses() {
+    const Store store;
+    const auto run = [&](const std::string& address, const std::string& failure, const std::string& shown, std::deque<SignInAnswer> answers = {}) {
+        SignInScene scene(store.Get());
+        scene.RunURL("a.html");
+        scene.answers = std::move(answers);
+        const auto events = scene.RunURL(address);
+        RequirePart(events, "\n" + failure + " | ");
+        if (shown.find("name:") == std::string::npos) Require((events.substr(events.find("\n" + failure)) + TitleOf(scene)).find("name:") == std::string::npos);
+        RequireText(AddressOf(Owned(WKPageCopyActiveURL(scene.page))), shown);
+        RequireText(ItemsOf(scene), (shown == "a.html" ? "0 " : "1 ") + shown + " from " + shown);
+    };
+    server->Serve("k/a.html", {Refusal(BasicOf("k"))});
+    const auto cancelled = CancelText("k/a.html");
+    run("http://name:wrong@" + server->root.substr(7) + "k/a.html", cancelled.substr(0, cancelled.size() - 1), Program() == ProgramSdk::Sdk900 ? "a.html" : "k/a.html", {&Cancel});
+    const auto refused = UnusedAddress();
+    run("http://name:word@" + refused.substr(7), "fail CurlErrorDomain 7 'Couldn't connect to server' " + refused, refused);
+    server->Serve("empty", {{""}});
+    run(AddressWithName("empty"), "fail CurlErrorDomain 52 'Server returned nothing (no headers, no data)' empty", "empty");
+    server->Serve("part", {PartOf("<title>Part</title>", false)});
+    run(AddressWithName("part"), "broken CurlErrorDomain 18 'Transferred a partial file' part", AddressWithName("part"));
+}
+
 void TestMethods() {
     const Store store;
     SignInScene scene(store.Get());
@@ -468,8 +507,17 @@ void TestProxy() {
     RequireText(scene.Visit("http://far.invalid/k/a.html", {Use("n@me", "w/r?#d%2540")}), "sign http://far.invalid/k/a.html 127.0.0.1 'gate' 5 2 proxy after 0\n" + withLogin + "\n" + withLogin + "\n" + withLogin + " Basic " + Base64Of("n@me:w/r?#d@") + "\nFar");
 }
 
+void TestExit() {
+    const Store store;
+    auto& scene = *new SignInScene(store.Get());
+    ServeRefused("one/a.html", "one");
+    scene.Visit("one/a.html", {Use("name", "word")});
+    server->Serve("two/a.html", {Refusal(BasicOf("two"))});
+    scene.LoadUntilAsked("two/a.html");
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestKeptLogin, &TestAnswers, &TestOpenQuestion, &TestNamesInAddresses, &TestMethods, &TestRealms, &TestRedirects, &TestCookies, &TestClear, &TestProxy});
+    RunNetworkTests({&TestKeptLogin, &TestAnswers, &TestOpenQuestion, &TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestFailuresOfNamedAddresses, &TestMethods, &TestRealms, &TestRedirects, &TestCookies, &TestClear, &TestProxy, &TestExit});
 }
