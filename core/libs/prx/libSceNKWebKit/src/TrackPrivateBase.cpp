@@ -29,6 +29,8 @@
 #include "prx/libSceNKWebKit/include/TrackPrivateBaseExports.hpp"
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
+#include "prx/libSceNKWebKit/include/NoOpExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -72,12 +74,12 @@ static_assert(sizeof(TrackPrivateBase) == 16);
 static_assert(offsetof(TrackPrivateBase, vptr) == 0);
 static_assert(offsetof(TrackPrivateBase, refCount) == 8);
 
-void APS5_VABI CompleteDestructor(void*) {
-    _ZN7WebCore16TrackPrivateBaseD1Ev();
+void APS5_VABI CompleteDestructor(void* self) {
+    _ZN7WebCore16TrackPrivateBaseD1Ev(self);
 }
 
-void APS5_VABI DeletingDestructor(void*) {
-    _ZN7WebCore16TrackPrivateBaseD0Ev();
+void APS5_VABI DeletingDestructor(void* self) {
+    _ZN7WebCore16TrackPrivateBaseD0Ev(self);
 }
 
 const TrackPrivateBaseVtableStorage TrackPrivateBaseVtableInstance = {
@@ -125,6 +127,15 @@ NKWebKit::WtfAbi::AtomString APS5_VABI _ZNK7WebCore16TrackPrivateBase8languageEv
 
 WTF::MediaTime APS5_VABI _ZNK7WebCore16TrackPrivateBase17startTimeVarianceEv(const void*) {
     return _ZN3WTF9MediaTime8zeroTimeEv();
+}
+
+void APS5_VABI _ZN7WebCore16TrackPrivateBaseD1Ev(void*) {
+    _ZN7WebCore16TrackPrivateBaseD2Ev();
+}
+
+void APS5_VABI _ZN7WebCore16TrackPrivateBaseD0Ev(void* self) {
+    _ZN7WebCore16TrackPrivateBaseD1Ev(self);
+    _ZN3WTF8fastFreeEPv(self);
 }
 
 }

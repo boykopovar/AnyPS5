@@ -182,12 +182,43 @@ void TestConstructorUnwritableSelf() {
     Require(threw);
 }
 
+void TestDestructors() {
+    alignas(8) std::array<std::uint8_t, 32> object;
+    object.fill(0xa5);
+    _ZN7WebCore16TrackPrivateBaseC2Ev(object.data());
+
+    const void* const* vptr;
+    std::memcpy(&vptr, object.data(), sizeof(vptr));
+    Require(vptr != nullptr);
+    const auto before = object;
+    _ZN7WebCore16TrackPrivateBaseD1Ev(object.data());
+    Require(object == before);
+    reinterpret_cast<void (APS5_VABI *)(void*)>(const_cast<void*>(vptr[0]))(object.data());
+    Require(object == before);
+    _ZN7WebCore16TrackPrivateBaseD1Ev(nullptr);
+    _ZN7WebCore16TrackPrivateBaseD0Ev(nullptr);
+
+    void* direct = _ZN3WTF10fastMallocEm(32);
+    Require(direct != nullptr);
+    std::memset(direct, 0xa5, 32);
+    _ZN7WebCore16TrackPrivateBaseC2Ev(direct);
+    _ZN7WebCore16TrackPrivateBaseD0Ev(direct);
+
+    void* throughVtable = _ZN3WTF10fastMallocEm(32);
+    Require(throughVtable != nullptr);
+    std::memset(throughVtable, 0xa5, 32);
+    _ZN7WebCore16TrackPrivateBaseC2Ev(throughVtable);
+    std::memcpy(&vptr, throughVtable, sizeof(vptr));
+    reinterpret_cast<void (APS5_VABI *)(void*)>(const_cast<void*>(vptr[1]))(throughVtable);
+}
+
 }
 
 int main() {
     TestConstructorNullSelf();
     TestConstructorUnwritableSelf();
     TestConstructor();
+    TestDestructors();
     TestEmptyAtom(_ZNK7WebCore16TrackPrivateBase2idEv);
     TestEmptyAtom(_ZNK7WebCore16TrackPrivateBase5labelEv);
     TestEmptyAtom(_ZNK7WebCore16TrackPrivateBase8languageEv);
