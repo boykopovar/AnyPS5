@@ -691,9 +691,11 @@ int APS5_VABI EVP_DigestInit_ex_nid_postfix(EvpMdContext* context, const EvpMd* 
 }
 
 int APS5_VABI EVP_DigestUpdate_nid_postfix(EvpMdContext* context, const void* data, std::size_t length) {
-    return WithGuestContext(context, __func__, [&](EvpMdContext& local, const char* function) {
-        return DigestUpdate(local, data, length, function, context);
-    });
+    if (!context) GuestFault_nid_no_patch(__func__);
+    EvpMdContext local {};
+    CopyGuestInFaulting(context, local, __func__);
+    if (!local.update) throw std::invalid_argument(std::string(__func__) + ": context without an update function");
+    return local.update(context, data, length);
 }
 
 int APS5_VABI EVP_DigestFinal_ex_nid_postfix(EvpMdContext* context, unsigned char* digest, std::uint32_t* size) {
