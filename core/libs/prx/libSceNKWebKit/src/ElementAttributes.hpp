@@ -12,5 +12,7 @@ const Attribute* FindSynchronizedAttribute(const Element& element, const String&
 
 const WtfAbi::AtomString& ValueOf(const Attribute* attribute);
 const WtfAbi::AtomString& ValueOf(const Attr& attribute);
+const WtfAbi::AtomString& ValueOf(const Element& element, NodeName attributeName);
+bool HasAttribute(const Element& element, NodeName attributeName);
 
 }

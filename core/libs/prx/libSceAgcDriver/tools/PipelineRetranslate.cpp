@@ -340,7 +340,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, CarryState& state,
             bytes += record.size();
             held += recordHeld;
         };
-        if (state.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(), 0u);
+        if (state.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(Graphics::NewPipelineInputStoreGeneration()), 0u);
         const auto writeRequest = [&](const PipelineInputRequest& source, PipelineIdentity identity) {
             if (!state.storedRequests.emplace(source.id, source.stage, identity).second) return;
             auto request = LoadRequest(sourcePath, source);
