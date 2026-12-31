@@ -209,6 +209,31 @@ class LabelTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(debt_report.closer(f"- [sceA]({LINK}) - {text}"), expected)
 
+    def test_closer_recognizes_required_console_checks(self):
+        cases = {
+            "Closes when: compared on a PS5.": "console",
+            "Closes when: verified on a PS5.": "console",
+            "Closes when: compared with a retail PS5.": "console",
+            "Closes when: the layout is checked against a PS5.": "console",
+            "Closes when: the exports are compared with the console.": "console",
+            "Closes when: compared with a console module and the stubs are replaced.": "console",
+            "Closes when: the result is compared with the console in a title process.": "console",
+            "Closes when: the objects have been compared with the console.": "console",
+            "verified on a PS5. Closes when: the host path is tested.": "code",
+            "compared with a retail PS5.": "code",
+            "Closes when: checked on Linux against the saved console output.": "code",
+            "Closes when: the host output is compared with the console output saved in the fixture.": "code",
+            "Closes when: the host implementation reproduces the results already verified on a PS5.": "code",
+            "Closes when: the host matches a value previously checked on the console.": "code",
+            "Closes when: the host matches results that have already been verified on a PS5.": "code",
+            "Closes when: a value already verified on a PS5 is implemented and tested on a console.": "console",
+            "Closes when: the signature is unknown and the layout is checked on a PS5.": "firmware",
+            "Closes when: tested on other GPUs and verified on a console.": "gpu",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(debt_report.closer(text), expected)
+
     def test_closer_reads_past_periods_inside_a_sentence(self):
         cases = {
             "measured with the [hardware oracle](../HW_ORACLE.md) on RDNA2, not on the console's gfx1013": "console",
