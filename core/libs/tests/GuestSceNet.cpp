@@ -3090,16 +3090,17 @@ static void CheckConnectedStreamSendto() {
     for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
 }
 
-static void CheckEpollClosedStream() {
+static void CheckEpollClosedStream(bool kernel) {
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
-    const int listener = sceNetSocket("closed-stream-listener", 2, 1, 6);
+    const int listener = kernel ? socket_nid_postfix(2, 1, 0) : sceNetSocket("closed-stream-listener", 2, 1, 6);
     Require(listener >= 0);
-    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require((kernel ? bind_nid_postfix(listener, address.data(), address.size()) : sceNetBind_nid_postfix(listener, address.data(), address.size())) == 0);
+    Require((kernel ? listen_nid_postfix(listener, 1) : sceNetListen(listener, 1)) == 0);
     std::uint32_t size = address.size();
-    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    Require((kernel ? getsockname_nid_postfix(listener, address.data(), &size) : sceNetGetsockname(listener, address.data(), &size)) == 0);
     const int client = sceNetSocket("closed-stream-client", 2, 1, 6);
     Require(client >= 0 && sceNetConnect(client, address.data(), address.size()) == 0);
-    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    const int accepted = kernel ? accept_nid_postfix(listener, nullptr, nullptr) : sceNetAccept(listener, nullptr, nullptr);
     Require(accepted >= 0);
     const int epoll = sceNetEpollCreate("epoll-closed-stream", 0);
     Require(epoll >= 0);
@@ -3111,16 +3112,17 @@ static void CheckEpollClosedStream() {
     NetEpollEvent ready{};
     Require(sceNetEpollWait(epoll, &ready, 1, 1000000) == 1 && ready.events == 1);
     char byte = 0;
-    Require(sceNetRecv(accepted, &byte, 1, 0) == 0);
+    Require((kernel ? recv_nid_postfix(accepted, &byte, 1, 0) : sceNetRecv(accepted, &byte, 1, 0)) == 0);
     registration.events = 3;
     Require(sceNetEpollControl(epoll, 2, accepted, &registration) == 0);
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1 && ready.events == 3);
-    Require(sceNetShutdown(accepted, 1) == 0);
+    Require((kernel ? shutdown_nid_postfix(accepted, 1) : sceNetShutdown(accepted, 1)) == 0);
     registration.events = 1;
     Require(sceNetEpollControl(epoll, 2, accepted, &registration) == 0);
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1 && ready.events == (1 | 16));
     Require(sceNetEpollDestroy(epoll) == 0);
-    Require(sceNetSocketClose(accepted) == 0 && sceNetSocketClose(listener) == 0);
+    Require((kernel ? close_nid_postfix(accepted) : sceNetSocketClose(accepted)) == 0);
+    Require((kernel ? close_nid_postfix(listener) : sceNetSocketClose(listener)) == 0);
 }
 
 static void CheckEpollUnconnectedStream(int family, bool kernel) {
@@ -4970,7 +4972,8 @@ int main(int argc, char** argv) {
     CheckAcceptLengthFirst();
     CheckEpollIdent();
     CheckEmptyDatagramReceive();
-    CheckEpollClosedStream();
+    CheckEpollClosedStream(false);
+    CheckEpollClosedStream(true);
     CheckConnectedStreamSendto();
     CheckTcpNoDelay();
     CheckTcpFlagOptions();
