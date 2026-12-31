@@ -58,6 +58,9 @@ CASES = {
     "every_event_but_push_job": workflow(PULL_REQUEST, "  tests:\n    if: github.event_name != 'push'\n    runs-on: ubuntu-latest\n"),
     "negated_push_job": workflow(PULL_REQUEST, "  tests:\n    if: ${{ !(github.ref == 'refs/heads/main' && github.event_name == 'push') }}\n    runs-on: ubuntu-latest\n"),
     "push_beside_an_expression_job": workflow(PULL_REQUEST, "  tests:\n    if: ${{ !github.event.repository.fork }} && github.event_name == 'push'\n    runs-on: ubuntu-latest\n"),
+    "push_in_a_comment_job": workflow(PULL_REQUEST, "  tests:\n    if: true\n      # && github.event_name == 'push'\n    runs-on: ubuntu-latest\n"),
+    "push_in_an_index_job": workflow(PULL_REQUEST, "  tests:\n    if: ${{ !github.event[true && github.event_name == 'push' && 'x'] }}\n    runs-on: ubuntu-latest\n"),
+    "push_beside_an_escaped_or_job": workflow(PULL_REQUEST, "  tests:\n    if: \"true \\x7c\\x7c true && github.event_name == 'push' && true\"\n    runs-on: ubuntu-latest\n"),
     "paths_filter": workflow("  pull_request:\n    paths:\n      - 'core/**'\n", TESTS),
     "paths_of_another_trigger": workflow("  push:\n    paths:\n      - 'core/**'\n  pull_request:\n    branches: [main]\n", TESTS),
     "flow_mapping_paths": workflow("  pull_request: {paths: ['core/**']}\n", TESTS),
@@ -174,10 +177,10 @@ class CiGateTests(unittest.TestCase):
         self.assertGated("push_only_job")
 
     def test_job_that_can_run_on_a_pull_request_fails(self):
-        self.assertUngated("push_or_pull_request_job", "tests")
-        self.assertUngated("every_event_but_push_job", "tests")
-        self.assertUngated("negated_push_job", "tests")
-        self.assertUngated("push_beside_an_expression_job", "tests")
+        for case in ("push_or_pull_request_job", "every_event_but_push_job", "negated_push_job", "push_beside_an_expression_job",
+                     "push_in_a_comment_job", "push_in_an_index_job", "push_beside_an_escaped_or_job"):
+            with self.subTest(case=case):
+                self.assertUngated(case, "tests")
 
     def test_paths_filter_passes(self):
         self.assertGated("paths_filter")

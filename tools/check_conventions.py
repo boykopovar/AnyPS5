@@ -1219,7 +1219,7 @@ def jobs(lines, source):
 
 def push_only(condition):
     expression = re.sub(r"^\$\{\{|\}\}$", "", condition.strip())
-    return not re.search(r"\|\||[({}]", expression) and "github.event_name == 'push'" in (part.strip() for part in expression.split("&&"))
+    return not re.search(r"""\|\||[\[({}#"\\]""", expression) and "github.event_name == 'push'" in (part.strip() for part in expression.split("&&"))
 
 
 def listed(debt, name, path):
