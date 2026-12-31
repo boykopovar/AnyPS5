@@ -331,6 +331,49 @@ void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, boo
     RequireRefreshUploads(surface, "that reused its memory", ("idle store guest writes: the image counted as its own what the guest wrote into " + when).c_str());
 }
 
+constexpr std::uint8_t OldWordByte = 0x11;
+constexpr std::uint64_t HalfNewWord = 0x3333333311111111ull;
+
+void GuestWritesHalfWord(std::uint64_t, std::size_t) {
+    hookCalls.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_ref(*reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(hookBegin.load(std::memory_order_relaxed)))).store(HalfNewWord, std::memory_order_relaxed);
+}
+
+void KeepHalfNewWord(GuestSurface& surface, const Shape& shape, bool watched, bool lastPage) {
+    const auto when = std::string(watched ? "watched" : "unwatched") + " memory" + (lastPage ? " in the last page of a linear image" : "");
+    const auto fill = [&] { std::memset(surface.Data(), OldWordByte, SurfaceBytes); };
+    Produce(surface, shape, fill);
+    const auto imageBytes = static_cast<std::size_t>(PendingBytes(surface));
+    IdleStore();
+    std::vector<std::byte> produced(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(surface.Address(), produced);
+    const auto begin = lastPage ? imageBytes & ~std::size_t{0xfff} : std::size_t{0x3000};
+    const auto end = std::min(begin + 0x1000, imageBytes);
+    const auto replaced = [&](std::size_t at) {
+        return std::none_of(produced.begin() + static_cast<std::ptrdiff_t>(at), produced.begin() + static_cast<std::ptrdiff_t>(at + sizeof(HalfNewWord)), [](std::byte byte) { return byte == std::byte{OldWordByte} || byte == std::byte{0x33}; });
+    };
+    auto word = begin;
+    while (word + sizeof(HalfNewWord) <= end && !replaced(word)) word += sizeof(HalfNewWord);
+    Require(word + sizeof(HalfNewWord) <= end, "idle store guest writes: the image changes no whole word of " + when);
+    Produce(surface, shape, fill);
+    if (!watched) AgcDriver::GuestMemory::Unwatch(surface.Address(), SurfaceBytes);
+    Require(AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes) == watched, "idle store guest writes: the surface is not watched as the test needs it for half a word in " + when);
+    const auto previousBegin = hookBegin.exchange(surface.Address() + word, std::memory_order_relaxed);
+    hookCalls.store(0, std::memory_order_relaxed);
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesHalfWord);
+    IdleStore();
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
+    hookBegin.store(previousBegin, std::memory_order_relaxed);
+    Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the guest did not write half a word in " + when);
+    std::uint64_t stored = 0;
+    AgcDriver::GuestMemory::Read(surface.Address() + word, std::as_writable_bytes(std::span(&stored, 1)));
+    std::uint64_t results = 0;
+    std::memcpy(&results, produced.data() + word, sizeof(results));
+    std::printf("idle store guest writes: the guest changed half a word of %s during the round trip: 0x%016llx is stored, the guest wrote 0x%016llx and the image holds 0x%016llx\n", when.c_str(), static_cast<unsigned long long>(stored), static_cast<unsigned long long>(HalfNewWord), static_cast<unsigned long long>(results));
+    Require(stored == HalfNewWord, "idle store guest writes: the idle store mixed its results into a word the guest changed in " + when);
+    RequireRefreshUploads(surface, "of half a word", "idle store guest writes: the image counted a guest write of half a word as already in it");
+}
+
 void ClearZeroesBetweenBlocks(GuestSurface& surface, std::span<const std::byte> produced) {
     Produce(surface);
     const auto page = hookBegin.load(std::memory_order_relaxed);
@@ -1421,11 +1464,15 @@ int main(int argc, char** argv) {
         Require(besideLost == 0, "idle store guest writes: the idle store overwrote a guest write after the image");
         Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after the idle store with a write after it");
 
+        KeepHalfNewWord(surface, Tiled, true, false);
+        KeepHalfNewWord(surface, Linear, true, true);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             hookBegin.store(unitBegin, std::memory_order_relaxed);
             ReuseAsHeap(surface, produced, false, DuringRoundTrip);
             ReuseAsHeap(surface, produced, false, BeforeBytes);
             ReuseAsHeap(surface, produced, false, AfterBytes);
+            KeepHalfNewWord(surface, Tiled, false, false);
+            KeepHalfNewWord(surface, Linear, false, true);
         }
 
         AgcDriverShutdown_nid_postfix();
