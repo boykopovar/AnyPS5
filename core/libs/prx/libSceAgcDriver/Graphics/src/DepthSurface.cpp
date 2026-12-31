@@ -1308,6 +1308,7 @@ public:
             }
             if (index == 0u && clearGeneration != 0u && ownedAliases(aliases, target.samples) && (binding || sameAliases(clearAliases, aliases, false))) {
                 underClear = aliases;
+                atClear = aliases;
                 continue;
             }
             if (index == 1u && clearGeneration != 0u && storedOverAliases(aliases)) {

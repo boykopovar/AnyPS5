@@ -5697,6 +5697,11 @@ void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
         publish({clear, Step::Depth, Step::Whole, clear}, true, "a second depth clear behind a fill over the drawn plane");
         publish({clear, Step::Sample, Step::Draw, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a draw to a colour target");
         publish({clear, Step::Sample, Step::Draw, clear, Step::Depth}, true, "a depth draw that proves a second depth clear behind a draw to a colour target");
+        publish({clear, Step::Depth, Step::Draw, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a draw to a colour target over the drawn plane");
+        publish({clear, Step::Depth, Step::Draw, clear, Step::Depth}, true, "a depth draw that proves a second depth clear behind a draw to a colour target over the drawn plane");
+        publish({clear, Step::Depth, Step::Draw, clear}, true, "a second depth clear behind a draw to a colour target over the drawn plane");
+        publish({clear, Step::Depth, clear, Step::Draw, Step::Depth}, true, "a draw to a colour target between a second depth clear and the depth draw that proves it");
+        publish({clear, Step::Depth, Step::Draw, clear, Step::Depth, Step::Draw}, false, "a draw to a colour target after the depth draw behind a second depth clear");
         publish({clear, Step::Depth, Step::Whole}, false, "a fill of both colour targets after a depth draw");
         publish({clear, Step::Depth, Step::Whole, Step::Depth}, false, "a fill of both colour targets between two depth draws");
         publish({clear, Step::Depth, Step::Draw}, false, "a draw to a colour target after a depth draw");
