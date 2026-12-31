@@ -777,6 +777,13 @@ const String* DefaultMIMEType() {
 
 namespace NKWebKit::WtfAbi {
 
+unsigned HashIgnoringASCIICase(const StringImpl& string) {
+    const auto view = View(&string);
+    StringHasher hasher;
+    for (unsigned i = 0; i < view.length; ++i) hasher.addCharacter(AsciiCase(Unit(view, i), true));
+    return hasher.hashWithTop8BitsMasked();
+}
+
 StringImpl* EmptyStringImpl() {
     return EmptyImpl();
 }
