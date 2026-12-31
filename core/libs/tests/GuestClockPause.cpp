@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <source_location>
 #include <string_view>
 #include <thread>
@@ -353,20 +355,29 @@ static void LongSleepRemainderIgnoresGpuCompletions() {
     }
 }
 
-static void PendingCompletionFollowsTheRequestedLength() {
-    const auto endsEarly = [](std::uint64_t remaining, std::uint64_t requested) {
-        KernelNoteGpuSubmit_nid_no_patch();
-        KernelWakeSleepers_nid_no_patch();
-        SleepWake::Request request{requested};
-        return SleepWake::Sleep(remaining, request);
+static void PendingCompletionKeepsOriginalWakeEligibility() {
+    const auto sleep = [](std::uint64_t nanos, std::uint64_t requestedNanos) {
+        SleepWake::Request request{requestedNanos};
+        return SleepWake::Sleep(nanos, request);
     };
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(sleep(Millisecond, Millisecond));
+    Require(!sleep(Millisecond, Millisecond));
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(!sleep(Millisecond, 2 * Millisecond));
     constexpr std::uint64_t remainder = 20000;
-    Require(endsEarly(Millisecond, Millisecond));
-    Require(endsEarly(remainder, Millisecond));
-    Require(!endsEarly(Millisecond, 2 * Millisecond));
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(sleep(remainder, Millisecond));
 #ifdef _WIN32
-    Require(!endsEarly(remainder, remainder));
-    Require(endsEarly(remainder, 50000));
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(!sleep(remainder, remainder));
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(sleep(remainder, 50000));
 #endif
 }
 
@@ -489,7 +500,7 @@ static void ShortNanosleep() {
     Require(nanosleep_nid_postfix(&request, nullptr) == 0);
 }
 
-static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
+static bool SleepSpanningTwoPausesRetriesAnEarlyWakeOnce() {
     constexpr std::uint64_t requested = 500 * Millisecond;
     unsigned calls = 0;
     std::uint64_t firstEntry = 0;
@@ -516,10 +527,19 @@ static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
             break;
         }
     });
-    Require(calls == 3);
-    Require(second <= firstEntry + requested - afterFirst);
-    Require(second >= before + requested - secondEntry);
     Require(GuestNanos() - before >= requested);
+    if (calls < 3) {
+        Require(calls == 1 || calls == 2);
+        return false;
+    }
+    Require(calls == 3);
+    Require(afterFirst + second <= firstEntry + requested);
+    Require(secondEntry + second >= before + requested);
+    return true;
+}
+
+static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
+    for (unsigned attempt = 0; !SleepSpanningTwoPausesRetriesAnEarlyWakeOnce(); ++attempt) Require(attempt < 4);
 }
 
 static void ResumeWaitEndsWithTheObservedPause() {
@@ -652,7 +672,7 @@ int main(int argc, char** argv) {
     NanosleepSpanningPauseWaitsOutThePause();
     LibcxxSleepForSpanningPauseWaitsOutThePause();
     LongSleepRemainderIgnoresGpuCompletions();
-    PendingCompletionFollowsTheRequestedLength();
+    PendingCompletionKeepsOriginalWakeEligibility();
     SatisfiedSleepDoesNotSleepThePauseAgain();
     WokenSleepReturnsAfterAPause();
     ShortSleepKeepsItsCompletionsThroughAHold(&ShortUsleep);

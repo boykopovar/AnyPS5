@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -365,6 +366,24 @@ void HoldBuild(bool background) {
     while (releasedBuilds.load() < build && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
+std::atomic<bool> backgroundHeld{false};
+
+void HoldBackgroundBuild(bool background) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (background && backgroundHeld.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+struct BackgroundBuildHold {
+    BackgroundBuildHold() {
+        backgroundHeld.store(true);
+        AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&HoldBackgroundBuild);
+    }
+    ~BackgroundBuildHold() {
+        backgroundHeld.store(false);
+        AgcDriver::VulkanDevice::SetComputeCreateHookForTest(nullptr);
+    }
+};
+
 struct BuildHold {
     BuildHold() { AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&HoldBuild); }
     ~BuildHold() {
@@ -570,13 +589,21 @@ int main(int argc, char** argv) {
                 return true;
             };
             std::uint32_t skipped = 0;
+            std::optional<BackgroundBuildHold> heldParts;
+            if (asynchronous && stage == 0u) heldParts.emplace();
             for (std::uint32_t attempt = 0;; ++attempt) {
+                const auto prepared = AgcDriver::DriverDetail::SplitTableCallPartsPrepared();
                 AppendDispatch(packet, Address(callerBlock), userData);
                 Submit(packet);
                 Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
                 AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
                 if (!asynchronous || !untouched()) break;
                 ++skipped;
+                if (heldParts) {
+                    const auto count = AgcDriver::DriverDetail::SplitTableCallPartsPrepared() - prepared;
+                    Require(attempt == 0u ? count > 1u : count == 1u, "split table call driver: attempt " + std::to_string(attempt) + " prepared " + std::to_string(count) + " parts while the part pipelines were held");
+                    if (attempt == 2u) heldParts.reset();
+                }
                 Require(attempt < 600u, "split table call driver: the dispatch was still skipped after 600 attempts");
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }

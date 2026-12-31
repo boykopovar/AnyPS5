@@ -167,6 +167,10 @@ def coverage_advice(items, workflows):
     return results
 
 
+def ranked_findings(findings):
+    return sorted(findings, key=lambda entry: entry["severity"])
+
+
 def guide_context(options):
     options = copy.copy(options)
     options.full = False
@@ -207,7 +211,7 @@ def guide_context(options):
         advice_items.extend(("candidate", item) for item in candidate["artifacts"])
     else:
         advice_items = [(None, item) for item in items]
-        findings = sorted((f for item in items for f in item["findings"]), key=lambda f: (f["severity"], f["id"]))
+        findings = ranked_findings(f for item in items for f in item["findings"])
         context["findings"] = [{k: f[k] for k in ("id", "category", "severity")} for f in findings[:options.top]]
         context["findings_omitted"] = max(0, len(findings) - options.top)
     return context, advice_items
@@ -298,7 +302,10 @@ def run_data(item, data):
             "crash", "assert", "missing-function", "unsupported-format", "unsupported-shader"):
         finding(item, "stop", "stop", str(stop.get("kind")), {"exit": run.get("exit"), "stop": stop},
                 "high", "Stop site may be downstream of the cause", "Inspect the last log and stack")
-    if data["coverage"]["milestones"] and type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
+    if not data["coverage"]["milestones"]:
+        item["outcome"]["framesPresented"] = None
+        item["quality"].setdefault("unavailable", []).append("Milestone data was not collected")
+    elif type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
         if run.get("averageFps") is not None:
             item["performance"] = {"average_fps": performance.number(run["averageFps"], "averageFps")}
     coverage, shaders = data["coverage"], data["shaders"]
@@ -510,7 +517,7 @@ def analyze_capture(path, options):
     if path.is_dir():
         files = sorted(p for p in path.iterdir() if not p.is_symlink() and p.is_file() and
                        (p.name.lower().endswith((".json.gz", ".jsonl", ".json")) and p.name.lower() not in
-                        ("capture.json", "diagnostics-launch.json")))
+                        ("anyps5-recipe.json", "capture.json", "diagnostics-launch.json")))
     else:
         files = [path]
     if not files:
@@ -816,10 +823,7 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
-                                                            for t, duration, *_ in rows), default=0))
-    end = max(end, max((ts for _, ts, _ in trace.losses), default=0),
-              max((ts for rows in trace.folded.values() for ts, _ in rows), default=0))
+    end = trace_timeline.trace_end(trace)
     if end <= 0:
         raise ValueError("no timeline window")
     if options.thread:
@@ -947,7 +951,7 @@ def report_view(result, options):
             if options.section != "findings" and options.section not in item:
                 item["unavailable"] = options.section
     if options.section in (None, "findings"):
-        result["findings"] = sorted(findings, key=lambda x: x["severity"])
+        result["findings"] = ranked_findings(findings)
     if options.command == "findings" or options.section == "findings":
         del result["artifacts"]
     return result if options.full else bounded(result, limit)
