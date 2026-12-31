@@ -143,7 +143,7 @@ bool MetadataMayBeHtile(const GuestTextureResource& resource) {
 std::uint64_t SettledKeyGeneration(const Context& context, const Prepared& state) {
     const auto& resource = state.resource;
     const auto bytes = static_cast<std::size_t>(state.guestBytes);
-    const auto keyBytes = DccKeyBytes(state.guestBytes);
+    const auto keyBytes = DccReadKeyCount(resource, state.guestBytes);
     if (resource.dccAddress == 0u || keyBytes == 0u || RuntimeSwitches::Set(RuntimeSwitch::NoBindlessDccKeep)) return 0u;
     if (MetadataMayBeHtile(resource) || ShaderRecompiler::DepthBitsTextureWidth(state.words[1], state.words[3]) != 0u) return 0u;
     if (Recorder::SnapshotWriteOverlaps(resource.dccAddress, keyBytes) || Recorder::SnapshotWriteOverlaps(resource.baseAddress, bytes)) return 0u;
@@ -320,7 +320,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.perUse = copied || resolution.dcc;
     if (!copied && keyGeneration != 0u && HoldsGuestContent(*texture, *state)) {
         resolution.keyAddress = state->resource.dccAddress;
-        resolution.keyBytes = DccKeyBytes(state->guestBytes);
+        resolution.keyBytes = DccReadKeyCount(state->resource, state->guestBytes);
         resolution.keyGeneration = keyGeneration;
         resolution.lookupSerial = *lookupSerial;
     }

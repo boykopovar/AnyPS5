@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
@@ -1033,16 +1034,19 @@ int RunRoundedExtentClearProof(AgcDriver::VulkanDevice& device, std::uint8_t* bl
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
     Require(image->Descriptor().dccAddress == AddressOf(keys) && image->UploadedKeys() == DccKeys::Clear0000 && image->KeyProof().generation != 0, "rounded extent clear proof: the image was not cleared from its proved 0000 keys");
-    std::memset(keys, Rewritten, KeyBytes);
-    std::memset(keys + KeyBytes, NotClear, keyCount - KeyBytes);
+    const auto layout = AgcDriver::Graphics::DccKeyLayout::Find(resource, SurfaceBytes);
+    Require(layout.has_value() && layout->KeyCount() == keyCount, "rounded extent clear proof: the surface has no key layout over its extent");
+    std::vector<std::uint8_t> expectedKeys(keyCount, NotClear);
+    layout->ForEachTile([&](std::uint64_t, std::size_t key) { expectedKeys[key] = Rewritten; });
+    Require(Count(expectedKeys.data(), keyCount, Rewritten) == KeyBytes, "rounded extent clear proof: the surface does not take one key per 256 guest bytes of its extent");
+    std::memcpy(keys, expectedKeys.data(), keyCount);
     Require(AgcDriver::GuestMemory::CpuWroteSince(AddressOf(keys), KeyBytes, image->KeyProof().generation), "rounded extent clear proof: the CPU clear rewrite was not watched");
     auto clearProof = image->KeyProof();
     Require(AgcDriver::Graphics::ProvedClearKeys(resource, SurfaceBytes, clearProof) == DccKeys::Clear1111, "rounded extent clear proof: the new clear code was not proved");
     image->MarkDirty();
     StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test rounded extent clear proof");
     device.WaitIdle();
-    Require(Count(keys, KeyBytes, Rewritten) == KeyBytes, "rounded extent clear proof: the first write stored uncompressed keys over the CPU-written clear");
-    Require(Count(keys + KeyBytes, keyCount - KeyBytes, NotClear) == keyCount - KeyBytes, "rounded extent clear proof: the first write changed the keys past DccKeyBytes");
+    Require(std::memcmp(keys, expectedKeys.data(), keyCount) == 0, "rounded extent clear proof: the first write changed the CPU-written clear or the unused keys between its keys");
     std::memset(keys, 0x00, keyCount);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     static_cast<void>(image->Refresh());
@@ -1094,6 +1098,50 @@ void RunSingleKeys(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     char message[256];
     std::snprintf(message, sizeof(message), "comp-to-single keys: %zu of %u written-back texels are neither the kernel's write nor the first texel of their 256-byte block", wrong, Side * Side);
     Require(wrong == 0, message);
+}
+
+void RunPartlyClearedFirstWrite(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    constexpr std::size_t ExtentKeys = 4096;
+    constexpr std::array<std::uint8_t, 4> Codes{0xff, 0x00, 0xc0, 0xff};
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    const auto keyOf = [](std::uint32_t x, std::uint32_t y) {
+        const auto bit = [](std::uint32_t value, std::uint32_t index) { return value >> index & 1u; };
+        return bit(x, 3) | bit(y, 4) << 1u | bit(x, 6) << 2u | bit(y, 6) << 3u | (bit(x, 3) ^ bit(y, 3)) << 8u | (bit(x, 4) ^ bit(y, 4)) << 9u | (bit(x, 6) ^ bit(y, 5)) << 10u | (bit(x, 5) ^ bit(y, 6)) << 11u;
+    };
+    std::vector<std::uint32_t> original(SurfaceBytes / 4);
+    for (std::size_t index = 0; index < original.size(); ++index) original[index] = 0x01000000u + static_cast<std::uint32_t>(index);
+    std::memcpy(texels, original.data(), SurfaceBytes);
+    std::memset(keys, 0x5a, ExtentKeys);
+    for (std::uint32_t y = 0; y < Side; y += 8) {
+        for (std::uint32_t x = 0; x < Side; x += 8) keys[keyOf(x, y)] = Codes[keyOf(x, y) % 4u];
+    }
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = RoundedExtentDescriptor(texels, keys, Format8888Unorm, Side);
+    std::vector<std::uint32_t> writeData(16, 0u);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::Graphics::IsDccPartlyCleared(AgcDriver::Graphics::TextureClearKeys(AgcDriver::Graphics::DecodeTextureResource(texture), SurfaceBytes)), "partly cleared keys: the surface does not read as partly cleared");
+    Dispatch(device, WriteCode, writeData);
+    const auto image = StorageTexture::FindPending(surface, SurfaceBytes);
+    Require(image != nullptr && image->UploadedKeys() == DccKeys::Uncompressed, "partly cleared keys: the first write did not store the keys uncompressed");
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test partly cleared keys");
+    device.WaitIdle();
+    Require(Count(keys, ExtentKeys, 0xff) == ExtentKeys, "partly cleared keys: the first write left keys of the extent as they were");
+    const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+    std::size_t wrong = 0;
+    for (std::uint32_t y = 0; y < Side; ++y) {
+        for (std::uint32_t x = 0; x < Side; ++x) {
+            const auto offset = layout.Offset(x, y);
+            std::uint32_t texel = 0;
+            std::memcpy(&texel, texels + offset, 4);
+            const auto code = Codes[keyOf(x, y) % 4u];
+            const auto expected = y == 0 && x < Threads ? 0xffffffffu : code == 0xff ? original[offset / 4] : code == 0x00 ? 0u : 0xffffffffu;
+            if (texel != expected) ++wrong;
+        }
+    }
+    Require(wrong == 0, "partly cleared keys: " + std::to_string(wrong) + " written-back texels are neither the kernel's write, their block's clear nor their stored bytes");
 }
 
 void RunUniformSingleClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -1982,6 +2030,8 @@ constexpr std::size_t MipDrawMip0OffsetKeys = 4096u;
 constexpr std::size_t MipDrawMip0Keys = 4096;
 constexpr std::size_t MipDrawKeysOffset = 2 * 65536;
 constexpr std::size_t MipDrawBlockBytes = 3 * 65536;
+constexpr std::size_t LevelClearsKeysOffset = 6 * 65536;
+constexpr std::size_t LevelClearsBlockBytes = 7 * 65536;
 
 alignas(256) constexpr std::array<std::uint32_t, 6> MipDrawVertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
@@ -2252,10 +2302,11 @@ void RunMipmappedClearPendingPartialFill(AgcDriver::VulkanDevice& device, std::u
     for (std::uint32_t y = 0; y < MipDrawSide; ++y) {
         for (std::uint32_t x = 0; x < MipDrawSide; ++x) {
             const auto offset = layout.Offset(x, y);
-            const int expected = x < MipDrawScissor ? 170 : 0x55;
+            const bool cleared = ((x >> 5u ^ y >> 6u) & 1u) == 0;
+            const int expected = x < MipDrawScissor ? (cleared ? 128 : 170) : cleared ? 0 : 0x55;
             for (std::size_t channel = 0; channel < 4; ++channel) {
                 const int actual = static_cast<int>(stored[offset + channel]);
-                Require(std::abs(actual - expected) <= 1, "a pending partial key fill must not materialize a clear: (" + std::to_string(x) + ", " + std::to_string(y) + ") holds " + std::to_string(actual) + ", expected " + std::to_string(expected) + " (the stale 0x55 content under the 0.5 draw)");
+                Require(std::abs(actual - expected) <= 1, "a pending partial key fill must clear the 256-byte blocks of its keys only: (" + std::to_string(x) + ", " + std::to_string(y) + ") holds " + std::to_string(actual) + ", expected " + std::to_string(expected) + " (the stale 0x55 content under the 0.5 draw)");
             }
         }
     }
@@ -2269,7 +2320,7 @@ void RunMipmappedTarget(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     const auto surface = AddressOf(texels);
     const auto meta = AddressOf(keys);
     std::memset(texels, 0x55, SurfaceBytes);
-    std::memset(keys, 0x00, KeyBytes);
+    std::memset(keys, 0x00, AgcDriver::Graphics::DccKeyBlockKeys);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(surface >> 8u);
@@ -2305,6 +2356,72 @@ void RunMipKeyOffsets() {
     Require(DccMipKeyOffset(1024, 1024, 4, 11, 4, 5) == std::optional<std::size_t>{0}, "a mip in the tail does not read the shared tail block at offset 0");
     Require(!DccMipKeyOffset(1024, 1024, 4, 11, 4, 11).has_value(), "a level past the chain was given a key offset");
     Require(DccMipKeyOffset(2048, 1024, 8, 12, 5, 0) == std::optional<std::size_t>{8 * 4096}, "mip 0 of the 2048x1024 8-byte chain does not start at 8 blocks");
+}
+
+enum class LevelKeys { BothCleared, BothEliminated, PartAndWhole, ClearedOverPendingDraw };
+
+void RunMipmappedLevelClears(AgcDriver::VulkanDevice& device, std::uint8_t* block, LevelKeys scenario) {
+    constexpr std::uint32_t Side = 2 * MipDrawSide;
+    constexpr std::uint32_t Levels = MipDrawLevels + 1;
+    auto* texels = block;
+    auto* keys = block + LevelClearsKeysOffset;
+    const auto meta = AddressOf(keys);
+    std::memset(texels, 0x55, LevelClearsKeysOffset);
+    std::memset(keys, 0xff, 3 * 4096u);
+    std::memset(keys + 4096u, 0x00, 4096u);
+    if (scenario != LevelKeys::ClearedOverPendingDraw) std::memset(keys + 2 * 4096u, 0x00, scenario == LevelKeys::PartAndWhole ? 2048u : 4096u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto target = [&](std::uint32_t level) {
+        AgcDriver::Registers cx;
+        cx[0x318] = static_cast<std::uint32_t>(AddressOf(texels) >> 8u);
+        cx[0x390] = static_cast<std::uint32_t>(AddressOf(texels) >> 40u);
+        cx[0x31b] = level << 26u;
+        cx[0x31c] = 0x10028028u;
+        cx[0x31d] = 0;
+        cx[0x3b0] = ((Levels - 1u) << 28u) | ((Side - 1u) << 14u) | (Side - 1u);
+        cx[0x3b8] = 0x9000000u | (TileRenderTarget64KB << 14u) | (1u << 30u);
+        cx[0x325] = static_cast<std::uint32_t>(meta >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(meta >> 40u);
+        return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    };
+    const auto first = target(0);
+    const auto second = target(1);
+    const auto resource = AgcDriver::Graphics::SurfaceForTarget(first);
+    const auto bytes = AgcDriver::Graphics::DescribeSurface(resource).guestBytes;
+    Require(bytes == LevelClearsKeysOffset && first.dccAddress == meta + 2 * 4096u && second.dccAddress == meta + 4096u, "the two viewed levels of a mipmapped DCC target lost their texels or keys");
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (scenario == LevelKeys::BothEliminated) {
+        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {second}});
+        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {first}});
+    } else MipDrawBlended(device, second);
+    if (scenario == LevelKeys::ClearedOverPendingDraw) {
+        std::memset(keys + 2 * 4096u, 0x00, 4096u);
+        AgcDriver::GuestMemory::MarkWritten(meta + 2 * 4096u, 4096u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        MipDrawBlended(device, second);
+    }
+    AgcDriver::Graphics::StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(bytes), nullptr, "level clears read-back");
+    device.WaitIdle();
+    std::vector<std::byte> keyBytes(3 * 4096u);
+    AgcDriver::GuestMemory::Read(meta, keyBytes, 1);
+    Require(std::ranges::all_of(keyBytes, [](std::byte key) { return key == std::byte{0xff}; }), "level clears, scenario " + std::to_string(static_cast<int>(scenario)) + ": a stored level kept its clear code");
+    std::vector<std::byte> read(static_cast<std::size_t>(bytes));
+    AgcDriver::GuestMemory::Read(resource.baseAddress, read, 4);
+    const auto expect = [&](const AgcDriver::Graphics::ColorTarget& color, std::uint32_t side, const auto& expected) {
+        const AgcDriver::Graphics::ColorTargetLayout layout(side, side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
+        const auto begin = static_cast<std::size_t>(color.address - resource.baseAddress);
+        for (std::uint32_t y = 0; y < side; ++y) {
+            for (std::uint32_t x = 0; x < side; ++x) {
+                for (std::size_t channel = 0; channel < 4; ++channel) {
+                    const int actual = static_cast<int>(read[begin + layout.Offset(x, y) + channel]);
+                    Require(std::abs(actual - expected(x, y)) <= 1, "level clears, scenario " + std::to_string(static_cast<int>(scenario)) + ": (" + std::to_string(x) + ", " + std::to_string(y) + ") of level " + std::to_string(color.mip) + " holds " + std::to_string(actual) + ", expected " + std::to_string(expected(x, y)));
+                }
+            }
+        }
+    };
+    const int drawn = scenario == LevelKeys::BothEliminated ? 0 : scenario == LevelKeys::ClearedOverPendingDraw ? 191 : 128;
+    expect(second, MipDrawSide, [&](std::uint32_t x, std::uint32_t) { return x < MipDrawScissor ? drawn : 0; });
+    expect(first, Side, [&](std::uint32_t x, std::uint32_t y) { return scenario != LevelKeys::PartAndWhole || ((x >> 5u ^ y >> 6u) & 1u) == 0 ? 0 : 0x55; });
 }
 
 int main(int argc, char** argv) {
@@ -2390,6 +2507,9 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> single;
         single.emplace(false);
         RunSingleKeys(*device, single->Data());
+        std::optional<GuestBlock> partlyCleared;
+        partlyCleared.emplace(false);
+        RunPartlyClearedFirstWrite(*device, partlyCleared->Data());
         std::optional<GuestBlock> uniformClear;
         uniformClear.emplace(false);
         RunUniformSingleClear(*device, uniformClear->Data());
@@ -2425,6 +2545,11 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> pendingPartial;
         pendingPartial.emplace(false, false, MipDrawBlockBytes);
         RunMipmappedClearPendingPartialFill(*device, pendingPartial->Data());
+        for (const auto scenario : {LevelKeys::BothCleared, LevelKeys::BothEliminated, LevelKeys::PartAndWhole, LevelKeys::ClearedOverPendingDraw}) {
+            std::optional<GuestBlock> levelClears;
+            levelClears.emplace(false, false, LevelClearsBlockBytes);
+            RunMipmappedLevelClears(*device, levelClears->Data(), scenario);
+        }
 #ifdef _WIN32
         shared.emplace(true, true);
         RunSharedImport(*device, shared->Data());

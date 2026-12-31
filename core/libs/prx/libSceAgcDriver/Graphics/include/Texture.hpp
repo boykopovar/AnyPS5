@@ -920,7 +920,10 @@ private:
     // layer generation (the whole-surface fast check), `dirty` whether any layer is pending.
     std::uint64_t layerBegin(std::uint32_t layer) const { return descriptor.baseAddress + static_cast<std::uint64_t>(layer) * trackedLayerBytes; }
     bool anyLayerPending() const;
-    bool refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, bool borrows = true);
+    bool refresh(std::uint32_t firstLayer, std::uint32_t lastLayer);
+    bool refreshTexels(std::uint32_t firstLayer, std::uint32_t lastLayer, bool borrows = true);
+    DccKeys imageKeys(DccKeys keys);
+    void clearKeyedLevels();
     void noteLayersBehind(std::uint32_t firstLayer, std::uint32_t lastLayer, const std::vector<bool>& outside);
     void refreshGeneration();
     std::uint64_t advanceUnchanged(std::uint32_t unit, std::uint64_t to);
@@ -1053,6 +1056,8 @@ private:
     DccKeys uploadedKeys = DccKeys::Uncompressed;
     mutable DccKeys filledKeys = DccKeys::Uncompressed;
     bool holdsClearFill = false;
+    bool keepLevelClears = false;
+    std::vector<DccLevelClear> levelClears;
     mutable DccKeyProof keyProof;
     mutable DccRangeProof targetKeyProof;
     DccSingleProof singleProof;

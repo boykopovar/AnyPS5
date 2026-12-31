@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -336,7 +337,7 @@ void DccClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, b
     for (const auto mode : {AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress}) {
         for (const auto& [key, cleared] : codes) {
             Fill(block);
-            std::memset(keys.data, key, BlockBytes / 256);
+            std::memset(keys.data, key, AgcDriver::Graphics::DccKeyBlockKeys);
             AgcDriver::Graphics::ColorMetadataPass pass{};
             pass.mode = mode;
             pass.targets = {color};
@@ -348,7 +349,7 @@ void DccClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, b
     }
     for (const auto& [key, cleared] : codes) {
         Fill(block);
-        std::memset(keys.data, key, BlockBytes / 256);
+        std::memset(keys.data, key, AgcDriver::Graphics::DccKeyBlockKeys);
         Draw(device, color, Float32Export, Program(drawn));
         const std::string what = "a draw into a 5_6_5 unorm target under DCC key " + std::to_string(key);
         ExpectSurface(device, block, layout, std::vector<std::uint16_t>(block.bytes / 2u, cleared), Texel(drawn, reversed), what);

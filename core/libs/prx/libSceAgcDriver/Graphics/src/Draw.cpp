@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexPlanScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -947,6 +948,7 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
         one.address += layer * sliceBytes;
         one.arraySlice += layer;
         if (ColorTileModeIsXor(color.tileMode)) one.pipeBankXor ^= ColorSliceXor(color, color.arraySlice + layer);
+        one.dccKeyXor = DccSliceKeyXor(color.elementBytes, color.arraySlice + layer);
         if (IsGcnMacroTiled(tileMode)) one.pipeBankXor = GcnLayerBankXor(GcnTiling(tileMode, color.elementBytes), color.arraySlice + layer, color.gcnBaseSwizzle);
         one.cmaskAddress += layer * cmaskSliceBytes;
         if (color.dccAddress != 0) one.dccAddress += layer * (color.dccPipeAligned ? DccKeyCount(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, sliceBytes) : DccKeyBytes(sliceBytes));
@@ -4896,7 +4898,7 @@ void rememberShape(const Context& context, std::uint64_t shape, std::span<const 
 }
 
 bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
-    return a.address == b.address && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.bytes == b.bytes && a.componentMapping == b.componentMapping && a.tileMode == b.tileMode && a.elementBytes == b.elementBytes && a.packing == b.packing && a.truncation == b.truncation && a.dccAddress == b.dccAddress && a.chainDccAddress == b.chainDccAddress && a.dccAlphaOnMsb == b.dccAlphaOnMsb && a.dccPipeAligned == b.dccPipeAligned && a.cmaskAddress == b.cmaskAddress && a.cmaskBytes == b.cmaskBytes && a.cmaskFastClear == b.cmaskFastClear && a.cmaskLinear == b.cmaskLinear && a.eqaaFragments == b.eqaaFragments && a.surfaceAddress == b.surfaceAddress && a.surfaceExtent.width == b.surfaceExtent.width && a.surfaceExtent.height == b.surfaceExtent.height && a.mipCount == b.mipCount && a.mip == b.mip && a.mipTail == b.mipTail && a.clearWords == b.clearWords && a.slot == b.slot && a.depth == b.depth && a.depthSlice == b.depthSlice && a.arrayAddress == b.arrayAddress && a.arrayLastSlice == b.arrayLastSlice && a.arraySlice == b.arraySlice && a.layers == b.layers && a.exportIndex == b.exportIndex && a.uintExport == b.uintExport && a.volume == b.volume && a.pipeBankXor == b.pipeBankXor && a.samples == b.samples && a.coverageSamples == b.coverageSamples && a.dccControl == b.dccControl && a.fmaskAddress == b.fmaskAddress && a.fmaskPipeBankXor == b.fmaskPipeBankXor && a.partialWriteMask == b.partialWriteMask && a.staged == b.staged && a.stagedMask == b.stagedMask && a.stagedFormat == b.stagedFormat;
+    return a.address == b.address && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.bytes == b.bytes && a.componentMapping == b.componentMapping && a.tileMode == b.tileMode && a.elementBytes == b.elementBytes && a.packing == b.packing && a.truncation == b.truncation && a.dccAddress == b.dccAddress && a.chainDccAddress == b.chainDccAddress && a.dccAlphaOnMsb == b.dccAlphaOnMsb && a.dccPipeAligned == b.dccPipeAligned && a.cmaskAddress == b.cmaskAddress && a.cmaskBytes == b.cmaskBytes && a.cmaskFastClear == b.cmaskFastClear && a.cmaskLinear == b.cmaskLinear && a.eqaaFragments == b.eqaaFragments && a.surfaceAddress == b.surfaceAddress && a.surfaceExtent.width == b.surfaceExtent.width && a.surfaceExtent.height == b.surfaceExtent.height && a.mipCount == b.mipCount && a.mip == b.mip && a.mipTail == b.mipTail && a.clearWords == b.clearWords && a.slot == b.slot && a.depth == b.depth && a.depthSlice == b.depthSlice && a.arrayAddress == b.arrayAddress && a.arrayLastSlice == b.arrayLastSlice && a.arraySlice == b.arraySlice && a.layers == b.layers && a.exportIndex == b.exportIndex && a.uintExport == b.uintExport && a.volume == b.volume && a.pipeBankXor == b.pipeBankXor && a.dccKeyXor == b.dccKeyXor && a.samples == b.samples && a.coverageSamples == b.coverageSamples && a.dccControl == b.dccControl && a.fmaskAddress == b.fmaskAddress && a.fmaskPipeBankXor == b.fmaskPipeBankXor && a.partialWriteMask == b.partialWriteMask && a.staged == b.staged && a.stagedMask == b.stagedMask && a.stagedFormat == b.stagedFormat;
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
@@ -5331,7 +5333,7 @@ bool colorTargetOverlapsDepth(const State& state, const ColorTarget& color, cons
     if (!state.depth) return false;
     const auto& descriptor = resident.Descriptor();
     return DepthTargetOverlaps(*state.depth, descriptor.baseAddress, resident.GuestBytes()) ||
-        (descriptor.dccAddress != 0 && DepthTargetOverlaps(*state.depth, descriptor.dccAddress, std::max<std::uint64_t>(resident.GuestBytes() / 256u, 1u))) ||
+        (descriptor.dccAddress != 0 && DepthTargetOverlaps(*state.depth, descriptor.dccAddress, std::max<std::size_t>(DccKeyCount(descriptor, resident.GuestBytes()), 1u))) ||
         (color.dccAddress != 0 && DepthTargetOverlaps(*state.depth, color.dccAddress, std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u))) ||
         (color.chainDccAddress != 0 && DepthTargetOverlaps(*state.depth, color.chainDccAddress, std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u))) ||
         (color.cmaskAddress != 0 && DepthTargetOverlaps(*state.depth, color.cmaskAddress, color.cmaskBytes));
@@ -5369,7 +5371,7 @@ void rememberTargets(const State& state, std::span<const TargetBinding> targets,
             appendColorTargetRanges(colors.allocationRanges, target.color);
             const auto& image = target.resident->Descriptor();
             appendTargetRange(colors.allocationRanges, image.baseAddress, target.resident->GuestBytes());
-            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::uint64_t>(target.resident->GuestBytes() / 256u, 1u));
+            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::size_t>(DccKeyCount(image, target.resident->GuestBytes()), 1u));
         }
         if (state.depth) appendDepthTargetRanges(colors.allocationRanges, *state.depth);
         for (std::size_t index = 0; index < targets.size(); ++index) colors.attachments[index] = {targets[index].resident, targets[index].proxied, views[index]};
@@ -5414,7 +5416,7 @@ void rememberRecipeTargets(const State& state, std::span<const std::shared_ptr<S
             appendColorTargetRanges(colors.allocationRanges, state.colors[index]);
             const auto& image = residents[index]->Descriptor();
             appendTargetRange(colors.allocationRanges, image.baseAddress, residents[index]->GuestBytes());
-            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::uint64_t>(residents[index]->GuestBytes() / 256u, 1u));
+            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::size_t>(DccKeyCount(image, residents[index]->GuestBytes()), 1u));
         }
         if (state.depth) appendDepthTargetRanges(colors.allocationRanges, *state.depth);
         for (std::size_t index = 0; index < residents.size(); ++index) colors.attachments[index] = {residents[index], false, views[index]};
@@ -7314,6 +7316,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         Require(!ColorTileModeIsLinear(destination.tileMode) && context.detiler != nullptr, "CB resolve into a target without a resident image is not implemented");
         auto surface = SurfaceForTarget(destination);
         if (destination.arrayLastSlice != 0 && ColorTileModeIsXor(destination.tileMode)) surface.pipeBankXor ^= ColorSliceXor(destination, destination.arraySlice);
+        if (destination.arrayLastSlice != 0) surface.dccKeyXor = DccSliceKeyXor(destination.elementBytes, destination.arraySlice);
         const auto resident = CachedStorageSurface(context, surface);
         Require(resident->Attachable(), "storage format cannot be a color attachment");
         resident->RequireDccKeysWritableForFirstWrite();
@@ -7371,6 +7374,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         if (color.mipCount > 1 && resident == nullptr) {
             std::shared_ptr<StorageTexture> chain = CachedStorageSurface(context, SurfaceForTarget(color));
             if (materializeMipClear(context, color, chain)) continue;
+            if (LandedDccKeys(color.dccAddress, color.bytes, std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u)) == DccKeys::Uncompressed) continue;
         }
         storeClearTexels(context, color, texel);
         if (resident != nullptr && clearNeedsTargetLayout(color, keys)) resident->Refresh();

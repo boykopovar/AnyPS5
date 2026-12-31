@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace AgcDriver::Graphics {
 
@@ -19,12 +20,13 @@ struct Context;
 // uncompressed here, so the keys that matter are the fast-clear codes a title writes into the metadata
 // (the surface then reads as a constant whatever its texels hold) and "uncompressed", which the driver
 // stores after it writes a surface so later reads see the texels.
-enum class DccKeys { Uncompressed, Clear0000, Clear0001, Clear1110, Clear1111, ClearRegister, ClearSingle, Mixed, Unreadable };
+enum class DccKeys : std::uint64_t { Uncompressed, Clear0000, Clear0001, Clear1110, Clear1111, ClearRegister, ClearSingle, Mixed, Unreadable, PartlyCleared = 1ull << 63u };
 
 const char* DccKeysName(DccKeys keys);
 std::size_t DccKeyBytes(std::uint64_t surfaceBytes);
 std::size_t DccKeyCount(TextureTileMode tileMode, std::uint32_t elementBytes, std::uint32_t width, std::uint32_t height, std::uint64_t surfaceBytes);
 std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes);
+std::size_t DccReadKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes);
 std::size_t DccMipKeySlice(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes);
 std::optional<std::size_t> DccMipKeyOffset(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, std::uint32_t mipCount, std::uint32_t firstTailLevel, std::uint32_t level);
 
@@ -37,7 +39,17 @@ bool KeysServeSurface(std::uint64_t followedDcc, DccKeys uploaded, DccKeys fille
 }
 // The keys covering a surface of `surfaceBytes`, when they all agree.
 DccKeys ReadDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceBytes);
+DccKeys ReadDccKeys(const GuestTextureResource& resource, std::uint64_t guestBytes);
+struct DccLevelClear {
+    std::uint32_t level = 0;
+    DccKeys keys = DccKeys::Uncompressed;
+    std::uint64_t metaAddress = 0;
+    std::size_t keyCount = 0;
+};
+std::vector<DccLevelClear> DccLevelClears(const GuestTextureResource& resource, std::uint64_t guestBytes);
 bool IsDccClear(DccKeys keys);
+bool IsDccPartlyCleared(DccKeys keys);
+bool DccKeysReplaceTexels(DccKeys keys);
 std::optional<std::uint8_t> LandedUniformMetadataByte(std::uint64_t address, std::size_t bytes);
 DccKeys CurrentDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceBytes);
 DccKeys CurrentDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceBytes, std::size_t keyCount);
@@ -70,6 +82,8 @@ bool DccAlphaOnMsb(VkFormat format, std::uint32_t componentSwap);
 // Uncompressed (the texels are read as stored; other keys are reported once).
 DccKeys TextureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes);
 DccKeys ScannedDccKeys(std::uint64_t metaAddress, std::size_t keyCount);
+DccKeys ScannedDccKeys(const GuestTextureResource& resource, std::uint64_t guestBytes);
+std::uint64_t DccKeyShape(const GuestTextureResource& resource);
 // The last stable key scan of one surface's metadata (ProvedClearKeys): the keys read and the write
 // generation the key range was collected at before the scan. Held by the image or texture of the
 // surface, read and written under GuestMemory::GpuMutex only.

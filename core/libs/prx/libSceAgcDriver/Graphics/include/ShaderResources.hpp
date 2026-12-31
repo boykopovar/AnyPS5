@@ -149,6 +149,7 @@ struct VariantKeySpan {
     std::uint64_t bytes = 0;
     DccKeys keys = DccKeys::Uncompressed;
     bool requireSameKeys = false;
+    std::optional<GuestTextureResource> surface = std::nullopt;
 };
 struct VariantWrite {
     std::uint64_t base = 0;
@@ -666,6 +667,7 @@ private:
         std::uint32_t format = 0;
         int tileMode = 0;
         std::uint64_t dccAddress = 0;
+        std::size_t keyBytes = 0;
         bool imageTable = false;
         std::optional<std::array<std::uint32_t, 8>> storedWords;
         std::uint32_t storedMip = 0;

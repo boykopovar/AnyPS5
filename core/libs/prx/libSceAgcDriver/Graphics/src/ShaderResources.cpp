@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorValidation.hpp"
@@ -550,26 +551,29 @@ struct SampledKeyProofEntry {
     std::uint64_t guestBytes = 0;
     std::uint32_t format = 0;
     bool dccAlphaOnMsb = false;
+    std::uint64_t shape = 0;
     DccKeyProof proof;
 };
 
 constexpr std::size_t SampledKeyProofSlots = 1024;
 struct SampledKeyProofTag {};
 
-SampledKeyProofEntry& sampledKeyProofSlot(std::uint64_t dccAddress, std::uint64_t guestBytes, std::uint32_t format, bool dccAlphaOnMsb) {
+SampledKeyProofEntry& sampledKeyProofSlot(std::uint64_t dccAddress, std::uint64_t guestBytes, std::uint32_t format, bool dccAlphaOnMsb, std::uint64_t shape) {
     auto& proofs = HostThreadLocal<std::unique_ptr<std::array<SampledKeyProofEntry, SampledKeyProofSlots>>, SampledKeyProofTag>();
     if (proofs == nullptr) proofs = std::make_unique<std::array<SampledKeyProofEntry, SampledKeyProofSlots>>();
-    const auto hash = dccAddress ^ (guestBytes * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(format) << 32u) ^ (dccAlphaOnMsb ? 0x94d049bb133111ebull : 0ull);
+    const auto hash = dccAddress ^ (guestBytes * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(format) << 32u) ^ (dccAlphaOnMsb ? 0x94d049bb133111ebull : 0ull) ^ (shape * 0xbf58476d1ce4e5b9ull);
     return (*proofs)[(hash ^ (hash >> 29u)) % SampledKeyProofSlots];
 }
 
 DccKeys provedSampledKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
-    auto& memo = sampledKeyProofSlot(resource.dccAddress, guestBytes, resource.format, resource.dccAlphaOnMsb);
-    if (memo.dccAddress != resource.dccAddress || memo.guestBytes != guestBytes || memo.format != resource.format || memo.dccAlphaOnMsb != resource.dccAlphaOnMsb) {
+    const auto shape = DccKeyShape(resource);
+    auto& memo = sampledKeyProofSlot(resource.dccAddress, guestBytes, resource.format, resource.dccAlphaOnMsb, shape);
+    if (memo.dccAddress != resource.dccAddress || memo.guestBytes != guestBytes || memo.format != resource.format || memo.dccAlphaOnMsb != resource.dccAlphaOnMsb || memo.shape != shape) {
         memo.dccAddress = resource.dccAddress;
         memo.guestBytes = guestBytes;
         memo.format = resource.format;
         memo.dccAlphaOnMsb = resource.dccAlphaOnMsb;
+        memo.shape = shape;
         memo.proof = {};
     }
     return ProvedClearKeys(resource, guestBytes, memo.proof);
@@ -584,17 +588,22 @@ DccKeys provedVariantKeys(std::uint64_t dccAddress, std::uint64_t guestBytes) {
     return ProvedCurrentDccKeys(dccAddress, guestBytes, (*proofs)[(hash ^ (hash >> 29u)) % SampledKeyProofSlots]);
 }
 
+DccKeys provedSpanKeys(const VariantKeySpan& span) {
+    const auto keys = provedVariantKeys(span.dccAddress, span.bytes);
+    return keys == DccKeys::Mixed && span.surface ? ReadDccKeys(*span.surface, SurfaceGuestBytes(*span.surface)) : keys;
+}
+
 void noteVariantKeySpan(std::vector<VariantKeySpan>& spans, const VariantKeySpan& span) {
     if (span.bytes == 0) return;
     const auto held = std::find_if(spans.begin(), spans.end(), [&](const VariantKeySpan& entry) {
-        return entry.dccAddress == span.dccAddress && entry.keys == span.keys && entry.requireSameKeys == span.requireSameKeys && (!span.requireSameKeys || entry.bytes == span.bytes);
+        return entry.dccAddress == span.dccAddress && entry.keys == span.keys && entry.requireSameKeys == span.requireSameKeys && entry.surface == span.surface && (!span.requireSameKeys || entry.bytes == span.bytes);
     });
     if (held == spans.end()) spans.push_back(span);
     else held->bytes = std::max(held->bytes, span.bytes);
 }
 
 bool keySpansHold(std::span<const VariantKeySpan> spans) {
-    return std::all_of(spans.begin(), spans.end(), [](const VariantKeySpan& span) { return provedVariantKeys(span.dccAddress, span.bytes) == span.keys; });
+    return std::all_of(spans.begin(), spans.end(), [](const VariantKeySpan& span) { return provedSpanKeys(span) == span.keys; });
 }
 
 void noteVariantWrite(std::vector<VariantWrite>& writes, const VariantWrite& record) {
@@ -1612,7 +1621,10 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             clearThroughKeys = true;
         }
     }
-    if (source != nullptr && resource.dccAddress != 0 && (keys.has_value() ? *keys : scanKeys()) == DccKeys::ClearSingle) source.reset();
+    if (source != nullptr && resource.dccAddress != 0) {
+        const auto observed = keys.has_value() ? *keys : scanKeys();
+        if (observed == DccKeys::ClearSingle || IsDccPartlyCleared(observed)) source.reset();
+    }
     if (source != nullptr && resource.dccAddress != 0 && source->Descriptor().dccAddress != resource.dccAddress && (keys.has_value() ? IsDccClear(*keys) : IsDccClear(scanKeys()))) source.reset();
 
     // Otherwise a surface in host-imported memory is viewed through its cached storage image (made
@@ -1661,7 +1673,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     const auto flushStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool stagedClear = source != nullptr && source->AnyLayerPending() && resource.dccAddress != 0 && source->Descriptor().dccAddress == resource.dccAddress && [&] {
         const auto observedKeys = keys.has_value() ? *keys : scanKeys();
-        return IsDccClear(observedKeys) || observedKeys == DccKeys::ClearSingle;
+        return DccKeysReplaceTexels(observedKeys);
     }();
     bool stagedFlushed = false;
     const bool flushAsked = (source == nullptr || stagedClear) && !clearThroughKeys;
@@ -1761,6 +1773,11 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 if (gpuWritePending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
                 if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
+                if (IsDccPartlyCleared(*keys)) {
+                    std::vector<std::byte> current(it->bytes.size());
+                    ReadTextureSurface(resource, *keys, current);
+                    return current == it->bytes;
+                }
                 if (const auto known = snapshotGeneration == 0 ? TakePrecompared(it->serial) : std::nullopt; known.has_value() && !gpuWritePending && !GuestWritesQueuedIn(address, bytes)) {
                     GuestMemory::FlushGpuWrites(address, bytes);
                     if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
@@ -1782,7 +1799,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
                 return same;
             };
-            if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted()) {
+            if (IsDccClear(*keys) || unchanged() || kept() || equalsCommitted()) {
                 it->generation = snapshotGeneration;
                 it->committed = std::move(committed);
                 it->untracked = precomparedUsed ? std::array<std::uint64_t, 4>{} : untracked;
@@ -2845,7 +2862,7 @@ std::shared_ptr<Texture> CachedSampledTableTexture(const Context& context, std::
 
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
     CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
+    if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyCount(resource, guestBytes));
     return cachedTableTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D);
 }
 
@@ -5227,7 +5244,7 @@ bool VerifyProofs() {
 bool SameKeySurface(const StorageTexture* source, const GuestTextureResource& resource, std::uint64_t guestBytes) {
     if (source == nullptr) return false;
     const auto& own = source->Descriptor();
-    return own.dccAddress == resource.dccAddress && source->GuestBytes() == guestBytes && own.format == resource.format && own.dccAlphaOnMsb == resource.dccAlphaOnMsb;
+    return own.dccAddress == resource.dccAddress && source->GuestBytes() == guestBytes && own.format == resource.format && own.dccAlphaOnMsb == resource.dccAlphaOnMsb && DccKeyShape(own) == DccKeyShape(resource);
 }
 
 void countRevalidate(bool fast, bool ok, std::chrono::steady_clock::time_point start) {
@@ -6446,7 +6463,7 @@ void ShaderResources::visitKeySpans(Visit&& visit) const {
     for (std::size_t index = 0; index < textures.size() && index < validatedTextures.size(); ++index) {
         if (textures[index] == nullptr) continue;
         const auto& surface = validatedTextures[index];
-        if (surface.resource.dccAddress != 0) visit(false, index, std::pair<std::uint64_t, std::uint64_t>{surface.resource.dccAddress, surface.resource.dccAddress + DccKeyBytes(surface.bytes)});
+        if (surface.resource.dccAddress != 0) visit(false, index, std::pair<std::uint64_t, std::uint64_t>{surface.resource.dccAddress, surface.resource.dccAddress + DccKeyCount(surface.resource, surface.bytes)});
         if (surface.source != nullptr) imageKeys(false, index, *surface.source, surface.resource.dccAddress);
     }
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
@@ -6651,12 +6668,12 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         }
         if (!cpuWriters) continue;
         CompletePendingCpuWrites(context, range.address, static_cast<std::size_t>(range.bytes));
-        if (range.dccAddress != 0) CompletePendingCpuWrites(context, range.dccAddress, DccKeyBytes(range.bytes));
+        if (range.dccAddress != 0) CompletePendingCpuWrites(context, range.dccAddress, range.keyBytes);
     }
     for (const auto& image : storageTextures) {
         if (!cpuWriters) break;
         CompletePendingCpuWrites(context, image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes()));
-        if (image->Descriptor().dccAddress != 0) CompletePendingCpuWrites(context, image->Descriptor().dccAddress, DccKeyBytes(image->GuestBytes()));
+        if (image->Descriptor().dccAddress != 0) CompletePendingCpuWrites(context, image->Descriptor().dccAddress, DccKeyCount(image->Descriptor(), image->GuestBytes()));
     }
     for (const auto& span : variantKeySpans) {
         if (!cpuWriters) break;
@@ -6848,7 +6865,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         if (!partial) {
             std::vector<VariantKeySpan> provedSpans;
             for (auto span : variantKeySpans) {
-                const auto keys = provedVariantKeys(span.dccAddress, span.bytes);
+                const auto keys = provedSpanKeys(span);
                 if (span.requireSameKeys ? keys != span.keys : keys == DccKeys::Mixed || keys == DccKeys::Unreadable) return miss("variant DCC keys at texture", textureIndex);
                 span.keys = keys;
                 noteVariantKeySpan(provedSpans, span);
@@ -8504,7 +8521,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
         if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
-    } else if ((keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
+    } else if (!IsDccClear(keys) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
         return nullptr;
     }
     // The entry must still be the cache's, holding this object (an evicted object is not reused: the
@@ -8579,7 +8596,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             const VkComponentMapping components = ViewComponents(resource);
             const auto guestBytes = record != nullptr && record->decoded ? record->guestBytes : SurfaceGuestBytes(resource);
             CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
-            if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
+            if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyCount(resource, guestBytes));
             std::shared_ptr<Texture> texture;
             const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
             if (previousSampled.texture != nullptr && (!skippedSrgb || previousSampled.texture->HasUnormView()) && previousSampled.depthCompare == depthCompare && previousSampled.multisampleViewType == multisampleViewType && previousSampled.firstSample == firstSample && previousSampled.layerRows == layerRows && words.size() == 8 && std::equal(words.begin(), words.end(), previousSampled.words.begin())) texture = previousSampled.texture;
@@ -8629,7 +8646,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             textureFirstLayer.push_back(firstLayer);
             textureBaseLevel.push_back(baseLevel);
             textureGamma.push_back(skippedSrgb ? 2u : forcedSrgb ? 1u : 0u);
-            describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress});
+            describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, DccKeyCount(resource, guestBytes)});
             item.imageAllocations.push_back(textures.size() - 1);
         }
         // The line is due even when every element took the fast path (cachedTexture reports too).
@@ -8677,7 +8694,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         Require(resource.minLod <= mip * 256u, "guest storage texture descriptor clamps its minimum LOD above the level it addresses, which is not implemented");
         const auto guestBytes = record != nullptr && record->decoded ? record->guestBytes : SurfaceGuestBytes(resource);
         CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
-        if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
+        if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyCount(resource, guestBytes));
         // Images the shader only reads have nothing to store back.
         const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
         const bool stored = written;
@@ -8701,7 +8718,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         storageAtomic.push_back(element < binding.imageAtomic.size() && binding.imageAtomic[element]);
         storageAtomic64.push_back(element < binding.imageAtomic64.size() && binding.imageAtomic64[element]);
         storageUint.push_back(false);
-        describedRanges.push_back({"storage", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress});
+        describedRanges.push_back({"storage", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, DccKeyCount(resource, guestBytes)});
         if (stored) {
             describedRanges.back().storedWords.emplace();
             std::copy(words.begin(), words.end(), describedRanges.back().storedWords->begin());
@@ -8913,22 +8930,24 @@ void noteVariantSurface(const GuestTextureResource& chosen, std::span<const std:
     std::fprintf(stderr, "[textures] surface 0x%llx has %zu dynamic-resolution variants in one image table; they share the %ux%u texture\n", static_cast<unsigned long long>(address), members, chosen.width, chosen.height);
 }
 
-std::uint64_t sampledVariantBytes(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element) {
+GuestTextureResource sampledVariantSurface(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element) {
     const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
     std::array<std::uint32_t, 8> narrowed{};
-    return SurfaceGuestBytes(DecodeTextureResource(firstLayerWords(words, binding.imageShapes.at(element), narrowed, false)));
+    return DecodeTextureResource(firstLayerWords(words, binding.imageShapes.at(element), narrowed, false));
 }
 
 bool variantKeysShared(const Context& context, const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t chosen, std::uint32_t member, std::uint64_t dccAddress, VariantKeySpan* span) {
     if (dccAddress == 0) return true;
     try {
-        const auto chosenBytes = sampledVariantBytes(binding, chosen);
-        const auto memberBytes = sampledVariantBytes(binding, member);
-        const auto chosenKeys = DccKeyBytes(chosenBytes);
-        const auto memberKeys = DccKeyBytes(memberBytes);
-        if (chosenKeys == memberKeys) return true;
+        const auto chosenSurface = sampledVariantSurface(binding, chosen);
+        const auto memberSurface = sampledVariantSurface(binding, member);
+        const auto chosenBytes = SurfaceGuestBytes(chosenSurface);
+        const auto memberBytes = SurfaceGuestBytes(memberSurface);
+        const auto chosenKeys = DccReadKeyCount(chosenSurface, chosenBytes);
+        const auto memberKeys = DccReadKeyCount(memberSurface, memberBytes);
+        if (DccKeyBytes(chosenBytes) == DccKeyBytes(memberBytes) && chosenKeys == memberKeys) return true;
         if (chosenKeys == 0 || memberKeys == 0) return false;
-        const auto wider = std::max(chosenBytes, memberBytes);
+        const auto wider = std::uint64_t{std::max(chosenKeys, memberKeys)} * DccKeyTexelBytes;
         CompletePendingCpuWrites(context, dccAddress, DccKeyBytes(wider));
         const auto keys = provedVariantKeys(dccAddress, wider);
         const bool shared = keys != DccKeys::Mixed && keys != DccKeys::Unreadable;
@@ -9195,7 +9214,10 @@ void ShaderResources::resolveImageTables() {
         const auto noteRejectedSampledKeys = [&](const GuestTextureResource& resource, std::uint64_t guestBytes) {
             if (resource.dccAddress == 0 || DccKeyBytes(guestBytes) == 0) return;
             if (std::none_of(variantProof.writes.begin(), variantProof.writes.end(), [&](const VariantWrite& write) { return write.base == resource.baseAddress; })) return;
-            noteVariantKeySpan(variantProof.keys, {resource.dccAddress, guestBytes, provedVariantKeys(resource.dccAddress, guestBytes), true});
+            VariantKeySpan span{resource.dccAddress, std::uint64_t{DccReadKeyCount(resource, guestBytes)} * DccKeyTexelBytes, DccKeys::Uncompressed, true};
+            if (DccKeyLayout::Covers(resource, guestBytes)) span.surface = resource;
+            span.keys = provedSpanKeys(span);
+            noteVariantKeySpan(variantProof.keys, span);
         };
         const auto stageSamplers = std::span<const std::shared_ptr<Sampler>>(samplers).subspan(table.firstSampler, table.samplerCount);
         table.elementTextures.assign(binding.count, std::numeric_limits<std::size_t>::max());
@@ -9227,7 +9249,7 @@ void ShaderResources::resolveImageTables() {
             textureFirstLayer.push_back(firstLayer);
             textureBaseLevel.push_back(false);
             textureGamma.push_back(forcesSrgb(element, resource) ? 1u : 0u);
-            describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
+            describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, DccKeyCount(resource, guestBytes), true});
             table.elementTextures[element] = textures.size() - 1u;
             item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = textures.size() - 1u;
         };
@@ -9345,7 +9367,7 @@ void ShaderResources::resolveImageTables() {
                 sampled.guestBytes = SurfaceGuestBytes(sampled.resource);
             }
             CompletePendingCpuWrites(context, sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes));
-            if (sampled.resource.dccAddress != 0) CompletePendingCpuWrites(context, sampled.resource.dccAddress, DccKeyBytes(sampled.guestBytes));
+            if (sampled.resource.dccAddress != 0) CompletePendingCpuWrites(context, sampled.resource.dccAddress, DccKeyCount(sampled.resource, sampled.guestBytes));
             sampled.components = ViewComponents(sampled.resource);
             sampled.depthCompare = binding.imageDepthCompare.at(element);
             return sampled;
@@ -9396,7 +9418,7 @@ void ShaderResources::resolveImageTables() {
                     continue;
                 }
                 if (!decoded.rejected.empty() || decoded.resource.dccAddress == 0 || decoded.guestBytes == 0) continue;
-                keyRanges.emplace_back(decoded.resource.dccAddress, decoded.resource.dccAddress + DccKeyBytes(decoded.guestBytes));
+                keyRanges.emplace_back(decoded.resource.dccAddress, decoded.resource.dccAddress + DccKeyCount(decoded.resource, decoded.guestBytes));
             }
             static_cast<void>(FlushTableKeys(keyRanges));
         };
@@ -9668,7 +9690,7 @@ void ShaderResources::resolveImageTables() {
                     continue;
                 }
                 CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
-                if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
+                if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyCount(resource, guestBytes));
                 const auto mip = std::min(resource.baseLevel, resource.mipCount - 1u);
                 if (resource.minLod > mip * 256u) {
                     table.map[faults + element] = rejectTableElement(table, words, "the table entry's storage T# clamps its minimum LOD above the level it addresses, which is not implemented");
@@ -9691,7 +9713,7 @@ void ShaderResources::resolveImageTables() {
                 storageAtomic.push_back(element < binding.imageAtomic.size() && binding.imageAtomic[element]);
                 storageAtomic64.push_back(element < binding.imageAtomic64.size() && binding.imageAtomic64[element]);
                 storageUint.push_back(uintStorage);
-                describedRanges.push_back({"storage", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
+                describedRanges.push_back({"storage", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, DccKeyCount(resource, guestBytes), true});
                 bindings[storageBinding].imageAllocations[absolute] = storageTextures.size() - 1u;
                 continue;
             }
@@ -9994,8 +10016,7 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
         if (!HostImportCovers(context, address, static_cast<std::size_t>(guestBytes)) && !StorageSegmentsServe(context, image)) surfaces.push_back({address, guestBytes, false});
     };
     static const bool keyRanges = std::getenv("APS5_NO_DCC_PRESYNC") == nullptr;
-    const auto considerKeys = [&](std::uint64_t dccAddress, std::uint64_t guestBytes) {
-        const auto keyBytes = DccKeyBytes(guestBytes);
+    const auto considerKeys = [&](std::uint64_t dccAddress, std::size_t keyBytes) {
         if (keyRanges && dccAddress != 0 && keyBytes != 0) surfaces.push_back({dccAddress, keyBytes, true});
     };
     if (completed) {
@@ -10012,14 +10033,14 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
                 const auto& texture = textures[textureIndex++];
                 if (texture->ViewsStorageImage()) considerImage(*texture->SharedStorageSource(), range.address, range.bytes);
                 else consider(range.format, range.address, range.bytes, true);
-                considerKeys(range.dccAddress, range.bytes);
+                considerKeys(range.dccAddress, range.keyBytes);
             }
         }
         for (std::size_t index = 0; index < storageTextures.size(); ++index) {
             if (storageTextures[index] == nullptr || (index != 0 && storageTextures[index] == storageTextures[index - 1])) continue;
             const auto& image = *storageTextures[index];
             considerImage(image, image.Descriptor().baseAddress, image.GuestBytes());
-            considerKeys(image.Descriptor().dccAddress, image.GuestBytes());
+            considerKeys(image.Descriptor().dccAddress, DccKeyCount(image.Descriptor(), image.GuestBytes()));
         }
         return surfaces;
     }
@@ -10027,7 +10048,7 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
         for (const auto& record : imageRecords) {
             if (!record.decoded) continue;
             considerResource(record.resource, record.guestBytes, record.sampled);
-            considerKeys(record.resource.dccAddress, record.guestBytes);
+            considerKeys(record.resource.dccAddress, DccKeyCount(record.resource, record.guestBytes));
         }
         return surfaces;
     }
@@ -10038,7 +10059,7 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
         const auto resource = DecodeTextureResource(words);
         const auto guestBytes = SurfaceGuestBytes(resource);
         considerResource(resource, guestBytes, binding.kind == ShaderRecompiler::DescriptorKind::SampledImage);
-        considerKeys(resource.dccAddress, guestBytes);
+        considerKeys(resource.dccAddress, DccKeyCount(resource, guestBytes));
     });
     for (const auto& binding : deferredCompute.program->bindings) {
         if (binding.role != ShaderRecompiler::DescriptorRole::ImageTable) continue;
@@ -10047,7 +10068,7 @@ std::vector<PresyncSurface> ShaderResources::PresyncSurfaces() const {
                 const auto resource = DecodeTextureResource(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(element * 8u, 8u));
                 const auto guestBytes = SurfaceGuestBytes(resource);
                 considerResource(resource, guestBytes, true);
-                considerKeys(resource.dccAddress, guestBytes);
+                considerKeys(resource.dccAddress, DccKeyCount(resource, guestBytes));
             } catch (const std::runtime_error&) {
             }
         }
@@ -11132,7 +11153,7 @@ bool ShaderResources::HoldsReleasedTexture() const {
 bool ShaderResources::ReadsImageRange(std::uint64_t address, std::size_t bytes) const {
     return std::ranges::any_of(describedRanges, [&](const DescribedRange& range) {
         return overlap(address, bytes, range.address, range.bytes) ||
-               (range.dccAddress != 0 && overlap(address, bytes, range.dccAddress, DccKeyBytes(range.bytes)));
+               (range.dccAddress != 0 && overlap(address, bytes, range.dccAddress, range.keyBytes));
     });
 }
 

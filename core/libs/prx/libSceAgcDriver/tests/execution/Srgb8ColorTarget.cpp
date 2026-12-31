@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -41,7 +42,7 @@ constexpr std::uint32_t Height = 256;
 constexpr std::uint32_t ScissorWidth = 256;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t SurfaceBytes = 2 * BlockBytes;
-constexpr std::size_t KeyBytes = SurfaceBytes / 256;
+constexpr std::size_t KeyBytes = AgcDriver::Graphics::DccKeyBlockKeys;
 constexpr std::size_t LinearBytes = std::size_t{Width} * Height * 4;
 constexpr std::uint32_t Srgb8Info = 0x8604u;
 constexpr std::uint32_t Rgba8Info = 0x8028u;
@@ -61,7 +62,7 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
 
 alignas(256) std::array<std::array<std::uint32_t, 64>, 8> Programs{};
 std::size_t programCount = 0;
-alignas(256) std::array<std::uint8_t, KeyBytes> Keys{};
+alignas(KeyBytes) std::array<std::uint8_t, KeyBytes> Keys{};
 
 double Eotf(std::uint32_t code) {
     const double encoded = code / 255.0;

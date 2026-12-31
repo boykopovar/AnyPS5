@@ -10,7 +10,7 @@
 namespace AgcDriver {
 
 namespace Graphics {
-enum class DccKeys;
+enum class DccKeys : std::uint64_t;
 }
 
 struct DisplayBuffer {

@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -73,6 +74,7 @@ constexpr std::uint32_t Compressed = 64;
 constexpr std::uint32_t Format1555Unorm = 134;
 constexpr std::uint32_t Format32_32_32Float = 74;
 constexpr std::uint32_t TileRenderTarget64KB = 0x1b;
+constexpr std::uint32_t MetaPipeAligned = 1u << 19u;
 constexpr std::size_t KeysOffset = 32768;
 constexpr std::size_t KeyCount = 65536 / 256;
 constexpr std::size_t ArgumentsWord = 4096;
@@ -616,6 +618,36 @@ void RunKeySpans(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Expect(before, 0, 0, 0, "two variants over different DCC key spans");
 }
 
+AgcDriver::Graphics::DccKeyLayout PipeAlignedKeys(std::span<const std::uint32_t> words) {
+    const auto surface = AgcDriver::Graphics::DecodeTextureResource(words);
+    const auto layout = AgcDriver::Graphics::DccKeyLayout::Find(surface, AgcDriver::Graphics::SurfaceGuestBytes(surface));
+    Require(layout.has_value() && KeysOffset + layout->KeyCount() <= TexturesOffset, "image table variants: the keys of a pipe-aligned variant are not read block by block inside the guest block");
+    return *layout;
+}
+
+void RunPipeAlignedKeySpans(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(block);
+    std::size_t narrowKeys = 0;
+    std::size_t wideKeys = 0;
+    SetSpanningRecords(block, narrowKeys, wideKeys);
+    for (const auto record : {0u, 1u}) RecordImage(block, record)[6] |= MetaPipeAligned;
+    const auto wide = PipeAlignedKeys({RecordImage(block, 0), 8u});
+    const auto narrow = PipeAlignedKeys({RecordImage(block, 1), 8u});
+    auto* keys = block.KeyBytes();
+    std::fill_n(keys, wide.KeyCount(), std::uint8_t{0x20});
+    std::fill_n(keys, wideKeys, std::uint8_t{0x40});
+    narrow.ForEachTile([&](std::uint64_t, std::size_t key) { keys[key] = 0x40; });
+    std::size_t registerClears = 0;
+    wide.ForEachTile([&](std::uint64_t, std::size_t key) { registerClears += keys[key] == 0x20; });
+    Require(registerClears != 0, "image table variants: the wide pipe-aligned variant has no key past one per 256 bytes");
+    const auto result = Compile(device, block, FullDescriptorTableCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == std::vector<std::uint32_t>(Lanes, std::bit_cast<std::uint32_t>(1.0f)), "image table variants: the narrow pipe-aligned variant under a 0001 clear read the stored texels of the wide variant, whose register-clear keys lie past one key per 256 bytes");
+    Require(Dispatch(device, result, 0, FullDescriptorTableCode.data()) == std::vector<std::uint32_t>(Lanes, 0u), "image table variants: the wide pipe-aligned variant with register-clear keys did not read its stored texels");
+    Expect(before, 0, 0, 0, "two pipe-aligned variants whose first keys agree and whose later keys do not");
+}
+
 void RunSharedKeys(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Prepare(block);
     std::size_t narrowKeys = 0;
@@ -1125,6 +1157,43 @@ void RunRejectedVariant(AgcDriver::VulkanDevice& device, const GuestBlock& block
     Require(!resources.Revalidate(shader), "image table variants: the cached rejection survived a change to the narrow 6E4 entry's keys");
 }
 
+void RunRejectedPipeAlignedVariant(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    namespace GuestMemory = AgcDriver::GuestMemory;
+    using namespace AgcDriver::Graphics;
+    constexpr auto format = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float);
+    auto* texels = block.Texels(0);
+    auto* keys = block.KeyBytes();
+    Entries entries{CompressedImage(texels, Narrow, format, keys, false), CompressedImage(texels, Spanning, format, keys, false)};
+    for (auto& words : entries) words[6] |= MetaPipeAligned;
+    const auto wideBytes = SurfaceGuestBytes(DecodeTextureResource(entries[1]));
+    const auto narrow = PipeAlignedKeys(entries[0]);
+    const auto wide = PipeAlignedKeys(entries[1]);
+    Require(GuestMemory::Accessible(texels, wideBytes), "image table variants: the pipe-aligned 6E4 variants are not mapped");
+    std::memset(texels, 0, wideBytes);
+    std::fill_n(keys, wide.KeyCount(), std::uint8_t{0xff});
+    narrow.ForEachTile([&](std::uint64_t, std::size_t key) { keys[key] = 0xc0; });
+    std::vector<std::byte> changed(wide.KeyCount(), std::byte{0xff});
+    std::size_t uncompressed = 0;
+    narrow.ForEachTile([&](std::uint64_t, std::size_t key) {
+        changed[key] = std::byte{0xc0};
+        uncompressed = key;
+    });
+    changed[uncompressed] = std::byte{0xff};
+    Require(std::find(changed.begin(), changed.end(), std::byte{0xc0}) != changed.end(), "image table variants: the narrow pipe-aligned 6E4 variant has one key");
+    const auto program = TableProgram(entries);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto context = device.graphicsContext();
+    GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    ShaderResources resources(context, shader);
+    Require(resources.SampledTextures().size() == 1u && resources.ReadsImageRange(AddressOf(texels) + wideBytes - 1u, 1u), "image table variants: only the wide pipe-aligned 6E4 entry should resolve while every key of the narrow one is a 1111 clear");
+    Require(resources.Revalidate(shader), "image table variants: the pipe-aligned rejection did not validate");
+    GuestMemory::Write(AddressOf(keys), changed);
+    const ShaderResources rebuilt(context, shader);
+    Require(rebuilt.SampledTextures().size() == 2u, "image table variants: the memo kept the rejected narrow pipe-aligned 6E4 entry after one of its keys became uncompressed");
+    Require(!resources.Revalidate(shader), "image table variants: the cached rejection survived a change to one of the narrow pipe-aligned 6E4 entry's keys");
+}
+
 void RunCachedWriteExtent(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     using AgcDriver::Graphics::StorageTexture;
     namespace GuestMemory = AgcDriver::GuestMemory;
@@ -1224,6 +1293,7 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunThreadDimensions(device, block);
     RunAlphaPlacement(device, block);
     RunKeySpans(device, block);
+    RunPipeAlignedKeySpans(device, block);
     RunSharedKeys(device, block);
     RunSwizzled(device, block);
     RunCompressionFlag(device, block);
@@ -1265,6 +1335,7 @@ int main(int argc, char** argv) {
             RunCachedWriteExtent(*device, block);
         } else if (mode == "--rejected-variant") {
             RunRejectedVariant(*device, block);
+            RunRejectedPipeAlignedVariant(*device, block);
         } else if (mode == "--fast-revalidate") {
             RunCachedNarrowClear(*device, block);
             RunCachedWideTail(*device, block);
