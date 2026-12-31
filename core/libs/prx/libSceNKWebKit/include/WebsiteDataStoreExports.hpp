@@ -8,6 +8,7 @@ extern "C" {
 
 using WKHTTPCookieStoreCallback = void(APS5_VABI*)(void* context);
 
+void APS5_VABI WKContextClearCachedCredentials(const void* context);
 const void* APS5_VABI WKContextGetCookieManager(const void* context);
 void APS5_VABI WKContextSetPrimaryWebsiteDataStore(const void* context, const void* dataStore);
 void APS5_VABI WKCookieManagerSetCookieForHostname(const void* cookieManager, const void* hostname, const void* value);

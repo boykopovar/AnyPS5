@@ -95,6 +95,8 @@ using WKPageStateCallback = void (APS5_VABI*)(const void* clientInfo);
 using WKPageProcessTerminatedCallback = void (APS5_VABI*)(const void* page, std::uint32_t reason, const void* clientInfo);
 using WKPageBackForwardListCallback = void (APS5_VABI*)(const void* page, const void* addedItem, const void* removedItems, const void* clientInfo);
 using WKPageKeepBackForwardListItemCallback = bool (APS5_VABI*)(const void* page, const void* item, const void* clientInfo);
+using WKPageCanAuthenticateCallback = bool (APS5_VABI*)(const void* page, const void* protectionSpace, const void* clientInfo);
+using WKPageAuthenticationCallback = void (APS5_VABI*)(const void* page, const void* challenge, const void* clientInfo);
 using WKPageUnusedCallback = void (APS5_VABI*)();
 using WKPageNavigationPolicyCallbackV0 = void (APS5_VABI*)(const void* page, const void* frame, std::uint32_t navigationType, std::uint32_t modifiers, std::int32_t mouseButton,
     const void* request, const void* listener, const void* userData, const void* clientInfo);
@@ -121,8 +123,8 @@ struct WKPageNavigationClientV0 {
     WKPageNavigationCallback didFinishDocumentLoad;
     WKPageUnusedCallback didSameDocumentNavigation;
     WKPageUnusedCallback renderingProgressDidChange;
-    WKPageUnusedCallback canAuthenticateAgainstProtectionSpace;
-    WKPageUnusedCallback didReceiveAuthenticationChallenge;
+    WKPageCanAuthenticateCallback canAuthenticateAgainstProtectionSpace;
+    WKPageAuthenticationCallback didReceiveAuthenticationChallenge;
     WKPageUnusedCallback webProcessDidCrash;
     WKPageUnusedCallback copyWebCryptoMasterKey;
     WKPageUnusedCallback didBeginNavigationGesture;

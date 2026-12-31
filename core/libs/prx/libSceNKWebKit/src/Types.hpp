@@ -566,8 +566,18 @@ private:
 class AuthenticationDecisionListener final : public ObjectOf<ObjectType::AuthenticationDecisionListener> {
 public:
     enum class Decision { None, Cancel, UseCredential, RejectProtectionSpace };
+    using CompletionHandler = std::function<void(Decision decision, const Object* credential)>;
+
+    ~AuthenticationDecisionListener() override { Answer(Decision::Cancel); }
+
+    void Answer(Decision answer) {
+        decision = answer;
+        if (const auto handler = std::exchange(completionHandler, nullptr)) handler(answer, credential.Get());
+    }
+
     Decision decision = Decision::None;
     Retained<Object> credential;
+    CompletionHandler completionHandler;
 };
 
 class AuthenticationChallenge final : public ObjectOf<ObjectType::AuthenticationChallenge> {

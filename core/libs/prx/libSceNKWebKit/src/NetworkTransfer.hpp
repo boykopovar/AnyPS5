@@ -14,12 +14,19 @@
 
 namespace NKWebKit {
 
+struct RequestLogin {
+    std::string user;
+    std::string password;
+    std::int64_t methods = 0;
+};
+
 struct NetworkRequest {
     std::string address;
     std::vector<std::string> headers;
     std::chrono::seconds timeout;
     NetworkProxy proxy = {};
     std::string additionalRootCertificates = {};
+    RequestLogin login = {};
 };
 
 class NetworkTransfer {

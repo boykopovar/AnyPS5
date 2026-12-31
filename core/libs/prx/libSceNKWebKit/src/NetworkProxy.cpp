@@ -28,9 +28,7 @@
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
-#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 
-#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -41,27 +39,23 @@ namespace {
 constexpr std::pair<std::string_view, std::uint16_t> kDefaultPorts[] = {{"http", 80}, {"https", 443}, {"socks4", 1080}, {"socks4a", 1080}, {"socks5", 1080}, {"socks5h", 1080}};
 constexpr std::int64_t kBasic = 1, kDigest = 2, kNegotiate = 4, kNtlm = 8;
 
-bool StaysUnescaped(char character) {
-    const bool isLetter = (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z');
-    return isLetter || (character >= '0' && character <= '9') || std::string_view("-._~:%\t\n\r").find(character) != std::string_view::npos;
+bool IsLetterOrDigit(char character) {
+    return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9');
 }
 
-std::string SignInPart(const WtfAbi::String& text) {
+std::string Escaped(const std::string& text, std::string_view unescaped) {
     constexpr std::string_view digits = "0123456789ABCDEF";
     std::string part;
-    for (const char character : text.impl ? Text(WtfAbi::ViewOf(text.impl)) : std::string()) {
+    for (const char character : text) {
         const auto byte = static_cast<unsigned char>(character);
-        if (StaysUnescaped(character)) part += character;
+        if (IsLetterOrDigit(character) || unescaped.find(character) != std::string_view::npos) part += character;
         else part.append({'%', digits[byte >> 4], digits[byte & 15]});
     }
     return part;
 }
 
-std::optional<std::uint16_t> PortOfProxy(const RequestURL& url) {
-    for (const auto& [scheme, port] : kDefaultPorts) {
-        if (url.scheme == scheme) return url.port.value_or(port);
-    }
-    return std::nullopt;
+std::string SignInPart(const WtfAbi::String& text) {
+    return text.impl ? Escaped(Text(WtfAbi::ViewOf(text.impl)), "-._~:%\t\n\r") : std::string();
 }
 
 std::string AddressWithPort(const RequestURL& url, std::uint16_t port) {
@@ -73,12 +67,28 @@ std::string AddressWithPort(const RequestURL& url, std::uint16_t port) {
 
 }  // namespace
 
+std::optional<std::uint16_t> PortOf(const RequestURL& url) {
+    for (const auto& [scheme, port] : kDefaultPorts) {
+        if (url.scheme == scheme) return url.port.value_or(port);
+    }
+    return std::nullopt;
+}
+
 NetworkProxy CustomNetworkProxy(const std::string& address, std::string ignoredHosts) {
     auto url = ParseURL(address);
     if (url.scheme.empty()) url = ParseURL("http:" + url.text);
-    const auto port = PortOfProxy(url);
+    const auto port = PortOf(url);
     if (!port || url.host.empty()) return {{}, std::move(ignoredHosts)};
     return {AddressWithPort(ParseURL(AddressWithPort(url, *port)), *port), std::move(ignoredHosts)};
+}
+
+void SignInToProxy(NetworkProxy& proxy, const std::string& user, const std::string& password) {
+    proxy.authentication = kAnyAuthentication;
+    const auto url = ParseURL(proxy.address);
+    const auto port = PortOf(url);
+    if (!port) return;
+    constexpr std::string_view unescaped = "-._~%";
+    proxy.address = AddressWithPort(ParseURL(url.scheme + "://" + Escaped(user, unescaped) + ":" + Escaped(password, unescaped) + "@" + url.host + ":" + std::to_string(*port)), *port);
 }
 
 std::int64_t StrongestProxyAuthentication(std::int64_t available) {

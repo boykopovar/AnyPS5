@@ -85,6 +85,7 @@ enum Option : std::int32_t {
     kVerifyHost = 81,
     kDnsCacheTimeout = 92,
     kNoSignal = 99,
+    kServerAuthentication = 107,
     kProxyAuthentication = 111,
     kProtocols = 181,
     kWriteData = 10001,
@@ -94,6 +95,8 @@ enum Option : std::int32_t {
     kHeaderData = 10029,
     kProgressData = 10057,
     kCertificateFile = 10065,
+    kUser = 10173,
+    kPassword = 10174,
     kNoProxy = 10177,
     kResolve = 10203,
     kWriteFunction = 20011,
@@ -104,6 +107,7 @@ enum Option : std::int32_t {
 
 constexpr std::int32_t kInfoResponseCode = 0x200002;
 constexpr std::int32_t kInfoConnectCode = 0x200016;
+constexpr std::int32_t kInfoServerAuthentication = 0x200017;
 constexpr std::int32_t kInfoProxyAuthentication = 0x200018;
 constexpr std::int32_t kInfoDownloadLength = 0x60000f;
 constexpr long long kGlobalInitAll = 3;
@@ -192,6 +196,13 @@ void SetProxy(CURL* handle, const NetworkProxy& proxy) {
     SetOption(handle, kProxyAuthentication, proxy.authentication);
 }
 
+void SetLogin(CURL* handle, const RequestLogin& login) {
+    if (login.user.empty() && login.password.empty()) return;
+    SetOption(handle, kUser, login.user.c_str());
+    SetOption(handle, kPassword, login.password.c_str());
+    SetOption(handle, kServerAuthentication, login.methods);
+}
+
 void SetTrustedCertificates(CURL* handle, const std::string& additional) {
     if (additional.empty()) return SetOption(handle, kCertificateFile, CertificateFile().c_str());
     auto certificates = ContentsOf(CertificateFile()) + "\n" + additional;
@@ -199,7 +210,7 @@ void SetTrustedCertificates(CURL* handle, const std::string& additional) {
     SetOption(handle, kCertificates, &blob);
 }
 
-std::int64_t ProxyAuthentications() {
+std::int64_t KnownAuthentications() {
     return ProgramWebKitVersion() == WebKitVersion::V616 ? kBasicAndDigest : ~std::int64_t{0};
 }
 
@@ -296,6 +307,7 @@ std::int32_t Transfer::perform() {
     SetOption(handle, kHttpGet, std::int64_t{1});
     SetOption(handle, kNoSignal, std::int64_t{1});
     SetOption(handle, kProtocols, kHttpAndHttps);
+    SetLogin(handle, request.login);
     SetProxy(handle, request.proxy);
     SetOption(handle, kDnsCacheTimeout, kDnsCacheSeconds);
     SetOption(handle, kConnectTimeout, kConnectTimeoutSeconds);
@@ -331,7 +343,8 @@ bool Transfer::receiveHeader(std::string_view line) {
     connectCode = Information(handle, kInfoConnectCode, std::int64_t{0});
     if (request.address.starts_with("https:") && RefusesConnection(status, connectCode)) return false;
     response.statusCode = static_cast<std::int32_t>(status ? status : connectCode);
-    response.proxyAuthentication = Information(handle, kInfoProxyAuthentication, std::int64_t{0}) & ProxyAuthentications();
+    response.serverAuthentication = Information(handle, kInfoServerAuthentication, std::int64_t{0}) & KnownAuthentications();
+    response.proxyAuthentication = Information(handle, kInfoProxyAuthentication, std::int64_t{0}) & KnownAuthentications();
     response.expectedLength = Information(handle, kInfoDownloadLength, std::int64_t{-1});
     responseIsComplete = true;
     return true;

@@ -154,6 +154,14 @@ void NetworkProcess::DidReceiveResponse(std::uint64_t identifier, const std::str
     if (session && session->acceptPolicy != CookieAcceptPolicy::Never) StoreCookies(session->Cookies(), ParseURL(address).url, response);
 }
 
+void NetworkProcess::SignInToProxy(const Login& login) {
+    NKWebKit::SignInToProxy(proxy, Text(WtfAbi::ViewOf(login.user.impl)), Text(WtfAbi::ViewOf(login.password.impl)));
+}
+
+void NetworkProcess::ClearLogins() {
+    for (auto& [identifier, session] : sessions) session.Logins().Clear();
+}
+
 void NetworkProcess::addRootCertificates(const std::string& certificates) {
     if (certificates.find("-----BEGIN CERTIFICATE-----") != std::string::npos) additionalRootCertificates = certificates;
 }

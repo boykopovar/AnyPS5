@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/NetworkProxy.hpp"
 #include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
+#include "prx/libSceNKWebKit/src/SignIn.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -34,11 +35,13 @@ public:
 
     WebCoreAbi::SessionCookieJar& Cookies();
     void DeleteAllCookies();
+    SessionLogins& Logins() { return logins; }
 
     CookieAcceptPolicy acceptPolicy = CookieAcceptPolicy::Always;
 
 private:
     std::shared_ptr<WebCoreAbi::SessionCookieJar> cookies;
+    SessionLogins logins;
     bool isOpen = false;
 };
 
@@ -51,6 +54,8 @@ public:
     void SetProxy(std::uint64_t identifier, const NetworkProxy& custom);
     void SetAdditionalRootCertificates(std::uint64_t identifier, const std::string& certificates);
     void DidReceiveResponse(std::uint64_t identifier, const std::string& address, const HttpResponse& response);
+    void SignInToProxy(const Login& login);
+    void ClearLogins();
     const NetworkProxy& Proxy() const { return proxy; }
     const std::string& AdditionalRootCertificates() const { return additionalRootCertificates; }
 

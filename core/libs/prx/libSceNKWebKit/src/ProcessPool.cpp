@@ -201,6 +201,13 @@ const void* APS5_VABI WKContextGetCookieManager(const void* contextRef) {
     return pool->cookieManager.Get();
 }
 
+void APS5_VABI WKContextClearCachedCredentials(const void* contextRef) {
+    NKWebKit::RequireWebKit610(__func__);
+    const auto* pool = NKWebKit::Cast<NKWebKit::ProcessPool>(contextRef, __func__);
+    const auto lock = NKWebKit::LockNetworkState();
+    if (pool->networkProcess) pool->networkProcess->Send([](NKWebKit::NetworkProcess& process) { process.ClearLogins(); });
+}
+
 void APS5_VABI WKContextSetPrimaryWebsiteDataStore(const void* contextRef, const void* dataStoreRef) {
     if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return;
     auto* pool = NKWebKit::Cast<NKWebKit::ProcessPool>(contextRef, __func__);

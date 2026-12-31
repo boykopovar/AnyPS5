@@ -42,10 +42,13 @@ bool IsOfNetwork(const RequestURL& url) {
     return url.scheme == "http" || url.scheme == "https";
 }
 
-std::string WithoutSignIn(const std::string& address) {
-    auto url = ParseURL(address).url;
+WebCoreAbi::OwnedUrl WithoutSignIn(WebCoreAbi::OwnedUrl url) {
     _ZN3WTF3URL17removeCredentialsEv(&url);
-    return Text(WtfAbi::ViewOf(url.impl));
+    return url;
+}
+
+std::string WithoutSignIn(const std::string& address) {
+    return Text(WtfAbi::ViewOf(WithoutSignIn(ParseURL(address).url).impl));
 }
 
 }  // namespace NKWebKit

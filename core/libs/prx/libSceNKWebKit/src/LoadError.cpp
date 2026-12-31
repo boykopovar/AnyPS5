@@ -34,6 +34,8 @@ namespace {
 
 constexpr const char16_t* kWebKitErrorDomain = u"WebKitErrorDomain";
 constexpr const char16_t* kCurlErrorDomain = u"CurlErrorDomain";
+constexpr std::int32_t kErrorProxyNotFound = 5;
+constexpr std::int32_t kErrorHostNotFound = 6;
 constexpr std::int32_t kErrorCannotShowURL = 101;
 constexpr std::int32_t kErrorInterruptedByPolicyChange = 102;
 constexpr std::int32_t kErrorCannotUseRestrictedPort = 103;
@@ -68,6 +70,11 @@ LoadError BlockedError() {
 
 LoadError RefusedCertificateError() {
     return {kCurlErrorDomain, kErrorCancelledInServerTrustEvaluation, u"Canceled From ServerTrustEvaluation"};
+}
+
+LoadError RefusedSignInError(bool isOfProxy) {
+    if (isOfProxy) return {kCurlErrorDomain, kErrorProxyNotFound, u"Could not resolve proxy name"};
+    return {kCurlErrorDomain, kErrorHostNotFound, u"Could not resolve hostname"};
 }
 
 }  // namespace NKWebKit
