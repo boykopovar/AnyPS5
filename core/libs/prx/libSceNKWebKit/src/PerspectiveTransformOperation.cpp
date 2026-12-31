@@ -57,6 +57,8 @@
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/LengthValue.hpp"
+#include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
 
 #include <cstddef>
 #include <cstring>
@@ -124,6 +126,17 @@ float LengthValue(const LegacyLength& length) {
     return length.m_isFloat ? length.m_floatValue : static_cast<float>(length.m_intValue);
 }
 
+WebCore::Length ToLength(const LegacyLength& legacy) {
+    WebCore::Length length{};
+    if (legacy.m_isFloat) length.m_floatValue = legacy.m_floatValue;
+    else length.m_intValue = legacy.m_intValue;
+    length.m_type = static_cast<WebCore::LengthType>(legacy.m_type);
+    length.m_hasQuirk = legacy.m_hasQuirk;
+    length.m_isFloat = legacy.m_isFloat;
+    if (legacy.m_type == LegacyLengthType::Undefined) length.m_type = WebCore::LengthType::Undefined;
+    return length;
+}
+
 float PerspectiveValue(const LegacyLength& length) {
     switch (length.m_type) {
     case LegacyLengthType::Fixed:
@@ -152,7 +165,7 @@ struct OperationVtable {
     int (APS5_VABI* blend)();
     bool (APS5_VABI* isAffectedByTransformOrigin)(const WebCore::PerspectiveTransformOperation*);
     bool (APS5_VABI* isRepresentableIn2D)(const WebCore::PerspectiveTransformOperation*);
-    int (APS5_VABI* dump)();
+    void (APS5_VABI* dump)(const WebCore::PerspectiveTransformOperation*, NKWebKit::WtfAbi::TextStream&);
 };
 
 struct OperationVtableStorage {
@@ -328,6 +341,18 @@ bool APS5_VABI _ZNK7WebCore29PerspectiveTransformOperationeqERKNS_18TransformOpe
     if (left.m_type == LegacyLengthType::Undefined) return true;
     if (left.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
     return LengthValue(left) == LengthValue(right);
+}
+
+void APS5_VABI _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(
+    const WebCore::PerspectiveTransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
+    if (!self) throw std::invalid_argument("WebCore::PerspectiveTransformOperation::dump: null this");
+    const auto local = ReadGuestValue(self, __func__);
+    if (local.m_p.m_type == LegacyLengthType::Calculated) NotImplemented_nid_no_patch(__func__);
+    RequireWritableGuestBytes(&stream, sizeof(NKWebKit::WtfAbi::TextStream), __func__);
+    RequireWritableGuestBytes(&stream, NKWebKit::WtfAbi::StreamSize(stream), __func__);
+    NKWebKit::Lengths::Write(stream, "perspective(");
+    NKWebKit::Lengths::DumpLength(stream, NKWebKit::Lengths::Owned(ToLength(local.m_p)));
+    NKWebKit::Lengths::Write(stream, ")");
 }
 
 }

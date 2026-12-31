@@ -1,11 +1,13 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -311,7 +313,13 @@ static void TestLifecycle() {
 
     WebCore::LegacyTransformOperation* blended = nullptr;
     Require(ThrowsNotImplemented([&] { slots.blend(&blended, created, nullptr, 0.5, false); }));
-    Require(ThrowsNotImplemented([&] { slots.dump(created, nullptr); }));
+    NKWebKit::WtfAbi::TextStream dumped{};
+    dumped.text.shouldCrashOnOverflow = true;
+    slots.dump(created, &dumped);
+    const NKWebKit::WtfAbi::String dumpedText = _ZN3WTF10TextStream7releaseEv(&dumped);
+    Require(dumpedText.impl != nullptr);
+    Require(std::string(static_cast<const char*>(dumpedText.impl->data), dumpedText.impl->length) == "perspective(500px has-quirk)");
+    Require(ThrowsInvalidArgument([&] { slots.dump(created, nullptr); }));
 
     slots.completeDestructor(copy);
     Require(copy->m_base.m_type == PerspectiveType && std::memcmp(&copy->m_p, &fixed, sizeof(fixed)) == 0);
@@ -377,11 +385,42 @@ static void TestLifecycle() {
     }));
 }
 
+static std::string DumpText(const WebCore::PerspectiveTransformOperation& op) {
+    NKWebKit::WtfAbi::TextStream stream{};
+    stream.text.shouldCrashOnOverflow = true;
+    _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&op, stream);
+    const NKWebKit::WtfAbi::String released = _ZN3WTF10TextStream7releaseEv(&stream);
+    Require(released.impl != nullptr);
+    return std::string(static_cast<const char*>(released.impl->data), released.impl->length);
+}
+
+static void TestDump() {
+    Require(DumpText(Make(Legacy(500, WebCore::LegacyLengthType::Fixed))) == "perspective(500px)");
+    WebCore::LegacyLength half{};
+    half.m_floatValue = 12.5f;
+    half.m_type = WebCore::LegacyLengthType::Fixed;
+    half.m_isFloat = true;
+    Require(DumpText(Make(half)) == "perspective(12.50px)");
+    Require(DumpText(Make(Legacy(50, WebCore::LegacyLengthType::Percent))) == "perspective(50%)");
+    Require(DumpText(Make(Legacy(0, WebCore::LegacyLengthType::Auto))) == "perspective(auto)");
+    Require(DumpText(Make(Legacy(0, WebCore::LegacyLengthType::Undefined))) == "perspective(undefined)");
+    Require(DumpText(Make(Legacy(10, WebCore::LegacyLengthType::Fixed, true))) == "perspective(10px has-quirk)");
+
+    WebCore::PerspectiveTransformOperation calculated = Make(Legacy(1, WebCore::LegacyLengthType::Calculated));
+    NKWebKit::WtfAbi::TextStream stream{};
+    stream.text.shouldCrashOnOverflow = true;
+    Require(ThrowsNotImplemented([&] { _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(&calculated, stream); }));
+    Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(nullptr, stream); }));
+    auto* const unmapped = reinterpret_cast<WebCore::PerspectiveTransformOperation*>(std::uintptr_t{0x10});
+    Require(ThrowsInvalidArgument([&] { _ZNK7WebCore29PerspectiveTransformOperation4dumpERN3WTF10TextStreamE(unmapped, stream); }));
+}
+
 int main() {
     TestIdentityQueries();
     TestPerspective();
     TestApply();
     TestEquality();
+    TestDump();
     TestLegacyByteLayout();
     TestLifecycle();
     return 0;
