@@ -5,13 +5,29 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
+
+#ifdef __linux__
+namespace {
+thread_local bool refuseHostAllocations = false;
+}
+
+void* operator new(std::size_t bytes) {
+    if (refuseHostAllocations) throw std::bad_alloc();
+    if (void* pointer = std::malloc(bytes ? bytes : 1)) return pointer;
+    throw std::bad_alloc();
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+#endif
 
 namespace {
 
 constexpr std::int32_t Success = 0;
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t IndexOutOfBounds = 8;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t NotTerminated = -124;
@@ -389,6 +405,26 @@ void TestUnsupported() {
     ExpectThrow<std::invalid_argument>([] { ucnv_getMaxCharSize_nid_postfix(nullptr); }, "ucnv_getMaxCharSize(null)");
     ExpectThrow<std::invalid_argument>([] { ucnv_getName_nid_postfix(nullptr, nullptr); }, "ucnv_getName(null status)");
 }
+
+#ifdef __linux__
+void TestCreateWithoutMemory() {
+    const std::string longName(60, 'A');
+    for (const char* name : {"utf8", longName.c_str()}) {
+        std::int32_t error = Success;
+        Icu::Converter* converter = nullptr;
+        bool threw = false;
+        refuseHostAllocations = true;
+        try {
+            converter = ucnv_createConverter_nid_postfix(nullptr, name, &error);
+        } catch (...) {
+            threw = true;
+        }
+        refuseHostAllocations = false;
+        Expect(!threw && converter == nullptr, "a name copy without memory returns no converter");
+        ExpectInt(error, MemoryAllocationError, "a name copy without memory reports U_MEMORY_ALLOCATION_ERROR");
+    }
+}
+#endif
 
 void TestCreate() {
     alignas(16) std::array<unsigned char, 1024> memory;
@@ -803,6 +839,9 @@ int main() {
     TestOpen();
     TestUnsupported();
     TestCreate();
+#ifdef __linux__
+    TestCreateWithoutMemory();
+#endif
     TestToUChars();
     TestFromUChars();
     TestSubstitution();

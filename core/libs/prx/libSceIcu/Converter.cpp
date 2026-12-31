@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -111,7 +112,11 @@ int CopyNameTo(const char* name, std::string& copied, const char* caller) {
         if (leading[length] == 0 || leading[length] == UCNV_OPTION_SEP_CHAR)
             return CopyGuestString_nid_no_patch(name, std::numeric_limits<std::size_t>::max(), copied);
     }
-    copied.assign(leading, MaxNameLength);
+    try {
+        copied.assign(leading, MaxNameLength);
+    } catch (const std::bad_alloc&) {
+        return 12;
+    }
     return 0;
 }
 
