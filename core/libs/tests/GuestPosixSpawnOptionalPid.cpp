@@ -1,5 +1,9 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#ifdef _WIN32
+#include "tests/AppArchiveFixture.hpp"
+#include <windows.h>
+#endif
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +26,20 @@ int main(int count, char** arguments) {
     constexpr int ChildArgument = 1;
 #endif
     if (count == ChildArgument + 1 && std::strcmp(arguments[ChildArgument], "spawn-optional-pid-child") == 0) return 43;
+#ifdef _WIN32
+    constexpr std::array<char, 4> expected{'a', 0, 0x1a, 'b'};
+    if (count == ChildArgument + 1 && std::strcmp(arguments[ChildArgument], "spawn-packed-child") == 0) {
+        std::array<char, 4> bytes{};
+        DWORD received = 0;
+        Check(ReadFile(GetStdHandle(STD_INPUT_HANDLE), bytes.data(), bytes.size(), &received, nullptr));
+        Check(received == bytes.size() && bytes == expected);
+        return 43;
+    }
+    const auto previous = std::filesystem::current_path();
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-spawn-archive");
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"Data/input.bin", {expected.begin(), expected.end()}}});
+    Check(std::filesystem::remove("app0/sce_sys"));
+#endif
     std::filesystem::create_directories("app0");
     {
         std::ofstream image("app0/eboot.bin");
@@ -39,9 +57,26 @@ int main(int count, char** arguments) {
         int status = -1;
         Check(waitpid_nid_postfix(-1, &status, 0) > 0);
         Check((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 43);
+#ifdef _WIN32
+        PosixSpawnFileActions* actions = nullptr;
+        Check(posix_spawn_file_actions_init_nid_postfix(&actions) == 0);
+        Check(posix_spawn_file_actions_addopen_nid_postfix(&actions, 0, "/app0/Data/input.bin", 0, 0) == 0);
+        char packedRole[] = "spawn-packed-child";
+        char* packedArguments[] = {program, packedRole, nullptr};
+        Check(spawn(nullptr, program, &actions, nullptr, packedArguments, nullptr) == 0);
+        Check(posix_spawn_file_actions_destroy_nid_postfix(&actions) == 0);
+        status = -1;
+        Check(waitpid_nid_postfix(-1, &status, 0) > 0);
+        Check((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 43);
+#endif
         Check(spawn(nullptr, "/app0/missing.bin", nullptr, nullptr, childArguments, nullptr) == 2);
         Check(spawn(nullptr, program, nullptr, nullptr, nullptr, nullptr) == 14);
     }
     Check(std::filesystem::remove("app0/eboot.bin"));
     Check(std::filesystem::remove("app0"));
+#ifdef _WIN32
+    std::filesystem::current_path(previous);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+#endif
 }
