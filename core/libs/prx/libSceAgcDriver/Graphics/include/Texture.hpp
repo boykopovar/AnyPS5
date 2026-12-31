@@ -685,6 +685,7 @@ public:
     static std::uint64_t RefreshesProved();
     const char* RefreshObligation(std::uint32_t first = 0, std::uint32_t count = 0) const;
     bool OtherPendingOverlaps() const;
+    bool Behind(std::uint64_t address, std::size_t bytes) const;
     static std::uint64_t ClearHandOvers();
     static std::uint64_t CreationHandOvers();
     static std::uint64_t HandedOverSuperseded();
@@ -1090,9 +1091,9 @@ private:
     std::uint32_t partialStores = 0;
     std::uint64_t partialWindowStart = 0;
     std::uint64_t storeWholeUntil = 0;
-    // Units holding the alias's results (see pendingAlias), at the alias's version then.
+    // Units holding the alias's results (see pendingAlias), as recorded up to borrowedOrder (NextRecordOrder).
     std::weak_ptr<StorageTexture> borrowedFrom;
-    std::uint64_t borrowedVersion = 0;
+    std::uint64_t borrowedOrder = 0;
     // The alias's unit of this image's unit u is u - borrowedShift (0 for an alias of the surface).
     std::uint32_t borrowedShift = 0;
     UnitFlags borrowedUnits;
