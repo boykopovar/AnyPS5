@@ -962,9 +962,12 @@ int APS5_VABI scePadLastLotusButtonData(std::int32_t handle, std::uint32_t param
 
 int APS5_VABI scePadReadStateExt(std::int32_t handle, PadDataExtended* data) {
     if (data == nullptr) return PAD_ERROR_INVALID_ARG;
-    const PadData empty{};
+    PadData localData;
+    WriteDefaultData(&localData);
+    std::array<std::uint8_t, sizeof(PadData) + 8> record{};
+    std::memcpy(record.data(), &localData, sizeof(localData));
     const int savedErrno = errno;
-    if (!GuestCopyOut_nid_no_patch(data, &empty, sizeof(empty))) {
+    if (!GuestCopyOut_nid_no_patch(data, record.data(), record.size())) {
         errno = savedErrno;
         return PAD_ERROR_INVALID_ARG;
     }
