@@ -1,10 +1,14 @@
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 
 #include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -60,6 +64,40 @@ void TestFilesThatCannotBeRead() {
     Require(ItemsOf(scene) == "1 a%00.html from a%00.html");
     RequireText(scene.Run("file:///page/empty.html"), "\naction | empty.html - a%00.html empty.html 0.10\nstart | empty.html empty.html a%00.html - 0.10\nresponse shown | empty.html empty.html a%00.html - 0.10"
         "\ncommit | empty.html - empty.html - 0.10\nparsed | empty.html - empty.html - 0.10\nfinish | empty.html - empty.html - 1.00");
+}
+
+void Link(const std::filesystem::path& link, const std::filesystem::path& target) {
+#ifdef _WIN32
+    Require(_wsystem((L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul").c_str()) == 0);
+#else
+    std::filesystem::create_directory_symlink(target, link);
+#endif
+}
+
+void TestLinks(const Folder& folder) {
+    const auto other = folder.root.string() + "-other", linked = folder.root.string() + "-linked", separated = folder.root.string() + "/";
+    std::filesystem::create_directories(other);
+    std::ofstream(std::filesystem::path(other) / "a.html") << "<title>Other</title>";
+    const std::vector<std::filesystem::path> links{folder.root / "out", folder.root / "within", linked};
+    Link(links[0], other);
+    Link(links[1], folder.root / "in");
+    Link(links[2], other);
+    AddPathAlias_nid_no_patch("/linked", linked.c_str());
+    AddPathAlias_nid_no_patch("/separated", separated.c_str());
+    const auto titleOf = [](const char* address) {
+        Scene scene;
+        const auto events = scene.Run(address, nullptr);
+        return TitleOf(scene) + (events.find("\nfail CurlErrorDomain 37 ") == std::string::npos ? "" : " 37");
+    };
+    RequireText(titleOf("file:///page/out/a.html"), "Network Error 37");
+    RequireText(titleOf("file:///separated/out/a.html"), "Network Error 37");
+    RequireText(titleOf("file:///page/within/b.html"), "B");
+    RequireText(titleOf("file:///separated/a.html"), "A");
+    RequireText(titleOf("file:///linked/a.html"), "Other");
+    RemovePathAlias_nid_no_patch("/linked");
+    RemovePathAlias_nid_no_patch("/separated");
+    for (const auto& link : links) std::filesystem::remove(link);
+    std::filesystem::remove_all(other);
 }
 
 void TestTextInsteadOfErrorPage() {
@@ -464,6 +502,7 @@ int main() {
         TestFile();
         TestNames();
         TestFilesThatCannotBeRead();
+        TestLinks(folder);
         TestTextInsteadOfErrorPage();
         TestLongFile();
         TestTypes();

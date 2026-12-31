@@ -29,6 +29,7 @@
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/GuestFile.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 #include "prx/libc/include/General.hpp"
@@ -122,10 +123,13 @@ LocalFile ReadLocalFile(const WtfAbi::URL& url, const char* caller) {
     if (!path || path->find('\0') != std::string::npos) return {{}, CurlError(3, u"URL using bad/illegal format or missing URL")};
     if (HasParentSegment(*path)) NotImplemented_nid_no_patch((std::string(caller) + ": a file address with an encoded parent directory").c_str());
     const auto refuseDevice = [&] { NotImplemented_nid_no_patch((std::string(caller) + ": the device " + *path).c_str()); };
+    const auto unreadable = [] { return LocalFile{{}, CurlError(37, u"Couldn't read a file:// file")}; };
+    if (IsGuestDevice(*path)) refuseDevice();
+    if (!StaysInGuestFolder(*path)) return unreadable();
     const WtfAbi::String systemPath = _ZNK3WTF3URL14fileSystemPathEv(&url);
     if (IsDeviceFile(systemPath)) refuseDevice();
     const OpenFile file(systemPath);
-    if (!file.IsOpen()) return {{}, CurlError(37, u"Couldn't read a file:// file")};
+    if (!file.IsOpen()) return unreadable();
     if (file.IsDevice()) refuseDevice();
     return {file.ReadAll(), std::nullopt};
 }
