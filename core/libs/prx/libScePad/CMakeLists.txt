@@ -449,4 +449,17 @@ if(BUILD_TESTING)
     add_test(NAME pad_physical_timeline COMMAND pad_press_expiry_tests script mixed physical)
     set_tests_properties(pad_physical_timeline PROPERTIES TIMEOUT 20 ENVIRONMENT
         "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script" "100 cross+circle 250\n450 cross 100\n")
+    add_test(NAME pad_physical_variation COMMAND pad_press_expiry_tests script mixed physical)
+    set_tests_properties(pad_physical_variation PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_physical_cap2 COMMAND pad_press_expiry_tests script mixed physical cap2)
+    set_tests_properties(pad_physical_cap2 PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_physical_cap1 COMMAND pad_press_expiry_tests script mixed physical cap1)
+    set_tests_properties(pad_physical_cap1 PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 endif()

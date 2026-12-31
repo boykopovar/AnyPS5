@@ -234,6 +234,43 @@ void CheckPhysicalTimeline() {
     }
 }
 
+void CheckPhysicalCapacity(int capacity) {
+    const auto origin = nowUs;
+    Expect("script start", 0);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    nowUs = origin + 150000;
+    Publish(static_cast<std::uint32_t>(Pad::PadButton::Triangle));
+    nowUs = origin + 160000;
+    Publish(0);
+    nowUs = origin + 455000;
+    Pad::ReadState();
+    nowUs = origin + 460000;
+    PadData samples[2]{};
+    const int count = Pad::Read(samples, capacity);
+    const auto triangle = static_cast<std::uint32_t>(Pad::PadButton::Triangle);
+    if (count != capacity) {
+        ++failures;
+        std::fprintf(stderr, "capacity %d: expected %d samples, got %d\n", capacity, capacity, count);
+        return;
+    }
+    for (int i = 1; i < count; ++i) {
+        if (samples[i].timestamp < samples[i - 1].timestamp) {
+            ++failures;
+            std::fprintf(stderr, "capacity %d: timestamps went backwards at %d\n", capacity, i);
+        }
+    }
+    if (samples[count - 1].timestamp != origin + 460000 || samples[count - 1].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "capacity %d: final sample mismatch\n", capacity);
+    }
+    if (capacity == 2 && (samples[0].timestamp != origin + 150000 || samples[0].buttons != triangle)) {
+        ++failures;
+        std::fprintf(stderr, "capacity 2: first sample mismatch\n");
+    }
+}
+
 void CheckMixedDialog() {
     constexpr auto path = "pad-mixed.commands";
     auto* file = std::fopen(path, "w");
@@ -496,6 +533,8 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 int main(int argc, char**) {
     Pad::Initialize();
     if (argc == 4) { CheckPhysicalTimeline(); return failures == 0 ? 0 : 1; }
+    if (argc == 5) { CheckPhysicalCapacity(2); return failures == 0 ? 0 : 1; }
+    if (argc == 6) { CheckPhysicalCapacity(1); return failures == 0 ? 0 : 1; }
     if (argc == 2 || argc == 3) {
         if (argc == 3) CheckMixedDialog();
         else CheckScriptDialog();

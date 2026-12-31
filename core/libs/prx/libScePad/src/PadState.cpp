@@ -567,8 +567,10 @@ void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state
     }
     MergeScriptFrame(input, mask);
     input.buttons &= ~injectedHeldThroughCapture;
-    FillData(data, slot, state, mask == ~0u ? std::max(sampleAt, scriptTimestamp) : sampleAt, at, input, port);
-    ApplyRecording(data, PadReplay().first.Active() ? at : sampleAt);
+    const auto emittedAt = mask == ~0u ? std::max(sampleAt, scriptTimestamp) : sampleAt;
+    if (emittedAt > forwardedAt) forwardedAt = emittedAt;
+    FillData(data, slot, state, emittedAt, at, input, port);
+    ApplyRecording(data, PadReplay().first.Active() ? at : emittedAt);
 }
 }
 
