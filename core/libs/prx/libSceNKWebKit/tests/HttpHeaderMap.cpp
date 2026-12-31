@@ -338,6 +338,7 @@ void TestNames(std::uint32_t sdkVersion, const std::vector<std::string_view>& mi
     RequireThrows([] { nameString(std::numeric_limits<int>::max()); });
 }
 
+template<typename Request>
 void TestRequestAndResponse(std::uint32_t sdkVersion, int listed) {
     ProgramSdkVersion::Set(sdkVersion);
     using SetField = void (APS5_VABI *)(void*, int, const String*);
@@ -351,7 +352,7 @@ void TestRequestAndResponse(std::uint32_t sdkVersion, int listed) {
     const auto setResponse = std::bit_cast<SetField>(&_ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE);
     const auto addResponse = std::bit_cast<SetField>(&_ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE);
     const auto getResponse = std::bit_cast<GetField>(&_ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE);
-    NKWebKit::WebCoreAbi::ResourceRequestBase request{};
+    Request request{};
     request.resourceRequestUpdated = true;
     const auto& requestHeaders = *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
     NKWebKit::WebCoreAbi::ResourceResponseBase response{};
@@ -719,9 +720,9 @@ int main(int argc, char** argv) {
         TestNames(0x03200000, namesSince610, 25, 75);
         TestNames(0x08000000, namesSince616, 25, 81);
         TestNames(0x09000000, {}, 26, 86);
-        TestRequestAndResponse(0x03200000, 84);
-        TestRequestAndResponse(0x08000000, 90);
-        TestRequestAndResponse(0x09000000, 95);
+        TestRequestAndResponse<NKWebKit::WebCoreAbi::LegacyResourceRequestBase>(0x03200000, 84);
+        TestRequestAndResponse<NKWebKit::WebCoreAbi::LegacyResourceRequestBase>(0x08000000, 90);
+        TestRequestAndResponse<NKWebKit::WebCoreAbi::ResourceRequestBase>(0x09000000, 95);
         TestValuesAndDuplicates();
         TestNullValues();
         TestUncommon();
@@ -730,6 +731,7 @@ int main(int argc, char** argv) {
         TestAliasing();
         TestIsolatedCopy();
         TestInvalidStorage();
+        ProgramSdkVersion::Set(0x03200000);
         std::puts("HTTPHeaderMap: lookup, mutation, 95 names, ABI, growth and lifetime checks passed");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "HTTPHeaderMap unexpected exception: %s\n", error.what());

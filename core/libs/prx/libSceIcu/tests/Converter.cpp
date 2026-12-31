@@ -758,6 +758,30 @@ void TestInaccessible() {
     std::memcpy(text.At<char16_t>(60), longName.data(), 120);
     Expect(ucnv_openU_nid_postfix(text.At<char16_t>(60), &error) == nullptr, "a long wide name before a guard page");
     ExpectInt(error, IllegalArgument, "a long wide name status");
+    auto* const narrow = text.At<char>(60);
+    std::memset(narrow, 'a', 60);
+    error = Success;
+    Expect(ucnv_open_nid_postfix(narrow, &error) == nullptr, "a long name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long name status");
+    error = Success;
+    Expect(ucnv_createConverter_nid_postfix(nullptr, narrow, &error) == nullptr, "a long created name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long created name status");
+    error = Success;
+    ExpectInt(ucnv_convert_nid_postfix("UTF-8", narrow, bytes, 8, "a", 1, &error), 0, "a long source name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long source name status");
+    error = Success;
+    faults([&] { ucnv_open_nid_postfix(narrow + 1, &error); }, "ucnv_open name reaching a guard page");
+    std::memcpy(text.At<char>(16), "UTF-7,version=1", 16);
+    opened = ucnv_open_nid_postfix(text.At<char>(16), &error);
+    Expect(opened != nullptr && error == Success, "a name with options before a guard page");
+    ucnv_close_nid_postfix(opened);
+
+    ucnv_getInvalidChars_nid_postfix(converter, nullptr, badLength, &error);
+    ExpectInt(error, IllegalArgument, "a null buffer is rejected before the length is read");
+    error = Success;
+    ucnv_getInvalidUChars_nid_postfix(nullptr, units, badLength, &error);
+    ExpectInt(error, IllegalArgument, "a null converter is rejected before the length is read");
+    error = Success;
 
     GuardedBuffer control;
     auto* const status = control.At<std::int32_t>(1);

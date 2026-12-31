@@ -24,25 +24,37 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 
 namespace {
 
-void Construct(NKWebKit::TextureMapperAbi::TextureMapperFPSCounter* self) {
+void CopyOutCounter(NKWebKit::TextureMapperAbi::TextureMapperFPSCounter* self, const NKWebKit::TextureMapperAbi::TextureMapperFPSCounter& counter, const char* function) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(counter));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(counter)) && GuestCopyOut_nid_no_patch(self, &counter, sizeof(counter));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+void Construct(NKWebKit::TextureMapperAbi::TextureMapperFPSCounter* self, const char* function) {
     if (!self) throw std::invalid_argument("null WebCore::TextureMapperFPSCounter");
-    *self = {false, 0, 0, 0, 0};
+    NKWebKit::TextureMapperAbi::TextureMapperFPSCounter counter{false, 0, 0, 0, 0};
     const char* environment = getenv_nid_postfix("WEBKIT_SHOW_FPS");
     const NKWebKit::WtfAbi::String showFPSEnvironment = environment
         ? _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(environment), static_cast<unsigned>(std::strlen(environment)))
         : NKWebKit::WtfAbi::String();
     bool ok = false;
-    self->fpsInterval = _ZNK3WTF6String8toDoubleEPb(&showFPSEnvironment, &ok);
-    if (ok && self->fpsInterval) {
-        self->isShowingFPS = true;
-        self->fpsTimestamp = _ZN3WTF13MonotonicTime3nowEv().m_value;
+    counter.fpsInterval = _ZNK3WTF6String8toDoubleEPb(&showFPSEnvironment, &ok);
+    if (ok && counter.fpsInterval) {
+        counter.isShowingFPS = true;
+        counter.fpsTimestamp = _ZN3WTF13MonotonicTime3nowEv().m_value;
     }
+    CopyOutCounter(self, counter, function);
 }
 
 }  // namespace
@@ -50,11 +62,11 @@ void Construct(NKWebKit::TextureMapperAbi::TextureMapperFPSCounter* self) {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore23TextureMapperFPSCounterC1Ev(NKWebKit::TextureMapperAbi::TextureMapperFPSCounter* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore23TextureMapperFPSCounterC2Ev(NKWebKit::TextureMapperAbi::TextureMapperFPSCounter* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 }

@@ -17,15 +17,17 @@ struct DocumentSource {
     std::u16string encoding;
     WebCoreAbi::OwnedUrl url;
     bool isMarkup = false;
+    std::u16string mimeType;
 };
 
 struct LoadedDocument {
     DecodedDocument decoded;
     Dom::Ref<Dom::Document> document;
     std::optional<std::u16string> title;
+    Dom::InsecureContent insecureContent{};
 };
 
-LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, const std::string& caller);
+LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller);
 void RequireEncoding(const DecodedDocument& decoded, const DocumentSettings& settings, const std::string& caller);
 
 }  // namespace NKWebKit
