@@ -1,6 +1,8 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <climits>
@@ -855,6 +857,39 @@ static void TestThrows() {
     RequireThrows([&] { Add(key, out, mHash, &custom, 0); });
 }
 
+template<typename TAction> static void RequireFaults(TAction action, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const GuestFaultError&) { return; }
+    Require(false, location);
+}
+
+static void TestInaccessibleMessages() {
+    const auto mHash = Pattern(64, 7);
+    const auto* sha256 = EVP_sha256_nid_postfix();
+    auto* const unmapped = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+    for (int bits : {1024, 1025, 1031}) {
+        TestKey key(bits);
+        const std::size_t size = key.Size();
+        RequireFaults([&] { RSA_padding_add_PKCS1_PSS_nid_postfix(key.rsa, unmapped, mHash.data(), sha256, -1); });
+        RequireFaults([&] { RSA_verify_PKCS1_PSS_nid_postfix(key.rsa, mHash.data(), sha256, unmapped, -1); });
+        GuardedBuffer pages;
+        unsigned char* const edge = pages.At(size);
+        Require(RSA_padding_add_PKCS1_PSS_nid_postfix(key.rsa, edge, mHash.data(), sha256, -1) == 1);
+        Require(RSA_verify_PKCS1_PSS_nid_postfix(key.rsa, mHash.data(), sha256, edge, -1) == 1);
+        Require(edge[-1] == 0xa5);
+        GuardedBuffer cut;
+        unsigned char* const partial = cut.At(size - 1);
+        std::copy_n(edge, size - 1, partial);
+        RequireFaults([&] { RSA_verify_PKCS1_PSS_nid_postfix(key.rsa, mHash.data(), sha256, partial, -1); });
+        RequireFaults([&] { RSA_padding_add_PKCS1_PSS_nid_postfix(key.rsa, partial, mHash.data(), sha256, -1); });
+        const Bytes encoded(edge, edge + size);
+        pages.ReadOnly();
+        RequireFaults([&] { RSA_padding_add_PKCS1_PSS_nid_postfix(key.rsa, edge, mHash.data(), sha256, -1); });
+        Require(std::equal(encoded.begin(), encoded.end(), edge));
+        Require(RSA_verify_PKCS1_PSS_nid_postfix(key.rsa, mHash.data(), sha256, edge, -1) == 1);
+    }
+    ERR_clear_error_nid_postfix();
+}
+
 int main() {
     InitializeHeap();
     TestAddVectors();
@@ -864,6 +899,7 @@ int main() {
     TestNonNormalisedModulus();
     TestOrdering();
     TestThrows();
+    TestInaccessibleMessages();
     TestErrorQueue();
     std::puts("libSceLibreSsl RSA PSS tests passed");
 }
