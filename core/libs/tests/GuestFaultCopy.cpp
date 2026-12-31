@@ -365,7 +365,7 @@ static void CountTrapResolve(std::uintptr_t, std::uintptr_t) {
     ++g_trapResolves;
 }
 
-static void RequireTrappedPagesFailCopies() {
+static void RequireOnlySyncedCopiesOpenTrappedPages() {
     const pid_t child = fork();
     Require(child >= 0);
     if (child == 0) {
@@ -377,9 +377,11 @@ static void RequireTrappedPagesFailCopies() {
         if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountTrapResolve)) _exit(3);
         if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(pages), page)) _exit(4);
         int value = 0;
-        if (GuestCopyIn_nid_no_patch(&value, pages, sizeof(value))) _exit(5);
-        if (GuestCopyInUnsynced_nid_no_patch(&value, pages, sizeof(value))) _exit(6);
-        if (g_trapResolves.load() != 0) _exit(7);
+        if (GuestCopyInUnsynced_nid_no_patch(&value, pages, sizeof(value))) _exit(5);
+        if (g_trapResolves.load() != 0) _exit(6);
+        if (!GuestCopyIn_nid_no_patch(&value, pages, sizeof(value))) _exit(7);
+        if (g_trapResolves.load() != 1) _exit(8);
+        if (!GuestCopyInUnsynced_nid_no_patch(&value, pages, sizeof(value))) _exit(9);
         _exit(0);
     }
     RequireExit(child, 0);
@@ -400,7 +402,7 @@ int main() {
     RequireGuestRegistrationKeepsCopyFaults();
     RequireBusChainAfterGuestRegistration();
 #ifdef __APPLE__
-    RequireTrappedPagesFailCopies();
+    RequireOnlySyncedCopiesOpenTrappedPages();
 #endif
     std::puts("guest fault copy tests passed");
     return 0;
