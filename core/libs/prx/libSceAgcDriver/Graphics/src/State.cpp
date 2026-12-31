@@ -958,8 +958,7 @@ std::array<std::uint32_t, 4> anchorMapOf(const State& state, std::uint32_t store
 
 void requireAnchoredDepthSamples(const QueueState& queue, const State& state) {
     const auto& cx = queue.context;
-    Require(!state.depthWrite, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write or clear depth");
-    Require(!state.depthTest && !state.depthBoundsTest, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with a depth or depth-bounds test");
+    Require(!state.depthBoundsTest, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with a depth-bounds test");
     Require(!state.alphaToCoverage, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with alpha-to-coverage");
     Require(!state.perSampleShading, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with PS_ITER_SAMPLE");
     if (!PixelProgramSkipped(queue)) {
@@ -971,6 +970,25 @@ void requireAnchoredDepthSamples(const QueueState& queue, const State& state) {
     const auto eqaa = eqaaEntry == cx.end() ? 0u : eqaaEntry->second;
     if ((eqaa & 0x0f000000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer in a color-writing draw with overrasterization (DB_EQAA)"));
     if ((eqaa & 7u) < static_cast<std::uint32_t>(std::countr_zero(state.depth->samples))) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer in a color-writing draw with fewer anchor samples than the depth target's samples (DB_EQAA.MAX_ANCHOR_SAMPLES)"));
+    if (!state.depthTest) return;
+    if ((eqaa & 0x00080000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer in a color-writing draw with a depth test and source Z interpolation (DB_EQAA.INTERPOLATE_SRC_Z)"));
+    if ((eqaa & 0x00040000u) == 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer in a color-writing draw with a depth test and without compressed Z interpolation (DB_EQAA.INTERPOLATE_COMP_Z)"));
+}
+
+void testAtAnchors(State& state) {
+    for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
+        for (std::uint32_t sample = state.depthAnchorSamples; sample < state.samples; ++sample) state.sampleLocations[pixel * 8u + sample] = state.sampleLocations[pixel * 8u + ((state.depthAnchorMap[pixel] >> (4u * sample)) & 0xfu)];
+    }
+    bool custom = false;
+    bool grid = false;
+    for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
+        for (std::uint32_t sample = 0; sample < state.samples; ++sample) {
+            custom |= state.sampleLocations[pixel * 8u + sample] != standardLocationBits(state.samples, sample);
+            grid |= state.sampleLocations[pixel * 8u + sample] != state.sampleLocations[sample];
+        }
+    }
+    state.customSampleLocations = custom;
+    state.sampleLocationGrid = grid;
 }
 
 bool documentedRop(std::uint32_t rop) {
@@ -2126,6 +2144,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             requireAnchoredDepthSamples(queue, result);
             result.depthAnchorSamples = result.depth->samples;
             result.depthAnchorMap = anchorMapOf(result, result.depth->samples);
+            if (result.depthTest) testAtAnchors(result);
         } else {
             requireLeadingSamples(queue, result);
             rasterizeLeadingSamples(result, result.depth->samples);

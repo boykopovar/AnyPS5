@@ -76,6 +76,7 @@ struct DepthAnchorExpand {
     SampleOrderPass sourcePass;
     SampleOrderPass twinPass;
     bool collapse = false;
+    bool collapseDepth = false;
 };
 
 HostSampleLocations HostSampleLocationsFor(const Context& context, const State& state);

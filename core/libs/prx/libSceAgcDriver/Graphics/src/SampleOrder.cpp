@@ -236,7 +236,7 @@ public:
         kept.push_back(copy);
         std::array<std::uint32_t, 4> map{};
         map.fill(KeptSampleOrder | 0x88888888u);
-        drawDepth(recording, expand.source, map, expand.region, expand.sourcePass, copy->depthView, copy->stencilView, kept, true);
+        drawDepth(recording, expand.source, map, expand.region, expand.sourcePass, copy->depthView, stencil ? copy->stencilView : copy->depthView, kept, !expand.collapseDepth);
     }
 
     void Import(CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
@@ -757,7 +757,7 @@ std::string DepthAnchorRefusal(const Context& context, const State& state) {
     if (stencilOf(context, *state.depth) && (context.limits.sampledImageStencilSampleCounts & stored) == 0u) return "its stencil cannot be sampled at " + std::to_string(stored) + " samples";
     if (DepthStencilWrites(state)) {
         if (!depthSampleable(context, host, state.samples)) return "depth format " + std::to_string(host) + " cannot be sampled at " + std::to_string(state.samples) + " samples to write the stored samples back";
-        if ((context.limits.sampledImageStencilSampleCounts & state.samples) == 0u) return "its stencil cannot be sampled at " + std::to_string(state.samples) + " samples to write the stored samples back";
+        if (stencilOf(context, *state.depth) && (context.limits.sampledImageStencilSampleCounts & state.samples) == 0u) return "its stencil cannot be sampled at " + std::to_string(state.samples) + " samples to write the stored samples back";
     }
     VkImageFormatProperties supported{};
     const VkImageCreateFlags flags = SampleLocationsCompatibleDepth(context, host, state.samples) ? VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT : 0u;
@@ -780,7 +780,7 @@ void RecordDepthAnchorExpand(const Context& context, CommandState& recording, co
 
 void RecordDepthAnchorCollapse(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept) {
     Require(expand.collapse && expand.source.image != VK_NULL_HANDLE && expand.source.view != VK_NULL_HANDLE && expand.twin.image != VK_NULL_HANDLE && expand.source.format == expand.twin.format && expand.source.method == expand.twin.method && expand.source.samples > 1u && expand.source.samples < expand.twin.samples, "a depth collapse needs a depth attachment and a stored depth target with fewer samples of the same format");
-    Require(expand.source.method != SampleOrderMethod::Depth, "a depth collapse writes only stencil, and the stored depth target has none");
+    Require(expand.collapseDepth || expand.source.method != SampleOrderMethod::Depth, "a depth collapse writes only stencil, and the stored depth target has none");
     if (expand.region.width == 0 || expand.region.height == 0) return;
     const auto commands = recording.Commands();
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
