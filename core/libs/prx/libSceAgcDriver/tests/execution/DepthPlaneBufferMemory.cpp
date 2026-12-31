@@ -767,6 +767,33 @@ void DrawAfterHeldDraws(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     Require(last == expected, "of the last draw after held draws," + order + ", " + std::to_string(last) + " of " + std::to_string(expected) + " texels are in memory");
 }
 
+void RepeatTestedSurface(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any) {
+    constexpr VkExtent2D whole{256, 256};
+    constexpr VkExtent2D part{128, 128};
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(4u * Block));
+    std::fill_n(depths, 4u * Block / sizeof(float), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface first{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    auto second = first;
+    second.depth += Block;
+    const auto draw = [&](const Surface& target, VkExtent2D extent, bool writes) {
+        static_cast<void>(Draw(device, shaders, target, {.depthWrite = writes, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.5f, .maxDepth = 0.5f}, extent, std::span(pixels).first(std::size_t{extent.width} * extent.height * 4u)));
+    };
+    const auto repeats = [&] {
+        AgcDriver::Graphics::DepthTarget target{second.depth, second.stencil, part, second.format, 1.0f, second.clearStencil, second.htile, second.htileStencil};
+        target.depthSwizzle = second.swizzle;
+        return AgcDriver::Graphics::RepeatDepthSurfaceView(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), target, true, false) != VK_NULL_HANDLE;
+    };
+    draw(first, whole, true);
+    draw(second, part, false);
+    Require(!repeats(), "a writing draw repeats a surface that was only tested over another surface's pending draw");
+    draw(second, part, true);
+    Require(repeats(), "a writing draw cannot repeat the surface of the last writing draw");
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(first.depth, 4u * Block));
+    device.WaitIdle();
+}
+
 void StoreAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool sameSurface) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
@@ -1194,6 +1221,7 @@ int main(int argc, char** argv) {
         }
         DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{256, 128}, DrawnRows{128, 128, 1}, DrawnRows{128, 128}}, std::array{DrawnRows{256, 128}});
         DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{128, 128, 1}, DrawnRows{128, 100}, DrawnRows{256, 128}, DrawnRows{256, 256}}, std::array{DrawnRows{128, 128, 1}, DrawnRows{256, 256}});
+        RepeatTestedSurface(*device, shaders, depth);
         for (const std::uint32_t block : {0u, 1u}) {
             const DrawnRows whole{256, 256};
             const DrawnRows tested{128, 128, block, false};
