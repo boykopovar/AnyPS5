@@ -55,6 +55,20 @@ FileQueue::Ticket FileQueue::Add(File file) {
     return ticket;
 }
 
+FileQueue::Ticket FileQueue::Move(Ticket ticket, std::string connection, std::function<void()> start) {
+    const auto movedTicket = ++lastTicket;
+    const auto [previousStart, state, group, previousServer] = std::move(entryOf(ticket));
+    entries.erase(ticket);
+    leaveServer(ticket, state, previousServer);
+    const auto server = servers.try_emplace(std::move(connection)).first;
+    entries.emplace(movedTicket, Entry{std::move(start), State::WaitsForConnection, group, server});
+    server->second.waiting.insert(movedTicket);
+    ++server->second.files;
+    updateNext(server->second);
+    openConnections();
+    return movedTicket;
+}
+
 void FileQueue::Remove(std::span<const Ticket> tickets) {
     for (const auto ticket : tickets) remove(ticket);
     openConnections();
@@ -93,15 +107,19 @@ void FileQueue::remove(Ticket ticket) {
     entries.erase(ticket);
     if (state == State::WaitsForOthers) group->second.waiting.erase(ticket);
     else --group->second.activeFiles;
+    leaveServer(ticket, state, server);
+    admitNext(group->second);
+    if (!group->second.activeFiles && group->second.waiting.empty()) groups.erase(group);
+}
+
+void FileQueue::leaveServer(Ticket ticket, State state, Servers::iterator server) {
     if (state == State::Open) {
         --server->second.openConnections;
         --openCount;
     }
     server->second.waiting.erase(ticket);
     updateNext(server->second);
-    admitNext(group->second);
     if (!--server->second.files) servers.erase(server);
-    if (!group->second.activeFiles && group->second.waiting.empty()) groups.erase(group);
 }
 
 void FileQueue::updateNext(Server& server) {

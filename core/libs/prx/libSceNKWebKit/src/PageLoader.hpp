@@ -457,6 +457,7 @@ private:
     void webPageClearDomains();
     void webPageAddDomain(const Load& load, const WtfAbi::URL& url);
     void webPageStartFile(const Load& load, const File& file);
+    void webPageQueueFile(const Load& load, const File& file);
     void webPageReceiveFileResponse(const Load& load, const File& file, HttpResponse response);
     void webPageRedirectFile(const Load& load, const File& file, const HttpResponse& response);
     void webPageReceiveFileData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);

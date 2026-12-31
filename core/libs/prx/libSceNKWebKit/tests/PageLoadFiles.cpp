@@ -157,6 +157,40 @@ void TestInsecureFiles() {
     RequireText(filesOf("<meta http-equiv=Content-Security-Policy content=\"img-src https:\">" + image), "");
 }
 
+void TestRedirectsToOneServer() {
+    const auto port = server->root.substr(16);
+    std::string body = "<title>Moved</title>";
+    std::vector<std::string> targets;
+    for (const std::string host : {"one", "two", "three"}) {
+        for (int index = 0; index < 5; ++index) {
+            const auto name = host + std::to_string(index);
+            body += "<link rel=stylesheet href=http://" + host + ".localhost" + port + "from/" + name + ">";
+            server->Serve("from/" + name, {RedirectTo("http://localhost" + port + "to/" + name)});
+            server->Serve("to/" + name, {Never()});
+            targets.push_back("to/" + name);
+        }
+    }
+    server->Serve("moved.html", {PageOf(body)});
+    server->TakeRequests();
+    NetworkScene scene;
+    std::vector<std::string> requests;
+    const auto count = [&](std::string_view start) {
+        std::ranges::move(server->TakeRequests(), std::back_inserter(requests));
+        return std::ranges::count_if(requests, [&](const std::string& request) { return PathOf(request).starts_with(start); });
+    };
+    scene.LoadURL("moved.html");
+    WaitUntil([&] { return count("from/") == 15 && NKWebKit::FileQueue::Shared().OpenConnections() == server->waitingAnswers; }, __LINE__);
+    RequireText(std::to_string(server->waitingAnswers), "6");
+    WKPageStopLoading(scene.page);
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+    RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "0");
+    RequireText(std::to_string(count("to/")), "6");
+    for (const auto& target : targets) server->Serve(target, {SheetOf("p{}")});
+    requests.clear();
+    RequirePart(scene.RunURL("moved.html"), "\nfinish");
+    RequireText(std::to_string(count("to/")), "15");
+}
+
 void TestProgressAfterAnEndedFile() {
     const std::string first = "<!doctype html><meta charset=utf-8><img src=a.png>", rest = "<img src=never.png>";
     server->Serve("a.png", {ImageOf()});
@@ -194,5 +228,5 @@ void TestProgressOfEndedFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles});
+    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles});
 }

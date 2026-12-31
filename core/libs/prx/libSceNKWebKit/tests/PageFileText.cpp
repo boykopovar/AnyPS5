@@ -213,6 +213,10 @@ public:
         return queue.Add({owner, host, host, canWait, [this, name] { started += name; }});
     }
 
+    FileQueue::Ticket Move(FileQueue::Ticket ticket, const std::string& name, const std::string& server) {
+        return queue.Move(ticket, server, [this, name] { started += name; });
+    }
+
     void ExpectStarted(std::string_view expected, std::string_view subject) {
         Expect(std::exchange(started, {}), expected, subject);
     }
@@ -276,6 +280,36 @@ void TestQueue() {
     Expect(std::to_string(check.queue.OpenConnections()), "0", "the empty queue");
 }
 
+void TestMovedFiles() {
+    const int page = 0;
+    QueueCheck check;
+    std::vector<FileQueue::Ticket> tickets;
+    for (const char name : "abcdefg"sv) tickets.push_back(check.Add(std::string(1, name), &page, "h", false));
+    check.ExpectStarted("abcdef", "six files of one server");
+    const auto move = [&](std::size_t index, const std::string& name) { tickets[index] = check.Move(tickets[index], name, "i"); };
+    for (std::size_t index = 0; index < 5; ++index) move(index, std::to_string(index));
+    check.ExpectStarted("0g1234", "five files moved to another server");
+    Expect(std::to_string(check.queue.OpenConnections()), "7", "the connections to two servers");
+    move(5, "5");
+    move(6, "6");
+    check.ExpectStarted("5", "two more for a server with one place");
+    tickets[0] = check.Move(tickets[0], "again", "i");
+    check.ExpectStarted("6", "a file moved behind the others of its server");
+    check.queue.Remove(tickets[0]);
+    check.queue.Remove(tickets[1]);
+    check.ExpectStarted("", "a file that ends while it waits");
+    Expect(std::to_string(check.queue.OpenConnections()), "5", "the connections after two ends");
+    check.queue.Remove(tickets);
+    Expect(std::to_string(check.queue.OpenConnections()), "0", "the connections after all moves");
+
+    for (const char name : "wxyz"sv) tickets.push_back(check.Add(std::string(1, name), &page, "h", true));
+    check.ExpectStarted("wx", "two files beside which others wait");
+    tickets[7] = check.Move(tickets[7], "W", "i");
+    check.ExpectStarted("W", "a moved file that others still wait for");
+    check.queue.Remove(tickets[7]);
+    check.ExpectStarted("y", "the end of the moved file");
+}
+
 void TestStepsOfQueue() {
     constexpr std::size_t kFiles = 4000, kStepsPerFile = 3;
     const int page = 0, other = 0;
@@ -309,6 +343,7 @@ int main() {
         TestDataAddresses();
     }
     TestQueue();
+    TestMovedFiles();
     TestStepsOfQueue();
     return 0;
 }

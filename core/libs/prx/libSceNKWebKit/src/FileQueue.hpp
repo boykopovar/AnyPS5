@@ -31,6 +31,7 @@ public:
     FileQueue& operator=(const FileQueue&) = delete;
 
     Ticket Add(File file);
+    Ticket Move(Ticket ticket, std::string connection, std::function<void()> start);
     void Remove(Ticket ticket) { Remove(std::span(&ticket, 1)); }
     void Remove(std::span<const Ticket> tickets);
     void Release(Owner owner);
@@ -66,6 +67,7 @@ private:
     void waitForConnection(Ticket ticket);
     void admitNext(Group& group);
     void remove(Ticket ticket);
+    void leaveServer(Ticket ticket, State state, Servers::iterator server);
     void updateNext(Server& server);
     void openConnections();
 

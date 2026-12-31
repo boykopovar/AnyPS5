@@ -429,16 +429,7 @@ void PageLoader::webPageStartFile(const Load& load, const File& file) {
     if (IsOfNetwork(address)) {
         file->isTracked = true;
         webPageTellNetworkRequests();
-        const auto host = address.scheme + "://" + address.host;
-        const bool canWait = ProgramWebKitVersion() != WebKitVersion::V610 && !load->files->hasShownLayout && (file->request.kind == FileKind::Image || file->request.isInactive);
-        auto start = [link = std::weak_ptr(link), waitingLoad = std::weak_ptr(load), waitingFile = std::weak_ptr(file)] {
-            const auto target = link.lock();
-            const auto currentLoad = waitingLoad.lock();
-            const auto currentFile = waitingFile.lock();
-            if (!target || !currentLoad || !currentFile || !target->page || currentFile->isDone) return;
-            target->page->loader->networkStartFile(currentLoad, currentFile);
-        };
-        file->ticket = FileQueue::Shared().Add({load.get(), address.host, host + ":" + std::to_string(address.port.value_or(0)), canWait, std::move(start)});
+        webPageQueueFile(load, file);
         return;
     }
     askNetworkProcess([load, file, isData = address.scheme == "data"](PageLoader& network) {
@@ -456,6 +447,25 @@ void PageLoader::webPageStartFile(const Load& load, const File& file) {
             if (!file->isDone) loader.webPageEndFile(load, file, false);
         });
     });
+}
+
+void PageLoader::webPageQueueFile(const Load& load, const File& file) {
+    const auto address = ParseURL(TextOf(file->request.url));
+    auto connection = address.scheme + "://" + address.host + ":" + std::to_string(address.port.value_or(0));
+    auto start = [link = std::weak_ptr(link), waitingLoad = std::weak_ptr(load), waitingFile = std::weak_ptr(file)] {
+        const auto target = link.lock();
+        const auto currentLoad = waitingLoad.lock();
+        const auto currentFile = waitingFile.lock();
+        if (!target || !currentLoad || !currentFile || !target->page || currentFile->isDone) return;
+        target->page->loader->networkStartFile(currentLoad, currentFile);
+    };
+    auto& queue = FileQueue::Shared();
+    if (file->ticket) {
+        file->ticket = queue.Move(file->ticket, std::move(connection), std::move(start));
+        return;
+    }
+    const bool canWait = ProgramWebKitVersion() != WebKitVersion::V610 && !load->files->hasShownLayout && (file->request.kind == FileKind::Image || file->request.isInactive);
+    file->ticket = queue.Add({load.get(), address.host, std::move(connection), canWait, std::move(start)});
 }
 
 void PageLoader::networkStartFile(const Load& load, const File& file) {
@@ -548,9 +558,7 @@ void PageLoader::webPageRedirectFile(const Load& load, const File& file, const H
     if (const auto policy = RequestReferrerPolicyOf(response.Header("referrer-policy"))) file->request.referrerPolicy = *policy;
     webPageAddDomain(load, target.url);
     file->request.url = target.url;
-    askNetworkProcess([load, file](PageLoader& network) {
-        if (!file->isDone) network.networkStartFile(load, file);
-    });
+    webPageQueueFile(load, file);
 }
 
 void PageLoader::webPageReceiveFileData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes) {
