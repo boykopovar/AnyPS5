@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace NKWebKit {
@@ -21,7 +22,10 @@ struct DocumentSettings {
 };
 
 struct UncheckedElements {
+    void Add(Dom::Element& element);
+
     std::vector<Dom::Ref<Dom::Element>> elements;
+    std::unordered_set<const Dom::Element*> waiting;
     bool hasForm = false;
     bool hasControl = false;
 };

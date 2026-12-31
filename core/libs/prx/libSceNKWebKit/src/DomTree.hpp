@@ -205,7 +205,7 @@ void SetCompatibilityMode(Document& document, CompatibilityMode mode);
 bool InQuirksMode(const Document& document);
 
 void ParserSetAttributes(Element& element, std::span<const NewAttribute> attributes);
-void MergeAttributes(Element& element, std::span<const NewAttribute> attributes);
+bool MergeAttributes(Element& element, std::span<const NewAttribute> attributes);
 void ParserAppendChild(ContainerNode& parent, Node& child);
 void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild);
 void ParserRemoveChild(ContainerNode& parent, Node& child);

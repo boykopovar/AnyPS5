@@ -29,6 +29,7 @@ namespace {
 
 const auto Construct = &_ZN3JSC4Yarr17RegularExpressionC1ERKN3WTF6StringENS0_19TextCaseSensitivityENS0_13MultilineModeENS0_11UnicodeModeE;
 const auto Match = &_ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi;
+const auto SearchRev = &_ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6StringE;
 const auto Destroy = &_ZN3JSC4Yarr17RegularExpressionD1Ev;
 const auto DestroyBase = &_ZN3JSC4Yarr17RegularExpressionD2Ev;
 const auto Assign = &_ZN3JSC4Yarr17RegularExpressionaSERKS1_;
@@ -235,6 +236,29 @@ void TestReplaceReleasesTheOldString() {
     Require(live.empty());
 }
 
+void TestStartInsideSurrogatePair() {
+    const std::u16string pattern = u"\U0001F600|^\\uDE00|\\uDE00(?=a)";
+    const std::u16string text = u"\U0001F600a";
+    StringImpl patternImpl{2, static_cast<unsigned>(pattern.size()), reinterpret_cast<const char*>(pattern.data()), 0};
+    StringImpl textImpl{2, static_cast<unsigned>(text.size()), reinterpret_cast<const char*>(text.data()), 0};
+    const StringReference patternReference{&patternImpl};
+    const StringReference textReference{&textImpl};
+    RegularExpression expression{};
+    Construct(&expression, &patternReference, 0, 0, 1);
+    Require(Match(&expression, &textReference, 0, nullptr) == 0);
+    Require(Match(&expression, &textReference, 1, nullptr) == 1);
+    Require(SearchRev(&expression, &textReference) == 0);
+    Require(MatchedLength(&expression) == 2);
+    Destroy(&expression);
+
+    const std::u16string laterPattern = u"\U0001F600|\\uDE00a";
+    StringImpl laterImpl{2, static_cast<unsigned>(laterPattern.size()), reinterpret_cast<const char*>(laterPattern.data()), 0};
+    const StringReference laterReference{&laterImpl};
+    Construct(&expression, &laterReference, 0, 0, 1);
+    Require(SearchRev(&expression, &textReference) == 1);
+    Destroy(&expression);
+}
+
 void TestGuestPointers() {
     RegularExpression expression = Make("a+");
     RegularExpressionPrivate* const d = expression.d;
@@ -305,6 +329,7 @@ int main() {
     TestAssignment();
     TestGuestPointers();
     TestMatchedLength();
+    TestStartInsideSurrogatePair();
     TestReplaceReleasesTheOldString();
     Require(live.empty());
     return 0;

@@ -167,7 +167,7 @@ void TestProgressAfterAnEndedFile() {
     scene.LoadURL("ended.html");
     std::string seen;
     WaitUntil([&] { return (seen += " " + Sorted(server->TakeRequests())).find("a.png") != std::string::npos && !NKWebKit::FileQueue::Shared().OpenConnections(); }, __LINE__);
-    const auto afterNotice = std::chrono::steady_clock::now() + 150ms;
+    const auto afterNotice = std::chrono::steady_clock::now() + 250ms;
     WaitUntil([&] { return std::chrono::steady_clock::now() > afterNotice; }, __LINE__);
     Require(WKPageGetEstimatedProgress(scene.page) < 0.5);
     server->Release();

@@ -734,6 +734,22 @@ int fail(int err) {
     return NET_ERROR_BASE | err;
 }
 
+bool kernel_socket(int s) {
+    {
+        std::lock_guard lk(g_mutex);
+        if (g_socks.count(s) != 0) return false;
+    }
+    return GuestSocketIsOpen_nid_no_patch(s);
+}
+
+static_assert(sizeof(NetMsghdr) == sizeof(GuestMsghdr) && offsetof(NetMsghdr, iov) == offsetof(GuestMsghdr, iov) &&
+    offsetof(NetMsghdr, control) == offsetof(GuestMsghdr, control) && offsetof(NetMsghdr, flags) == offsetof(GuestMsghdr, flags));
+
+template<typename TResult>
+TResult kernel_result(TResult result) {
+    return result < 0 ? fail(*__error_nid_postfix()) : result;
+}
+
 int fail_with_status(int result) {
     set_errno((result & 0xFF00) == 0x100 ? result & 0xFF : 205);
     return result;
@@ -1102,14 +1118,14 @@ int wait_for_connect(int s, const Sock& socket, int microseconds) {
     }
 }
 
-short closed_stream_events(const Sock& socket, short native, short requested) {
-    if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
+short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
     native = static_cast<short>(native | (requested & POLLRDNORM));
-    return (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
+    return (owner.shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
 }
 #elif defined(__APPLE__)
-short closed_stream_events(const Sock& socket, short native, short requested) {
-    if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
+short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (owner.shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
     return static_cast<short>((native & ~POLLHUP) | (requested & POLLOUT));
 }
 #endif
@@ -1961,6 +1977,7 @@ static int GuestAddressError(const Sock& socket, const std::array<std::uint8_t, 
 }
 
 int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) {
+    if (kernel_socket(s)) return kernel_result(bind_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -1993,6 +2010,7 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) 
 }
 
 int APS5_VABI sceNetListen(int s, int backlog) {
+    if (kernel_socket(s)) return kernel_result(listen_nid_postfix(s, backlog));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2035,6 +2053,7 @@ static bool host_timeout_ended_accept(const NativeSocketHandle& listener) {
 }
 
 int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(accept_nid_postfix(s, addr, addrlen));
     std::uint32_t capacity = 0;
     if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
         !GuestCopyOut_nid_no_patch(addrlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
@@ -2314,6 +2333,7 @@ static bool send_before_connect(int s, const Sock& snapshot) {
 #endif
 
 int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
+    if (kernel_socket(s)) return kernel_result(connect_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2522,6 +2542,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
+    if (kernel_socket(s)) return kernel_result(recv_nid_postfix(s, buf, len, flags));
     if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
     const int64_t result = ReceiveStream(s, buf, len, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
@@ -2608,6 +2629,7 @@ static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, u
 }
 
 int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+    if (kernel_socket(s)) return kernel_result(recvfrom_nid_postfix(s, buf, len, flags, from, fromlen));
     const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, from, fromlen) : ReceiveFrom(s, buf, len, flags, from, fromlen);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
@@ -2628,6 +2650,7 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
     if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
+    if (kernel_socket(s)) return kernel_result(send_nid_postfix(s, buf, len, flags | NET_MSG_NOSIGNAL));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2718,6 +2741,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
     if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
+    if (kernel_socket(s)) return kernel_result(sendto_nid_postfix(s, buf, len, flags | NET_MSG_NOSIGNAL, to, tolen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2959,12 +2983,21 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecvmsg(int s, NetMsghdr* msg, int flags) {
+    if (kernel_socket(s)) {
+        const auto received = kernel_result(recvmsg_nid_postfix(s, reinterpret_cast<GuestMsghdr*>(msg), flags));
+        if (received < 0 || flags == 0) return received;
+        int reported = 0;
+        if (!GuestCopyIn_nid_no_patch(&reported, &msg->flags, sizeof(reported))) return fail(NET_EFAULT);
+        reported &= ~flags;
+        return GuestCopyOut_nid_no_patch(&msg->flags, &reported, sizeof(reported)) ? received : fail(NET_EFAULT);
+    }
     const int64_t result = ReceiveMessage(s, msg, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 
 int APS5_VABI sceNetShutdown(int s, int how) {
+    if (kernel_socket(s)) return kernel_result(shutdown_nid_postfix(s, how));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3211,6 +3244,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             return fail(native_error());
     } else if (optname == NET_SO_SCE_CONNECTTIMEO) {
         if (value < 0) return fail(NET_EINVAL);
+        value = value > 2147483647 - 999 ? 2147483647 : (value + 999) / 1000 * 1000;
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
@@ -3458,6 +3492,7 @@ static int CopyGuestSocketAddress(const sockaddr_storage& native, void* address,
 }
 
 int APS5_VABI sceNetGetsockname(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(getsockname_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3481,6 +3516,7 @@ int APS5_VABI sceNetGetsockname(int s, void* addr, uint32_t* addrlen) {
 }
 
 int APS5_VABI sceNetGetpeername(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(getpeername_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3956,6 +3992,10 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         Sock socket;
         std::shared_ptr<void> kernelOwner;
         NativeSocket native = INVALID_NATIVE_SOCKET;
+
+        const KernelSocketPoll::NativeOwner* Owner() const {
+            return kernelOwner ? static_cast<const KernelSocketPoll::NativeOwner*>(kernelOwner.get()) : socket.native.get();
+        }
     };
     const auto deadline = timeout > 0
         ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
@@ -3986,6 +4026,8 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             std::uintptr_t native = 0;
             if (KernelLookupSocketNative_nid_no_patch(watch.descriptor, &watch.kernelOwner, &native)) {
                 watch.native = static_cast<NativeSocket>(native);
+                KernelSocketPoll::Description description{};
+                if (KernelDescribeSocket_nid_no_patch(watch.descriptor, &description)) watch.socket.type = description.type;
                 watches.push_back(std::move(watch));
             } else {
                 closedWatches.push_back(std::move(watch));
@@ -4046,14 +4088,14 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
 #ifdef _WIN32
         const int ready_count = descriptors.empty() ? 0 : WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
         for (std::size_t index = 0; index < descriptors.size(); ++index)
-            if (!watches[index].kernelOwner)
-                descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
 #else
         const int ready_count = descriptors.empty() ? 0 : ::poll(descriptors.data(), descriptors.size(), wait_ms);
 #ifdef __APPLE__
         for (std::size_t index = 0; index < descriptors.size(); ++index)
-            if (!watches[index].kernelOwner)
-                descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
 #endif
 #endif
         if (ready_count < 0) return fail(native_error());

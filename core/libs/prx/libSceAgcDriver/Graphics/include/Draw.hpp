@@ -239,6 +239,10 @@ std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> micr
 // which the switch can turn into APS5_NO_RECORD_COPIED_DRAWS. Until then such draws are recorded and
 // waited for at once. Read and written under GuestMemory::GpuMutex, like the device's list.
 std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters();
+void AddCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, std::shared_ptr<ShaderResources> writer);
+void DropCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer);
+void FinishCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer);
+void DropCopiedWriters(std::vector<std::shared_ptr<ShaderResources>>& writers);
 
 void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass);
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassWrites(const ColorMetadataPass& pass);

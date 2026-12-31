@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 #ifdef _WIN32
@@ -27,14 +28,14 @@ void Require(bool condition) {
 }
 
 template <typename Fn>
-void RequireThrows(Fn fn) {
-    bool threw = false;
+void RequireFaults(Fn fn) {
+    bool faulted = false;
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
-    Require(threw);
+    Require(faulted);
 }
 
 class GuardedPage {
@@ -321,14 +322,14 @@ void TestEventFaultRetention() {
     auto* validEvent = reinterpret_cast<SceUserServiceEvent*>(guard.data);
 
     UserServiceSetUserConnected_nid_postfix(1, true);
-    RequireThrows([&] {
+    RequireFaults([&] {
         sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(guard.data + guard.size));
     });
-    RequireThrows([&] {
+    RequireFaults([&] {
         sceUserServiceGetEvent(reinterpret_cast<SceUserServiceEvent*>(guard.data + guard.size - 4));
     });
     guard.SetFirstPageReadOnly(true);
-    RequireThrows([&] {
+    RequireFaults([&] {
         sceUserServiceGetEvent(validEvent);
     });
     guard.SetFirstPageReadOnly(false);
@@ -340,14 +341,14 @@ void TestEventFaultRetention() {
     Require(sceUserServiceGetEvent(validEvent) == USER_SERVICE_ERROR_NO_EVENT);
 
     UserServiceSetUserConnected_nid_postfix(1, false);
-    RequireThrows([&] {
+    RequireFaults([&] {
         sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(guard.data + guard.size));
     });
-    RequireThrows([&] {
+    RequireFaults([&] {
         sceUserServiceGetEventVsh(reinterpret_cast<SceUserServiceEvent*>(guard.data + guard.size - 4));
     });
     guard.SetFirstPageReadOnly(true);
-    RequireThrows([&] {
+    RequireFaults([&] {
         sceUserServiceGetEventVsh(validEvent);
     });
     guard.SetFirstPageReadOnly(false);

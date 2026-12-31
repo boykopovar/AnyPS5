@@ -119,6 +119,7 @@ public:
     DocumentCheck(UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller) : unchecked(unchecked), settings(settings), caller(caller) {}
 
     void Check(const Dom::Document& document) {
+        unchecked.waiting = {};
         for (const auto& element : std::exchange(unchecked.elements, {})) {
             if (!Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsConnected)) continue;
             checkAttributes(*element);
@@ -315,6 +316,10 @@ private:
 
 void CheckStyle(std::u16string_view style, const std::string& caller) {
     CheckStyleText(style, caller, LoadsFragmentAsImage());
+}
+
+void UncheckedElements::Add(Element& element) {
+    if (waiting.insert(&element).second) elements.emplace_back(&element);
 }
 
 void CheckDocument(const Dom::Document& document, UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller) {

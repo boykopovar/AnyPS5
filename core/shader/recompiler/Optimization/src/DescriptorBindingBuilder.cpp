@@ -440,7 +440,6 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
                 const auto supportedClamp = [](std::uint32_t clamp) { return clamp <= 3u || clamp == 6u; };
                 if (!supportedClamp(samplerWords[0] & 7u) || (image.dimension == RdnaImageDimension::Dim2D && !supportedClamp((samplerWords[0] >> 3u) & 7u))) failUnnormalized("uses MC_COORD_TRUNC with an unimplemented clamp mode");
                 if (sampler.forcePointFiltering || IsConvertedUnormTextureFormat(image.conversionFormat)) failUnnormalized("uses MC_COORD_TRUNC with shader-emulated texture filtering");
-                if (((samplerWords[0] >> 29u) & 3u) != 0u) failUnnormalized("uses MC_COORD_TRUNC with a min or max reduction");
             }
             sampled = true;
             proof.images[pair.image] = true;
@@ -980,7 +979,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             const auto unset = UnsetFormatImageOnes(info.images[index], snapshot.images.at(index));
             const auto flags = unset != 0u ? unset : SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
-            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
+            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index)) || ResourceMaterializer::IgnoresImageReads(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (index >= plan.sampledImageState.size()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
             } else {

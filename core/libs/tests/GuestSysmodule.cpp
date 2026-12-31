@@ -100,9 +100,25 @@ KernelModule gSandboxLibcResult = -1;
 KernelModule gSystemLibcResult = -1;
 const char* gLibcSandbox = "sysmodule-test";
 int gLibcPs4 = 0;
+bool gTrapLibcHandle = false;
+int* gTrapLibcHandlePointer = nullptr;
+std::size_t gTrapLibcHandlePageSize = 0;
+
+void ProtectTrapLibcHandle() {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(gTrapLibcHandlePointer, gTrapLibcHandlePageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(gTrapLibcHandlePointer, gTrapLibcHandlePageSize, PROT_NONE) == 0);
+#endif
+}
 
 KernelModule LoadLibcForLibkernel(const char* path) {
     gLibcPaths.emplace_back(path);
+    if (gTrapLibcHandle && gLibcPaths.back() == "/app0/sce_module/libc.prx") {
+        ProtectTrapLibcHandle();
+        return gAppLibcResult;
+    }
     if (gLibcPaths.back() == "/app0/sce_module/libc.prx") return gAppLibcResult;
     if (gLibcPaths.back() == "/sysmodule-test/common/lib/libc.sprx") return gSandboxLibcResult;
     if (gLibcPaths.back() == "/system/common/lib/libc.sprx") return gSystemLibcResult;
@@ -117,6 +133,41 @@ void RequireLibcPaths(std::initializer_list<const char*> expected) {
     Require(gLibcPaths.size() == expected.size());
     Require(std::equal(gLibcPaths.begin(), gLibcPaths.end(), expected.begin()));
     gLibcPaths.clear();
+}
+
+int* AllocateTrapLibcHandle() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    gTrapLibcHandlePageSize = info.dwPageSize;
+    auto* base = static_cast<int*>(VirtualAlloc(nullptr, gTrapLibcHandlePageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    gTrapLibcHandlePageSize = static_cast<std::size_t>(size);
+    auto* base = static_cast<int*>(mmap(nullptr, gTrapLibcHandlePageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+#endif
+    *base = 0x5a5a5a5a;
+    return base;
+}
+
+void RestoreTrapLibcHandle(int* handle) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(handle, gTrapLibcHandlePageSize, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(handle, gTrapLibcHandlePageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+void FreeTrapLibcHandle(int* handle) {
+#ifdef _WIN32
+    Require(VirtualFree(handle, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(handle, gTrapLibcHandlePageSize) == 0);
+#endif
 }
 
 #ifdef __linux__
@@ -745,6 +796,20 @@ int main(int argc, char** argv) {
     Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
     Require(errno == 71);
     RequireLibcPaths({});
+
+    gAppLibcResult = 201;
+    int* trapHandle = AllocateTrapLibcHandle();
+    gTrapLibcHandlePointer = trapHandle;
+    gTrapLibcHandle = true;
+    errno = 71;
+    Require(Faults([&] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(trapHandle)); }, "sceSysmoduleMapLibcForLibkernel"));
+    Require(errno == 71);
+    RequireLibcPaths({"/app0/sce_module/libc.prx"});
+    gTrapLibcHandle = false;
+    gTrapLibcHandlePointer = nullptr;
+    RestoreTrapLibcHandle(trapHandle);
+    Require(*trapHandle == 0x5a5a5a5a);
+    FreeTrapLibcHandle(trapHandle);
 
     gAppLibcResult = -2;
     gSandboxLibcResult = 102;

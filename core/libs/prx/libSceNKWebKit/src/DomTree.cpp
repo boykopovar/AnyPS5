@@ -1211,12 +1211,12 @@ void ParserSetAttributes(Element& element, std::span<const NewAttribute> attribu
     for (const Attribute& attribute : AttributesOf(element)) AttributeAdded(element, attribute);
 }
 
-void MergeAttributes(Element& element, std::span<const NewAttribute> attributes) {
+bool MergeAttributes(Element& element, std::span<const NewAttribute> attributes) {
     std::vector<const NewAttribute*> missing;
     for (const NewAttribute& attribute : attributes) {
         if (!FindAttribute(element, *attribute.name.Get())) missing.push_back(&attribute);
     }
-    if (missing.empty()) return;
+    if (missing.empty()) return false;
     UniqueElementData* data = CreateUniqueElementData(element, missing.size());
     DestroyElementData(std::exchange(element.elementData, data));
     for (const NewAttribute* attribute : missing) {
@@ -1224,6 +1224,7 @@ void MergeAttributes(Element& element, std::span<const NewAttribute> attributes)
         auto* added = new (&vector.buffer[vector.size++]) Attribute{Name(attribute->name).Leak(), LeakRef(attribute->value)};
         AttributeAdded(element, *added);
     }
+    return true;
 }
 
 void ParserAppendChild(ContainerNode& parent, Node& child) {
