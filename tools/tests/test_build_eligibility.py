@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -317,6 +318,30 @@ class ConcurrencyGroupTests(unittest.TestCase):
 
     def test_pushes_are_never_cancelled_by_a_later_push(self):
         self.assertEqual(self.workflow_line("cancel-in-progress:"), "cancel-in-progress: ${{ github.event_name != 'push' }}")
+
+    def linux_group(self, event_name, ref, run_id):
+        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+        job = lines.index("  linux:")
+        end = next(index for index in range(job + 1, len(lines)) if re.match(r"  [a-z-]+:$", lines[index]))
+        start = lines.index("    concurrency:", job, end)
+        self.assertEqual(lines[start + 2], "      cancel-in-progress: false")
+        value = lines[start + 1].split("group:", 1)[1].strip()
+        prefix, expression = re.fullmatch(r"(build-linux-)\$\{\{ (.+) \}\}", value).groups()
+        for name, known in (("github.event_name", event_name), ("github.run_id", run_id), ("github.ref", ref)):
+            expression = expression.replace(name, repr(known))
+        return prefix + eval(expression.replace("||", " or ").replace("&&", " and "))
+
+    def test_linux_builds_of_main_share_one_group(self):
+        self.assertEqual(self.linux_group("push", "refs/heads/main", "1"), self.linux_group("push", "refs/heads/main", "2"))
+
+    def test_manual_linux_builds_do_not_wait_for_main_or_each_other(self):
+        groups = {self.linux_group("push", "refs/heads/main", "1"),
+                  self.linux_group("workflow_dispatch", "refs/heads/main", "2"),
+                  self.linux_group("workflow_dispatch", "refs/heads/main", "3")}
+        self.assertEqual(len(groups), 3)
+
+    def test_only_the_linux_job_limits_main_builds(self):
+        self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count("    concurrency:\n"), 1)
 
     def test_closing_a_pull_request_cancels_its_build_without_a_runner(self):
         self.assertIn("${{ github.event.pull_request.number ||", self.workflow_line("group: build-${{ github.event_name }}-"))
