@@ -4424,6 +4424,24 @@ constexpr std::int32_t SceV2IosBadBit = 0x4;
 constexpr std::int32_t SceV2IosKeptStates = 0x13;
 constexpr int SceV2InvalidArgument = 22;
 
+struct SceV2IosFailureGuard {
+    LibcException::SystemErrorObject object{};
+
+    SceV2IosFailureGuard(const char* message, const LibcException::ErrorCode& code) {
+        _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(&object, message, &code);
+    }
+
+    ~SceV2IosFailureGuard() {
+        _ZNSt8ios_base7failureD1Ev_nid_postfix(&object.base);
+    }
+};
+
+[[noreturn]] void ThrowSceV2IosFailure(const char* message) {
+    const LibcException::ErrorCode code{0, 1, IostreamCategory_nid_no_patch()};
+    const SceV2IosFailureGuard failure(message, code);
+    _ZNSt8__sce_v28ios_base6_ThrowERKNS0_7failureE_nid_postfix(&failure.object);
+}
+
 template<typename Text> GuestLocale::OutputIterator APS5_VABI SceV2TimePut_nid_no_patch(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::SceV2IosBase* stream, Text, const GuestTm* time, char specifier, char modifier) {
     using Unit = std::conditional_t<std::is_same_v<Text, char>, char, std::uint16_t>;
     const Unit format[5] = {Unit('!'), Unit('%'), static_cast<Unit>(modifier != 0 ? modifier : specifier), static_cast<Unit>(modifier != 0 ? specifier : '\0'), Unit{}};
@@ -4439,7 +4457,7 @@ template<typename Text> GuestLocale::OutputIterator APS5_VABI SceV2TimePut_nid_n
             count = wcsftime_nid_postfix(text.data(), text.size(), format, time);
             if (count == 0 && *error == SceV2InvalidArgument) {
                 stream->state = (stream->state & SceV2IosKeptStates) | SceV2IosBadBit;
-                if ((stream->state & stream->exceptions) != 0) NotImplemented_nid_no_patch("std::__sce_v2::time_put<wchar_t>::do_put throwing ios_base::failure");
+                if ((stream->state & stream->exceptions) != 0) ThrowSceV2IosFailure("ios_base::badbit set");
                 return out;
             }
         }
