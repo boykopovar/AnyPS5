@@ -515,6 +515,21 @@ int main(int argc, char** argv) {
     Require(access_nid_postfix("/custom_dlc1/sample1.txt", 0) == -1);
     Require(sceAppContentAddcontUnmount(&mountPoint1) == ErrorNotFound);
 
+    AppContentMountPoint idMount{};
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", &idMount) == 0);
+    Require(std::strcmp(idMount.data, "/addcont0") == 0);
+    Require(access_nid_postfix("/addcont0/sample.txt", 0) == 0);
+    Require(sceAppContentAddcontMount(0, &label0, &busyMount) == ErrorBusy);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", &busyMount) == ErrorBusy);
+    Require(sceAppContentAddcontUnmount(&idMount) == 0);
+    Require(access_nid_postfix("/addcont0/sample.txt", 0) == -1);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDONNODIR000001", &idMount) == ErrorNotFound);
+    Require(sceAppContentAddcontMountByEntitlemetId("UNLISTED00000001", &idMount) == ErrorNotFound);
+    errno = EBUSY;
+    Require(sceAppContentAddcontMountByEntitlemetId(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &idMount) == ErrorParameter);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", reinterpret_cast<AppContentMountPoint*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
     Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-PPSA00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
 
     AppContentAddcontInfo byId{};
