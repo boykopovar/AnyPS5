@@ -4451,6 +4451,7 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     }
     if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.TakeGuestSnapshotFrom(*owner);
+    if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && owner->StencilMirrorable() && !surface.StencilMirrorable()) owner->SyncStencilForDraw(stencilResource(owner->target));
     if (compatible && (!created || (clearAspects & aspect) == 0)) {
         if ((owner->pendingClear & aspect) != 0) {
             if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
