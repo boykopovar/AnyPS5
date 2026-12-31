@@ -55,7 +55,8 @@ void StoreStatus(std::int32_t* status, std::int32_t value, const char* caller) {
 template <typename T>
 T Field(const void* string, std::size_t offset) {
     T value{};
-    std::memcpy(&value, static_cast<const unsigned char*>(string) + offset, sizeof(value));
+    if (!GuestCopyIn_nid_no_patch(&value, static_cast<const unsigned char*>(string) + offset, sizeof(value)))
+        GuestFault_nid_no_patch("utext_openConstUnicodeString_nid_postfix");
     return value;
 }
 
@@ -197,14 +198,23 @@ UText* APS5_VABI utext_openConstUnicodeString_nid_postfix(UText* text, const voi
     }
     text = SetupUText(text, 0, status, __func__);
     if (!FailedStatus(status, __func__)) {
-        text->pFuncs = &StringFunctions;
-        text->context = string;
-        text->providerProperties = ProviderStableChunks;
-        text->chunkContents = Buffer(string);
-        text->chunkLength = Length(string);
-        text->chunkNativeStart = 0;
-        text->chunkNativeLimit = text->chunkLength;
-        text->nativeIndexingLimit = text->chunkLength;
+        const auto store = [caller = __func__]<typename T>(T* destination, const T& value) {
+            if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(caller);
+        };
+        const auto length = Length(string);
+        const auto* funcs = &StringFunctions;
+        const std::int32_t props = ProviderStableChunks;
+        const auto* contents = Buffer(string);
+        const std::int64_t zero = 0;
+        const std::int64_t limit = length;
+        store(&text->pFuncs, funcs);
+        store(&text->context, string);
+        store(&text->providerProperties, props);
+        store(&text->chunkContents, contents);
+        store(&text->chunkLength, length);
+        store(&text->chunkNativeStart, zero);
+        store(&text->chunkNativeLimit, limit);
+        store(&text->nativeIndexingLimit, length);
     }
     return text;
 }
