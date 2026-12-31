@@ -6678,7 +6678,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
-            if (!other->MirrorPending()) other->DropMirror();
+            if (!other->MirrorPending() || ExistingHostImportFor(context, other->target.address, static_cast<std::size_t>(other->MirrorBytes())) != nullptr) other->DropMirror();
         }
     }
     if ((depthWritten || cleared) && !mirrorable(target)) surface->depthUnstored = true;
