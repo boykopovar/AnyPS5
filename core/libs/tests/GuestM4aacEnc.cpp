@@ -1,9 +1,12 @@
 #include "prx/libSceM4aacEnc/libSceM4aacEnc.hpp"
+#include "prx/libSceAjmi/include/InventoryExports.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <initializer_list>
 
 namespace {
@@ -26,6 +29,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "M4AACENC: %s\n", message);
     std::abort();
+}
+
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
 }
 
 void CheckCreate() {
@@ -155,6 +168,22 @@ void CheckContextCalls() {
     Require(errno == 71, "dyjd6gEaAXw: errno preserved on valid read and write");
 }
 
+void CheckClearContextAndTerminate() {
+    Require(sceM4aacEncClearContext(0) == 0, "ClearContext: zero handle");
+    Require(sceM4aacEncClearContext(-1) == 0, "ClearContext: negative handle");
+    Require(sceM4aacEncClearContext(0x4001) == 0, "ClearContext: handle");
+    std::uint32_t ajmContext = 0;
+    Require(sceAjmiInitialize(0, &ajmContext) == 0 && ajmContext != 0, "Terminate: initialize AJMI");
+    int32_t context[2] = {static_cast<int32_t>(ajmContext), -1};
+    errno = 71;
+    Require(sceM4aacEncTerminate(context) == 0, "Terminate: finalize");
+    Require(errno == 71, "Terminate: errno preserved");
+    Require(Throws([] { sceM4aacEncTerminate(nullptr); }, "not implemented"), "Terminate: null context has no result");
+    Require(Throws([] { sceM4aacEncTerminate(reinterpret_cast<int32_t*>(0x10)); },
+                "called with an input the console module faults on"),
+        "Terminate: unreadable context faults");
+}
+
 }
 
 int main() {
@@ -163,6 +192,7 @@ int main() {
     CheckCreate();
     CheckEncodeAndFlush();
     CheckContextCalls();
+    CheckClearContextAndTerminate();
     std::puts("M4aacEnc tests passed");
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
