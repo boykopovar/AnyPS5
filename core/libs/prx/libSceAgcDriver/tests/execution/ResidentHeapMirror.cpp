@@ -587,6 +587,25 @@ void StorageImageTests(AgcDriver::VulkanDevice& device, bool published, bool cop
     }
 }
 
+void PublishedImageGuestStoreTests(AgcDriver::VulkanDevice& device) {
+    const auto name = std::string("CPU store over a published storage image: ");
+    GuestHeap heap(true);
+    GuestHeap written(true);
+    std::memset(heap.Data(), 0, HeapBytes);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, heap, written, output);
+    StoreImage(device, heap.Address());
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[0] == Stored && heap.Load(0) == 0u, name + "the image was not published into the heap mirror: the build read " + Hex(output.Data()[0]) + ", guest memory holds " + Hex(heap.Load(0)));
+    heap.Store(0, 0u);
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[0] == 0u, name + "the CPU stored the bytes that guest memory still held, and the next build read " + Hex(output.Data()[0]) + ", expected 0x0");
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[0] == 0u, name + "the second build after the CPU store read " + Hex(output.Data()[0]) + ", expected 0x0");
+    Require(ReadGuest(heap, 0) == 0u, name + "the image covered the CPU store in guest memory: " + Hex(ReadGuest(heap, 0)));
+}
+
 struct AddressSpaceLimit {
     explicit AddressSpaceLimit(std::uint64_t bytes) { AgcDriver::Graphics::SetResidentAddressSpaceLimit(bytes); }
     ~AddressSpaceLimit() { AgcDriver::Graphics::SetResidentAddressSpaceLimit(0); }
@@ -1433,6 +1452,7 @@ int main() {
             StorageImageTests(*device, false, true);
         }
         StorageImageZeroStoreTests(*device);
+        if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) PublishedImageGuestStoreTests(*device);
         for (const bool copied : {false, true}) {
             if (!copied && !sparse) continue;
             for (const bool readFirst : {false, true}) PartialImportTests(*device, copied, readFirst);
