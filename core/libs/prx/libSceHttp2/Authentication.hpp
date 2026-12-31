@@ -19,13 +19,14 @@ struct Challenge {
 
 struct Credentials {
     std::string username, password;
+    bool operator==(const Credentials&) const = default;
 };
 
 class AuthCache {
 public:
     std::optional<Credentials> Find(const std::string& origin, const std::string& realm);
     void Store(const std::string& origin, const std::string& realm, Credentials credentials);
-    void Erase(const std::string& origin, const std::string& realm);
+    void Erase(const std::string& origin, const std::string& realm, const Credentials& refused);
     void Clear();
 private:
     std::mutex mutex;

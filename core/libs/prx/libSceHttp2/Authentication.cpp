@@ -188,9 +188,10 @@ void AuthCache::Store(const std::string& origin, const std::string& realm, Crede
     entries.insert_or_assign({origin, realm}, std::move(credentials));
 }
 
-void AuthCache::Erase(const std::string& origin, const std::string& realm) {
+void AuthCache::Erase(const std::string& origin, const std::string& realm, const Credentials& refused) {
     std::lock_guard lock(mutex);
-    entries.erase({origin, realm});
+    const auto found = entries.find({origin, realm});
+    if (found != entries.end() && found->second == refused) entries.erase(found);
 }
 
 void AuthCache::Clear() {

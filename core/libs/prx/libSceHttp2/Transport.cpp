@@ -428,7 +428,6 @@ struct Request::State {
     std::string authorization;
     std::optional<Credentials> credentials;
     std::string credentialsRealm;
-    bool savedCredentials = false;
     unsigned authentications = 0;
     std::string location;
     bool hasLocation = false;
@@ -566,24 +565,22 @@ struct Request::State {
         if (result != 0) throw RequestFailure{result};
         username.back() = password.back() = '\0';
         credentials = Credentials{username.data(), password.data()};
-        savedCredentials = save != 0 && settings.authCache;
-        if (savedCredentials) settings.authCache->Store(Origin(), challenge.realm, *credentials);
+        if (save != 0 && settings.authCache) settings.authCache->Store(Origin(), challenge.realm, *credentials);
     }
 
     bool Authenticate(std::unique_lock<std::mutex>& lock, std::size_t payloadSize) {
         if (status != 401 || !settings.auth || !settings.authInfoCallback) return false;
         const auto challenge = SelectChallenge(challenges);
-        if (!challenge) return false;
-        Require(payloadSize == 0, "sceHttp2: authentication of a request with a body is not implemented");
-        if (credentials && (!challenge->stale || challenge->realm != credentialsRealm)) {
-            if (savedCredentials) settings.authCache->Erase(Origin(), credentialsRealm);
+        if (credentials && (!challenge || !challenge->stale || challenge->realm != credentialsRealm)) {
+            if (settings.authCache) settings.authCache->Erase(Origin(), credentialsRealm, *credentials);
             credentials.reset();
         }
+        if (!challenge) return false;
+        Require(payloadSize == 0, "sceHttp2: authentication of a request with a body is not implemented");
         Require(++authentications <= MaxAuthentications, "sceHttp2: authentication limit exceeded; console error mapping is unknown");
         if (!credentials) {
             credentialsRealm = challenge->realm;
             if (settings.authCache) credentials = settings.authCache->Find(Origin(), challenge->realm);
-            savedCredentials = credentials.has_value();
         }
         if (!credentials) AskCredentials(lock, *challenge);
         authorization = Authorization(*challenge, *credentials, method, url.path);

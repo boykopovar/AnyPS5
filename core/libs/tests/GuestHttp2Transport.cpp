@@ -3826,6 +3826,17 @@ void DigestLogin(int ssl, const std::string& algorithm, mbedtls_md_type_t type, 
     Require(DigestField(authorization, "response") == DigestResponse(type, session, "Mufasa", realm, "Circle of Life", "/dir/index.html", nonce, clientNonce), "digest response");
 }
 
+struct Overtaking {
+    int request = 0;
+    int result = -1;
+};
+
+int APS5_VABI SendDuringRefusal(int, const char*, const char*, std::size_t, void* argument) {
+    auto& overtaking = *static_cast<Overtaking*>(argument);
+    overtaking.result = sceHttp2SendRequest(overtaking.request, nullptr, 0);
+    return 1;
+}
+
 void Authentication(int ssl) {
     std::fprintf(stderr, "HTTP2 authentication scenarios\n");
     const std::string basic = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
@@ -3895,6 +3906,34 @@ void Authentication(int ssl) {
         }
         const auto requests = server.Requests();
         Require(AuthorizationOf(requests[2]) == AuthorizationOf(requests[5]) && AuthorizationOf(requests[5]) == AuthorizationOf(requests[8]), "authorization of another realm");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal("WWW-Authenticate: Bearer realm=\"api\"\r\n"), Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame"}};
+        client.Expect(server.Url(), 200, "welcome");
+        client.Expect(server.Url(), 401, "refused");
+        Require(client.login.calls.size() == 1, "no callback when a saved login meets an unsupported challenge");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2 && AuthorizationOf(server.Requests().at(5)) == basic, "a login refused with an unsupported challenge is dropped");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal("Set-Cookie: a=b\r\n" + BasicChallenge),
+            Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame", 1}, {"Aladdin", "unexpected"}};
+        client.Expect(server.Url(), 200, "welcome");
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Overtaking overtaking;
+        Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0 && sceHttp2SetCookieRecvCallback(client.tmpl, SendDuringRefusal, &overtaking) == 0, "cookie callback");
+        client.Create(server.Url());
+        const int overtaken = client.request;
+        client.Create(server.Url());
+        overtaking.request = client.request;
+        Require(sceHttp2SendRequest(overtaken, nullptr, 0) == 0 && overtaking.result == 0 && ReadAll(overtaken) == "welcome" && ReadAll(client.request) == "welcome", "overtaken login");
+        const auto requests = server.Requests();
+        Require(client.login.calls.size() == 2 && AuthorizationOf(requests.at(6)) == basic && AuthorizationOf(requests.at(7)) == basic, "refusing an old login keeps a newer saved one");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete cookie box");
     }
     {
         const std::string digest = "WWW-Authenticate: Digest realm=\"";
