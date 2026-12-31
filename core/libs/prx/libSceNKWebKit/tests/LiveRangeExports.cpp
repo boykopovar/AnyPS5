@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <new>
 #include <optional>
+#include <set>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -336,6 +337,16 @@ void TestRemovedNodes() {
     Require(Dom::FirstChild(*page.first) == page.comment && page.comment->next == page.second);
 }
 
+void TestRemovedNodesAroundACollapsedRange() {
+    const Paragraphs page;
+    const LiveRangeRef atStart = NewRange(page.div, 1, page.div, 3);
+    const LiveRangeRef atEnd = NewRange(page.div, 1, page.div, 3);
+    _ZN7WebCore5Range8collapseEb(atStart.Get(), true);
+    _ZN7WebCore5Range8collapseEb(atEnd.Get(), false);
+    Dom::ParserRemoveChild(*page.div, *page.first);
+    Require(Covers(atStart, page.div, 0, page.div, 0) && Covers(atEnd, page.div, 3, page.div, 3));
+}
+
 void TestParserInsertions() {
     const Paragraphs page;
     const LiveRangeRef range = NewRange(page.text, 2, page.div, 1);
@@ -428,16 +439,45 @@ void TestInvalidPointers() {
     Require(page.document->ranges.KeyCount() == 1 && Covers(range, page.text, 1, page.text, 2));
 }
 
+std::set<std::string> StopsOf(const Paragraphs& page, LiveRange* self) {
+    Document* document = page.document.Get();
+    Node* node = page.text;
+    const TreeSpan span{{Ref<Node>(node), 1}, {Ref<Node>(node), 2}};
+    std::set<std::string> names;
+    const auto stop = [&](auto function, auto... arguments) { names.insert(MessageOf<std::runtime_error>([&] { function(arguments...); })); };
+    stop(_ZN7WebCore5Range6createERNS_8DocumentE, document);
+    stop(_ZN7WebCore8Document11createRangeEv, document);
+    stop(_ZNK7WebCore5Range10cloneRangeEv, self);
+    stop(_ZN7WebCore15createLiveRangeERKNS_11SimpleRangeE, &span);
+    stop(_ZN7WebCore5RangeD1Ev, self);
+    stop(_ZN7WebCore5RangeD2Ev, self);
+    stop(_ZN7WebCore5Range14setStartBeforeERNS_4NodeE, self, node);
+    stop(_ZN7WebCore5Range13setStartAfterERNS_4NodeE, self, node);
+    stop(_ZN7WebCore5Range12setEndBeforeERNS_4NodeE, self, node);
+    stop(_ZN7WebCore5Range11setEndAfterERNS_4NodeE, self, node);
+    stop(_ZN7WebCore5Range10selectNodeERNS_4NodeE, self, node);
+    stop(_ZN7WebCore5Range18selectNodeContentsERNS_4NodeE, self, node);
+    stop(_ZN7WebCore5Range8collapseEb, self, true);
+    stop(_ZN7WebCore5Range14isPointInRangeERNS_4NodeEj, self, node, 1u);
+    stop(_ZNK7WebCore5Range12comparePointERNS_4NodeEj, self, node, 1u);
+    stop(_ZNK7WebCore5Range11compareNodeERNS_4NodeE, self, node);
+    stop(_ZNK7WebCore5Range14intersectsNodeERNS_4NodeE, self, node);
+    stop(_ZNK7WebCore5Range8toStringEv, self);
+    stop(_ZN7WebCore15makeSimpleRangeERKNS_5RangeE, self);
+    stop(_ZN7WebCore15makeSimpleRangeEPKNS_5RangeE, self);
+    stop(_ZN7WebCore22makeRangeSelectingNodeERNS_4NodeE, node);
+    return names;
+}
+
 void TestOtherWebKits() {
     const Paragraphs page;
     const LiveRangeRef range = NewRange(page.text, 1, page.text, 2);
     LiveRange* self = range.Get();
-    for (const std::uint32_t version : {1u, 0x03200001u, 0x05ffffffu, 0x09000000u, 0xffffffffu}) {
+    for (const std::uint32_t version : {1u, 0x03200001u, 0x05500001u, 0x05ffffffu, 0x09000000u, 0x11000001u, 0xffffffffu}) {
         ProgramSdkVersion::Set(version);
-        Require(MessageOf<std::runtime_error>([&] { _ZN7WebCore8Document11createRangeEv(page.document.Get()); }) == "_ZN7WebCore8Document11createRangeEv not implemented");
+        const std::set<std::string> names = StopsOf(page, self);
+        Require(names.size() == 21 && std::ranges::all_of(names, [](const std::string& name) { return name.ends_with(" not implemented"); }));
         Require(MessageOf<std::runtime_error>([&] { _ZN7WebCore15makeSimpleRangeEPKNS_5RangeE(nullptr); }) == "_ZN7WebCore15makeSimpleRangeEPKNS_5RangeE not implemented");
-        Require(MessageOf<std::runtime_error>([&] { _ZNK7WebCore5Range8toStringEv(self); }) == "_ZNK7WebCore5Range8toStringEv not implemented");
-        Require(MessageOf<std::runtime_error>([&] { _ZN7WebCore5RangeD1Ev(self); }) == "_ZN7WebCore5RangeD1Ev not implemented");
     }
     for (const std::uint32_t version : {0x08600001u, 0u, 0x06000000u}) {
         ProgramSdkVersion::Set(version);
@@ -525,6 +565,7 @@ int main() {
         TestText();
         TestStaleOffsets();
         TestRemovedNodes();
+        TestRemovedNodesAroundACollapsedRange();
         TestParserInsertions();
         TestDetachedTreesOfAnotherDocument();
         TestSimpleRanges();
