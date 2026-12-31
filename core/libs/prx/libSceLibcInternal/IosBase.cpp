@@ -64,7 +64,7 @@ std::int32_t LoadInt32(const void* source, const char* message) {
 }
 
 [[noreturn]] void ThrowFailure(const char* message) {
-    const LibcException::ErrorCode code{0, IosStreamError, _ZSt17iostream_categoryv_nid_postfix()};
+    const LibcException::ErrorCode code{0, IosStreamError, IostreamCategory_nid_no_patch()};
     const FailureGuard failure(message, code);
     _ZNKSt8ios_base7failure8_DoraiseEv_nid_postfix(&failure.object);
 }
