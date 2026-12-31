@@ -118,6 +118,12 @@ void UnregisterBitmap_nid_no_patch(const GuestBitmap* bitmap) {
 
 extern "C" {
 
+bool FreeTypeIsRegisteredBitmap_nid_no_patch(const GuestBitmap* bitmap) {
+    auto& owners = Owners();
+    std::lock_guard lock(owners.mutex);
+    return owners.bitmaps.contains(bitmap);
+}
+
 bool FreeTypeSyncBitmap_nid_no_patch(GuestBitmap* guest, const FT_Bitmap& bitmap) {
     const GuestBitmap record = GuestRecord(bitmap);
     if (!GuestCopyOut_nid_no_patch(guest, &record, sizeof(record))) return false;

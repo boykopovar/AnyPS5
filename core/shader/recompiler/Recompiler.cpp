@@ -333,7 +333,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
     return PrepareResourceProgram(request, nullptr);
 }
 
-IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation, bool bufferLoadsIgnorePrevious) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     frontEndBuilds.fetch_add(1, std::memory_order_relaxed);
     ShaderPreparationContext local;
@@ -373,6 +373,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && ((supports(spv::CapabilityFMAKHR) && request.target.fmaFloat16) || request.target.float16FusedFma);
     translateOptions.float16HostNans = translateOptions.nativeFloat16 && request.target.float16HostNans;
     translateOptions.nativeInteger16 = supports(spv::CapabilityInt16);
+    translateOptions.bufferLoadsIgnorePrevious = bufferLoadsIgnorePrevious;
     translateOptions.floatMode = request.context.floatMode;
     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
@@ -625,6 +626,16 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     ResourceMaterializer::MarkNarrowImageAtomics(program, !narrowImageAtomicsDisabled && supports(spv::CapabilityStorageImageReadWithoutFormat) && supports(spv::CapabilityStorageImageWriteWithoutFormat));
 
     return program;
+}
+
+IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    ShaderPreparationContext local;
+    auto& context = preparation != nullptr ? *preparation : local;
+    try {
+        return BuildResourceProgram(request, &context, false);
+    } catch (const TessellationRefusal&) {
+        return BuildResourceProgram(request, &context, true);
+    }
 }
 
 // A materialized result of one variant over one snapshot (Recompile(request, capture)): the
@@ -1163,7 +1174,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
     targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;
-    targetOptions.maxWorkgroupSharedMemoryBytes = request.target.maxWorkgroupSharedMemoryBytes;
+    targetOptions.maxWorkgroupSharedMemoryBytes = request.shader.stage == ShaderStage::Mesh && request.target.mesh.has_value() ? request.target.mesh->maxSharedMemoryBytes : request.target.maxWorkgroupSharedMemoryBytes;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;

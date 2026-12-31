@@ -72,22 +72,22 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         }
         auto directory = std::make_shared<Fios::DirectoryHandle>();
         directory->path = target;
-        const bool fromArchive = Fios::ArchiveListDirectory(resolved, directory->names);
-        if (!fromArchive) {
-            if (const std::int32_t error = ListNames(resolved, directory->names)) {
+        const bool archiveDirectory = Fios::ArchiveListDirectory(resolved, directory->names);
+        std::vector<std::string> hostNames;
+        if (const std::int32_t error = ListNames(resolved, hostNames)) {
+            if (!archiveDirectory) {
                 completion.error = error;
                 return;
             }
+        } else if (directory->names.empty()) {
+            directory->names = std::move(hostNames);
         } else {
-            std::vector<std::string> hostNames;
-            if (ListNames(resolved, hostNames) == SCE_FIOS_OK) {
-                std::unordered_set<std::string> seen(directory->names.begin(), directory->names.end());
-                for (const std::string& name : hostNames) {
-                    const std::string childPath = resolved.empty() || resolved == "/" ? ("/" + name) : (resolved + "/" + name);
-                    SceFiosStat archiveEntry{};
-                    if (!Fios::ArchiveStatPath(childPath, archiveEntry) && seen.insert(name).second) {
-                        directory->names.push_back(name);
-                    }
+            std::unordered_set<std::string> seen(directory->names.begin(), directory->names.end());
+            for (const std::string& name : hostNames) {
+                const std::string childPath = resolved.empty() || resolved == "/" ? ("/" + name) : (resolved + "/" + name);
+                SceFiosStat archiveEntry{};
+                if (!Fios::ArchiveStatPath(childPath, archiveEntry) && seen.insert(name).second) {
+                    directory->names.push_back(name);
                 }
             }
         }
