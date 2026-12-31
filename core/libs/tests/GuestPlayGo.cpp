@@ -659,6 +659,10 @@ int main(int argc, char** argv) {
 </chunkdefs>)xml";
     RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", chunkdefs}});
     RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {}, chunkdefs);
+    constexpr char16_t wide[] = u"\uFEFF<chunkdefs default_chunk='2'><chunk label='\u041A' id='7'/><chunk id='11'/></chunkdefs>";
+    const std::string utf16(reinterpret_cast<const char*>(wide), sizeof(wide) - sizeof(char16_t));
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {}, utf16);
+    RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", utf16}});
     RunLayout(ArgumentPath(argv, 0), "--chunkdefs", {{"playgo-chunkdefs.xml", chunkdefs}}, "<chunkdefs><chunk id='1'/></chunkdefs>");
     std::int64_t eta = -1;
     std::int32_t speed = -1;
