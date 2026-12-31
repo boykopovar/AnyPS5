@@ -959,7 +959,8 @@ private:
 
     bool canSeekFromAudio(int index) const {
         const auto* sound = format->streams[index];
-        if (sound->codecpar->codec_id == AV_CODEC_ID_AAC && std::strstr(format->iformat->name, "matroska")) return false;
+        const std::string_view demuxer = format->iformat->name;
+        if (demuxer != "mov,mp4,m4a,3gp,3g2,mj2" && (demuxer != "matroska,webm" || sound->codecpar->codec_id == AV_CODEC_ID_AAC)) return false;
         const int picture = video.stream.load();
         if (picture < 0) return true;
         const auto* image = format->streams[picture];

@@ -2184,6 +2184,15 @@ void TestAutoStartKeepsStartedPlayback() {
     Check(startedByTitle, "auto-start won every race against the title's own start");
 }
 
+template <typename Player>
+static void StartThenJumpToZero(Player* player, Events& events, bool jump, const std::function<bool()>& takeOutput) {
+    Check(sceAvPlayerStart(player) == 0, "start before the jump to zero failed");
+    if (!jump) return;
+    Check(WaitFor(takeOutput), "no output before the jump to zero");
+    Check(sceAvPlayerJumpToTime(player, 0) == 0, "jump to zero failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump to zero did not complete");
+}
+
 void TestAudioStartsAtTheFirstSample() {
     std::filesystem::create_directories("app0");
     std::ofstream("app0/primed.mp4", std::ios::binary).write(reinterpret_cast<const char*>(PrimedMovie.data()), static_cast<std::streamsize>(PrimedMovie.size()));
@@ -2195,9 +2204,8 @@ void TestAudioStartsAtTheFirstSample() {
         Check(sceAvPlayerAddSource(player, "/app0/primed.mp4") == 0, "primed audio add source failed");
         Check(sceAvPlayerEnableStream(player, 1) == 0, "primed audio enable failed");
         Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "primed audio no-sync mode rejected");
-        if (jump) Check(sceAvPlayerJumpToTime(player, 0) == 0, "primed audio jump failed");
-        Check(sceAvPlayerStart(player) == 0, "primed audio start failed");
         AvPlayerFrameInfo audio{};
+        StartThenJumpToZero(player, events, jump, [&] { return sceAvPlayerGetAudioData(player, &audio) != 0; });
         Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "no primed audio");
         std::int16_t first = 0;
         std::memcpy(&first, audio.p_data, sizeof(first));
@@ -2218,9 +2226,8 @@ void TestStartKeepsTheFirstFrames() {
             Check(sceAvPlayerAddSource(player, path) == 0, "first frame add source failed");
             Check(sceAvPlayerEnableStream(player, 0) == 0 && sceAvPlayerEnableStream(player, 1) == 0, "first frame enable failed");
             Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "first frame no-sync mode rejected");
-            if (jump) Check(sceAvPlayerJumpToTime(player, 0) == 0, "first frame jump failed");
-            Check(sceAvPlayerStart(player) == 0, "first frame start failed");
             AvPlayerFrameInfo picture{};
+            StartThenJumpToZero(player, events, jump, [&] { return sceAvPlayerGetVideoData(player, &picture) != 0; });
             Check(WaitFor([&] { return sceAvPlayerGetVideoData(player, &picture) != 0; }), "no first picture");
             Check(picture.timestamp == video, std::string(path) + " first picture at " + std::to_string(picture.timestamp));
             AvPlayerFrameInfo sound{};
