@@ -9,7 +9,7 @@
 
 static constexpr int SCE_OK = 0;
 
-static constexpr std::size_t DEFAULT_STACK_SIZE = 1u << 20;
+static constexpr std::size_t DEFAULT_STACK_SIZE = 0x10000;
 static constexpr std::size_t MIN_STACK_SIZE = 16384;
 static constexpr int DETACH_JOINABLE = 0;
 static constexpr int DETACH_DETACHED = 1;

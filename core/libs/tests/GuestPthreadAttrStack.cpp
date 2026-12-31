@@ -6,7 +6,7 @@
 
 static constexpr int SCE_OK = 0;
 static constexpr int SceEinval = static_cast<int>(0x80020016u);
-static constexpr std::size_t DefaultStackSize = 1u << 20;
+static constexpr std::size_t DefaultStackSize = 0x10000;
 static constexpr std::size_t MinimumStackSize = 16384;
 
 static void Require(bool value) { if (!value) std::abort(); }
