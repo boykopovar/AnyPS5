@@ -68,7 +68,6 @@ using GuestUcontext = UserUcontext;
 using GuestExceptionHandler = void (APS5_VABI *)(int, void*);
 
 constexpr std::array<int, 6> AllowedSignals{1, 4, 8, 10, 11, 30};
-constexpr int RaisedSignal = 30;
 constexpr int SignalIllegal = 4;
 constexpr int SignalFloatingPoint = 8;
 constexpr int SignalBus = 10;
@@ -282,8 +281,11 @@ void Deliver(GuestExceptionHandler handler, int signum, CONTEXT& context, const 
 }
 
 bool DeliverRaise(GuestExceptionHandler handler, int signum, CONTEXT& context) {
-    if (HoldBlockedDelivery(signum)) return false;
-    Deliver(handler, signum, context);
+    if (HoldBlockedDelivery()) return false;
+    while (RunRaiseHandler([&] { Deliver(handler, signum, context); })) {
+        handler = Handler(signum);
+        if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: the handler was removed before the signal was delivered");
+    }
     return true;
 }
 
@@ -1472,10 +1474,23 @@ private:
     int saved;
 };
 
-void Deliver(int signum, siginfo_t*, void* context) {
-    const PreservedErrno preserved;
-    if (TimedWait::DeferDelivery(signum)) return;
-    if (HoldBlockedDelivery(RaisedSignal)) return;
+class HostSignalMask {
+public:
+    explicit HostSignalMask(int how) {
+        sigset_t raise;
+        sigemptyset(&raise);
+        sigaddset(&raise, HostSignal);
+        pthread_sigmask(how, &raise, &previous);
+    }
+    ~HostSignalMask() { pthread_sigmask(SIG_SETMASK, &previous, nullptr); }
+    HostSignalMask(const HostSignalMask&) = delete;
+    HostSignalMask& operator=(const HostSignalMask&) = delete;
+
+private:
+    sigset_t previous;
+};
+
+GuestExceptionHandler RaiseHandler() {
     const auto handler = Handler(RaisedSignal);
     if (handler == nullptr) {
         static constexpr char message[] = "sceKernelRaiseException: the handler was removed before the signal was delivered\n";
@@ -1483,6 +1498,13 @@ void Deliver(int signum, siginfo_t*, void* context) {
         (void)written;
         std::abort();
     }
+    return handler;
+}
+
+void Deliver(int signum, siginfo_t*, void* context) {
+    const PreservedErrno preserved;
+    if (TimedWait::DeferDelivery(signum)) return;
+    if (!TakeUnblockedRaise()) return;
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     GuestUcontext ucontext{};
     FromHost(host, ucontext.mcontext);
@@ -1490,7 +1512,11 @@ void Deliver(int signum, siginfo_t*, void* context) {
     const std::uint64_t interruptedRsp = ucontext.mcontext.rsp;
     {
         TimedWait::SuspendSafeWaitHidden hidden;
-        CallHandler(handler, RaisedSignal, ucontext);
+        while (RunRaiseHandler([&] {
+            const auto handler = RaiseHandler();
+            const HostSignalMask open(SIG_UNBLOCK);
+            CallHandler(handler, RaisedSignal, ucontext);
+        })) {}
         hidden.ResumeAt(interruptedRip, interruptedRsp, ucontext.mcontext.rip, ucontext.mcontext.rsp);
     }
     ToHost(ucontext.mcontext, host);
@@ -1677,31 +1703,15 @@ bool Send(Pthread thread) {
     return true;
 }
 
-class HostSignalBlock {
-public:
-    HostSignalBlock() {
-        sigset_t blocked;
-        sigemptyset(&blocked);
-        sigaddset(&blocked, HostSignal);
-        pthread_sigmask(SIG_BLOCK, &blocked, &previous);
-    }
-    ~HostSignalBlock() { pthread_sigmask(SIG_SETMASK, &previous, nullptr); }
-    HostSignalBlock(const HostSignalBlock&) = delete;
-    HostSignalBlock& operator=(const HostSignalBlock&) = delete;
-
-private:
-    sigset_t previous;
-};
-
 bool RaiseOn(Pthread thread) {
     InstallDelivery();
-    if (thread == scePthreadSelf()) return Send(thread);
-    HostSignalBlock block;
+    if (thread == scePthreadSelf()) return HoldRaisedException(*thread) || Send(thread);
+    const HostSignalMask block(SIG_BLOCK);
     const auto live = LockLiveGuestThread(thread);
     if (!live.owns_lock()) return false;
     std::lock_guard lock(thread->_join_mtx);
     if (thread->_finished.load(std::memory_order_acquire)) return false;
-    return Send(thread);
+    return HoldRaisedException(*thread) || Send(thread);
 }
 #endif
 
@@ -2025,7 +2035,7 @@ void DeliverHeldException(int signum) {
 #ifdef _WIN32
  RaiseOnSelf(handler, signum);
 #else
- RaiseOn(scePthreadSelf());
+ Send(scePthreadSelf());
 #endif
 }
 
@@ -2062,14 +2072,12 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
  if (thread == nullptr || !GuestThreadIsLive(thread)) return SCE_KERNEL_ERROR_ESRCH;
  const auto handler = Handler(signum);
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: no handler installed for the signal");
- std::int64_t target = 0;
+#ifdef _WIN32
  {
   const auto live = LockLiveGuestThread(thread);
   if (!live.owns_lock()) return SCE_KERNEL_ERROR_ESRCH;
-  target = thread->tid;
+  if (HoldRaisedException(*thread)) return 0;
  }
- if (HoldRaisedException(target, signum)) return 0;
-#ifdef _WIN32
  if (thread == scePthreadSelf()) {
   RaiseOnSelf(handler, signum);
   return 0;

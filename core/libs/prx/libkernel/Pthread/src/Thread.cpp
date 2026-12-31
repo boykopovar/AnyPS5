@@ -1231,6 +1231,8 @@ static void* AllocateExitStack() {
 }
 #endif
 
+PthreadPrivate* CurrentGuestThread() { return CurrentGuestState().current; }
+
 bool ThreadCancel::Requested() {
     return CurrentGuestState().current && !CurrentGuestState().exiting && CurrentGuestState().cancelState == GUEST_CANCEL_ENABLE && CurrentGuestState().current->cancelPending.load();
 }

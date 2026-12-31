@@ -149,6 +149,7 @@ struct PthreadPrivate {
     std::atomic<unsigned> references{2};
     std::atomic<bool> inWait{false};
     std::atomic<int> pendingException{0};
+    std::atomic<int> raised{0};
     std::atomic<bool> suspended{false};
     std::atomic<std::uint32_t> parked{0};
     std::atomic<std::uint32_t> parkEpoch{0};
@@ -225,6 +226,7 @@ bool SetLiveGuestProcessCpuset(KernelCpumask mask);
 enum class GuestCpusetTarget { Missing, Root, Process, Other };
 GuestCpusetTarget FindGuestCpuset(std::int64_t id);
 bool GuestThreadIsLive(const PthreadPrivate* thread);
+PthreadPrivate* CurrentGuestThread();
 std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& thread);
 std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread);
 std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread);
