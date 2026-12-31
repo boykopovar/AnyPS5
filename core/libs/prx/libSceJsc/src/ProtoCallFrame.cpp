@@ -128,25 +128,24 @@ void APS5_VABI _ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectE
     int argCountIncludingThis, std::uint64_t* otherArgs) {
     if (!self) throw std::invalid_argument(std::string(__func__) + " requires a ProtoCallFrame");
     if (codeBlock) NotImplemented_nid_no_patch(__func__);
-    const char* const function = __func__;
-    const auto store = [function]<typename T>(T* destination, const T& value) {
-        if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
-    };
-    const std::uint64_t codeBlockValue = Bits(codeBlock);
-    const std::uint64_t calleeValue = Bits(callee);
-    const std::uint64_t globalObjectValue = Bits(globalObject);
-    const std::int32_t tag = 0;
-    const bool hasArityMismatch = false;
-    const unsigned paddedArgCount = RoundArgumentCountToAlignFrame(static_cast<unsigned>(argCountIncludingThis));
-    store(&self->args, otherArgs);
-    store(&self->codeBlockValue, codeBlockValue);
-    store(&self->calleeValue, calleeValue);
-    store(&self->globalObject, globalObjectValue);
-    store(&self->argCountAndCodeOriginValue.payload, argCountIncludingThis);
-    store(&self->hasArityMismatch, hasArityMismatch);
-    store(&self->paddedArgCount, paddedArgCount);
-    store(&self->argCountAndCodeOriginValue.tag, tag);
-    store(&self->thisArg, thisValue);
+    ProtoCallFrame frame{};
+    frame.codeBlockValue = Bits(codeBlock);
+    frame.calleeValue = Bits(callee);
+    frame.globalObject = Bits(globalObject);
+    frame.argCountAndCodeOriginValue.payload = argCountIncludingThis;
+    frame.argCountAndCodeOriginValue.tag = 0;
+    frame.thisArg = thisValue;
+    frame.paddedArgCount = RoundArgumentCountToAlignFrame(static_cast<unsigned>(argCountIncludingThis));
+    frame.hasArityMismatch = false;
+    frame.args = otherArgs;
+    constexpr std::size_t headSize = offsetof(ProtoCallFrame, hasArityMismatch) + sizeof(frame.hasArityMismatch);
+    constexpr std::size_t tailOffset = offsetof(ProtoCallFrame, args);
+    static_assert(headSize <= tailOffset);
+    auto* const bytes = reinterpret_cast<std::byte*>(self);
+    const auto* const local = reinterpret_cast<const std::byte*>(&frame);
+    if (!GuestCopyOut_nid_no_patch(bytes, local, headSize) ||
+        !GuestCopyOut_nid_no_patch(bytes + tailOffset, local + tailOffset, sizeof(frame) - tailOffset))
+        GuestFault_nid_no_patch(__func__);
 }
 
 }
