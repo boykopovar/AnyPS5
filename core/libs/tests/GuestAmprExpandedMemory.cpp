@@ -12,11 +12,20 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
 constexpr std::size_t CommandBytes = sizeof(Apr::WriteAddressCommand);
 constexpr std::size_t SpareBlocks = 64;
+constexpr int CopyFailed = static_cast<int>(0x8002000eu);
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -27,10 +36,12 @@ struct Commands {
     alignas(8) std::array<std::uint64_t, 4> done{};
     Apr::CommandBufferObject buffer{};
 
-    void Begin() {
+    void Begin(void* base) {
         Require(sceAmprCommandBufferConstructor(&buffer) == 0, "a command buffer was not constructed");
-        Require(sceAmprCommandBufferSetBuffer(&buffer, memory.data(), static_cast<std::uint32_t>(memory.size())) == 0, "a command buffer did not take its memory");
+        Require(sceAmprCommandBufferSetBuffer(&buffer, base, static_cast<std::uint32_t>(memory.size())) == 0, "a command buffer did not take its memory");
     }
+
+    void Begin() { Begin(memory.data()); }
 
     void Write(std::size_t count, std::uint64_t value) {
         for (std::size_t index = 0; index < count; ++index) {
@@ -97,6 +108,66 @@ void grownBufferKeepsItsCommands() {
     commands.End();
 }
 
+class OwnPage {
+public:
+    OwnPage() {
+#ifdef _WIN32
+        base = VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        base = mmap(nullptr, Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) base = nullptr;
+#endif
+        Require(base != nullptr, "the test has no page of its own");
+    }
+
+    ~OwnPage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, Bytes);
+#endif
+    }
+
+    OwnPage(const OwnPage&) = delete;
+    OwnPage& operator=(const OwnPage&) = delete;
+
+    void* Data() const { return base; }
+
+    void Readable(bool readable) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, Bytes, readable ? PAGE_READWRITE : PAGE_NOACCESS, &previous) != 0, "the test cannot protect its page");
+#else
+        Require(mprotect(base, Bytes, readable ? PROT_READ | PROT_WRITE : PROT_NONE) == 0, "the test cannot protect its page");
+#endif
+    }
+
+private:
+    static constexpr std::size_t Bytes = 64 * 1024;
+    void* base = nullptr;
+};
+
+void failedCopyKeepsLeasedMemory() {
+    Commands earlier;
+    earlier.Expand(1);
+    const void* spare = earlier.buffer.base;
+    earlier.End();
+    const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    const OwnPage page;
+    Commands commands;
+    commands.Begin(page.Data());
+    commands.Write(1, 3);
+    page.Readable(false);
+    const int result = sceAmprCommandBufferWriteAddressOnCompletion(&commands.buffer, &commands.done[1], 4);
+    page.Readable(true);
+    Require(result == CopyFailed, "a command buffer grew although its commands could not be read");
+    Require(registered(spare), "a failed copy freed memory that a lease covers");
+    Require(commands.buffer.base == page.Data() && commands.buffer.numCommands == 1, "a failed copy changed the command buffer");
+    commands.Write(1, 4);
+    Require(commands.buffer.base == spare, "a failed copy lost the memory it took");
+    commands.End();
+}
+
 void largeMemoryIsFreed() {
     Commands commands;
     commands.Begin();
@@ -125,6 +196,7 @@ int main() {
             ++failures;
         }
     };
+    run("a copy that fails under a lease", failedCopyKeepsLeasedMemory);
     run("a command buffer built again under a lease", leasedMemoryIsNotWaitedFor);
     run("a large command buffer", largeMemoryIsFreed);
     run("live command buffers", liveBuffersKeepTheirOwnMemory);

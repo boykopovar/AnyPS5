@@ -115,6 +115,23 @@ static void ReleaseCommandMemory(const CommandMemory& memory) {
     GuestHeap::GuestHeapFree_nid_postfix(memory.base);
 }
 
+class CommandMemoryGuard {
+public:
+    explicit CommandMemoryGuard(const CommandMemory& memory) : memory(memory) {}
+    ~CommandMemoryGuard() {
+        if (held) ReleaseCommandMemory(memory);
+    }
+
+    CommandMemoryGuard(const CommandMemoryGuard&) = delete;
+    CommandMemoryGuard& operator=(const CommandMemoryGuard&) = delete;
+
+    void Keep() { held = false; }
+
+private:
+    CommandMemory memory;
+    bool held = true;
+};
+
 static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t bytes) {
     Apr::CommandBufferObject local{};
     {
@@ -141,12 +158,10 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
             return SCE_KERNEL_ERROR_ENOMEM;
         }
         if (!memory.base) return SCE_KERNEL_ERROR_ENOMEM;
-        std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
-            memory.base,
-            GuestHeap::GuestHeapFree_nid_postfix);
+        CommandMemoryGuard allocation(memory);
         if (local.offset != 0u) {
             const ErrnoGuard guard;
-            if (!GuestCopyIn_nid_no_patch(allocation.get(), local.base, local.offset)) return SCE_KERNEL_ERROR_EFAULT;
+            if (!GuestCopyIn_nid_no_patch(memory.base, local.base, local.offset)) return SCE_KERNEL_ERROR_EFAULT;
         }
         const auto [inserted, created] = g_expandedCommandBuffers.emplace(
             buffer, ExpandedCommandBuffer{local.base, local.size, memory});
@@ -158,7 +173,7 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
             g_expandedCommandBuffers.erase(inserted);
             return SCE_KERNEL_ERROR_EFAULT;
         }
-        allocation.release();
+        allocation.Keep();
         return 0;
     }
     {
@@ -172,17 +187,15 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
         return SCE_KERNEL_ERROR_ENOMEM;
     }
     if (!memory.base) return SCE_KERNEL_ERROR_ENOMEM;
-    std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
-        memory.base,
-        GuestHeap::GuestHeapFree_nid_postfix);
+    CommandMemoryGuard allocation(memory);
     if (local.offset != 0u) {
-        std::memcpy(allocation.get(), expanded->second.allocation.base, local.offset);
+        std::memcpy(memory.base, expanded->second.allocation.base, local.offset);
     }
-    local.base = allocation.get();
+    local.base = memory.base;
     local.size = newSize;
     const ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
-    allocation.release();
+    allocation.Keep();
     ReleaseCommandMemory(std::exchange(expanded->second.allocation, memory));
     return 0;
 }
