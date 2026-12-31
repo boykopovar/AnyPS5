@@ -451,7 +451,7 @@ std::uint32_t EmitBdaGuardedDwordRead(SpirvValueEmitContext& ctx, const IrValue&
     auto& state = ctx.state;
     if (state.bdaProbeFunction == 0) return EmitValueOrZeroIfCondition(state, enable, [&] { return EmitBdaRead(ctx, inst, address, 32u); });
     const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
-    const auto function = state.bdaSpanReadFunctions[reportsFault][BdaCoherent(state, inst)];
+    const auto function = state.bdaSpanReadFunctions[reportsFault][ReadKind(state, inst)];
     if (function == 0) ctx.Fail(inst, "BDA span read function is missing");
     const auto u32 = TypeU32(state);
     const auto used = Select(state, u32, enable, ConstantU32(state, 1u), ConstantU32(state, 0u));
@@ -970,6 +970,115 @@ std::uint32_t EmitBdaAtomic(SpirvValueEmitContext& ctx, const IrValue& inst, std
             return old;
         });
     });
+}
+
+std::array<std::uint32_t, 4> EmitBdaSpanRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t used) {
+    auto& state = ctx.state;
+    const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
+    const auto function = state.bdaSpanReadFunctions[reportsFault][ReadKind(state, inst)];
+    if (function == 0 || state.bdaProbeFunction == 0) ctx.Fail(inst, "BDA span read function is missing");
+    const auto u32 = TypeU32(state);
+    const auto read = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state, reportsFault), read, function, address, ConstantU32(state, 0u), used, BdaInstructionPc(state, inst));
+    if (reportsFault) {
+        const auto stopped = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, stopped, read, 1u);
+        StopBdaInvocationIf(state, Binary(state, spv::OpINotEqual, TypeBool(state), stopped, ConstantU32(state, 0u)));
+    }
+    std::array<std::uint32_t, 4> values{};
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+        values[dword] = state.module.AllocateId();
+        if (reportsFault) state.module.AddFunction(spv::OpCompositeExtract, u32, values[dword], read, 0u, dword);
+        else state.module.AddFunction(spv::OpCompositeExtract, u32, values[dword], read, dword);
+    }
+    return values;
+}
+
+std::vector<std::array<std::uint32_t, 4>> EmitBdaDwordReadLoop(SpirvValueEmitContext& ctx, std::uint32_t address, const std::vector<BdaLoopRead>& reads) {
+    auto& state = ctx.state;
+    const auto& head = *reads.front().inst;
+    const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
+    const auto function = state.bdaSpanReadFunctions[reportsFault][ReadKind(state, head)];
+    if (function == 0 || state.bdaProbeFunction == 0) ctx.Fail(head, "BDA span read function is missing");
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto vector = TypeU32Vector(state, 4);
+    const auto zero = ConstantU32(state, 0u);
+    const auto zeros = state.module.Constant(spv::OpConstantComposite, vector, zero, zero, zero, zero);
+    const auto count = static_cast<std::uint32_t>(reads.size());
+    std::vector<std::uint32_t> pcs;
+    for (const auto& read : reads) pcs.push_back(BdaInstructionPc(state, *read.inst));
+    const auto entry = state.currentLabel;
+    const auto header = state.module.AllocateId();
+    const auto body = state.module.AllocateId();
+    const auto continuation = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    const auto index = state.module.AllocateId();
+    const auto nextIndex = state.module.AllocateId();
+    std::vector<std::uint32_t> gathered(count), nextGathered(count);
+    for (std::uint32_t item = 0; item < count; ++item) {
+        gathered[item] = state.module.AllocateId();
+        nextGathered[item] = state.module.AllocateId();
+    }
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, header);
+    state.module.AddFunction(spv::OpPhi, u32, index, zero, entry, nextIndex, continuation);
+    for (std::uint32_t item = 0; item < count; ++item) state.module.AddFunction(spv::OpPhi, vector, gathered[item], zeros, entry, nextGathered[item], continuation);
+    const auto more = Binary(state, spv::OpULessThan, boolean, index, ConstantU32(state, count));
+    state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlDontUnrollMask);
+    state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
+    EmitLabel(state, body);
+    std::vector<std::uint32_t> isItem(count);
+    for (std::uint32_t item = 0; item < count; ++item) isItem[item] = Binary(state, spv::OpIEqual, boolean, index, ConstantU32(state, item));
+    const auto pick = [&](const auto& value) {
+        auto picked = value(count - 1u);
+        for (std::uint32_t item = count - 1u; item-- > 0u;) picked = Select(state, u32, isItem[item], value(item), picked);
+        return picked;
+    };
+    const auto offset = pick([&](std::uint32_t item) { return ConstantU32(state, reads[item].offset); });
+    const auto used = pick([&](std::uint32_t item) { return ConstantU32(state, reads[item].used); });
+    const auto instruction = pick([&](std::uint32_t item) { return pcs[item]; });
+    const auto read = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state, reportsFault), read, function, address, offset, used, instruction);
+    auto values = read;
+    if (reportsFault) {
+        const auto stopped = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, stopped, read, 1u);
+        StopBdaInvocationIf(state, Binary(state, spv::OpINotEqual, boolean, stopped, zero));
+        values = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, vector, values, read, 0u);
+    }
+    std::array<std::uint32_t, 4> fresh{};
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+        fresh[dword] = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, fresh[dword], values, dword);
+    }
+    for (std::uint32_t item = 0; item < count; ++item) {
+        std::array<std::uint32_t, 4> kept{};
+        for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+            const auto old = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, old, gathered[item], dword);
+            kept[dword] = Select(state, u32, isItem[item], fresh[dword], old);
+        }
+        state.module.AddFunction(spv::OpCompositeConstruct, vector, nextGathered[item], kept[0], kept[1], kept[2], kept[3]);
+    }
+    state.module.AddFunction(spv::OpBranch, continuation);
+    EmitLabel(state, continuation);
+    state.module.AddFunction(spv::OpIAdd, u32, nextIndex, index, ConstantU32(state, 1u));
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, merge);
+    std::vector<std::array<std::uint32_t, 4>> results(count);
+    for (std::uint32_t item = 0; item < count; ++item) {
+        for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+            if ((reads[item].used & (1u << dword)) == 0u) {
+                results[item][dword] = zero;
+                continue;
+            }
+            results[item][dword] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, results[item][dword], gathered[item], dword);
+        }
+    }
+    return results;
 }
 
 // One probe of the span from the first to the last extracted dword replaces 4 lookups per dword (a

@@ -465,6 +465,7 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    VkDeviceSize maxMemoryAllocationSize = VK_WHOLE_SIZE;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {

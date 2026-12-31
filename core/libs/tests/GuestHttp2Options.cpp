@@ -163,6 +163,15 @@ int main() {
     Require(sceHttp2DeleteRequest(sized) == 0);
     Require(sceHttp2SetRequestContentLength(sized, 42) == InvalidId);
 
+    const int headerSized = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://localhost/", 0);
+    Require(headerSized > 0);
+    Require(sceHttp2AddRequestHeader(headerSized, "Content-Length", "4", 0) == 0);
+    for (const char* value : {"", "four", "-1", "4 ", "4, 4", "18446744073709551616"})
+        Require(Throws([&] { sceHttp2AddRequestHeader(headerSized, "Content-Length", value, 0); }));
+    Require(sceHttp2SendRequest(headerSized, "ab", 2) == 0);
+    Require(Throws([&] { sceHttp2SendRequest(headerSized, "cde", 3); }));
+    Require(sceHttp2DeleteRequest(headerSized) == 0);
+
     for (const char* url : {"account/openid/token/", "", "ftp://localhost/"}) {
         const int unsupported = sceHttp2CreateRequestWithURL(tmpl, "GET", url, 0);
         Require(unsupported > 0);
