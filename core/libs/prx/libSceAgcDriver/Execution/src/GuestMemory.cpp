@@ -6036,12 +6036,19 @@ static bool exchangeHeldPage(std::byte* destination, std::span<const std::byte> 
         Unit held;
         std::memcpy(&wanted, current.data() + at, sizeof(Unit));
         std::memcpy(&held, original.data() + at, sizeof(Unit));
-        if (wanted == held) return true;
-        if (!std::atomic_ref<Unit>(*reinterpret_cast<Unit*>(destination + at)).compare_exchange_strong(held, wanted)) return false;
+        const std::atomic_ref<Unit> guest(*reinterpret_cast<Unit*>(destination + at));
+        if (wanted == held) return guest.load(std::memory_order_acquire) == held;
+        if (!guest.compare_exchange_strong(held, wanted)) return false;
         exchanged(at, at + sizeof(Unit));
         return true;
     };
+    constexpr std::size_t UnchangedRun = 64;
     for (std::size_t at = 0; at < current.size();) {
+        if (current.size() - at >= UnchangedRun && std::memcmp(current.data() + at, original.data() + at, UnchangedRun) == 0) {
+            if (std::memcmp(destination + at, original.data() + at, UnchangedRun) != 0) return false;
+            at += UnchangedRun;
+            continue;
+        }
         const bool word = reinterpret_cast<std::uintptr_t>(destination + at) % sizeof(std::uint64_t) == 0 && current.size() - at >= sizeof(std::uint64_t);
         if (!(word ? exchange(at, std::uint64_t{}) : exchange(at, std::uint8_t{}))) return false;
         at += word ? sizeof(std::uint64_t) : 1u;
