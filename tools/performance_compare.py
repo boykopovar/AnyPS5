@@ -347,9 +347,10 @@ def load_frame_intervals(path):
     if not parsed_whole_json:
         lines = stripped.splitlines()
         if not text.endswith("\n"):
-            tail = lines[-1].strip()
-            if "[FrameTiming]" in tail or ("[FrameTiming]".startswith(tail) and any("[FrameTiming]" in line for line in lines)):
-                print(f"warning: {path}:{len(lines)}: skipped unterminated frame timing record", file=sys.stderr)
+            physical = text.splitlines()
+            tail = physical[-1].strip()
+            if tail and not tail.startswith("{") and ("[FrameTiming]" in tail or ("[FrameTiming]".startswith(tail) and any("[FrameTiming]" in line for line in lines))):
+                print(f"warning: {path}:{len(physical)}: skipped unterminated frame timing record", file=sys.stderr)
                 lines.pop()
         for line_number, line in enumerate(lines, 1):
             item = line.strip()

@@ -1076,6 +1076,20 @@ class FrameIntervalSummaryTests(unittest.TestCase):
                     self.assertEqual(errors.getvalue(),
                                      f"warning: {path}:3: skipped unterminated frame timing record\n")
 
+    def test_terminated_and_json_records_are_kept_with_an_unterminated_end(self):
+        cases = (("[FrameTiming] flip_interval_ms=16.667\n  ", [16.667], None),
+                 ('{"frame_ms": 16}\n{"frame_ms": 99, "log": "[FrameTiming] x"}', [16.0, 99.0], None),
+                 ("\n\n[FrameTiming] flip_interval_ms=16.667\n[FrameTiming] flip_interval_ms=1", [16.667], 4))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame-timing.log"
+            for text, intervals, skipped in cases:
+                path.write_text(text, encoding="utf-8")
+                errors = io.StringIO()
+                with self.subTest(text=text), patch("sys.stderr", errors):
+                    self.assertEqual(performance_compare.load_frame_intervals(path), intervals)
+                    expected = f"warning: {path}:{skipped}: skipped unterminated frame timing record\n" if skipped else ""
+                    self.assertEqual(errors.getvalue(), expected)
+
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             empty_path = Path(directory) / "empty.txt"
