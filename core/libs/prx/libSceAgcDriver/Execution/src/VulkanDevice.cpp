@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/MemoryTypes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineVariantTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
@@ -1092,6 +1093,7 @@ struct VulkanDevice::State {
     bool independentBlend = false;
     bool occlusionQueryPrecise = false;
     VkDeviceSize hostImportAlignment = 0;
+    VkDeviceSize maxMemoryAllocationSize = 0;
     Graphics::MemoryPolicy memoryPolicy{};
     bool hostPointerImport = false;
     bool earlyLabelReapOwed = false;
@@ -1689,7 +1691,7 @@ struct VulkanDevice::State {
                 computePipelineWaits.clear();
                 computePipelinesFailed.clear();
             }
-            copiedWriters->clear();
+            Graphics::DropCopiedWriters(*copiedWriters);
             resourceCache.Clear();
             Graphics::ClearRetainedSpaces(device);
             Graphics::ClearCachedTextures(device);
@@ -2506,6 +2508,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, state->hostPointerImport ? static_cast<void*>(&hostProperties) : static_cast<void*>(&driverProperties)};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
     }
+    state->maxMemoryAllocationSize = maintenance3.maxMemoryAllocationSize;
 #ifndef _WIN32
     state->dmaBufImport = importsAllowed && DmaBufImportUsable(driverProperties.driverID, hasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME), hasExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME));
 #endif
@@ -3550,6 +3553,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     state->recorder = std::make_unique<Graphics::Recorder>(graphicsContext(), state->timelineSemaphores);
     state->recorder->Activate();
+    MemoryTypes::Install();
     if (state->bindlessImages) {
         const auto context = graphicsContext();
         const auto capacities = Graphics::DescriptorHeap::DeviceCapacities(context);
@@ -4586,7 +4590,7 @@ bool VulkanDevice::CpuReadSettled(std::span<const std::pair<std::uint64_t, std::
     });
 }
 
-int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst, LabelWriteKind kind) {
+int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::size_t labelWidth, std::uint64_t stamp, std::uint32_t queue, bool reapFirst, LabelWriteKind kind) {
     static const bool storeAtLabel = Graphics::StorageTexture::StoreAtLabelRequested(std::getenv("APS5_STORE_AT_LABEL"));
     if (storeAtLabel) Graphics::StorageTexture::FlushAllPending("label", state->device);
     if (queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));
@@ -4608,7 +4612,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         if (drain) return listed ? 2 : 0;
         const bool storesPending = Graphics::Recorder::PendingCompletionStores() != 0;
         if (bytes.size() <= 8 ? !(listed || storesPending) : !(storesPending && recorder.CompletionLabelIn(address, bytes.size()))) return 0;
-        recorder.AfterCompletions(address, bytes, stamp, queue, false);
+        recorder.AfterCompletions(address, bytes, labelWidth, stamp, queue, false);
         return 5;
     };
     static const bool earlyLabels = std::getenv("APS5_NO_EARLY_LABELS") == nullptr;
@@ -4673,7 +4677,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     if (gateAll ? recorder.HasCompletions() : state->CopiedWriterOverlaps(address, bytes.size())) {
         if (drain) return 2;
         recordStore();
-        recorder.AfterCompletions(address, bytes, stamp, queue, true);
+        recorder.AfterCompletions(address, bytes, labelWidth, stamp, queue, true);
         GuestMemory::MarkWritten(address, bytes.size());
         return 5;
     }
@@ -5171,7 +5175,11 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
     if (outcome.reason == CopyOutcome::None) {
         std::vector<std::byte> expected;
         if (verify) expected.assign(reinterpret_cast<const std::byte*>(source), reinterpret_cast<const std::byte*>(source) + bytes);
-        GuestMemory::StoreOwnBytes(destination, bytes, [&] { std::memcpy(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes); });
+        if (const auto width = GuestMemory::LabelStoreWidth(destination, bytes); width != 0) {
+            std::array<std::byte, sizeof(std::uint64_t)> copied{};
+            std::memcpy(copied.data(), reinterpret_cast<const void*>(source), bytes);
+            GuestMemory::StoreOwnLabels(destination, std::span(copied).first(bytes), width);
+        } else GuestMemory::StoreOwnBytes(destination, bytes, [&] { std::memcpy(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes); });
         outcome.path = 0;
         outcome.sourceSettledBySignal = settledBySignal;
         if (verify) {
@@ -6807,6 +6815,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.depthBiasFloat = state->depthBiasFloat;
     context.depthBiasExact = state->depthBiasExact;
     context.memoryPolicy = state->memoryPolicy;
+    context.maxMemoryAllocationSize = state->maxMemoryAllocationSize;
     context.provokingVertexModePerPipeline = state->provokingVertexModePerPipeline;
     context.drawIndirectCount = state->drawIndirectCount;
     context.occlusionQueryPrecise = state->occlusionQueryPrecise;
@@ -8319,12 +8328,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         auto writers = state->copiedWriters;
         auto kept = record.resources;
         recorder.OnComplete([kept, writers, htileClear = record.htileClear, htileDispatch] {
-            writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end());
-            kept->WriteBackBuffers();
+            Graphics::FinishCopiedWriter(*writers, kept);
             if (htileClear.has_value()) Graphics::CompleteHtileDepthClear(*htileDispatch, htileClear->first, htileClear->second);
         });
-        recorder.OnDiscard([kept, writers] { writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end()); });
-        if (resources.HasCopiedWrites()) writers->push_back(kept);
+        recorder.OnDiscard([kept, writers] { Graphics::DropCopiedWriter(*writers, kept); });
+        if (resources.HasCopiedWrites()) Graphics::AddCopiedWriter(*writers, kept);
     }
     recordStep(PhaseRecordCompletion);
 }

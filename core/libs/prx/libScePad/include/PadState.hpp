@@ -19,7 +19,7 @@ struct PadTouchPoint {
     bool operator==(const PadTouchPoint&) const = default;
 };
 
-enum class PadGyroSource : std::uint8_t { Controller, ControllerAndSimulated, Simulated };
+enum class PadGyroSource : std::uint8_t { Controller, ControllerAndSimulated, Simulated, CachedController };
 
 struct PadInputState {
     std::uint32_t buttons = 0;
@@ -35,6 +35,12 @@ struct PadInputState {
     std::array<PadTouchPoint, 2> touch{};
     std::uint8_t deviceKind = 0;
     bool intercepted = false;
+
+    PadInputState TakeForPublication() {
+        auto input = *this;
+        if (hasMotion && gyroSource == PadGyroSource::Controller) gyroSource = PadGyroSource::CachedController;
+        return input;
+    }
 };
 
 struct PadTriggerRequest {

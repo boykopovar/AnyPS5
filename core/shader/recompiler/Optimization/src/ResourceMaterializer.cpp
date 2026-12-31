@@ -3789,7 +3789,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
         }
-        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || (image.dimension == RdnaImageDimension::Dim3D && !image.atomic)) && storage && ((image.written && !image.read) || image.atomic) && image.mipMode != ImageMipMode::DynamicStorage && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
+        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || (image.dimension == RdnaImageDimension::Dim3D && !image.atomic)) && storage && ((image.written && !image.read) || image.atomic) && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
             auto line = mode;
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
@@ -4048,6 +4048,12 @@ bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const
 
 bool ResourceMaterializer::IgnoresImageAtomics(const ImageResource& image, const DescriptorValue& descriptor) {
     if (!image.atomic || image.table != NoTable || GcnGuestShaders() || static_cast<std::uint32_t>(rawImageType(descriptor)) > 1u) return false;
+    const auto& words = descriptor.dwords;
+    return (words[0] | words[1] | (words[2] & 0x7fffffffu) | words[3]) != 0u;
+}
+
+bool ResourceMaterializer::IgnoresImageReads(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (image.resourceClass != ImageResourceClass::Sampled || image.table != NoTable || GcnGuestShaders() || static_cast<std::uint32_t>(rawImageType(descriptor)) != 0u) return false;
     const auto& words = descriptor.dwords;
     return (words[0] | words[1] | (words[2] & 0x7fffffffu) | words[3]) != 0u;
 }

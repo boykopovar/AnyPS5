@@ -71,6 +71,11 @@ Registry& registry() {
     return *value;
 }
 
+const bool registryReady = [] {
+    const std::lock_guard lock(registry().mutex);
+    return true;
+}();
+
 std::uint64_t freshBacking() {
     return ++registry().backingSerials;
 }
@@ -1416,6 +1421,11 @@ std::shared_ptr<const Range> GuestAllocationsReadablePart_nid_no_patch(std::uint
         if (address < end && begin < address + bytes) return nullptr;
     }
     return range;
+}
+
+bool GuestAllocationsTryContains_nid_no_patch(std::uintptr_t address) {
+    const std::unique_lock lock(registry().mutex, std::try_to_lock);
+    return lock.owns_lock() && lookupLocked(address, false) != nullptr;
 }
 
 bool GuestAllocationsRetiring_nid_no_patch() {

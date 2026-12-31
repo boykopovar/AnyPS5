@@ -171,14 +171,14 @@ void CheckInitAndLifecycle(GuardedPage& guard) {
 
 void CheckEventQueue(GuardedPage& guard) {
     Require(sceUserServiceGetEvent(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetEvent null");
-    RequireThrows([&] {
+    Require(Faults([&] {
         RequireErrno(0x1201, [&] { return sceUserServiceGetEvent(guard.UnmappedPtr<SceUserServiceEvent>()); }, "GetEvent unmapped errno");
-    }, "GetEvent unmapped throws");
+    }), "GetEvent unmapped faults");
 
     guard.SetFirstPageReadOnly(true);
-    RequireThrows([&] {
+    Require(Faults([&] {
         RequireErrno(0x1202, [&] { return sceUserServiceGetEvent(guard.FirstPagePtr<SceUserServiceEvent>()); }, "GetEvent ro errno");
-    }, "GetEvent ro throws");
+    }), "GetEvent ro faults");
     guard.SetFirstPageReadOnly(false);
 
     SceUserServiceEvent ev{};

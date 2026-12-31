@@ -375,6 +375,8 @@ static void TestParseGuestErrors() {
     Require(sceNgs2ParseWaveformData(nullptr, 0, unmapped) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
     Require(sceNgs2ParseWaveformData(reinterpret_cast<const void*>(0x10), 16, &info) == SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA);
     Require(sceNgs2ParseWaveformData(reinterpret_cast<const void*>(0x10), 2, &info) == SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA);
+    Require(sceNgs2ParseWaveformData(reinterpret_cast<const void*>(0x10), wave.size(), &info) == SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA);
+    Require(errno == 0x5566);
     Require(sceNgs2ParseWaveformFile(nullptr, 0, unmapped) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
     Require(sceNgs2ParseWaveformUser(reinterpret_cast<std::uintptr_t>(&ReadUserWaveform), reinterpret_cast<std::uintptr_t>(&wave), unmapped) ==
         SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);

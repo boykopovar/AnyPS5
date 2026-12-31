@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -346,9 +347,84 @@ std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const Spi
     return members;
 }
 
+std::vector<const IrValue*> LoopGroupBdaLoads(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& mem, std::uint32_t components, std::size_t limit = 7u) {
+    std::vector<const IrValue*> members;
+    const IrBlock* block = inst.Parent();
+    if (block == nullptr || state.laneCount != 1u || state.bdaProbeFunction == 0 || !state.bdaStopsInvocations) return members;
+    if (FindBdaAnchor(state, inst) != nullptr) return members;
+    const auto& instructions = block->Instructions();
+    auto next = std::find(instructions.begin(), instructions.end(), &inst);
+    if (next == instructions.end()) return members;
+    for (++next; next != instructions.end() && members.size() < limit; ++next) {
+        const IrValue* other = *next;
+        if (WritesMemory(other->Opcode())) break;
+        if (other->Opcode() != inst.Opcode() || other->ArgumentCount() != inst.ArgumentCount() || state.bdaLoopGroupedLoads.contains(other)) continue;
+        const auto& otherMemory = state.program.Resources().memoryInfo.at(other->Flags<MemoryFlags>().index);
+        if (otherMemory.planningOnly || otherMemory.kind != mem.kind || otherMemory.addressIsFull != mem.addressIsFull || otherMemory.coherent != mem.coherent || RoutesApertures(state, otherMemory)) continue;
+        bool sameArguments = true;
+        for (std::size_t index = 0; index < inst.ArgumentCount() && sameArguments; ++index) {
+            const IrValue* left = inst.Argument(index);
+            const IrValue* right = other->Argument(index);
+            sameArguments = left != nullptr && right != nullptr && SameAddressValue(left->Resolve(), right->Resolve());
+        }
+        if (!sameArguments || FindBdaAnchor(state, *other) != nullptr || (components != 0u && UsedBdaDwords(*other, components) == 0u) || (components == 0u && (otherMemory.offset & 3u) != 0u)) continue;
+        members.push_back(other);
+    }
+    return members;
+}
+
 std::uint32_t LoadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t bits) {
     auto& state = ctx.state;
     if (bits == 32u) {
+        if (const auto grouped = state.bdaLoopGroupedLoads.find(&inst); grouped != state.bdaLoopGroupedLoads.end()) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, grouped->second.first, grouped->second.second / 4u, grouped->second.second % 4u);
+            return value;
+        }
+        if (state.sharesReadSites && (mem.offset & 3u) == 0u && mem.offset < 0x80000000u && !state.bdaGroupedLoads.contains(&inst)) {
+            auto loads = LoopGroupBdaLoads(state, inst, mem, 0u, 31u);
+            loads.insert(loads.begin(), &inst);
+            const auto offsetOf = [&](const IrValue* load) { return state.program.Resources().memoryInfo.at(load->Flags<MemoryFlags>().index).offset; };
+            std::erase_if(loads, [&](const IrValue* load) { return offsetOf(load) >= 0x80000000u; });
+            std::vector<std::uint32_t> offsets;
+            for (const auto* load : loads) offsets.push_back(offsetOf(load));
+            std::sort(offsets.begin(), offsets.end());
+            offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+            std::vector<std::uint32_t> starts;
+            for (const auto offset : offsets) if (starts.empty() || offset >= starts.back() + 16u) starts.push_back(offset);
+            if (starts.size() >= 2u && starts.size() <= 8u) {
+                std::vector<BdaLoopRead> reads(starts.size());
+                for (std::size_t window = 0; window < starts.size(); ++window) reads[window].offset = starts[window];
+                std::vector<std::pair<const IrValue*, std::uint32_t>> places;
+                for (const auto* load : loads) {
+                    const auto offset = offsetOf(load);
+                    const auto window = static_cast<std::uint32_t>(std::upper_bound(starts.begin(), starts.end(), offset) - starts.begin() - 1);
+                    const auto dword = (offset - starts[window]) / 4u;
+                    if (reads[window].inst == nullptr) reads[window].inst = load;
+                    reads[window].used |= 1u << dword;
+                    places.emplace_back(load, window * 4u + dword);
+                }
+                const auto vector = TypeU32Vector(state, 4);
+                const auto arrayType = state.module.Type(spv::OpTypeArray, vector, ConstantU32(state, static_cast<std::uint32_t>(reads.size())));
+                const auto all = EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), arrayType, state.module.Constant(spv::OpConstantNull, arrayType), [&]() {
+                    const auto results = EmitBdaDwordReadLoop(ctx, GuestAddressBase(ctx, inst, mem), reads);
+                    std::vector<std::uint32_t> words{spv::OpCompositeConstruct, arrayType, 0u};
+                    for (const auto& result : results) {
+                        const auto part = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeConstruct, vector, part, result[0], result[1], result[2], result[3]);
+                        words.push_back(part);
+                    }
+                    words[2] = state.module.AllocateId();
+                    state.module.AddFunction(std::span<const std::uint32_t>(words));
+                    return words[2];
+                });
+                for (const auto& [load, place] : places) state.bdaLoopGroupedLoads[load] = {all, place};
+                const auto place = state.bdaLoopGroupedLoads.at(&inst).second;
+                const auto value = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, all, place / 4u, place % 4u);
+                return value;
+            }
+        }
         if (const auto grouped = state.bdaGroupedLoads.find(&inst); grouped != state.bdaGroupedLoads.end()) {
             const auto value = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, grouped->second.first, grouped->second.second);
@@ -707,6 +783,41 @@ void LoadAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t 
 
 std::uint32_t LoadBdaWide(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t components) {
     auto& state = ctx.state;
+    const auto fromGroup = [&](std::uint32_t all, std::uint32_t item) {
+        std::array<std::uint32_t, 4> values{};
+        for (std::uint32_t component = 0; component < components; ++component) {
+            values[component] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), values[component], all, item, component);
+        }
+        return ConstructU32Composite(state, components, values);
+    };
+    if (const auto grouped = state.bdaLoopGroupedLoads.find(&inst); grouped != state.bdaLoopGroupedLoads.end()) return fromGroup(grouped->second.first, grouped->second.second);
+    const auto used = state.sharesReadSites ? UsedBdaDwords(inst, components) : 0u;
+    if (used != 0u) {
+        const auto members = LoopGroupBdaLoads(state, inst, mem, components);
+        if (!members.empty()) {
+            std::vector<BdaLoopRead> reads{{&inst, mem.offset, used}};
+            for (const auto* member : members) reads.push_back({member, state.program.Resources().memoryInfo.at(member->Flags<MemoryFlags>().index).offset, UsedBdaDwords(*member, components)});
+            const auto vector = TypeU32Vector(state, 4);
+            const auto arrayType = state.module.Type(spv::OpTypeArray, vector, ConstantU32(state, static_cast<std::uint32_t>(reads.size())));
+            const auto all = EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), arrayType, state.module.Constant(spv::OpConstantNull, arrayType), [&]() {
+                const auto results = EmitBdaDwordReadLoop(ctx, GuestAddressBase(ctx, inst, mem), reads);
+                std::vector<std::uint32_t> parts;
+                for (const auto& result : results) {
+                    const auto part = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeConstruct, vector, part, result[0], result[1], result[2], result[3]);
+                    parts.push_back(part);
+                }
+                const auto gathered = state.module.AllocateId();
+                std::vector<std::uint32_t> words{spv::OpCompositeConstruct, arrayType, gathered};
+                words.insert(words.end(), parts.begin(), parts.end());
+                state.module.AddFunction(std::span<const std::uint32_t>(words));
+                return gathered;
+            });
+            for (std::uint32_t item = 1; item < reads.size(); ++item) state.bdaLoopGroupedLoads[reads[item].inst] = {all, item};
+            return fromGroup(all, 0u);
+        }
+    }
     return EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), TypeU32Composite(state, components), ConstantU32CompositeZero(state, components), [&]() {
         return ConstructU32Composite(state, components, ReadBdaDwords(ctx, inst, mem, components, 0u));
     });
