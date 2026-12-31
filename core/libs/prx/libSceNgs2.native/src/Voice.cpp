@@ -1561,11 +1561,14 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             if (!WriteGuestBytes(state, &sampler, sizeof(sampler))) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
+        case SCE_NGS2_RACK_ID_MASTERING:
+            if (PS4_LIBRARY) NotImplemented_nid_no_patch("NGS2: the legacy mastering voice state");
+            [[fallthrough]];
         case SCE_NGS2_RACK_ID_REVERB: {
             if (state_size != sizeof(Ngs2VoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
-            Ngs2VoiceState reverb{};
-            reverb.state_flags = QueriedStateFlags(voice);
-            if (!WriteGuest(state, reverb)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            Ngs2VoiceState common{};
+            common.state_flags = QueriedStateFlags(voice);
+            if (!WriteGuest(state, common)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_SUBMIXER: {
