@@ -23,14 +23,14 @@ endif()
 install(FILES ${CMAKE_SOURCE_DIR}/3rdparty/nghttp2/COPYING DESTINATION licenses/nghttp2)
 
 set(http2ZlibDir ${CMAKE_SOURCE_DIR}/3rdparty/libjpeg-turbo/src/spng/zlib)
-add_library(anyps5_http2_transport STATIC EXCLUDE_FROM_ALL Transport.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
+add_library(anyps5_http2_transport STATIC EXCLUDE_FROM_ALL Transport.cpp Authentication.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
     ${http2ZlibDir}/adler32.c ${http2ZlibDir}/crc32.c ${http2ZlibDir}/inffast.c
     ${http2ZlibDir}/inflate.c ${http2ZlibDir}/inftrees.c ${http2ZlibDir}/zutil.c)
 target_include_directories(anyps5_http2_transport PRIVATE ${LIBS_INCLUDE_DIR} ${http2ZlibDir})
-target_link_libraries(anyps5_http2_transport PRIVATE libSceHttp libSceNet libSceSsl libkernel libkernel_sys libc nghttp2_static)
+target_link_libraries(anyps5_http2_transport PRIVATE libSceHttp libSceNet libSceSsl libkernel libkernel_sys libc nghttp2_static mbedcrypto)
 set_target_properties(anyps5_http2_transport PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden C_VISIBILITY_PRESET hidden)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(anyps5_http2_transport INTERFACE LINKER:--exclude-libs,libanyps5_http2_transport.a)
+    target_link_options(anyps5_http2_transport INTERFACE LINKER:--exclude-libs,libanyps5_http2_transport.a LINKER:--exclude-libs,$<TARGET_FILE_NAME:mbedcrypto>)
 endif()
 add_library(libSceHttp2 SHARED EXCLUDE_FROM_ALL Export.cpp Cookies.cpp InventoryExports.cpp)
 target_include_directories(libSceHttp2 PRIVATE ${LIBS_INCLUDE_DIR})
@@ -165,10 +165,12 @@ endif()
 if(BUILD_TESTING)
     add_test(NAME guest_http2_auth_status COMMAND guest_http2_transport_tests --auth-status)
     set_tests_properties(guest_http2_auth_status PROPERTIES TIMEOUT 30)
+    add_test(NAME guest_http2_authentication COMMAND guest_http2_transport_tests --authentication)
+    set_tests_properties(guest_http2_authentication PROPERTIES TIMEOUT 30)
     add_test(NAME guest_http2_cookie_callbacks COMMAND guest_http2_transport_tests --cookie-callbacks)
     set_tests_properties(guest_http2_cookie_callbacks PROPERTIES TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(guest_http2_auth_status guest_http2_cookie_callbacks PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_http2_auth_status guest_http2_authentication guest_http2_cookie_callbacks PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>")
     endif()
     add_test_executable(guest_http2_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestHttp2Bounds.cpp)

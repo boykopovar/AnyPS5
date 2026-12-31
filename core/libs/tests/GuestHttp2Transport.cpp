@@ -22,6 +22,7 @@
 #include "ProcessParametersFixture.hpp"
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
+#include <mbedtls/md.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
@@ -98,7 +99,7 @@ bool Throws(TCall call) {
     return false;
 }
 
-enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, ResetUpload, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
+enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, AuthOnce, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, ResetUpload, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
 constexpr std::size_t ResetUploadAfter = 1024 * 1024;
 const char* Protocols[] = {"h2", nullptr};
 const char* Http1Protocols[] = {"http/1.1", nullptr};
@@ -358,7 +359,7 @@ private:
         body = (mode == Mode::Large || mode == Mode::EarlyLarge) ? std::string(200000, 'x') : "response body";
         if (mode == Mode::ResetBody || mode == Mode::CloseBody) body = std::string(100, 'x');
         const bool redirect = mode == Mode::Redirect || mode == Mode::GzipRedirectEmpty || mode == Mode::GzipRedirectBody || (mode == Mode::RedirectOnce && accepted == 1);
-        std::string status = IsEarly() ? "413" : mode == Mode::NotFound ? "404" : redirect ? std::to_string(redirectStatus) : mode == Mode::Auth ? "401" : "200";
+        std::string status = IsEarly() ? "413" : mode == Mode::NotFound ? "404" : redirect ? std::to_string(redirectStatus) : mode == Mode::Auth || (mode == Mode::AuthOnce && accepted == 1) ? "401" : "200";
         if (configured.status) status = std::to_string(configured.status);
         if (mode == Mode::EarlyEmpty) body.clear();
         auto length = std::to_string(body.size());
@@ -414,7 +415,7 @@ private:
         if (mode == Mode::CookieFlood) {
             for (int i = 0; i < 1500; ++i) fields.emplace_back("set-cookie", "f" + std::to_string(i) + "=v; Path=/");
         }
-        if (mode == Mode::Auth) fields.emplace_back("www-authenticate", "Basic realm=\"loopback\"");
+        if (mode == Mode::Auth || (mode == Mode::AuthOnce && accepted == 1)) fields.emplace_back("www-authenticate", "Basic realm=\"loopback\"");
         fields.insert(fields.end(), configured.headers.begin(), configured.headers.end());
         std::vector<nghttp2_nv> response;
         for (auto& [name, value] : fields) response.push_back({reinterpret_cast<std::uint8_t*>(name.data()), reinterpret_cast<std::uint8_t*>(value.data()), name.size(), value.size(), 0});
@@ -424,7 +425,7 @@ private:
     }
 
     void Serve() {
-        const unsigned connections = mode == Mode::RedirectOnce ? 2 : 1;
+        const unsigned connections = mode == Mode::RedirectOnce || mode == Mode::AuthOnce ? 2 : 1;
         while (accepted < connections) {
             for (;;) {
                 const int ready = mbedtls_net_poll(&listener, MBEDTLS_NET_POLL_READ, 20);
@@ -1462,6 +1463,17 @@ void Response(Client& client, int expectedStatus) {
         received.append(buffer.data(), static_cast<std::size_t>(count));
     }
     Require(received == "response body", "redirect preserves final response body");
+}
+
+std::string ReadAll(int request) {
+    std::string body;
+    std::array<char, 64> buffer{};
+    for (;;) {
+        const int count = sceHttp2ReadData(request, buffer.data(), buffer.size());
+        Require(count >= 0 && count <= static_cast<int>(buffer.size()), "read a whole body");
+        if (count == 0) return body;
+        body.append(buffer.data(), static_cast<std::size_t>(count));
+    }
 }
 
 void RedirectPolicies(int ssl) {
@@ -3240,21 +3252,31 @@ void OverriddenHost(int ssl) {
     HostNotFound(ssl);
 }
 
-void Refused(int ssl) {
-    mbedtls_net_context listener;
-    mbedtls_net_init(&listener);
-    Require(mbedtls_net_bind(&listener, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0, "refused bind");
-    sockaddr_in address{};
+struct Listener {
+    mbedtls_net_context socket;
+    std::string authority;
+    Listener() {
+        mbedtls_net_init(&socket);
+        Require(mbedtls_net_bind(&socket, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0, "listener bind");
+        sockaddr_in address{};
 #ifdef _WIN32
-    int size = sizeof(address);
+        int size = sizeof(address);
 #else
-    socklen_t size = sizeof(address);
+        socklen_t size = sizeof(address);
 #endif
-    Require(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &size) == 0, "refused port");
-    const auto url = "https://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/";
-    mbedtls_net_free(&listener);
+        Require(getsockname(socket.fd, reinterpret_cast<sockaddr*>(&address), &size) == 0, "listener port");
+        authority = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    }
+    Listener(const Listener&) = delete;
+    Listener& operator=(const Listener&) = delete;
+    ~Listener() { mbedtls_net_free(&socket); }
+};
+
+std::string RefusedAuthority() { return Listener().authority; }
+
+void Refused(int ssl) {
     Client client(ssl);
-    client.Create(url);
+    client.Create("https://" + RefusedAuthority() + "/");
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8041013d), "raw connection refused error");
     AfterFailedSend(client, static_cast<int>(0x8041013d));
 }
@@ -3728,10 +3750,328 @@ void AuthenticationStatuses(int ssl) {
             const auto& other = status == 401 ? proxy : origin;
             AuthenticationStatus(ssl, version, {status, {}, {}}, true);
             AuthenticationStatus(ssl, version, {status, {{other, challenge}}, {}}, true);
-            AuthenticationStatus(ssl, version, {status, {{matching, challenge}}, {}}, false);
+            for (const bool enabled : {false, true}) AuthenticationStatus(ssl, version, {status, {{matching, challenge}}, {}}, enabled);
             if (version != 1) AuthenticationStatus(ssl, version, {status, {}, {{matching, challenge}}}, true);
         }
         AuthenticationStatus(ssl, version, {200, {{origin, challenge}, {proxy, challenge}}, {}}, true);
+    }
+}
+
+class Script {
+public:
+    explicit Script(std::vector<std::string> replies) : replies(std::move(replies)), worker([this] { Serve(); }) {}
+    ~Script() {
+        stop = true;
+        worker.join();
+    }
+    Script(const Script&) = delete;
+    Script& operator=(const Script&) = delete;
+    std::string Url(const std::string& path = "/private?id=1") const { return "http://" + listener.authority + path; }
+    std::vector<std::string> Requests() {
+        std::lock_guard lock(mutex);
+        return requests;
+    }
+private:
+    Listener listener;
+    const std::vector<std::string> replies;
+    std::mutex mutex;
+    std::vector<std::string> requests;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+
+    void Serve() {
+        for (const auto& reply : replies) {
+            while (mbedtls_net_poll(&listener.socket, MBEDTLS_NET_POLL_READ, 10) == 0) if (stop) return;
+            mbedtls_net_context client;
+            mbedtls_net_init(&client);
+            Require(mbedtls_net_accept(&listener.socket, &client, nullptr, 0, nullptr) == 0, "script accept");
+            std::string request;
+            std::array<unsigned char, 1024> buffer{};
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                const int count = mbedtls_net_recv_timeout(&client, buffer.data(), buffer.size(), 5000);
+                Require(count > 0, "script request");
+                request.append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(count));
+            }
+            {
+                std::lock_guard lock(mutex);
+                requests.push_back(std::move(request));
+            }
+            Require(mbedtls_net_send(&client, reinterpret_cast<const unsigned char*>(reply.data()), reply.size()) == static_cast<int>(reply.size()), "script reply");
+            mbedtls_net_free(&client);
+        }
+    }
+};
+
+std::string Refusal(const std::string& challenges) {
+    return "HTTP/1.1 401 Unauthorized\r\n" + challenges + "Content-Length: 7\r\n\r\nrefused";
+}
+
+const std::string Accepted = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nwelcome";
+const std::string BasicChallenge = "WWW-Authenticate: Basic realm=\"loop\\\"back\"\r\n";
+
+std::string AuthorizationOf(const std::string& request) {
+    const std::string name = "\r\nauthorization: ";
+    const auto start = request.find(name);
+    if (start == std::string::npos) return "";
+    Require(request.find(name, start + 1) == std::string::npos, "one authorization field");
+    return request.substr(start + name.size(), request.find("\r\n", start + name.size()) - start - name.size());
+}
+
+struct Login {
+    struct Call { int request, type; std::string realm; int needEntity; };
+    std::vector<Call> calls;
+    struct Answer { std::string username, password; int save = 0; };
+    std::vector<Answer> answers;
+    int decision = 0;
+};
+
+int APS5_VABI AnswerLogin(int request, int type, const char* realm, char* username, char* password, int needEntity, std::uint8_t**, std::size_t*, int* save, void* argument) {
+    auto& login = *static_cast<Login*>(argument);
+    login.calls.push_back({request, type, realm, needEntity});
+    const auto& answer = login.answers[std::min(login.calls.size(), login.answers.size()) - 1];
+    std::strcpy(username, answer.username.c_str());
+    std::strcpy(password, answer.password.c_str());
+    *save = answer.save;
+    return login.decision;
+}
+
+struct LoginClient : Client {
+    Login login;
+    explicit LoginClient(int ssl, int version = 2) : Client(ssl, 4, 0, version) {
+        login.answers = {{"Aladdin", "open sesame"}};
+        Require(sceHttp2SetAuthInfoCallback(tmpl, AnswerLogin, &login) == 0, "authentication callback");
+    }
+    void Expect(const std::string& url, int status, const std::string& body) {
+        Create(url);
+        Require(sceHttp2SendRequest(request, nullptr, 0) == 0, "authenticated send");
+        int received = 0;
+        Require(sceHttp2GetStatusCode(request, &received) == 0 && received == status, "authenticated status");
+        Require(ReadAll(request) == body, "authenticated body");
+    }
+};
+
+std::string TestHash(mbedtls_md_type_t type, const std::string& text) {
+    const auto* info = mbedtls_md_info_from_type(type);
+    std::array<unsigned char, MBEDTLS_MD_MAX_SIZE> digest{};
+    Require(mbedtls_md(info, reinterpret_cast<const unsigned char*>(text.data()), text.size(), digest.data()) == 0, "test digest");
+    std::string result;
+    for (std::size_t i = 0; i < mbedtls_md_get_size(info); ++i) {
+        std::array<char, 3> digits{};
+        std::snprintf(digits.data(), digits.size(), "%02x", digest[i]);
+        result += digits.data();
+    }
+    return result;
+}
+
+std::string DigestResponse(mbedtls_md_type_t type, bool session, const std::string& user, const std::string& realm, const std::string& password,
+    const std::string& uri, const std::string& nonce, const std::string& clientNonce) {
+    auto secret = TestHash(type, user + ":" + realm + ":" + password);
+    if (session) secret = TestHash(type, secret + ":" + nonce + ":" + clientNonce);
+    return TestHash(type, secret + ":" + nonce + ":" + (clientNonce.empty() ? "" : "00000001:" + clientNonce + ":auth:") + TestHash(type, "GET:" + uri));
+}
+
+std::string DigestField(const std::string& authorization, const std::string& name) {
+    auto start = authorization.find(" " + name + "=");
+    if (start == std::string::npos) return "";
+    start += name.size() + 2;
+    if (authorization[start] == '"') return authorization.substr(start + 1, authorization.find('"', start + 1) - start - 1);
+    return authorization.substr(start, authorization.find(',', start) - start);
+}
+
+void DigestLogin(int ssl, const std::string& algorithm, mbedtls_md_type_t type, bool session, bool quality) {
+    const std::string realm = "http-auth@example.org", nonce = "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v";
+    const std::string challenge = "WWW-Authenticate: Digest realm=\"" + realm + "\", " + (quality ? "qop=\"auth-int, auth\", " : "") +
+        (algorithm.empty() ? "" : "algorithm=" + algorithm + ", ") + "nonce=\"" + nonce + "\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\"\r\n";
+    Script server({Refusal(BasicChallenge + challenge), Accepted});
+    LoginClient client(ssl);
+    client.login.answers = {{"Mufasa", "Circle of Life"}};
+    client.Expect(server.Url("/dir/index.html"), 200, "welcome");
+    Require(client.login.calls.size() == 1 && client.login.calls[0].type == 1 && client.login.calls[0].realm == realm, "digest preferred to basic");
+    const auto authorization = AuthorizationOf(server.Requests().at(1));
+    const auto clientNonce = DigestField(authorization, "cnonce");
+    Require(authorization.starts_with("Digest ") && DigestField(authorization, "username") == "Mufasa" && DigestField(authorization, "realm") == realm &&
+        DigestField(authorization, "nonce") == nonce && DigestField(authorization, "uri") == "/dir/index.html" && DigestField(authorization, "algorithm") == algorithm &&
+        DigestField(authorization, "opaque") == "FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS", "digest fields");
+    Require(quality ? DigestField(authorization, "qop") == "auth" && DigestField(authorization, "nc") == "00000001" && clientNonce.size() == 32 :
+        DigestField(authorization, "qop").empty() && clientNonce.empty(), "digest quality fields");
+    Require(DigestField(authorization, "response") == DigestResponse(type, session, "Mufasa", realm, "Circle of Life", "/dir/index.html", nonce, clientNonce), "digest response");
+}
+
+struct Overtaking {
+    int request = 0;
+    int result = -1;
+};
+
+int APS5_VABI SendDuringRefusal(int, const char*, const char*, std::size_t, void* argument) {
+    auto& overtaking = *static_cast<Overtaking*>(argument);
+    overtaking.result = sceHttp2SendRequest(overtaking.request, nullptr, 0);
+    return 1;
+}
+
+void Authentication(int ssl) {
+    std::fprintf(stderr, "HTTP2 authentication scenarios\n");
+    const std::string basic = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
+    const std::string exampleNonce = "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", exampleClient = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ";
+    Require(DigestResponse(MBEDTLS_MD_MD5, false, "Mufasa", "http-auth@example.org", "Circle of Life", "/dir/index.html", exampleNonce, exampleClient) ==
+        "8ca523f5e9506fed4657c9700eebdbec", "RFC 7616 MD5 example");
+    Require(DigestResponse(MBEDTLS_MD_SHA256, false, "Mufasa", "http-auth@example.org", "Circle of Life", "/dir/index.html", exampleNonce, exampleClient) ==
+        "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1", "RFC 7616 SHA-256 example");
+    {
+        Script server({Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        Require(sceHttp2AddRequestHeader(client.tmpl, "Authorization", "stale", 0) == 0, "title authorization");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 1 && client.login.calls[0].request == client.request && client.login.calls[0].type == 0 &&
+            client.login.calls[0].realm == "loop\"back" && client.login.calls[0].needEntity == 0, "basic callback arguments");
+        const auto requests = server.Requests();
+        Require(requests.size() == 2 && AuthorizationOf(requests[0]) == "stale" && AuthorizationOf(requests[1]) == basic, "basic authorization");
+    }
+    for (const bool enabled : {false, true}) {
+        const std::string challenge = enabled ? "WWW-Authenticate: Bearer realm=\"api\", error=\"invalid_token\"\r\nWWW-Authenticate: Negotiate YII/+w==, Digest realm=\"r\", nonce=\"n\", algorithm=SHA-1\r\n" : BasicChallenge;
+        Script server({Refusal(challenge)});
+        LoginClient client(ssl);
+        Require(sceHttp2SetAuthEnabled(client.tmpl, enabled) == 0, "authentication switch");
+        client.Expect(server.Url(), 401, "refused");
+        Require(client.login.calls.empty(), "no callback without a supported challenge");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}, {"Aladdin", "open sesame", 1}};
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2, "a refused login asks again");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2, "saved credentials answer the next request");
+        Require(sceHttp2AuthCacheFlush(client.context) == 0, "flush saved credentials");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 3, "flushed credentials are asked for again");
+        const auto requests = server.Requests();
+        Require(AuthorizationOf(requests[2]) == basic && AuthorizationOf(requests[4]) == basic && AuthorizationOf(requests[6]) == basic, "saved authorization");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame"}};
+        for (const std::size_t calls : {1u, 2u, 3u}) {
+            client.Expect(server.Url(), 200, "welcome");
+            Require(client.login.calls.size() == calls, "refused saved credentials are dropped");
+        }
+        Require(server.Requests().size() == 7, "refused saved credentials are not sent again");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}, {"Aladdin", "open sesame"}};
+        client.Expect(server.Url(), 200, "welcome");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 3 && server.Requests().size() == 5, "a refused new login is not kept");
+    }
+    {
+        const std::string other = "WWW-Authenticate: Basic realm=\"other\"\r\n", third = "WWW-Authenticate: Basic realm=\"third\"\r\n";
+        Script server({Refusal(BasicChallenge), Refusal(other), Accepted, Refusal(BasicChallenge), Refusal(other), Accepted, Refusal(third), Refusal(other), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"first", "1", 1}, {"other", "2", 1}, {"first", "3"}, {"third", "4"}};
+        for (const std::size_t calls : {2u, 3u, 4u}) {
+            client.Expect(server.Url(), 200, "welcome");
+            Require(client.login.calls.size() == calls, "a login is dropped and found under its own realm");
+        }
+        const auto requests = server.Requests();
+        Require(AuthorizationOf(requests[2]) == AuthorizationOf(requests[5]) && AuthorizationOf(requests[5]) == AuthorizationOf(requests[8]), "authorization of another realm");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal("WWW-Authenticate: Bearer realm=\"api\"\r\n"), Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame"}};
+        client.Expect(server.Url(), 200, "welcome");
+        client.Expect(server.Url(), 401, "refused");
+        Require(client.login.calls.size() == 1, "no callback when a saved login meets an unsupported challenge");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2 && AuthorizationOf(server.Requests().at(5)) == basic, "a login refused with an unsupported challenge is dropped");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal("Set-Cookie: a=b\r\n" + BasicChallenge),
+            Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame", 1}, {"Aladdin", "unexpected"}};
+        client.Expect(server.Url(), 200, "welcome");
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Overtaking overtaking;
+        Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0 && sceHttp2SetCookieRecvCallback(client.tmpl, SendDuringRefusal, &overtaking) == 0, "cookie callback");
+        client.Create(server.Url());
+        const int overtaken = client.request;
+        client.Create(server.Url());
+        overtaking.request = client.request;
+        Require(sceHttp2SendRequest(overtaken, nullptr, 0) == 0 && overtaking.result == 0 && ReadAll(overtaken) == "welcome" && ReadAll(client.request) == "welcome", "overtaken login");
+        const auto requests = server.Requests();
+        Require(client.login.calls.size() == 2 && AuthorizationOf(requests.at(6)) == basic && AuthorizationOf(requests.at(7)) == basic, "refusing an old login keeps a newer saved one");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete cookie box");
+    }
+    {
+        const std::string digest = "WWW-Authenticate: Digest realm=\"";
+        Script server({Refusal(digest + "first\", qop=\"auth\", nonce=\"1\"\r\n"), Refusal(digest + "second\", qop=\"auth\", nonce=\"2\", stale=true\r\n"), Accepted});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2 && client.login.calls[1].realm == "second", "a stale nonce of another realm asks again");
+    }
+    {
+        const std::string digest = "WWW-Authenticate: Digest realm=\"r\", qop=\"auth\", nonce=\"";
+        Script server({Refusal(digest + "first\"\r\n"), Refusal(digest + "second\", stale=TRUE\r\n"), Accepted});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 1 && DigestField(AuthorizationOf(server.Requests().at(2)), "nonce") == "second", "a stale nonce keeps the credentials");
+    }
+    {
+        Script target({Accepted});
+        Script server({Refusal(BasicChallenge), "HTTP/1.1 302 Found\r\nLocation: " + target.Url() + "\r\nContent-Length: 0\r\n\r\n"});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(AuthorizationOf(target.Requests().at(0)).empty(), "a redirect does not carry the credentials");
+    }
+    {
+        Script server({Refusal(BasicChallenge)});
+        LoginClient client(ssl);
+        client.login.decision = -5;
+        client.Create(server.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == -5 && sceHttp2SendRequest(client.request, nullptr, 0) == -5, "a refusing callback fails the request");
+    }
+    {
+        Script server(std::vector<std::string>(7, Refusal(BasicChallenge)));
+        LoginClient client(ssl);
+        client.Create(server.Url());
+        Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }) && client.login.calls.size() == 6, "bounded authentication");
+    }
+    {
+        std::vector<std::string> replies(8, Refusal(BasicChallenge));
+        replies.push_back(Accepted);
+        Script server(std::move(replies));
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}};
+        client.Create(server.Url());
+        Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "bounded saved authentication");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 7, "the last refused login is dropped");
+    }
+    {
+        Script server({Refusal(BasicChallenge)});
+        LoginClient client(ssl);
+        client.Create(server.Url(), "POST", 4);
+        Require(Throws([&] { sceHttp2SendRequest(client.request, "body", 4); }) && client.login.calls.empty(), "authentication of an upload");
+    }
+    for (const bool quality : {false, true}) {
+        DigestLogin(ssl, "", MBEDTLS_MD_MD5, false, quality);
+        DigestLogin(ssl, "MD5", MBEDTLS_MD_MD5, false, quality);
+        DigestLogin(ssl, "SHA-256", MBEDTLS_MD_SHA256, false, quality);
+    }
+    DigestLogin(ssl, "MD5-sess", MBEDTLS_MD_MD5, true, true);
+    DigestLogin(ssl, "SHA-256-sess", MBEDTLS_MD_SHA256, true, true);
+    {
+        Server server(Mode::AuthOnce);
+        LoginClient client(ssl, 3);
+        client.Expect(server.Url(), 200, "response body");
+        server.Join();
+        Require(server.Negotiated() && client.login.calls.size() == 1, "HTTP/2 authentication callback");
+        const auto [first, last] = server.Headers().equal_range("authorization");
+        Require(first != last && first->second == basic && std::next(first) == last, "HTTP/2 authorization");
     }
 }
 
@@ -4050,6 +4390,8 @@ int main(int argc, char** argv) {
         Require(sceSslTerm_nid_postfix(unloaded) == 0, "SSL context without certificates term");
     } else if (argc == 2 && std::string_view(argv[1]) == "--auth-status") {
         AuthenticationStatuses(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--authentication") {
+        Authentication(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--gzip-members") {
         GzipMembers(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--gzip-content-length") {
@@ -4162,7 +4504,7 @@ int main(int argc, char** argv) {
         GzipLarge(ssl);
         GzipFailure(ssl, Mode::GzipTruncated, "truncated gzip throws");
         GzipFailure(ssl, Mode::GzipChecksum, "gzip checksum mismatch throws");
-        for (const auto mode : {Mode::Truncate, Mode::Auth}) Failure(ssl, mode);
+        Failure(ssl, Mode::Truncate);
         Handshake(ssl, Mode::UnsupportedAlpn, static_cast<int>(0x8095f010));
         CookieBox(ssl);
         CookieBoxDelete(ssl);
