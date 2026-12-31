@@ -105,6 +105,15 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputI
     return threads <= program.WaveSize() ? spv::ScopeWorkgroup : 0u;
 }
 
+bool ReadsLdsAtomicReturn(const IrProgram& program) {
+    return std::ranges::any_of(program.BlockOrder(), [&](const auto* block) {
+        return std::ranges::any_of(block->Instructions(), [&](const auto* instruction) {
+            return SharedAccessOf(instruction->Opcode()) == SharedAccess::Atomic && instruction->HasUses() &&
+                program.Resources().memoryInfo.at(instruction->template Flags<MemoryFlags>().index).kind == ResourceKind::Lds;
+        });
+    });
+}
+
 bool WaitsForWaveStores(const IrProgram& program) {
     bool reads = false;
     bool writes = false;
@@ -415,6 +424,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     const bool spannedLdsFits = spannedThreads == 64u || state.splitWaves > 1u || (spannedThreads <= target.maxWorkgroupInvocations && spannedThreads <= target.maxWorkgroupSize[0] && spannedWorkgroupBytes <= target.maxWorkgroupSharedMemoryBytes);
     state.spannedWave = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives &&
         (state.splitWaves > 1u || (spannedThreads >= 64u && (spannedThreads % 64u) == 0u && spannedThreads <= 1024u && spannedLdsFits));
+    if (state.spannedWave && !state.laneOrderedLdsAtomics && ReadsLdsAtomicReturn(program)) throw SpannedWaveUnsupported("the program reads the value an LDS atomic returns, and the two host subgroups of a spanned wave apply their atomics in no fixed order");
     state.laneCount = halfHost && !state.spannedWave ? 2u : 1u;
     state.wholeWaveWorkgroup = program.Metadata().wholeWaveWorkgroup && state.laneCount == 1u && !state.spannedWave;
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;

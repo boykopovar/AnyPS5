@@ -486,6 +486,34 @@ void CheckNativeSharedInt64() {
     Require(spirv13.elects == 1 && spirv13.exchanges == 1 && spirv13.releases == 1, "SPIR-V 1.3 target did not fall back to the workgroup lock for 64-bit LDS atomics");
 }
 
+std::uint32_t LocalThreads(std::span<const std::uint32_t> words) {
+    for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> spv::WordCountShift) {
+        if ((words[cursor] & spv::OpCodeMask) == spv::OpExecutionMode && words[cursor + 2u] == spv::ExecutionModeLocalSize) return words[cursor + 3u] * words[cursor + 4u] * words[cursor + 5u];
+    }
+    throw std::runtime_error("the program has no LocalSize");
+}
+
+void CheckReturnedValuesKeepOneSubgroup() {
+    constexpr std::uint32_t DsAddRtnU32 = 0xd8800000u;
+    constexpr std::uint32_t DsAddRtnU64 = 0xd9800000u;
+    constexpr std::uint32_t DsWriteB32 = 0xd8340000u;
+    constexpr std::uint32_t DsReturnOperands = 0x0a000201u;
+    constexpr std::uint32_t DsWriteReturned = 0x00000a01u;
+    constexpr std::uint32_t DsWriteOther = 0x00000301u;
+    const auto threads = [](std::vector<std::uint32_t> code, bool spanned = true) {
+        code.insert(code.begin(), {0x7e020280u, 0x7e040281u, 0x7e060280u});
+        code.push_back(0xbf810000u);
+        return LocalThreads(RecompileProgram(code, false, false, 64u, 32u, spanned));
+    };
+    Require(threads({DsAddU32Hi, DsOperands}) == 64u, "a spanned wave64 program whose LDS atomic returns nothing left its spanned form");
+    Require(threads({DsAddRtnU32, DsReturnOperands}) == 64u, "a spanned wave64 program that ignores the value of its LDS atomic left its spanned form");
+    Require(threads({DsAddRtnU32, DsReturnOperands, DsWriteB32, DsWriteOther}) == 64u, "a spanned wave64 program that stores another value after ds_add_rtn_u32 left its spanned form");
+    Require(threads({DsAddRtnU64, DsReturnOperands, DsWriteB32, DsWriteOther}) == 64u, "a spanned wave64 program that stores another value after ds_add_rtn_u64 left its spanned form");
+    Require(threads({DsAddRtnU32, DsReturnOperands, DsWriteB32, DsWriteReturned}) == 32u, "a wave64 program that reads the value of ds_add_rtn_u32 spans two host subgroups");
+    Require(threads({DsAddRtnU64, DsReturnOperands, DsWriteB32, DsWriteReturned}) == 32u, "a wave64 program that reads the value of ds_add_rtn_u64 spans two host subgroups");
+    Require(threads({DsAddRtnU32, DsReturnOperands, DsWriteB32, DsWriteReturned}, false) == 32u, "a wave64 program on a target without spanned waves does not hold two lanes per invocation");
+}
+
 }
 
 int main() {
@@ -498,6 +526,7 @@ int main() {
         Check32BitOnlyIsUnchanged();
         CheckLockFences();
         CheckNativeSharedInt64();
+        CheckReturnedValuesKeepOneSubgroup();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "SpirvLdsAtomicLock: %s\n", error.what());
         return 1;
