@@ -73,7 +73,7 @@ constexpr std::size_t ResumedWrite = 20000;
 constexpr int StalledRounds = 100;
 const char* ServerProtocols[] = {"http/1.1", nullptr};
 
-enum class Serve { Close, Exchange, Split, Stall, Drop, Reset, Alert, HelloReset, HelloPlain };
+enum class Serve { Close, Exchange, Linger, Split, Stall, Drop, Reset, Alert, HelloReset, HelloPlain };
 enum class Leaf { Valid, Expired, Future };
 
 struct GuestTimeval {
@@ -262,6 +262,7 @@ struct Server {
             const int handshake = mbedtls_ssl_handshake(&ssl);
             if (handshake != 0) failure = "server handshake failed, error " + std::to_string(handshake);
             else if (mode == Serve::Exchange) Exchange(ssl);
+            else if (mode == Serve::Linger) Linger(ssl, client);
             else if (mode == Serve::Split) Split(ssl);
             else if (mode == Serve::Stall) Stall(ssl);
             else if (mode == Serve::Close) mbedtls_ssl_close_notify(&ssl);
@@ -371,6 +372,12 @@ struct Server {
         }
     }
 
+    void Linger(mbedtls_ssl_context& ssl, mbedtls_net_context& client) {
+        Exchange(ssl);
+        std::array<unsigned char, 512> rest{};
+        while (mbedtls_net_recv(&client, rest.data(), rest.size()) > 0) {}
+    }
+
     void Exchange(mbedtls_ssl_context& ssl) {
         std::array<unsigned char, 4> request{};
         std::size_t received = 0;
@@ -463,6 +470,7 @@ int main(int argc, char** argv) {
         for (int index = 0; index < 6; ++index) server.Serve(Serve::Close);
         server.Serve(Serve::Exchange);
         server.Serve(Serve::Exchange);
+        server.Serve(Serve::Linger);
         server.Serve(Serve::Drop);
         server.Serve(Serve::Reset);
         server.Serve(Serve::Alert);
@@ -675,6 +683,26 @@ int main(int argc, char** argv) {
     Require(received == 0, "close notify did not end the non-blocking stream");
     Require(sceSslClose(polling) == 0 && sceSslDeleteConnection(polling) == 0 && sockets.Close(pollingSocket) == 0,
         "release the non-blocking connection");
+
+    const int lingeringSocket = sockets.Open(server.port);
+    Require(sockets.Set(lingeringSocket, GuestNonBlocking, &enabled, sizeof(enabled)) == 0, "make the lingering socket non-blocking");
+    const int lingering = sceSslCreateConnection(context, lingeringSocket, "localhost");
+    rounds = 0;
+    for (int result; (result = sceSslConnect(lingering)) != 0; Settle()) {
+        Require(result == ErrorWantPollIn || result == ErrorWantPollOut, "the lingering handshake failed instead of asking to poll");
+        Require(++rounds < WaitRounds, "the lingering handshake did not finish");
+    }
+    Require(sceSslWrite(lingering, request, 4, 0) == 4, "write the lingering request");
+    for (rounds = 0; (received = sceSslRead(lingering, buffer.data(), buffer.size(), 1)) == ErrorWantPollIn; Settle())
+        Require(++rounds < WaitRounds, "the lingering reply did not arrive");
+    Require(received == 4 && std::memcmp(buffer.data(), "pong", 4) == 0, "read the lingering reply");
+    for (rounds = 0; (received = sceSslRead(lingering, buffer.data(), buffer.size(), 0)) == ErrorWantPollIn; Settle())
+        Require(++rounds < WaitRounds, "the lingering close notify did not arrive");
+    Require(received == 0, "close notify did not end the stream of a server that keeps the connection open");
+    for (const int flags : {0, 1, 2, 3})
+        Require(sceSslRead(lingering, buffer.data(), buffer.size(), flags) == 0, "a read after close notify did not return 0 while the server keeps the connection open");
+    Require(sceSslClose(lingering) == 0 && sceSslDeleteConnection(lingering) == 0 && sockets.Close(lingeringSocket) == 0,
+        "release the lingering connection");
 
     const int droppedSocket = sockets.Open(server.port);
     const int dropped = sceSslCreateConnection(context, droppedSocket, "localhost");
