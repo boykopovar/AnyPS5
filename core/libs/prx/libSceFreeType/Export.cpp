@@ -187,25 +187,25 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
-FT_Library ReadGuestLibraryHost(GuestLibrary* library, const char* function) {
+[[gnu::no_sanitize("alignment")]] FT_Library ReadGuestLibraryHost(GuestLibrary* library, const char* function) {
     FT_Library host = nullptr;
     if (!CopyGuestIn(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(function);
     return host;
 }
 
-std::uint64_t ReadGuestLibraryReferences(GuestLibrary* library, const char* function) {
+[[gnu::no_sanitize("alignment")]] std::uint64_t ReadGuestLibraryReferences(GuestLibrary* library, const char* function) {
     std::uint64_t references = 0;
     if (!CopyGuestIn(&references, &library->references, sizeof(references))) GuestFault_nid_no_patch(function);
     return references;
 }
 
-GuestMemoryRec* ReadGuestLibraryMemory(GuestLibrary* library, const char* function) {
+[[gnu::no_sanitize("alignment")]] GuestMemoryRec* ReadGuestLibraryMemory(GuestLibrary* library, const char* function) {
     GuestMemoryRec* guestMemory = nullptr;
     if (!CopyGuestIn(&guestMemory, &library->guestMemory, sizeof(guestMemory))) GuestFault_nid_no_patch(function);
     return guestMemory;
 }
 
-void WriteGuestLibraryReferences(GuestLibrary* library, std::uint64_t references, const char* function) {
+[[gnu::no_sanitize("alignment")]] void WriteGuestLibraryReferences(GuestLibrary* library, std::uint64_t references, const char* function) {
     if (!CopyGuestOut(&library->references, &references, sizeof(references))) GuestFault_nid_no_patch(function);
 }
 
