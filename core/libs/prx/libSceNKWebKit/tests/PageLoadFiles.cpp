@@ -99,6 +99,9 @@ void TestFilesOfElements() {
     RequireText(FilesOf("<p style='background: url(no.png)'>"), "");
     RequireText(FilesOf("<link rel=preload as=image href=a.png><link rel=preload as=style href=a.css><link rel=preload as=image media=print href=no.png>"), "a.css a.png");
     RequireText(FilesOf("<p>x", "Content-Type: text/html\r\nLink: <a.png>; rel=preload; as=image, <b.css>; rel=preload; as=style; media=print, <c.css>; rel=stylesheet\r\n"), "a.png");
+    const std::string preload = "Content-Type: text/html\r\nLink: <a.png>; rel=preload; as=image\r\n", noImages = "img-src 'none'";
+    RequireText(FilesOf("<meta http-equiv=Content-Security-Policy content=\"" + noImages + "\"><img src=b.png>", preload), "a.png");
+    RequireText(FilesOf("<p>x", preload + "Content-Security-Policy: " + noImages + "\r\n"), "");
     RequireText(FilesOf("<img src=http://127.0.0.1:25/a.png><img src=nothing:x><img src=about:blank><img src=blob:x><img src=data:image/png,x><img src='http://'>"), "");
     RequireText(FilesOf("<link rel=stylesheet href='data:text/css,@import%20\"" + server->root + "b.css\";@import%20\"no.css\"'>"), "b.css");
 }
@@ -121,9 +124,17 @@ void TestAnswers() {
     RequireText(importsOf(SheetOf(sheet), "integrity=" + hash), "b.css sheet.css");
     RequireText(importsOf({"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 100\r\n\r\n" + sheet}), "sheet.css");
 
+    const std::string latinPage = "Content-Type: text/html; charset=windows-1252\r\n";
+    server->Serve("sheet.css", {SheetOf("@import '\xc3\xa9.css';")});
+    RequireText(FilesOf("<link rel=stylesheet href=sheet.css>", latinPage), "%C3%83%C2%A9.css sheet.css");
+    server->Serve("sheet.css", {SheetOf("@charset \"utf-8\"; @import '\xc3\xa9.css';")});
+    RequireText(FilesOf("<link rel=stylesheet href=sheet.css>", latinPage), "%C3%A9.css sheet.css");
+
     server->Serve("moved.css", {RedirectTo("/dir/moved.css")});
     server->Serve("dir/moved.css", {SheetOf("@import 'c.css'; @import '/moved.css';")});
     RequireText(FilesOf("<link rel=stylesheet href=moved.css>"), "dir/c.css dir/moved.css moved.css");
+    server->Serve("parts.png", {{"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=next\r\n\r\n--next\r\nContent-Type: image/png\r\n\r\nx\r\n--next\r\n", true}});
+    RequireText(FilesOf("<img src=parts.png>"), "parts.png");
     server->Serve("loop.png", {RedirectTo("/loop.png")});
     std::string loop = "loop.png";
     for (int count = 0; count < 20; ++count) loop += " loop.png";
@@ -160,6 +171,8 @@ void TestPolicies() {
     server->Serve("moved.png", {RedirectTo(AddressOnLocalhost("b.png"))});
     RequireText(withPolicy("<img src=moved.png>", "img-src 'self'"), "moved.png");
     RequireText(withPolicy("<img src=moved.png>", "img-src *"), "b.png moved.png");
+    RequireText(withPolicy("<img src=moved.png>", "img-src " + server->root + "moved.png " + AddressOnLocalhost("other.png")), "b.png moved.png");
+    RequireText(withPolicy("<img src=moved.png>", "img-src " + server->root + "other.png " + AddressOnLocalhost("b.png")), "");
 }
 
 void TestInsecureFiles() {
@@ -277,6 +290,19 @@ void TestProgramsBefore500() {
     TestDomains();
     TestHeadersOfFiles();
     ProgramSdk::Use(0x05000000);
+}
+
+void TestProgressOfEndedFiles() {
+    constexpr NKWebKit::LoadProgress::Item kEnded = 1, kOpen = 2;
+    const auto progressAfter = [](std::int64_t endedLength) {
+        NKWebKit::LoadProgress progress;
+        progress.EndFirstLayout();
+        if (endedLength) progress.Expect(kEnded, endedLength);
+        progress.Complete(kEnded);
+        progress.Expect(kOpen, 1000);
+        return progress.Receive(kOpen, 500);
+    };
+    Require(progressAfter(0).has_value() && progressAfter(1000) == progressAfter(0));
 }
 
 void TestOpenFiles() {
@@ -407,5 +433,5 @@ void TestManySlowFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestPolicies, &TestInsecureFiles, &TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestStop, &TestLocalFiles, &TestImagesOff, &TestManySlowFiles});
+    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestPolicies, &TestInsecureFiles, &TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestProgressOfEndedFiles, &TestOpenFiles, &TestStop, &TestLocalFiles, &TestImagesOff, &TestManySlowFiles});
 }
