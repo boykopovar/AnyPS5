@@ -16,8 +16,15 @@
 constexpr int KERNEL_SEMA_OK = 0;
 
 struct KernelSemaWaiter {
+    enum class Outcome {
+        Pending,
+        Acquired,
+        Canceled,
+        Deleted,
+    };
+
     std::int32_t need;
-    bool released = false;
+    Outcome outcome = Outcome::Pending;
     int priority = 0;
     TimedWait::SingleWaiterCondition wake;
 };
