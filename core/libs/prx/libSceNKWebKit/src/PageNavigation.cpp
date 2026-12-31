@@ -14,7 +14,7 @@ bool CanGoBack(const NKWebKit::Page* page) {
 }
 
 bool CanGoForward(const NKWebKit::Page* page) {
-    return ListOf(page) && ListOf(page)->ForwardCount() != 0;
+    return ListOf(page) && ListOf(page)->ItemFromCurrent(1).Get() != nullptr;
 }
 
 void GoToItemFromCurrent(const void* pageRef, int offset, const char* function) {

@@ -490,9 +490,18 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
 }
 
 int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) {
- if (!ValidPort(userId, type, index) || param == nullptr) {
-  return PAD_ERROR_INVALID_ARG;
- }
+ if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+ if (type != PAD_PORT_TYPE_STANDARD && type != PAD_PORT_TYPE_SPECIAL) return PAD_ERROR_INVALID_ARG;
+ if (!ValidPort(userId, type, index) || param == nullptr) return PAD_ERROR_INVALID_ARG;
+ std::array<std::uint8_t, 7> prefix{};
+ const int savedErrno = errno;
+ const bool copied = GuestCopyIn_nid_no_patch(prefix.data(), param, prefix.size());
+ errno = savedErrno;
+ if (!copied) return PAD_ERROR_INVALID_ARG;
+ const int firstProduct = prefix[2] | (prefix[3] << 8);
+ const int lastProduct = prefix[4] | (prefix[5] << 8);
+ const auto kind = prefix[6];
+ if (firstProduct > lastProduct || kind > 3) return PAD_ERROR_INVALID_ARG;
  if (type != PAD_PORT_TYPE_SPECIAL) NotImplemented_nid_no_patch(__func__);
  return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
