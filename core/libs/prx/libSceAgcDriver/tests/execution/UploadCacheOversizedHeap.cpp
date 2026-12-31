@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -39,6 +40,7 @@ struct VulkanDeviceTestAccess {
 namespace {
 
 using AgcDriver::Graphics::Context;
+using AgcDriver::Graphics::DeviceFunctions;
 using AgcDriver::Graphics::GuestBufferMemory;
 using AgcDriver::Graphics::Recorder;
 using AgcDriver::Graphics::Require;
@@ -185,6 +187,55 @@ void Replaced(const Context& context) {
     Expect(context, second, heap, LastPage + 20);
 }
 
+class CountedMemory {
+public:
+    explicit CountedMemory(const Context& source) : context(source) {
+        allocate = context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory");
+        if (context.functions != nullptr) functions = *context.functions;
+        functions.allocateMemory = Allocate;
+        context.functions = &functions;
+        context.bufferPool.reset();
+        AgcDriver::Graphics::GetBufferPool(context);
+        allocations = 0;
+    }
+
+    ~CountedMemory() { AgcDriver::Graphics::ClearUploadCopies(context.device); }
+
+    CountedMemory(const CountedMemory&) = delete;
+    CountedMemory& operator=(const CountedMemory&) = delete;
+
+    const Context& Counted() const { return context; }
+    static std::size_t Allocations() { return allocations; }
+
+private:
+    static VkResult VKAPI_CALL Allocate(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+        ++allocations;
+        return allocate(device, info, callbacks, memory);
+    }
+
+    static inline PFN_vkAllocateMemory allocate = nullptr;
+    static inline std::size_t allocations = 0;
+    DeviceFunctions functions{};
+    Context context;
+};
+
+void Shortened(const Context& context) {
+    Heap heap;
+    heap.Map(LastPage - Page, First);
+    const CountedMemory memory(context);
+    {
+        GuestBufferMemory first(memory.Counted());
+        Upload(first, heap);
+    }
+    const auto allocations = CountedMemory::Allocations();
+    Require(allocations != 0, "the memory of an upload was not counted");
+    heap.Unmap(LastPage);
+    GuestBufferMemory second(memory.Counted());
+    Upload(second, heap);
+    Require(CountedMemory::Allocations() == allocations, "a stale upload above the budget was kept while a shorter one of its heap was allocated");
+    Expect(context, second, heap);
+}
+
 void Remapped(const Context& context) {
     Heap heap;
     GuestBufferMemory before(context), filled(context), emptied(context);
@@ -207,6 +258,17 @@ void OneKept(const Context& context) {
     Expect(context, third, heap);
 }
 
+void BesideUnwatched(const Context& context) {
+    Heap heap, unwatched;
+    GuestBufferMemory first(context), second(context), third(context);
+    const auto old = Upload(first, heap);
+    AgcDriver::GuestMemory::Unwatch(unwatched.Address() + LastPage, Page);
+    Upload(second, unwatched);
+    Expect(context, second, unwatched);
+    Require(Upload(third, heap) == old, "a heap whose stores are not seen took the place of a kept one");
+    Expect(context, third, heap);
+}
+
 void BesideSmall(const Context& context) {
     Heap heap, small;
     for (std::size_t page = 2; page < HeapPages; page += 2) small.Map(page * Page, First);
@@ -225,6 +287,26 @@ void BesideSmall(const Context& context) {
     Require(Upload(replaced, heap) != old, "a heap with a CPU store kept its old upload beside small ones");
     Upload(added, small.Address(), Page);
     Require(Upload(newest, small.Address() + (HeapPages - 2) * Page, Page) == last, "a small upload was evicted after a heap above the budget was replaced");
+}
+
+void AtEntryLimit(const Context& context) {
+    constexpr std::size_t Entries = 256;
+    constexpr std::size_t Bytes = 1024;
+    Heap heap, small;
+    for (std::size_t page = 1; page < (Entries + 1) * Bytes / Page + 1; ++page) small.Map(page * Page, First);
+    std::vector<std::unique_ptr<GuestBufferMemory>> memories;
+    const auto upload = [&](std::size_t index) {
+        memories.push_back(std::make_unique<GuestBufferMemory>(context));
+        return Upload(*memories.back(), small.Address() + index * Bytes, Bytes);
+    };
+    std::vector<VkBuffer> buffers;
+    for (std::size_t index = 0; index < Entries; ++index) buffers.push_back(upload(index));
+    Require(upload(0) == buffers[0] && upload(1) == buffers[1], "the upload cache holds fewer small uploads than the test expects");
+    memories.push_back(std::make_unique<GuestBufferMemory>(context));
+    Upload(*memories.back(), heap);
+    upload(Entries);
+    Require(upload(3) == buffers[3], "a heap above the budget took the place of a small upload");
+    Require(upload(2) != buffers[2], "the upload cache holds more small uploads than the test expects");
 }
 
 void Idle(const Context& context) {
@@ -274,10 +356,7 @@ int main(int argc, char** argv) {
         Set("APS5_UPLOAD_CACHE_MIB", off ? "0" : "1");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (!AgcDriver::GuestMemory::WriteWatched()) {
-            std::puts("skipped, guest memory has no write watch");
-            return VulkanTestSkipped;
-        }
+        Require(AgcDriver::GuestMemory::WriteWatched(), "guest memory has no write watch");
         auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         context.hostImportAlignment = 0;
         struct Case {
@@ -288,9 +367,12 @@ int main(int argc, char** argv) {
             {"unchanged heap", Unchanged},
             {"heap with stores", Written},
             {"heap with a stale upload", Replaced},
+            {"shortened heap with a stale upload", Shortened},
             {"heap with remapped pieces", Remapped},
             {"two heaps", OneKept},
+            {"heap beside an unwatched one", BesideUnwatched},
             {"heap beside small uploads", BesideSmall},
+            {"heap beside as many small uploads as are kept", AtEntryLimit},
             {"idle heap", Idle},
             {"cleared upload cache", Cleared},
         };

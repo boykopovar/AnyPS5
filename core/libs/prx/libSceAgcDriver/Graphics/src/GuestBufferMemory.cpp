@@ -4392,7 +4392,7 @@ void insertUploaded(const Context& context, std::uint64_t begin, const UploadCop
         copies.oversizedPresent = Recorder::Presents();
         return;
     }
-    while (!copies.recency.empty() && (copies.bytes + bytes > budget || copies.entries.size() >= uploadCacheEntries)) eraseUploaded(copies, copies.entries.find(copies.recency.front()));
+    while (!copies.recency.empty() && (copies.bytes + bytes > budget || copies.recency.size() >= uploadCacheEntries)) eraseUploaded(copies, copies.entries.find(copies.recency.front()));
     copies.recency.push_back(key);
     copies.entries.emplace(key, UploadCopies::Entry{buffer, generation, backed, std::move(sparseSpans), std::prev(copies.recency.end())});
     copies.bytes += bytes;
@@ -4403,6 +4403,12 @@ void forgetUploaded(const Context& context, std::uint64_t begin, std::size_t byt
     std::lock_guard lock(copies.mutex);
     if (copies.device != context.device) return;
     if (const auto found = copies.entries.find({begin, bytes, usage}); found != copies.entries.end()) eraseUploaded(copies, found);
+}
+
+void forgetOversizedUpload(const Context& context) {
+    auto& copies = UploadCopyCache();
+    std::lock_guard lock(copies.mutex);
+    if (copies.device == context.device && copies.oversized) eraseUploaded(copies, copies.entries.find(*copies.oversized));
 }
 
 bool mirrorsEnabled() {
@@ -9867,10 +9873,9 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
                 return;
             }
             forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
-        } else if (allocated > uploadCacheBudget()) {
-            forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
         }
         uploadGeneration = collectUploadWrites(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated));
+        if (uploadGeneration != 0 && allocated > uploadCacheBudget()) forgetOversizedUpload(context);
     } else if (written) {
         forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
     }
