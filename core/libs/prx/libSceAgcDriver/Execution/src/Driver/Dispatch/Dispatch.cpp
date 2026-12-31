@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
 #include <atomic>
@@ -217,14 +218,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         std::snprintf(where, sizeof(where), "compute shader 0x%llx split into %zu table call parts: ", static_cast<unsigned long long>(address), partCount);
         return std::runtime_error(where + reason + describeIndirectSource());
     };
-    const auto compile = [&](std::span<const std::size_t> which) {
+    const bool ahead = AsyncDrawCompile() && localDevice != nullptr;
+    std::size_t buildingWords = 0;
+    const auto compile = [&](std::span<const std::size_t> which, bool skippable) {
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
                 partMemories[part] = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 memoryViews.push_back(partMemories[part].get());
             }
-            auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request);
+            auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request, true);
             static std::mutex reportedMutex;
             static std::set<std::uint64_t> reported;
             std::lock_guard reportedLock(reportedMutex);
@@ -238,9 +241,29 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         } catch (const std::exception& error) {
             throw fail(error.what());
         }
-        ForEachSplitTableCallPart(which.size(), [&](std::size_t index) {
+        std::vector<std::size_t> now;
+        for (const auto part : which) {
+            const auto result = parts[part].result;
+            if (!skippable || result->spirv.size() < AsyncComputePipelineWords()) {
+                now.push_back(part);
+                continue;
+            }
+            const auto state = localDevice->ComputePipelineAhead(*result);
+            if (state == VulkanDevice::PipelineAhead::Start) {
+                try {
+                    SubmitComputePrebuild([localDevice, result, address] {
+                        try { localDevice->PrebuildComputePipeline(*result, address); } catch (...) {}
+                    });
+                } catch (...) {
+                    localDevice->AbandonComputePipelineAhead(*result);
+                    throw;
+                }
+            }
+            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) buildingWords = std::max(buildingWords, result->spirv.size());
+        }
+        ForEachSplitTableCallPart(now.size(), [&](std::size_t index) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[which[index]].result, address, false);
+                localDevice->PrebuildComputePipeline(*parts[now[index]].result, address, false);
             } catch (const std::exception&) {
             }
         });
@@ -250,7 +273,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     for (std::size_t part = 0; part < partCount; ++part) {
         if (part == 0 || part + 1u == partCount || part == repeat) first.push_back(part);
     }
-    compile(first);
+    compile(first, ahead);
+    if (buildingWords != 0) {
+        NotePipelineSkip(address, buildingWords);
+        return;
+    }
+    bool skippable = false;
+    if (ahead) {
+        bool bounded = true;
+        skippable = DispatchWriteRanges(*parts.front().result, bounded).empty() && bounded;
+    }
     std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
     if (indirectArguments == 0 && (packet[4] & 0x20u) != 0) {
         for (std::uint32_t axis = 0; axis < 3; ++axis) groups[axis] = ThreadDimensionGroups(groups[axis], std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u));
@@ -383,7 +415,12 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (const auto part : served) {
                 if (parts[part].result == nullptr) missing.push_back(part);
             }
-            if (!missing.empty()) compile(missing);
+            if (!missing.empty()) compile(missing, skippable);
+            if (buildingWords != 0) {
+                NotePipelineSkip(address, buildingWords);
+                return;
+            }
+            skippable = false;
             const auto servedRuns = targetRuns;
             const auto resumeRuns = callingRuns;
             for (std::size_t index = 0; index < targets.size(); ++index) static_cast<void>(run(served[index], slice, false, &servedRuns.at(targets[index])));
@@ -414,7 +451,9 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             gpuBatch = ran == rounds ? std::min(gpuBatch * 2u, 256u) : 4u;
         }
         if (!continues) static_cast<void>(run(partCount - 1u, slice, false));
+        skippable = false;
     }
+    if (ahead) NotePipelineReady(address);
     if (writeEvidenceEnabled() || traceCapSync()) {
         for (const auto& part : parts) {
             if (part.result != nullptr) noteWrittenBuffers(address, submission.queue, *part.result);
@@ -894,14 +933,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
             const BackgroundWaitScope backgroundWait;
-            auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+            const bool deferPreparation = AsyncDrawCompile();
+            const bool pauseBuild = !resolving && !deferPreparation && PipelineBuildClockPause::Enabled();
+            auto invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
             timing.Mark("prepared_invocation");
 
             const auto waitedBefore = traceCapSync() ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             forgetAtCapture = GuestMemory::ForgetSerial();
             capture = [&] {
                 const SampledReadScope sampling(evidenceReads);
-                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
             }();
             captured = shaderMemory->Regions();
             request.context.memory = captured;
@@ -913,22 +954,29 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
 
             timing.Mark("capture_resources");
-            compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+            const auto materialize = [&] {
+                if (pauseBuild) {
+                    if (auto memoized = invocation.MaterializeIfMemoized(*capture)) return memoized;
+                }
+                const PipelineBuildClockPause pause(pauseBuild);
+                return MaterializeInBackground(invocation, capture, request.context.memory, address);
+            };
+            compiledResult = materialize();
             if ((compiledResult->groupMultiplier > 1u || compiledResult->windowSelects) && !localDevice->ComputePipelineReady(*compiledResult)) {
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address, resolving);
                 if (!Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get())) noDispatchCache = true;
                 request.target.windowSelects = false;
                 request.target.splitWaveGroups = false;
                 request.context.memory = memory;
-                invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+                invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
                 shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 capture = [&] {
                     const SampledReadScope sampling(evidenceReads);
-                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
                 }();
                 captured = shaderMemory->Regions();
                 request.context.memory = captured;
-                compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+                compiledResult = materialize();
             }
             timing.Mark("materialize");
             static const bool traceTwins = std::getenv("APS5_TRACE_OFFSET_TWINS") != nullptr;
@@ -974,7 +1022,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
 
             std::string reason = error.what();
-            if (const auto newline = reason.find('\n'); newline != std::string::npos) reason.resize(newline);
             if (SkipRefusedDispatches()) {
                 ReportRefusedDispatch(address, reason);
                 return;

@@ -122,6 +122,7 @@
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfUtf8Error.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -139,6 +140,7 @@
 #include <string>
 #include <utility>
 
+#include "WtfAtomString.hpp"
 #include "WtfStringAbi.hpp"
 #include "WtfSymbolAbi.hpp"
 
@@ -340,8 +342,8 @@ void Release(StringImpl* impl) {
         impl->refCount -= 2;
         return;
     }
-    if (impl->hashAndFlags & StringImplIsAtom) std::terminate();
-    FreeStringImpl(impl);
+    if (impl->hashAndFlags & StringImplIsAtom) DestroyAtom(impl);
+    else FreeStringImpl(impl);
 }
 
 void Release(CStringBuffer* buffer) {
@@ -358,12 +360,10 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::CStringBuffer;
 using NKWebKit::WtfAbi::ExpectedCString;
+using NKWebKit::WtfAbi::MaxUtf8SourceLength;
+using NKWebKit::WtfAbi::UTF8ConversionError;
 
 constexpr unsigned MaxStringLength = 0x7FFFFFFF;
-constexpr std::uint32_t Utf8ConversionNone = 0;
-constexpr std::uint32_t Utf8ConversionOutOfMemory = 1;
-constexpr std::uint32_t Utf8ConversionIllegalSource = 2;
-constexpr std::uint32_t Utf8ConversionSourceExhausted = 3;
 constexpr std::size_t NotFound = std::numeric_limits<std::size_t>::max();
 
 template<typename T> T& Checked(T* value) {
@@ -651,21 +651,21 @@ CString ToUTF8(StringView view, unsigned mode) {
     return CopyCString(bytes.data(), bytes.size());
 }
 
-std::uint32_t StrictConversionError(const char16_t* characters, unsigned length) {
+UTF8ConversionError StrictConversionError(const char16_t* characters, unsigned length) {
     for (unsigned i = 0; i < length; ++i) {
         const unsigned unit = characters[i];
         if (unit < 0xD800 || unit > 0xDFFF) continue;
         if (unit <= 0xDBFF) {
-            if (i + 1 == length) return Utf8ConversionSourceExhausted;
+            if (i + 1 == length) return UTF8ConversionError::SourceExhausted;
             const unsigned next = characters[i + 1];
             if (next >= 0xDC00 && next <= 0xDFFF) {
                 ++i;
                 continue;
             }
         }
-        return Utf8ConversionIllegalSource;
+        return UTF8ConversionError::IllegalSource;
     }
-    return Utf8ConversionNone;
+    return UTF8ConversionError::None;
 }
 
 String Substring(const StringImpl* original, unsigned start, unsigned length) {
@@ -811,8 +811,8 @@ String SubstringSharingImpl(const String& string, unsigned start, unsigned lengt
 extern "C" {
 void APS5_VABI _ZN3WTF10StringImpl7destroyEPS0_(StringImpl* impl) {
     if (!impl) throw std::invalid_argument("WTF::StringImpl::destroy: null string");
-    if (impl->hashAndFlags & NKWebKit::WtfAbi::StringImplIsAtom) throw std::logic_error("WTF::StringImpl::destroy: atom strings are not modeled");
-    NKWebKit::WtfAbi::FreeStringImpl(impl);
+    if (impl->hashAndFlags & NKWebKit::WtfAbi::StringImplIsAtom) NKWebKit::WtfAbi::DestroyAtom(impl);
+    else NKWebKit::WtfAbi::FreeStringImpl(impl);
 }
 
 String APS5_VABI _ZN3WTF10StringImpl6createEPKDsj(const char16_t* data, unsigned length) {
@@ -953,17 +953,17 @@ CString APS5_VABI _ZNK3WTF10StringImpl4utf8ENS_14ConversionModeE(const StringImp
 
 ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKDsjNS_14ConversionModeE(const char16_t* characters, unsigned length, unsigned mode) {
     if (!characters && length) throw std::invalid_argument("null WTF UTF-16 character buffer");
-    if (length > MaxStringLength / 3) return ExpectedCString(Utf8ConversionOutOfMemory);
+    if (length > MaxUtf8SourceLength(false)) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     if (mode == 1) {
-        const std::uint32_t error = StrictConversionError(characters, length);
-        if (error != Utf8ConversionNone) return ExpectedCString(error);
+        const auto error = StrictConversionError(characters, length);
+        if (error != UTF8ConversionError::None) return ExpectedCString(ProgramNumber(error));
     }
     return ExpectedCString(ToUTF8({characters, length, false}, mode));
 }
 
 ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKhj(const unsigned char* characters, unsigned length) {
     if (!characters && length) throw std::invalid_argument("null WTF Latin-1 character buffer");
-    if (length > MaxStringLength / 3) return ExpectedCString(Utf8ConversionOutOfMemory);
+    if (length > MaxUtf8SourceLength(true)) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     return ExpectedCString(ToUTF8({characters, length, true}, 0));
 }
 

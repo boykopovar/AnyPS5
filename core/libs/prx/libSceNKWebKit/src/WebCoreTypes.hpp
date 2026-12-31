@@ -52,12 +52,12 @@ struct FloatRect {
 
     void inflateX(float dx) {
         m_location.m_x -= dx;
-        m_size.m_width += dx + dx;
+        m_size.m_width = m_size.m_width + dx + dx;
     }
 
     void inflateY(float dy) {
         m_location.m_y -= dy;
-        m_size.m_height += dy + dy;
+        m_size.m_height = m_size.m_height + dy + dy;
     }
 };
 
@@ -235,16 +235,19 @@ enum class ViewportFit613 : std::int32_t {
     Cover
 };
 
-struct ViewportAttributes {
-    FloatSize layoutSize;
+template<typename TSize, typename TViewportFit>
+struct ViewportAttributesOf {
+    TSize layoutSize;
     float initialScale;
     float minimumScale;
     float maximumScale;
     float userScalable;
     float orientation;
     float shrinkToFit;
-    ViewportFit613 viewportFit;
+    TViewportFit viewportFit;
 };
+
+using ViewportAttributes = ViewportAttributesOf<FloatSize, ViewportFit>;
 
 template<typename TViewportFit>
 struct ViewportArgumentsOf {
