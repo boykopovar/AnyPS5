@@ -251,6 +251,16 @@ void TestQueue() {
         check.queue.Release(&first);
         check.ExpectStarted("cd", "the release of the page");
     }
+    for (const int* owner : {&first, &second}) {
+        QueueCheck check;
+        for (const char name : "abc"sv) {
+            check.Add(std::string(1, name), &first, "h", true);
+            check.Add(std::string(1, name), &second, "i", true);
+        }
+        check.ExpectStarted("aabb", "two files of each page");
+        check.queue.Release(owner);
+        check.ExpectStarted("c", "the release of one of two pages");
+    }
     QueueCheck check;
     std::vector<FileQueue::Ticket> tickets;
     for (int host = 0; host < 3; ++host) {

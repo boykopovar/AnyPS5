@@ -378,6 +378,7 @@ void PageLoader::webPageReceivedRedirectPolicyDecision(const Load& load, bool us
 void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes) {
     if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.bytes.insert(load->source.bytes.end(), bytes.begin(), bytes.end());
+    if (load->files) load->progress.SetRequests(load->files->HeldBy());
     if (const auto progress = load->progress.Receive(LoadProgress::kDocument, bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
     if (provisionalLoad == load) return webPageCommitArrivingDocument(load);
     if (load->content->IsReading()) webPageReadArrivingDocument(load, false);

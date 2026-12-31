@@ -101,7 +101,7 @@ void TestFilesInParts() {
         {"<style>@import 'b", ".css';</style><img src=a.png>", "a.png b.css"},
         {"<table><style>@import 'b", ".css';</style><link rel=stylesheet href=c.css>", "b.css c.css"},
         {"<body><p>x", "<body background=a.png><p>y", "a.png"},
-        {"<template><img src=a.png>", "<img src=b.png></template><img src=c.png>", "c.png"},
+        {"<template><img src=" + server->root + "a.png>", "<img src=" + server->root + "b.png></template><img src=c.png>", "c.png"},
     };
     for (const auto& [first, rest, files] : rows) {
         const auto start = "<!doctype html><meta charset=utf-8><title>T</title>" + first;
@@ -157,6 +157,24 @@ void TestInsecureFiles() {
     RequireText(filesOf("<meta http-equiv=Content-Security-Policy content=\"img-src https:\">" + image), "");
 }
 
+void TestProgressAfterAnEndedFile() {
+    const std::string first = "<!doctype html><meta charset=utf-8><img src=a.png>", rest = "<img src=never.png>";
+    server->Serve("a.png", {ImageOf()});
+    server->Serve("never.png", {Never()});
+    server->Serve("ended.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(first.size() + rest.size()) + "\r\n\r\n" + first, false, rest}});
+    server->TakeRequests();
+    NetworkScene scene;
+    scene.LoadURL("ended.html");
+    std::string seen;
+    WaitUntil([&] { return (seen += " " + Sorted(server->TakeRequests())).find("a.png") != std::string::npos && !NKWebKit::FileQueue::Shared().OpenConnections(); }, __LINE__);
+    const auto afterNotice = std::chrono::steady_clock::now() + 150ms;
+    WaitUntil([&] { return std::chrono::steady_clock::now() > afterNotice; }, __LINE__);
+    Require(WKPageGetEstimatedProgress(scene.page) < 0.5);
+    server->Release();
+    scene.RunUntil({"\nparsed"});
+    Require(WKPageGetEstimatedProgress(scene.page) == 0.5);
+}
+
 void TestProgressOfEndedFiles() {
     constexpr NKWebKit::LoadProgress::Item kEnded = 1, kOpen = 2;
     const auto progressAfter = [](std::int64_t endedLength) {
@@ -173,5 +191,5 @@ void TestProgressOfEndedFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestProgressOfEndedFiles});
+    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles});
 }
