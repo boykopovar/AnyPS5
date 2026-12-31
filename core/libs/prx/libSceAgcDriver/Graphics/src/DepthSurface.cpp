@@ -1619,7 +1619,7 @@ public:
     void MarkStencilStale(bool written = false, std::optional<std::uint64_t> position = std::nullopt) {
         if (written) {
             stencilWrittenSinceClear = true;
-            DropStencilReload();
+            unloadedPlanes &= ~static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT);
         }
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
@@ -2109,9 +2109,10 @@ public:
         if (stencilStale && !clearing) return;
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
-        if (storage == nullptr || storage == stencilMirror.storage || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+        const bool waiting = stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && StorageTexture::AnyPendingInside(target.stencilAddress, bytes, stencilMirror.storage.get());
+        if (storage == nullptr || (!waiting && storage == stencilMirror.storage) || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes) && (!waiting || ExistingHostImportFor(context, target.stencilAddress, bytes) != nullptr)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || (!waiting && readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT))) return;
         Syncing guard{syncing};
-        if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
+        if (!StorageTexture::FlushPending(target.stencilAddress, bytes, clearing ? stencilMirror.storage.get() : nullptr, "stencil plane sync", PublishScope::None)) return;
         if (!clearing) {
             unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
             return;
@@ -2654,6 +2655,10 @@ public:
         unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         written = ++depthWrites;
         return {std::move(changed), generation};
+    }
+
+    bool MirrorPending() const {
+        return mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty();
     }
 
     void DropMirror() {
@@ -6673,7 +6678,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
-            other->DropMirror();
+            if (!other->MirrorPending()) other->DropMirror();
         }
     }
     if ((depthWritten || cleared) && !mirrorable(target)) surface->depthUnstored = true;
@@ -8392,10 +8397,7 @@ void KeepDrawnDepthPlanesStale(bool depthWritten, bool stencilWritten) {
             surface->unitReload.clear();
             markDrawn(*surface);
         }
-        if (stencilWritten && !surface->stencilStale) {
-            surface->unloadedPlanes &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
-            surface->MarkStencilStale(true);
-        }
+        if (stencilWritten && !surface->stencilStale) surface->MarkStencilStale(true);
     }
 }
 
