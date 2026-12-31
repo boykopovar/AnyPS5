@@ -2571,7 +2571,7 @@ public:
         const auto now = CollectStores(address, static_cast<std::size_t>(planeBytes));
         bool missed = false;
         for (std::size_t unit = 0; unit < loaded.units.size(); ++unit) {
-            if (!loaded.units[unit] || !StoredSince(address + unit * unitBytes, unitLength(unit), loaded.generation)) continue;
+            if (!StoredSince(address + unit * unitBytes, unitLength(unit), loaded.generation)) continue;
             if (loaded.inSnapshot && snapshotHolds(address + unit * unitBytes, unitLength(unit))) unitGeneration[unit] = now;
             else missed = true;
         }
