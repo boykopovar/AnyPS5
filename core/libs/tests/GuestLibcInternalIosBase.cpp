@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <new>
+#include <stdexcept>
 
 extern "C" {
 extern GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix;
@@ -48,6 +50,17 @@ bool Throws(Function function) {
         function();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Function>
+bool ThrowsFailure(Function function) {
+    try {
+        function();
+    } catch (...) {
+        const auto* type = reinterpret_cast<const LibcException::TypeRecord*>(__cxa_current_exception_type_nid_postfix());
+        return type != nullptr && type->name != nullptr && std::strcmp(type->name, "NSt8ios_base7failureE") == 0;
     }
     return false;
 }
@@ -157,6 +170,43 @@ int main() {
     const auto decimal = sceLibcInternalSetbase_nid_no_patch(10);
     Require(Throws([&] { decimal.function(nullptr, decimal.argument); }), "a null stream is rejected by setbase");
     Require(Throws([&] { decimal.function(unmapped, decimal.argument); }), "an unmapped stream is rejected by setbase");
+
+    GuardedStream cleared;
+    cleared.stream.state = 0x7;
+    cleared.stream.exceptions = 0;
+    cleared.stream.flags = 0x201;
+    cleared.stream.width = 9;
+    cleared.stream.precision = 4;
+    _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0, false);
+    Require(cleared.stream.state == 0, "clear sets goodbit");
+    Require(cleared.stream.exceptions == 0 && cleared.stream.flags == 0x201 && cleared.stream.width == 9 && cleared.stream.precision == 4, "clear leaves other stream fields alone");
+    Require(cleared.before == 0x12345678 && cleared.after == 0x87654321, "clear writes only the stream");
+    _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, ~std::int32_t{0}, false);
+    Require(cleared.stream.state == 0x17, "clear masks state to Dinkumware _Statmask");
+    cleared.stream.exceptions = 0x4;
+    _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x3, true);
+    Require(cleared.stream.state == 0x3, "clear does not throw or reraise when exceptions mask does not match");
+    Require(ThrowsFailure([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x4, false); }), "clear throws ios_base::failure when badbit matches exceptions");
+    Require(cleared.stream.state == 0x4, "clear stores badbit before throwing");
+    cleared.stream.exceptions = 0x2;
+    Require(ThrowsFailure([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x2, false); }), "clear throws ios_base::failure when failbit matches exceptions");
+    Require(cleared.stream.state == 0x2, "clear stores failbit before throwing");
+    cleared.stream.exceptions = 0x1;
+    Require(ThrowsFailure([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x1, false); }), "clear throws ios_base::failure when eofbit matches exceptions");
+    Require(cleared.stream.state == 0x1, "clear stores eofbit before throwing");
+    bool reraised = false;
+    try {
+        try {
+            throw std::runtime_error("sentinel");
+        } catch (const std::runtime_error&) {
+            _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(&cleared.stream, 0x1, true);
+        }
+    } catch (const std::runtime_error& error) {
+        reraised = std::strcmp(error.what(), "sentinel") == 0;
+    }
+    Require(reraised && cleared.stream.state == 0x1, "clear reraises active exception when reraise is true");
+    Require(Throws([] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(nullptr, 0, false); }), "a null stream is rejected by clear");
+    Require(Throws([&] { _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch(unmapped, 0, false); }), "an unmapped stream is rejected by clear");
 
     std::puts("libc internal ios_base checks passed");
     return 0;

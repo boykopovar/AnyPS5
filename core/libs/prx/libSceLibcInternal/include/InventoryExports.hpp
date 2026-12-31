@@ -80,7 +80,6 @@ void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED2Ev_
 void APS5_VABI _ZNSt8ios_base4InitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD2Ev_nid_postfix(void* self);
-int APS5_VABI _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch();
 void APS5_VABI _ZNSt8messagesIcE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo);
 void APS5_VABI _ZNSt8messagesIcED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8messagesIcED2Ev_nid_no_patch(void* self);
