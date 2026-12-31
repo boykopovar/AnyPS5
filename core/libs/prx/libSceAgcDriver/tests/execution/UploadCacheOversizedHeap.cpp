@@ -120,14 +120,14 @@ private:
     std::map<std::size_t, std::uint32_t> pieces;
 };
 
-VkBuffer Upload(GuestBufferMemory& memory, std::uint64_t address, std::size_t bytes) {
+VkBuffer Upload(GuestBufferMemory& memory, std::uint64_t address, std::size_t bytes, bool addressable = false) {
     memory.AddReadable(address, bytes);
-    memory.Upload(false);
+    memory.Upload(addressable);
     std::uint32_t adjustment = 0;
     return memory.Descriptor(address, bytes, adjustment).buffer;
 }
 
-VkBuffer Upload(GuestBufferMemory& memory, const Heap& heap) { return Upload(memory, heap.Address(), HeapBytes); }
+VkBuffer Upload(GuestBufferMemory& memory, const Heap& heap, bool addressable = false) { return Upload(memory, heap.Address(), HeapBytes, addressable); }
 
 std::vector<std::uint32_t> Uploaded(const Context& context, GuestBufferMemory& memory, const Heap& heap) {
     std::uint32_t adjustment = 0;
@@ -258,6 +258,28 @@ void OneKept(const Context& context) {
     Expect(context, third, heap);
 }
 
+void Addressed(const Context& context) {
+    Heap heap;
+    GuestBufferMemory bound(context), addressed(context), addressedFresh(context), boundFresh(context);
+    const auto old = Upload(bound, heap);
+    Require(Upload(addressed, heap, true) == old, "a heap read through addresses was copied beside its bound upload");
+    Expect(context, addressed, heap);
+    heap.Words(LastPage)[5] = Stored;
+    const auto fresh = Upload(addressedFresh, heap, true);
+    Require(fresh != old, "a heap with a CPU store kept its old upload for reads through addresses");
+    Require(Upload(boundFresh, heap) == fresh, "a bound heap was copied beside its upload for reads through addresses");
+    Expect(context, boundFresh, heap, LastPage + 20);
+}
+
+void WithoutAddresses(const Context& source) {
+    Heap heap;
+    auto context = source;
+    context.bufferDeviceAddress = false;
+    GuestBufferMemory first(context), second(context);
+    Require(Upload(first, heap) == Upload(second, heap), "an unchanged heap was copied again on a device without buffer addresses");
+    Expect(context, second, heap);
+}
+
 void BesideUnwatched(const Context& context) {
     Heap heap, unwatched;
     GuestBufferMemory first(context), second(context), third(context);
@@ -370,6 +392,8 @@ int main(int argc, char** argv) {
             {"shortened heap with a stale upload", Shortened},
             {"heap with remapped pieces", Remapped},
             {"two heaps", OneKept},
+            {"heap read through addresses", Addressed},
+            {"heap on a device without buffer addresses", WithoutAddresses},
             {"heap beside an unwatched one", BesideUnwatched},
             {"heap beside small uploads", BesideSmall},
             {"heap beside as many small uploads as are kept", AtEntryLimit},
