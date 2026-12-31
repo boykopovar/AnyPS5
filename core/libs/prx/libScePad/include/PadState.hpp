@@ -104,13 +104,16 @@ void SetAngularVelocityBiasCorrection(int port, bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
 PadConnection Connection(int port);
-void ResetSettings(int port);
+bool IsPortOpen(int port);
+bool OpenPort(int port);
+void ClosePort(int port);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
 extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& input);
 extern "C" void PadApplyInjectedInput_nid_postfix(PadInputState* state);
 extern "C" bool PadScriptActive_nid_postfix();
+extern "C" void PadAdvanceClockForTests_nid_postfix(std::uint64_t micros);
 extern "C" void PadReportInputFailure_nid_postfix(std::exception_ptr error);
 extern "C" bool PadFetchOutput_nid_postfix(std::uint32_t* seenSequence, PadOutputState* out);
 extern "C" bool PadFetchOutputForPort_nid_postfix(int port, std::uint32_t* seenSequence, PadOutputState* out);

@@ -38,6 +38,9 @@ namespace {
     std::condition_variable hapticReady;
     PadHapticBuffer haptics;
     std::atomic<bool> hapticStreamOpen{false};
+    std::atomic<std::uint64_t> clockAdvance{0};
+
+    std::uint64_t PadTime() { return sceKernelGetProcessTime() + clockAdvance.load(std::memory_order_relaxed); }
 
     struct QueuedInput {
         PadInputState input;
@@ -59,8 +62,7 @@ namespace {
         bool queueBaseMotionRead = false;
         Quat orientation;
         std::uint64_t lastFuseTime = 0;
-        float biasIntegral[3] = {0.0f, 0.0f, 0.0f};
-        bool tiltCorrection = true;
+        bool tiltCorrection = false;
         bool angularVelocityDeadband = false;
         std::uint8_t nextTouchId = 0;
         PadGyroBias gyroBias;
@@ -85,6 +87,7 @@ namespace {
     };
 
     std::mutex stateMutex;
+    std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> opened{};
     std::array<PadSlot, PAD_MAX_CONTROLLERS> slots = [] {
         std::array<PadSlot, PAD_MAX_CONTROLLERS> initialSlots{};
         initialSlots[0].connected = true;
@@ -112,33 +115,41 @@ namespace {
         q.w /= n; q.x /= n; q.y /= n; q.z /= n;
     }
 
+    void turn(Quat& q, float w, float x, float y, float z) {
+        const Quat from = q;
+        q.w = from.w * w - from.x * x - from.y * y - from.z * z;
+        q.x = from.x * w + from.w * x + from.y * z - from.z * y;
+        q.y = from.y * w + from.w * y - from.x * z + from.z * x;
+        q.z = from.z * w + from.w * z + from.x * y - from.y * x;
+        normalize(q);
+    }
+
+    void correctTilt(Quat& q, float dt, const std::array<float, 3>& accel) {
+        constexpr float kGravity = 9.80665f;
+        constexpr float kRestingRange = 0.08f * kGravity;
+        constexpr float kSmallestSine = 0.01f;
+        constexpr float kReportTime = 0.004f;
+        constexpr float kLeftPerReport = 0.98f;
+        const float force = std::sqrt(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
+        if (std::fabs(force - kGravity) >= kRestingRange) return;
+        const float ax = accel[0] / force, ay = accel[1] / force, az = accel[2] / force;
+        const float ux = 2.0f * (q.x * q.y + q.w * q.z);
+        const float uy = q.w * q.w - q.x * q.x + q.y * q.y - q.z * q.z;
+        const float uz = 2.0f * (q.y * q.z - q.w * q.x);
+        const float x = ay * uz - az * uy;
+        const float y = az * ux - ax * uz;
+        const float z = ax * uy - ay * ux;
+        const float sine = std::sqrt(x * x + y * y + z * z);
+        if (sine <= kSmallestSine) return;
+        const float error = std::atan2(sine, ax * ux + ay * uy + az * uz);
+        const float half = 0.5f * error * (1.0f - std::pow(kLeftPerReport, dt / kReportTime));
+        const float scale = std::sin(half) / sine;
+        turn(q, std::cos(half), x * scale, y * scale, z * scale);
+    }
+
     void fuse(PadSlot& slot, float dt, const std::array<float, 3>& accel, const std::array<float, 3>& gyro) {
-        float gx = gyro[0], gy = gyro[1], gz = gyro[2];
-        const float an = std::sqrt(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
-        if (slot.tiltCorrection && an > 1.0f) {
-            const float ax = accel[0] / an, ay = accel[1] / an, az = accel[2] / an;
-            const float vx = 2.0f * (slot.orientation.x * slot.orientation.y + slot.orientation.w * slot.orientation.z);
-            const float vy = slot.orientation.w * slot.orientation.w - slot.orientation.x * slot.orientation.x + slot.orientation.y * slot.orientation.y - slot.orientation.z * slot.orientation.z;
-            const float vz = 2.0f * (slot.orientation.y * slot.orientation.z - slot.orientation.w * slot.orientation.x);
-            const float ex = ay * vz - az * vy;
-            const float ey = az * vx - ax * vz;
-            const float ez = ax * vy - ay * vx;
-            constexpr float kp = 1.5f;
-            constexpr float ki = 0.02f;
-            slot.biasIntegral[0] += ki * ex * dt;
-            slot.biasIntegral[1] += ki * ey * dt;
-            slot.biasIntegral[2] += ki * ez * dt;
-            gx += kp * ex + slot.biasIntegral[0];
-            gy += kp * ey + slot.biasIntegral[1];
-            gz += kp * ez + slot.biasIntegral[2];
-        }
-        const float hx = 0.5f * gx * dt, hy = 0.5f * gy * dt, hz = 0.5f * gz * dt;
-        const Quat q = slot.orientation;
-        slot.orientation.w = q.w - q.x * hx - q.y * hy - q.z * hz;
-        slot.orientation.x = q.x + q.w * hx + q.y * hz - q.z * hy;
-        slot.orientation.y = q.y + q.w * hy - q.x * hz + q.z * hx;
-        slot.orientation.z = q.z + q.w * hz + q.x * hy - q.y * hx;
-        normalize(slot.orientation);
+        turn(slot.orientation, 1.0f, 0.5f * gyro[0] * dt, 0.5f * gyro[1] * dt, 0.5f * gyro[2] * dt);
+        if (slot.tiltCorrection) correctTilt(slot.orientation, dt, accel);
     }
 
     void encodeZones(std::uint8_t* dst, std::uint8_t mode, const std::uint8_t* strengths, int count, std::uint8_t frequency) {
@@ -188,7 +199,7 @@ void Pad::Initialize() {
     if (failure) std::rethrow_exception(failure);
     Script();
     if (!initialized.load(std::memory_order_relaxed)) {
-        const std::uint64_t now = sceKernelGetProcessTime();
+        const std::uint64_t now = PadTime();
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].timestamp = now;
             slots[i].lastFuseTime = now;
@@ -254,7 +265,6 @@ FusedMotion FuseMotion(PadSlot& slot, const PadInputState& state, std::uint64_t 
         if (dt > 0.0f) fuse(slot, dt, accel, gyro);
     } else {
         slot.orientation = Quat{};
-        slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     }
     slot.lastFuseTime = fuseTime;
     return {accel, gyro, slot.orientation};
@@ -551,7 +561,7 @@ void Pad::ReadState(int port, PadData& data) {
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
     if (!initialized.load(std::memory_order_relaxed)) throw std::runtime_error("Pad: read before initialization");
-    const std::uint64_t now = sceKernelGetProcessTime();
+    const std::uint64_t now = PadTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
     const bool withdrawn = WithdrawnPort(port, slot);
@@ -606,7 +616,7 @@ int Pad::Read(PadData* data, int num, int port) {
     auto& slot = slots[port];
     slot.pressedSinceRead = 0;
     slot.pressedClickAt.reset();
-    const std::uint64_t now = sceKernelGetProcessTime();
+    const std::uint64_t now = PadTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     const bool hasCommands = port == 0 && !InjectedCommands().Empty();
     if (WithdrawnPort(port, slot)) {
@@ -820,7 +830,6 @@ void Pad::ResetOrientation(int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
     slots[port].orientation = Quat{};
-    slots[port].biasIntegral[0] = slots[port].biasIntegral[1] = slots[port].biasIntegral[2] = 0.0f;
     slots[port].lastFuseTime = std::max(slots[port].lastFuseTime, static_cast<std::uint64_t>(sceKernelGetProcessTime()));
 }
 
@@ -828,7 +837,6 @@ void Pad::SetTiltCorrection(int port, bool enabled) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
     slots[port].tiltCorrection = enabled;
-    slots[port].biasIntegral[0] = slots[port].biasIntegral[1] = slots[port].biasIntegral[2] = 0.0f;
 }
 
 void Pad::SetTiltCorrection(bool enabled) {
@@ -895,12 +903,11 @@ void Pad::SetConnected(int port, bool connected) {
     }
     slot.state = PadInputState{};
     slot.state.intercepted = intercepted;
-    slot.timestamp = sceKernelGetProcessTime();
+    slot.timestamp = PadTime();
     slot.pressedSinceRead = 0;
     slot.pressedAnalogL2 = 0;
     slot.pressedAnalogR2 = 0;
     slot.orientation = Quat{};
-    slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     slot.lastFuseTime = 0;
     ForgetGyroBias(slot);
 }
@@ -911,7 +918,21 @@ PadConnection Pad::Connection(int port) {
     return {slots[port].connected, CountConnection(slots[port])};
 }
 
-void Pad::ResetSettings(int port) {
+bool Pad::IsPortOpen(int port) {
+    return port >= 0 && port < PAD_MAX_CONTROLLERS && opened[port];
+}
+
+bool Pad::OpenPort(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return false;
+    std::lock_guard lock(stateMutex);
+    if (opened[port]) return false;
+    slots[port].connectedCount = 0;
+    slots[port].newConnection = true;
+    opened[port] = true;
+    return true;
+}
+
+void Pad::ClosePort(int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     const PadSlot defaults;
     SetTiltCorrection(port, defaults.tiltCorrection);
@@ -924,6 +945,7 @@ void Pad::ResetSettings(int port) {
     ForgetGyroBias(slots[port]);
     slots[port].connectedCount = 0;
     slots[port].newConnection = true;
+    opened[port] = false;
 }
 
 bool Pad::IsConnected(int port) {
@@ -958,7 +980,7 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
         slot.state.touchLeft == input.touchLeft && slot.state.touchRight == input.touchRight &&
         slot.state.hasMotion == input.hasMotion && slot.state.accel == input.accel && slot.state.gyro == input.gyro &&
         slot.state.touch == input.touch && slot.state.deviceKind == input.deviceKind && slot.state.intercepted == input.intercepted) return;
-    slot.timestamp = sceKernelGetProcessTime();
+    slot.timestamp = PadTime();
     if (input.intercepted) {
         slot.pressedSinceRead = 0;
         slot.pressedClickAt.reset();
@@ -1004,9 +1026,9 @@ extern "C" void PadPublishInput_nid_postfix(const PadInputState& input) {
 extern "C" void PadApplyInjectedInput_nid_postfix(PadInputState* state) {
     if (state == nullptr) return;
     std::lock_guard lock(stateMutex);
-    const auto injected = InjectedInput(sceKernelGetProcessTime());
+    const auto injected = InjectedInput(PadTime());
     injectedHeldThroughCapture |= injected.buttons;
-    injectedHeldAt = sceKernelGetProcessTime();
+    injectedHeldAt = PadTime();
     state->buttons |= injected.buttons;
     InjectSticks(state->sticks, injected);
 }
@@ -1135,6 +1157,10 @@ extern "C" bool PadWaitTakeHapticBlock_nid_postfix(std::int8_t* block, std::uint
     });
     if (!hapticStreamOpen.load()) return false;
     return haptics.Take(std::span<std::int8_t, PadHapticBuffer::BlockFrames * 2>(block, PadHapticBuffer::BlockFrames * 2));
+}
+
+extern "C" void PadAdvanceClockForTests_nid_postfix(std::uint64_t micros) {
+    clockAdvance.fetch_add(micros, std::memory_order_relaxed);
 }
 
 extern "C" bool PadScriptActive_nid_postfix() {
