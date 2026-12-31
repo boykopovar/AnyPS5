@@ -410,7 +410,6 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     return Report(std::string(image.name) + ", one page written, " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
 }
 
-// The CPU stores the value the memory already holds (zero) while the GPU retiles the results: only the write watch shows it.
 bool SameValuePageSurvives(const Surface& image, bool requireWatch) {
     const auto name = std::string(image.name) + ", one page written, another page stored with its old value during the GPU's work";
     const auto bytes = std::size_t{image.width} * image.height * TexelBytes;

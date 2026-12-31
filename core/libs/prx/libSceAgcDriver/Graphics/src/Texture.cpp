@@ -10913,23 +10913,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (first < last) GuestMemory::ReadCommitted(first, std::span(original).subspan(static_cast<std::size_t>(first - descriptor.baseAddress), static_cast<std::size_t>(last - first)));
         }
     }
-    if (besideCpuWrites) {
-        GuestRanges written;
-        GuestMemory::CollectWrittenBlocks(firstStored, static_cast<std::size_t>(lastStored - firstStored), walked, written);
-        const auto late = storedPages(written, walked);
-        keep = outsideOf(keep, late);
-        spans = outsideOf(spans, late);
-        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-            const auto begin = layerBegin(layer);
-            const auto end = begin + layerBytes(layer);
-            if (std::any_of(late.begin(), late.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
-        }
-        if (stores.empty()) {
-            forgetStored();
-            settle(true);
-            return;
-        }
-    }
     DeviceBuffer linear(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     DeviceBuffer tiled(context, original.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     Buffer host(context, original.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -10991,6 +10974,23 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     batch.SubmitAndWait();
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback done");
     if (const auto hook = cpuStoreHookForTest.load(std::memory_order_acquire)) hook(firstStored, static_cast<std::size_t>(lastStored - firstStored));
+    if (besideCpuWrites) {
+        GuestRanges written;
+        GuestMemory::CollectWrittenBlocks(firstStored, static_cast<std::size_t>(lastStored - firstStored), walked, written);
+        const auto late = storedPages(written, walked);
+        keep = outsideOf(keep, late);
+        spans = outsideOf(spans, late);
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            const auto begin = layerBegin(layer);
+            const auto end = begin + layerBytes(layer);
+            if (std::any_of(late.begin(), late.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
+        }
+        if (stores.empty()) {
+            forgetStored();
+            settle(true);
+            return;
+        }
+    }
     std::uint64_t storedBytes = 0;
     for (const auto& [from, to] : stores) storedBytes += to - from;
     countStorageWriteBack(drawn.rect ? storedBytes : guestBytes, false, drawn.drawn);
