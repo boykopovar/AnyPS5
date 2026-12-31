@@ -393,7 +393,7 @@ private:
             placement.Claimed.push_back(padding);
         }
         try {
-            _appendIsland(placement, index, island);
+            _appendIsland(placement, index, island, kJmpRel32.Size);
         } catch (const CodegenException&) {
             return std::nullopt;
         }
@@ -401,7 +401,6 @@ private:
     }
 
     [[nodiscard]] Placement _buildIsland(const std::size_t index, const std::size_t start, const std::size_t last, const std::size_t head) {
-        using Amd64OnlySubstitutionTable::kJmpRel32;
         const auto windowStart = _address(start);
         const auto windowEnd = _end(last);
         const auto island = windowStart + head;
@@ -415,25 +414,22 @@ private:
         if (!_blocksFollowing(last))
             moved.JumpTo(static_cast<std::int64_t>(windowEnd - windowStart));
         placement.Sites.push_back(_site(windowStart, head, moved.Finish()));
-        _appendIsland(placement, index, island);
+        _appendIsland(placement, index, island, static_cast<std::size_t>(windowEnd - island));
         return placement;
     }
 
-    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island) {
-        using Amd64OnlySubstitutionTable::kJmpRel32;
+    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island, const std::size_t islandLength) {
         const auto store = _address(index);
         StubBodyBuilder lowered;
         lowered.Seek(_distance(store, island));
         _matcher.EmitOutOfLine(lowered, _bytes(index));
         lowered.JumpTo(_distance(_end(index), island));
-        placement.Sites.push_back(_site(island, kJmpRel32.Size, lowered.Finish()));
+        placement.Sites.push_back(_site(island, islandLength, lowered.Finish()));
         placement.ReplacementLength = placement.Sites.back().Body.size();
         placement.Claimed.push_back(index);
 
-        const auto offset = _matches[index].Offset;
-        std::fill_n(_seg.begin() + static_cast<std::ptrdiff_t>(offset), _matches[index].Length, Amd64OnlySubstitutionTable::kTrapFill);
-        _seg[offset] = X64OpcodeConstants::OneByteJmpRel8;
-        _seg[offset + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(_distance(island, store + kShortJumpSize)));
+        const auto jump = ShortJumpOver(_matches[index].Length, _distance(island, store));
+        std::copy(jump.begin(), jump.end(), _seg.begin() + static_cast<std::ptrdiff_t>(_matches[index].Offset));
     }
 };
 

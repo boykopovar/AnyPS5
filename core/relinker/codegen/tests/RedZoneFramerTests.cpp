@@ -1772,6 +1772,54 @@ void readsJumpTablesAndReachesShortStoresThroughPadding() {
     }
 }
 
+void fillsTheRestOfAShortStoreBehindItsJump(const std::uint8_t last) {
+    std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x89, 0xd0, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x18,
+        0x48, 0x8d, 0x0d, 0x1c, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x77, last, 0xeb, 0x03, 0x89, 0x57, last,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3,
+    };
+    append(code, {0xed, 0xff, 0xff, 0xff, 0xf2, 0xff, 0xff, 0xff});
+    auto input = image({code});
+    input.functions.front().End -= 8;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.IslandStubs == 1 && report.MovedBlocks == 0 && displacements.size() == 1, "the 3-byte store before a branch target was not reached through padding");
+    const auto& hop = displacements.front();
+    require(hop.Offset == input.functions.front().Begin - Base + 46 && hop.Bytes.size() == 3 && hop.Bytes[0] == 0xeb && hop.Bytes[2] == 0xcc, "the last byte of a guarded store stayed behind its jump, where a later scan reads it as a segment prefix of the next instruction");
+}
+
+void fillsTheRestOfTheInstructionAnIslandCuts() {
+    const std::vector<std::uint8_t> load{0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<std::uint8_t> code;
+    for (int index = 0; index < 13; ++index) append(code, load);
+    const auto body = code.size();
+    append(code, {
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x89, 0xd0, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x18,
+        0x48, 0x8d, 0x0d, 0xa1, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x77, 0x65, 0xeb, 0x03, 0x89, 0x57, 0x65,
+    });
+    const auto block = code.size();
+    append(code, {0x48, 0x89, 0xf1});
+    for (int index = 0; index < 13; ++index) append(code, load);
+    append(code, {0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3});
+    append(code, {0x68, 0xff, 0xff, 0xff, 0x6d, 0xff, 0xff, 0xff});
+    auto input = image({code});
+    input.functions.front().End -= 8;
+    const auto start = input.functions.front().Begin - Base;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.IslandStubs == 1 && report.MovedBlocks == 1, "no block was moved out of the way of a 3-byte store far from any padding");
+    const auto island = std::find_if(sites.begin(), sites.end(), [&](const auto& site) { return site.Offset == start + block + 5; });
+    require(displacements.size() == 1 && displacements[0].Offset == start + body + 46 && island != sites.end() && island->Length == 8, "the end of an instruction moved for an island stayed behind the island's jump");
+}
+
 void leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved() {
     auto code = SwitchWithShortStores;
     const std::vector<std::uint8_t> checkThenMask{0x89, 0xd0, 0x83, 0xf8, 0x01, 0x77, 0x19, 0x83, 0xe0, 0x01};
@@ -2952,6 +3000,9 @@ int main() {
         guardsLeavesTooShortToFrame();
         keepsTheEncodingOfRspOperandsCarriedAfterAGuardedStore();
         readsJumpTablesAndReachesShortStoresThroughPadding();
+        fillsTheRestOfAShortStoreBehindItsJump(0x64);
+        fillsTheRestOfAShortStoreBehindItsJump(0x65);
+        fillsTheRestOfTheInstructionAnIslandCuts();
         skipsSwitchesWhoseTableIsUnknownForWidening();
         keepsJumpsThroughLoadedPointersUnresolved();
         keepsJumpsUnresolvedWhenOnlyAnotherRegisterAddressesATable();

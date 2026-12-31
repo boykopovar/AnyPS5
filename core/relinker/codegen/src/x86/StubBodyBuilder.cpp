@@ -329,6 +329,17 @@ void StubBodyBuilder::Advance(const std::size_t length) {
     _siteOffset += static_cast<std::int64_t>(length);
 }
 
+std::vector<std::uint8_t> ShortJumpOver(const std::size_t length, const std::int64_t distance) {
+    constexpr std::size_t kShortJumpSize = 2;
+    const auto displacement = distance - static_cast<std::int64_t>(kShortJumpSize);
+    if (length < kShortJumpSize || displacement < std::numeric_limits<std::int8_t>::min() || displacement > std::numeric_limits<std::int8_t>::max())
+        throw CodegenException("A short jump does not fit its instruction or its target");
+    std::vector<std::uint8_t> bytes(length, kTrapFill);
+    bytes[0] = X64OpcodeConstants::OneByteJmpRel8;
+    bytes[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(displacement));
+    return bytes;
+}
+
 void StubBodyBuilder::_rel32(const std::initializer_list<std::uint8_t> opcode, const std::int64_t siteTarget) {
     _bytes.insert(_bytes.end(), opcode);
     const auto displacement = _bytes.size();

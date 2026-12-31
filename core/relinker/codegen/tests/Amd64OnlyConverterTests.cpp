@@ -1166,7 +1166,8 @@ void converterWideStoreWindows() {
     require(moved.Offset == 0x20C && moved.Length == 8 && body(moved) == expected && moved.Relocations.size() == 1 && moved.Relocations[0].SiteTarget == 16, "The instructions under the island were not moved and continued after it");
     expected = halves;
     expected.insert(expected.end(), {0xE9, 0, 0, 0, 0});
-    require(lowered.Offset == 0x214 && lowered.Length == 5 && body(lowered) == expected && lowered.Relocations.size() == 1 && lowered.Relocations[0].SiteTarget == -11, "The island does not store both halves and return after the original store");
+    require(lowered.Offset == 0x214 && body(lowered) == expected && lowered.Relocations.size() == 1 && lowered.Relocations[0].SiteTarget == -11, "The island does not store both halves and return after the original store");
+    require(lowered.Length == 8, "The end of an instruction moved for an island stayed behind the island's jump");
     require(Bytes(island.Bytes.begin() + 0x205, island.Bytes.begin() + 0x209) == Bytes{0xEB, 0x0D, 0xCC, 0xCC}, "The 256-bit store was not replaced by a short jump to its island");
 
     requireFailure([&] { (void)convert(withStore({0xE8, 0x00, 0x00, 0x00, 0x00}, {0xC3, 0xEB, 0xFD})); }, "A 256-bit store with no room for a stub jump was kept");
@@ -1392,6 +1393,13 @@ void converterIslandIndirectEntries() {
             require(site.Offset >= entry || site.Offset + site.Length <= entry, "An island covered the entry of a function that follows a jump and its padding");
         require(result.Trampolines[0].Offset == entry, "An island next to a function that follows a jump and its padding did not start at its entry");
     }
+}
+
+void shortJumpOverInstructions() {
+    require(Codegen::ShortJumpOver(4, 129) == Bytes{0xEB, 0x7F, 0xCC, 0xCC} && Codegen::ShortJumpOver(2, -126) == Bytes{0xEB, 0x80}, "A short jump does not reach both ends of its range or leaves bytes of the instruction it replaces");
+    requireFailure([] { (void)Codegen::ShortJumpOver(4, 130); }, "A short jump past 127 bytes was written");
+    requireFailure([] { (void)Codegen::ShortJumpOver(4, -127); }, "A short jump past -128 bytes was written");
+    requireFailure([] { (void)Codegen::ShortJumpOver(1, 16); }, "A short jump was written over a 1-byte instruction");
 }
 
 void converterIslandInTrapPadding() {
@@ -3514,6 +3522,7 @@ int main() {
         converterWideStoreIslandAcrossInt64Max();
         converterIslandIndirectEntries();
         converterIslandInTrapPadding();
+        shortJumpOverInstructions();
         converterIslandAfterTargetedReturn();
         converterClaimedFollower();
         converterJumpTableTargets();

@@ -1,6 +1,7 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/CodegenException.hpp>
 #include <codegen/IInstructionScanner.hpp>
+#include <codegen/x86/StubBodyBuilder.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -2506,10 +2507,16 @@ void frameSegment(
                     addSite(g.Begin, g.End, std::move(stub.first), std::move(stub.second));
                     continue;
                 }
-                addSite(*g.Island, *g.Island + kJumpBytes, std::move(stub.first), std::move(stub.second));
+                auto islandEnd = *g.Island + kJumpBytes;
+                if (g.Moved) {
+                    auto last = g.Moved->first;
+                    while (body[last].Offset + body[last].Length < islandEnd) ++last;
+                    islandEnd = body[last].Offset + body[last].Length;
+                }
+                addSite(*g.Island, islandEnd, std::move(stub.first), std::move(stub.second));
                 if (g.Moved) taken.emplace_back(body[g.Moved->first].Offset, body[g.Moved->second - 1].Offset + body[g.Moved->second - 1].Length);
                 taken.emplace_back(g.Begin, g.End);
-                displacements.push_back({ph.Offset + g.Begin, {0xeb, static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin + 2)))}});
+                displacements.push_back({ph.Offset + g.Begin, ShortJumpOver(g.End - g.Begin, static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin))});
                 ++report.IslandStubs;
             }
             for (auto& [begin, block] : moved) {
