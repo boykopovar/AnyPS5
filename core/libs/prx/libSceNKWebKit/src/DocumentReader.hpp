@@ -40,11 +40,12 @@ public:
     DocumentReader(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, std::string caller);
 
     DocumentFindings Read(std::span<const std::uint8_t> bytes, bool isComplete);
-    void Break() { parser.reset(); }
+    void Break();
     void Stop();
 
     Dom::Document& Document() const { return *document; }
     const DocumentEncoding& KnownEncoding() const { return decoder.KnownEncoding(); }
+    bool HoldsText() const { return !decoder.HasDecided(); }
     bool IsReading() const { return static_cast<bool>(parser); }
 
 private:

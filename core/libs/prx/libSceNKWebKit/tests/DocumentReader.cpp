@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
@@ -196,6 +197,33 @@ void TestStops() {
     Require(stop("<p><img src=x></p><frameset></frameset>") == "Document reader tests: a document with the element img not implemented");
 }
 
+void TestEncodingOverPieces() {
+    const auto title = [](std::initializer_list<std::string_view> pieces, std::string_view encoding = {}) {
+        Page page(encoding);
+        for (const auto piece : pieces) page.Add(piece);
+        return page.End().TakeTitles();
+    };
+    const std::string_view asUtf8 = "'\xc3\xa9' ", asWindows1252 = "'\xc3\x83\xc2\xa9' ";
+    Require(title({"<meta c", "harset=utf-8><title>\xc3\xa9</title>"}) == asWindows1252);
+    Require(title({"<meta ch", "arset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<title>\xc3\xa9", "</title>", "<meta char", "set=utf-8>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' encoding='windows-1252'?>", "<meta charset=utf-8><title>\xc3\xa9</title>"}) == asWindows1252);
+    Require(title({"<?xml version='1.0' encoding='windows-1252'?><meta charset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' enc", "oding='utf-8'?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' enc", "oding='utf-8'", "?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' encoding='windows-1252'", "?><meta charset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml ", "version='1.0' encoding='utf-8'?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"a", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
+    Require(title({"a", "b", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
+    Require(title({"abc", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asWindows1252);
+    Require(title({"\xef", "\xbb", "\xbf<title>\xc3\xa9</title>"}) == asUtf8);
+
+    Page marked("windows-1252");
+    marked.Add("\xe9").Add("\xef\xbb\xbfx").End("\xef\xbb\xbf\xc3\xa9");
+    Require(marked.Tree() == "quirks html(head body('\\u00e9x\\ufeff\\u00e9'))");
+    Require(EncodeUtf8(marked.reader.KnownEncoding().name) == "UTF-8" && !marked.reader.KnownEncoding().isDefault);
+}
+
 void TestNeedsOverPieces() {
     const auto stop = [](std::initializer_list<std::string_view> pieces) -> std::string {
         Page page("utf-8");
@@ -247,6 +275,54 @@ void TestPlacedElements() {
     Require(placed("<p><html a=b><body c=d>") == "html head body p html body ");
 }
 
+void TestUncheckedElements() {
+    UncheckedElements unchecked;
+    const auto note = [&](Dom::Element& element) { unchecked.elements.emplace_back(&element); };
+    const auto document = Dom::CreateDocument(true, {true, false, "Document reader tests", {}, nullptr, {}, note}, {});
+    Html::DocumentParser parser(*document);
+    const auto check = [&](std::u16string_view text, std::size_t placed, std::size_t left) {
+        parser.Append(text);
+        Require(unchecked.elements.size() == placed);
+        CheckDocument(*document, unchecked, {}, "Document reader tests");
+        Require(unchecked.elements.size() == left);
+    };
+    check(u"<p>a<b>b", 5, 0);
+    check(u"c", 0, 0);
+    check(u"</b><i>d", 1, 0);
+    check(u"<style>p{", 1, 1);
+    check(u"}", 1, 1);
+    check(u"</style>", 1, 0);
+    unchecked = {};
+}
+
+void TestDocumentsAreFreed() {
+    const auto count = Dom::AllDocumentsMap().KeyCount();
+    for (const std::string_view text : {"<picture><source srcset=a></picture>", "<style>p{", "<svg><style>p{", "<p>x"}) {
+        for (const bool isStopped : {false, true}) {
+            Page page("utf-8");
+            page.Add(text);
+            Require(Dom::AllDocumentsMap().KeyCount() == count + 1);
+            if (isStopped) page.reader.Stop();
+        }
+        Require(Dom::AllDocumentsMap().KeyCount() == count);
+        Dom::Ref<Dom::Document> document;
+        {
+            Page page("utf-8");
+            page.Add(text);
+            document = Dom::Ref<Dom::Document>(&page.reader.Document());
+        }
+        Require(Dom::AllDocumentsMap().KeyCount() == count + 1);
+        document = nullptr;
+        Require(Dom::AllDocumentsMap().KeyCount() == count);
+    }
+    try {
+        Page("utf-8").Add("<picture><source srcset=a><img>");
+        Require(false);
+    } catch (const std::runtime_error&) {
+    }
+    Require(Dom::AllDocumentsMap().KeyCount() == count);
+}
+
 }  // namespace
 
 int main() {
@@ -258,8 +334,11 @@ int main() {
             TestTitles();
             TestInsecureContent();
             TestStops();
+            TestEncodingOverPieces();
             TestNeedsOverPieces();
+            TestUncheckedElements();
             TestPlacedElements();
+            TestDocumentsAreFreed();
         }
         ProgramSdkVersion::Set(0);
     } catch (const std::exception& error) {

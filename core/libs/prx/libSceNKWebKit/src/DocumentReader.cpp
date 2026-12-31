@@ -69,8 +69,13 @@ Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const Doc
     const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), {}, settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
         source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), WtfAbi::MakeString(source.policy), WtfAbi::MakeString(source.reportOnlyPolicy), settings.policyBypassingSchemes, source.lastModified};
     if (!source.isMarkup) return Html::CreateTextDocument({true, false, caller, page, pageSettings}, source.url);
-    const auto willRemoveBody = [settings, caller, unchecked](const Dom::Document& document) { CheckDocument(document, *unchecked, settings, caller); };
-    const auto didPlaceElement = [unchecked](Dom::Element& element) { unchecked->elements.emplace_back(&element); };
+    const std::weak_ptr<UncheckedElements> known = unchecked;
+    const auto willRemoveBody = [settings, caller, known](const Dom::Document& document) {
+        if (const auto elements = known.lock()) CheckDocument(document, *elements, settings, caller);
+    };
+    const auto didPlaceElement = [known](Dom::Element& element) {
+        if (const auto elements = known.lock()) elements->elements.emplace_back(&element);
+    };
     return Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, willRemoveBody, didPlaceElement}, source.url);
 }
 
@@ -88,8 +93,9 @@ DocumentReader::DocumentReader(const DocumentSource& source, const DocumentSetti
 DocumentFindings DocumentReader::Read(std::span<const std::uint8_t> bytes, bool isComplete) {
     const auto insecureContent = Dom::UnsupportedStateOf(*document).insecureContent;
     const bool hadDecided = decoder.HasDecided();
+    const auto knownBefore = KnownEncoding().decodedAs;
     const auto text = decoder.Read(bytes, isComplete);
-    if (!hadDecided && decoder.HasDecided()) {
+    if (hadDecided != decoder.HasDecided() || knownBefore != KnownEncoding().decodedAs) {
         if (isMarkup) RequireEncoding(KnownEncoding(), settings, caller);
         Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
     }
@@ -103,6 +109,11 @@ DocumentFindings DocumentReader::Read(std::span<const std::uint8_t> bytes, bool 
     }
     if (insecureContent == Dom::InsecureContent::None) findings.insecureContent = Dom::UnsupportedStateOf(*document).insecureContent;
     return std::exchange(findings, {});
+}
+
+void DocumentReader::Break() {
+    parser.reset();
+    *unchecked = {};
 }
 
 void DocumentReader::Stop() {

@@ -114,9 +114,11 @@
 #include <cstddef>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace NKWebKit {
@@ -129,6 +131,7 @@ constexpr char16_t kReplacement = 0xfffd;
 constexpr std::size_t kNotFound = std::u16string_view::npos;
 constexpr std::size_t kUnconditionallyCheckedLength = 1024;
 constexpr std::size_t kShortestDeclaration = 8;
+constexpr std::size_t kLongestMark = 3;
 
 constexpr std::array<char16_t, 32> kWindows1252 = {
     0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f,
@@ -306,11 +309,8 @@ std::size_t SkipControls(std::u16string_view text, std::size_t index) {
     return index;
 }
 
-std::u16string ReadXmlEncoding(std::u16string_view start) {
+std::u16string ReadXmlEncoding(std::u16string_view declaration) {
     constexpr auto word = u"encoding"sv;
-    const auto end = start.find(u'>');
-    if (!start.starts_with(u"<?xml") || end == kNotFound) return {};
-    const auto declaration = start.substr(0, end);
     auto index = declaration.find(word);
     if (index == kNotFound) return {};
     index = SkipControls(declaration, index + word.size());
@@ -373,29 +373,6 @@ void EnterElement(Html::Tokenizer& tokenizer, std::u16string_view name) {
     else if (std::ranges::find(kRawTextElements, name) != std::end(kRawTextElements)) tokenizer.SetRawtextState();
 }
 
-std::optional<std::u16string> FindMetaEncoding(std::u16string_view text) {
-    Html::InputStream input;
-    Html::Tokenizer tokenizer;
-    input.Append(text);
-    bool isInHead = true;
-    while (auto* token = tokenizer.NextToken(input)) {
-        const bool isStart = token->type == Html::TokenType::StartTag;
-        if (isStart || token->type == Html::TokenType::EndTag) {
-            const auto& name = token->data;
-            if (isStart) {
-                EnterElement(tokenizer, name);
-                if (name == u"meta") {
-                    if (auto encoding = EncodingFromMeta(token->attributes); !encoding.empty()) return encoding;
-                }
-            }
-            if (std::ranges::find(kHeadElements, name) == std::end(kHeadElements) && !(isStart && (name == u"html" || name == u"head"))) isInHead = false;
-        }
-        token->Clear();
-        if (!isInHead && text.size() - input.Length() >= kUnconditionallyCheckedLength) return u"";
-    }
-    return std::nullopt;
-}
-
 bool StartsWith(std::span<const std::uint8_t> bytes, std::string_view mark) {
     return bytes.size() >= mark.size() && std::equal(mark.begin(), mark.end(), bytes.begin(), [](char expected, std::uint8_t byte) { return static_cast<std::uint8_t>(expected) == byte; });
 }
@@ -455,6 +432,36 @@ std::u16string_view KnownNameOf(Encoding encoding) {
     return {};
 }
 
+class DocumentDecoder::MetaSearch {
+public:
+    std::optional<std::u16string> Continue(std::span<const std::uint8_t> piece) {
+        input.Append(DecodeWindows1252(piece));
+        length += piece.size();
+        while (auto* token = tokenizer.NextToken(input)) {
+            const bool isStart = token->type == Html::TokenType::StartTag;
+            if (isStart || token->type == Html::TokenType::EndTag) {
+                const auto& name = token->data;
+                if (isStart) {
+                    EnterElement(tokenizer, name);
+                    if (name == u"meta") {
+                        if (auto encoding = EncodingFromMeta(token->attributes); !encoding.empty()) return encoding;
+                    }
+                }
+                if (std::ranges::find(kHeadElements, name) == std::end(kHeadElements) && !(isStart && (name == u"html" || name == u"head"))) isInHead = false;
+            }
+            token->Clear();
+            if (!isInHead && length - input.Length() >= kUnconditionallyCheckedLength) return u"";
+        }
+        return std::nullopt;
+    }
+
+private:
+    Html::InputStream input;
+    Html::Tokenizer tokenizer;
+    std::size_t length = 0;
+    bool isInHead = true;
+};
+
 DocumentDecoder::DocumentDecoder(std::u16string name, std::u16string defaultEncoding, bool isMarkup)
     : isMarkup(isMarkup) {
     if (!name.empty()) {
@@ -466,51 +473,65 @@ DocumentDecoder::DocumentDecoder(std::u16string name, std::u16string defaultEnco
     encoding = {std::move(defaultEncoding), known, true, known == Encoding::Windows1252 || known == Encoding::Utf8};
 }
 
+DocumentDecoder::~DocumentDecoder() = default;
+
 std::u16string DocumentDecoder::Read(std::span<const std::uint8_t> bytes, bool isComplete) {
-    if (!hasDecided) {
-        hasDecided = decide(bytes, isComplete);
-        if (!hasDecided) return {};
-        readLength = encoding.markLength;
+    if (const auto piece = bytes.subspan(seenLength); !piece.empty()) {
+        if (!hasCheckedMark) useMark(bytes);
+        hasDecided = hasDecided || !isMarkup || !encoding.isDefault || useDeclared(bytes, piece);
+        seenLength = bytes.size();
     }
-    if (!encoding.isSupported) return {};
+    hasDecided = hasDecided || isComplete;
+    if (!hasDecided || !encoding.isSupported) return {};
     auto unread = bytes.subspan(readLength);
     if (!isComplete) unread = unread.first(unread.size() - UnfinishedLength(unread, encoding.decodedAs));
     readLength += unread.size();
     return *Decode(unread, encoding.decodedAs);
 }
 
-bool DocumentDecoder::decide(std::span<const std::uint8_t> bytes, bool isComplete) {
-    useMark(bytes);
-    if (encoding.markLength || !encoding.isDefault || !isMarkup) return isComplete || !bytes.empty();
-    return useDeclared(bytes, isComplete);
-}
-
 void DocumentDecoder::useMark(std::span<const std::uint8_t> bytes) {
-    if (StartsWith(bytes, "\xef\xbb\xbf")) encoding = {u"UTF-8", Encoding::Utf8, false, true, 3};
-    else if (StartsWith(bytes, "\xff\xfe")) encoding = {u"UTF-16LE", Encoding::Utf16LittleEndian, false, true, 2};
-    else if (StartsWith(bytes, "\xfe\xff")) encoding = {u"UTF-16BE", Encoding::Utf16BigEndian, false, true, 2};
+    const auto start = hasDecided ? seenLength : 0;
+    const auto searched = bytes.subspan(start);
+    const auto useMarked = [&](std::u16string name, Encoding known, std::size_t markLength) {
+        encoding = {std::move(name), known};
+        readLength = start + markLength;
+        hasCheckedMark = true;
+    };
+    if (StartsWith(searched, "\xef\xbb\xbf")) useMarked(u"UTF-8", Encoding::Utf8, 3);
+    else if (StartsWith(searched, "\xff\xfe")) useMarked(u"UTF-16LE", Encoding::Utf16LittleEndian, 2);
+    else if (StartsWith(searched, "\xfe\xff")) useMarked(u"UTF-16BE", Encoding::Utf16BigEndian, 2);
+    else hasCheckedMark = searched.size() >= kLongestMark;
 }
 
-bool DocumentDecoder::useDeclared(std::span<const std::uint8_t> bytes, bool isComplete) {
-    if (bytes.size() < kShortestDeclaration) return isComplete;
-    if (StartsWith(bytes, "<\0?\0x\0"sv)) {
-        encoding = {u"UTF-16LE", Encoding::Utf16LittleEndian};
-        return true;
+bool DocumentDecoder::useDeclared(std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> piece) {
+    if (!metaSearch) {
+        if (bytes.size() < kShortestDeclaration) return false;
+        if (StartsWith(bytes, "<\0?\0x\0"sv)) {
+            encoding = {u"UTF-16LE", Encoding::Utf16LittleEndian};
+            return true;
+        }
+        if (StartsWith(bytes, "\0<\0?\0x"sv)) {
+            encoding = {u"UTF-16BE", Encoding::Utf16BigEndian};
+            return true;
+        }
+        if (StartsWith(bytes, "<?xml")) {
+            const auto unsearched = seenLength < kShortestDeclaration ? bytes : piece;
+            const auto end = std::ranges::find(unsearched, '>');
+            if (end == unsearched.end()) return false;
+            if (auto declared = ReadXmlEncoding(DecodeWindows1252(bytes.first(bytes.size() - (unsearched.end() - end)))); !declared.empty()) use(std::move(declared));
+        }
+        metaSearch = std::make_unique<MetaSearch>();
     }
-    if (StartsWith(bytes, "\0<\0?\0x"sv)) {
-        encoding = {u"UTF-16BE", Encoding::Utf16BigEndian};
-        return true;
-    }
-    const auto text = DecodeWindows1252(bytes);
-    const auto found = FindMetaEncoding(text);
-    if (!found && !isComplete) return false;
-    auto declared = found.value_or(u"");
-    if (declared.empty()) declared = ReadXmlEncoding(text);
-    if (declared.empty()) return true;
+    auto found = metaSearch->Continue(piece);
+    if (!found) return false;
+    if (!found->empty()) use(std::move(*found));
+    return true;
+}
+
+void DocumentDecoder::use(std::u16string declared) {
     const auto known = EncodingOf(declared);
     const bool isUtf16 = known == Encoding::Utf16LittleEndian || known == Encoding::Utf16BigEndian;
     encoding = {std::move(declared), isUtf16 ? Encoding::Utf8 : known, false, known != Encoding::Unknown};
-    return true;
 }
 
 const void* QueryEncodingOf(std::u16string_view knownEncoding) {
