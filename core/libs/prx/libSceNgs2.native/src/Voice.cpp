@@ -642,7 +642,7 @@ void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack) {
 
 static Ngs2ParamControl CopyParam(const Ngs2VoiceParamHeader& param) {
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(&param);
-    return {{bytes, bytes + param.size}};
+    return {{bytes, bytes + std::max<std::size_t>(param.size, sizeof(Ngs2VoiceParamHeader))}};
 }
 
 static bool SetupPending(const Ngs2Voice& voice) {

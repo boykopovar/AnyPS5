@@ -1317,6 +1317,18 @@ static void TestBufferedCustomChannelMixer() {
         mixer.level[0][0] = first ? 0.5f : 0.25f;
         Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER, mixer);
     });
+    for (std::uint16_t size = 0; size < sizeof(Ngs2VoiceParamHeader); ++size) {
+        RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, [size](std::uintptr_t voice, bool first) {
+            if (first) {
+                Ngs2CustomVoiceChannelMixerParam mixer{};
+                mixer.level[0][0] = 0.5f;
+                Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER, mixer);
+                return;
+            }
+            const Ngs2VoiceParamHeader header{size, 0, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER};
+            Require(sceNgs2VoiceControl(voice, &header) == SCE_NGS2_OK);
+        });
+    }
 }
 
 static void TestBufferedCustomFilter() {
