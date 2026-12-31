@@ -145,6 +145,15 @@ LegacyDeviceRef<LegacyDeviceOrientationData> APS5_VABI _ZN7WebCore21DeviceOrient
     return LegacyDeviceRef<LegacyDeviceOrientationData>(data);
 }
 
+LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6createEv() {
+    auto* data = Allocate<LegacyDeviceMotionData>();
+    data->acceleration = nullptr;
+    data->accelerationIncludingGravity = nullptr;
+    data->rotationRate = nullptr;
+    data->interval = {};
+    return LegacyDeviceRef<LegacyDeviceMotionData>(data);
+}
+
 LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6createEON3WTF6RefPtrINS0_12AccelerationENS1_13DumbPtrTraitsIS3_EEEES7_ONS2_INS0_12RotationRateENS4_IS8_EEEENS1_8OptionalIdEE(
     LegacyDeviceMotionVector** acceleration, LegacyDeviceMotionVector** accelerationIncludingGravity, LegacyDeviceMotionVector** rotationRate,
     const LegacyOptionalDouble* interval) {

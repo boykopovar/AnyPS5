@@ -232,9 +232,21 @@ static void TestMotion() {
     kept->deref();
 }
 
+void TestMotionDefault() {
+    const LegacyDeviceRef<LegacyDeviceMotionData> first = _ZN7WebCore16DeviceMotionData6createEv();
+    const LegacyDeviceRef<LegacyDeviceMotionData> second = _ZN7WebCore16DeviceMotionData6createEv();
+    Require(first.ptr != nullptr && second.ptr != nullptr && first.ptr != second.ptr);
+    Require(first.ptr->refCount == 1);
+    Require(first.ptr->acceleration == nullptr);
+    Require(first.ptr->accelerationIncludingGravity == nullptr);
+    Require(first.ptr->rotationRate == nullptr);
+    Require(!first.ptr->interval.engaged && first.ptr->interval.value == 0);
+}
+
 int main() {
     TestOrientation();
     TestMotion();
+    TestMotionDefault();
     std::puts("libSceNKWebKit device motion data tests passed");
     return 0;
 }
