@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
@@ -4470,6 +4471,7 @@ void verifyTableRepeatCounter() {
     capture(Entries / 2u);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     capture(Entries, true);
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
     std::cout << "table repeat captures passed\n";
 }
 
