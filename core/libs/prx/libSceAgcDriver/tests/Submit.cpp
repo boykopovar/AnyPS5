@@ -876,6 +876,41 @@ void testLabelTakenAndResetByALargeStore() {
     check(early.empty(), ("a label its own queue had taken and reset with a large store satisfied the queue's next wait, or the wait expired:" + early).c_str());
 }
 
+bool waitHoldsBehindFillOfItsLabel(std::uint32_t queue, std::uint32_t resetBytes) {
+    alignas(64) static volatile std::uint32_t gate = 0, second = 0;
+    gate = 0;
+    second = 0;
+    constexpr std::uint32_t fillBytes = 4u << 20u, blockBytes = fillBytes + (1u << 20u);
+    auto* block = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
+    auto* label = static_cast<volatile std::uint32_t*>(block + (fillBytes + resetBytes / 2) / 4);
+    auto reset = dataFill(block + fillBytes / 4, 0, resetBytes);
+    reset[1] |= 0x80000000u;
+    submit(queue, commands(dataFill(block, 0, blockBytes)));
+    AgcDriverWaitIdle_nid_postfix();
+    submit(queue, commands(waitEqual(&gate, 1), waitEqual(label, 1), dataFill(block, 0x5a5a5a5au, fillBytes), reset, waitEqual(label, 1), writeData(&second, 1)));
+    submit(queue == 0 ? 0x20u : 0u, commands(writeData(label, 1)));
+    waitFor(label, 1, "producer label never landed");
+    gate = 1;
+    waitFor(label, 0, "the consumer's reset of the label by a fill never landed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool held = second == 0;
+    submit(queue == 0 ? 0x20u : 0u, commands(writeData(label, 1)));
+    waitFor(&second, 1, "the consumer did not resume after a new producer label");
+    AgcDriverWaitIdle_nid_postfix();
+    GuestHeap::GuestHeapFree_nid_postfix(block);
+    return held;
+}
+
+void testLabelResetByAFillBeforeItLanded() {
+    std::string early;
+    for (const std::uint32_t queue : {0x20u, 0u}) {
+        for (const std::uint32_t bytes : {256u, 65536u, 131072u}) {
+            if (!waitHoldsBehindFillOfItsLabel(queue, bytes)) early += (early.empty() ? "" : ", ") + std::to_string(bytes) + " bytes on queue " + std::to_string(queue);
+        }
+    }
+    check(early.empty(), ("a wait passed on a label value a DMA_DATA fill of its own queue had already reset, or the wait expired: " + early).c_str());
+}
+
 void testLabelResetByItsQueueBeforeItLanded() {
     labelResetByItsQueueBeforeItLanded(false, 0);
 }
@@ -1514,6 +1549,7 @@ int main(int argc, char** argv) {
         testLargeDataFill();
         testLabelResetByItsQueueBeforeItLanded();
         testWideLabelPartlyResetByItsQueueBeforeItLanded();
+        testLabelResetByAFillBeforeItLanded();
         testSmallCopyBehindPendingSource();
         testGpuClockCopyBehindGpuWork();
         testRegisterList();

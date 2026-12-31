@@ -657,6 +657,11 @@ public:
         std::array<std::vector<std::uint32_t>, 2> sinceCovered;
     };
     static OwnLabel UnlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue);
+    struct StoreOrigin {
+        std::uint32_t queue;
+        std::uint64_t stamp;
+    };
+    void NotePendingQueueFill(std::uint64_t address, std::size_t bytes, std::uint32_t word, const StoreOrigin& origin);
     static bool WideLabelIn(std::uint64_t address, std::size_t bytes);
     static bool LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes);
     enum class OwnLabelLookup : std::uint8_t { NotLabels, Served, Refused };
@@ -1021,6 +1026,7 @@ private:
         // Dword addresses this batch noted in the label table (removed when it finishes).
         std::vector<std::uint64_t> labelDwords;
         std::vector<std::multimap<std::uint64_t, WideLabel>::iterator> wideLabels;
+        std::vector<std::uint64_t> queueFills;
         // Labels stored by this batch's completion actions (see AfterCompletions); subtracted from
         // the lock-free pending count when the batch finishes, whether or not its completions ran.
         std::uint32_t completionLabelCount = 0;
@@ -1294,6 +1300,7 @@ private:
     std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
     static LabelEntry wideLabelEntry(const std::pair<const std::uint64_t, WideLabel>& label, std::uint64_t dword);
     std::vector<std::uint32_t> valuesSinceOwn(std::uint64_t dword, std::uint32_t queue) const;
+    std::optional<LabelEntry> queueFillDword(std::uint64_t dword) const;
     void coverLabel(const std::pair<const std::uint64_t, LabelEntry>& label);
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
@@ -1320,6 +1327,12 @@ private:
     // prefers them (its newest store in program order), every other lookup sees `labels` alone.
     std::map<std::uint64_t, LabelEntry> queuedLabels;
     std::multimap<std::uint64_t, LabelEntry> coveredLabels;
+    struct QueueFill {
+        std::uint64_t end;
+        LabelEntry entry;
+    };
+    std::map<std::uint64_t, QueueFill> queueFills;
+    std::atomic<std::size_t> recordedQueueFills{0};
     std::multimap<std::uint64_t, WideLabel> wideLabels;
     std::uint64_t wideLabelBytes = 0;
     std::uint64_t wideLabelSequence = 0;

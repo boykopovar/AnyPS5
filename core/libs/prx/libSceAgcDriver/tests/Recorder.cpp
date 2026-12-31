@@ -3121,6 +3121,57 @@ void unlandedOwnStoreWaitTests(Recorder& recorder) {
     Require(passes(waitPacket(&block[10], 1, ~0u), consumer), "an own large store held a wait after its batch was reaped");
 }
 
+void queueFillWaitTests(Recorder& recorder) {
+    const std::array<std::byte, 4> zero{};
+    const std::array<std::byte, 4> one{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    constexpr std::uint32_t consumer = 0x28, producer = 0, other = 0x29;
+    constexpr std::size_t FillBytes = 128;
+    alignas(16) static volatile std::uint32_t memory[64]{};
+    const auto at = [](std::size_t word) { return reinterpret_cast<std::uint64_t>(&memory[word]); };
+    const auto wait = [](std::size_t word) { return waitPacket(&memory[word], 1, ~0u); };
+    const auto fill = [&](std::size_t word, std::uint32_t value, std::uint64_t stamp, std::uint32_t queue) {
+        recorder.NotePendingQueueFill(at(word), FillBytes, value, {queue, stamp});
+    };
+    recorder.Sync();
+    for (auto& word : memory) word = 1;
+    fill(0, 0, 400, consumer);
+    Require(!ownStoreWaitPasses(wait(0), consumer) && !ownStoreWaitPasses(wait(31), consumer), "a wait passed on memory older than its own queue's unlanded fill");
+    Require(ownStoreWaitPasses(wait(32), consumer), "a fill held a wait on the dword behind its end");
+    Require(!ownStoreWaitPasses(waitPacket64(&memory[30], 0x100000001ull, ~0ull), consumer), "an 8-byte wait passed on memory older than its own queue's unlanded fill");
+    Require(ownStoreWaitPasses(wait(0), other), "a queue was held by the unlanded fill of another queue");
+    recorder.NoteLabel(at(4), zero, 401, producer);
+    Require(!ownStoreWaitPasses(wait(4), consumer), "a wait passed on memory older than its own queue's unlanded fill below another queue's store");
+    recorder.NoteLabel(at(4), one, 402, producer);
+    Require(ownStoreWaitPasses(wait(4), consumer), "another queue's store of the awaited value over a fill did not release the wait");
+    recorder.NoteLabel(at(6), one, 403, consumer);
+    Require(ownStoreWaitPasses(wait(6), consumer), "an own store of the awaited value over an own fill did not release the wait");
+    Require(!ownStoreWaitPasses(wait(8), consumer), "stores beside a dword ended the hold of an own fill over it");
+    fill(0, 1, 404, consumer);
+    Require(ownStoreWaitPasses(wait(8), consumer), "a wait was held although its own queue's newest fill writes the awaited value");
+    fill(0, 0, 405, consumer);
+    Require(!ownStoreWaitPasses(wait(6), consumer), "a wait passed on an own store that a later own fill replaces");
+    recorder.NotePendingWrite(at(8), 4);
+    Require(ownStoreWaitPasses(wait(8), consumer), "a fill held the wait after a write whose value is unknown");
+    recorder.NoteLabel(at(34), zero, 406, consumer);
+    fill(32, 0, 407, producer);
+    Require(ownStoreWaitPasses(wait(34), consumer), "another queue's fill over an own store held the wait");
+    fill(0, 0, 408, consumer);
+    recorder.Submit();
+    Require(!ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's fill in a submitted batch");
+    recorder.Sync();
+    Require(ownStoreWaitPasses(wait(0), consumer), "a fill whose batch finished held the wait");
+    fill(16, 0, 409, consumer);
+    recorder.NotePendingWrite(at(40), 4);
+    Require(ownStoreWaitPasses(wait(40), consumer), "a write of unknown value behind the start of a fill did not end its hold");
+    fill(0, 0, 410, consumer);
+    recorder.NoteLabel(at(60), one, 411, producer);
+    recorder.Submit();
+    fill(0, 0, 412, consumer);
+    recorder.SyncThrough(at(60), 4);
+    Require(recorder.PendingLabels() == 0 && !ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's fill after an earlier batch with the same fill was reaped");
+    recorder.Sync();
+}
+
 void coveredOwnStoreWaitTests(Recorder& recorder) {
     using AgcDriver::GuestMemory::TagGpuLockThread;
     const std::array<std::byte, 4> zero{};
@@ -25866,6 +25917,7 @@ int main(int argc, char** argv) {
             unlandedOwnLabelTests(recorder);
             unlandedOwnStoreWaitTests(recorder);
             coveredOwnStoreWaitTests(recorder);
+            queueFillWaitTests(recorder);
             std::cout << "Completion label storage and ordering tests passed\n";
             return 0;
         }
@@ -26369,6 +26421,7 @@ int main(int argc, char** argv) {
         unlandedOwnLabelTests(recorder);
         unlandedOwnStoreWaitTests(recorder);
         coveredOwnStoreWaitTests(recorder);
+        queueFillWaitTests(recorder);
         unchangedSinceTests();
         closeRaceTests(device, recorder);
         keyProofTests(device, recorder);

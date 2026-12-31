@@ -4706,7 +4706,7 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     return true;
 }
 
-bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t, 4> pattern) {
+bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t, 4> pattern, std::optional<Graphics::Recorder::StoreOrigin> origin) {
     if (!state->recorder || bytes == 0 || bytes % 16 != 0 || address % 16 != 0) return false;
     auto& recorder = *state->recorder;
     if (OpportunisticReap()) recorder.Reap();
@@ -4875,7 +4875,8 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     if (!deferred) record(context, recorder);
     if (deferred) ++deferredFills;
     phase(deferred ? deferMs : recordMs);
-    if (uniform) recorder.NotePendingWordFill(address, bytes, pattern[0]);
+    if (uniform && origin.has_value()) recorder.NotePendingQueueFill(address, bytes, pattern[0], *origin);
+    else if (uniform) recorder.NotePendingWordFill(address, bytes, pattern[0]);
     else recorder.NotePendingWrite(address, bytes);
     const auto generation = GuestMemory::MarkWritten(address, bytes);
     if (elideRepeats && generation != 0) {
