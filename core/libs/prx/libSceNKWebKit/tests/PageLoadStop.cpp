@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/tests/PageLoadServer.hpp"
 
 #include <algorithm>
+#include <thread>
 
 namespace {
 
@@ -435,6 +436,48 @@ void TestTextWithoutACharacter() {
     RequireText(contents, "");
 }
 
+void TestNeedInHeldText() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n";
+    for (const auto& [text, need] : {std::pair{"<title>T</title><img src=x>", "element img"}, {"<style>@import 'x';</style>", "style text @import"}, {"<?xml <iframe></iframe><iframe>", "element iframe"}}) {
+        server->Serve("held", {{head + text, true}});
+        NetworkScene scene;
+        scene.RunURL("a.html");
+        SetEncoding(scene, "windows-1252", true);
+        const auto* const shown = &DocumentOf(scene);
+        scene.Take();
+        scene.LoadURL("held");
+        RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the " + std::string(need) + " not implemented");
+        Require(scene.Take().find("\ncommit") == std::string::npos && &DocumentOf(scene) == shown);
+        RequireText(TitleOf(scene), "A");
+    }
+}
+
+void TestStopAfterANeed() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\n\r\n";
+    const auto requireNoOpenAnswer = [] {
+        for (int tries = 0; tries < 1000 && server->waitingAnswers; ++tries) {
+            RunUntilIdle();
+            std::this_thread::sleep_for(1ms);
+        }
+        Require(!server->waitingAnswers);
+    };
+    requireNoOpenAnswer();
+    server->Serve("need", {{head + "<title>T</title><p>x", true, "<img src=x>"}});
+    NetworkScene scene;
+    scene.LoadURL("need");
+    scene.RunUntil({"\ncommit"});
+    RunUntilIdle();
+    scene.Take();
+    server->SendRest();
+    RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the element img not implemented");
+    Require(server->waitingAnswers == 1 && scene.Take().find("\nbroken") == std::string::npos);
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+    RequirePart(scene.Take(), "\nbroken WebKitErrorDomain 302 'Load request cancelled' need");
+    requireNoOpenAnswer();
+    RequireText(TitleOf(scene), "T");
+}
+
 void TestTitleThatIsRemoved() {
     ServeInParts("removed", "<div><title>a</title>", "<frameset></frameset>");
     NetworkScene scene;
@@ -474,5 +517,5 @@ void TestSettingsWhileArriving() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestNeedInHeldText, &TestStopAfterANeed, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
 }

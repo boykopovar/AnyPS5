@@ -1973,6 +1973,11 @@ std::pair<DocumentFindings, DocumentFindings> PageLoader::webPageCommitDocument(
     load->settings = documentSettings();
     auto content = std::make_unique<DocumentReader>(load->source, load->settings, load->pageSettings ? &load->pageSettings->Started() : nullptr, kPageLoad);
     auto found = content->Read(load->source.bytes, false);
+    if (!isComplete && content->HoldsText()) {
+        auto held = load->source;
+        held.encoding = KnownNameOf(Encoding::Windows1252);
+        DocumentReader(held, load->settings, load->pageSettings ? &load->pageSettings->Started() : nullptr, kPageLoad).Read(held.bytes, false);
+    }
     auto foundAtEnd = isComplete ? content->Read(load->source.bytes, true) : DocumentFindings();
     load->content = std::move(content);
     const bool showsOwnPage = link->document && !link->document->IsAlternate();
