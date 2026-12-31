@@ -1,11 +1,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
+#include "SplitStateAbi.hpp"
 #include "VulkanTestDevice.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -175,9 +177,13 @@ bool DecoratesNonUniform(std::span<const std::uint32_t> words) {
     return false;
 }
 
+std::vector<std::uint32_t> splitPlan;
+
 RecompileRequest Request(const AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t wave, std::uint32_t lanes, std::span<const std::uint32_t> userData, const std::array<MemoryRegion, 1>& regions) {
     const ShaderComputeStageInfo compute{{lanes, 1u, 1u}, 0u, {false, false, false}, false, 1u};
-    return {{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {wave, 0u, userData, compute, std::nullopt, std::nullopt, regions}, device.Target(), {0u, 0u, 0u, 128u}};
+    RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {wave, 0u, userData, compute, std::nullopt, std::nullopt, regions}, device.Target(), {0u, 0u, 0u, 128u}};
+    request.context.splitState = splitPlan;
+    return request;
 }
 
 std::array<std::uint32_t, 20> UserData(GuestData& data, std::uint32_t lanes, std::uint32_t records = Records) {
@@ -245,7 +251,9 @@ Outcome Dispatch(AgcDriver::VulkanDevice& device, const std::vector<RecompileRes
     StderrCapture capture;
     try {
         for (const auto& shader : shaders) {
+            if (!splitPlan.empty()) device.SetSplitSlice(AgcDriver::VulkanDevice::SplitSlice{shader.splitStateLanes, 0u, 1u, SplitStateAbi::TotalSlots(0u)});
             device.Dispatch(shader, 1u, 1u, 1u);
+            device.SetSplitSlice(std::nullopt);
             device.SubmitRecorded(false);
         }
         device.WaitIdle();
@@ -398,7 +406,11 @@ void RequireActiveInvalidKey(AgcDriver::VulkanDevice& device, std::uint32_t mode
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--masked-invalid-table-only"), "unknown waterfall test argument");
+        const std::string_view argument = argc == 2 ? argv[1] : "";
+        const bool maskedOnly = argument == "--masked-invalid-table-only";
+        const bool sharedReads = argument == "--shared-reads";
+        Require(argc == 1 || maskedOnly || sharedReads, "unknown waterfall test argument");
+        if (sharedReads) splitPlan = SplitStateAbi::Encode({});
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (device->Target().subgroupSize < 32u) {
@@ -413,7 +425,7 @@ int main(int argc, char** argv) {
         RunMaskedTable(*device, true, false, true);
         RequireActiveInvalidKey(*device, 2u);
         RequireActiveInvalidKey(*device, 3u);
-        if (argc == 2) {
+        if (maskedOnly) {
             std::cout << "masked invalid table tests passed\n";
             return 0;
         }
