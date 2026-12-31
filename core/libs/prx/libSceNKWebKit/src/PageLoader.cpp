@@ -1997,6 +1997,8 @@ void PageLoader::webPageMoveList(const Retained<BackForwardListItem>& item, Mess
 void PageLoader::webPageLoadItem(const Load& load) {
     if (load->targetItem->processWithCachedPage.lock() == process)
         NotImplemented_nid_no_patch("NKWebKit page load: an item whose page the back-forward cache may hold");
+    if (currentItem && currentItem.Get() != load->targetItem.Get() && currentItem->state.mainFrame.documentSequenceNumber == load->targetItem->state.mainFrame.documentSequenceNumber)
+        NotImplemented_nid_no_patch("NKWebKit page load: a restored copy of the item that is shown");
     provisionalItem = load->targetItem;
     webPageAskPolicy(load);
 }
@@ -2106,7 +2108,7 @@ void PageLoader::webPageReceivedResponsePolicyDecision(const Load& load, bool us
     load->hasOpenQuestion = false;
     if (!use) return webPageEndProvisionalLoad(InterruptedForPolicyChangeError());
     if (load->usesNetwork) {
-        RequireShownType(*load);
+        if (!load->response.IsInterim()) RequireShownType(*load);
         return askNetworkProcess([load](PageLoader&) {
             if (load->transfer) load->transfer->Continue();
         });

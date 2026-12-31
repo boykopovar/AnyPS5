@@ -19,6 +19,7 @@ struct HttpResponse {
 
     std::string Header(std::string_view name) const;
     std::string JoinedHeader(std::string_view name) const;
+    bool IsInterim() const { return statusCode >= 100 && statusCode < 200; }
     bool IsRedirect() const;
     bool HasEmptyLocation() const;
     bool IsAttachment() const;

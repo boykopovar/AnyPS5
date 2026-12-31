@@ -362,11 +362,12 @@ void PageLoader::webPageReceiveRedirect(const Load& load, const FormRedirect& re
 
     const bool isNewAddress = load->requestURL != target.text;
     if (ProgramWebKitVersion() == WebKitVersion::V616) load->site = SiteAfterRedirect(load->firstForm, load->requestURL, target, load->site);
-    const bool asksPolicy = load->redirects == 1 || isNewAddress;
     load->requestURL = target.text;
     load->fields.firstPartyURL = target.text;
     load->referrerPolicy = RequestReferrerPolicyOf(redirect.referrerPolicy).value_or(load->referrerPolicy);
+    const bool wasPost = load->fields.form.IsPost();
     load->fields.form = FormAfterRedirect(load->firstForm, load->fields.form, redirect.statusCode, load->referrerPolicy, ParseURL(load->url), target);
+    const bool asksPolicy = load->redirects == 1 || isNewAddress || load->fields.form.IsPost() != wasPost;
     load->source.url = target.url;
     load->isRedirecting = true;
     if (isNewAddress) post([address = target.text](PageLoader& loader) { loader.didChangeProvisionalURL(address); });

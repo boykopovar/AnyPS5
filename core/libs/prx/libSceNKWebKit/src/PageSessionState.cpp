@@ -80,12 +80,21 @@ private:
     WKPageSessionStateFilterCallback callback;
 };
 
+NKWebKit::SessionItem CopyState(const NKWebKit::SessionItem& item) {
+    auto copy = item;
+    auto& form = copy.mainFrame.form;
+    if (form && form->isOfLoad && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) {
+        for (auto& element : form->elements) element.kind = NKWebKit::SessionFormElement::Kind::Data;
+    }
+    return copy;
+}
+
 void CopyList(const NKWebKit::BackForwardList& list, const SessionFilter& filter, NKWebKit::SessionHistory& history) {
     if (!list.attached || !list.currentIndex) return;
     std::size_t currentIndex = *list.currentIndex;
     for (std::size_t index = 0; index < list.entries.size(); ++index) {
         const auto item = list.entries[index];
-        if (filter.Keeps(*item)) history.items.push_back(item->state);
+        if (filter.Keeps(*item)) history.items.push_back(CopyState(item->state));
         else if (currentIndex != 0 && index <= currentIndex) --currentIndex;
     }
     if (!history.items.empty()) history.currentIndex = static_cast<std::uint32_t>(std::min(currentIndex, history.items.size() - 1));

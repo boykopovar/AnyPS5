@@ -281,8 +281,8 @@ std::int32_t Transfer::perform() {
 void Transfer::setBody(const RequestBody& body) {
     if (body.isStream) {
         reader.emplace(body);
-        unsentLength = body.length;
-        SetOption(handle, kPostFieldSizeLarge, static_cast<std::int64_t>(body.length));
+        unsentLength = std::in_range<std::int64_t>(body.length) ? body.length : 0;
+        SetOption(handle, kPostFieldSizeLarge, static_cast<std::int64_t>(unsentLength));
         SetOption(handle, kReadFunction, reinterpret_cast<void*>(&SendData));
         SetOption(handle, kReadData, static_cast<void*>(this));
         return;

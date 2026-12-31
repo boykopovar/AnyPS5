@@ -362,6 +362,8 @@ public:
         std::filesystem::remove_all(root, error);
     }
 
+    std::filesystem::path root;
+
 private:
     void Write(const std::filesystem::path& name, const std::string& text) const {
         std::ofstream output(root / name, std::ios::binary);
@@ -369,8 +371,6 @@ private:
         output.close();
         Require(output.good());
     }
-
-    std::filesystem::path root;
 };
 
 }  // namespace PageLoadScene

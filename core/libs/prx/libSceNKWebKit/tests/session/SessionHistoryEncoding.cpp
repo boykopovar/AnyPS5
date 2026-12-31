@@ -292,6 +292,33 @@ void TestCountsPastTheEnd() {
     Require(!Decode(bytes));
 }
 
+NKWebKit::SessionHistory WithNestedFrames(int depth) {
+    NKWebKit::SessionFrame frame;
+    for (int i = 0; i < depth; ++i) {
+        NKWebKit::SessionFrame parent;
+        parent.children.push_back(std::move(frame));
+        frame = std::move(parent);
+    }
+    NKWebKit::SessionHistory history;
+    history.items.resize(1);
+    history.items[0].processIdentifier = history.items[0].itemIdentifier = 1;
+    history.items[0].mainFrame = std::move(frame);
+    return history;
+}
+
+void TestNestedFrames() {
+    constexpr int kDeepest = 4095;
+    Require(Decode(NKWebKit::EncodeSessionHistory(WithNestedFrames(kDeepest), currentVersion)).has_value());
+    const auto tooDeep = NKWebKit::EncodeSessionHistory(WithNestedFrames(kDeepest + 1), currentVersion);
+    std::string reason;
+    try {
+        Decode(tooDeep);
+    } catch (const std::runtime_error& error) {
+        reason = error.what();
+    }
+    Require(reason.find("more than 4096 nested frames") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -305,6 +332,7 @@ int main() {
         TestDamagedHeader();
         TestDamagedItems();
         TestCountsPastTheEnd();
+        TestNestedFrames();
     }
     return 0;
 }
