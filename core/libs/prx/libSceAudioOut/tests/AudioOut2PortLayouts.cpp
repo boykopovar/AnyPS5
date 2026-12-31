@@ -98,6 +98,9 @@ void TestUserAttributes() {
         Require(sceAudioOut2UserGetSupportedAttributes(handle, nullptr, nullptr) == static_cast<int>(0x80268010));
         Require(context.value == 0xFFFFFFFFu && port.value == 0xFFFFFFFFu);
     }
+    Require(sceAudioOut2UserDestroy(0) == static_cast<int>(0x80268010));
+    Require(sceAudioOut2UserGetSupportedAttributes(first, &context.value, &port.value) == 0);
+    context.value = port.value = 0xFFFFFFFFu;
     Require(sceAudioOut2UserDestroy(first) == 0);
     rejects(first, false, false);
     std::thread([&] {
