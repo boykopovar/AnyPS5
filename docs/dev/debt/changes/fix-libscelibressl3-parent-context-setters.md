@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [SSL_CTX_set_keylog_callback]
+
+- [SSL_CTX_set_keylog_callback](../../../core/libs/prx/libSceLibreSsl3/src/Ssl.cpp) - stores the callback at offset 552 of the 568-byte SSL_CTX layout of [LibreSSL 4.0.0 ssl_local.h](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libssl/ssl_local.h#L665-L860), as [ssl_lib.c](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libssl/ssl_lib.c#L806-L810) does. On a libSceLibreSsl context (2.5.4, no such field) it returns without a write. Upstream never calls the stored callback: the field is [marked unused](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libssl/ssl_local.h#L858) and only the setter and the getter, which this module does not export, touch it, so no key material is logged and dropping it is not observable. A null context throws; upstream dereferences it. The console layout is not measured. Closes when: the SSL_CTX layout is verified on a console.

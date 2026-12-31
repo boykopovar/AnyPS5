@@ -1,0 +1,5 @@
+# shader
+
+## change [v_fma_mixlo_f16 and v_fma_mixhi_f16 in denormal modes 1 and 2]
+
+- [v_fma_mixlo_f16 and v_fma_mixhi_f16 in denormal modes 1 and 2](../../../core/shader/recompiler/Translation/src/VectorInstructions.cpp) (shader recompiler) - f32 denormal modes 1 and 2 on `v_fma_mixlo_f16` and `v_fma_mixhi_f16` (and `v_mad_mixlo/mixhi_f16`) are unmeasured on retail console hardware (gfx1013). Mode 1 keeps f32 denormal inputs when the device offers DenormPreserve 32 and throws when unavailable; mode 2 flushes them to zero. Neither bit 1 of that field nor the f32 round field changes the result, which rounds in the f16 round field alone. Measured with the hardware oracle on RDNA2 (gfx1036) for 0x007fffff * 2^126 + 0, and on RDNA3.5 (gfx1151, Radeon 8060S) in every combination of the f32 and f16 round fields and the f32 denormal modes, with f16 denormals flushed or kept, over the rows [FmaMixF16DenormalModes](../../../core/libs/prx/libSceAgcDriver/tests/execution/FmaMixF16DenormalModes.cpp) pins.

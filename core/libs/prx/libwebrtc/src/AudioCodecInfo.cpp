@@ -41,14 +41,33 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
+#include <cerrno>
 #include <stdexcept>
+
+namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
+bool WritableInfo(WebRtcAudioCodecInfo* info) {
+    if (!info)
+        return false;
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(info, sizeof(*info));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(info, sizeof(*info));
+}
+
+}
 
 extern "C" {
 
 void APS5_VABI _ZN6webrtc14AudioCodecInfoC1Eimiii_nid_postfix(WebRtcAudioCodecInfo* info, int sampleRateHz, std::uint64_t numChannels, int defaultBitrateBps, int minBitrateBps, int maxBitrateBps) {
-    if (!info || !GuestWritable_nid_no_patch(info, sizeof(*info)))
+    if (!WritableInfo(info))
         throw std::invalid_argument("AudioCodecInfo requires an object");
     WebRtcAudioCodecInfo host{};
     host.sampleRateHz = sampleRateHz;

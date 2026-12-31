@@ -29,9 +29,16 @@
 
 namespace {
 
+constexpr int Enoent = 2;
 constexpr int Efault = 14;
+constexpr int Eexist = 17;
+constexpr int Enfile = 23;
+constexpr int Enametoolong = 63;
+constexpr int OCreat = 0x0200;
+constexpr int OExcl = 0x0800;
 constexpr int Ebusy = 16;
 constexpr int Einval = 22;
+constexpr int Enotty = 25;
 constexpr int Enospc = 28;
 constexpr int Espipe = 29;
 constexpr int Eagain = 35;
@@ -168,16 +175,8 @@ void Metadata() {
     Require(Later(Status(d).st_atim, read.st_atim));
     KernelEqueue queue = 0;
     Require(sceKernelCreateEqueue(&queue, "ksem") == 0);
-    for (const bool write : {false, true}) {
-        bool threw = false;
-        try {
-            if (write) sceKernelAddWriteEvent(queue, d, 1, nullptr);
-            else sceKernelAddReadEvent(queue, d, 1, nullptr);
-        } catch (const std::exception&) {
-            threw = true;
-        }
-        Require(threw);
-    }
+    Require(sceKernelAddReadEvent(queue, d, 1, nullptr) == static_cast<int>(0x80020016));
+    Require(sceKernelAddWriteEvent(queue, d, 1, nullptr) == static_cast<int>(0x80020016));
     Require(sceKernelDeleteEqueue(queue) == 0);
     Require(ksem_destroy_nid_postfix(id) == 0);
 }
@@ -187,8 +186,7 @@ void Blocking() {
     Require(ksem_init_nid_postfix(&id, 0) == 0);
     std::atomic<int> result{-2};
     std::thread waiter([&] { result = ksem_wait_nid_postfix(id); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    Require(result == -2);
+    WaitForRegisteredWaiters(id, 1, [&] { return result != -2; });
     Require(ksem_destroy_nid_postfix(id) == -1 && Error() == Ebusy);
     Require(ksem_post_nid_postfix(id) == 0);
     waiter.join();
@@ -396,6 +394,108 @@ private:
     std::size_t size = 0;
 };
 
+std::string UniqueName(const char* tag) {
+    return std::string("/anyps5-ksem-") + tag + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+void Named() {
+    const auto name = UniqueName("named");
+    std::intptr_t first = -1;
+    std::intptr_t second = -1;
+    Require(ksem_open_nid_postfix(&first, name.c_str(), 0, 0600, 1) == -1 && Error() == Enoent);
+    Require(ksem_open_nid_postfix(&first, "relative", OCreat, 0600, 1) == -1 && Error() == Einval);
+    Require(ksem_open_nid_postfix(&first, "", OCreat, 0600, 1) == -1 && Error() == Einval);
+    Require(ksem_open_nid_postfix(&first, name.c_str(), OCreat | 0x1, 0600, 1) == -1 && Error() == Einval);
+    Require(ksem_open_nid_postfix(&first, name.c_str(), OCreat, 0600, 0x80000000u) == -1 && Error() == Einval);
+    const std::string longName = "/" + std::string(1100, 'a');
+    Require(ksem_open_nid_postfix(&first, longName.c_str(), OCreat, 0600, 1) == -1 && Error() == Enametoolong);
+    Require(ksem_unlink_nid_postfix(longName.c_str()) == -1 && Error() == Enametoolong);
+    Require(ksem_open_nid_postfix(&first, name.c_str(), OCreat, 0600, 1) == 0 && first >= 0);
+    Require(Status(static_cast<int>(first)).st_mode == (0100000 | (0600 & ~File::GetCreationMask_nid_no_patch())));
+    Require(ksem_open_nid_postfix(&second, name.c_str(), OCreat | OExcl, 0600, 1) == -1 && Error() == Eexist);
+    Require(ksem_open_nid_postfix(&second, name.c_str(), OCreat, 0600, 9) == 0 && second != first);
+    Require(Value(second) == 1);
+    Require(ksem_post_nid_postfix(first) == 0 && Value(second) == 2);
+    const int copy = dup_nid_postfix(static_cast<int>(first));
+    Require(copy >= 0 && ksem_trywait_nid_postfix(copy) == 0 && Value(second) == 1);
+    Require(ksem_destroy_nid_postfix(first) == -1 && Error() == Einval);
+    Require(ksem_close_nid_postfix(copy) == 0);
+    Require(ksem_unlink_nid_postfix(name.c_str()) == 0);
+    Require(ksem_unlink_nid_postfix(name.c_str()) == -1 && Error() == Enoent);
+    Require(ksem_unlink_nid_postfix("") == -1 && Error() == Enoent);
+    std::intptr_t third = -1;
+    Require(ksem_open_nid_postfix(&third, name.c_str(), 0, 0600, 0) == -1 && Error() == Enoent);
+    Require(ksem_close_nid_postfix(first) == 0);
+    Require(ksem_post_nid_postfix(first) == -1 && Error() == Einval);
+    Require(ksem_close_nid_postfix(first) == -1 && Error() == Einval);
+    Require(Value(second) == 1);
+    Require(ksem_close_nid_postfix(second) == 0);
+    Require(ksem_open_nid_postfix(&third, name.c_str(), OCreat, 0600, 5) == 0 && Value(third) == 5);
+    Require(ksem_close_nid_postfix(third) == 0 && ksem_unlink_nid_postfix(name.c_str()) == 0);
+}
+
+void NullName() {
+    std::intptr_t id = -1;
+    Require(ksem_open_nid_postfix(&id, nullptr, 0, 0600, 3) == 0 && Value(id) == 3);
+    Require(ksem_close_nid_postfix(id) == -1 && Error() == Einval);
+    Require(ksem_destroy_nid_postfix(id) == 0);
+}
+
+void NamedBadPointers() {
+    UnreadablePage page;
+    const auto name = UniqueName("bad");
+    std::intptr_t probe = -1;
+    Require(ksem_init_nid_postfix(&probe, 0) == 0);
+    const auto before = probe;
+    Require(ksem_destroy_nid_postfix(probe) == 0);
+    Require(ksem_open_nid_postfix(static_cast<std::intptr_t*>(page.Address()), name.c_str(), OCreat, 0600, 0) == -1 && Error() == Efault);
+    std::intptr_t written = -1;
+    Require(ksem_open_nid_postfix(&written, static_cast<const char*>(page.Address()), OCreat, 0600, 0) == -1 && Error() == Efault);
+    Require(written == before);
+    Require(ksem_post_nid_postfix(written) == -1 && Error() == Einval);
+    Require(ksem_unlink_nid_postfix(static_cast<const char*>(page.Address())) == -1 && Error() == Efault);
+    Require(ksem_unlink_nid_postfix(nullptr) == -1 && Error() == Efault);
+    Require(ksem_unlink_nid_postfix(name.c_str()) == -1 && Error() == Enoent);
+}
+
+void NamedLimit() {
+    const auto name = UniqueName("limit");
+    const auto other = UniqueName("other");
+    std::intptr_t first = -1;
+    Require(ksem_open_nid_postfix(&first, name.c_str(), OCreat, 0600, 0) == 0);
+    Require(ksem_close_nid_postfix(first) == 0);
+    std::intptr_t ids[29] = {};
+    for (auto& id : ids) Require(ksem_init_nid_postfix(&id, 0) == 0);
+    std::intptr_t extra = -1;
+    Require(ksem_init_nid_postfix(&extra, 0) == -1 && Error() == Enospc);
+    Require(ksem_open_nid_postfix(&extra, nullptr, 0, 0600, 0) == -1 && Error() == Enospc);
+    Require(ksem_open_nid_postfix(&extra, other.c_str(), OCreat, 0600, 0) == -1 && Error() == Enfile);
+    Require(ksem_open_nid_postfix(&first, name.c_str(), 0, 0600, 0) == 0 && ksem_close_nid_postfix(first) == 0);
+    Require(ksem_unlink_nid_postfix(name.c_str()) == 0);
+    Require(ksem_init_nid_postfix(&extra, 0) == 0 && ksem_destroy_nid_postfix(extra) == 0);
+    for (const auto id : ids) Require(ksem_destroy_nid_postfix(id) == 0);
+}
+
+void Controls() {
+    std::intptr_t id = -1;
+    Require(ksem_init_nid_postfix(&id, 2) == 0 && id >= 0);
+    const int d = static_cast<int>(id);
+    for (const std::uint64_t request : {0x4004667full, 0x4004667aull, 0x8004667eull, 0x8004667dull, 0xc0047801ull}) {
+        int value = 1;
+        Require(ioctl_nid_postfix(d, request, &value) == -1 && Error() == Enotty && value == 1);
+        Require(_ioctl_nid_postfix(d, request, &value) == -1 && Error() == Enotty && value == 1);
+    }
+    UnreadablePage page;
+    for (const std::uint64_t request : {0x8004667eull, 0x8004667dull, 0x80047801ull}) {
+        Require(ioctl_nid_postfix(d, request, page.Address()) == -1 && Error() == Efault);
+        Require(ioctl_nid_postfix(d, request, nullptr) == -1 && Error() == Efault);
+    }
+    Require(ioctl_nid_postfix(d, 0x20006601, nullptr) == 0 && fcntl_nid_postfix(d, 1) == 1);
+    Require(ioctl_nid_postfix(d, 0x20006602, nullptr) == 0 && fcntl_nid_postfix(d, 1) == 0);
+    Require(Value(id) == 2);
+    Require(ksem_destroy_nid_postfix(id) == 0);
+}
+
 void BadPointers() {
     UnreadablePage page;
     void* const bad[] = {reinterpret_cast<void*>(0x10), page.Address()};
@@ -497,9 +597,14 @@ int main() {
     Duplicates();
     DestroyedAfterLookup();
     DuplicatesCountOnce();
+    Named();
+    NullName();
+    NamedBadPointers();
+    NamedLimit();
     Transfers();
     VnodeCalls();
     Limit();
+    Controls();
     std::puts("ksem unnamed semaphores passed");
     return 0;
 }

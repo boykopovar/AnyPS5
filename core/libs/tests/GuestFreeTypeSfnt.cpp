@@ -17,6 +17,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -289,6 +299,72 @@ int main() {
         errno = 71;
         Require(FT_Load_Sfnt_Table_nid_postfix(face.guest, 0x54455354u, 0, reinterpret_cast<unsigned char*>(std::uintptr_t{0x10}), &fourBytes) ==
                 FT_Err_Invalid_Argument && errno == 71);
+
+        struct GuardedPages {
+            unsigned char* base = nullptr;
+            std::size_t pageSize = 4096;
+
+            GuardedPages() {
+#ifdef _WIN32
+                SYSTEM_INFO info{};
+                GetSystemInfo(&info);
+                pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+                base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                Require(base != nullptr);
+                DWORD oldProtect = 0;
+                Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+                Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+                const long size = sysconf(_SC_PAGESIZE);
+                pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+                void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                Require(mapped != MAP_FAILED);
+                base = static_cast<unsigned char*>(mapped);
+                Require(mprotect(base, pageSize, PROT_READ) == 0);
+                Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+            }
+
+            ~GuardedPages() {
+                if (!base) return;
+#ifdef _WIN32
+                VirtualFree(base, 0, MEM_RELEASE);
+#else
+                munmap(base, pageSize * 3);
+#endif
+            }
+
+            unsigned char* ReadOnly() const { return base; }
+            unsigned char* Guard() const { return base + pageSize * 2; }
+        };
+
+        GuardedPages pages;
+        auto* guardFace = reinterpret_cast<GuestFaceRec*>(pages.Guard());
+        auto* roTag = reinterpret_cast<std::uint64_t*>(pages.ReadOnly());
+        auto* roLength = reinterpret_cast<std::uint64_t*>(pages.ReadOnly() + 16);
+        auto* guardTag = reinterpret_cast<std::uint64_t*>(pages.Guard());
+        auto* guardLength = reinterpret_cast<std::uint64_t*>(pages.Guard() + 16);
+        std::uint64_t writableTag = 0x1111111111111111ull;
+        std::uint64_t writableLength = 0x2222222222222222ull;
+
+        errno = 71;
+        Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, roTag, &writableLength) == FT_Err_Invalid_Argument &&
+                writableLength == 0x2222222222222222ull && errno == 71);
+        Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, &writableTag, roLength) == FT_Err_Invalid_Argument &&
+                writableTag == 0x1111111111111111ull && errno == 71);
+        Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, guardTag, &writableLength) == FT_Err_Invalid_Argument &&
+                writableLength == 0x2222222222222222ull && errno == 71);
+        Require(FT_Sfnt_Table_Info_nid_postfix(face.guest, 0, &writableTag, guardLength) == FT_Err_Invalid_Argument &&
+                writableTag == 0x1111111111111111ull && errno == 71);
+        Require(FT_Sfnt_Table_Info_nid_postfix(guardFace, 0, &writableTag, &writableLength) == FT_Err_Invalid_Face_Handle &&
+                writableTag == 0x1111111111111111ull && writableLength == 0x2222222222222222ull && errno == 71);
+        Require(FT_Load_Sfnt_Table_nid_postfix(guardFace, 0x54455354u, 0, nullptr, &writableLength) == FT_Err_Invalid_Face_Handle &&
+                writableLength == 0x2222222222222222ull && errno == 71);
+
+        GuestFaceRec forgedFace = *face.guest;
+        forgedFace.internal = pages.Guard();
+        Require(FT_Sfnt_Table_Info_nid_postfix(&forgedFace, 0, &writableTag, &writableLength) == FT_Err_Invalid_Face_Handle && errno == 71);
+        Require(FT_Load_Sfnt_Table_nid_postfix(&forgedFace, 0x54455354u, 0, nullptr, &writableLength) == FT_Err_Invalid_Face_Handle && errno == 71);
         std::array<std::uint64_t, 8> alias{};
         alias.fill(0xA5A5A5A5A5A5A5A5ull);
         alias[0] = 16;

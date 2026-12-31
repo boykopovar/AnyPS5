@@ -1,9 +1,14 @@
 #include "prx/libSceVdecCore/include/Api.hpp"
 #include "prx/libSceVdecCore/include/Decoder.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "H264Fixture.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +21,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -129,6 +136,9 @@ void CheckFrameBufferInfo() {
     RequireFrameBuffer(Config(64, 40, 256, 4), 0x10000, 5, 256, 64, 40, "64x40, DPB 4");
     RequireFrameBuffer(Config(3840, 2160, 0, 0), 0xbe0000, 17, 256, 3840, 2160, "3840x2160");
     RequireFrameBuffer(Config(1280, 720, 100, 0), 0x160000, 17, 100, 1280, 720, "1280x720 with a horizontal alignment of 100");
+    RequireFrameBuffer(Config(720, 480, 16, 0), 0x90000, 17, 16, 720, 480, "720x480 needs room for a 768-byte output pitch");
+    RequireFrameBuffer(Config(1440, 1080, 32, 4), 0x250000, 5, 32, 1440, 1080, "1440x1080 needs a 1472-byte pitch and 1088 rows");
+    RequireFrameBuffer(Config(1300, 1080, 100, 0), 0x220000, 17, 100, 1300, 1080, "an alignment above 64 can still give a smaller pitch");
 }
 
 void CheckComputeResourceInfo() {
@@ -346,6 +356,14 @@ void CheckDecodeArguments() {
     Require(sceVdecCoreTrySyncDecodeWptr(nullptr, &count, &pointers[0], &pointers[1]) == InvalidArgument, "write-pointer try-sync without a decoder");
     Require(sceVdecCoreGetDecodeOutput(nullptr, &frameBuffer, 0, &output, nullptr) == InvalidArgument, "get output without a decoder");
     Require(sceVdecCoreGetDecodeOutput(decoder, &frameBuffer, 0, nullptr, nullptr) == InvalidArgument, "get output without output info");
+    auto* unmappedOutput = reinterpret_cast<VdecCoreOutputInfo*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, unmappedOutput, nullptr) == InvalidArgument && errno == 71,
+            "an unwritable output info is refused without changing errno");
+    auto* unmappedFrameBuffer = reinterpret_cast<VdecCoreFrameBuffer*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, unmappedFrameBuffer, 0, &output, nullptr) == InvalidArgument && errno == 71,
+            "an unreadable frame buffer description is refused without changing errno");
     Require(sceVdecCoreFlushDecodeOutput(nullptr, &count, nullptr) == InvalidArgument, "flush without a decoder");
     Require(count == 7 && pointers[0] == 7 && pointers[1] == 7, "refused calls leave their outputs alone");
 
@@ -392,7 +410,6 @@ void CheckDecodeIntoSlots() {
     Require(slots.size() == 4, "four slots");
 
     std::size_t pictures = 0;
-    std::vector<std::uint64_t> dts;
     const auto take = [&](std::uint32_t available) {
         for (std::uint32_t index = 0; index < available; ++index) {
             const VdecCoreOutputInfo output = Output(decoder, nullptr);
@@ -400,7 +417,7 @@ void CheckDecodeIntoSlots() {
             Require(output.frameBuffer == slots[pictures % slots.size()], "pictures go to the mapped slots in turn");
             const auto unit = H264Fixture::DisplayOrderUnits[pictures];
             RequirePicture(output, pictures, SlotSize, 1000 + unit, 3000 + unit, "a picture decoded into a slot");
-            dts.push_back(output.pictures[0].dts);
+            Require(output.pictures[0].dts == 2000 + unit, "each reordered picture keeps its access unit's DTS");
             ++pictures;
         }
     };
@@ -415,7 +432,6 @@ void CheckDecodeIntoSlots() {
     }
     take(Flush(decoder));
     Require(pictures == H264Fixture::PictureHashes.size(), "every access unit gives a picture");
-    for (const auto value : dts) Require(value >= 2000 && value < 2000 + Units().size(), "a picture's dts is one of the inputs'");
     VdecCoreOutputInfo output{};
     Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, &output, nullptr) == NoPicture, "no picture after the flushed ones");
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the slot decoder");
@@ -428,9 +444,232 @@ void CheckInvalidPts() {
     for (std::size_t picture = 0; picture < H264Fixture::PictureHashes.size(); ++picture) {
         const VdecCoreOutputInfo output = Output(decoder, nullptr);
         RequirePicture(output, picture, SlotSize, ~std::uint64_t{0}, 5000 + H264Fixture::DisplayOrderUnits[picture], "a picture without a pts");
-        Require(output.pictures[0].dts == ~std::uint64_t{0}, "a picture without a dts takes the last input's invalid dts");
+        Require(output.pictures[0].dts == ~std::uint64_t{0}, "a missing DTS stays invalid");
     }
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the invalid pts decoder");
+}
+
+void CheckQueuedTimestamps() {
+    void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
+    for (std::size_t unit = 0; unit < Units().size(); ++unit) {
+        Feed(decoder, unit, unit == 0 ? PtsInvalid : 9000, unit == 1 ? PtsInvalid : 3000 + static_cast<std::int64_t>(unit), unit);
+    }
+    Require(Flush(decoder) == Units().size(), "flush the pictures before submitting the next sequence");
+    Feed(decoder, 0, 27000, 21000, 100);
+    for (std::size_t picture = 0; picture < Units().size(); ++picture) {
+        const auto output = Output(decoder, nullptr);
+        const auto unit = H264Fixture::DisplayOrderUnits[picture];
+        RequirePicture(output, picture, SlotSize, unit == 0 ? ~std::uint64_t{0} : 9000, unit, "later input must not change a queued picture's PTS");
+        Require(output.pictures[0].dts == (unit == 1 ? ~std::uint64_t{0} : 3000 + unit), "later input must not change a queued picture's DTS");
+    }
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the queued timestamp decoder");
+}
+
+void CheckAspectRatioAndFullRange() {
+    constexpr std::ptrdiff_t spsOffset = 10;
+    constexpr std::ptrdiff_t spsSize = 25;
+    constexpr std::array<std::uint8_t, 28> sarFourToThreeFullRangeSps{
+        0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x7f, 0x97, 0xff, 0x00, 0x04, 0x00, 0x03,
+        0x6c, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x1e, 0x07, 0x89, 0x12, 0xcb,
+    };
+    std::vector<std::uint8_t> first = Units()[0];
+    Require(first[spsOffset] == 0x67 && first[spsOffset + spsSize] == 0 && first[spsOffset + spsSize + 1] == 0, "the fixture's SPS position");
+    first.erase(first.begin() + spsOffset, first.begin() + spsOffset + spsSize);
+    first.insert(first.begin() + spsOffset, sarFourToThreeFullRangeSps.begin(), sarFourToThreeFullRangeSps.end());
+
+    void* decoder = CreateAvc(static_cast<std::int32_t>(H264Fixture::Width));
+    const VdecCoreInputData input{first.data(), first.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0, "set the access unit with the rewritten SPS");
+    for (std::size_t unit = 1; unit < Units().size(); ++unit) Feed(decoder, unit, static_cast<std::int64_t>(unit), static_cast<std::int64_t>(unit), unit);
+    Require(Flush(decoder) == H264Fixture::PictureHashes.size(), "a flush holds every full range picture");
+    bool matches = true;
+    for (std::size_t picture = 0; picture < H264Fixture::PictureHashes.size(); ++picture) {
+        const VdecCoreOutputInfo output = Output(decoder, nullptr);
+        const VdecCoreHwPictureInfo& info = HwInfo(output, SlotSize);
+        const bool sameSamples = VisibleHash(static_cast<const std::uint8_t*>(output.frameBuffer), output.framePitch, output.frameHeight) == VisiblePictureHashes[picture];
+        if (output.sarWidth == 4 && info.sarWidth == 4 && info.sarHeight == 3 && output.videoFullRangeFlag == 1 && sameSamples) continue;
+        std::fprintf(stderr, "VdecCore: picture %zu: output SAR width %u, picture info SAR %u:%u, full range %u, samples %s\n", picture,
+                     static_cast<unsigned>(output.sarWidth), static_cast<unsigned>(info.sarWidth), static_cast<unsigned>(info.sarHeight),
+                     static_cast<unsigned>(output.videoFullRangeFlag), sameSamples ? "unchanged" : "changed");
+        matches = false;
+    }
+    Require(matches, "a 4:3 full range stream keeps its aspect ratio, range flag and samples");
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range decoder");
+}
+
+struct BitWriter {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t used = 0;
+
+    void Bits(std::uint32_t value, std::uint32_t count) {
+        while (count-- != 0) {
+            if (used == 0) bytes.push_back(0);
+            bytes.back() |= static_cast<std::uint8_t>(((value >> count) & 1u) << (7u - used));
+            used = (used + 1) % 8;
+        }
+    }
+
+    void Golomb(std::uint32_t value) {
+        const auto width = static_cast<std::uint32_t>(std::bit_width(value + 1));
+        Bits(0, width - 1);
+        Bits(value + 1, width);
+    }
+
+    void AppendNal(std::vector<std::uint8_t>& stream, std::uint8_t header) {
+        Bits(1, 1);
+        stream.insert(stream.end(), {0, 0, 0, 1, header});
+        std::uint32_t zeros = 0;
+        for (const std::uint8_t byte : bytes) {
+            if (zeros == 2 && byte <= 3) {
+                stream.push_back(3);
+                zeros = 0;
+            }
+            stream.push_back(byte);
+            zeros = byte == 0 ? zeros + 1 : 0;
+        }
+    }
+};
+
+std::vector<std::uint8_t> FullRangePcmPicture(std::uint32_t chromaFormat, std::uint32_t macroblocks, std::uint8_t luma,
+                                              std::uint32_t cropRight = 0, std::uint32_t cropBottom = 0, std::uint8_t lastBlockRowChroma = 128) {
+    std::vector<std::uint8_t> stream;
+    BitWriter sps;
+    sps.Bits(chromaFormat == 2 ? 122 : 244, 8);
+    sps.Bits(0, 8);
+    sps.Bits(21, 8);
+    sps.Golomb(0);
+    sps.Golomb(chromaFormat);
+    if (chromaFormat == 3) sps.Bits(0, 1);
+    sps.Golomb(0);
+    sps.Golomb(0);
+    sps.Bits(0, 2);
+    sps.Golomb(0);
+    sps.Golomb(2);
+    sps.Golomb(0);
+    sps.Bits(0, 1);
+    sps.Golomb(macroblocks - 1);
+    sps.Golomb(macroblocks - 1);
+    const bool cropped = cropRight != 0 || cropBottom != 0;
+    sps.Bits(cropped ? 0b111 : 0b110, 3);
+    if (cropped) {
+        sps.Golomb(0);
+        sps.Golomb(cropRight);
+        sps.Golomb(0);
+        sps.Golomb(cropBottom);
+    }
+    sps.Bits(1, 1);
+    sps.Bits(0b001, 3);
+    sps.Bits(5, 3);
+    sps.Bits(0b10, 2);
+    sps.Bits(0, 6);
+    sps.AppendNal(stream, 0x67);
+
+    BitWriter pps;
+    pps.Golomb(0);
+    pps.Golomb(0);
+    pps.Bits(0, 2);
+    for (int field = 0; field < 3; ++field) pps.Golomb(0);
+    pps.Bits(0, 3);
+    for (int field = 0; field < 3; ++field) pps.Golomb(0);
+    pps.Bits(0, 3);
+    pps.AppendNal(stream, 0x68);
+
+    BitWriter slice;
+    slice.Golomb(0);
+    slice.Golomb(7);
+    slice.Golomb(0);
+    slice.Bits(0, 4);
+    slice.Golomb(0);
+    slice.Bits(0, 2);
+    slice.Golomb(0);
+    for (std::uint32_t block = 0; block < macroblocks * macroblocks; ++block) {
+        slice.Golomb(25);
+        slice.used = 0;
+        slice.bytes.insert(slice.bytes.end(), 256, luma);
+        const auto chroma = block / macroblocks + 1 == macroblocks ? lastBlockRowChroma : 128;
+        slice.bytes.insert(slice.bytes.end(), chromaFormat == 2 ? 256 : 512, chroma);
+    }
+    slice.AppendNal(stream, 0x65);
+    return stream;
+}
+
+void CheckFullRangeChromaFormats() {
+    constexpr std::uint32_t macroblocks = 4;
+    constexpr std::uint8_t luma = 16;
+    bool matches = true;
+    for (const std::uint32_t chromaFormat : {2u, 3u}) {
+        const auto stream = FullRangePcmPicture(chromaFormat, macroblocks, luma);
+        void* decoder = CreateAvc(macroblocks * 16);
+        const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0, "set a full range PCM picture");
+        Require(Flush(decoder) == 1, "a flush holds the full range PCM picture");
+        const VdecCoreOutputInfo output = Output(decoder, nullptr);
+        const auto* samples = static_cast<const std::uint8_t*>(output.frameBuffer);
+        const bool sameSamples = std::all_of(samples, samples + macroblocks * 16, [](std::uint8_t sample) { return sample == luma; });
+        if (output.videoFullRangeFlag != 1 || !sameSamples) {
+            std::fprintf(stderr, "VdecCore: chroma format %u: full range %u, luma %u\n", chromaFormat,
+                         static_cast<unsigned>(output.videoFullRangeFlag), static_cast<unsigned>(samples[0]));
+            matches = false;
+        }
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the full range PCM decoder");
+    }
+    Require(matches, "full range 4:2:2 and 4:4:4 pictures keep their samples");
+}
+
+void CheckOddHeightChroma() {
+    const auto stream = FullRangePcmPicture(3, 4, 16, 0, 15, 192);
+    void* decoder = CreateAvc(64);
+    const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a 64x49 picture with a distinct last row");
+    const auto output = Output(decoder, nullptr);
+    const auto* uv = static_cast<const std::uint8_t*>(output.chromaBuffer);
+    Require(uv != nullptr && output.framePitch == 64 && output.frameHeight == 64, "64x49 NV12 layout");
+    const auto* last = uv + 24 * output.framePitch;
+    const auto* previous = last - output.framePitch;
+    Require(last[0] > previous[0] && last[1] > previous[1], "the last chroma row includes the final source line");
+    for (std::size_t row = 25; row < 32; ++row) {
+        Require(std::equal(last, last + 64, uv + row * output.framePitch), "vertical padding repeats the last chroma row");
+    }
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the odd-height decoder");
+}
+
+void CheckCroppedChroma() {
+    for (const auto cropBottom : {1u, 15u}) {
+        const auto stream = FullRangePcmPicture(3, 1, 16, 3, cropBottom);
+        void* decoder = CreateAvc(16);
+        const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a cropped 4:4:4 picture");
+        std::array<std::uint8_t, 64 * 24> pixels{};
+        VdecCoreFrameBuffer buffer{pixels.data(), pixels.size()};
+        const auto output = Output(decoder, &buffer);
+        Require(output.framePitch == 64 && output.frameHeight == 16 && output.chromaBuffer == pixels.data() + 64 * 16, "cropped NV12 layout");
+        for (std::size_t row = 0; row < 8; ++row) {
+            const auto* uv = pixels.data() + 64 * (16 + row);
+            Require(uv[12] == 128 && uv[13] == 128, "a 13-pixel row needs seven complete chroma pairs, including repeated rows");
+            Require(uv[14] == 0, "the byte after the last chroma pair is padding");
+        }
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the cropped picture decoder");
+    }
+}
+
+void CheckQueriedSlotSize() {
+    constexpr std::uint32_t macroblocks = 18;
+    constexpr std::uint32_t side = macroblocks * 16;
+    const auto config = Config(side, side, 16, 0);
+    VdecCoreFrameBufferInfo info{};
+    Require(sceVdecCoreQueryFrameBufferInfo(&config, &info) == 0, "query the slot for a 288x288 picture");
+    void* decoder = nullptr;
+    Require(sceVdecCoreCreateDecoder(&config, nullptr, nullptr, &decoder) == 0, "create the 288x288 decoder");
+    std::vector<std::uint8_t> memory(info.frameBufferSize);
+    const VdecCoreMemoryBlock block{memory.data(), memory.size(), info.frameBufferAlignment, 0};
+    Require(sceVdecCoreMapMemoryBlock(decoder, &block, 1) == 0, "map exactly the queried size");
+    const auto stream = FullRangePcmPicture(2, macroblocks, 16);
+    const VdecCoreInputData input{stream.data(), stream.size(), 0, 0, 0, 0, 0};
+    Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode a 288x288 picture");
+    const auto output = Output(decoder, nullptr);
+    Require(output.frameBuffer == memory.data() && output.framePitch == 320 && output.frameHeight == side, "the picture uses the queried slot and output pitch");
+    Require(output.pictures[0].frameBufferSize == 320 * side * 3 / 2 && HwInfo(output, memory.size()).valid == 1, "the slot holds the NV12 picture and its metadata");
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the 288x288 decoder");
 }
 
 void CheckDestinations() {
@@ -553,9 +792,83 @@ void CheckDeleteWithQueuedInput() {
     Require(sceVdecCoreDeleteDecoder(held) == 0, "delete a decoder with held pictures");
 }
 
+std::uintptr_t g_vdecOutputHostWriteAddr = 0;
+std::size_t g_vdecOutputHostWriteHits = 0;
+
+void VdecOutputHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_vdecOutputHostWriteAddr && bytes == sizeof(VdecCoreOutputInfo)) ++g_vdecOutputHostWriteHits;
+    errno = EIO;
+}
+
+void CheckGetDecodeOutputHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+    void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(rwPage != nullptr && roPage != nullptr, "allocate vdec host-write test pages");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect readonly vdec page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(rwPage != MAP_FAILED && roPage != MAP_FAILED, "allocate vdec host-write test pages");
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect readonly vdec page");
+#endif
+    void* decoder = CreateAvc(100);
+    auto* rwOutput = static_cast<VdecCoreOutputInfo*>(rwPage);
+    auto* roOutput = static_cast<VdecCoreOutputInfo*>(roPage);
+    std::memset(rwOutput, 0xab, sizeof(*rwOutput));
+
+    g_vdecOutputHostWriteAddr = reinterpret_cast<std::uintptr_t>(roOutput);
+    g_vdecOutputHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&VdecOutputHostWriteHook);
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, roOutput, nullptr) == InvalidArgument,
+            "readonly output info is refused");
+    Require(errno == 71, "errno preserved on rejected sceVdecCoreGetDecodeOutput");
+    Require(g_vdecOutputHostWriteHits == 1, "host-write guard runs before writable check");
+
+    g_vdecOutputHostWriteAddr = reinterpret_cast<std::uintptr_t>(rwOutput);
+    g_vdecOutputHostWriteHits = 0;
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, rwOutput, nullptr) == NoPicture,
+            "writable output info succeeds on empty queue");
+    Require(errno == 71, "errno preserved on successful sceVdecCoreGetDecodeOutput");
+    Require(g_vdecOutputHostWriteHits == 2, "host-write guard runs for writable check and copy-out");
+    Require(rwOutput->frameWidth == 100 && rwOutput->pictureCount == 0, "empty queue output written");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            std::memset(rwOutput, 0xcd, sizeof(*rwOutput));
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, rwOutput, nullptr) == NoPicture,
+                    "tracked page output info succeeds");
+            Require(rwOutput->frameWidth == 100 && rwOutput->pictureCount == 0, "tracked page output written");
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+    }
+    munmap(rwPage, pageSize);
+    munmap(roPage, pageSize);
+#else
+    VirtualFree(rwPage, 0, MEM_RELEASE);
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#endif
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete host-write decoder");
+}
+
 }
 
 int main() {
+    CheckGetDecodeOutputHostWrite();
     CheckExports();
     CheckInstanceSize();
     CheckFrameBufferInfo();
@@ -567,7 +880,13 @@ int main() {
     CheckEmptyQueue();
     CheckDecodeIntoSlots();
     CheckInvalidPts();
+    CheckQueuedTimestamps();
+    CheckAspectRatioAndFullRange();
+    CheckFullRangeChromaFormats();
+    CheckOddHeightChroma();
+    CheckCroppedChroma();
     CheckDestinations();
+    CheckQueriedSlotSize();
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();
     CheckDeleteWithQueuedInput();

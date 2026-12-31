@@ -9,9 +9,6 @@
 namespace ShaderRecompiler {
 
 void TranslationContext::sSubvectorLoop(const RdnaInstruction& inst, bool begin) {
-    if (program.WaveSize() != 64u) {
-        throw std::runtime_error(std::string(begin ? "s_subvector_loop_begin" : "s_subvector_loop_end") + " in a wave" + std::to_string(program.WaveSize()) + " shader is not measured, only wave64 subvector loops are supported");
-    }
     if (inst.destination.kind != RdnaOperandKind::ScalarRegister) {
         throw std::runtime_error(std::string(begin ? "s_subvector_loop_begin" : "s_subvector_loop_end") + " with a destination that is not an SGPR is not measured");
     }
@@ -25,9 +22,9 @@ void TranslationContext::sSubvectorLoop(const RdnaInstruction& inst, bool begin)
     if (begin) {
         const IrU1 lowZero(ir.IEqual(execLo.Value(), zero.Value()));
         const IrU1 execZero(ir.IEqual(ir.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&execLo.Value(), &execHi.Value()}), zero.Value()));
-        const IrU32 entered(ir.Select(lowZero.Value(), execLo.Value(), execHi.Value()));
-        newCounter = IrU32(ir.Select(execZero.Value(), counter.Value(), entered.Value()));
-        newExecHi = IrU32(ir.Select(ir.LogicalOr(execZero.Value(), lowZero.Value()), execHi.Value(), zero.Value()));
+        const IrU32 lowZeroCounter(ir.Select(execZero.Value(), counter.Value(), execLo.Value()));
+        newCounter = IrU32(ir.Select(lowZero.Value(), lowZeroCounter.Value(), execHi.Value()));
+        newExecHi = IrU32(ir.Select(lowZero.Value(), execHi.Value(), zero.Value()));
         instructionBranchCondition = execZero;
     } else {
         const IrU1 highSet(ir.INotEqual(execHi.Value(), zero.Value()));
@@ -133,7 +130,7 @@ void TranslationContext::addU32(const RdnaInstruction& inst, bool vector, bool u
         const IrU1 carryOut(ir.INotEqual(firstCarry.Value(), ir.Constant(0u)));
         writeRawU32(inst.destination, inst.destination.clamp ? IrU32(ir.Select(carryOut.Value(), ir.Constant(0xffffffffu), sum.Value())) : sum);
         if (vector) {
-            writeMask(inst.destination2, carryOut);
+            writeCompareResult(inst.destination2, carryOut);
             return;
         }
         ir.SetScc(carryOut.Value());
@@ -147,7 +144,7 @@ void TranslationContext::addU32(const RdnaInstruction& inst, bool vector, bool u
     const IrU1 carryOut(ir.LogicalOr(ir.INotEqual(firstCarry.Value(), ir.Constant(0u)), ir.INotEqual(secondCarry.Value(), ir.Constant(0u))));
     writeRawU32(inst.destination, inst.destination.clamp ? IrU32(ir.Select(carryOut.Value(), ir.Constant(0xffffffffu), result.Value())) : result);
     if (vector) {
-        writeMask(inst.destination2, carryOut);
+        writeCompareResult(inst.destination2, carryOut);
         return;
     }
     ir.SetScc(carryOut.Value());
@@ -162,7 +159,7 @@ void TranslationContext::subU32(const RdnaInstruction& inst, bool vector, bool r
     const IrU1 borrow(ir.ULessThan(lhs.Value(), rhs.Value()));
     writeRawU32(inst.destination, inst.destination.clamp ? IrU32(ir.Select(borrow.Value(), ir.Constant(0u), result.Value())) : result);
     if (vector) {
-        writeMask(inst.destination2, borrow);
+        writeCompareResult(inst.destination2, borrow);
         return;
     }
     ir.SetScc(borrow.Value());
@@ -182,7 +179,7 @@ void TranslationContext::subbU32(const RdnaInstruction& inst, bool vector, bool 
     const IrU1 borrowOut(ir.LogicalOr(firstBorrow.Value(), secondBorrow.Value()));
     writeRawU32(inst.destination, inst.destination.clamp ? IrU32(ir.Select(borrowOut.Value(), ir.Constant(0u), result.Value())) : result);
     if (vector) {
-        writeMask(inst.destination2, borrowOut);
+        writeCompareResult(inst.destination2, borrowOut);
         return;
     }
     ir.SetScc(borrowOut.Value());
@@ -244,8 +241,8 @@ void TranslationContext::emitControlNop() {
     (void)ir.Emit(IrOpcode::ControlNop, IrType::Void, {});
 }
 
-void TranslationContext::emitWaitcnt() {
-    (void)ir.Emit(IrOpcode::Waitcnt, IrType::Void, {});
+void TranslationContext::emitWaitcnt(bool stores) {
+    (void)ir.Emit(IrOpcode::Waitcnt, IrType::Void, {}, WaitcntFlags{stores});
 }
 
 void TranslationContext::sBarrier() {
@@ -312,7 +309,7 @@ void TranslationContext::scalarSelectMask64(const RdnaInstruction& inst) {
     const RdnaOperand& trueSource = sourceAt(inst, 0u);
     const RdnaOperand& falseSource = sourceAt(inst, 1u);
     IrValue& valid = ir.LogicalAnd(readMaskValid(trueSource).Value(), readMaskValid(falseSource).Value());
-    IrValue& bit = ir.Emit(IrOpcode::SelectU1, IrType::U1, {&ir.GetScc(), &readMask(trueSource).Value(), &readMask(falseSource).Value()});
+    IrValue& bit = ir.Emit(IrOpcode::SelectU1, IrType::U1, {&ir.GetScc(), &readMask(trueSource, true).Value(), &readMask(falseSource, true).Value()});
     scalarSelect64(inst, falseSource);
     const auto dst = static_cast<ScalarReg>(inst.destination.reg);
     ir.SetThreadBitScalarReg(dst, bit);
@@ -337,7 +334,7 @@ void TranslationContext::sMovB64(const RdnaInstruction& inst) {
         writeU32Pair(inst.destination, value);
         return;
     }
-    const IrU1 lane = readMask(source);
+    const IrU1 lane = readMask(source, true);
     const IrU1 valid = readMaskValid(source);
     writeU32Pair(inst.destination, value);
     writeMaskLanes(inst.destination, lane, valid);
@@ -562,6 +559,26 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
             }
             slot += RegisterSlots(reg);
         }
+        return;
+    }
+    case Action::SavePick:
+        store(PickSlot(), ir.GetVectorReg(static_cast<VectorReg>(plan.pickRegister)), ir.GetExec());
+        return;
+    case Action::LoadPick:
+        ir.SetVectorReg(static_cast<VectorReg>(plan.pickRegister), load(PickSlot()));
+        return;
+    case Action::SaveMarker:
+        store(MarkerSlot(), ir.Constant(plan.markerSlot), always);
+        return;
+    case Action::Repeat: {
+        IrValue& calling = ir.INotEqual(ir.BitwiseOr(load(target), load(target + 1u)), ir.Constant(0u));
+        IrValue& slot = load(MarkerSlot());
+        IrValue& marker = ir.Emit(IrOpcode::LoadSplitState, IrType::U32, {&slot});
+        IrValue& again = ir.LogicalAnd(calling, ir.INotEqual(marker, ir.Constant(0u)));
+        (void)ir.Emit(IrOpcode::StoreSplitState, IrType::Void, {&slot, &ir.Constant(0u), &again});
+        IrValue& done = ir.LogicalNot(again);
+        store(target, ir.Constant(0u), done);
+        store(target + 1u, ir.Constant(0u), done);
         return;
     }
     case Action::LoadTarget:

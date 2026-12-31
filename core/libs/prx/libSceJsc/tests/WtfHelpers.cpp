@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using Jsc::WtfAbi::GraphemeClusterIterator;
 using Jsc::WtfAbi::GraphemeClusterIteratorImpl;
@@ -203,6 +205,16 @@ void TestGraphemeClusterIterator() {
     Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(&a, nullptr); }), __LINE__);
     Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(&null, &a); }), __LINE__);
     Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(&a, &null); }), __LINE__);
+    auto* const unmappedIterator = reinterpret_cast<const GraphemeClusterIterator*>(0x10);
+    GraphemeClusterIterator badImpl{reinterpret_cast<GraphemeClusterIteratorImpl*>(0x10)};
+    for (const auto& pair : {std::pair{unmappedIterator, static_cast<const GraphemeClusterIterator*>(&a)},
+                             std::pair{static_cast<const GraphemeClusterIterator*>(&a), unmappedIterator},
+                             std::pair{static_cast<const GraphemeClusterIterator*>(&badImpl), static_cast<const GraphemeClusterIterator*>(&a)},
+                             std::pair{static_cast<const GraphemeClusterIterator*>(&a), static_cast<const GraphemeClusterIterator*>(&badImpl)}}) {
+        errno = 71;
+        Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(pair.first, pair.second); }), __LINE__);
+        Check(errno == 71, __LINE__);
+    }
 }
 
 } // namespace

@@ -1,5 +1,7 @@
 import argparse
+import errno
 import fnmatch
+import io
 import os
 import re
 import secrets
@@ -7,29 +9,68 @@ import stat
 import sys
 from pathlib import Path
 
-CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
-ENTRY = re.compile(r"^([^#:][^:]*):([A-Z]+)=(.*)$")
-QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
+CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable|correct prototype) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
+ENTRY = re.compile(r"^([^:][^:=]*)(?::([^=]*))?=(.*)$")
+QUOTED_ENTRY = re.compile(r'^"(.*?)":([^"=]*)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
+QUOTED_UNTYPED_ENTRY = re.compile(r'^"([^":]*)"=')
 
 
-def checks(cache):
+def cache_entry(line, help_text, found):
+    if help_text.startswith("Test "):
+        name = help_text[5:]
+        key = f'"{name}"' if ":" in name or name.startswith("//") else name
+        prefix = key + ":INTERNAL="
+        if line.startswith(prefix):
+            return name, "INTERNAL", line[len(prefix):]
+
+    if line.startswith('"'):
+        key, _, tail = line.rpartition('":')
+        if key:
+            key = key[1:]
+        else:
+            key, _, tail = line.partition(":")
+        if key in found and help_text in ("", found[key][1]) and "=" in tail:
+            kind, _, value = tail.partition("=")
+            return key, kind, value
+        if untyped := QUOTED_UNTYPED_ENTRY.match(line):
+            return untyped[1], None, ""
+        if quoted := QUOTED_ENTRY.match(line):
+            return quoted.groups() if len(QUOTED_DELIMITER.findall(line)) <= 1 else None
+
+    if match := ENTRY.match(line):
+        name, kind, value = match.groups()
+        if kind is None and help_text and not help_text.startswith("Test "):
+            key, _, tail = line.partition(":")
+            if tail.startswith("INTERNAL="):
+                return key, "INTERNAL", tail.removeprefix("INTERNAL=")
+        return name, kind, value
+
+
+def checks(cache, *, for_seed=True):
     cache = Path(cache)
     if not stat.S_ISREG(cache.stat().st_mode):
         raise OSError("configure cache must be a regular file")
     found, doc = {}, []
-    with cache.open(encoding="utf-8-sig") as source:
-        for raw in source:
-            line = raw.removesuffix("\n")
+    with cache.open(encoding="utf-8-sig", newline="\n") as source:
+        for line_number, raw in enumerate(source, 1):
+            if "\0" in raw:
+                raise UnicodeError(f"{cache}:{line_number}: NUL byte in configure cache")
+            line = raw.removesuffix("\n").removesuffix("\r")
+            if not doc:
+                line = line.lstrip(" \t\r")
+                if line.startswith("#"):
+                    continue
             if line.startswith("//"):
                 doc.append(line)
                 continue
-            quoted = QUOTED_ENTRY.match(line)
-            match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)
-            if match:
-                name, kind, value = match.groups()
-                if kind == "INTERNAL" and doc and CHECK.match(doc[0]):
-                    help_text = "".join("\n" + line[4:] if line.startswith("//\\n") else line[2:] for line in doc)
+            help_text = ""
+            if doc and CHECK.match(doc[0]):
+                help_text = "".join("\n" + part[4:] if part.startswith("//\\n") else part[2:] for part in doc)
+            if entry := cache_entry(line, help_text, found):
+                name, kind, value = entry
+                if kind == "INTERNAL" and help_text:
+                    value = value.rstrip(" \t\r") or value
                     if len(value) >= 2 and value[0] == value[-1] == "'":
                         value = value[1:-1]
                     found[name] = (value, help_text)
@@ -38,14 +79,15 @@ def checks(cache):
             doc = []
     architecture_sizes = {name for name, (value, doc) in found.items()
                           if value == "0" and doc.startswith("CHECK_TYPE_SIZE: ")}
-    if architecture_sizes:
+    if for_seed and architecture_sizes:
         return {name: entry for name, entry in found.items()
                 if name not in architecture_sizes and not entry[1].startswith("Result of TRY_COMPILE")}
     return found
 
 
 def quote(value):
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+    value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + value.replace("$", "\\$").replace("@", "\\@").replace("\r", "\\r") + '"'
 
 
 def write_seed(path, text):
@@ -74,14 +116,46 @@ def write_seed(path, text):
 
 
 def selected(results, include, exclude):
-    return {name: entry for name, entry in results.items()
-            if (not include or any(fnmatch.fnmatchcase(name, pattern) for pattern in include))
-            and not any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)}
+    found = {name: entry for name, entry in results.items()
+             if (not include or any(fnmatch.fnmatchcase(name, pattern) for pattern in include))
+             and not any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)}
+    for name in results.keys() - found.keys():
+        guard = f"HAVE_{name}"
+        if (guard in found and results[name][1].startswith("CHECK_TYPE_SIZE: ")
+                and found[guard][1].startswith("Result of TRY_COMPILE")):
+            del found[guard]
+    return found
 
 
 def render(found):
     return "".join(f"set({quote(name)} {quote(value)} CACHE INTERNAL {quote(doc)})\n"
                    for name, (value, doc) in sorted(found.items()))
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -102,23 +176,29 @@ def main(argv=None):
     if args.stdout:
         try:
             results = checks(Path(args.cache))
-        except (OSError, UnicodeDecodeError) as error:
+        except (OSError, UnicodeError) as error:
             parser.error(f"{args.cache}: {error}")
-        sys.stdout.write(render(selected(results, args.include, args.exclude)))
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="\n")
+        write_stdout(render(selected(results, args.include, args.exclude)))
         return 0
     cache, seed = Path(args.cache), Path(args.seed)
-    if os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed)):
+    try:
+        same_seed = os.path.realpath(cache) == os.path.realpath(seed) or (cache.exists() and seed.exists() and cache.samefile(seed))
+    except OSError as error:
+        parser.error(str(error))
+    if same_seed:
         parser.error("seed output would overwrite the input cache")
     try:
         results = checks(cache)
-    except (OSError, UnicodeDecodeError) as error:
+    except (OSError, UnicodeError) as error:
         parser.error(f"{cache}: {error}")
     found = selected(results, args.include, args.exclude)
     try:
         write_seed(seed, render(found))
     except OSError as error:
         parser.error(f"{seed}: {error}")
-    print(f"{len(found)} check results")
+    write_stdout(f"{len(found)} check results\n")
     return 0
 
 

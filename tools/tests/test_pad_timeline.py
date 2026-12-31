@@ -90,6 +90,39 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pad_timeline.compile_timeline(self.document, 1)
 
+    def test_adjacent_events_and_exact_one_hour_end_are_valid(self):
+        adjacent = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+            {"at_ms": 100, "hold_ms": 10, "buttons": ["release"]},
+        ]}
+        self.assertIn("100 10 0", pad_timeline.compile_timeline(adjacent, 1))
+        at_limit = {"version": 1, "events": [{"at_ms": 3599999, "hold_ms": 1, "buttons": ["cross"]}]}
+        self.assertIn("3599999 1", pad_timeline.compile_timeline(at_limit, 1))
+
+    def test_cli_distinguishes_event_overlap_from_one_hour_overrun(self):
+        cases = (
+            ({"version": 1, "events": [
+                {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+                {"at_ms": 50, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1].at_ms 50 overlaps an earlier event; earliest permitted start is 100 ms"),
+            ({"version": 1, "events": [
+                {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
+            ]}, "ends at 3600009 ms, beyond one-hour limit of 3600000 ms"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline, output = root / "sequence.json", root / "command"
+            original = b"777 0 100\n"
+            output.write_bytes(original)
+            for document, message in cases:
+                with self.subTest(message=message):
+                    timeline.write_text(json.dumps(document), encoding="utf-8")
+                    result = self.run_cli(timeline, output)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("Queued", result.stdout)
+                    self.assertEqual(output.read_bytes(), original)
+
     def test_integer_bounds(self):
         for field, values in {"at_ms": [-1, True, 1.5, 3600001], "hold_ms": [0, True, 5001]}.items():
             for value in values:
@@ -294,6 +327,48 @@ class TimelineTests(unittest.TestCase):
             self.assertIn("sequence is exhausted", result.stderr)
             self.assertEqual(output.read_text(encoding="utf-8"), original)
 
+    def test_cli_writes_the_command_target_without_replacing_its_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline = root / "sequence.json"
+            timeline.write_text(json.dumps(self.document), encoding="utf-8")
+            target = root / "active.cmd"
+            link = root / "controller.cmd"
+            try:
+                link.symlink_to(target.name)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable")
+            target.write_bytes(b"18446744073709550000 16384 300\n")
+            result = self.run_cli(timeline, link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), target.name)
+            self.assertEqual(target.read_bytes(), pad_timeline.compile_timeline(
+                self.document, 18446744073709550001).encode("ascii"))
+
+            target.unlink()
+            result = self.run_cli(timeline, link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(target.read_bytes().startswith(b"APS5_PAD_TIMELINE 1 "))
+
+    def test_cli_refuses_to_write_through_a_link_to_the_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline = root / "sequence.json"
+            original = json.dumps(self.document)
+            timeline.write_text(original, encoding="utf-8")
+            link = root / "controller.cmd"
+            try:
+                link.symlink_to(timeline.name)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are unavailable")
+            result = self.run_cli(timeline, link)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("command file must be separate", result.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(timeline.read_text(encoding="utf-8"), original)
+
     def test_symbolic_link_loops_are_usage_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -416,6 +491,14 @@ class IntegerRangeTests(unittest.TestCase):
         for value in (True, 2.0, 0, 11):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'x must be an integer between 1 and 10'):
                 pad_timeline.integer(value, 'x', 1, 10)
+
+    def test_integer_boundary_values_and_boolean_refusal(self):
+        self.assertEqual(pad_timeline.integer(1, 'x', 1, 10), 1)
+        self.assertEqual(pad_timeline.integer(10, 'x', 1, 10), 10)
+        with self.assertRaisesRegex(ValueError, 'x must be an integer between 0 and 10'):
+            pad_timeline.integer(False, 'x', 0, 10)
+
+
 class TimelineLoadTests(unittest.TestCase):
     def test_load_timeline_reads_a_json_document(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -429,6 +512,78 @@ class TimelineLoadTests(unittest.TestCase):
             path.write_text('{"version": 1, "version": 2}', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'duplicate timeline field'):
                 pad_timeline.load_timeline(path)
+
+    def test_load_timeline_refuses_nested_duplicate_field(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'timeline.json'
+            path.write_text('{"version": 1, "events": [{"at_ms": 100, "at_ms": 200}]}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, "duplicate timeline field 'at_ms'"):
+                pad_timeline.load_timeline(path)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline, output = root / "sequence.json", root / "command"
+            timeline.write_text(json.dumps({"version": 1, "events": [
+                {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]}]}), encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(pad_timeline.__file__)), str(timeline), str(output)],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertTrue(output.read_text(encoding="utf-8").startswith("APS5_PAD_TIMELINE 1 "))
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pad_timeline.sys.stdout
+        try:
+            pad_timeline.sys.stdout = None
+            pad_timeline.write_stdout("output")
+        finally:
+            pad_timeline.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pad_timeline.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pad_timeline.sys.stdout = broken
+            with mock.patch.object(pad_timeline.os, "open", side_effect=OSError(24, "too many open files")):
+                pad_timeline.write_stdout("output")
+            self.assertIsNot(pad_timeline.sys.stdout, broken)
+            pad_timeline.sys.stdout.flush()
+        finally:
+            pad_timeline.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pad_timeline.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pad_timeline.sys.stdout = broken
+            with mock.patch.object(pad_timeline.os, "open", return_value=devnull), \
+                    mock.patch.object(pad_timeline.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pad_timeline.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pad_timeline.sys.stdout, broken)
+            pad_timeline.sys.stdout.flush()
+        finally:
+            pad_timeline.sys.stdout = original
 
 
 if __name__ == "__main__":

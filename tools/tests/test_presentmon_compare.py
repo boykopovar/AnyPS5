@@ -79,6 +79,11 @@ class PresentMonCompareTests(unittest.TestCase):
     def compare(self, data):
         return presentmon_compare.compare_presentmon_series(*self.write_series(data))
 
+    def test_csv_decimal_accepts_a_sixty_four_character_value(self):
+        value = "0." + "0" * 61 + "5"
+        self.assertEqual(len(value), 64)
+        self.assertEqual(presentmon_compare.csv_decimal(value, "t"), presentmon_compare.Decimal(value))
+
     def test_pinned_capture_rejects_changes_during_a_read(self):
         path = self.root / "capture.csv"
         path.write_bytes(b"snapshot")
@@ -96,6 +101,30 @@ class PresentMonCompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"runs\[0\]\.capture contains a NUL"):
             presentmon_compare.read_presentmon_plan(json.dumps(plan).encode("utf-8"))
 
+    def test_plan_rejects_another_format_bad_status_and_duplicate_run_ids(self):
+        for label, change, message in (
+            ("format", lambda plan: plan.update(format="aps5-presentmon-series/2"),
+             r"^expected PresentMon manifest format aps5-presentmon-series/1$"),
+            ("status", lambda plan: plan["runs"][1].update(status="skipped"),
+             r"^runs\[1\]\.status must be captured, failed or excluded$"),
+            ("duplicate id", lambda plan: plan["runs"][1].update(id="A1"),
+             r"^runs\[1\]: duplicate run id 'A1'$"),
+        ):
+            with self.subTest(case=label):
+                plan = self.series(self.captured_pair())
+                change(plan)
+                with self.assertRaisesRegex(ValueError, message):
+                    presentmon_compare.read_presentmon_plan(json.dumps(plan).encode("utf-8"))
+
+    def test_selected_stream_must_keep_one_runtime(self):
+        runs = self.captured_pair()
+        rows = present_rows(BASELINE_TICKS, 100, "0x0", "Game.exe")
+        rows[3][3] = "DXGI"
+        capture = self.csv(runs[0]["capture"], rows)
+        runs[0]["sha256"] = sha256(capture)
+        with self.assertRaisesRegex(ValueError, "selected PID and swapchain have multiple Runtime values"):
+            self.compare(self.series(runs))
+
     def test_csv_accepts_blank_lines_before_the_header(self):
         run = self.captured_pair()[0]
         raw = (self.root / run["capture"]).read_bytes()
@@ -103,6 +132,17 @@ class PresentMonCompareTests(unittest.TestCase):
         baseline = list(presentmon_compare.presentmon_stream(raw, run))
         self.assertTrue(baseline)
         self.assertEqual(list(presentmon_compare.presentmon_stream(bom + b"\r\n" + csv_data, run)), baseline)
+
+    def test_csv_ignores_empty_data_lines(self):
+        run = self.captured_pair()[0]
+        raw = (self.root / run["capture"]).read_bytes()
+        header, separator, rows = raw.partition(b"\r\n")
+        self.assertTrue(separator)
+        expected = list(presentmon_compare.presentmon_stream(raw, run))
+        first, between, remaining = rows.partition(separator)
+        self.assertTrue(between and remaining)
+        with_blanks = header + separator * 2 + first + separator * 2 + remaining + separator
+        self.assertEqual(list(presentmon_compare.presentmon_stream(with_blanks, run)), expected)
 
     def test_exact_window_and_intervals_from_selected_process_and_swapchain(self):
         runs = self.captured_pair()
@@ -132,6 +172,31 @@ class PresentMonCompareTests(unittest.TestCase):
         report["runs"][0]["metrics"].update(presents=1000002, dropped=1000001)
         output = presentmon_compare.render_presentmon_comparison(report)
         self.assertIn("| A1 | baseline | captured | 1000002 | 1000001 |", output)
+
+    def test_presentmon_timestamp_tolerance_uses_decimal_milliseconds(self):
+        times = [("0.990000", "10.000"), ("1.000001", "10.001"), ("1.016667", "16.667"),
+                 ("1.033334", "16.667"), ("1.050001", "16.667")]
+        rows = [["Game.exe", 100, "0x0", "Other", 0, stamp, interval] for stamp, interval in times]
+        raw = self.csv("rounded.csv", rows, HEADER[:-1]).read_bytes()
+        run = {"pid": 100, "application": "Game.exe", "swapchain": "0x0", "start_s": 1}
+        metrics = presentmon_compare.presentmon_metrics(raw, run, 0.05)["metrics"]
+        self.assertEqual(metrics["present_ms_p50"], 16.667)
+        with self.assertRaisesRegex(ValueError, "msBetweenPresents disagrees"):
+            presentmon_compare.presentmon_metrics(raw.replace(b"16.667", b"16.668", 1), run, 0.05)
+
+    def test_equal_presentmon_medians_have_zero_change(self):
+        runs = self.captured_pair()
+        for run, first_us in zip(runs, (16659, 16666)):
+            ticks = [990000, 1000000, 1000000 + first_us, 1033332, 1050000]
+            rows = [["Game.exe", run["pid"], "0x0", "Other", 0, end / 1e6, (end - start) / 1000]
+                    for start, end in zip(ticks, ticks[1:])]
+            run["sha256"] = sha256(self.csv(run["capture"], rows, HEADER[:-1]))
+        plan = self.series(runs)
+        plan["duration_s"] = 0.05
+        report = self.compare(plan)
+        self.assertEqual(report["pairs"][0]["metrics"]["present_ms_p50"],
+                         {"baseline": 16.666, "candidate": 16.666, "change": 0, "change_pct": 0})
+        self.assertEqual(report["aggregate"]["metrics"]["present_ms_p50"]["mean_change_pct"], 0)
 
     def test_aggregates_complete_pairs_with_equal_weight(self):
         runs = self.captured_pair()
@@ -198,6 +263,31 @@ class PresentMonCompareTests(unittest.TestCase):
             second[key] = first[key]
         with self.assertRaises(ValueError):
             self.compare(self.series(runs))
+
+    def test_rejects_capture_reuse_after_csv_transport_changes(self):
+        first, second = self.captured_pair()
+        second["pid"] = first["pid"]
+        original = (self.root / first["capture"]).read_bytes()
+        copy = self.root / second["capture"]
+        variants = {
+            "LF": original.replace(b"\r\n", b"\n"),
+            "no BOM": original[3:],
+            "blank record": original + b"\r\n",
+            "quoting": original.replace(b"Game.exe", b'"Game.exe"'),
+        }
+        for name, raw in variants.items():
+            with self.subTest(name=name):
+                copy.write_bytes(raw)
+                second["sha256"] = sha256(copy)
+                self.assertNotEqual(first["sha256"], second["sha256"])
+                with self.assertRaisesRegex(ValueError, "capture is reused"):
+                    self.compare(self.series([first, second]))
+
+        copy.write_bytes(original.replace(b"Game.exe,110,", b"Game.exe,111,"))
+        second["sha256"] = sha256(copy)
+        report = self.compare(self.series([first, second]))
+        self.assertEqual(report["aggregate"]["complete_pairs"], 1)
+        self.assertEqual(report["runs"][1]["source"]["sha256"], second["sha256"])
 
     def test_rejects_malformed_or_incompatible_csv_evidence(self):
         runs = self.captured_pair()

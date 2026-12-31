@@ -1,9 +1,13 @@
 import argparse
+import contextlib
+import errno
 import importlib.util
 import hashlib
+import heapq
 import json
 import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 import textwrap
@@ -59,10 +63,10 @@ ISA = Path(__file__).resolve().parent / "rdna_isa.txt"
 ISA_FORMS = Path(__file__).resolve().parent / "rdna2_isa_forms.txt"
 ISA_GFX1013 = Path(__file__).resolve().parent / "gfx1013_isa_forms.txt"
 SOURCE = f'https://github.com/{os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")}/blob/main'
-DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:try\s*)?\{")
+DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:->\s*(?:[^;{}]|(?<=[\w>])\{[^;{}]*\})+)?(?:try\s*)?\{")
 STATIC_DECLARATION = re.compile(r"\bstatic\b[^;{}]*\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?;")
 _VABI_FUNCTION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\(")
-_VABI_DECLARATION = re.compile(_VABI_FUNCTION.pattern + r"[^;{]*\)\s*(?:noexcept\s*)?;")
+_VABI_DECLARATION = re.compile(_VABI_FUNCTION.pattern + r"[^;{]*\)\s*(?:noexcept\s*)?(?:->\s*(?:[^;{}]|(?<=[\w>])\{[^;{}]*\})+)?;")
 EXPORT = re.compile(r"\bAPS5_EXPORT\s*\(\s*LITERAL\s*,\s*(\w+)\s*\)")
 ASM_DEFINITION = re.compile(rf'\b(?:{"|".join(sorted(tokenizer.ASM_FUNCTION_MACROS))})\s*\(\s*"(\w+)"\s*\)')
 STUB = "NotImplemented_nid_no_patch"
@@ -81,7 +85,7 @@ DISCARD = re.compile(r"\(void\)\s*\w+\s*;")
 EMPTY_RETURN = re.compile(r"return\s*;")
 CONST_RETURN = re.compile(r"return\s+(?:[+-]?\s*(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*|\w+|\"(?:\\.|[^\"\\])*\")\s*;")
 WRAPPER_RETURN = re.compile(r"return\s+(\w+)\s*\(([^()]*)\)\s*;")
-BARE_THROW = re.compile(r"throw\b[^;]*;")
+BARE_THROW = re.compile(r"(?:throw\b|(?:::\s*)?GuestFault_nid_no_patch\s*\()[^;]*;")
 FLAT_SEGMENTS = ("GLOBAL_", "SCRATCH_")
 OPCODE_SENTINELS = {"Invalid", "Count", "Unknown", "Unsupported"}
 OPCODE_ALIASES = {
@@ -250,6 +254,32 @@ def code(text):
         out.append(text[pos:])
         text = "".join(out)
     return _BLANK_LINE_RUNS.sub("\n", text) if "\n" in text else text
+
+
+def function_body_end(text, start):
+    end = body_end(text, start)
+    while end < len(text):
+        cursor = end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        handler = re.match(r"catch\b", text[cursor:])
+        if handler is None:
+            break
+        cursor += handler.end()
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "(":
+            break
+        params_end = closing(text, cursor)
+        if params_end >= len(text) or text[params_end] != ")":
+            break
+        cursor = params_end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "{":
+            break
+        end = body_end(text, cursor)
+    return end
 
 
 def body_end(text, start):
@@ -547,7 +577,7 @@ class Definition:
         self._maximum = 0
         self._templates = None
         self.signature = match.group()
-        self.body = text[match.end() - 1:body_end(text, match.end() - 1)]
+        self.body = text[match.end() - 1:function_body_end(text, match.end() - 1)]
         self.calls, self.reaches, self.variables_cache = [], False, None
 
     def _ensure_signature(self):
@@ -854,7 +884,7 @@ def inert_statement(statement, wrappers, parameters):
     return bool(call) and call.group(1) in wrappers
 
 
-def _classify_inert(body, wrappers, signature):
+def _classify_inert(body, signature):
     parameters = None
     terminals = 0
     wrapper_target = None
@@ -877,40 +907,49 @@ def _classify_inert(body, wrappers, signature):
             continue
         call = WRAPPER_RETURN.fullmatch(statement)
         if call:
-            target = call.group(1)
-            if target in wrappers:
-                terminals = 1
-                continue
-            wrapper_target = target
+            wrapper_target = call
             terminals = 1
             continue
         return False, None
     return wrapper_target is None, wrapper_target
 
 
-def inert_body(body, wrappers, signature):
-    is_inert, _ = _classify_inert(body, wrappers, signature)
-    return is_inert
+def inert_body(body, inert_definitions, signature, helpers=None, types=None, caller=None):
+    is_inert, call = _classify_inert(body, signature)
+    if is_inert:
+        return True
+    if call is None or helpers is None or caller is None:
+        return False
+    targets = helpers.get(call.group(1), [])
+    if not targets:
+        return False
+    arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+    targets = resolve(caller, arguments, targets, types)
+    return bool(targets) and all(id(target) in inert_definitions for target in targets)
 
 
-def inert_wrappers(helpers):
-    names = set()
+def inert_wrappers(helpers, types=None):
+    inert = set()
     pending = {}
-    for name, group in helpers.items():
-        latest = group[-1]
-        is_inert, target = _classify_inert(latest.body, names, latest.signature)
-        if is_inert:
-            names.add(name)
-        elif target is not None and target in helpers:
-            pending[name] = target
+    for group in helpers.values():
+        for definition in group:
+            is_inert, call = _classify_inert(definition.body, definition.signature)
+            if is_inert:
+                inert.add(id(definition))
+            elif call is not None and call.group(1) in helpers:
+                arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+                targets = resolve(definition, arguments, helpers[call.group(1)], types)
+                if targets:
+                    pending[id(definition)] = targets
     while pending:
-        found = [name for name, target in pending.items() if target in names]
+        found = [definition_id for definition_id, targets in pending.items()
+                 if all(id(target) in inert for target in targets)]
         if not found:
             break
-        for name in found:
-            names.add(name)
-            del pending[name]
-    return names
+        for definition_id in found:
+            inert.add(definition_id)
+            del pending[definition_id]
+    return inert
 
 
 def shared_source_owners(path):
@@ -966,10 +1005,18 @@ def scan_library(path):
                 loaded.append(code(handle.read()))
         return loaded
 
+    wrapper_types = None
+
+    def get_wrapper_types():
+        nonlocal wrapper_types
+        if wrapper_types is None:
+            wrapper_types = TypeIndex(texts + load_headers())
+        return wrapper_types
+
     for text, (helpers, definitions) in zip(texts, reaching_definitions(texts, load_headers, assembled)):
         if not definitions:
             continue
-        wrappers = None
+        inert_definitions = None
         linkage = None
         for definition in definitions:
             name = definition.name
@@ -984,9 +1031,10 @@ def scan_library(path):
                 todo.add(name)
                 continue
             done.add(name)
-            if wrappers is None:
-                wrappers = inert_wrappers(helpers)
-            (inert if inert_body(definition.body, wrappers, definition.signature) else live).add(name)
+            if inert_definitions is None:
+                inert_definitions = inert_wrappers(helpers, get_wrapper_types)
+            (inert if inert_body(definition.body, inert_definitions, definition.signature, helpers,
+                                 get_wrapper_types, definition) else live).add(name)
     todo -= done
     inert -= live
     group = {"name": path.name, "label": path.name.removeprefix("libSce"), "done": len(done), "todo": len(todo),
@@ -1032,6 +1080,49 @@ def camel(name):
     return "".join(part.capitalize() for part in name.split("_"))
 
 
+def opcode_enumerators(source):
+    code = list(source)
+    for token in tokenizer.CPP_TOKEN.finditer(source):
+        if token.group("code") is None:
+            for index in range(token.start(), token.end()):
+                if code[index] != "\n":
+                    code[index] = " "
+    code = "".join(code)
+    enum = re.search(r"\benum\s+class\s+RdnaOpcode\b[^{};]*\{", code)
+    if not enum:
+        raise ValueError("has no enum class RdnaOpcode")
+    start = enum.end()
+    depth = 1
+    end = start
+    while end < len(code) and depth:
+        if code[end] == "{":
+            depth += 1
+        elif code[end] == "}":
+            depth -= 1
+        end += 1
+    if depth:
+        raise ValueError("enum class RdnaOpcode has an unclosed body")
+    body = code[start:end - 1]
+    names = []
+    item_start = 0
+    nesting = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for index, char in enumerate(body):
+        if char in "([{":
+            nesting.append(char)
+        elif char in ")]}" and nesting and nesting[-1] == pairs[char]:
+            nesting.pop()
+        elif char == "," and not nesting:
+            match = re.match(r"\s*([A-Z]\w*)", body[item_start:index])
+            if match:
+                names.append(match.group(1))
+            item_start = index + 1
+    match = re.match(r"\s*([A-Z]\w*)", body[item_start:])
+    if match:
+        names.append(match.group(1))
+    return names
+
+
 def collect_shaders():
     isa = {}
     for line in ISA.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1042,11 +1133,11 @@ def collect_shaders():
             name, encoding = parts
             isa[name] = encoding
     by_camel = {camel(name): name for name in isa}
-    enum = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", OPCODES.read_text(encoding="utf-8", errors="ignore"), re.S)
-    if not enum:
-        raise ValueError(f"{OPCODES} has no enum class RdnaOpcode")
-    enum = enum.group(1)
-    opcodes = [o for o in re.findall(r"^\s*([A-Z]\w*)\s*[,=]", enum, re.M) if o not in OPCODE_SENTINELS]
+    try:
+        opcodes = opcode_enumerators(OPCODES.read_text(encoding="utf-8", errors="ignore"))
+    except ValueError as error:
+        raise ValueError(f"{OPCODES} {error}") from error
+    opcodes = [opcode for opcode in opcodes if opcode not in OPCODE_SENTINELS]
     supported, extra = set(), []
     for opcode in opcodes:
         variants = [name for name in OPCODE_VARIANTS.get(opcode, ()) if name in isa]
@@ -1308,10 +1399,12 @@ def render(libraries, shaders, shader_source=None):
             body += treemap("gfx1013 reference forms decoded", shader_forms_panel(gfx1013), 0, top)
             body += treemap("RDNA2 reference forms decoded", shader_forms_panel(shader_source), PANEL_WIDTH + GAP, top)
             top += row
+            left_top = top
         else:
             body += treemap("Shader forms decoded", shader_forms_panel(shader_source), 0, top)
+            left_top = top + row
         needed = {**shader_source, **gfx1013} if gfx1013 else shader_source
-        panel, height = still_needed_svg(needed, top, top + row)
+        panel, height = still_needed_svg(needed, top, left_top)
         body += panel
     else:
         body += treemap("GPU shader instructions", shaders, 0, top)
@@ -1471,7 +1564,7 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         '<title>AnyPS5 progress</title>',
         '<style>body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px}img{max-width:100%}'
-        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:1fr}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
+        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}th,td{overflow-wrap:anywhere}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
         '</head><body>',
         "<h1>Progress</h1>",
         '<img src="progress.svg" alt="progress">',
@@ -1479,8 +1572,9 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         "daily, and when the Pages workflow is run manually. "
         'Raw numbers: <a href="progress.json">progress.json</a>.</p>',
         table("System libraries", "Library", libraries),
-        "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>; "
-        "comparison reports separately mark implemented functions whose body only returns a constant or throws. "
+        "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>. "
+        "A call to <code>GuestFault_nid_no_patch</code>, for an input the console module itself faults on, is a throw and does not make it pending. "
+        "Comparison reports separately mark implemented functions whose body only returns a constant or throws. "
         f'The total only includes functions already declared in <a href="{SOURCE}/core/libs/prx">core/libs/prx</a>, '
         "not every function exported by the PS5 firmware. Shared-source libraries are counted only at their source library. "
         "Libraries with no exports only provide an empty module for titles that load them. "
@@ -1492,6 +1586,23 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
     ]) + "\n"
 
 
+def comparison_owners(groups):
+    direct = {name: group["shared_sources"] for name, group in groups.items() if "shared_sources" in group}
+    terminal = {}
+    for name in direct:
+        path = set()
+        owner = name
+        while owner in direct and owner not in terminal:
+            if owner in path:
+                raise ValueError(f"shared-source cycle at {owner!r}")
+            path.add(owner)
+            owner = direct[owner]
+        owner = terminal.get(owner, owner)
+        for wrapper in path:
+            terminal[wrapper] = owner
+    return {name: owner for name, owner in terminal.items() if owner in groups}
+
+
 def names(data, state, owners=None):
     owners = owners or {}
     return {(owners.get(g["name"], g["name"]), n) for g in data["groups"] for n in g.get(f"{state}_names", [])}
@@ -1501,7 +1612,7 @@ def details(icon, title, column, items):
     if not items:
         return []
     rows = [f"<details>\n<summary>{icon} {len(items)} {title}</summary>\n", f"| {column} | Name |", "| - | - |"]
-    rows += [f"| {group} | `{name}` |" for group, name in sorted(items)[:REPORT_ROWS]]
+    rows += [f"| {group} | `{name}` |" for group, name in heapq.nsmallest(REPORT_ROWS, items)]
     if len(items) > REPORT_ROWS:
         rows.append(f"| ... | {len(items) - REPORT_ROWS} more |")
     return rows + ["\n</details>"]
@@ -1522,9 +1633,10 @@ def small_delta(delta):
 
 
 def compare(title, column, unit, base, head):
-    owners = {g["name"]: g["shared_sources"] for g in head["groups"] if "shared_sources" in g}
+    direct_owners = {group["name"]: group["shared_sources"] for group in head["groups"] if "shared_sources" in group}
+    owners = comparison_owners({group["name"]: group for group in head["groups"]})
     previous = {g["name"]: g.get("shared_sources") for g in base["groups"]}
-    shared = {(name, owner) for name, owner in owners.items() if previous.get(name) != owner}
+    shared = {(name, owner) for name, owner in direct_owners.items() if previous.get(name) != owner}
     base_done, head_done = names(base, "done", owners), names(head, "done", owners)
     base_all, head_all = base_done | names(base, "todo", owners), head_done | names(head, "todo", owners)
     implemented, declared = head_done - base_done, head_all - base_all - head_done
@@ -1608,6 +1720,54 @@ def gfx1013_comparison_values(snapshot):
     )
 
 
+def gfx1013_form_entries(snapshot):
+    source = snapshot.get("shader_source")
+    profiles = source.get("profiles") if isinstance(source, dict) else None
+    profile = profiles.get("gfx1013") if isinstance(profiles, dict) else None
+    forms = profile.get("forms") if isinstance(profile, dict) else None
+    if not isinstance(forms, list):
+        return None
+    result = {}
+    for item in forms:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("encoding", "form")):
+            return None
+        if type(item.get("total")) is not int or item["total"] < 0:
+            return None
+        key = item["encoding"], item["form"]
+        if key in result:
+            return None
+        states = {}
+        for state in ("missing", "untranslated"):
+            names = item.get(state)
+            if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                return None
+            states[state] = set(names)
+        result[key] = {"total": item["total"], **states}
+    return result
+
+
+def gfx1013_form_changes(base, head):
+    before, after = gfx1013_form_entries(base), gfx1013_form_entries(head)
+    if before is None or after is None:
+        return []
+    rows = []
+    for encoding, form in sorted(before.keys() - after.keys()):
+        rows.append(("Form removed", encoding, form, str(before[encoding, form]["total"])))
+    for encoding, form in sorted(after.keys() - before.keys()):
+        rows.append(("Form added", encoding, form, str(after[encoding, form]["total"])))
+    for key in sorted(before.keys() & after.keys()):
+        encoding, form = key
+        old, new = before[key], after[key]
+        if old["total"] != new["total"]:
+            rows.append(("Form total changed", encoding, form, f'{old["total"]} → {new["total"]}'))
+        for state, label in (("missing", "not decoded"), ("untranslated", "without translator")):
+            for name in sorted(new[state] - old[state]):
+                rows.append((f"Newly listed as {label}", encoding, form, name))
+            for name in sorted(old[state] - new[state]):
+                rows.append((f"No longer listed as {label}", encoding, form, name))
+    return sorted(rows, key=lambda row: tuple(part.casefold() for part in row[1:]) + (row[0].casefold(),))
+
+
 def report(base, head):
     lines = compare("System libraries", "Library", "functions", base["libraries"], head["libraries"])
     lines += library_report(base["libraries"], head["libraries"])
@@ -1617,6 +1777,12 @@ def report(base, head):
         measures = ("Instruction forms decoded", "Instruction forms with a translator case", "DPP forms decoded")
         lines += ["#### gfx1013 reference shader forms", "", "| Measure | Before | After |", "| - | - | - |"]
         lines += [f"| {measure} | {previous} | {current} |" for measure, previous, current in zip(measures, before, after)]
+        lines.append("")
+    form_changes = gfx1013_form_changes(base, head)
+    if form_changes:
+        lines += ["#### gfx1013 form inventory and status changes", "",
+                  "| Change | Encoding | Form | Entry |", "| - | - | - | - |"]
+        lines += [f"| {change} | {encoding} | {form} | `{entry}` |" for change, encoding, form, entry in form_changes]
         lines.append("")
     return "\n".join(lines)
 
@@ -1725,6 +1891,8 @@ def validate_snapshot(snapshot):
                 raise ValueError(f"gfx1013.{field} must contain non-negative integer counts")
             if any(counts[key] > counts["total"] for key in keys[1:]):
                 raise ValueError(f"gfx1013.{field} count exceeds its total")
+            if field == "instructions" and counts["translated"] > counts["decoded"]:
+                raise ValueError("gfx1013.instructions.translated must not exceed decoded")
     for section in ("libraries", "shaders"):
         data = snapshot.get(section)
         if not isinstance(data, dict):
@@ -1770,7 +1938,10 @@ def validate_snapshot(snapshot):
 
 def regenerate_isa_forms(xml):
     raw = xml.read_bytes()
-    text = raw.decode("utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{xml}: {error}") from error
     try:
         metadata = ET.fromstring(text)
     except ET.ParseError as error:
@@ -1798,6 +1969,23 @@ def regenerate_isa_forms(xml):
     ISA_FORMS.write_text("\n".join(header + [" ".join(map(str, form)) for form in forms]) + "\n", encoding="utf-8")
     print(f"{ISA_FORMS}: {len(forms)} forms")
     return 0
+
+
+@contextlib.contextmanager
+def closed_stdout_ignored():
+    try:
+        yield
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
 
 
 def main(argv=None):
@@ -1843,13 +2031,20 @@ def main(argv=None):
                 except ValueError as error:
                     parser.error(f"{path}: {error}")
             base, head = snapshots
-            print(report(base, head), end="")
+            with closed_stdout_ignored():
+                print(report(base, head), end="")
             return 0
         if args.regenerate_isa_forms or args.regenerate_gfx1013_forms:
             try:
                 if args.regenerate_isa_forms:
                     return regenerate_isa_forms(args.regenerate_isa_forms)
-                isa_profiles.write_gfx1013_forms(ISA_GFX1013, *(path.read_text(encoding="utf-8") for path in args.regenerate_gfx1013_forms))
+                texts = []
+                for path in args.regenerate_gfx1013_forms:
+                    try:
+                        texts.append(path.read_text(encoding="utf-8"))
+                    except UnicodeDecodeError as error:
+                        raise ValueError(f"{path}: {error}") from error
+                isa_profiles.write_gfx1013_forms(ISA_GFX1013, *texts)
                 return 0
             except (OSError, ValueError) as error:
                 parser.error(str(error))
@@ -1865,6 +2060,39 @@ def main(argv=None):
                 validate_open_pr_progress(open_pr_progress)
             except (OSError, ValueError, RecursionError) as error:
                 parser.error(f"{args.open_pr_estimate}: {error}")
+        if args.output:
+            try:
+                output_info = args.output.lstat()
+            except FileNotFoundError:
+                output_info = None
+            except OSError as error:
+                parser.error(f"{args.output}: {error.strerror or error}")
+            if output_info is None:
+                try:
+                    ancestor = args.output.parent
+                    while True:
+                        try:
+                            ancestor_info = ancestor.lstat()
+                            break
+                        except FileNotFoundError:
+                            if ancestor == ancestor.parent:
+                                ancestor_info = None
+                                break
+                            ancestor = ancestor.parent
+                    if ancestor_info is not None:
+                        ancestor_info = ancestor.stat()
+                except OSError as error:
+                    parser.error(f"{args.output}: {error.strerror or error}")
+                if ancestor_info is not None and not stat.S_ISDIR(ancestor_info.st_mode):
+                    parser.error(f"{args.output}: {ancestor} is not a directory")
+            else:
+                if stat.S_ISLNK(output_info.st_mode):
+                    try:
+                        output_info = args.output.stat()
+                    except OSError as error:
+                        parser.error(f"{args.output}: {error.strerror or error}")
+                if not stat.S_ISDIR(output_info.st_mode):
+                    parser.error(f"{args.output}: report output must be a directory")
         try:
             libraries, shaders = collect_libraries(), collect_shaders()
         except FileNotFoundError as error:
@@ -1876,9 +2104,10 @@ def main(argv=None):
         try:
             shader_source = collect_shader_source(args.root)
         except shader_scan.ScanError as error:
+            source_root = args.root or ROOT
             if args.require_shader_source:
-                parser.error(str(error))
-            print(f"warning: {error}; the shader source numbers are left out", file=sys.stderr)
+                parser.error(f"{source_root}: {error}")
+            print(f"warning: {source_root}: {error}; the shader source numbers are left out", file=sys.stderr)
             shader_source = None
         try:
             libraries = select_libraries(libraries, args.module or [])
@@ -1891,20 +2120,21 @@ def main(argv=None):
                 parser.error(str(error))
             except OSError as error:
                 parser.error(f"{args.output}: {error.strerror or error}")
-        if args.json:
-            print(json.dumps(site_data(libraries, shaders, shader_source, open_pr_progress), indent=2))
-        else:
-            print(f'libraries {libraries["done"]}/{libraries["total"]} ({libraries["percent"]}%)')
-            print(f'shader opcode names declared {shaders["done"]}/{shaders["total"]} ({shaders["percent"]}%)')
-            if shader_source:
-                instructions = shader_source["instructions"]
-                print(f'shader forms decoded {instructions["decoded"]}/{instructions["total"]} ({shader_source_percent(shader_source)}%), '
-                      f'translated {instructions["translated"]}, unsupported throws {shader_source["unsupported_throws"]}')
-                profile = shader_source.get("profiles", {}).get("gfx1013")
-                if profile:
-                    instructions = profile["instructions"]
-                    print(f'gfx1013 reference forms decoded {instructions["decoded"]}/{instructions["total"]} '
-                          f'({shader_source_percent(profile)}%), translated {instructions["translated"]}')
+        with closed_stdout_ignored():
+            if args.json:
+                print(json.dumps(site_data(libraries, shaders, shader_source, open_pr_progress), indent=2))
+            else:
+                print(f'libraries {libraries["done"]}/{libraries["total"]} ({libraries["percent"]}%)')
+                print(f'shader opcode names declared {shaders["done"]}/{shaders["total"]} ({shaders["percent"]}%)')
+                if shader_source:
+                    instructions = shader_source["instructions"]
+                    print(f'shader forms decoded {instructions["decoded"]}/{instructions["total"]} ({shader_source_percent(shader_source)}%), '
+                          f'translated {instructions["translated"]}, unsupported throws {shader_source["unsupported_throws"]}')
+                    profile = shader_source.get("profiles", {}).get("gfx1013")
+                    if profile:
+                        instructions = profile["instructions"]
+                        print(f'gfx1013 reference forms decoded {instructions["decoded"]}/{instructions["total"]} '
+                              f'({shader_source_percent(profile)}%), translated {instructions["translated"]}')
         return 0
     finally:
         PRX, OPCODES = previous

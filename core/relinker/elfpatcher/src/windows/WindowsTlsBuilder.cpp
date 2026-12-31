@@ -10,7 +10,6 @@
 #include <iomanip>
 #include <limits>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 
@@ -113,7 +112,7 @@ void trapInstruction(std::vector<PeSection>& sections, const std::uint32_t rva, 
 
 }
 
-PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const WindowsLoadImage& image, std::vector<PeSection>& sections, std::vector<std::uint32_t>& relocations, std::uint32_t& nextRva, std::uint32_t* tlsIndexRva, const std::function<void(std::uint64_t, std::uint64_t)>& progress, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots) const {
+PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const WindowsLoadImage& image, std::vector<PeSection>& sections, std::vector<std::uint32_t>& relocations, std::uint32_t& nextRva, WindowsTlsLayout* tlsLayout, const std::function<void(std::uint64_t, std::uint64_t)>& progress, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries) const {
     const auto report = [&](std::uint64_t completed) { if (progress) progress(completed, 10000); };
     const Domain::ProgramHeader* tls = nullptr;
     const Codegen::X64InstructionDecoder decoder;
@@ -121,8 +120,8 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     std::vector<TlsAccess> accesses;
     std::vector<GsTrap> gsTraps;
     std::vector<std::uint32_t> branchTargets;
-    std::set<Domain::VirtualAddress> entryRoots;
-    const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, [&](auto completed, auto total) { report(7000 * completed / total); }, &entryRoots, message, functionSymbolRoots);
+    std::vector<Domain::VirtualAddress> entryRoots;
+    const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, [&](auto completed, auto total) { report(7000 * completed / total); }, &entryRoots, message, functionSymbolRoots, tailEntries);
     std::uint64_t scanned = 0;
 
     for (const auto& header : headers) {
@@ -144,7 +143,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
             const bool insidePrevious = *instruction < decodedEnd;
             decodedEnd = std::max(decodedEnd, *instruction + info.Length);
             const auto checkProtectedEntry = [&](const std::size_t length) {
-                const auto entry = entryRoots.upper_bound(*instruction);
+                const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), *instruction);
                 if (entry != entryRoots.end() && *entry - *instruction < length)
                     throw Domain::RelinkerException("TLS rewrite would overwrite an executable entry point", header.Offset + *entry - header.MappedAddress);
             };
@@ -157,7 +156,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
 
             if (info.SegmentPrefix == 0x65 && !insidePrevious) {
                 if (info.HasMemoryOperand) {
-                    const auto entry = entryRoots.upper_bound(*instruction);
+                    const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), *instruction);
                     gsTraps.push_back({rva, info.Length, entry != entryRoots.end() && *entry - *instruction < info.Length ? std::optional<Domain::FileByteOffset>(header.Offset + *entry - header.MappedAddress) : std::nullopt});
                 }
                 continue;
@@ -268,10 +267,10 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     PeSection data{".gtls", nextRva, SectionRead | SectionWrite | 0x40u, std::vector<std::uint8_t>(templateOffset + tls->FileSize), CheckedRva(templateOffset + blockSize + threadControlBlockSize)};
 
     const auto indexRva = nextRva + 40;
-    if (tlsIndexRva != nullptr) *tlsIndexRva = indexRva;
     const auto callbackTableRva = nextRva + 48;
     const auto templateRva = nextRva + templateOffset;
     const auto codeRva = AlignRva(nextRva + data.MemorySize());
+    if (tlsLayout != nullptr) *tlsLayout = {templateRva, indexRva};
 
     WindowsStubEmitter code(codeRva);
     const auto loadPointer = [&] {

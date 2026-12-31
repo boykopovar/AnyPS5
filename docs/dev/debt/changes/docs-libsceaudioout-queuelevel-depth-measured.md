@@ -1,0 +1,5 @@
+# libSceAudioOut
+
+## change [sceAudioOut2ContextGetQueueLevel]
+
+- [sceAudioOut2ContextGetQueueLevel](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) - a queue holds `queue_depth` + 1 grains, as measured on a PS5 (firmware 11.60, payload process; depths 1, 2, 3 and 5). At level `queue_depth` + 1 the console returned `0x80268008` with both outputs written, and a non-blocking Push then returned 0; AnyPS5 returns 0 and `0x80260507`. In one run (depth 3) Advance also returned `0x80268008` at that level, and a push without an earlier Advance left the level at 0; AnyPS5 returns 0 and counts it. With an SDL device the level counts the pushed grains beyond the 40 ms cushion plus the grains that `sceAudioOut2ContextAdvance` completed and no push has consumed; whether the console counts the latter is unknown. Without them the level stayed at 0 while pushes filled the cushion, and PPSA23226, which renders as many frames as are reported available and pushes on another thread, piled up completed grains.

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_EQUEUE_EQUEUE_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_EQUEUE_EQUEUE_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -42,6 +43,8 @@ static constexpr uint16_t EV_EOF = 0x8000;
 
 static constexpr int EQUEUE_OK = 0;
 
+namespace GuestSockets { struct WakerState; }
+
 struct KernelEqueueEvent;
 class KernelEqueuePrivate;
 
@@ -64,7 +67,10 @@ struct KernelFilter {
 
 struct KernelEqueueEvent {
     bool triggered = false;
+    bool forcedOneshot = false;
     bool enabled = true;
+    bool queued = false;
+    bool userActiveWhileDisabled = false;
     uint64_t deadlineNs = 0;
     uint64_t intervalNs = 0;
     std::int64_t lowWater = 0;
@@ -89,9 +95,9 @@ public:
     void SetName(std::string name) { m_name = std::move(name); }
     std::uint64_t DroppedPendingEvents() const { return m_droppedPendingEvents; }
 
-    int AddEvent(const KernelEqueueEvent& event);
+    int AddEvent(const KernelEqueueEvent& event, bool onlyNew = false);
     int TriggerEvent(uintptr_t ident, int16_t filter, void* triggerData);
-    int DeleteEvent(uintptr_t ident, int16_t filter);
+    int DeleteEvent(uintptr_t ident, int16_t filter, const std::function<bool(const KernelEqueueEvent&)>& matches = {});
     bool HasEvent(uintptr_t ident, int16_t filter);
     int EditEvent(uintptr_t ident, int16_t filter, const std::function<void(KernelEqueueEvent&)>& edit);
     int GetTriggeredEvents(KernelEvent* ev, int num);
@@ -102,6 +108,10 @@ public:
         std::uint64_t activations = 0;
     };
     TriggeredSnapshot SnapshotTriggered();
+    static bool AnyWatched();
+    bool Watched() const { return m_watched.load(); }
+    void MarkWatched();
+    void QueueReadyNotes(std::uintptr_t ident);
     std::vector<std::shared_ptr<KernelEqueuePrivate>> WatchedQueues();
     int WaitForEvents(KernelEvent* ev, int num, uint32_t micros);
     int WaitForEventsUntil(KernelEvent* ev, int num, std::uint64_t deadlineNanos);
@@ -116,17 +126,20 @@ private:
     bool NextTimerWaitMicros(uint64_t nowNs, uint32_t* out) const;
     int CollectTriggered(KernelEvent* ev, int num);
     int CollectOncePerWait(KernelEvent* ev, int num);
-    bool PollEvents();
+    bool PollEvents(std::optional<std::uintptr_t> only = std::nullopt);
+    void NoteActivated(KernelEqueueEvent& event);
+    static bool ReportsOnceQueued(KernelEqueueEvent& event);
+    static void KeepQueuedAfterReport(KernelEqueueEvent& event);
     void NoteDroppedPendingEvents(std::size_t dropped, const KernelEqueueEvent& ev);
-    void MeasureFiles(std::unique_lock<std::mutex>& lock);
+    void MeasureFiles(std::unique_lock<std::mutex>& lock, std::optional<std::uintptr_t> only = std::nullopt);
     void WakePollers();
     void WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos);
-    void GatherInterests(WaitSet& wait, std::uintptr_t waker, bool nested);
-    static void GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, std::uintptr_t waker);
-    static void ReleaseWatched(WaitSet& wait, std::uintptr_t waker);
+    void GatherInterests(WaitSet& wait, GuestSockets::WakerState* waker, bool nested);
+    static void GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, GuestSockets::WakerState* waker);
+    static void ReleaseWatched(WaitSet& wait, GuestSockets::WakerState* waker);
 
     std::list<KernelEqueueEvent> m_events;
-    std::vector<std::uintptr_t> m_pollers;
+    std::vector<std::weak_ptr<GuestSockets::WakerState>> m_pollers;
     std::vector<int> m_measuring;
     std::mutex m_mutex;
     std::condition_variable m_measured;
@@ -135,6 +148,7 @@ private:
     KernelEqueue m_handle;
     bool m_reportOncePerWait;
     bool m_closed = false;
+    std::atomic<bool> m_watched{false};
     std::uint64_t m_activations = 0;
     std::uint64_t m_droppedPendingEvents = 0;
 };
@@ -150,11 +164,17 @@ int ReserveKqueueDescriptor();
 void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue);
 KernelEqueueRef FindKqueueDescriptor(int descriptor);
 extern "C" void RegisterDescriptorCloseObserver_nid_no_patch(void (*observer)(int descriptor));
+extern "C" void RecordMessageQueueDescriptor_nid_no_patch(int descriptor);
+extern "C" bool IsMessageQueueDescriptor_nid_no_patch(int descriptor);
+void DuplicateMessageQueueDescriptor(int from, int to);
 std::optional<bool> KqueueReadable(int descriptor);
+void QueueReadyNotesOfWatchedKqueues(std::uintptr_t ident);
 KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
+bool EqueueRegularFile(int descriptor);
+KernelEqueueEvent EqueueFileEvent(int descriptor, int16_t filter, uint16_t flags, void* udata);
 void RequireVnodeNotes(uint32_t fflags);
 void SetVnodeNotes(KernelEqueueEvent& event, uint32_t fflags);
-int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, uint32_t fflags, uint16_t flags, void* udata);
+int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, uint32_t fflags, uint16_t flags, void* udata, bool enabled = true);
 extern "C" {
 
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq);

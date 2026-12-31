@@ -6,13 +6,17 @@ import sys
 
 def disable_core():
     import resource
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    limit = 1 if hard == resource.RLIM_INFINITY or hard >= 1 else 0
+    resource.setrlimit(resource.RLIMIT_CORE, (limit, limit))
 
 
 cases = [
     ("readable", "[libc] guest assertion failed: count > 0 (Source.cpp:12)\n"),
     ("unmapped", "[libc] guest assertion failed: ? (?)\n"),
     ("null", "[libc] guest assertion failed: ? (?)\n"),
+    ("function", "Assertion failed: (count > 0), function Run, file Source.c, line 12.\n"),
+    ("no-function", "Assertion failed: (100% %s), file Source.c, line -1.\n"),
 ]
 
 for mode, expected in cases:

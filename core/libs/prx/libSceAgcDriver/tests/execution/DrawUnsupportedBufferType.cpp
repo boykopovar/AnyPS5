@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -33,13 +35,13 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label = nullptr) {
+void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label = nullptr, std::uint32_t alphaToMask = 0xaa00u) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800},
-        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x2dc, alphaToMask}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
@@ -81,7 +83,7 @@ void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label =
 
 void NamesShaderAndDescriptor() {
     const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
-    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0xa1b00facu};
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0x61b00facu};
     try {
         Draw(descriptor);
     } catch (const std::exception& error) {
@@ -96,31 +98,70 @@ void NamesShaderAndDescriptor() {
         if (std::getenv("APS5_DRAW_PIPELINE") != nullptr) Require(message.find("draw at submission ") != std::string::npos && message.find("(finished on the draw finisher)") != std::string::npos, "a draw finished on the draw finisher does not name its submission and offset: " + message);
         return;
     }
-    throw std::runtime_error("a pixel shader read a buffer through a descriptor of type 2");
+    throw std::runtime_error("a pixel shader read a buffer through a descriptor of type 1");
 }
 
-void SkipsRefusedDraw() {
+void SkipsRefusedDraw(std::uint32_t alphaToMask) {
     const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
-    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0xa1b00facu};
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0x61b00facu};
     alignas(8) static std::uint32_t label = 0;
     for (int submission = 0; submission < 2; ++submission) {
         label = 0;
-        Draw(descriptor, &label);
+        Draw(descriptor, &label, alphaToMask);
         Require(label == 7u, "the packet after a skipped refused draw was not executed");
     }
     for (const auto byte : Pixels) Require(byte == std::byte{0}, "a skipped refused draw wrote its color target");
+    const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DrawSkipped);
+    Require(warned == 2u, "two skipped draws were counted " + std::to_string(warned) + " times as warnings");
+}
+
+void SkipsNamedShader() {
+    char address[32];
+    std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(PixelCode.data())));
+#ifdef _WIN32
+    Require(_putenv_s("APS5_SKIP_SHADER", address) == 0, "cannot set APS5_SKIP_SHADER");
+#else
+    Require(setenv("APS5_SKIP_SHADER", address, 1) == 0, "cannot set APS5_SKIP_SHADER");
+#endif
+    SkipsRefusedDraw(0xaa00u);
+}
+
+void DiscardedTypeIgnoresAddTid() {
+    const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0x91b00facu};
+    Pixels.fill(std::byte{0});
+    Draw(descriptor);
+    Require(std::ranges::any_of(Pixels, [](std::byte byte) { return byte != std::byte{0}; }), "a pixel shader reading through a type-2 V# with ADD_TID set did not draw");
+}
+
+void RejectsState() {
+    const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0xa1b00facu};
+    try {
+        Draw(descriptor, nullptr, 0x8701u);
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        Require(message.find("dithered or rounded alpha-to-coverage") != std::string::npos, "draw failed for another reason: " + message);
+        return;
+    }
+    throw std::runtime_error("a draw with DB_ALPHA_TO_MASK 0x8701 was not rejected");
 }
 
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--skip-refused"), "invalid test arguments");
+        const std::string_view mode = argc == 2 ? argv[1] : "";
+        Require(argc == 1 || (argc == 2 && (mode == "--skip-refused" || mode == "--skip-shader" || mode == "--rejected-state" || mode == "--skip-rejected-state" || mode == "--discarded-add-tid")), "invalid test arguments");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        if (argc == 2) SkipsRefusedDraw();
+        if (mode == "--skip-refused") SkipsRefusedDraw(0xaa00u);
+        else if (mode == "--skip-shader") SkipsNamedShader();
+        else if (mode == "--skip-rejected-state") SkipsRefusedDraw(0x8701u);
+        else if (mode == "--rejected-state") RejectsState();
+        else if (mode == "--discarded-add-tid") DiscardedTypeIgnoresAddTid();
         else NamesShaderAndDescriptor();
         try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
         std::puts("draw unsupported buffer type tests passed");

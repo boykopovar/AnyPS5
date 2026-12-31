@@ -1,5 +1,7 @@
 #include "prx/libSceNpTus/libSceNpTus.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 namespace {
 
 constexpr int SignedOut = static_cast<int>(0x80550006u);
+constexpr int NotInitialized = static_cast<int>(0x80550702u);
 constexpr int InvalidArgument = static_cast<int>(0x80550704u);
 constexpr int InsufficientArgument = static_cast<int>(0x8055070Cu);
 constexpr int InvalidAlignment = static_cast<int>(0x80550714u);
@@ -22,6 +25,11 @@ constexpr int TooManyNpId = static_cast<int>(0x80550719u);
 int context = 0;
 alignas(8) unsigned char buffer[1024];
 alignas(8) unsigned char friendsArray[100 * 0x210];
+alignas(16) std::byte processParameters[0x40]{};
+
+void SetCompiledSdkVersion(std::uint32_t version) {
+    std::memcpy(processParameters + 0x10, &version, sizeof(version));
+}
 unsigned char npId[64];
 NpOnlineId virtualUser{};
 NpOnlineId virtualUsers[2]{};
@@ -78,6 +86,25 @@ struct FriendsOption {
     std::uint32_t* hits;
 };
 
+bool IsFilled(std::uint64_t begin, std::uint64_t end, unsigned char value) {
+    return std::all_of(friendsArray + begin, friendsArray + end, [value](unsigned char byte) { return byte == value; });
+}
+
+void CheckFriendsZeroing(const char* name, int req, std::uint64_t entrySize, std::uint64_t longEntrySize, const std::function<int(int, int, int, void*, std::uint64_t, int, const FriendsOption*)>& call) {
+    for (const std::uint32_t version : {0x05500000u, 0x09000000u, 0x054fffffu, 0u}) {
+        SetCompiledSdkVersion(version);
+        for (const std::uint64_t size : {2 * entrySize, 2 * longEntrySize}) {
+            std::memset(friendsArray, 0xaa, sizeof(friendsArray));
+            Require(call(req, 1, 1, friendsArray, size + 8, 2, nullptr) == InvalidAlignment && IsFilled(0, size + 8, 0xaa), name, "an array of the wrong size was written");
+            Require(call(req, -1, 1, friendsArray, size, 2, nullptr) == InvalidArgument, name, "a negative slot id was taken");
+            const unsigned char expected = version >= 0x05500000u ? 0 : 0xaa;
+            Require(IsFilled(0, size, expected), name, "the array was not zeroed from SDK 5.50 only");
+            Require(IsFilled(size, sizeof(friendsArray), 0xaa), name, "bytes past the array were written");
+        }
+    }
+    SetCompiledSdkVersion(0);
+}
+
 void CheckFriends(const char* name, int accepted, int maxSortType, std::uint64_t entrySize, std::uint64_t longEntrySize, bool waits, const std::function<int(int, int, int, void*, std::uint64_t, int, const FriendsOption*)>& call) {
     const int req = NewRequest();
     const auto size = [&](int count) { return static_cast<std::uint64_t>(count) * entrySize; };
@@ -107,6 +134,7 @@ void CheckFriends(const char* name, int accepted, int maxSortType, std::uint64_t
     Require(call(9999, 1, 1, friendsArray, size(2), 2, nullptr) == InvalidId, name, "an unknown request was not refused with INVALID_ID");
     int result = 0;
     if (!waits) Require(sceNpTusWaitAsync(req, &result) == 0 && result == SignedOut, name, "the request did not finish signed out");
+    CheckFriendsZeroing(name, req, entrySize, longEntrySize, call);
     sceNpTusDeleteRequest(req);
 }
 
@@ -146,6 +174,24 @@ void CheckTss(const char* name, int accepted, const std::function<int(int, int, 
     sceNpTusDeleteRequest(req);
 }
 
+struct ThreadParamCase {
+    int priority;
+    std::uint64_t affinity;
+};
+
+void CheckThreadParam(int expected, const char* what) {
+    const ThreadParamCase cases[] = {
+        {0x300, 0x3f},
+        {0, 0},
+        {-1, 1ull << 63},
+        {0x2bc, 0},
+        {1, 0xffffffffffffffffull},
+    };
+    for (const ThreadParamCase& item : cases) {
+        Require(sceNpTusSetThreadParam(item.priority, item.affinity) == expected, "sceNpTusSetThreadParam", what);
+    }
+}
+
 void CheckTssStorage(const char* name, int accepted, const std::function<int(int, int, void*, std::uint64_t, std::uint64_t*, const TssOption*)>& call) {
     const int req = NewRequest();
     unsigned char data[16];
@@ -172,6 +218,12 @@ void CheckTssStorage(const char* name, int accepted, const std::function<int(int
 }
 
 int main() {
+    if (!ProcessParametersFixture::Install(processParameters, sizeof(processParameters))) return 1;
+    CheckThreadParam(0, "a priority and affinity were refused after library load");
+    Require(NpTusModuleStop_nid_no_patch() == 0, "NpTusModuleStop", "stopping an initialized library failed");
+    CheckThreadParam(NotInitialized, "a call before initialization was not refused");
+    Require(NpTusModuleStart_nid_no_patch() == 0, "NpTusModuleStart", "starting the library after stop failed");
+    CheckThreadParam(0, "a priority and affinity were refused after initialization");
     std::memset(npId, 'n', sizeof(npId));
     std::memset(npIds, 'n', sizeof(npIds));
     std::strcpy(virtualUser.data, "virtual");
@@ -303,7 +355,6 @@ int main() {
     CheckTss("sceNpTssGetDataAsync", 0, [&](int req, int slotId, void* status, std::uint64_t statusSize, const TssOption* option) { return sceNpTssGetDataAsync(req, slotId, status, statusSize, buffer, 16, option); });
     CheckTssStorage("sceNpTssGetStorageAsync", 0, [&](int req, int slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const TssOption* option) { return sceNpTssGetStorageAsync(req, slot, data, maxSize, contentLength, option); });
     CheckTssStorage("sceNpTssGetStorage", SignedOut, [&](int req, int slot, void* data, std::uint64_t maxSize, std::uint64_t* contentLength, const TssOption* option) { return sceNpTssGetStorage(req, slot, data, maxSize, contentLength, option); });
-    Require(sceNpTusSetThreadParam(0x300, 0x3f) == 0 && sceNpTusSetThreadParam(0, 0) == 0 && sceNpTusSetThreadParam(-1, 1ull << 63) == 0, "sceNpTusSetThreadParam", "a priority and affinity were refused");
     CheckTss("sceNpTssGetData", SignedOut, [&](int req, int slotId, void* status, std::uint64_t statusSize, const TssOption* option) { return sceNpTssGetData(req, slotId, status, statusSize, buffer, 16, option); });
     {
         const int req = NewRequest();

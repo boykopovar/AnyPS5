@@ -65,6 +65,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
@@ -108,8 +109,11 @@ WebRtcWavReader CopyInReader(const WebRtcWavReader* reader, const char* function
 }
 
 bool WritableReader(WebRtcWavReader* reader) {
+    if (!reader)
+        return false;
     ErrnoGuard errnoGuard;
-    return reader != nullptr && GuestWritable_nid_no_patch(reader, sizeof(*reader));
+    const GuestArena::HostWrite hostWrite(reader, sizeof(*reader));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(reader, sizeof(*reader));
 }
 
 void CopyOutReader(WebRtcWavReader* reader, const WebRtcWavReader& local, const char* function) {
@@ -153,28 +157,32 @@ std::size_t APS5_VABI _ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(WebRtcWa
         if (plannedSamples > std::numeric_limits<std::size_t>::max() / sizeof(std::int16_t))
             throw std::invalid_argument("WavReader::ReadSamples requires a writable sample buffer");
         ErrnoGuard errnoGuard;
-        if (!GuestWritable_nid_no_patch(samples, plannedSamples * sizeof(std::int16_t)))
+        const std::size_t sampleBytes = plannedSamples * sizeof(std::int16_t);
+        const GuestArena::HostWrite hostWrite(samples, sampleBytes);
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(samples, sampleBytes))
             throw std::invalid_argument("WavReader::ReadSamples requires a writable sample buffer");
     }
+    const bool isFloat = local.format == FormatIeeeFloat;
+    const std::size_t sampleSize = isFloat ? sizeof(float) : sizeof(std::int16_t);
     while (numSamplesLeftToRead > 0 && local.numUnreadSamples > 0) {
         FileStream* const stream = RequireStream(local, "WavReader::ReadSamples requires an open file");
         const std::size_t chunkSize = std::min(std::min(MaxChunkSize, numSamplesLeftToRead), local.numUnreadSamples);
         std::array<std::int16_t, MaxChunkSize> outSamples{};
         std::size_t numBytesRead;
         std::size_t numSamplesRead;
-        if (local.format == FormatIeeeFloat) {
+        if (isFloat) {
             std::array<float, MaxChunkSize> samplesToConvert;
-            numBytesRead = fread_nid_postfix(samplesToConvert.data(), 1, chunkSize * sizeof(samplesToConvert[0]), stream);
-            numSamplesRead = numBytesRead / sizeof(samplesToConvert[0]);
+            numBytesRead = fread_nid_postfix(samplesToConvert.data(), 1, chunkSize * sampleSize, stream);
+            numSamplesRead = numBytesRead / sampleSize;
             for (std::size_t j = 0; j < numSamplesRead; ++j)
                 outSamples[j] = FloatToS16(samplesToConvert[j]);
         } else {
             if (local.format != FormatPcm)
                 throw std::runtime_error("WavReader::ReadSamples: the WAV format is neither PCM nor IEEE float");
-            numBytesRead = fread_nid_postfix(outSamples.data(), 1, chunkSize * sizeof(outSamples[0]), stream);
-            numSamplesRead = numBytesRead / sizeof(outSamples[0]);
+            numBytesRead = fread_nid_postfix(outSamples.data(), 1, chunkSize * sampleSize, stream);
+            numSamplesRead = numBytesRead / sampleSize;
         }
-        if (numSamplesRead != 0 && (numBytesRead % numSamplesRead) != 0)
+        if (numBytesRead % sampleSize != 0)
             throw std::runtime_error("WavReader::ReadSamples: Corrupt file: file ended in the middle of a sample.");
         if (numSamplesRead != chunkSize && !feof_nid_postfix(stream))
             throw std::runtime_error("WavReader::ReadSamples: Corrupt file: payload size does not match header.");
@@ -187,6 +195,8 @@ std::size_t APS5_VABI _ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(WebRtcWa
         local.numUnreadSamples -= numSamplesRead;
         numSamplesLeftToRead -= numSamplesRead;
         CopyOutReader(reader, local, "WavReader::ReadSamples requires a writable reader");
+        if (numSamplesRead < chunkSize)
+            break;
     }
     return numSamples - numSamplesLeftToRead;
 }

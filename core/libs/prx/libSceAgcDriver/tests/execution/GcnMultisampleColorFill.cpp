@@ -32,6 +32,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace AgcDriver {
@@ -240,6 +241,10 @@ int main() {
             return VulkanTestSkipped;
         }
         auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        if ((context.limits.framebufferColorSampleCounts & Samples) == 0u) {
+            std::printf("skipped, the device lacks 2-sample color targets (framebufferColorSampleCounts 0x%x)\n", static_cast<unsigned>(context.limits.framebufferColorSampleCounts));
+            return VulkanTestSkipped;
+        }
         TextureDetiler detiler(context);
         context.detiler = &detiler;
         Require(context.recorder != nullptr, "the test device's graphics context has no recorder");
@@ -305,6 +310,10 @@ int main() {
         std::printf("PS4 multisampled color fill tests passed: 2-sample 32-bit float 2D-tiled textures no draw rendered to (128x64, and 100x60 of pitch 512 whose %llu-byte footprint is padded) hold, in every sample, the value their footprint repeats, and a second value inside it is refused; a 2-sample PS4 target's first draw starts from the value its color memory repeats, reuses a texture's host target of its size and is refused over one of another size\n", static_cast<unsigned long long>(paddedBytes));
         return 0;
     } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("the device cannot render color with the target's sample count") != std::string_view::npos) {
+            std::puts("skipped, the device does not render color at the sample count of the test target");
+            return VulkanTestSkipped;
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }

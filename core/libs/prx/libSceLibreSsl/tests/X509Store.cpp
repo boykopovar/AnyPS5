@@ -16,9 +16,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
+
+using Bytes = std::vector<unsigned char>;
+
+constexpr std::uint64_t MallocFailureCode = (11ull << 24) | (0xfffull << 12) | 65;
+constexpr std::uint64_t CertAlreadyInHashTableCode = (11ull << 24) | (0xfffull << 12) | 101;
 
 struct Stack {
     std::int32_t num;
@@ -51,6 +59,16 @@ void RequireInvalidArgument(TAction action, const char* message) {
     } catch (const std::invalid_argument&) {
         return;
     } catch (const std::exception&) {
+    }
+    Require(false, message);
+}
+
+template<typename TAction>
+void RequireFault(TAction action, const char* function, const char* message) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::strncmp(error.what(), function, std::strlen(function)) == 0 && std::strstr(error.what(), "faults on")) return;
     }
     Require(false, message);
 }
@@ -97,6 +115,8 @@ void Flags() {
     Require(X509_STORE_set_flags_nid_postfix(store, 0x8000000000000000ull) == 1 && store->param->flags == 0x8000000000000000ull, "all 64 flag bits are kept");
     Require(store->param->inheritanceFlags == 0, "inheritance flags are left alone");
     RequireInvalidArgument([] { X509_STORE_set_flags_nid_postfix(nullptr, 1); }, "null store");
+    LibreSslX509 certificate {};
+    RequireFault([&] { X509_STORE_add_cert_nid_postfix(nullptr, &certificate); }, "X509_STORE_add_cert_nid_postfix", "add_cert on a null store");
     auto* param = store->param;
     store->param = nullptr;
     RequireInvalidArgument([&] { X509_STORE_set_flags_nid_postfix(store, 1); }, "store without verify parameters");
@@ -143,6 +163,23 @@ void Unsupported() {
     static_cast<Stack*>(store->objects)->data = nullptr;
     static_cast<Stack*>(store->objects)->num = 1;
     RequireInvalidArgument([&] { X509_STORE_free_nid_postfix(store); }, "null element array");
+    Require(store->references == 1, "a malformed object stack keeps the reference");
+    static_cast<Stack*>(store->objects)->num = 0;
+    X509_STORE_free_nid_postfix(store);
+
+    store = X509_STORE_new_nid_postfix();
+    Require(X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix()) != nullptr, "a lookup to keep");
+    auto* objects = static_cast<Stack*>(store->objects);
+    LibreSslX509Crl crl {};
+    LibreSslX509Object entry{LibreSslX509LookupCrl, 0, &crl};
+    objects->data[0] = reinterpret_cast<char*>(&entry);
+    objects->num = 1;
+    RequireThrows([&] { X509_STORE_free_nid_postfix(store); }, "a store holding a CRL");
+    Require(store->references == 1 && static_cast<Stack*>(store->lookupMethods)->num == 1,
+        "a refused free keeps the reference and the lookups");
+    objects->data[0] = nullptr;
+    objects->num = 0;
+    X509_STORE_free_nid_postfix(store);
 }
 
 void LookupStack() {
@@ -177,7 +214,95 @@ void AddNullCrl() {
     Require(std::memcmp(before.data(), store, before.size()) == 0, "a null CRL leaves the store unchanged");
     X509_STORE_free_nid_postfix(store);
 
-    RequireThrows([] { X509_STORE_add_crl_nid_postfix(reinterpret_cast<LibreSslX509Store*>(1), reinterpret_cast<void*>(1)); }, "a non-null CRL is unsupported before store access");
+    LibreSslX509Crl crl{};
+    RequireFault([&] { X509_STORE_add_crl_nid_postfix(nullptr, &crl); }, "X509_STORE_add_crl_nid_postfix", "add_crl on a null store");
+}
+
+struct TestCrl {
+    LibreSslX509Name issuer{};
+    LibreSslX509CrlInfo info{};
+    LibreSslX509Crl crl{};
+
+    TestCrl(const char* issuerEncoding, unsigned char hashByte) {
+        issuer.canonEnc = reinterpret_cast<unsigned char*>(const_cast<char*>(issuerEncoding));
+        issuer.canonEnclen = static_cast<int>(std::strlen(issuerEncoding));
+        info.issuer = &issuer;
+        crl.crl = &info;
+        crl.references = 1;
+        std::memset(crl.sha1Hash, hashByte, sizeof(crl.sha1Hash));
+        crl.sha1Hash[sizeof(crl.sha1Hash) - 1] = 0x5a;
+    }
+};
+
+const LibreSslX509Object* StoredObject(const LibreSslX509Store* store, int index) {
+    const auto* objects = static_cast<const Stack*>(store->objects);
+    return reinterpret_cast<const LibreSslX509Object*>(objects->data[index]);
+}
+
+void ReleaseObjects(LibreSslX509Store* store) {
+    auto* objects = static_cast<Stack*>(store->objects);
+    for (int index = 0; index < objects->num; ++index) free_nid_postfix(objects->data[index]);
+    objects->num = 0;
+    X509_STORE_free_nid_postfix(store);
+}
+
+void AddCrl() {
+    ERR_clear_error_nid_postfix();
+    auto* store = X509_STORE_new_nid_postfix();
+    Require(store != nullptr, "allocate a CRL store");
+    TestCrl first("issuer a", 0x11);
+    Require(X509_STORE_add_crl_nid_postfix(store, &first.crl) == 1, "a new CRL is stored");
+    Require(first.crl.references == 2, "the store holds a CRL reference");
+    Require(static_cast<const Stack*>(store->objects)->num == 1, "the store holds one object");
+    Require(StoredObject(store, 0)->type == LibreSslX509LookupCrl && StoredObject(store, 0)->data == &first.crl,
+        "the stored object is the CRL");
+    Require(ERR_peek_error_nid_postfix() == 0, "storing a CRL queues no error");
+
+    constexpr std::uint64_t alreadyStored = std::uint64_t{11} << 24 | std::uint64_t{0xfff} << 12 | 101;
+    Require(X509_STORE_add_crl_nid_postfix(store, &first.crl) == 0, "the same CRL is refused");
+    Require(ERR_get_error_nid_postfix() == alreadyStored && ERR_get_error_nid_postfix() == 0, "a refused CRL queues one error");
+    Require(first.crl.references == 2, "a refused CRL keeps its references");
+
+    TestCrl copy("issuer a", 0x11);
+    Require(X509_STORE_add_crl_nid_postfix(store, &copy.crl) == 0, "a CRL with the same issuer and hash is refused");
+    Require(ERR_get_error_nid_postfix() == alreadyStored, "a duplicate CRL queues the hash table error");
+    Require(copy.crl.references == 1, "a duplicate CRL keeps its references");
+
+    TestCrl newer("issuer a", 0x22);
+    Require(X509_STORE_add_crl_nid_postfix(store, &newer.crl) == 1, "a CRL with another hash from the same issuer is stored");
+    TestCrl other("issuer b", 0x11);
+    Require(X509_STORE_add_crl_nid_postfix(store, &other.crl) == 1, "a CRL with the same hash from another issuer is stored");
+    copy.crl.sha1Hash[0] = 0x12;
+    Require(X509_STORE_add_crl_nid_postfix(store, &copy.crl) == 1, "every hash byte takes part in the match");
+    Require(static_cast<const Stack*>(store->objects)->num == 4, "the store holds four CRLs");
+
+    LibreSslX509Name subject{};
+    subject.canonEnc = reinterpret_cast<unsigned char*>(const_cast<char*>("issuer a"));
+    subject.canonEnclen = 8;
+    unsigned char encoding[] = {0x30, 0x00};
+    LibreSslX509CertInfo certificateInfo{};
+    certificateInfo.subject = &subject;
+    certificateInfo.enc.enc = encoding;
+    certificateInfo.enc.len = sizeof(encoding);
+    LibreSslX509 certificate{};
+    certificate.certificateInfo = &certificateInfo;
+    certificate.references = 1;
+    Require(X509_STORE_add_cert_nid_postfix(store, &certificate) == 1, "a certificate named like a CRL issuer is stored beside it");
+    Require(X509_STORE_add_cert_nid_postfix(store, &certificate) == 0, "the certificate is refused a second time");
+    Require(ERR_get_error_nid_postfix() == alreadyStored, "a duplicate certificate queues the hash table error");
+    Require(certificate.references == 2, "the store holds one certificate reference");
+    Require(ERR_peek_error_nid_postfix() == 0, "no other error is queued");
+
+    TestCrl missing("issuer a", 0x33);
+    missing.crl.crl = nullptr;
+    RequireInvalidArgument([&] { X509_STORE_add_crl_nid_postfix(store, &missing.crl); }, "a CRL without info is rejected");
+    Require(missing.crl.references == 1, "a rejected CRL keeps its references");
+    Require(static_cast<const Stack*>(store->objects)->num == 5, "a rejected CRL is not stored");
+    RequireThrows([&] { X509_STORE_free_nid_postfix(store); }, "a store containing certificates and CRLs refuses free");
+    Require(store->references == 1 && static_cast<const Stack*>(store->objects)->num == 5
+        && certificate.references == 2 && first.crl.references == 2,
+        "a refused mixed-store free leaves the store and retained objects intact");
+    ReleaseObjects(store);
 }
 
 const char* Host(const LibreSslX509VerifyParam* param, int index) {
@@ -239,12 +364,34 @@ private:
 void GuestPointers() {
     auto* unmappedStore = reinterpret_cast<LibreSslX509Store*>(0x10);
     auto* unmappedParam = reinterpret_cast<LibreSslX509VerifyParam*>(0x10);
+    auto* unmappedCert = reinterpret_cast<LibreSslX509*>(0x10);
+    auto* unmappedCrl = reinterpret_cast<LibreSslX509Crl*>(0x10);
     auto* method = X509_LOOKUP_file_nid_postfix();
     RequireRejected([&] { X509_STORE_set_flags_nid_postfix(unmappedStore, 1); }, "flags on an unmapped store");
     RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(unmappedStore, method); }, "lookup on an unmapped store");
+    RequireRejected([&] { X509_STORE_add_cert_nid_postfix(unmappedStore, unmappedCert); }, "add_cert on an unmapped store");
+    RequireRejected([&] { X509_STORE_add_crl_nid_postfix(unmappedStore, unmappedCrl); }, "add_crl on an unmapped store");
     RequireRejected([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(unmappedParam, "a", 0); }, "host on unmapped verify parameters");
 
     auto* store = X509_STORE_new_nid_postfix();
+    RequireRejected([&] { X509_STORE_add_cert_nid_postfix(store, unmappedCert); }, "add_cert with an unmapped certificate");
+    {
+        LibreSslX509 cert {};
+        cert.references = 1;
+        FencedPages pages;
+        LibreSslX509* readOnlyCert = pages.ReadOnly(cert);
+        RequireRejected([&] { X509_STORE_add_cert_nid_postfix(store, readOnlyCert); }, "add_cert with a read-only certificate");
+        Require(readOnlyCert->references == 1, "rejected add_cert leaves read-only certificate unchanged");
+    }
+    RequireRejected([&] { X509_STORE_add_crl_nid_postfix(store, unmappedCrl); }, "add_crl with an unmapped CRL");
+    {
+        LibreSslX509Crl crl {};
+        crl.references = 1;
+        FencedPages pages;
+        LibreSslX509Crl* readOnlyCrl = pages.ReadOnly(crl);
+        RequireRejected([&] { X509_STORE_add_crl_nid_postfix(store, readOnlyCrl); }, "add_crl with a read-only CRL");
+        Require(readOnlyCrl->references == 1, "rejected add_crl leaves read-only CRL unchanged");
+    }
     auto* param = store->param;
     store->param = unmappedParam;
     RequireRejected([&] { X509_STORE_set_flags_nid_postfix(store, 1); }, "flags with unmapped verify parameters");
@@ -285,6 +432,7 @@ void GuestPointers() {
     elements[0] = nullptr;
     lookups->data = elements;
     lookups->num = 0;
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, reinterpret_cast<LibreSslX509LookupMethod*>(0x10)); }, "an unmapped lookup method");
 
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "kept.example", 0) == 1, "a name before rejected identities");
     auto* id = param->id;
@@ -345,11 +493,118 @@ void Hosts() {
     X509_STORE_free_nid_postfix(store);
 }
 
+Bytes Cat(std::initializer_list<Bytes> parts) {
+    Bytes joined;
+    for (const auto& part : parts) joined.insert(joined.end(), part.begin(), part.end());
+    return joined;
+}
+
+Bytes Tlv(unsigned char tag, const Bytes& content) {
+    Bytes encoded{tag, static_cast<unsigned char>(content.size())};
+    encoded.insert(encoded.end(), content.begin(), content.end());
+    return encoded;
+}
+
+Bytes Name(const std::string& commonName) {
+    if (commonName.empty()) return Tlv(0x30, {});
+    return Tlv(0x30, Tlv(0x31, Tlv(0x30, Cat({Tlv(0x06, {0x55, 0x04, 0x03}), Tlv(0x0c, Bytes(commonName.begin(), commonName.end()))}))));
+}
+
+LibreSslX509* Certificate(const std::string& subject, unsigned char serial = 1) {
+    const Bytes algorithm = Tlv(0x30, Tlv(0x06, {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b}));
+    const Bytes validity = Tlv(0x30, Cat({Tlv(0x17, Bytes(13, '0')), Tlv(0x17, Bytes(13, '0'))}));
+    const Bytes key = Tlv(0x30, Cat({Tlv(0x30, Tlv(0x06, {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01})), Tlv(0x03, {0x00, 0x05})}));
+    const Bytes info = Tlv(0x30, Cat({Tlv(0x02, {serial}), algorithm, Name("Issuer"), validity, Name(subject), key}));
+    const Bytes encoded = Tlv(0x30, Cat({info, algorithm, Tlv(0x03, {0x00, 0x01})}));
+    const unsigned char* in = encoded.data();
+    LibreSslX509* certificate = d2i_X509_nid_postfix(nullptr, &in, static_cast<std::int64_t>(encoded.size()));
+    Require(certificate && in == encoded.data() + encoded.size(), "a test certificate decodes");
+    return certificate;
+}
+
+const LibreSslX509Object* StoredAt(const LibreSslX509Store* store, int index) {
+    return reinterpret_cast<const LibreSslX509Object*>(static_cast<const Stack*>(store->objects)->data[index]);
+}
+
+void AddCertificates() {
+    auto* store = X509_STORE_new_nid_postfix();
+    auto* objects = static_cast<Stack*>(store->objects);
+    LibreSslX509* b = Certificate("b");
+    LibreSslX509* a = Certificate("a");
+    LibreSslX509* longer = Certificate("aa");
+    LibreSslX509* c = Certificate("c");
+    LibreSslX509* empty = Certificate("");
+    ERR_clear_error_nid_postfix();
+    Require(X509_STORE_add_cert_nid_postfix(store, nullptr) == 0 && objects->num == 0 && ERR_peek_error_nid_postfix() == 0, "a null certificate is refused without an error");
+    Require(X509_STORE_add_cert_nid_postfix(store, b) == 1 && b->references == 2, "an added certificate gains a reference");
+    Require(objects->num == 1 && objects->sorted == 0 && StoredAt(store, 0)->type == LibreSslX509LookupX509 && StoredAt(store, 0)->data == b,
+        "the store holds a certificate object for it");
+    Require(X509_STORE_add_cert_nid_postfix(store, longer) == 1 && X509_STORE_add_cert_nid_postfix(store, a) == 1, "certificates with other subjects are added");
+    Require(objects->num == 3 && objects->sorted == 0, "each push leaves the stack unsorted");
+    Require(StoredAt(store, 0)->data == b && StoredAt(store, 1)->data == longer && StoredAt(store, 2)->data == a,
+        "a shorter canonical encoding sorts first, and the new certificate goes last");
+    Require(X509_STORE_add_cert_nid_postfix(store, c) == 1 && objects->num == 4 && objects->numAlloc == 8, "a fourth certificate grows the stack");
+    Require(StoredAt(store, 0)->data == a && StoredAt(store, 1)->data == b && StoredAt(store, 2)->data == longer
+        && StoredAt(store, 3)->data == c, "the lookup sorts the stored certificates before the push");
+    Require(X509_STORE_add_cert_nid_postfix(store, b) == 0 && b->references == 2 && objects->sorted == 1,
+        "a duplicate certificate is not re-added and keeps the stack sorted");
+    Require(ERR_get_error_nid_postfix() == CertAlreadyInHashTableCode && ERR_get_error_nid_postfix() == 0,
+        "a duplicate certificate queues X509_R_CERT_ALREADY_IN_HASH_TABLE");
+    LibreSslX509* last = Certificate("z");
+    Require(X509_STORE_add_cert_nid_postfix(store, empty) == 1 && X509_STORE_add_cert_nid_postfix(store, last) == 1 && objects->num == 6, "two more certificates");
+    Require(StoredAt(store, 0)->data == empty && StoredAt(store, 1)->data == a && StoredAt(store, 2)->data == b
+        && StoredAt(store, 3)->data == c && StoredAt(store, 4)->data == longer && StoredAt(store, 5)->data == last,
+        "an empty subject sorts first");
+    Require(ERR_peek_error_nid_postfix() == 0, "adding raises no error");
+
+    auto* shared = X509_STORE_new_nid_postfix();
+    Require(X509_STORE_add_cert_nid_postfix(shared, a) == 1 && a->references == 3, "a certificate can sit in two stores");
+    X509_STORE_free_nid_postfix(shared);
+    Require(a->references == 2, "freeing a store drops its reference");
+    X509_STORE_free_nid_postfix(store);
+    for (auto* certificate : {a, b, c, longer, empty, last}) {
+        Require(certificate->references == 1, "freeing the store returns each certificate to its caller");
+        X509_free_nid_postfix(certificate);
+    }
+}
+
+void NullStore() {
+    auto* store = X509_STORE_new_nid_postfix();
+    LibreSslX509* first = Certificate("first");
+    Require(X509_STORE_add_cert_nid_postfix(store, first) == 1, "the first certificate is added");
+    RequireThrows([&] { X509_STORE_add_cert_nid_postfix(nullptr, first); }, "null store");
+    Require(first->references == 2, "a null store takes no reference");
+    X509_STORE_free_nid_postfix(store);
+    Require(first->references == 1, "the certificate is back to its caller's reference");
+    X509_free_nid_postfix(first);
+}
+
+void Comparator() {
+    auto* store = X509_STORE_new_nid_postfix();
+    const auto compare = static_cast<Stack*>(store->objects)->comp;
+    LibreSslX509Object certificate{LibreSslX509LookupX509, 0, nullptr};
+    LibreSslX509Object crl{LibreSslX509LookupCrl, 0, nullptr};
+    LibreSslX509Object other{3, 0, nullptr};
+    LibreSslX509Object unknown{3, 0, nullptr};
+    const LibreSslX509Object* left = &certificate;
+    const LibreSslX509Object* right = &crl;
+    Require(compare(&left, &right) == -1 && compare(&right, &left) == 1, "objects of different types compare by type");
+    left = &other;
+    right = &unknown;
+    RequireThrows([&] { compare(&left, &right); }, "objects of an unsupported type throw");
+    left = &certificate;
+    right = &certificate;
+    RequireThrows([&] { compare(&left, &right); }, "a certificate object without a certificate");
+    X509_STORE_free_nid_postfix(store);
+}
+
 int allocations = 0;
 int callocs = 0;
 int frees = 0;
+int reallocations = 0;
 int failCallocAt = 0;
 int failAllocationAt = 0;
+int failReallocationAt = 0;
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     if (++allocations == failAllocationAt) return nullptr;
@@ -366,7 +621,10 @@ void* APS5_VABI Calloc_nid_no_patch(std::size_t count, std::size_t size) {
     return std::calloc(count, size);
 }
 
-void* APS5_VABI Reallocate_nid_no_patch(void*, std::size_t) { throw std::runtime_error("unexpected realloc"); }
+void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
+    if (++reallocations == failReallocationAt) return nullptr;
+    return std::realloc(pointer, size);
+}
 void* APS5_VABI Align_nid_no_patch(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
 void* APS5_VABI Realign_nid_no_patch(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
 int APS5_VABI PosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
@@ -405,6 +663,30 @@ void Allocator() {
         "a failed stack frees the copy");
     failAllocationAt = 0;
     X509_STORE_free_nid_postfix(store);
+
+    store = X509_STORE_new_nid_postfix();
+    std::array<LibreSslX509*, 4> certificates{Certificate("a"), Certificate("b"), Certificate("c"), Certificate("d")};
+    ERR_clear_error_nid_postfix();
+    allocations = frees = 0;
+    failAllocationAt = 1;
+    Require(X509_STORE_add_cert_nid_postfix(store, certificates[0]) == 0 && certificates[0]->references == 1 && frees == 0,
+        "a failed object allocation leaves the certificate alone");
+    Require(ERR_get_error_nid_postfix() == MallocFailureCode && ERR_get_error_nid_postfix() == 0, "a failed object allocation is a malloc failure");
+    failAllocationAt = 0;
+    for (int index = 0; index < 3; ++index) Require(X509_STORE_add_cert_nid_postfix(store, certificates[index]) == 1, "certificates fill the stack");
+    allocations = frees = reallocations = 0;
+    failReallocationAt = 1;
+    Require(X509_STORE_add_cert_nid_postfix(store, certificates[3]) == 0 && certificates[3]->references == 1 && allocations == 1 && frees == 1,
+        "a failed push frees the object and drops its reference");
+    Require(static_cast<Stack*>(store->objects)->num == 3 && ERR_get_error_nid_postfix() == MallocFailureCode && ERR_get_error_nid_postfix() == 0,
+        "a failed push keeps the stack and is a malloc failure");
+    failReallocationAt = 0;
+    Require(X509_STORE_add_cert_nid_postfix(store, certificates[3]) == 1, "the push succeeds once memory is back");
+    X509_STORE_free_nid_postfix(store);
+    for (auto* certificate : certificates) {
+        Require(certificate->references == 1, "the store gave back every reference");
+        X509_free_nid_postfix(certificate);
+    }
 }
 
 } // namespace
@@ -425,4 +707,8 @@ int main(int argc, char**) {
     Hosts();
     LookupStack();
     AddNullCrl();
+    AddCertificates();
+    AddCrl();
+    NullStore();
+    Comparator();
 }

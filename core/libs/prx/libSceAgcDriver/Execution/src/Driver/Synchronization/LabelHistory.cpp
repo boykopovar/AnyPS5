@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -10,6 +12,10 @@
 namespace AgcDriver::DriverDetail {
 
 void Driver::noteLabelStore(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool ordered) {
+    if (address % sizeof(std::uint32_t) == 0 && !bytes.empty() && bytes.size() % sizeof(std::uint32_t) == 0) {
+        if (auto* writers = TracedLabelWriters()) writers->Note(address, bytes, queue);
+        if (LabelLedgerEnabled()) LedgerStored(queue, address, bytes);
+    }
     if (!KeepsLabelStore(address, bytes.size())) return;
     const auto generation = GuestMemory::TrackerGeneration();
     std::lock_guard lock(labelStoresMutex);

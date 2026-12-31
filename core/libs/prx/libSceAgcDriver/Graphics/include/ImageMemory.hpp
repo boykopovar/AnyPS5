@@ -21,6 +21,8 @@ public:
     VkDeviceSize Offset() const noexcept { return offset; }
     VkDeviceSize Size() const noexcept { return bytes; }
     std::uint32_t MemoryType() const noexcept { return memoryType; }
+    VkDeviceSize Footprint() const noexcept;
+    bool Slab() const noexcept { return slab; }
 
 private:
     friend class BufferPool;
@@ -35,6 +37,7 @@ private:
 
 ImageAllocation AllocateImageMemory(const Context& context, VkImage image, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage = false, bool budgeted = false);
 std::uint64_t ImageMemoryReleasedBytes() noexcept;
+bool AllocationSlotWanted() noexcept;
 
 }
 

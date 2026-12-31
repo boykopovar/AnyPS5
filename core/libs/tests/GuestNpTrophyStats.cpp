@@ -1,3 +1,4 @@
+#include "tests/AppArchiveFixture.hpp"
 #include "prx/libSceNpUniversalDataSystem/include/Api.hpp"
 #include "prx/libSceNpTrophy2/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -11,7 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <random>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,14 +80,28 @@ static const char ActionConf[] = R"({"defaultLanguage":"en-US","trophies":[
 
 static const char ActionDefinition[] = R"({"statDefinitionArray":[
     {"statId":10,"dataType":"uint32","aggregation":"latest"},
-    {"statId":20,"dataType":"uint64","aggregation":"max"}]})";
+    {"statId":20,"dataType":"uint64","aggregation":"max"},
+    {"statId":30,"dataType":"uint32","aggregation":"count"}]})";
 
 static const char ActionExtraction[] = R"({"statsExtractionRuleArray":[
     {"condition":{"eventName":"ACTION"},"action":{"input":"$.steps","conversion":null,"output":{"statId":10}}},
     {"condition":{"eventName":"OUTPUT"},"action":{"input":"$.steps","output":{"statId":20,"extension":null}}},
     {"condition":{"eventName":"LATEST"},"action":{"input":"$.steps","output":{"statId":10}}},
-    {"condition":{"eventName":"MAX","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"input":"$.steps","output":{"statId":20}}}
+    {"condition":{"eventName":"MAX","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"input":"$.steps","output":{"statId":20}}},
+    {"condition":{"eventName":"_UnlockTrophy","property":{"path":"$._trophy_id","comparator":"==","value":3}},"action":{"output":{"statId":30}}}
 ]})";
+
+static const char ColorEnums[] = R"({"enumArray":[{"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]}]})";
+
+static const char ColorDefinition[] = R"({"statDefinitionArray":[
+    {"statId":10,"dataType":"enumSet","aggregation":"latest","enumDefinition":{"enumId":1},"initialValueArray":[]},
+    {"statId":20,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":1},"initialValueArray":[]},
+    {"statId":30,"dataType":"enumStatusSet","aggregation":"eachLatest","enumDefinition":{"enumId":1},"initialValueArray":[]}]})";
+
+static const char ColorExtraction[] = R"({"statsExtractionRuleArray":[
+    {"condition":{"eventName":"COLORS"},"action":{"input":"$.colors","output":{"statId":10}}},
+    {"condition":{"eventName":"COLORS"},"action":{"input":"$.colors","output":{"statId":20}}},
+    {"condition":{"eventName":"COLORS"},"action":{"input":"$.colors","output":{"statId":30}}}]})";
 
 static void Require(bool value, const char* message) {
     if (value) return;
@@ -357,7 +374,7 @@ static void IgnoreOtherAggregations(Unlocks& unlocks) {
         Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "counter", 10) == 0, "counter was not set");
     });
     const auto log = capture.Finish();
-    Require(log.find("[trophy] /app0/sce_sys/uds/uds05.ucp: stat 10 has aggregation \"sum\"; only \"latest\" and \"max\" are supported") != std::string::npos,
+    Require(log.find("[trophy] /app0/sce_sys/uds/uds05.ucp: stat 10 has aggregation \"sum\"; only \"latest\", \"max\" and \"count\" are supported") != std::string::npos,
             "a stat with a sum aggregation was not reported");
     Require(!Trophy(context, 1).unlocked && !Exists("_trophy/268435456_5.stats.txt") && unlocks.trophies.size() == 6, "a stat with a sum aggregation was stored or unlocked a trophy");
 }
@@ -427,6 +444,7 @@ static void RejectUnsupportedActions(Unlocks& unlocks) {
     };
     direct();
     Require(Trophy(context, 3).unlocked && unlocks.trophies.size() == before + 1, "unsupported extraction rules disabled direct unlocks");
+    Require(Read("_trophy/268435456_7.stats.txt") == "10 3\n20 4\n30 1\n", "a posted trophy unlock did not advance the count");
     steps("LATEST", 5);
     steps("MAX", 7);
     const std::vector<std::pair<std::uint32_t, std::int32_t>> expected{{7, 3}, {7, 1}, {7, 2}, {7, 0}};
@@ -450,11 +468,46 @@ static void RejectUnsupportedActions(Unlocks& unlocks) {
             "repeated successful events changed unlock notifications, timestamps or saved records");
 }
 
-int main() {
+static void ClearLatestEnumSet() {
+    const auto uds = OpenUds(8);
+    const char* path = "_trophy/268435456_8.stats.txt";
+    Post(uds, "COLORS", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        NpUniversalDataSystemEventPropertyArray* colors = nullptr;
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetArray(properties, "colors", nullptr, &colors) == 0, "colors array was not created");
+        for (const char* color : {"red", "blue"}) {
+            Require(sceNpUniversalDataSystemEventPropertyArraySetString(colors, color) == 0, "a color was not added");
+        }
+    });
+    Require(Read(path) == "10 6\n20 6\n30 6\n", "the colors array did not populate all three enum sets");
+    Post(uds, "COLORS", [](NpUniversalDataSystemEventPropertyObject*) {});
+    Require(Read(path) == "10 6\n20 6\n30 6\n", "a missing colors property changed an enum set");
+    Post(uds, "COLORS", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetArray(properties, "colors", nullptr, nullptr) == 0, "an empty colors array was not set");
+    });
+    Require(Read(path) == "10 0\n20 6\n30 6\n", "an empty colors array did not clear only the latest enum set");
+}
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     const auto previous = std::filesystem::current_path();
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-stats-" + std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(root);
+#ifdef _WIN32
+    if (argc == 1) {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto directory = AppArchiveFixture::EnterFreshRoot("anyps5-trophy-stats");
+        const wchar_t* arguments[] = {L"GuestNpTrophyStats", L"--archive", nullptr};
+        const auto status = _wspawnv(_P_WAIT, executable.c_str(), arguments);
+        std::filesystem::current_path(previous);
+        std::filesystem::remove_all(directory);
+        return status == 0 ? 0 : 1;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--archive") != 0) return 2;
+    const auto root = previous / "fixture";
+    if (!std::filesystem::create_directory(root)) return 2;
     std::filesystem::current_path(root);
+#else
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-trophy-stats");
+#endif
+    const NpUniversalDataSystemInitParam udsInit{sizeof(NpUniversalDataSystemInitParam), 0x10000};
+    Require(sceNpUniversalDataSystemInitialize(&udsInit) == 0, "UDS was not initialized");
     Write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     const auto trophies = Ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMeta}});
     const auto rules = Ucp({{"stats_definition.json", StatsDefinition}, {"stats_extraction.json", StatsExtraction}});
@@ -470,7 +523,23 @@ int main() {
     Write("app0/sce_sys/uds/uds06.ucp", Ucp({{"stats_definition.json", ProgressDefinition}, {"stats_extraction.json", ProgressExtraction}}));
     Write("app0/sce_sys/trophy2/trophy07.ucp", Ucp({{"tropconf.json", ActionConf}, {"tropmeta_en-US.json", TropMeta}}));
     Write("app0/sce_sys/uds/uds07.ucp", Ucp({{"stats_definition.json", ActionDefinition}, {"stats_extraction.json", ActionExtraction}}));
+    Write("app0/sce_sys/uds/uds08.ucp", Ucp({{"enum_definition.json", ColorEnums}, {"stats_definition.json", ColorDefinition}, {"stats_extraction.json", ColorExtraction}}));
     Write("_trophy/268435456_0.stats.txt", "40 2\n");
+
+    AppArchiveFixture::WriteArchive("app0.zar", {
+        {"sce_sys/trophy2/trophy04.ucp", {trophies.begin(), trophies.end()}},
+        {"sce_sys/uds/uds04.ucp", {rules.begin(), rules.end()}},
+        {"sce_sys/trophy2/trophy00.ucp", {'x'}},
+        {"sce_sys/uds/uds00.ucp", {'x'}},
+    });
+    const auto archived = TrophyContext(4);
+    NpTrophy2Details details{};
+    Require(!Trophy(archived, 5, &details).unlocked && details.target.value == 5, "archived trophy target was lost");
+    const auto uds = OpenUds(4);
+    Post(uds, "COLLECT", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "counter", 10) == 0, "counter was not set");
+    });
+    Require(Trophy(archived, 1).unlocked && !Trophy(archived, 2).unlocked, "archived stat rules did not unlock the matching trophy");
 
     Unlocks unlocks;
     const auto listener = NpTrophy2AddUnlockListener_nid_no_patch(Remember, &unlocks);
@@ -481,10 +550,13 @@ int main() {
     IgnoreOtherAggregations(unlocks);
     RecordTrophyProgress(unlocks);
     RejectUnsupportedActions(unlocks);
+    ClearLatestEnumSet();
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 
+#ifndef _WIN32
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
+#endif
     std::puts("Trophy stat tests passed");
     return 0;
 }

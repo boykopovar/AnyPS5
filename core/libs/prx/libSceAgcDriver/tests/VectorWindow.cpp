@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -43,11 +44,22 @@ constexpr std::uint32_t StoreV8WithS12 = 0x80030800u;
 constexpr std::uint32_t AndM0GroupXOne = 0x877c8104u;
 constexpr std::uint32_t MovreldV2V0 = 0x7e048500u;
 constexpr std::uint32_t MoveS16Two = 0xbe900382u;
+constexpr std::uint32_t FromS9Lane0 = 0x00010009u;
+constexpr std::uint32_t FromS16Lane1 = 0x00010210u;
+constexpr std::uint32_t CompareS4NotZero = 0xbf078004u;
+constexpr std::uint32_t CompareS5NotZero = 0xbf078005u;
 constexpr std::uint32_t BranchForwardTwo = 0xbf820002u;
+constexpr std::uint32_t BranchForwardEight = 0xbf820008u;
+constexpr std::uint32_t BranchForwardTwoOnScc = 0xbf850002u;
+constexpr std::uint32_t BranchForwardThreeOnScc = 0xbf850003u;
+constexpr std::uint32_t BranchForwardNineOnScc = 0xbf850009u;
 constexpr std::uint32_t SubtractS16One = 0x80908110u;
 constexpr std::uint32_t CompareS16NotZero = 0xbf078010u;
 constexpr std::uint32_t BranchBackFourOnScc = 0xbf85fffcu;
 constexpr std::uint32_t BranchBackFiveOnScc = 0xbf85fffbu;
+constexpr std::uint32_t MovreldV4V4 = 0x7e088504u;
+constexpr std::uint32_t MovreldV6V4 = 0x7e0c8504u;
+constexpr std::uint32_t MoveV2V6 = 0x7e040306u;
 
 struct Shape {
     std::size_t functionArrays = 0;
@@ -60,7 +72,7 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData) {
+RecompileResult RecompileCompute(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData) {
     const std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformVote, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses};
     const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     RecompileRequest request{};
@@ -72,7 +84,7 @@ std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code,
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
@@ -82,7 +94,20 @@ std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code,
     request.useCache = false;
     auto result = Recompile(request);
     Require(!result.spirv.empty(), "the relative-addressing program did not recompile");
+    return result;
+}
+
+std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData) {
+    const auto result = RecompileCompute(code, userData);
     return std::vector<std::uint32_t>(result.spirv.Words().begin(), result.spirv.Words().end());
+}
+
+std::uint32_t Samplers(const RecompileResult& result) {
+    std::uint32_t samplers = 0;
+    for (const auto& binding : result.bindings) {
+        if (binding.kind == DescriptorKind::Sampler) samplers += binding.count;
+    }
+    return samplers;
 }
 
 std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code) {
@@ -451,6 +476,44 @@ int main(int argc, char** argv) {
         return Scan(RecompileProgram(code, userData)).functionArrays == 1;
     });
 
+    passed &= run("a sampler dword spilled before a loop that spills its counter beside it keeps its definition past a later relative write", [] {
+        const std::array<std::uint32_t, 16> userData{};
+        const std::array<std::uint32_t, 19> code{AndM0GroupXOne, MoveV2Zero, MoveV3Zero, WritelaneV4, FromS8Lane0, MoveS16Two, WritelaneV4, FromS16Lane1, SubtractS16One, CompareS16NotZero, BranchBackFiveOnScc, MovreldV2V0, ReadlaneS8, FromV4Lane0, ImageSampleLz2d, SampleV8V2S0S8, BufferStoreDword, StoreV8WithS12, EndProgram};
+        const auto result = RecompileCompute(code, userData);
+        if (result.windowLaneGuards != 1u || Samplers(result) != 1u) std::fprintf(stderr, "  %u checked relative writes, %u samplers\n", result.windowLaneGuards, Samplers(result));
+        return result.windowLaneGuards == 1u && Samplers(result) == 1u;
+    });
+
+    passed &= run("a sampler dword spilled with another value on each side of a branch keeps both past a later relative write", [] {
+        const std::array<std::uint32_t, 16> userData{};
+        const std::array<std::uint32_t, 18> code{AndM0GroupXOne, MoveV2Zero, MoveV3Zero, CompareS4NotZero, BranchForwardThreeOnScc, WritelaneV4, FromS8Lane0, BranchForwardTwo, WritelaneV4, FromS9Lane0, MovreldV2V0, ReadlaneS8, FromV4Lane0, ImageSampleLz2d, SampleV8V2S0S8, BufferStoreDword, StoreV8WithS12, EndProgram};
+        const auto result = RecompileCompute(code, userData);
+        if (result.windowLaneGuards != 1u || Samplers(result) != 2u) std::fprintf(stderr, "  %u checked relative writes, %u samplers\n", result.windowLaneGuards, Samplers(result));
+        return result.windowLaneGuards == 1u && Samplers(result) == 2u;
+    });
+
+    passed &= run("a sampler dword spilled on one side of a branch over an ordinary write stays a run-time value past a later relative write", [] {
+        const std::array<std::uint32_t, 16> userData{};
+        const std::array<std::uint32_t, 16> code{AndM0GroupXOne, MoveV2Zero, MoveV3Zero, MoveV4One, CompareS4NotZero, BranchForwardTwoOnScc, WritelaneV4, FromS8Lane0, MovreldV2V0, ReadlaneS8, FromV4Lane0, ImageSampleLz2d, SampleV8V2S0S8, BufferStoreDword, StoreV8WithS12, EndProgram};
+        try {
+            RecompileCompute(code, userData);
+        } catch (const std::exception& error) {
+            return std::string_view(error.what()).find("GetSamplerResource dword 0 is not a valid runtime value; chain: ReadLane(LoadVectorWindow(Immediate), Immediate)") != std::string_view::npos;
+        }
+        return false;
+    });
+
+    passed &= run("a sampler dword spilled on two sides of each of two branches stays a run-time value where relative writes of both reach it", [] {
+        const std::array<std::uint32_t, 16> userData{};
+        const std::array<std::uint32_t, 30> code{AndM0GroupXOne, MoveV2Zero, MoveV3Zero, CompareS4NotZero, BranchForwardNineOnScc, CompareS5NotZero, BranchForwardThreeOnScc, WritelaneV4, FromS8Lane0, BranchForwardTwo, WritelaneV4, FromS9Lane0, MovreldV2V0, BranchForwardEight, CompareS5NotZero, BranchForwardThreeOnScc, WritelaneV4, FromS9Lane0, BranchForwardTwo, WritelaneV4, FromS8Lane0, MovreldV2V0, MovreldV2V0, ReadlaneS8, FromV4Lane0, ImageSampleLz2d, SampleV8V2S0S8, BufferStoreDword, StoreV8WithS12, EndProgram};
+        try {
+            RecompileCompute(code, userData);
+        } catch (const std::exception& error) {
+            return std::string_view(error.what()).find("GetSamplerResource dword 0 is not a valid runtime value; chain: ReadLane(LoadVectorWindow(Immediate), Immediate)") != std::string_view::npos;
+        }
+        return false;
+    });
+
     passed &= run("a sampler dword spilled into a relatively read register keeps its definition through v_readlane", [] {
         const std::array<std::uint32_t, 14> code{MoveM0GroupX, MoveV2Zero, MoveV3Zero, WritelaneV4, FromS8Lane0, MovrelsV1V4, ReadlaneS8, FromV4Lane0, ImageSampleLz2d, SampleV8V2S0S8, AddV8V1V8, BufferStoreDword, StoreV8WithS12, EndProgram};
         const std::array<std::uint32_t, 16> userData{};
@@ -485,6 +548,58 @@ int main(int argc, char** argv) {
         const auto unbounded = DynamicFunctionAccesses(RecompileNarrowing(2));
         if (bounded != 0u || unbounded == 0u) std::fprintf(stderr, "  dynamic window accesses: %zu with only a masked index, %zu with two unproven reads\n", bounded, unbounded);
         return bounded == 0u && unbounded != 0u;
+    });
+
+    passed &= run("an indexed write above the window base keeps direct accesses to lower registers in SSA values", [] {
+        const std::vector<std::uint32_t> code{MoveM0GroupX, MoveV4One, MoveV5Two, MoveV6Four, MovrelsV1V4, MovreldV6V4, MoveV1V5, MoveV2V6,
+            0xe0700000u, 0x80000100u, 0xe0700004u, 0x80000200u, EndProgram};
+        const auto program = TranslateCompute(code);
+        const auto& metadata = program.Metadata();
+        std::size_t directReads = 0;
+        std::size_t routedReads = 0;
+        std::size_t windowWrites = 0;
+        for (const auto& block : program.Blocks()) {
+            for (const auto* instruction : block->Instructions()) {
+                if (instruction->Opcode() == IrOpcode::GetVectorRegister && instruction->Argument(0)->Register().index == 5u) ++directReads;
+                if (instruction->Opcode() == IrOpcode::LoadVectorWindow && instruction->Argument(0)->Resolve()->HasImmediate() && instruction->Argument(0)->Resolve()->ImmediateU32() == 2u) ++routedReads;
+                if (instruction->Opcode() == IrOpcode::StoreVectorWindow && instruction->Argument(0)->Resolve()->HasImmediate() && instruction->Argument(0)->Resolve()->ImmediateU32() == 1u) ++windowWrites;
+            }
+        }
+        if (!metadata.vectorWindowIndexedWrites || metadata.vectorWindowBase != 4u || metadata.vectorWindowIndexedWriteSlot != 2u || directReads == 0u || routedReads == 0u || windowWrites == 0u)
+            std::fprintf(stderr, "  window base %u indexed write slot %u, direct v5 reads %zu, windowed v6 reads %zu, windowed v5 writes %zu\n", metadata.vectorWindowBase, metadata.vectorWindowIndexedWriteSlot, directReads, routedReads, windowWrites);
+        return metadata.vectorWindowIndexedWrites && metadata.vectorWindowBase == 4u && metadata.vectorWindowIndexedWriteSlot == 2u && directReads != 0u && routedReads != 0u && windowWrites != 0u;
+    });
+
+    passed &= run("direct accesses below a window's lowest relative write shrink its SPIR-V against one whose relative write spans the window", [] {
+        const std::array<std::uint32_t, 13> highWrite{MoveM0GroupX, MoveV4One, MoveV5Two, MoveV6Four, MovrelsV1V4, MovreldV6V4, MoveV1V5, MoveV2V6,
+            0xe0700000u, 0x80000100u, 0xe0700004u, 0x80000200u, EndProgram};
+        std::array<std::uint32_t, 13> lowWrite = highWrite;
+        lowWrite[5] = MovreldV4V4;
+        const auto high = RecompileProgram(highWrite);
+        const auto low = RecompileProgram(lowWrite);
+        const auto highShape = Scan(high);
+        const auto lowShape = Scan(low);
+        if (highShape.functionArrays != 1u || lowShape.functionArrays != 1u || highShape.accessChains > lowShape.accessChains || high.size() >= low.size())
+            std::fprintf(stderr, "  relative write at v6: %zu arrays, %zu access chains, %zu words; at v4: %zu arrays, %zu access chains, %zu words\n", highShape.functionArrays, highShape.accessChains, high.size(), lowShape.functionArrays, lowShape.accessChains, low.size());
+        return highShape.functionArrays == 1u && lowShape.functionArrays == 1u && highShape.accessChains <= lowShape.accessChains && high.size() < low.size();
+    });
+
+    passed &= run("a direct access under a relative write's base register stays in SSA inside the write's loop", [] {
+        const std::vector<std::uint32_t> code{MoveV4One, MoveV5Two, MoveV6Four, MoveM0GroupX, MoveS16Two, MovrelsV1V4, MovreldV6V4, MoveV1V5, SubtractS16One, CompareS16NotZero, BranchBackFiveOnScc, 0xe0700000u, 0x80000100u, EndProgram};
+        const auto program = TranslateCompute(code);
+        const auto& metadata = program.Metadata();
+        bool loopSsaRead = false;
+        for (const auto& block : program.Blocks()) {
+            const bool relative = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* instruction) {
+                return instruction->Opcode() == IrOpcode::LoadVectorWindow && !instruction->Argument(0)->Resolve()->HasImmediate();
+            });
+            if (!relative) continue;
+            for (const auto* instruction : block->Instructions())
+                if (instruction->Opcode() == IrOpcode::GetVectorRegister && instruction->Argument(0)->Register().index == 5u) loopSsaRead = true;
+        }
+        if (!metadata.vectorWindowIndexedWrites || metadata.vectorWindowIndexedWriteSlot != 2u || !loopSsaRead)
+            std::fprintf(stderr, "  indexed write slot %u, ssa read of v5 in the relative block: %d\n", metadata.vectorWindowIndexedWriteSlot, loopSsaRead);
+        return metadata.vectorWindowIndexedWrites && metadata.vectorWindowIndexedWriteSlot == 2u && loopSsaRead;
     });
 
     if (passed) std::puts("Vector window shape and SSA control tests passed");
