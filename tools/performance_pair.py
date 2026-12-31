@@ -3,14 +3,17 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import performance_capture
 import performance_compare
 import pr_labels
+import title_run
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -21,6 +24,10 @@ METRICS = (("Mean frame interval", lambda summary: summary["window"]["ms"] / sum
            ("p50 frame interval", lambda summary: summary["frame_ms"]["p50"]),
            ("p99 frame interval", lambda summary: summary["frame_ms"]["p99"]),
            ("GPU busy per present", lambda summary: summary["gpu_busy_ms_per_present"]))
+
+
+class Incomplete(RuntimeError):
+    pass
 
 
 def run_git(repo, *args):
@@ -51,12 +58,16 @@ def resolve_commits(repo, remote, pull, candidate, baseline):
         raise ValueError(f"{repo} has no remote named {remote}; pass --remote")
     git(repo, "fetch", "--no-tags", remote, f"+refs/heads/main:refs/remotes/{remote}/main")
     if pull is not None:
+        if run_git(repo, "ls-remote", "--exit-code", remote, f"refs/pull/{pull}/head").returncode == 2:
+            raise ValueError(f"{remote} ({git(repo, 'remote', 'get-url', remote)}) has no pull request {pull}; "
+                             "add the project repository as a remote named upstream")
         git(repo, "fetch", "--no-tags", remote, f"refs/pull/{pull}/head")
         candidate = "FETCH_HEAD"
     changed = git(repo, "rev-parse", "--verify", f"{candidate}^{{commit}}")
     base = git(repo, "rev-parse", "--verify", f"{baseline}^{{commit}}") if baseline else merge_base(repo, f"{remote}/main", changed)
     if base == changed:
         raise ValueError(f"the change and its base are the same commit {base[:12]}")
+    print(f"main {base[:12]} from {git(repo, 'remote', 'get-url', remote)}, change {changed[:12]}", flush=True)
     return base, changed
 
 
@@ -94,27 +105,81 @@ def capture_order(rounds):
     return [side for number in range(rounds) for side in (SIDES if number % 2 == 0 else SIDES[::-1])]
 
 
+def save_files(folder):
+    files = sorted(path.relative_to(folder).as_posix() for name in ("_sd", "_sd_mem")
+                   for path in (folder / name).rglob("*") if path.is_file())
+    if not files:
+        raise ValueError(f"{folder} has no files under _sd or _sd_mem")
+    return {name: {"content": name} for name in files}
+
+
+def preflight(args, out):
+    if not args.scene.strip() or len(args.scene) > 1024:
+        raise ValueError("--scene needs 1 to 1024 characters")
+    start, length = performance_capture.parse_window(args.trace_frames or args.trace_seconds)
+    if os.name != "nt" and not (sys.stdout.isatty() and sys.stderr.isatty()):
+        raise ValueError("run it in a terminal without redirecting its output; a redirected title is not a clean capture")
+    if not args.builds:
+        compilers = [name for name, option in (("gcc", "CMAKE_C_COMPILER"), ("g++", "CMAKE_CXX_COMPILER"))
+                     if not any(argument.startswith((f"-D{option}=", f"-D{option}:")) for argument in args.cmake_arg)]
+        absent = [name for name in ("git", "cmake", "ninja", *compilers) if not shutil.which(name)]
+        if absent:
+            raise ValueError(f"not found on PATH: {', '.join(absent)}")
+    titles = title_run.load_titles(args.titles or TOOLS / "titles.json")
+    entry = titles.setdefault(args.title, {})
+    if args.saves:
+        entry["files"] = {**entry.get("files", {}), **save_files(args.saves)}
+    content = args.saves or args.content
+    lacking = [source["content"] for source in entry.get("files", {}).values()
+               if "content" in source and not (content and (content / source["content"]).is_file())]
+    if lacking:
+        raise ValueError(f"{args.title} needs files that --content or --saves does not hold: {', '.join(lacking)}")
+    found = title_run.discover(args.games, [args.title])
+    if args.title not in found:
+        raise ValueError(f"no extracted package of {args.title} under {', '.join(map(str, args.games))}")
+    package = found[args.title]["package"].resolve()
+    if package == out or package in out.parents or out in package.parents:
+        raise ValueError(f"--out {out} and the package {package} must not contain each other")
+    seconds = args.seconds or entry.get("seconds", 60)
+    if args.trace_seconds and start + length > seconds:
+        raise ValueError(f"the window ends after {start + length} s but the title is closed after {seconds} s; raise --seconds")
+    minutes = math.ceil(2 * args.rounds * ((args.warmup_seconds or 60) + seconds) / 60)
+    print(f"{2 * args.rounds} captures, up to {minutes} minutes with the title open", flush=True)
+    return titles
+
+
 def capture(title_id, build_dir, out, forwarded):
     out.mkdir(parents=True, exist_ok=True)
     earlier = set(out.glob("*/summary.json"))
     command = [sys.executable, str(TOOLS / "title_run.py"), title_id, "--build", str(build_dir), "--out", str(out),
                "--profile", "performance", "--runs", "1", *forwarded]
     code = subprocess.run(command).returncode
+    if code == title_run.CANCELLED_EXIT:
+        raise KeyboardInterrupt
     written = set(out.glob("*/summary.json")) - earlier
     if len(written) != 1:
         raise RuntimeError(f"title_run.py exited with {code} and wrote {len(written)} summaries under {out}")
     directory = written.pop().parent
     document = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-    entry = document["titles"][title_id]
-    if entry["missing_content"]:
-        raise RuntimeError(f"--content lacks {', '.join(entry['missing_content'])}, so the title ran without it")
-    run = entry["runs"][0]
+    run = document["titles"][title_id]["runs"][0]
     if code or run.get("state") != "complete":
-        raise RuntimeError(f"capture is {run.get('state')}: {run.get('reason')}; see run1 and relink.log in {directory / title_id}")
+        raise Incomplete(f"{run.get('state')}: {run.get('reason')}; see run1 and relink.log in {directory / title_id}")
     path = directory / title_id / "run1" / "aps5-summary.jsonl"
     return {"line": path.read_text(encoding="utf-8").strip(), "summary": performance_compare.load_summary(path),
             "trace": path.with_name(run["native_summary"]["trace"]), "warnings": run["warnings"],
             "commit": document["build"]["commit"]}
+
+
+def capture_with_retries(retries, name, repeated, *arguments):
+    while True:
+        try:
+            return capture(*arguments)
+        except Incomplete as error:
+            failures = sum(entry == name for entry in repeated)
+            if failures == retries:
+                raise RuntimeError(f"{name} is {error}") from None
+            repeated.append(name)
+            print(f"{name} is {error}\nrepeating it, attempt {failures + 2} of {retries + 1}", flush=True)
 
 
 def check_captures(captures, commits):
@@ -143,7 +208,7 @@ def spread(values):
     return f"{min(values):.2f} to {max(values):.2f}"
 
 
-def render(captures, scene, order):
+def render(captures, scene, order, repeated=()):
     cell = performance_compare.cell
     first = captures["main"][0]["summary"]
     commits = {side: captures[side][0]["summary"]["commit"] for side in SIDES}
@@ -168,13 +233,15 @@ def render(captures, scene, order):
                 for number, run in enumerate(captures[side], 1) for warning in run["warnings"]]
     if warnings:
         lines += ["", *warnings]
+    if repeated:
+        lines += ["", f"Repeated because the attempt did not complete: {', '.join(repeated)}."]
     lines += ["", "<details><summary>Summary line of the first capture of each build; summaries.txt holds all</summary>", "", "```json",
               *[captures[side][0]["line"] for side in SIDES], "```", "", "</details>", ""]
     return "\n".join(lines)
 
 
-def write_report(out, captures, scene, order):
-    text = render(captures, scene, order)
+def write_report(out, captures, scene, order, repeated=()):
+    text = render(captures, scene, order, repeated)
     if not pr_labels.has_numbers(text):
         raise ValueError("the report does not satisfy the performance-number check of tools/pr_labels.py")
     report = out / "report.md"
@@ -218,19 +285,24 @@ def main(argv=None):
     parser.add_argument("--rounds", type=int, default=4, help="captures of each build (default: 4)")
     parser.add_argument("--warmup-seconds", type=int, help="passed to title_run.py")
     parser.add_argument("--seconds", type=int, help="passed to title_run.py")
+    parser.add_argument("--retries", type=int, default=1, help="times an incomplete capture is repeated (default: 1)")
     parser.add_argument("--titles", type=Path, help="passed to title_run.py")
-    parser.add_argument("--content", type=Path, help="passed to title_run.py")
+    files = parser.add_mutually_exclusive_group()
+    files.add_argument("--content", type=Path, help="passed to title_run.py")
+    files.add_argument("--saves", type=Path, help="directory that holds _sd and _sd_mem; every capture starts from a copy")
     parser.add_argument("--out", type=Path, required=True, help="directory for sources, builds, captures and the report")
     args = parser.parse_args(argv)
     if not TITLE_ID.fullmatch(args.title):
         parser.error(f"{args.title!r} is not a title ID")
     if args.rounds < 2:
         parser.error("--rounds must be at least 2 to show the variation between runs")
+    if args.retries < 0:
+        parser.error("--retries must not be negative")
     if args.builds and (args.baseline or args.cmake_arg):
         parser.error("--baseline and --cmake-arg need --pull or --candidate")
     try:
-        performance_capture.parse_window(args.trace_frames or args.trace_seconds)
         out = args.out.resolve()
+        titles = preflight(args, out)
         out.mkdir(parents=True, exist_ok=True)
         commits = {}
         if args.builds:
@@ -238,20 +310,24 @@ def main(argv=None):
         else:
             repo = TOOLS.parent
             commits = dict(zip(SIDES, resolve_commits(repo, args.remote, args.pull, args.candidate, args.baseline)))
-            print(f"main {commits['main'][:12]}, change {commits['change'][:12]}", flush=True)
             builds = {side: build(checkout(repo, out, commits[side]), args.cmake_arg) for side in SIDES}
+        results = Path(tempfile.mkdtemp(prefix="result-", dir=out))
+        if args.saves:
+            args.titles, args.content = results / "titles.json", args.saves
+            args.titles.write_text(json.dumps(titles, indent=2) + "\n", encoding="utf-8")
         forwarded = ["--scene", args.scene]
         for option in ("games", "trace_frames", "trace_seconds", "warmup_seconds", "seconds", "titles", "content"):
             values = getattr(args, option)
             for value in values if isinstance(values, list) else [values]:
                 if value is not None:
                     forwarded += ["--" + option.replace("_", "-"), str(value)]
-        order, captures = capture_order(args.rounds), {side: [] for side in SIDES}
+        order, captures, repeated = capture_order(args.rounds), {side: [] for side in SIDES}, []
         for number, side in enumerate(order, 1):
             print(f"capture {number} of {len(order)}: {side}. Bring the title to the same scene each time.", flush=True)
-            captures[side].append(capture(args.title, builds[side], out / side, forwarded))
+            name = f"{side} capture {len(captures[side]) + 1}"
+            captures[side].append(capture_with_retries(args.retries, name, repeated, args.title, builds[side], out / side, forwarded))
             check_captures(captures, commits)
-        report, summaries, digests = write_report(out, captures, args.scene, order)
+        report, summaries, digests = write_report(results, captures, args.scene, order, repeated)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except KeyboardInterrupt:
