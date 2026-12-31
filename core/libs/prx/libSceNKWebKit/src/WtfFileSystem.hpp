@@ -6,6 +6,5 @@
 namespace NKWebKit::WtfAbi {
 
 bool Status(const String& path, FileStat& status, bool followLinks);
-int WriteOnce(int handle, const char* data, int length);
 
 }  // namespace NKWebKit::WtfAbi

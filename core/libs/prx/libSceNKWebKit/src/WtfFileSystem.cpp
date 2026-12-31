@@ -101,19 +101,9 @@ bool Status(const String& path, FileStat& status, bool followLinks) {
     return (followLinks ? stat_nid_postfix(data, &status) : lstat_nid_postfix(data, &status)) == 0;
 }
 
-int WriteOnce(int handle, const char* data, int length) {
-    for (;;) {
-        const auto bytesWritten = write_nid_postfix(handle, data, length);
-        if (bytesWritten >= 0) return static_cast<int>(bytesWritten);
-        if (*__error_nid_postfix() != GuestEintr) return -1;
-    }
-}
-
 }  // namespace NKWebKit::WtfAbi
 
 namespace {
-
-using NKWebKit::WtfAbi::WriteOnce;
 
 bool IsDirectory(const FileStat& status) {
     return GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeDirectory;
@@ -145,6 +135,14 @@ struct FileCloser {
     int handle;
     ~FileCloser() { _ZN3WTF14FileSystemImpl9closeFileERi(handle); }
 };
+
+int WriteOnce(int handle, const char* data, int length) {
+    for (;;) {
+        const auto bytesWritten = write_nid_postfix(handle, data, length);
+        if (bytesWritten >= 0) return static_cast<int>(bytesWritten);
+        if (*__error_nid_postfix() != GuestEintr) return -1;
+    }
+}
 
 bool CopyFileContents(const String& targetPath, const String& linkPath) {
     FileStat status{};

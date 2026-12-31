@@ -92,60 +92,23 @@
  *
  */
 
-// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/fileapi/ThreadableBlobRegistry.cpp
-/*
- * Copyright (C) 2010 Google Inc. All rights reserved.
- * Copyright (C) 2013, 2014, 2016 Apple Inc. All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are
- * met:
- *
- *     * Redistributions of source code must retain the above copyright
- * notice, this list of conditions and the following disclaimer.
- *     * Redistributions in binary form must reproduce the above
- * copyright notice, this list of conditions and the following disclaimer
- * in the documentation and/or other materials provided with the
- * distribution.
- *     * Neither the name of Google Inc. nor the names of its
- * contributors may be used to endorse or promote products derived from
- * this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
- * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
- * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
- * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
- * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
- * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
- * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
-
 #include "prx/libc/include/Api.hpp"
-#include "prx/libSceNKWebKit/include/BlobDataFileReferenceExports.hpp"
-#include "prx/libSceNKWebKit/src/BlobRegistry.hpp"
-#include "prx/libSceNKWebKit/src/GuestValue.hpp"
-#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
-#include "prx/libSceNKWebKit/src/RunLoop.hpp"
-#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include "prx/libSceNKWebKit/include/FormDataExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/FormData.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <future>
 #include <limits>
-#include <memory>
 #include <new>
-#include <span>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -309,35 +272,6 @@ WebCore::Ref<FormData> Adopt(FormData* formData) {
     return WebCore::Ref<FormData>(*formData);
 }
 
-struct LegacyEncodedFile {
-    StringImpl* filename;
-    std::int64_t fileStart;
-    std::int64_t fileLength;
-    NKWebKit::WebCoreAbi::OptionalWallTime expectedModificationTime;
-};
-
-static_assert(sizeof(LegacyEncodedFile) == sizeof(NKWebKit::WebCoreAbi::FormDataEncodedFile));
-
-void AppendFileRange(FormData& formData, StringImpl* filename, std::int64_t start, std::int64_t length, const NKWebKit::WebCoreAbi::OptionalWallTime& expectedModificationTime) {
-    auto& slot = NextSlot(formData);
-    Retain(filename);
-    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610)
-        new (&slot.storage) LegacyEncodedFile{filename, start, length, expectedModificationTime};
-    else
-        slot.storage.file = {filename, start, length, expectedModificationTime.value, expectedModificationTime.hasValue};
-    slot.index = kFile;
-    ++formData.elements.size;
-    formData.hasLengthInBytes = false;
-}
-
-void AppendBlobItem(FormData& formData, const NKWebKit::BlobAbi::BlobItem& item, std::int64_t length) {
-    using NKWebKit::WebCoreAbi::OptionalWallTime;
-    if (item.type != NKWebKit::WebCoreAbi::kBlobDataItemFile) return AppendData(formData, item.data.data->bytes.begin() + item.offset, static_cast<std::size_t>(length));
-    auto* const file = item.file.data;
-    const double time = file->expectedModificationTime;
-    AppendFileRange(formData, _ZN7WebCore21BlobDataFileReference4pathEv(file)->impl, item.offset, length, std::isnan(time) ? OptionalWallTime() : OptionalWallTime(time));
-}
-
 std::uint64_t FileSize(StringImpl* filename) {
     const Borrowed path(filename);
     FileStat status{};
@@ -345,17 +279,6 @@ std::uint64_t FileSize(StringImpl* filename) {
     const bool isRegular = GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeRegular;
     if (!isRegular && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return 0;
     return static_cast<std::uint64_t>(status.st_size);
-}
-
-std::uint64_t BlobSize(const URL& url, const char* function) {
-    if (_ZN3WTF12isMainThreadEv()) return NKWebKit::SizeOfProgramBlob(url, function);
-    const NKWebKit::WtfAbi::String address(IsolatedCopy(url.impl));
-    URL copy = url;
-    copy.impl = address.impl;
-    const auto task = std::make_shared<std::packaged_task<std::uint64_t()>>([&copy, function] { return NKWebKit::SizeOfProgramBlob(copy, function); });
-    auto size = task->get_future();
-    NKWebKit::DispatchOnMainRunLoop([task] { (*task)(); });
-    return size.get();
 }
 
 void CopyElement(FormDataElement& destination, const FormDataElement& source) {
@@ -375,6 +298,24 @@ void CopyElement(FormDataElement& destination, const FormDataElement& source) {
     }
     }
     destination.index = source.index & 0xFF;
+}
+
+}
+
+namespace NKWebKit {
+
+void AppendFileRange(WebCoreAbi::FormData& formData, WtfAbi::StringImpl* filename, std::int64_t start, std::int64_t length, std::optional<double> expectedModificationTime) {
+    const double time = expectedModificationTime.value_or(0);
+    const std::uint8_t hasTime = expectedModificationTime.has_value();
+    auto& slot = NextSlot(formData);
+    Retain(filename);
+    if (ProgramWebKitVersion() == WebKitVersion::V610)
+        slot.storage.legacyFile = {filename, start, length, hasTime, time};
+    else
+        slot.storage.file = {filename, start, length, time, hasTime};
+    slot.index = kFile;
+    ++formData.elements.size;
+    formData.hasLengthInBytes = false;
 }
 
 }
@@ -434,37 +375,9 @@ void APS5_VABI _ZN7WebCore8FormData15appendFileRangeERKN3WTF6StringExxNS1_8Optio
     auto& formData = Checked(self);
     StringImpl* const name = NKWebKit::CheckedGuest(filename, __func__).impl;
     const auto& expected = NKWebKit::CheckedGuest(expectedModificationTime, __func__);
-    AppendFileRange(formData, name, start, length, expected);
-}
-
-WebCore::Ref<FormData> APS5_VABI _ZN7WebCore8FormData21resolveBlobReferencesEPNS_16BlobRegistryImplE(FormData* self, void* blobRegistry) {
-    auto& source = Checked(self);
-    Validate(source.elements);
-    const std::span<const FormDataElement> elements(source.elements.buffer, source.elements.size);
-    if (std::ranges::none_of(elements, [](const FormDataElement& element) { return Kind(element) == kBlob; })) {
-        source.ref();
-        return Adopt(&source);
-    }
-    auto resolved = Adopt(NewFormData());
-    auto& target = *resolved.m_ptr;
-    target.alwaysStream = source.alwaysStream;
-    target.identifier = source.identifier;
-    for (const FormDataElement& element : elements) {
-        switch (Kind(element)) {
-        case kBytes:
-            AppendData(target, element.storage.bytes.buffer, element.storage.bytes.size);
-            break;
-        case kFile:
-            NextSlot(target) = element;
-            Retain(element.storage.file.filename);
-            ++target.elements.size;
-            break;
-        case kBlob:
-            NKWebKit::VisitBlobData(blobRegistry, element.storage.blob.url, [&target](const NKWebKit::BlobAbi::BlobItem& item, std::int64_t length) { AppendBlobItem(target, item, length); }, __func__);
-            break;
-        }
-    }
-    return resolved;
+    std::uint8_t hasTime;
+    std::memcpy(&hasTime, &expected.hasValue, sizeof(hasTime));
+    NKWebKit::AppendFileRange(formData, name, start, length, hasTime ? std::optional(expected.value) : std::nullopt);
 }
 
 void APS5_VABI _ZN7WebCore8FormDataD1Ev(FormData* self) {
@@ -517,16 +430,6 @@ NKWebKit::WtfAbi::Vector<std::uint8_t> APS5_VABI _ZNK7WebCore8FormData7flattenEv
     return result;
 }
 
-NKWebKit::NetworkAbi::SharedPointer<NKWebKit::SharedBufferAbi::SharedBuffer> APS5_VABI _ZNK7WebCore8FormData14asSharedBufferEv(const FormData* self) {
-    NKWebKit::RequireWebKitAfter610(__func__);
-    const auto& formData = Checked(self);
-    Validate(formData.elements);
-    const std::span<const FormDataElement> elements(formData.elements.buffer, formData.elements.size);
-    if (!std::ranges::all_of(elements, [](const FormDataElement& element) { return Kind(element) == kBytes; })) return {};
-    const auto bytes = _ZNK7WebCore8FormData7flattenEv(self);
-    return NKWebKit::SharedBufferAbi::CreateSharedBuffer(bytes.buffer, bytes.size);
-}
-
 URL APS5_VABI _ZNK7WebCore8FormData9asBlobURLEv(const FormData* self) {
     const auto& formData = Checked(self);
     Validate(formData.elements);
@@ -552,8 +455,7 @@ std::uint64_t APS5_VABI _ZNK7WebCore8FormData13lengthInBytesEv(const FormData* s
             length += element.storage.file.fileLength == kToEndOfFile ? FileSize(element.storage.file.filename) : static_cast<std::uint64_t>(element.storage.file.fileLength);
             break;
         case kBlob:
-            length += BlobSize(element.storage.blob.url, __func__);
-            break;
+            throw std::logic_error("WebCore::FormData blob length needs ThreadableBlobRegistry::blobSize");
         }
     }
     LengthInBytes(formData) = length;

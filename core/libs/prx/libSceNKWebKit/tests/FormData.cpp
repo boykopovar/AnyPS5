@@ -361,7 +361,7 @@ static void TestAppendBlob() {
     const auto& element = formData->elements.buffer[1];
     Require(element.index == 2);
     Require(SameURL(element.storage.blob.url, url));
-    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore8FormData13lengthInBytesEv(formData); }));
+    Require(Throws<std::logic_error>([&] { _ZNK7WebCore8FormData13lengthInBytesEv(formData); }));
     Require(!formData->hasLengthInBytes);
     Free(formData);
     Require(name.impl->refCount == 2);
@@ -502,7 +502,7 @@ static void TestLengthInBytes() {
 
     formData = Create("abc", 3);
     AppendBlob(formData, name);
-    Require(Throws<std::runtime_error>([&] { _ZNK7WebCore8FormData13lengthInBytesEv(formData); }));
+    Require(Throws<std::logic_error>([&] { _ZNK7WebCore8FormData13lengthInBytesEv(formData); }));
     Require(!formData->hasLengthInBytes);
     Free(formData);
 

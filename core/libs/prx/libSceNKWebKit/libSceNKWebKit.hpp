@@ -77,8 +77,6 @@
 #include "prx/libSceNKWebKit/include/WtfMemoryPressureExports.hpp"
 #include "prx/libSceNKWebKit/include/BmallocIsoPagesExports.hpp"
 #include "prx/libSceNKWebKit/include/BmallocPerProcessExports.hpp"
-#include "prx/libSceNKWebKit/include/BlobRegistryExports.hpp"
-#include "prx/libSceNKWebKit/include/SharedBufferExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include "prx/libSceNKWebKit/include/NoOpExports.hpp"
