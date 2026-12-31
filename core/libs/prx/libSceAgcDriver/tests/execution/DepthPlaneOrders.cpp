@@ -119,11 +119,12 @@ constexpr std::array<std::string_view, 72> DepthOrders{
     "S(D2S)S",
 };
 
-constexpr std::array<std::string_view, 75> StencilOrders{
+constexpr std::array<std::string_view, 81> StencilOrders{
     "D0", "D1", "D2", "D3", "B0D0", "B0D1", "B0D3", "B3D0", "B3D1", "B3D3", "CD0", "CD1", "CD2", "CD3", "D0B0", "D0B3", "D0D0", "D0D1", "D0D2", "D0D3", "D0D4", "D0F", "D0S", "D1B0",
     "D1B3", "D1D0", "D1D1", "D1D2", "D1D3", "D1F", "D1S", "D2D0", "D2D1", "D2D2", "D2D3", "D2D4", "D2F", "D3B0", "D3B3", "D3D0", "D3D1", "D3D2", "D3D3", "D3D4", "D3F", "D3S", "D4B4",
     "D4D0", "D4D2", "D4D3", "D4D4", "FD0", "FD1", "FD2", "FD3", "SD0", "SD1", "SD2", "SD3", "S(D2S)S",
-    "D0B2", "D0B4", "D2B0", "D2B3", "D4B0", "D4B2", "D0D2D0", "D2D0D4", "D0D2B0", "D4D0B2", "D0SD2", "D0SD4", "D2SD0", "D0SB2", "D2SB0",
+    "D0B2", "D0B4", "D2B0", "D2B3", "D4B0", "D4B2", "D0D2D0", "D2D0D4", "D0D2B0", "D4D0B2", "D0SD2", "D0SD4", "D2SD0", "D0SB2",
+    "D0FB2", "D0FB4", "D2FB0", "D4FB0", "D0FD2", "D2FD0", "D0D2FB0",
 };
 
 std::string Spelled(std::string_view events) {

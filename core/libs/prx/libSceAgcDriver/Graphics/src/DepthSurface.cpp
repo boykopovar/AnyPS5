@@ -4450,9 +4450,9 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         storePlane(*owner, aspect);
         if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
     }
-    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && owner != nullptr && owner != &surface && !sameImage && owner->active->load(std::memory_order_acquire) && owner->stencilStale) {
-        storePlane(*owner, aspect);
-        if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
+    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && owner != nullptr && owner != &surface && !sameImage && owner->active->load(std::memory_order_acquire)) {
+        if (owner->stencilStale) storePlane(*owner, aspect);
+        if (created && surface.StencilMirrorable() && (clearAspects & aspect) == 0 && !StorageTexture::AnyPendingInside(address, static_cast<std::size_t>(surface.StencilMirrorBytes()), nullptr)) surface.unloadedPlanes |= aspect;
     }
     if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.TakeGuestSnapshotFrom(*owner);
     if (compatible && (!created || (clearAspects & aspect) == 0)) {
