@@ -78,7 +78,7 @@ alignas(256) constexpr std::array<std::uint32_t, 11> StoreSecondDepthCode{
 constexpr std::uint32_t LoadThreads = 32;
 constexpr std::size_t ColorBytes = static_cast<std::size_t>(Width) * Height * 4u;
 
-void* AllocateWatched(std::size_t bytes) {
+void* AllocateWatched(std::size_t bytes, std::size_t mappings = 1) {
 #ifdef _WIN32
     void* block = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
     GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
@@ -92,7 +92,7 @@ void* AllocateWatched(std::size_t bytes) {
     void* block = reinterpret_cast<void*>(aligned);
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
 #endif
-    GuestAllocations::Mutation().Add(block, bytes, true, true, true);
+    for (std::size_t mapping = 0; mapping < mappings; ++mapping) GuestAllocations::Mutation().Add(static_cast<std::byte*>(block) + bytes / mappings * mapping, bytes / mappings, true, true, true);
     return block;
 }
 
@@ -702,6 +702,33 @@ void DrawHalfOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearH
     Require(static_cast<std::size_t>(first) == plane.size() / 2u && first == last, "after a draw of 256 rows and one of 128 rows that a queued read held back, " + std::to_string(first) + " and " + std::to_string(last) + " of " + std::to_string(plane.size() / 2u) + " texels each are in memory");
 }
 
+void DrawSmallerAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::size_t mappings) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    constexpr VkExtent2D whole{256, 256};
+    constexpr VkExtent2D smaller{128, 100};
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes, mappings));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    const auto draw = [&](VkExtent2D extent, float depth) {
+        const auto covered = extent.width * extent.height;
+        Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, extent, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "a draw of " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " did not cover");
+    };
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        draw(smaller, 0.5f);
+        draw(whole, 0.75f);
+    }
+    draw(smaller, 1.0f);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto last = static_cast<std::size_t>(std::ranges::count(plane, 1.0f));
+    const auto held = static_cast<std::size_t>(std::ranges::count(plane, 0.75f));
+    Require(last == smaller.width * smaller.height && last + held == plane.size(), "after a smaller draw on both sides of a held whole draw over " + std::to_string(mappings) + " mappings, " + std::to_string(last) + " texels of the last and " + std::to_string(held) + " of the held draw are in memory");
+}
+
 void StoreAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool sameSurface) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
@@ -1123,6 +1150,7 @@ int main(int argc, char** argv) {
         drawBesideQueuedReads();
         DrawTwiceOverHeldStores(*device, shaders, depth);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) DrawHalfOverHeldDraw(*device, shaders, depth);
+        for (const std::size_t mappings : {1u, 2u}) DrawSmallerAroundHeldDraw(*device, shaders, depth, mappings);
         for (const std::uint32_t slice : {0u, 1u, 3u}) {
             if (slice != 0u && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) continue;
             for (const bool stencil : {true, false}) {
