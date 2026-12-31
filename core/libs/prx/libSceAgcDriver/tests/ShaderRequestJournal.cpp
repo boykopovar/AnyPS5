@@ -366,6 +366,11 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(writer.Record(vsReq), "vertex instance step rate variant was not recorded");
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
+    psReq.context.pixel->targetMerges[0].blend.alphaChannel = 0u;
+    psReq.context.pixel->targetMerges[0].blend.clampSource = true;
+    Require(writer.Record(psReq), "target blend alpha variant was not recorded");
+    psReq.context.pixel->targetMerges[0].blend.floating = true;
+    Require(writer.Record(psReq), "float target blend variant was not recorded");
 
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
@@ -373,9 +378,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 8u, "unexpected request record count");
+    Require(stats.requestRecords == 10u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 8u, "unexpected loaded request count");
+    Require(loaded.size() == 10u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -396,6 +401,11 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(ps.pixel->sampleOrder == std::array<std::uint32_t, 4>{3u, 2u, 1u, 0u}, "pixel sampleOrder mismatch");
     Require(ps.graphics.has_value() && ps.graphics->emulateBarycentrics, "pixel emulateBarycentrics mismatch");
     Require(ps.graphics->specializedImageSelectors, "pixel specialized image selectors mismatch");
+    const auto& alpha = loaded[8];
+    Require(alpha.pixel && alpha.pixel->targetMerges.size() == 1u && alpha.pixel->targetMerges[0].blend.alphaChannel == 0u && alpha.pixel->targetMerges[0].blend.clampSource && alpha.requestId != ps.requestId, "target blend alpha mismatch");
+    Require(alpha.codeId == ps.codeId && alpha.pixel->targetMerges[0].blend.constants == merge.blend.constants, "target blend alpha variant fields mismatch");
+    const auto& floating = loaded[9];
+    Require(!alpha.pixel->targetMerges[0].blend.floating && floating.pixel && floating.pixel->targetMerges == psReq.context.pixel->targetMerges && floating.requestId != alpha.requestId, "float target blend mismatch");
 
     const auto& vs = loaded[2];
     Require(vs.stage == ShaderStage::Vertex && vs.vertex.has_value(), "vertex stage missing");
