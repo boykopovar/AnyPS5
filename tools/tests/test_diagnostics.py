@@ -145,6 +145,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["artifacts"][0]["artifact"], self.trace.name)
         self.assertEqual(report["errors"][0]["artifact"], broken.name)
 
+    def test_run_directory_with_recipe(self):
+        directory = self.folder / "run"
+        directory.mkdir()
+        report = directory / "anyps5-report.json"
+        report.write_bytes((FIXTURES / "stop-none.json").read_bytes())
+        recipe = directory / "anyps5-recipe.json"
+        run_id = json.loads(report.read_bytes())["run"]["id"]
+        recipe.write_text(json.dumps({"format": "anyps5-recipe", "version": 1, "run": {"id": run_id}}), encoding="utf8")
+        self.assertEqual(self.cli("analyze", directory), self.cli("analyze", report))
+        self.cli("analyze", recipe, code=3)
+
     def test_worker_totals(self):
         threads = [{"thread": "worker", "busy_ms_per_frame": i, "wait_ms_per_frame": i + 1} for i in (1, 3)]
         for area in ("cpu", "gpu"):
@@ -545,6 +556,16 @@ class DiagnosticsTests(unittest.TestCase):
         item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
         self.assertEqual(item["gpu"], {"descriptors": []})
 
+    def test_unrecorded_milestones_are_not_zero_presents(self):
+        uncovered = FIXTURES / "missing-metadata-gpu.json"
+        measured = FIXTURES / "zero-present.json"
+        item = self.cli("summary", uncovered)["artifacts"][0]
+        self.assertIsNone(item["outcome"]["framesPresented"])
+        self.assertIn("Milestone data was not collected", item["quality"]["unavailable"])
+        self.assertNotIn("startup", self.cli("guide", "--input", uncovered)["suggested_topics"])
+        self.assertEqual(self.cli("summary", measured)["artifacts"][0]["outcome"]["framesPresented"], 0)
+        self.assertIn("startup", self.cli("guide", "--input", measured)["suggested_topics"])
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
@@ -620,6 +641,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
             "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
         self.assertEqual(summary["omitted"], {"/findings": 3})
+        guide = self.cli("guide", "--input", path, "--top", "3")
+        self.assertEqual([row["id"] for row in guide["findings"]], [row["id"] for row in summary["findings"]])
+        self.assertEqual(guide["findings_omitted"], 3)
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [

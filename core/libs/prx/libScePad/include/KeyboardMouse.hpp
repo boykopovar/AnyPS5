@@ -79,6 +79,7 @@ public:
     bool Advance(Clock::time_point now);
     void SetMouseMode(bool enabled);
     void SetMouseTouchpad(bool enabled);
+    bool HasPendingMouseTouch() const { return mouseTouchChanged && mouseTouch.has_value(); }
     void SetMouseGyro(bool enabled);
     void SetViewport(int width, int height);
     void SetTitleReadsMouse(bool reads);
