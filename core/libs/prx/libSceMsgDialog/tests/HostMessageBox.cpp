@@ -23,7 +23,7 @@ int main() {
     Check(!MsgDialog::HostMessageBoxEnabled("1", true), "the host box is enabled on Apple builds");
 
     Check(MsgDialog::HostMessageLabel(u"Yes") == "Yes", "an ASCII label is changed");
-    Check(MsgDialog::HostMessageLabel(u"AÑ") == "A?", "a non-ASCII label is not replaced by ?");
+    Check(MsgDialog::HostMessageLabel(u"AÑ") == "A\xC3\x91", "a non-ASCII label lost its UTF-8 encoding");
 
     Check(MsgDialog::IndexOfHostButton(0, 2, 1) == 0u, "the first button is not index 0");
     Check(MsgDialog::IndexOfHostButton(1, 2, 1) == 1u, "the second button is not index 1");

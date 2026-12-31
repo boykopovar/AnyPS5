@@ -1740,6 +1740,80 @@ static void CheckConnectTimeoutExpiry() {
     Require(sceNetSocketClose(listener) == 0);
 }
 
+#ifdef _WIN32
+static void CheckConnectEndsWithItsSocket(bool close, bool abortedBefore = false) {
+    const int listener = sceNetSocket("connect-abort", 2, 1, 6);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 0) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    std::vector<int> queued;
+    for (;;) {
+        Require(queued.size() < 64);
+        const int client = sceNetSocket("connect-abort-client", 2, 1, 6);
+        Require(client >= 0);
+        if (abortedBefore) Require(sceNetSocketAbort(client, 0) == 0);
+        auto attempt = std::async(std::launch::async, [client, &address] { return sceNetConnect(client, address.data(), address.size()); });
+        if (attempt.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready) {
+            Require(attempt.get() == 0);
+            queued.push_back(client);
+            continue;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        Require((close ? sceNetSocketClose(client) : sceNetSocketAbort(client, 0)) == 0);
+        Require(attempt.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        const int result = attempt.get();
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        std::fprintf(stderr, "blocking connect after %s: 0x%x, %lld ms\n", close ? "close" : "abort", static_cast<unsigned>(result), static_cast<long long>(waited.count()));
+        Require(result == static_cast<int>(0x80410135) && waited < std::chrono::milliseconds(1000));
+        if (!close) Require(sceNetSocketClose(client) == 0);
+        break;
+    }
+    for (const int descriptor : queued) Require(sceNetSocketClose(descriptor) == 0);
+    Require(sceNetSocketClose(listener) == 0);
+}
+#endif
+
+#ifdef _WIN32
+static bool AcceptEndsWithItsSocket(bool close, bool abortedBefore) {
+    const int listener = sceNetSocket("accept-abort", 2, 1, 6);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0);
+    if (abortedBefore) Require(sceNetSocketAbort(listener, 0) == 0);
+    Require(sceNetListen(listener, 1) == 0);
+    std::promise<void> accepting;
+    auto waiter = std::async(std::launch::async, [&] {
+        accepting.set_value();
+        return sceNetAccept(listener, nullptr, nullptr);
+    });
+    accepting.get_future().wait();
+    Require(waiter.wait_for(std::chrono::milliseconds(150)) == std::future_status::timeout);
+    if (close) Require(sceNetSocketClose(listener) == 0);
+    bool ended = false;
+    for (int attempt = 0; attempt < 20 && !ended; ++attempt) {
+        if (!close) Require(sceNetSocketAbort(listener, 0) == 0);
+        ended = waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+    }
+    if (!ended) {
+        std::fprintf(stderr, "blocking accept still waits 2 s after %s\n", close ? "close" : "abort");
+        std::_Exit(1);
+    }
+    const int result = waiter.get();
+    if (close && result == static_cast<int>(0x80410109)) return false;
+    Require(result == static_cast<int>(0x80410135));
+    if (!close) Require(sceNetSocketClose(listener) == 0);
+    return true;
+}
+
+static void CheckAcceptEndsWithItsSocket(bool close, bool abortedBefore = false) {
+    for (int attempt = 0; attempt < 5; ++attempt)
+        if (AcceptEndsWithItsSocket(close, abortedBefore)) return;
+    Require(false);
+}
+#endif
+
 static void CheckMicrosecondTimeouts(int receiver) {
     const int receiveTimeout = 50000;
     const int sendTimeout = 70000;
@@ -4784,6 +4858,17 @@ int main(int argc, char** argv) {
         CheckConnectTimeoutExpiry();
         return 0;
     }
+#ifdef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "--connect-abort") == 0) {
+        CheckConnectEndsWithItsSocket(false);
+        CheckConnectEndsWithItsSocket(true);
+        CheckConnectEndsWithItsSocket(false, true);
+        CheckAcceptEndsWithItsSocket(false);
+        CheckAcceptEndsWithItsSocket(true);
+        CheckAcceptEndsWithItsSocket(false, true);
+        return 0;
+    }
+#endif
     if (argc == 2 && std::strcmp(argv[1], "--inet-pton-source-faults") == 0) {
         CheckInetPtonSourceFaults();
         CheckInetPtonWhitespace();

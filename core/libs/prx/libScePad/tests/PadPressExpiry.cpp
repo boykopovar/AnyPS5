@@ -4,8 +4,10 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numbers>
 
 namespace {
 constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
@@ -112,6 +114,49 @@ void CheckStaleMotionReplay(bool sameTime) {
         ++failures;
         std::fprintf(stderr, "loss of motion should reset only the affected port\n");
     }
+}
+
+float TiltLeft(float degrees, float gravity, std::uint64_t interval, std::uint64_t duration, bool roll) {
+    constexpr float radian = std::numbers::pi_v<float> / 180.0f;
+    const float sine = 9.80665f * gravity * std::sin(degrees * radian);
+    const float up = 9.80665f * gravity * std::cos(degrees * radian);
+    PadInputState tilted;
+    tilted.hasMotion = true;
+    tilted.accel = {roll ? sine : 0.0f, up, roll ? 0.0f : sine};
+    PadPublishInputForPort_nid_postfix(0, tilted);
+    Pad::SetTiltCorrection(0, true);
+    Pad::ResetOrientation(0);
+    PadData data = Pad::ReadState(0);
+    for (std::uint64_t passed = 0; passed < duration; passed += interval) {
+        nowUs += interval;
+        data = Pad::ReadState(0);
+    }
+    const float turned = 2.0f * std::atan2(roll ? data.orientation_z : -data.orientation_x, data.orientation_w) / radian;
+    return degrees - turned;
+}
+
+void CheckTiltCorrection() {
+    const auto expect = [](const char* name, float left, float expected, float tolerance) {
+        if (std::fabs(left - expected) <= tolerance) return;
+        ++failures;
+        std::fprintf(stderr, "%s: %f degrees left, expected %f\n", name, left, expected);
+    };
+    for (const bool roll : {false, true}) {
+        expect("one report", TiltLeft(20.0f, 1.0f, 4000, 4000, roll), 19.6f, 0.01f);
+        expect("a large tilt", TiltLeft(120.0f, 1.0f, 4000, 4000, roll), 117.6f, 0.01f);
+        for (const std::uint64_t interval : {4000, 16000, 32000}) {
+            expect("0.128 seconds", TiltLeft(20.0f, 1.0f, interval, 128000, roll), 10.48f, 0.05f);
+        }
+        expect("a small error", TiltLeft(0.5f, 1.0f, 4000, 1000000, roll), 0.5f, 0.001f);
+        for (const float gravity : {0.93f, 1.07f}) {
+            expect("close to gravity", TiltLeft(20.0f, gravity, 4000, 4000, roll), 19.6f, 0.01f);
+        }
+        for (const float gravity : {0.0f, 0.91f, 1.09f, 2.0f}) {
+            expect("moved by hand", TiltLeft(20.0f, gravity, 4000, 1000000, roll), 20.0f, 0.001f);
+        }
+    }
+    Pad::SetTiltCorrection(0, false);
+    PadPublishInputForPort_nid_postfix(0, PadInputState{});
 }
 
 void CheckBoundaries() {
@@ -431,6 +476,7 @@ int main(int argc, char**) {
     }
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
+    CheckTiltCorrection();
     CheckInteractions();
     CheckBoundaries();
     CheckTouchpad();

@@ -1,21 +1,32 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/src/DocumentAbi.hpp"
+#include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
+#include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
+#include "prx/libSceNKWebKit/src/DomTree.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace NKWebKit {
 
-struct DocumentText {
-    std::optional<std::u16string> title;
-    bool usesDefaultEncoding = false;
-    bool isReadAtEnd = false;
+struct DocumentSource {
+    std::vector<std::uint8_t> bytes;
+    std::u16string encoding;
+    WebCoreAbi::OwnedUrl url;
+    bool isMarkup = false;
+    std::u16string mimeType;
 };
 
-DocumentText ReadDocument(const std::vector<std::uint8_t>& bytes, const std::optional<std::u16string>& encoding, const std::string& caller);
-void CheckStyle(std::u16string_view style, const std::string& caller);
-void CheckDefaultEncoding(const std::u16string& encoding, const std::string& caller);
+struct LoadedDocument {
+    DecodedDocument decoded;
+    Dom::Ref<Dom::Document> document;
+    std::optional<std::u16string> title;
+};
+
+LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller);
+void RequireEncoding(const DecodedDocument& decoded, const DocumentSettings& settings, const std::string& caller);
 
 }  // namespace NKWebKit

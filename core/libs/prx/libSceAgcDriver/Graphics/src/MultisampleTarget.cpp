@@ -70,6 +70,10 @@ VkFormat uintStorageViewFormat(VkFormat format) {
     }
 }
 
+VkFormat guestStorageForm(const Context& context, VkFormat format) {
+    return HostStorageFormat(context, format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && context.imageViewFormatReinterpretation ? VK_FORMAT_R32_UINT : format);
+}
+
 std::uint32_t MultisampledBlockLog2(ColorTileMode mode) {
     switch (mode) {
         case ColorTileMode::Standard4KB: return 12u;
@@ -273,7 +277,7 @@ public:
         if (sampleable) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         Check(context.imageFormatProperties(context.physical, target.format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, orderFlags, &supported), "vkGetPhysicalDeviceImageFormatProperties multisampled target");
         Require((supported.sampleCounts & samples) != 0 && target.extent.width <= supported.maxExtent.width && target.extent.height <= supported.maxExtent.height, "multisampled render target exceeds device image limits");
-        storageFormat = HostStorageFormat(context, target.format);
+        storageFormat = guestStorageForm(context, target.format);
         const auto uintFormat = uintStorageViewFormat(storageFormat);
         storageFlags = storageFormat != target.format || (uintFormat != VK_FORMAT_UNDEFINED && uintFormat != target.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u;
         const auto storageSupports = [&](VkFormat format, VkImageUsageFlags formatUsage, VkImageCreateFlags flags) {
@@ -2264,8 +2268,8 @@ VkComponentMapping swapRedBlue(VkComponentMapping components) {
 
 bool sameStorageForm(const Context& context, VkFormat rendered, VkFormat requested) {
     if (rendered == requested) return true;
-    const auto storage = HostStorageFormat(context, rendered);
-    return storage != VK_FORMAT_UNDEFINED && storage == HostStorageFormat(context, requested);
+    const auto storage = guestStorageForm(context, rendered);
+    return storage != VK_FORMAT_UNDEFINED && storage == guestStorageForm(context, requested);
 }
 
 VkFormat sampledFormat(const Context& context, std::uint32_t guestFormat) {
@@ -3124,6 +3128,39 @@ void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t by
         claimed = true;
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a fill of 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
+static bool overlapsColorPlane(const ColorTarget& target, std::uint64_t address, std::size_t bytes) {
+    return address < target.address + guardedColorBytes(target) && target.address < address + bytes;
+}
+
+bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || targetsMutexHeld || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return false;
+    const auto& attachments = drawAttachments();
+    bool claims = false;
+    TargetsLock lock;
+    std::shared_lock guardLock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (address >= range.address + range.bytes || range.address >= address + bytes || guardRetires(range, address, bytes)) continue;
+        const auto owner = std::ranges::find_if(targets(), [&](const auto& target) { return target->active == range.active; });
+        if (owner == targets().end() || std::ranges::find(attachments, range.active.get()) != attachments.end() || !overlapsColorPlane((*owner)->target, address, bytes)) return false;
+        claims = true;
+    }
+    return claims;
+}
+
+void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || !overlapsColorPlane(target, address, bytes) || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a shader store to the buffer 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
     }
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }

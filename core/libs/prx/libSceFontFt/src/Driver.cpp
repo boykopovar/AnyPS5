@@ -391,6 +391,7 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
         return SCE_FONT_ERROR_FS_OPEN_FAILED;
     }
     FT_Select_Charmap(face, FT_ENCODING_UNICODE);
+    FreeType::UseHorizontalHeaderMetrics(face);
     auto* obj = static_cast<FontObj*>(allocFn(localLibrary.alloc_ctx, sizeof(FontObj)));
     if (!obj) {
         FT_Done_Face(face);

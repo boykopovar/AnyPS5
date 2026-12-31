@@ -1408,6 +1408,26 @@ void TestExtendedExports() {
     Check(sceAvPlayerStartEx(player, &startInfo) == 0, "extended restart failed");
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after extended restart");
     Check(frame.timestamp <= 67, "zero-position start did not restart playback");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    for (const bool pause : {false, true}) {
+        events.Clear();
+        Check(sceAvPlayerJumpToTime(player, 333) == 0, "playing jump failed");
+        Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "playing jump completion missing");
+        static std::atomic<bool> queued;
+        queued = false;
+        AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch([](std::uint64_t, std::uint64_t) { queued = true; });
+        const bool ready = WaitFor([] { return queued.load(); });
+        AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch(nullptr);
+        Check(ready, "video did not fill its buffers after the jump");
+        if (pause) {
+            AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 400.0);
+            Check(sceAvPlayerPause(player) == 0, "pause after playing jump failed");
+        }
+        Check(sceAvPlayerCurrentTime(player) == (pause ? 400 : 333), "playing jump missed the target");
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "missing video after playing jump");
+        Check(frame.timestamp == (pause ? 400 : 300), "wrong picture after playing jump");
+        Check(sceAvPlayerCurrentTime(player) == (pause ? 400 : 333), "reading video rewound the playing clock");
+    }
     Check(sceAvPlayerClose(player) == 0, "close failed");
     Check(sceAvPlayerAddSourceEx(nullptr, 0, nullptr) == InvalidParams, "null player add source rejected");
     Check(sceAvPlayerDisableStream(nullptr, 0) == InvalidParams, "null player disable stream rejected");
@@ -2385,6 +2405,40 @@ void TestLoopWarningWaitsForPlayback() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Check(!events.Seen(EventWarning, LoopingBack), "loop warning arrived while the first playback still had buffered audio and video");
     Check(sceAvPlayerClose(player) == 0, "loop warning close failed");
+}
+
+void TestCancelledLoopWithQueuedAudio() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "cancel video init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "cancel video source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "cancel video ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "cancel video stream failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "cancel video audio failed");
+    Check(sceAvPlayerSetLooping(player, true) == 0, "cancel video loop failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerStart(player) == 0, "cancel video start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "cancel video first frame missing");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 999.0);
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) && FrameIndex(frame.timestamp) == FrameCount - 1; }), "cancel video last frame missing");
+    static std::atomic<bool> prefetched;
+    prefetched.store(false);
+    AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch([](std::uint64_t, std::uint64_t) { prefetched.store(true); });
+    const bool ready = WaitFor([] { return prefetched.load(); });
+    AvPlayer::SetAvPlayerBufferWaitObserverForTest_nid_no_patch(nullptr);
+    Check(ready, "next video pass did not prefetch");
+    Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 0; }), "cancel video audio not queued");
+    Check(sceAvPlayerSetLooping(player, false) == 0, "cancel video loop disable failed");
+    Check(sceAvPlayerIsActive(player) && !events.Seen(EventStop), "cancel video stopped before duration");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 1000.0);
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "cancel video wrapped");
+    const bool stopped = WaitFor([&] { return events.Seen(EventStop); });
+    const bool active = sceAvPlayerIsActive(player);
+    Check(sceAvPlayerClose(player) == 0, "cancel video close failed");
+    Check(stopped && !active, "cancelled loop did not stop with unread audio at duration");
+    Check(events.Count(EventWarning, LoopingBack) == 1, "cancel video warning count");
 }
 
 void TestVideoEndWithQueuedAudio(bool takeAudio) {
@@ -3771,6 +3825,7 @@ int main(int argc, char** argv) {
         }
         Check(argc == 1, "unknown AvPlayer test arguments");
         WriteMovie();
+        TestCancelledLoopWithQueuedAudio();
         TestVideoEndWithQueuedAudio(false);
         TestVideoEndWithQueuedAudio(true);
         TestSourceTypePaths();

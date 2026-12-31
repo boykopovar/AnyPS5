@@ -128,7 +128,7 @@ int main() {
         Depth.fill(0.25f);
         GuestAllocations::Mutation().Add(Depth.data(), sizeof(Depth), true, true, true);
         const DepthFastClearHarness::Surface covered{.depth = address, .stencil = 0, .htile = 0, .htileStencil = false, .format = VK_FORMAT_D16_UNORM, .swizzle = Z64KBX};
-        Require(DepthFastClearHarness::Draw(*device, shaders, covered, {.depthWrite = true}) == DepthFastClearHarness::Covered, "depth producer did not cover the surface");
+        Require(DepthFastClearHarness::Draw(*device, shaders, covered, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == DepthFastClearHarness::Covered, "depth producer did not cover the surface");
         Read(*device, 7u, Width, true, 0.5f, Height, Z64KBX);
         StoreLevelOne(*device, 0.75f);
         Read(*device, 7u, Width, true, 0.75f, Height, Z64KBX, true);
