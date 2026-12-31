@@ -232,11 +232,15 @@ int main() {
         Require(pipe_nid_postfix(ends) == 0 && null >= 0);
         for (const auto count : {oversized, std::numeric_limits<std::size_t>::max()}) {
             for (const int source : {descriptor, ends[0], null, 0, -1}) {
+                *guestErrno = EACCES;
                 Require(sceKernelRead(source, buffer, count) == kernelEinval && *guestErrno == EINVAL);
+                *guestErrno = EACCES;
                 Require(sceKernelPread(source, buffer, count, 0) == kernelEinval && *guestErrno == EINVAL);
             }
             for (const int target : {descriptor, ends[1], null, 1, -1}) {
+                *guestErrno = EACCES;
                 Require(sceKernelWrite(target, payload, count) == kernelEinval && *guestErrno == EINVAL);
+                *guestErrno = EACCES;
                 Require(sceKernelPwrite(target, payload, count, 0) == kernelEinval && *guestErrno == EINVAL);
             }
         }
