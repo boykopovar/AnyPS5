@@ -27,7 +27,7 @@ struct GuestSet {
 const GuestSet& Check(const USet* set) {
     if (!set) APS5_INVALID_ARG_EX;
     std::int32_t magic = 0;
-    std::memcpy(&magic, set, sizeof(magic));
+    if (!GuestCopyIn_nid_no_patch(&magic, set, sizeof(magic))) GuestFault_nid_no_patch("libSceIcu: unreadable USet");
     if (magic != SetMagic) APS5_INVALID_ARG_EX;
     return *reinterpret_cast<const GuestSet*>(set);
 }
