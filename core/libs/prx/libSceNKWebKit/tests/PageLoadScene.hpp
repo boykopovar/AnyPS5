@@ -357,7 +357,6 @@ public:
         std::filesystem::remove_all(root, error);
     }
 
-private:
     void Write(const std::filesystem::path& name, const std::string& text) const {
         std::ofstream output(root / name, std::ios::binary);
         output << text;
@@ -365,6 +364,7 @@ private:
         Require(output.good());
     }
 
+private:
     std::filesystem::path root;
 };
 

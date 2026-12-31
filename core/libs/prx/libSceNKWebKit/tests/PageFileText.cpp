@@ -147,6 +147,7 @@ void TestSheets() {
         {u"@import '';", "", ""},
         {u"p:strange(x) { } @import 'a';", "", "", true},
         {u"p:strange(x) { }", "", ""},
+        {u"@unknown { } @import 'a';", "", "", true},
     };
     for (const auto& row : rows) {
         const auto files = FilesOfSheet(WtfAbi::MakeString(row.text));

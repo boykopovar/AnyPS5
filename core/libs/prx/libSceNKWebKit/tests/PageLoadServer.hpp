@@ -98,8 +98,10 @@ public:
         replies["/" + path] = std::move(list);
     }
 
+    void Release() { ++releases; }
+
     void SendRest() {
-        ++releases;
+        Release();
         std::this_thread::sleep_for(200ms);
     }
 
