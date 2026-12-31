@@ -26,7 +26,7 @@ function(add_sce_ngs2_library target)
             ${ngs2Dir}/src/Voice.cpp
     )
     set_property(SOURCE ${ngs2Dir}/src/Filter.cpp ${ngs2Dir}/src/PitchShift.cpp ${ngs2Dir}/src/Sampler.cpp PROPERTY COMPILE_OPTIONS
-        "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>;$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>")
+        "$<$<CXX_COMPILER_ID:MSVC>:/fp:strict>")
     target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/LibAtrac9/C/src ${CMAKE_SOURCE_DIR}/3rdparty/vgmstream/src)
     target_link_libraries(${target} PRIVATE atrac9 vgmstream_hevag libc libkernel)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
