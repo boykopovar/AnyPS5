@@ -16,8 +16,10 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/resource.h>
@@ -133,9 +136,17 @@ struct GuestDeadlineWatch {
     GuestDeadlineWatch* next = nullptr;
 };
 
+struct EndedPause {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t pausedBefore = 0;
+};
+
 struct GuestClockPause {
     std::mutex mutex;
     unsigned depth = 0;
+    std::array<EndedPause, 64> ended{};
+    std::size_t endedCount = 0;
     GuestDeadlineWatch* deadlines = nullptr;
     std::atomic<std::uint64_t> sequence{0};
     std::atomic<bool> paused{false};
@@ -262,6 +273,23 @@ static std::uint64_t PausedRawMonotonicNanos() {
     }
 }
 
+template <class TOuter, class TInner>
+static auto ReadTogether(TOuter outer, TInner inner) {
+    constexpr std::uint64_t closeReadNanos = 2000;
+    constexpr int readAttempts = 16;
+    std::pair<std::uint64_t, decltype(inner())> closest{};
+    auto closestNanos = std::numeric_limits<std::uint64_t>::max();
+    for (int attempt = 0; attempt < readAttempts && closestNanos > closeReadNanos; ++attempt) {
+        const std::uint64_t before = outer();
+        const auto value = inner();
+        const std::uint64_t taken = outer() - before;
+        if (taken >= closestNanos) continue;
+        closestNanos = taken;
+        closest = {before, value};
+    }
+    return closest;
+}
+
 static std::uint64_t OrderedTsc() {
     _mm_lfence();
     const auto ticks = GuestCpu::ReadTsc();
@@ -282,12 +310,15 @@ static std::uint64_t PausedTsc() {
     }
 }
 
-static std::uint64_t GetMonotonicNanos() {
-    if (TimeScale() == 1.0) return PausedRawMonotonicNanos();
+static std::uint64_t ScaledMonotonicNanos(std::uint64_t raw) {
+    if (TimeScale() == 1.0) return raw;
     const auto origin = ClockOrigin();
-    const auto raw = PausedRawMonotonicNanos();
     if (raw < origin) return origin - static_cast<std::uint64_t>(static_cast<double>(origin - raw) * TimeScale());
     return origin + static_cast<std::uint64_t>(static_cast<double>(raw - origin) * TimeScale());
+}
+
+static std::uint64_t GetMonotonicNanos() {
+    return ScaledMonotonicNanos(PausedRawMonotonicNanos());
 }
 
 extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
@@ -343,8 +374,11 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth == 0 || --pause.depth != 0) return;
+    const auto pausedBefore = pause.pausedNanos.load();
+    const auto now = RawMonotonicNanos();
+    pause.ended[pause.endedCount++ % pause.ended.size()] = {pause.pausedAt.load() + pausedBefore, now, pausedBefore};
     pause.sequence.fetch_add(1);
-    pause.pausedNanos.store(RawMonotonicNanos() - pause.pausedAt.load());
+    pause.pausedNanos.store(now - pause.pausedAt.load());
     pause.pausedTicks.store(OrderedTsc() - pause.pausedAtTicks.load());
     pause.paused.store(false);
     pause.sequence.fetch_add(1);
@@ -353,6 +387,27 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
 
 extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
     return PausedRawMonotonicNanos();
+}
+
+extern "C" std::uint64_t KernelGuestClockNanosAt_nid_no_patch(std::int64_t steadyNanos) {
+    const auto [rawNow, steadyNow] = ReadTogether(RawMonotonicNanos, [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
+    const auto at = rawNow - static_cast<std::uint64_t>(std::max<std::int64_t>(steadyNow - steadyNanos, 0));
+    if (!PauseEnabled()) return at;
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    auto paused = pause.pausedNanos.load();
+    if (pause.depth != 0 && at >= pause.pausedAt.load() + paused) return pause.pausedAt.load();
+    for (std::size_t newest = 0; newest < std::min(pause.endedCount, pause.ended.size()); ++newest) {
+        const auto& ended = pause.ended[(pause.endedCount - 1 - newest) % pause.ended.size()];
+        if (at >= ended.end) break;
+        paused = ended.pausedBefore;
+        if (at < ended.begin) continue;
+        paused += at - ended.begin;
+        break;
+    }
+    return at - paused;
 }
 
 extern "C" std::uint64_t KernelGuestClockPausedNanos_nid_no_patch() {
@@ -702,6 +757,17 @@ std::uint64_t APS5_VABI sceKernelGetProcessTimeCounterFrequency() {
     return sceKernelGetTscFrequency();
 }
 
+void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant) {
+    const auto start = GetStartNanos();
+    const auto scaled = ScaledMonotonicNanos(guestClockNanos);
+    const auto elapsed = scaled > start ? scaled - start : 0;
+    instant->processTime = elapsed / 1000ULL;
+    instant->processTimeCounter = TicksFromNanos(elapsed, sceKernelGetTscFrequency());
+    const auto frequency = HostTscFrequency_nid_no_patch();
+    const auto [now, ticks] = ReadTogether(PausedRawMonotonicNanos, [] { return sceKernelReadTsc(); });
+    instant->tsc = now >= guestClockNanos ? ticks - TicksFromNanos(now - guestClockNanos, frequency) : ticks + TicksFromNanos(guestClockNanos - now, frequency);
+}
+
 static std::string DescribeCallSite(const void* caller) {
     const auto address = reinterpret_cast<std::uintptr_t>(caller);
     char text[192];
@@ -755,16 +821,22 @@ static void TraceSleep(const void* caller, std::uint64_t microseconds) {
     std::fprintf(stderr, "\n");
 }
 
+static std::mutex g_waitTraceMutex;
+static std::uint64_t g_waitTraceLastReport = 0;
+
+void KernelAgeWaitTraceForTests_nid_no_patch(std::uint64_t nanos) {
+    std::lock_guard lock(g_waitTraceMutex);
+    g_waitTraceLastReport -= nanos;
+}
+
 void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint64_t waitedNanos, bool timedOut) {
     if (!KernelTraceWaitEnabled()) return;
     struct Site { std::uint64_t calls = 0; std::uint64_t timeouts = 0; std::uint64_t nanos = 0; std::uint64_t longest = 0; unsigned long lastThread = 0; };
-    static std::mutex mutex;
     static std::unordered_map<std::string, Site> sites;
-    static std::uint64_t lastReport = 0;
     static std::unordered_map<const void*, std::string> callSites;
     char key[224];
     const unsigned long thread = CurrentThreadIdForTrace();
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(g_waitTraceMutex);
     auto callSite = callSites.find(caller);
     if (callSite == callSites.end()) callSite = callSites.emplace(caller, DescribeCallSite(caller)).first;
     std::snprintf(key, sizeof(key), "%s %s", kind, callSite->second.c_str());
@@ -775,9 +847,9 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     site.longest = std::max(site.longest, waitedNanos);
     site.lastThread = thread;
     const auto now = GetMonotonicNanos();
-    if (lastReport == 0) lastReport = now;
-    if (now - lastReport < 3000000000ULL) return;
-    lastReport = now;
+    if (g_waitTraceLastReport == 0) g_waitTraceLastReport = now;
+    if (now - g_waitTraceLastReport < 3000000000ULL) return;
+    g_waitTraceLastReport = now;
     std::vector<std::pair<std::string, Site>> hot(sites.begin(), sites.end());
     std::erase_if(hot, [](const auto& item) { return item.second.calls == 0; });
     std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.second.nanos > b.second.nanos; });
@@ -790,11 +862,12 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     for (auto& [name, s] : sites) s = Site{};
 }
 
-static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
+static bool CancellableRealSleep(std::uint64_t nanos, SleepWake::Request& request) {
     ThreadCancel::Check();
     const int savedErrno = errno;
-    if (requestedNanos <= SleepWake::MAX_WAKEABLE_NANOS) {
-        SleepWake::Sleep(nanos, requestedNanos);
+    bool woken = false;
+    if (request.nanos <= SleepWake::MAX_WAKEABLE_NANOS) {
+        woken = SleepWake::Sleep(nanos, request);
     } else {
         const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
         std::mutex mutex;
@@ -806,16 +879,19 @@ static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNan
     }
     errno = savedErrno;
     ThreadCancel::Check();
+    return woken;
 }
 
 static void CancellableSleep(std::uint64_t nanos) {
-    SleepThroughHostStalls(nanos, true, [nanos](std::uint64_t remaining) { CancellableRealSleep(remaining, nanos); }, [] {});
+    SleepWake::Request request{nanos};
+    SleepThroughHostStalls(nanos, true, [&request](std::uint64_t remaining) { return CancellableRealSleep(remaining, request); }, [] {});
     ThreadCancel::Check();
 }
 
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
-    SleepThroughHostStalls(nanos, false, [nanos](std::uint64_t remaining) { SleepWake::Sleep(remaining, nanos); }, [] { ParkCurrentGuestThread_nid_no_patch(); });
+    SleepWake::Request request{nanos};
+    SleepThroughHostStalls(nanos, false, [&request](std::uint64_t remaining) { return SleepWake::Sleep(remaining, request); }, [] { ParkCurrentGuestThread_nid_no_patch(); });
     ThreadCancel::Check();
 }
 
@@ -1377,8 +1453,188 @@ static std::int64_t HostDaylightAmount(std::int64_t utcTime) {
     return SonyHostDaylightAmount_nid_no_patch(utcTime);
 }
 
-static KernelTimesec ZoneState(std::int64_t time, const HostZone& zone) {
-    return {time, static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
+static std::int64_t LatestDaylightAmount(std::int64_t utcTime) {
+    const std::int64_t amount = HostDaylightAmount(utcTime);
+#ifdef _WIN32
+    return amount;
+#else
+    if (amount != 0) return amount;
+    constexpr std::int64_t monthSeconds = 2629746;
+    constexpr std::int64_t earliest = -2208988800LL;
+    constexpr std::int64_t latest = 2147483647LL;
+    for (std::int64_t time = std::min(utcTime, latest); time > earliest; time -= monthSeconds) {
+        const HostZone zone = HostZoneAt(time);
+        if (zone.daylight != 0) return zone.daylight;
+    }
+    return 0;
+#endif
+}
+
+static std::string HostZoneIdentity() {
+    const char* const variable = std::getenv("TZ");
+    std::string identity = variable == nullptr ? "-" : std::string("=") + variable;
+#ifdef _WIN32
+    if (variable != nullptr && variable[0] != 0) return identity;
+    TIME_ZONE_INFORMATION system{};
+    if (GetTimeZoneInformation(&system) != TIME_ZONE_ID_INVALID) identity.append(reinterpret_cast<const char*>(&system), sizeof(system));
+#else
+    if (variable != nullptr && variable[0] != ':') return identity;
+    struct stat file{};
+    const int savedErrno = errno;
+    if (::stat("/etc/localtime", &file) == 0) {
+        for (const auto value : {static_cast<std::int64_t>(file.st_dev), static_cast<std::int64_t>(file.st_ino), static_cast<std::int64_t>(file.st_mtime)})
+            identity += ' ' + std::to_string(value);
+    }
+    errno = savedErrno;
+#endif
+    return identity;
+}
+
+static std::int64_t DaylightAmountAt(std::int64_t utcTime, const HostZone& zone) {
+    if (zone.daylight != 0) return zone.daylight;
+    struct Memo {
+        std::string identity;
+        std::int64_t standardEast;
+        std::int64_t day;
+        std::int64_t amount;
+    };
+    static std::mutex& memoMutex = *new std::mutex();
+    static std::optional<Memo>& memo = *new std::optional<Memo>();
+    constexpr std::int64_t daySeconds = 86400;
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * daySeconds;
+    const std::int64_t day = std::clamp(utcTime, -limit, limit) / daySeconds;
+    const std::string identity = HostZoneIdentity();
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock && memo && memo->day == day && memo->standardEast == zone.standardEast && memo->identity == identity) {
+        return memo->amount;
+    }
+    const std::int64_t amount = LatestDaylightAmount(day * daySeconds);
+    if (HostZoneIdentity() != identity) return amount;
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock) memo = Memo{identity, zone.standardEast, day, amount};
+    return amount;
+}
+
+#ifdef _WIN32
+static bool SystemZoneTransition(std::int64_t utcTime, std::optional<std::int64_t>& transition) {
+    struct Icu {
+        void* (*open)(const char16_t* zone, std::int32_t length, const char* locale, int type, int* status);
+        void (*close)(void* calendar);
+        void (*setMillis)(void* calendar, double millis, int* status);
+        signed char (*transitionDate)(const void* calendar, int type, double* millis, int* status);
+    };
+    static const std::optional<Icu> icu = []() -> std::optional<Icu> {
+        const HMODULE module = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (module == nullptr) return std::nullopt;
+        const auto find = [module]<typename TFunction>(TFunction& function, const char* name) {
+            function = reinterpret_cast<TFunction>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+            return function != nullptr;
+        };
+        Icu found{};
+        if (!find(found.open, "ucal_open") || !find(found.close, "ucal_close") || !find(found.setMillis, "ucal_setMillis")
+            || !find(found.transitionDate, "ucal_getTimeZoneTransitionDate")) return std::nullopt;
+        return found;
+    }();
+    constexpr int gregorian = 1;
+    constexpr int previousInclusive = 3;
+    const char* const variable = std::getenv("TZ");
+    if (!icu || (variable != nullptr && variable[0] != 0)) return false;
+    static const std::string& icuZone = *new std::string(HostZoneIdentity());
+    if (HostZoneIdentity() != icuZone) return false;
+    int status = 0;
+    void* const calendar = icu->open(nullptr, -1, "en_US", gregorian, &status);
+    if (status > 0 || calendar == nullptr) return false;
+    double millis = 0;
+    icu->setMillis(calendar, static_cast<double>(utcTime) * 1000.0, &status);
+    const bool found = icu->transitionDate(calendar, previousInclusive, &millis, &status) != 0;
+    icu->close(calendar);
+    if (status > 0) return false;
+    if (found) transition = static_cast<std::int64_t>(millis / 1000.0);
+    return true;
+}
+#endif
+
+static constexpr std::int64_t EarliestZoneSearch = -2208988800LL;
+
+static std::pair<std::int64_t, bool> HostClockState(std::int64_t utcTime) {
+#ifndef _WIN32
+    const std::time_t time = static_cast<std::time_t>(utcTime);
+    std::tm local{};
+    if (::localtime_r(&time, &local) != nullptr) return {local.tm_gmtoff, local.tm_isdst > 0};
+#endif
+    const HostZone zone = HostZoneAt(utcTime);
+    return {zone.standardEast + zone.daylight, zone.daylight != 0};
+}
+
+static std::optional<std::int64_t> SearchZoneTransition(std::int64_t utcTime, std::int64_t earliest) {
+    constexpr std::int64_t everyRule = 400 * 86400;
+#ifdef _WIN32
+    constexpr std::int64_t recentStep = 14 * 86400;
+    constexpr std::int64_t earlierStep = recentStep;
+#else
+    constexpr std::int64_t recentStep = 43200;
+    constexpr std::int64_t earlierStep = 6 * 86400;
+#endif
+    const auto state = HostClockState(utcTime);
+    const auto same = [&state](std::int64_t time) { return HostClockState(time) == state; };
+    for (std::int64_t after = utcTime; after > earliest;) {
+        std::int64_t before = std::max(after - (utcTime - after < everyRule ? recentStep : earlierStep), earliest);
+        if (utcTime - before > everyRule) {
+#ifdef _WIN32
+            return std::nullopt;
+#else
+            before = std::max(std::min(before, std::int64_t{2147483647}), earliest);
+#endif
+        }
+        if (!same(before)) {
+            while (after - before > 1) {
+                const std::int64_t middle = before + (after - before) / 2;
+                (same(middle) ? after : before) = middle;
+            }
+            return after;
+        }
+        after = before;
+    }
+    return std::nullopt;
+}
+
+static std::optional<std::int64_t> LastZoneTransition(std::int64_t utcTime) {
+    struct Era {
+        std::string identity;
+        std::int64_t begin;
+        std::int64_t end;
+        std::optional<std::int64_t> transition;
+    };
+    static std::mutex& eraMutex = *new std::mutex();
+    static std::optional<Era>& era = *new std::optional<Era>();
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * 86400LL;
+    const std::int64_t time = std::clamp(utcTime, -limit, limit);
+    const std::string identity = HostZoneIdentity();
+    std::int64_t begin = EarliestZoneSearch;
+    std::int64_t searched = EarliestZoneSearch;
+    std::optional<std::int64_t> known;
+    if (const std::unique_lock lock(eraMutex, std::try_to_lock); lock && era && era->begin <= time && era->identity == identity) {
+        if (time <= era->end) return era->transition;
+        begin = era->begin;
+        searched = era->end;
+        known = era->transition;
+    }
+    std::optional<std::int64_t> transition;
+#ifdef _WIN32
+    if (SystemZoneTransition(time, transition)) begin = EarliestZoneSearch;
+    else
+#endif
+    {
+        transition = SearchZoneTransition(time, searched);
+        if (!transition) transition = known;
+    }
+    if (transition) begin = *transition;
+    if (begin <= time && HostZoneIdentity() == identity) {
+        if (const std::unique_lock lock(eraMutex, std::try_to_lock); lock) era = Era{identity, begin, time, transition};
+    }
+    return transition;
+}
+
+static KernelTimesec ZoneState(std::int64_t time, std::optional<std::int64_t> transition, const HostZone& zone) {
+    return {transition.value_or(time), static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
 }
 
 int APS5_VABI sceKernelClockGetres(KernelClockid clock_id, KernelTimespec* tp) {
@@ -1402,7 +1658,7 @@ int APS5_VABI sceKernelConvertLocaltimeToUtc(int64_t local_time, int64_t reserve
         if (!GuestCopyOut_nid_no_patch(utc_time, &converted, sizeof(converted))) return SceKernelErrorEfault;
     }
     if (timezone != nullptr) {
-        const KernelTimesec state = ZoneState(local_time, zone);
+        const KernelTimesec state = ZoneState(local_time, LastZoneTransition(local_time - zone.standardEast - zone.daylight), zone);
         if (!GuestCopyOut_nid_no_patch(timezone, &state, sizeof(state))) return SceKernelErrorEfault;
     }
     if (dst_seconds != nullptr) {
@@ -1419,11 +1675,11 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
         if (!GuestCopyOut_nid_no_patch(local_time, &converted, sizeof(converted))) GuestFault_nid_no_patch(__func__);
     }
     if (st != nullptr) {
-        const KernelTimesec state = ZoneState(utc_time, zone);
+        const KernelTimesec state = ZoneState(utc_time, LastZoneTransition(utc_time), zone);
         if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {
-        const int32_t daylight = static_cast<int32_t>(zone.daylight);
+        const int32_t daylight = static_cast<int32_t>(DaylightAmountAt(utc_time, zone));
         if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
@@ -1473,8 +1729,8 @@ int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
         zone = guestTimezone;
     }
     if (!stored) {
-        const auto now = static_cast<std::int64_t>(std::time(nullptr));
-        zone = KernelTimezone{static_cast<std::int32_t>(HostZoneAt(now).standardEast / 60), static_cast<std::int32_t>(HostDaylightAmount(now) / 60)};
+        const HostZone current = HostZoneAt(static_cast<std::int64_t>(std::time(nullptr)));
+        zone = KernelTimezone{static_cast<std::int32_t>(current.standardEast / 60), static_cast<std::int32_t>(current.daylight / 60)};
     }
     return GuestCopyOut_nid_no_patch(tz, &zone, sizeof(zone)) ? 0 : SceKernelErrorEfault;
 }

@@ -224,6 +224,19 @@ Each trace selector must match exactly one row. For periodic summaries with an e
 row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
 selector per input.
 
+## Reading a saturated benchmark interval
+
+Inspect the same retained intervals you plan to compare for each capture. For example,
+`python tools/benchmark_compare.py summarize capture.json.gz --intervals 0:1 --json`
+checks only the first retained interval. Replace `0:1` with the run's `START:COUNT` selection
+or omit `--intervals` if the comparison uses all retained intervals.
+Check `metrics.saturated_frames` alongside `metrics.frame_ms`. For example, if the last two
+values in a sorted sample of 100 frames are saturated, p50 and p90 still have recorded durations.
+The p99 sample falls in the saturated tail, so p99, max and `mean_frame_ms` are `null`.
+
+FPS still uses the frame count and elapsed wall time. Keep the saturation warning with any
+reported FPS and recapture before drawing conclusions about the missing tail durations.
+
 ## External PresentMon comparisons
 
 Use this offline comparison when builds use different renderers or cannot both emit AnyPS5 performance traces. On Windows, record the same gameplay scene for each attempt with the same PresentMon console version. With a console release that supports `--v1_metrics`, use a command such as the following, replacing `1234` with the title process ID and changing the output file for each attempt.
@@ -280,5 +293,6 @@ python3 tools/performance_compare.py base.jsonl cand.jsonl \
 
 - **Flags:** `--frame-intervals-base` and `--frame-intervals-candidate` (must be passed together), `--visual-triplet BASE_A BASE_A2 CANDIDATE_B`, `--tile-size` (default `16`), and `--json`.
 - **Interval inputs:** `[FrameTiming]` lines from `frame-timing.log` (reads `flip_interval_ms=<value>`, skipping lines without it such as frame 1), JSON arrays, JSON objects with `frame_intervals_ms`/`intervals_ms`/`frame_ms`/`interval_ms`/`ms` (including replay JSON with `frame_ms.each`), JSONL records (one or more lines with `frame_ms`/`interval_ms`/`ms`), or plain whitespace/comma-separated positive numbers.
+  Native replay truncates `frame_ms.each` to whole milliseconds. Zero values still count as samples. If all samples are zero, 1% low FPS and hitches per minute are unavailable.
 - **Image inputs:** 24-bit or 32-bit uncompressed BMP (as written by `APS5_DUMP_FRAMES` or frame replay `--frames`) or binary `P6` PPM. To capture three frames of the same moment, run the baseline build twice (`BASE_A`, `BASE_A2`) to measure run-to-run noise and the candidate build once (`CANDIDATE_B`) on the same scene, frame index, and resolution.
 - **Exit codes:** `0` when the report succeeds and the visual triplet gate passes (or is omitted), `1` when `--visual-triplet` reports **FAIL**, and `2` on invalid arguments or input errors.

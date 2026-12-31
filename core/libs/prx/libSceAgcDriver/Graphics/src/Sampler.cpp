@@ -111,7 +111,7 @@ namespace AgcDriver::Graphics {
     Sampler::Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping) : context(context), borderMapping(borderMapping) {
         Validate(context, descriptor);
         forcesDegamma = descriptor.forceDegamma;
-        disablesDegamma = descriptor.disableDegamma;
+        disablesDegamma = descriptor.disableDegamma && !descriptor.forceDegamma;
 
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         VkSamplerReductionModeCreateInfoEXT reduction{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO_EXT, nullptr, descriptor.reductionMode};
@@ -162,6 +162,7 @@ namespace AgcDriver::Graphics {
             context.customBorderColorSamplers->fetch_sub(1);
             customBorder = false;
         }
+        if (created != VK_SUCCESS && created != VK_ERROR_DEVICE_LOST) throw SamplerCreationError(created, "vkCreateSampler");
         Check(created, "vkCreateSampler");
     }
 
@@ -220,7 +221,13 @@ namespace AgcDriver::Graphics {
             }
             if (oldest != entries.end()) entries.erase(oldest);
         }
-        auto sampler = std::make_shared<Sampler>(context, resource, borderMapping);
+        std::shared_ptr<Sampler> sampler;
+        try {
+            sampler = std::make_shared<Sampler>(context, resource, borderMapping);
+        } catch (const SamplerCreationError&) {
+            if (std::erase_if(entries, [](const auto& entry) { return entry.second.sampler.use_count() == 1; }) == 0u) throw;
+        }
+        if (sampler == nullptr) sampler = std::make_shared<Sampler>(context, resource, borderMapping);
         // The cap keeps live samplers well below the device's limit (NVIDIA: ~4000); a set in flight
         // still holds the evicted sampler through its own shared_ptr.
         while (entries.size() >= capacity) {
@@ -258,6 +265,21 @@ namespace AgcDriver::Graphics {
             if (element < samplers.size() && samplers[element]->ForcesDegamma()) return true;
         }
         return false;
+    }
+
+    bool DisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
+        bool disabled = false;
+        bool enabled = false;
+        for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
+            const auto element = static_cast<std::uint32_t>(std::countr_zero(mask));
+            Require(element < samplers.size(), "a sampled texture is paired with an unbound sampler element " + std::to_string(element));
+            const auto& sampler = samplers[element];
+            disabled = disabled || sampler->DisablesDegamma();
+            enabled = enabled || !sampler->DisablesDegamma();
+        }
+        if (!IsSrgbTextureFormat(guestFormat)) return false;
+        Require(!disabled || !enabled, "an sRGB texture is paired with both ordinary and SKIP_DEGAMMA samplers, which needs distinct sampled views and is not implemented");
+        return disabled;
     }
 
     void RequireBorderSwizzle(std::uint32_t bcSwizzle, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {

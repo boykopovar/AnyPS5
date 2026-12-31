@@ -1399,10 +1399,12 @@ def render(libraries, shaders, shader_source=None):
             body += treemap("gfx1013 reference forms decoded", shader_forms_panel(gfx1013), 0, top)
             body += treemap("RDNA2 reference forms decoded", shader_forms_panel(shader_source), PANEL_WIDTH + GAP, top)
             top += row
+            left_top = top
         else:
             body += treemap("Shader forms decoded", shader_forms_panel(shader_source), 0, top)
+            left_top = top + row
         needed = {**shader_source, **gfx1013} if gfx1013 else shader_source
-        panel, height = still_needed_svg(needed, top, top + row)
+        panel, height = still_needed_svg(needed, top, left_top)
         body += panel
     else:
         body += treemap("GPU shader instructions", shaders, 0, top)

@@ -3,9 +3,12 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include "SceTypes.hpp"
 
 namespace File {
+
+constexpr std::uint32_t GuestFilesystemBlockSize = 0x10000;
 
 struct FileIdentity {
     std::uint64_t device;
@@ -19,6 +22,12 @@ bool TryFillFileStat(const std::filesystem::path& nativePath, FileStat* sb);
 void FillFileStat(int nativeDescriptor, FileStat* sb);
 bool FillFileStatFromDescriptor(int fd, FileStat* sb);
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb);
+#ifndef __APPLE__
+bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode);
+#ifndef _WIN32
+int KeepLinkMode(const std::filesystem::path& nativePath, const std::function<int()>& change);
+#endif
+#endif
 bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity);
 
 }

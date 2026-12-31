@@ -1,8 +1,10 @@
 #include "SceTypes.hpp"
+#include "GuardedBuffer.hpp"
 #include "prx/libScePad/include/ControllerAssignment.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -45,8 +47,8 @@ int main() {
 
     PadControllerInformation preInfo{};
     for (int handle : {-9999, -1, 0, 1, 2, 0x10, 0x20, 9999}) {
-        Require(scePadGetControllerInformation(handle, &preInfo) == errorInvalidHandle);
-        Require(scePadGetControllerInformation(handle, nullptr) == errorInvalidHandle);
+        Require(scePadGetControllerInformation(handle, &preInfo) == errorNotInitialized);
+        Require(scePadGetControllerInformation(handle, nullptr) == errorNotInitialized);
     }
 
     int preType = -1;
@@ -69,9 +71,17 @@ int main() {
     Require(scePadGetAccessibilityControllerState(1, &preAcc) == errorNotInitialized && preAcc == 999);
     Require(scePadGetAccessibilityControllerState(1, nullptr) == errorNotInitialized);
 
-    std::uint32_t extParam = 0;
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == errorInvalidArg);
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, &extParam) == errorDeviceNotConnected);
+    GuardedBuffer prefix;
+    std::memset(prefix.At(7), 0, 7);
+    prefix.ReadOnly();
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, prefix.At(6)) == errorNotInitialized);
+    const std::array<std::uint8_t, 16> extParam{};
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == errorNotInitialized);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data()) == errorNotInitialized);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data()) == errorNotInitialized);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 1, extParam.data()) == errorNotInitialized);
+    Require(scePadOpenExt(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0, extParam.data()) == errorNotInitialized);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, reinterpret_cast<const void*>(0x10)) == errorNotInitialized);
 
     std::array<std::uint8_t, 0x10> ext2Param{};
     Require(scePadOpenExt2(0x10000000, 0x10, ext2Param.data()) == errorNotInitialized);
@@ -89,7 +99,7 @@ int main() {
 
     for (int handle : {-9999, -1, 0, 1, 0x20, 9999}) {
         std::array<std::uint8_t, 64> extCheckBuf{};
-        Require(scePadGetExtControllerInformation(handle, nullptr) == errorInvalidHandle);
+        Require(scePadGetExtControllerInformation(handle, nullptr) == errorInvalidArg);
         Require(scePadGetExtControllerInformation(handle, extCheckBuf.data()) == errorInvalidHandle);
     }
 
@@ -128,12 +138,42 @@ int main() {
     }
     Require(threwLicense);
 
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == errorInvalidArg);
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 1, &extParam) == errorInvalidArg);
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, &extParam) == errorDeviceNotConnected);
+    errno = 71;
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, prefix.At(7)) == errorDeviceNotConnected);
+    Require(errno == 71);
+    const std::array<std::uint8_t, 7> acrossSignBit{0, 0, 0xff, 0x7f, 0, 0x80, 1};
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, acrossSignBit.data()) == errorDeviceNotConnected);
+    const std::array<std::uint8_t, 16> singleProduct{0xff, 0xff, 0x34, 0x12, 0x34, 0x12, 3, 0xff};
+    const std::array<std::uint8_t, 16> acrossByteBoundary{0, 0, 0xff, 0, 0, 1, 2};
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, singleProduct.data()) == errorDeviceNotConnected);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, acrossByteBoundary.data()) == errorDeviceNotConnected);
+    Require(scePadOpenExt(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0, extParam.data()) == errorInvalidArg);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_VR_FIRST, 0, extParam.data()) == errorInvalidArg);
+    for (const int type : {PAD_PORT_TYPE_STANDARD, PAD_PORT_TYPE_SPECIAL}) {
+        Require(scePadOpenExt(0x10000000, type, 0, nullptr) == errorInvalidArg);
+        Require(scePadOpenExt(0x10000000, type, 1, extParam.data()) == errorInvalidArg);
+        Require(scePadOpenExt(0x10000000, type, -1, extParam.data()) == errorInvalidArg);
+        auto invalid = singleProduct;
+        invalid[2] = 0x35;
+        Require(scePadOpenExt(0x10000000, type, 0, invalid.data()) == errorInvalidArg);
+        invalid[2] = 0;
+        invalid[3] = 0x80;
+        Require(scePadOpenExt(0x10000000, type, 0, invalid.data()) == errorInvalidArg);
+        invalid = extParam;
+        for (const int kind : {4, 255}) {
+            invalid[6] = static_cast<std::uint8_t>(kind);
+            Require(scePadOpenExt(0x10000000, type, 0, invalid.data()) == errorInvalidArg);
+        }
+        errno = 71;
+        Require(scePadOpenExt(0x10000000, type, 0, prefix.At(6)) == errorInvalidArg);
+        Require(errno == 71);
+        Require(scePadOpenExt(0x10000000, type, 0, reinterpret_cast<const void*>(0x10)) == errorInvalidArg);
+        Require(errno == 71);
+    }
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data()) == errorDeviceNotConnected);
     bool threwOpenExt = false;
     try {
-        scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, &extParam);
+        scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data());
     } catch (const std::runtime_error&) {
         threwOpenExt = true;
     }
@@ -185,7 +225,7 @@ int main() {
     std::memset(&standardInfo, 0x55, sizeof(standardInfo));
     Require(scePadGetControllerInformation(standard, &standardInfo) == PAD_OK);
     Require(!standardInfo.connected);
-    Require(standardInfo.connectedCount == 0);
+    Require(standardInfo.connectedCount == 1);
     Require(standardInfo.deviceClass == PAD_DEVICE_CLASS_STANDARD);
     Require(standardInfo.touchPadInfo.pixelDensity == 44.86f);
     Require(standardInfo.touchPadInfo.resolution.x == kTouchPadWidth);
@@ -220,7 +260,7 @@ int main() {
     Require(!scePadIsBlasterConnected(0));
     Require(!scePadIsMoveConnected(9999));
 
-    Require(scePadIsRemoteController(-1, nullptr) == errorInvalidHandle);
+    Require(scePadIsRemoteController(-1, nullptr) == errorInvalidArg);
     Require(scePadIsRemoteController(standard, nullptr) == errorInvalidArg);
     bool remoteFlag = true;
     Require(scePadIsRemoteController(standard, &remoteFlag) == PAD_OK && !remoteFlag);
@@ -261,7 +301,7 @@ int main() {
     Require(scePadDeviceClassParseData(special, &sampleData, &classParsed) == PAD_OK);
     Require(classParsed.deviceClass == 0 && !classParsed.dataValid);
 
-    Require(scePadGetExtControllerInformation(-1, nullptr) == errorInvalidHandle);
+    Require(scePadGetExtControllerInformation(-1, nullptr) == errorInvalidArg);
     Require(scePadGetExtControllerInformation(standard, nullptr) == errorInvalidArg);
     Require(scePadGetExtControllerInformation(special, nullptr) == errorInvalidArg);
 
@@ -304,10 +344,10 @@ int main() {
     Require(scePadGetAccessibilityControllerState(special, &acc) == errorInvalidHandle);
 
     Require(scePadClose_nid_postfix(standard) == PAD_OK);
-    Require(scePadGetControllerInformation(standard, &standardInfo) == PAD_OK);
-    Require(scePadGetControllerType(standard, &ctrlType) == PAD_OK && ctrlType == PAD_CONTROLLER_TYPE_DUAL_SENSE);
-    Require(scePadIsLightBarBaseBrightnessControllable(standard) == 1);
-    Require(scePadGetExtControllerInformation(standard, extBuf.data()) == errorNotPermitted);
+    Require(scePadGetControllerInformation(standard, &standardInfo) == errorInvalidHandle);
+    Require(scePadGetControllerType(standard, &ctrlType) == errorInvalidHandle);
+    Require(scePadIsLightBarBaseBrightnessControllable(standard) == errorInvalidHandle);
+    Require(scePadGetExtControllerInformation(standard, extBuf.data()) == errorInvalidHandle);
     Require(scePadGetBluetoothAddress(standard, &baddr) == errorInvalidHandle);
 
     Pad::ControllerAssignment assignment;
