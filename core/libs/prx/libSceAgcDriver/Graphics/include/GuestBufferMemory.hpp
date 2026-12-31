@@ -457,6 +457,7 @@ struct RetainedAddressSpace {
 };
 void ClearRetainedSpaces(VkDevice device);
 void ClearUploadCopies(VkDevice device);
+void ReleaseIdleUploadCopy();
 std::size_t RetainedSpaceCount();
 
 struct AddressCopy {

@@ -17,6 +17,18 @@ struct OptionalCharacterBreakIterator {
     bool hasValue;
 };
 
+struct OptionalCharacterBreakIterator610 {
+    bool hasValue;
+    NonSharedCharacterBreakIterator value;
+};
+
+struct GraphemeClusterIteratorImpl610 {
+    const StringView* string;
+    OptionalCharacterBreakIterator610 iterator;
+    unsigned index;
+    unsigned indexEnd;
+};
+
 struct GraphemeClusterIteratorImpl {
     StringView string;
     OptionalCharacterBreakIterator iterator;
@@ -25,7 +37,7 @@ struct GraphemeClusterIteratorImpl {
 };
 
 struct GraphemeClusterIterator {
-    GraphemeClusterIteratorImpl* impl;
+    void* impl;
 };
 
 struct TextBreakIteratorCache {
@@ -37,6 +49,12 @@ struct TextBreakIteratorCache {
 
 static_assert(sizeof(NonSharedCharacterBreakIterator) == 8);
 static_assert(sizeof(OptionalCharacterBreakIterator) == 16);
+static_assert(sizeof(GraphemeClusterIteratorImpl610) == 32);
+static_assert(offsetof(GraphemeClusterIteratorImpl610, iterator) == 8);
+static_assert(offsetof(OptionalCharacterBreakIterator610, hasValue) == 0);
+static_assert(offsetof(OptionalCharacterBreakIterator610, value) == 8);
+static_assert(offsetof(GraphemeClusterIteratorImpl610, index) == 24);
+static_assert(offsetof(GraphemeClusterIteratorImpl610, indexEnd) == 28);
 static_assert(sizeof(GraphemeClusterIteratorImpl) == 40);
 static_assert(offsetof(GraphemeClusterIteratorImpl, string) == 0);
 static_assert(offsetof(GraphemeClusterIteratorImpl, iterator) == 16);

@@ -33,6 +33,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestTimeZoneName.hpp"
+#include "prx/libc/include/GuestWindow.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 
 extern "C" char* tzname_nid_postfix[2];
@@ -415,8 +416,8 @@ IsoWeek isoWeek(const GuestTm& time) {
     return {previousYear, (372 + previousLeap - lastWeekday) / 7 + (midweek(previousFirstWeekday) ? 1 : 0)};
 }
 
-template<typename TChar, typename TFormatChar>
-void formatTime(FormatBuffer<TChar>& buffer, const TFormatChar* format, const GuestTm& time);
+template<typename TChar, typename TFormat>
+void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& time);
 
 struct ConversionFormats {
     std::string dateTime;
@@ -526,29 +527,31 @@ bool addWideConversion(FormatBuffer<std::uint16_t>& buffer, TFormatChar conversi
     }
 }
 
-template<typename TChar, typename TFormatChar>
-void formatTime(FormatBuffer<TChar>& buffer, const TFormatChar* format, const GuestTm& time) {
-    for (; *format != '\0' && !buffer.full && !buffer.failed; ++format) {
-        if (*format != '%' || format[1] == '\0') {
-            const TChar literal = *format;
+template<typename TChar, typename TFormat>
+void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& time) {
+    using TFormatChar = std::remove_cvref_t<decltype(format[0])>;
+    for (std::size_t index = 0; !buffer.full && !buffer.failed && format[index] != '\0'; ++index) {
+        if (format[index] != '%' || format[index + 1] == '\0') {
+            const TChar literal = format[index];
             addPiece(buffer, &literal, 1);
             continue;
         }
-        ++format;
-        if (*format == 'E' || *format == 'O') {
-            if (format[1] == '\0') {
+        ++index;
+        if (format[index] == 'E' || format[index] == 'O') {
+            if (format[index + 1] == '\0') {
                 if constexpr (std::is_same_v<TFormatChar, char>) GuestFault_nid_no_patch("strftime");
                 throw std::invalid_argument("strftime: the format ends after an E or O modifier");
             }
-            ++format;
+            ++index;
         }
+        const TFormatChar conversion = format[index];
         if constexpr (std::is_same_v<TChar, char>) {
-            if (!addConversion(buffer, *format, time)) {
-                const char unknown[] = {'%', *format};
+            if (!addConversion(buffer, conversion, time)) {
+                const char unknown[] = {'%', conversion};
                 addPiece(buffer, unknown, sizeof(unknown));
             }
-        } else if (!addWideConversion(buffer, *format, time)) {
-            const TChar unknown[] = {'%', *format};
+        } else if (!addWideConversion(buffer, conversion, time)) {
+            const TChar unknown[] = {'%', conversion};
             const std::size_t length = buffer.remaining < 2 ? buffer.remaining : 2;
             std::memcpy(buffer.cursor, unknown, length * sizeof(TChar));
             markWritten(buffer, length);
@@ -565,7 +568,12 @@ std::size_t formatGuestTime(char* destination, std::size_t size, const char* for
     const std::size_t capacity = std::min<std::size_t>(size, std::size_t{1} << 20);
     const auto local = std::make_unique_for_overwrite<char[]>(capacity + 1);
     FormatBuffer<char> buffer{local.get(), capacity};
-    formatTime(buffer, format == nullptr ? "%c" : format, time);
+    if (format == nullptr) {
+        formatTime(buffer, "%c", time);
+    } else {
+        GuestSourceWindow<char, 256> source(format, SIZE_MAX, "strftime: unreadable format");
+        formatTime(buffer, source, time);
+    }
     const bool fits = !buffer.full && buffer.remaining != 0;
     if (fits) *buffer.cursor = '\0';
     const auto length = static_cast<std::size_t>(buffer.cursor - local.get());
@@ -623,6 +631,15 @@ char* GuestZoneName(int index) {
 #endif
     return index == 1 && !daylightSaving ? unnamed : names[index];
 }
+}
+
+int GuestZoneIsDst_nid_no_patch(std::string_view name) {
+    const ZoneScope zone;
+    for (int index = 0; index < 2; ++index) {
+        const char* candidate = GuestZoneName(index);
+        if (candidate != nullptr && name == candidate) return index;
+    }
+    return -1;
 }
 
 std::string GuestLocale::FormatTimeConversion(const GuestTm& time, const char* format, char conversion) {
@@ -1009,7 +1026,8 @@ size_t APS5_VABI wcsftime_nid_postfix(std::uint16_t* str, size_t count, const st
     const std::size_t capacity = std::min<std::size_t>(count, std::size_t{1} << 20);
     const auto local = std::make_unique_for_overwrite<std::uint16_t[]>(capacity + 1);
     FormatBuffer<std::uint16_t> buffer{local.get(), capacity};
-    formatTime(buffer, format, time);
+    GuestSourceWindow<std::uint16_t, 256> source(format, SIZE_MAX / sizeof(std::uint16_t), "wcsftime: unreadable format");
+    formatTime(buffer, source, time);
     const bool fits = !buffer.failed && !buffer.full && buffer.remaining != 0;
     if (fits) {
         *buffer.cursor = 0;

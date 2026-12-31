@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -125,6 +126,14 @@ void SkipsNamedShader() {
     SkipsRefusedDraw(0xaa00u);
 }
 
+void DiscardedTypeIgnoresAddTid() {
+    const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
+    const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0x91b00facu};
+    Pixels.fill(std::byte{0});
+    Draw(descriptor);
+    Require(std::ranges::any_of(Pixels, [](std::byte byte) { return byte != std::byte{0}; }), "a pixel shader reading through a type-2 V# with ADD_TID set did not draw");
+}
+
 void RejectsState() {
     const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
     const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0xa1b00facu};
@@ -143,7 +152,7 @@ void RejectsState() {
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || (argc == 2 && (mode == "--skip-refused" || mode == "--skip-shader" || mode == "--rejected-state" || mode == "--skip-rejected-state")), "invalid test arguments");
+        Require(argc == 1 || (argc == 2 && (mode == "--skip-refused" || mode == "--skip-shader" || mode == "--rejected-state" || mode == "--skip-rejected-state" || mode == "--discarded-add-tid")), "invalid test arguments");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -152,6 +161,7 @@ int main(int argc, char** argv) {
         else if (mode == "--skip-shader") SkipsNamedShader();
         else if (mode == "--skip-rejected-state") SkipsRefusedDraw(0x8701u);
         else if (mode == "--rejected-state") RejectsState();
+        else if (mode == "--discarded-add-tid") DiscardedTypeIgnoresAddTid();
         else NamesShaderAndDescriptor();
         try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
         std::puts("draw unsupported buffer type tests passed");

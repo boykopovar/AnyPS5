@@ -164,7 +164,7 @@ static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the inf
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
-static_assert(fieldCount<MemoryInfo>() == 35, "MemoryInfo changed: update the plan encoder");
+static_assert(fieldCount<MemoryInfo>() == 36, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
 static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
@@ -1167,7 +1167,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.read);
         out.Value(buffer.written);
         out.Value(buffer.atomic);
-        out.Value(buffer.lds);
+        out.Value(buffer.ignoresPrevious);
         out.Value(buffer.formatted);
         out.Value(buffer.descriptorFormatted);
         out.Value(buffer.formattedReadMask);
@@ -1301,7 +1301,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.read);
         in.Value(buffer.written);
         in.Value(buffer.atomic);
-        in.Value(buffer.lds);
+        in.Value(buffer.ignoresPrevious);
         in.Value(buffer.formatted);
         in.Value(buffer.descriptorFormatted);
         in.Value(buffer.formattedReadMask);
@@ -1493,13 +1493,14 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.idxen);
     out.Value(memory.offen);
     out.Value(memory.planningOnly);
-    out.Value(memory.lds);
+    out.Value(memory.ignoresPrevious);
     out.Value(memory.coherent);
     out.Value(memory.gpuDescriptor);
     out.Value(memory.flushDenormals);
     out.Value(memory.flushDenormalResults);
     out.Value(memory.descriptorWebArm);
     out.Value(memory.orderedConditionalExchange);
+    out.Value(memory.orderedWriteExchange);
     out.Value(memory.liftedOffsetSlot);
 }
 
@@ -1531,13 +1532,14 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.idxen);
     in.Value(memory.offen);
     in.Value(memory.planningOnly);
-    in.Value(memory.lds);
+    in.Value(memory.ignoresPrevious);
     in.Value(memory.coherent);
     in.Value(memory.gpuDescriptor);
     in.Value(memory.flushDenormals);
     in.Value(memory.flushDenormalResults);
     in.Value(memory.descriptorWebArm);
     in.Value(memory.orderedConditionalExchange);
+    in.Value(memory.orderedWriteExchange);
     in.Value(memory.liftedOffsetSlot);
 }
 
@@ -2902,16 +2904,21 @@ std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& 
     return switchKeyFor(environment);
 }
 
-std::string PipelineJournalName() {
-    const bool compute = PipelineSpecialization::RuntimeDescriptorFields(true);
-    const bool graphics = PipelineSpecialization::RuntimeGraphicsFields(false);
+std::string PipelineJournalNameFor(const std::function<const char*(const char*)>& environment) {
+    const bool compute = PipelineSpecialization::SwitchValueOn(environment(PipelineSpecialization::RuntimeDescriptorFieldsSwitch));
+    const bool graphics = PipelineSpecialization::SwitchValueOn(environment(PipelineSpecialization::RuntimeGraphicsFieldsSwitch));
     if (!compute && !graphics) return "pipelines.journal";
-    static const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
+    const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
         const std::string_view text(name);
-        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return std::getenv(name);
+        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return environment(name);
         return compute && text == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr;
     }));
     return "pipelines-" + hex(runtimeFields) + ".journal";
+}
+
+std::string PipelineJournalName() {
+    static const auto name = PipelineJournalNameFor([](const char* name) -> const char* { return std::getenv(name); });
+    return name;
 }
 
 std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {

@@ -2933,7 +2933,7 @@ void verifyBindingPlanSelection() {
     static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
     snapshot.buffers[1].dwords[3] = 0x31014facu;
     rejectsAlignment("base is not aligned to its element");
-    info.buffers[1].lds = true;
+    info.buffers[1].ignoresPrevious = true;
     snapshot.buffers[1].dwords[3] = 0x80014facu;
     bool ldsRejected = false;
     try { static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot)); }
@@ -2945,7 +2945,7 @@ void verifyBindingPlanSelection() {
     snapshot.buffers[1].dwords[0] &= ~3u;
     snapshot.buffers[1].dwords[3] = 0xf1014facu;
     static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
-    info.buffers[1].lds = false;
+    info.buffers[1].ignoresPrevious = false;
     snapshot.buffers[1].dwords[3] = 0x31014facu;
 }
 

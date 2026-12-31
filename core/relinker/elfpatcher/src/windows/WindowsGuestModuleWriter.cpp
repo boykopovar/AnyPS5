@@ -73,7 +73,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
     };
     apply(guest.Dynamic.RelaData);
     apply(guest.Dynamic.RelaPltData);
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
     auto nextRva = image.GetEndRva();
     std::array<PeDirectory, 16> directories{};
     WindowsTlsLayout tlsLayout;

@@ -28,7 +28,7 @@ export const sdlControllerButtons = [
     'a', 'b', 'x', 'y', 'back', 'guide', 'start', 'leftstick', 'rightstick', 'leftshoulder', 'rightshoulder',
     'dpup', 'dpdown', 'dpleft', 'dpright', 'misc1', 'paddle1', 'paddle2', 'paddle3', 'paddle4', 'touchpad'
 ];
-export const controllerDestinations = [...chordButtons, 'None'];
+export const controllerDestinations = [...chordButtons, 'TouchLeft', 'TouchRight', 'None'];
 
 export const sdlControllerAxes = ['leftx', 'lefty', 'rightx', 'righty', 'lefttrigger', 'righttrigger'];
 export const controllerSlots = ['P1', 'P2', 'P3', 'P4'];
@@ -229,7 +229,7 @@ export function serialize(entries, configuration = [], controllerRemaps = [], ax
     }
     for (const setting of settings) {
         const found = checked.settings.find(item => item.name === setting.name);
-        if (found) lines.push(`${found.name} = ${found.value}`);
+        if (found) lines.push(`${found.name} = ${found.value.replace(/[\r\n]+/gu, ' ')}`);
     }
     const used = new Set();
     for (const remap of controllerRemaps) {
