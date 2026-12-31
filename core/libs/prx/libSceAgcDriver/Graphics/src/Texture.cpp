@@ -11148,8 +11148,29 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         }
         return changed;
     };
+    const auto traceLeft = [&](const GuestRanges& ranges, const char* when) {
+        constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+        constexpr std::size_t word = sizeof(std::uint64_t);
+        for (const auto& [from, to] : traceKept ? ranges : GuestRanges{}) {
+            for (auto at = from; at < to;) {
+                const auto stop = std::min(to, (at / page + 1) * page);
+                const auto offset = static_cast<std::size_t>(at - descriptor.baseAddress);
+                std::vector<std::byte> guest(static_cast<std::size_t>(stop - at));
+                GuestMemory::ReadCommittedCheckedUnsynced(at, guest);
+                const auto differs = [&](std::span<const std::byte> bytes) {
+                    std::size_t words = 0;
+                    for (std::size_t first = 0; first < guest.size(); first += word) words += std::memcmp(bytes.data() + first, original.data() + offset + first, std::min(word, guest.size() - first)) != 0 ? 1u : 0u;
+                    return words;
+                };
+                const auto results = current.empty() ? "not copied yet" : std::to_string(differs(current.subspan(offset, guest.size()))) + " words of results given up";
+                std::fprintf(stderr, "[flush] image 0x%llx+0x%llx (%ux%u, tile mode %u) leaves 0x%llx+0x%zx to the CPU %s: %zu of %zu words changed, %s\n", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), descriptor.width, descriptor.height, static_cast<unsigned>(descriptor.tileMode), static_cast<unsigned long long>(at), guest.size(), when, differs(guest), (guest.size() + word - 1) / word, results.c_str());
+                at = stop;
+            }
+        }
+    };
     const auto storesLeft = [&] {
         const auto left = leaveWritten(writtenSinceWalk(firstStored, lastStored));
+        traceLeft(left, current.empty() ? "before the GPU copy" : "after the GPU copy");
         leftToGuest.insert(leftToGuest.end(), left.begin(), left.end());
         adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
         std::erase_if(adjacent, [&](const Adjacent& entry) {
@@ -11290,10 +11311,14 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         late.insert(late.end(), changed.begin(), changed.end());
         std::sort(late.begin(), late.end());
         written.insert(written.end(), late.begin(), late.end());
-        for (const auto& [from, to] : outsideOf(held, late)) {
+        const auto stored = outsideOf(held, late);
+        traceLeft(outsideOf(held, stored), "before the store of a block");
+        for (const auto& [from, to] : stored) {
             const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
             const auto length = static_cast<std::size_t>(to - from);
-            appendRanges(written, GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length)));
+            const auto refused = GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
+            traceLeft(refused, "inside the store of a block");
+            appendRanges(written, refused);
             for (const auto& [first, stop] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (first - descriptor.baseAddress), current.data() + (first - descriptor.baseAddress), static_cast<std::size_t>(stop - first));
         }
         reportGuest(held);
