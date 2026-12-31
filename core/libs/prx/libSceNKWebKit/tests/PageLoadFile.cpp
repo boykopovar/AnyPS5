@@ -8,6 +8,7 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -134,7 +135,9 @@ void TestPipe(const Folder& folder) {
     Require(::mkfifo(pipe.c_str(), 0600) == 0);
     Scene scene;
     scene.Load("file:///page/pipe.html");
+    ::alarm(5);
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /page/pipe.html not implemented");
+    ::alarm(0);
     std::filesystem::remove(pipe);
 }
 #endif

@@ -5,6 +5,7 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -120,6 +121,7 @@ void TestDevicesInForms() {
     const Folder folder;
     Require(::mkfifo((folder.root / "pipe").c_str(), 0600) == 0);
     paths.emplace_back("/page/pipe");
+    ::alarm(10);
 #endif
     for (const auto& path : paths) {
         FormScene scene("a.html", PostWith({DataOf("x"), FileAt(path)}));
@@ -127,6 +129,9 @@ void TestDevicesInForms() {
         RequirePart(Stopped([] { RunUntilIdle(); }), "a form with the device " + path);
         RequireText(TakeText(), "");
     }
+#ifndef _WIN32
+    ::alarm(0);
+#endif
 }
 
 }  // namespace
