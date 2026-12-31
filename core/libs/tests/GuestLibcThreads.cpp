@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -311,6 +312,33 @@ static void ConditionSignal() {
     Require(_Cnd_signal_nid_postfix(&condition) == success);
     _Cnd_destroy_nid_postfix(&condition);
 
+}
+
+static void ConditionInitWithName() {
+    constexpr std::array<std::size_t, 3> acceptedLengths{0, 1, 31};
+    for (const std::size_t length : acceptedLengths) {
+        const std::string name(length, 'c');
+        void* condition = nullptr;
+        Require(_Cnd_init_with_name_nid_postfix(&condition, name.c_str()) == success && condition != nullptr);
+        Require(_Cnd_signal_nid_postfix(&condition) == success);
+        _Cnd_destroy_nid_postfix(&condition);
+        Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
+    }
+    void* unnamed = nullptr;
+    Require(_Cnd_init_with_name_nid_postfix(&unnamed, nullptr) == success && unnamed != nullptr);
+    Require(_Cnd_signal_nid_postfix(&unnamed) == success);
+    _Cnd_destroy_nid_postfix(&unnamed);
+    Require(unnamed == reinterpret_cast<void*>(std::uintptr_t{1}));
+
+    constexpr std::array<std::size_t, 6> rejectedLengths{32, 33, 47, 48, 63, 64};
+    for (const std::size_t length : rejectedLengths) {
+        const std::string name(length, 'c');
+        void* sentinel = reinterpret_cast<void*>(std::uintptr_t{0x5a5a});
+        errno = 0;
+        Require(_Cnd_init_with_name_nid_postfix(&sentinel, name.c_str()) == 4);
+        Require(errno == 63);
+        Require(sentinel == reinterpret_cast<void*>(std::uintptr_t{0x5a5a}));
+    }
 }
 
 struct TestPad {
@@ -883,6 +911,7 @@ int main(int argc, char** argv) {
     ConditionBroadcast();
     CheckZeroedMutexAndCondition();
     ConditionSignal();
+    ConditionInitWithName();
     PadLaunchAndJoin();
     PadLaunchWithAttributes();
     PadDetach();
