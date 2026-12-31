@@ -734,6 +734,22 @@ int fail(int err) {
     return NET_ERROR_BASE | err;
 }
 
+bool kernel_socket(int s) {
+    {
+        std::lock_guard lk(g_mutex);
+        if (g_socks.count(s) != 0) return false;
+    }
+    return GuestSocketIsOpen_nid_no_patch(s);
+}
+
+static_assert(sizeof(NetMsghdr) == sizeof(GuestMsghdr) && offsetof(NetMsghdr, iov) == offsetof(GuestMsghdr, iov) &&
+    offsetof(NetMsghdr, control) == offsetof(GuestMsghdr, control) && offsetof(NetMsghdr, flags) == offsetof(GuestMsghdr, flags));
+
+template<typename TResult>
+TResult kernel_result(TResult result) {
+    return result < 0 ? fail(*__error_nid_postfix()) : result;
+}
+
 int fail_with_status(int result) {
     set_errno((result & 0xFF00) == 0x100 ? result & 0xFF : 205);
     return result;
@@ -1961,6 +1977,7 @@ static int GuestAddressError(const Sock& socket, const std::array<std::uint8_t, 
 }
 
 int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) {
+    if (kernel_socket(s)) return kernel_result(bind_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -1993,6 +2010,7 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) 
 }
 
 int APS5_VABI sceNetListen(int s, int backlog) {
+    if (kernel_socket(s)) return kernel_result(listen_nid_postfix(s, backlog));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2035,6 +2053,7 @@ static bool host_timeout_ended_accept(const NativeSocketHandle& listener) {
 }
 
 int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(accept_nid_postfix(s, addr, addrlen));
     std::uint32_t capacity = 0;
     if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
         !GuestCopyOut_nid_no_patch(addrlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
@@ -2314,6 +2333,7 @@ static bool send_before_connect(int s, const Sock& snapshot) {
 #endif
 
 int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
+    if (kernel_socket(s)) return kernel_result(connect_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2522,6 +2542,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
+    if (kernel_socket(s)) return kernel_result(recv_nid_postfix(s, buf, len, flags));
     if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
     const int64_t result = ReceiveStream(s, buf, len, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
@@ -2608,6 +2629,7 @@ static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, u
 }
 
 int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+    if (kernel_socket(s)) return kernel_result(recvfrom_nid_postfix(s, buf, len, flags, from, fromlen));
     const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, from, fromlen) : ReceiveFrom(s, buf, len, flags, from, fromlen);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
@@ -2628,6 +2650,7 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
     if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
+    if (kernel_socket(s)) return kernel_result(send_nid_postfix(s, buf, len, flags | NET_MSG_NOSIGNAL));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2718,6 +2741,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
     if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
+    if (kernel_socket(s)) return kernel_result(sendto_nid_postfix(s, buf, len, flags | NET_MSG_NOSIGNAL, to, tolen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2959,12 +2983,21 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecvmsg(int s, NetMsghdr* msg, int flags) {
+    if (kernel_socket(s)) {
+        const auto received = kernel_result(recvmsg_nid_postfix(s, reinterpret_cast<GuestMsghdr*>(msg), flags));
+        if (received < 0 || flags == 0) return received;
+        int reported = 0;
+        if (!GuestCopyIn_nid_no_patch(&reported, &msg->flags, sizeof(reported))) return fail(NET_EFAULT);
+        reported &= ~flags;
+        return GuestCopyOut_nid_no_patch(&msg->flags, &reported, sizeof(reported)) ? received : fail(NET_EFAULT);
+    }
     const int64_t result = ReceiveMessage(s, msg, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 
 int APS5_VABI sceNetShutdown(int s, int how) {
+    if (kernel_socket(s)) return kernel_result(shutdown_nid_postfix(s, how));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3459,6 +3492,7 @@ static int CopyGuestSocketAddress(const sockaddr_storage& native, void* address,
 }
 
 int APS5_VABI sceNetGetsockname(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(getsockname_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3482,6 +3516,7 @@ int APS5_VABI sceNetGetsockname(int s, void* addr, uint32_t* addrlen) {
 }
 
 int APS5_VABI sceNetGetpeername(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(getpeername_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
