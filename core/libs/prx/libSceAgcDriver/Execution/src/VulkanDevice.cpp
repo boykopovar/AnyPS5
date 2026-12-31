@@ -1093,6 +1093,7 @@ struct VulkanDevice::State {
     bool independentBlend = false;
     bool occlusionQueryPrecise = false;
     VkDeviceSize hostImportAlignment = 0;
+    VkDeviceSize maxMemoryAllocationSize = 0;
     Graphics::MemoryPolicy memoryPolicy{};
     bool hostPointerImport = false;
     bool earlyLabelReapOwed = false;
@@ -2507,6 +2508,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, state->hostPointerImport ? static_cast<void*>(&hostProperties) : static_cast<void*>(&driverProperties)};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
     }
+    state->maxMemoryAllocationSize = maintenance3.maxMemoryAllocationSize;
 #ifndef _WIN32
     state->dmaBufImport = importsAllowed && DmaBufImportUsable(driverProperties.driverID, hasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME), hasExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME));
 #endif
@@ -6813,6 +6815,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.depthBiasFloat = state->depthBiasFloat;
     context.depthBiasExact = state->depthBiasExact;
     context.memoryPolicy = state->memoryPolicy;
+    context.maxMemoryAllocationSize = state->maxMemoryAllocationSize;
     context.provokingVertexModePerPipeline = state->provokingVertexModePerPipeline;
     context.drawIndirectCount = state->drawIndirectCount;
     context.occlusionQueryPrecise = state->occlusionQueryPrecise;
