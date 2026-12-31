@@ -647,6 +647,26 @@ void StoreOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     Require(drawn == covered - LoadThreads && stored == LoadThreads, std::to_string(drawn) + " of " + std::to_string(covered - LoadThreads) + " drawn and " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored texels are in memory after " + name);
 }
 
+void DrawTwiceOverHeldStores(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        for (const std::uint32_t size : {128u, 256u}) static_cast<void>(RunRow(device, StoreDepthCode, target.depth, size, size, any.swizzle, 22u, 0u));
+        for (const auto& [height, depth] : {std::pair{255u, 0.5f}, std::pair{256u, 0.75f}}) Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {256u, height}, std::span(pixels).first(256u * 4u * height)) == 256u * height, "a draw over two held stores did not cover the target");
+    }
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto last = std::ranges::count(plane, 0.75f);
+    const auto first = std::ranges::count(plane, 0.5f);
+    Require(static_cast<std::size_t>(last) == plane.size(), "after two draws over two stores that a queued read held back, " + std::to_string(last) + " of " + std::to_string(plane.size()) + " texels are in memory from the last draw and " + std::to_string(first) + " from the first");
+}
+
 struct StoreAtRead {
     std::uint8_t* plane = nullptr;
     std::size_t bytes = 0;
@@ -929,6 +949,7 @@ int main(int argc, char** argv) {
             }
         }
         drawBesideQueuedReads();
+        DrawTwiceOverHeldStores(*device, shaders, depth);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             for (const auto& extents : StoresOverDraw) {
                 for (const auto load : {LoadBehindDraw::None, LoadBehindDraw::Drawn, LoadBehindDraw::StoredAfterQueuedFlush}) StoreOverHeldDraw(*device, shaders, depth, extents, load);
