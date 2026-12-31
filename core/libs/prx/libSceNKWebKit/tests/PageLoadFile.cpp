@@ -105,6 +105,15 @@ void TestTypes() {
     scene.onResponse = nullptr;
     scene.Load("file:///dev/urandom", "file:///dev/");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /dev/urandom not implemented");
+    scene.onResponse = [](Scene& at, const void* listener) {
+        WKFramePolicyListenerUse(listener);
+        WKPageStopLoading(at.page);
+    };
+    scene.Take();
+    scene.Load("file:///dev/urandom", "file:///dev/");
+    RunUntilIdle();
+    Require(scene.Take().find("\nfail WebKitErrorDomain 302 'Load request cancelled' ") != std::string::npos);
+    scene.onResponse = nullptr;
     scene.Load("file:///page/in");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the MIME type \"application/octet-stream\" not implemented");
 

@@ -2086,6 +2086,7 @@ void PageLoader::webPageReceivedResponsePolicyDecision(const Load& load, bool us
         });
     }
     askNetworkProcess([load](PageLoader& network) {
+        if (network.provisionalLoad != load) return;
         auto file = ReadLocalFile(load->source.url, kPageLoad);
         load->source.bytes = std::move(file.bytes);
         network.postToWebPage([load, error = std::move(file.error)](PageLoader& loader) { loader.webPageReceiveFile(load, error); });
