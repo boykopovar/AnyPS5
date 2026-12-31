@@ -68,6 +68,14 @@ static void CheckInaccessibleInputs() {
     seeds.ReadOnly();
     Require(Faults([&] { jrand48_nid_postfix(edge); }) && SeedIs(edge, 0x5101, 0xb725, 0x657e), "jrand48 faults on a read-only seed");
 
+    GuardedBuffer split;
+    split.ReadableAfter();
+    auto* const straddling = split.At<std::uint16_t>(1);
+    const std::uint16_t before = straddling[0];
+    for (const auto call : {+[](std::uint16_t* seed) { nrand48_nid_postfix(seed); }, +[](std::uint16_t* seed) { jrand48_nid_postfix(seed); },
+                            +[](std::uint16_t* seed) { erand48_nid_postfix(seed); }})
+        Require(Faults([&] { call(straddling); }) && straddling[0] == before, "a seed that runs into a read-only page keeps its writable part");
+
     std::array<char, 128> table{};
     char* const previous = initstate_nid_postfix(7, table.data(), table.size());
     const Sequence expected = Draw();
