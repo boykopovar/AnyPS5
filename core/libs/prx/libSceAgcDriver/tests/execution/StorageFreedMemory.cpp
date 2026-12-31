@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <span>
@@ -187,6 +188,11 @@ std::size_t Case(const std::string& name, Free free, bool ownAllocations, bool u
 
 int main() {
     try {
+#ifdef _WIN32
+        _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+        setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
