@@ -183,6 +183,28 @@ class AccessTests(unittest.TestCase):
             ("sceExampleMemberCall", "info", ["member"]),
         ])
 
+    def test_a_shadowed_address_only_name_keeps_the_exemption_off(self):
+        source = (
+            "int APS5_VABI sceExampleLambda(Info* info) { auto FreeTypeIsRegisteredBitmap_nid_no_patch = [](void*) { return 1; };\n"
+            "  return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap); }\n"
+            "int APS5_VABI sceExampleParameter(Info* info, Info* FreeTypeIsRegisteredBitmap_nid_no_patch) {\n"
+            "  return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleLambda", "info", ["member"]),
+            ("sceExampleParameter", "info", ["member"]),
+        ])
+
+    def test_an_address_only_name_from_a_macro_keeps_the_exemption_off(self):
+        text = guest_pointer_audit.source_code(
+            "#define FreeTypeIsRegisteredBitmap_nid_no_patch(p) (*(p))\n"
+            "int APS5_VABI sceExampleMacro(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+        )
+        helpers = guest_pointer_audit.Helpers([], macros=("FreeTypeIsRegisteredBitmap_nid_no_patch",))
+        entries = [(entry["function"], entry["parameter"], entry["kinds"])
+                   for entry in guest_pointer_audit.audit_text(text, helpers, "Export.cpp")]
+        self.assertEqual(entries, [("sceExampleMacro", "info", ["member"])])
+
     def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
         source = (
             "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"

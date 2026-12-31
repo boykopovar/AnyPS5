@@ -804,7 +804,7 @@ def _safe_wrapper_addressed_accesses(evaluated_body, names, helpers, source, par
     return found_by_name
 
 
-def _address_only_accesses(body, names):
+def _address_only_accesses(body, names, parameter_names=(), macros=()):
     found_by_name = {name: set() for name in names}
     if "&" not in body or not ADDRESS_ONLY:
         return found_by_name
@@ -812,6 +812,8 @@ def _address_only_accesses(body, names):
         called = match.group(1)
         positions = ADDRESS_ONLY.get(called)
         if positions is None or called in _NOT_HELPERS:
+            continue
+        if called in macros or _has_local_binding(body, parameter_names, called):
             continue
         before = text_before(body, match.start())
         if before.endswith((".", "->", "std::")):
@@ -1105,25 +1107,19 @@ def audit_text(text, helpers=None, source=None, follow_helpers=True):
             checked = _all_checked_argument_accesses(evaluated_body, active_set)
         else:
             checked = None
-        if helpers is not None and "&" in original_body and ("->" in original_body or "[" in original_body):
+        if "&" in original_body and ("->" in original_body or "[" in original_body):
             if evaluated_body is None:
                 evaluated_body = quiet(original_body, safe=False)
             parameter_names = _all_parameter_names(text[open_paren + 1:close_paren])
             suppressed = _safe_wrapper_addressed_accesses(evaluated_body, active_set, helpers, source, parameter_names)
+            address_only = _address_only_accesses(
+                evaluated_body, active_set, parameter_names, helpers.macros if helpers is not None else ())
             for parameter in active:
-                if suppressed[parameter]:
-                    by_param[parameter] = [hit for hit in by_param[parameter] if hit not in suppressed[parameter]]
+                dropped = suppressed[parameter] | address_only[parameter]
+                if dropped:
+                    by_param[parameter] = [hit for hit in by_param[parameter] if hit not in dropped]
                     if checked is not None and checked[parameter]:
-                        checked[parameter] = [hit for hit in checked[parameter] if hit not in suppressed[parameter]]
-        if "&" in original_body and ("->" in original_body or "[" in original_body):
-            if evaluated_body is None:
-                evaluated_body = quiet(original_body, safe=False)
-            address_only = _address_only_accesses(evaluated_body, active_set)
-            for parameter in active:
-                if address_only[parameter]:
-                    by_param[parameter] = [hit for hit in by_param[parameter] if hit not in address_only[parameter]]
-                    if checked is not None and checked[parameter]:
-                        checked[parameter] = [hit for hit in checked[parameter] if hit not in address_only[parameter]]
+                        checked[parameter] = [hit for hit in checked[parameter] if hit not in dropped]
         line_base += text.count("\n", line_pos, body_start)
         line_pos = body_start
         through = helpers.calls(original_body, active_set, source) if (helpers is not None and follow_helpers) else {}
