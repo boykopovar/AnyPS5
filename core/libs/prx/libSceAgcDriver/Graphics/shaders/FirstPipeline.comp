@@ -1,0 +1,11 @@
+#version 450
+
+layout(constant_id = 0) const uint uniqueLow = 0u;
+layout(constant_id = 1) const uint uniqueHigh = 0u;
+layout(local_size_x = 1) in;
+
+shared uint value;
+
+void main() {
+    value = uniqueLow ^ uniqueHigh;
+}
