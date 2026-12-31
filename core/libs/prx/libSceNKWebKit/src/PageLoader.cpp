@@ -1905,8 +1905,9 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     load->transfer = nullptr;
     if (load->usesNetwork && !isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
-    if (reason.ShowsPage()) webPageLoadErrorPage(*load, reason);
-    else post(&PageLoader::didFinishProgress);
+    if (reason.ShowsPage()) return webPageLoadErrorPage(*load, reason);
+    post(&PageLoader::didFinishProgress);
+    if (isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
 }
 
 void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason) {
