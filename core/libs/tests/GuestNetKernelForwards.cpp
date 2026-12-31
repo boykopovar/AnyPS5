@@ -356,6 +356,10 @@ static void CheckFileAndMessageCalls(bool net) {
     Require(sendmsg_nid_postfix(stream.client, &sent, 0) == 3 && recvmsg_nid_postfix(stream.accepted, &message, 0) == 3);
     Require(received[0] == 'e' && std::memcmp(received + 4, "fg", 2) == 0 && message.flags == 0);
     Require(read_nid_postfix(stream.accepted, received, 0) == 0);
+    const KernelIovec unwritable{UnreadablePage(), 3};
+    GuestMsghdr refused{nullptr, 0, const_cast<KernelIovec*>(&unwritable), 1, nullptr, 0, 0};
+    Require(write_nid_postfix(stream.client, "hij", 3) == 3 && Failed(recvmsg_nid_postfix(stream.accepted, &refused, 0), 14));
+    Require(read_nid_postfix(stream.accepted, received, 3) == 3 && std::memcmp(received, "hij", 3) == 0);
     FileStat status{};
     Require(_fstat_nid_postfix(stream.accepted, &status) == 0 && status.st_mode == 0140666 && status.st_size == 0 && status.st_blksize != 0);
     Require(Failed(lseek_nid_postfix(stream.accepted, 0, 1), 29) && Failed(ftruncate_nid_postfix(stream.accepted, 0), 22));
@@ -379,6 +383,8 @@ static void CheckFileAndMessageCalls(bool net) {
     sent.name = address.data();
     sent.nameLength = address.size();
     std::array<unsigned char, 28> from{};
+    message = {from.data(), from.size(), nullptr, 0, nullptr, 0, 0};
+    Require(recvmsg_nid_postfix(receiver, &message, 0x80) == 0 && message.nameLength == 0);
     for (const bool truncated : {false, true}) {
         const KernelIovec target{received, truncated ? 2u : 4u};
         message = {from.data(), from.size(), const_cast<KernelIovec*>(&target), 1, nullptr, 0, 0};

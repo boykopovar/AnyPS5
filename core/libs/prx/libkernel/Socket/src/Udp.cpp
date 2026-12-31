@@ -3946,8 +3946,20 @@ static std::int64_t ReceiveForwardedMessage(const KernelSocketPoll::Forwards& fo
     unsigned char name[28]{};
     std::uint32_t nameLength = sizeof(name);
     int error = 0;
-    auto received = forwards.recvfrom(descriptor, buffer.data(), buffer.size(), flags, name, &nameLength, &error);
-    if (error != 0) return Fail(error);
+    if (type == 1 && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
+        char next = 0;
+        const auto pending = forwards.recvfrom(descriptor, &next, 1, (flags & ~GuestWaitAll) | GuestPeek, nullptr, nullptr, &error);
+        if (error != 0) return Fail(error);
+        if (pending > 0) return Fail(14);
+    }
+    GuestPollDescriptor waiting{descriptor, 1, 0};
+    std::int64_t received = 0;
+    if (type != 1 && total == 0 && poll_nid_postfix(&waiting, 1, 0) == 0) {
+        nameLength = 0;
+    } else {
+        received = forwards.recvfrom(descriptor, buffer.data(), buffer.size(), flags, name, &nameLength, &error);
+        if (error != 0) return Fail(error);
+    }
     header.flags = flags;
     if (received > total) {
         received = total;
