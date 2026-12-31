@@ -1794,6 +1794,45 @@ static void SocketWriteLowWaterBelowOne() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static void SocketWriteEofFollowsSendSide() {
+    unsigned char address[16]{16, Inet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t addressSize = sizeof(address);
+    const int listener = socket_nid_postfix(Inet, Stream, 0);
+    Require(bind_nid_postfix(listener, address, sizeof(address)) == 0 && listen_nid_postfix(listener, 4) == 0);
+    Require(getsockname_nid_postfix(listener, address, &addressSize) == 0);
+    for (const bool peerCloses : {false, true}) {
+        const int client = socket_nid_postfix(Inet, Stream, 0);
+        Require(connect_nid_postfix(client, address, sizeof(address)) == 0);
+        const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+        const int kq = kqueue_nid_postfix();
+        Require(accepted >= 0 && kq >= 0);
+        const auto reader = static_cast<std::uintptr_t>(accepted);
+        KernelEvent events[4]{};
+        Require((peerCloses ? close_nid_postfix(client) : shutdown_nid_postfix(client, 1)) == 0);
+        Require(Apply(kq, Change(reader, EvfiltRead, EvAdd)) == 0);
+        Require(Wait(kq, events, 4) == 1 && events[0].data == 0 && (events[0].flags & EvEof) != 0);
+        Require(Apply(kq, Change(reader, EvfiltRead, EvDelete)) == 0);
+        Require(Apply(kq, Change(reader, EvfiltWrite, EvAdd)) == 0);
+        Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite && (events[0].flags & EvEof) == 0);
+        Require(shutdown_nid_postfix(accepted, 1) == 0);
+        Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite && (events[0].flags & EvEof) != 0);
+        if (!peerCloses) Require(close_nid_postfix(client) == 0);
+        Require(close_nid_postfix(accepted) == 0 && close_nid_postfix(kq) == 0);
+    }
+    Require(close_nid_postfix(listener) == 0);
+    for (const int type : {1, 2}) {
+        int pair[2];
+        const int kq = kqueue_nid_postfix();
+        Require(kq >= 0 && socketpair_nid_postfix(Unix, type, 0, pair) == 0);
+        KernelEvent events[4]{};
+        Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[0]), EvfiltWrite, EvAdd)) == 0);
+        Require(Poll(kq, events, 4) == 1 && (events[0].flags & EvEof) == 0);
+        Require(shutdown_nid_postfix(pair[0], 1) == 0);
+        Require(Poll(kq, events, 4) == 1 && (events[0].flags & EvEof) != 0);
+        Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(kq) == 0);
+    }
+}
+
 static void SocketShutReadReportsEof() {
     for (const bool queued : {true, false}) {
         const int kq = kqueue_nid_postfix();
@@ -3401,6 +3440,7 @@ int main(int argc, char** argv) {
     WatchKqueue();
     SocketPair();
     SocketShutReadReportsEof();
+    SocketWriteEofFollowsSendSide();
     EdgeTriggeredSocketRead();
     EdgeTriggeredPipeRead();
     EdgeTriggeredTcpWriteLowWater();

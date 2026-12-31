@@ -2093,6 +2093,10 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
         bool writable = false;
         return PipeWriteState(descriptor, data, eof, &writable) && (writable || *eof);
     }
+    const bool sendShut = write && [&] {
+        std::lock_guard lock(socket->modeMutex);
+        return socket->sendShut;
+    }();
     if (!write && ReceiveEnded(*socket) && !Listening(*socket)) {
         *data = 0;
         *eof = true;
@@ -2100,20 +2104,21 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
-    if (WSAPoll(&entry, 1, 0) <= 0) return false;
+    if (WSAPoll(&entry, 1, 0) <= 0 && !sendShut) return false;
+    if (write && socket->type == 1 && socket->family != GuestUnix && (entry.revents & POLLERR) == 0) entry.revents = static_cast<SHORT>(entry.revents & ~POLLHUP);
 #elif defined(__APPLE__)
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : POLLIN), 0};
-    if (::poll(&entry, 1, 0) <= 0) return false;
+    if (::poll(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (!write && socket->type == 1 && (entry.revents & POLLIN)) {
         char byte;
         if (::recv(socket->value, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0) entry.revents |= POLLHUP;
     }
 #else
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : (POLLIN | POLLRDHUP)), 0};
-    if (::poll(&entry, 1, 0) <= 0) return false;
+    if (::poll(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (!write && (entry.revents & POLLRDHUP)) entry.revents |= POLLHUP;
 #endif
-    *eof = (entry.revents & (POLLHUP | POLLERR)) != 0;
+    *eof = sendShut || (entry.revents & (POLLHUP | POLLERR)) != 0;
     *data = 0;
     if (write) {
         int size = 0;
