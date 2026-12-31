@@ -79,7 +79,7 @@ _SAFE_NULL_COMPARE_RIGHT = re.compile(r"^\s*(?:==|!=)\s*(?:nullptr|NULL|0)\b")
 _SAFE_BOOL_BEFORE = re.compile(r"(?:!|&&|\|\||\bif\s*\(\s*!?\s*|\bwhile\s*\(\s*!?\s*)$")
 _SAFE_BOOL_AFTER = re.compile(r"^\s*(?:\)|&&|\|\||;)")
 _CAST_ONLY = re.compile(r"^(?:\(\s*[\w\s:*<>]+\)(?=\s*\S)|(?:reinterpret|static|const)_cast\s*" + CAST_TYPE + r")\s*")
-_FUNCTION_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(", re.MULTILINE)
+_MACRO_NAME = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.MULTILINE)
 _PARAM_NAME = re.compile(r"(\w+)\s*(?:=[^,]*)?$")
 _UNSAFE_OFFSET = re.compile(r"[\[\]*?:,=;{}]|\+\+|--|->")
 _WORD_BOUNDARY_CACHE = {}
@@ -670,7 +670,13 @@ def _all_parameter_names(signature):
     names = set()
     for _, part in split_top_level(signature):
         part = part.split("=")[0].strip()
-        if not part or "(" in part:
+        if not part:
+            continue
+        pointer = re.search(r"\(\s*\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)", part)
+        if pointer is not None:
+            names.add(pointer.group(1))
+            continue
+        if "(" in part:
             continue
         part = re.sub(r"\[[^\]]*\]$", "", part).strip()
         match = _PARAM_NAME.search(part)
@@ -1161,7 +1167,7 @@ def library_helpers(library):
         text = source_code(source.read_text(encoding="utf-8", errors="ignore"))
         header = source.suffix != ".cpp"
         definitions.extend(helper_definitions(text, source, header=header))
-        macros.update(_FUNCTION_MACRO.findall(text))
+        macros.update(_MACRO_NAME.findall(text))
         unmodeled.extend(unmodeled_helpers(text, source, header=header))
     return Helpers(definitions, macros=macros, unmodeled=unmodeled)
 
