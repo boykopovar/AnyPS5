@@ -712,7 +712,9 @@ void RunRepeatedLargeWrites(std::string_view mode) {
     map(0, first);
     GuestMemory::BumpCollectEpoch();
     touch();
+    const auto listed = GuestMemory::DigestMemoCounted();
     touch();
+    if (memo) Require(GuestMemory::DigestMemoCounted().reusedListings > listed.reusedListings, "a repeated large write was listed again");
     seen(0, "one view");
     map(1, first);
     seen(1, "a second view mapped after the write was listed");

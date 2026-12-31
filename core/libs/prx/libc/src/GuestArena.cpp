@@ -87,6 +87,7 @@ std::atomic<bool> writeLogLost{false};
 std::atomic<std::uint64_t> hostWriteNotes{0};
 std::atomic<std::uint64_t> hostWritesAnywhere{0};
 std::atomic<std::uint64_t> aliasedNotes{0};
+std::atomic<std::uint64_t> reusedListings{0};
 
 #ifdef _WIN32
 constexpr std::size_t ListedRanges = 64;
@@ -151,6 +152,7 @@ WriteRecord rangedRecord(std::uintptr_t address, std::size_t bytes, bool hostWri
     if (kept != nullptr && kept->aliasSerial == serial && kept->address == address && kept->bytes == bytes) {
         record = kept->record;
         record.hostWrite = hostWrite;
+        reusedListings.fetch_add(1, std::memory_order_relaxed);
         return record;
     }
     std::array<std::uintptr_t, 2 * ListedRanges> listed;
@@ -1635,10 +1637,11 @@ bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t byte
 #endif
 }
 
-void GuestArenaWriteLogCounts_nid_no_patch(std::uint64_t* hostWrites, std::uint64_t* anywhere, std::uint64_t* aliased) {
+void GuestArenaWriteLogCounts_nid_no_patch(std::uint64_t* hostWrites, std::uint64_t* anywhere, std::uint64_t* aliased, std::uint64_t* reused) {
     *hostWrites = hostWriteNotes.load(std::memory_order_relaxed);
     *anywhere = hostWritesAnywhere.load(std::memory_order_relaxed);
     *aliased = aliasedNotes.load(std::memory_order_relaxed);
+    *reused = reusedListings.load(std::memory_order_relaxed);
 }
 
 std::uint64_t GuestArenaAliasSerial_nid_no_patch() {
