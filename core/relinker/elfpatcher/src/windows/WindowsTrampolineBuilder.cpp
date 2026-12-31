@@ -53,14 +53,39 @@ void WindowsTrampolineBuilder::Build(const std::vector<Codegen::TrampolineSite>&
     std::map<std::uint32_t, std::uint64_t> ranges;
     std::vector<SitePatch> patches;
     patches.reserve(sites.size());
+    std::vector<std::uint32_t> stubRvas;
+    stubRvas.reserve(sites.size());
     std::optional<std::uint64_t> sharedDataRva;
     if (Codegen::UsesSharedStubData(sites)) {
         sharedDataRva = sectionRva;
         const auto shared = Codegen::SharedStubData();
         bytes.insert(bytes.end(), shared.begin(), shared.end());
     }
-    for (const auto& site : sites) {
+    for (std::size_t siteIndex = 0; siteIndex < sites.size(); ++siteIndex) {
+        const auto& site = sites[siteIndex];
         const auto siteRva = image.GetRva(site.Address, site.Length);
+        if (site.JoinBack != 0) {
+            if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length || !site.Body.empty() || !site.Relocations.empty() || site.ReturnBranchOffset != 0 || site.JoinBack > siteIndex)
+                throw Domain::RelinkerException("Invalid AMD-only trampoline site", siteRva);
+            const auto targetIndex = siteIndex - site.JoinBack;
+            if (sites[targetIndex].JoinBack != 0 || site.JoinOffset >= sites[targetIndex].ReturnBranchOffset)
+                throw Domain::RelinkerException("Invalid AMD-only trampoline site", siteRva);
+            const auto siteEndRva = static_cast<std::uint64_t>(siteRva) + site.Length;
+            const auto next = ranges.lower_bound(siteRva);
+            if ((next != ranges.end() && next->first < siteEndRva) || (next != ranges.begin() && std::prev(next)->second > siteRva))
+                throw Domain::RelinkerException("Overlapping AMD-only trampoline sites", siteRva);
+            ranges.emplace(siteRva, siteEndRva);
+            auto& section = findSection(sections, siteRva, site.Length);
+            const auto offset = static_cast<std::ptrdiff_t>(siteRva - section.Rva);
+            if (!std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), section.Data.begin() + offset))
+                throw Domain::RelinkerException("AMD-only site bytes changed before patching", siteRva);
+            const auto targetRva = CheckedRva(static_cast<std::uint64_t>(stubRvas[targetIndex]) + site.JoinOffset);
+            WindowsStubEmitter jump(siteRva);
+            jump.Rip({0xe9}, targetRva);
+            patches.push_back({&section, offset, site.Length, jump.TakeBytes()});
+            stubRvas.push_back(0);
+            continue;
+        }
         if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length || site.Body.size() < kJmpRel32.Size || site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size || site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0])
             throw Domain::RelinkerException("Invalid AMD-only trampoline site", siteRva);
         const auto siteEndRva = static_cast<std::uint64_t>(siteRva) + site.Length;
@@ -87,6 +112,7 @@ void WindowsTrampolineBuilder::Build(const std::vector<Codegen::TrampolineSite>&
         WindowsStubEmitter jump(siteRva);
         jump.Rip({0xe9}, stubRva);
         patches.push_back({&section, offset, site.Length, jump.TakeBytes()});
+        stubRvas.push_back(stubRva);
     }
     const auto endRva = AlignRva(sectionRva + bytes.size());
     for (const auto& patch : patches) {
