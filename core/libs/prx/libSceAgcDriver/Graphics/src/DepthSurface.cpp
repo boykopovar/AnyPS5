@@ -6504,7 +6504,7 @@ VkFormat HostDepthFormat(const Context& context, VkFormat format) {
     return host;
 }
 
-DepthBiasConstant HostDepthBiasConstant(const Context& context, VkFormat format, DepthBiasUnits units, float constant) {
+DepthBiasConstant HostDepthBiasConstant(const Context& context, VkFormat format, DepthBiasUnits units, float constant, const VkViewport* clippedViewport) {
     constexpr auto formatUnits = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
     const auto isFloat = [](VkFormat depth) { return depth == VK_FORMAT_D32_SFLOAT || depth == VK_FORMAT_D32_SFLOAT_S8_UINT; };
     const bool d16 = format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D16_UNORM_S8_UINT;
@@ -6516,6 +6516,17 @@ DepthBiasConstant HostDepthBiasConstant(const Context& context, VkFormat format,
     if (context.depthBiasForceUnorm) return {constant * 256.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT};
     if (context.depthBiasFloat) return {std::ldexp(constant, -16), VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT};
     Require(isFloat(format), "a constant depth bias on a 16-bit depth target with stencil that the device stores as 32-bit float depth needs VK_EXT_depth_bias_control's force-unorm or float representation");
+    if (clippedViewport != nullptr) {
+        const auto [low, high] = std::minmax(clippedViewport->minDepth, clippedViewport->maxDepth);
+        if (std::isfinite(clippedViewport->minDepth) && std::isfinite(clippedViewport->maxDepth) &&
+            low >= std::numeric_limits<float>::min() && high <= 1.0f) {
+            const int exponent = std::ilogb(high);
+            if (std::ilogb(low) == exponent) {
+                const float scaled = std::ldexp(constant, 7 - exponent);
+                if (std::isfinite(scaled)) return {scaled, formatUnits};
+            }
+        }
+    }
     return {constant * 256.0f, formatUnits};
 }
 
