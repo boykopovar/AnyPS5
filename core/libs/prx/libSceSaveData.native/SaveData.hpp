@@ -13,6 +13,7 @@ constexpr int SAVE_DATA_ERROR_NOT_INITIALIZED = -2137063423;
 constexpr int SAVE_DATA_ERROR_ALREADY_INITIALIZED = -2137063419;  // 0x809F0005
 constexpr int SAVE_DATA_ERROR_OUT_OF_MEMORY = -2137063422;
 constexpr int SAVE_DATA_ERROR_BUSY = -2137063421;
+constexpr int SAVE_DATA_ERROR_BAD_MOUNTED = static_cast<int>(0x809F000D);
 constexpr int SAVE_DATA_ERROR_NOT_MOUNTED = -2137063420;
 constexpr int SAVE_DATA_ERROR_MOUNT_FULL = -2137063412;
 constexpr int SAVE_DATA_ERROR_EXISTS = -2137063417;
@@ -61,6 +62,11 @@ struct MountSlot {
     std::int32_t resource = 0;
     std::string transaction_dir;
     bool committed = false;
+    bool read_only = false;
+
+    bool can_write() const {
+        return !read_only || !transaction_dir.empty();
+    }
 
     std::string data_path() const {
         return transaction_dir.empty() ? real_path : transaction_dir + "/save";

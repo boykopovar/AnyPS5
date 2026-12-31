@@ -103,4 +103,12 @@ const WtfAbi::AtomString& ValueOf(const Attr& attribute) {
     return attribute.element ? ValueOf(FindSynchronizedAttribute(*attribute.element, *attribute.name)) : AsAtom(attribute.standaloneValue);
 }
 
+const WtfAbi::AtomString& ValueOf(const Element& element, NodeName attributeName) {
+    return ValueOf(FindAttribute(element, *Markup::NameForNode(attributeName).Get()));
+}
+
+bool HasAttribute(const Element& element, NodeName attributeName) {
+    return FindAttribute(element, *Markup::NameForNode(attributeName).Get()) != nullptr;
+}
+
 }

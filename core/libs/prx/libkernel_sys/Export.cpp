@@ -29,6 +29,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/FilesystemForwards.hpp"
 #include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -59,6 +60,19 @@
 #endif
 
 namespace {
+
+struct FilesystemLinkForwardsRegistration {
+    FilesystemLinkForwardsRegistration() {
+        static const FilesystemLinkForwards_nid_no_patch forwards{link_nid_postfix, symlink_nid_postfix, readlink_nid_postfix};
+        RegisterFilesystemLinkForwards_nid_no_patch(&forwards);
+    }
+    ~FilesystemLinkForwardsRegistration() { RegisterFilesystemLinkForwards_nid_no_patch(nullptr); }
+    FilesystemLinkForwardsRegistration(const FilesystemLinkForwardsRegistration&) = delete;
+    FilesystemLinkForwardsRegistration& operator=(const FilesystemLinkForwardsRegistration&) = delete;
+};
+
+const FilesystemLinkForwardsRegistration linkRegistration;
+
 #ifdef _WIN32
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 static void IgnoreInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
@@ -333,9 +347,13 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
     if (status.type() == std::filesystem::file_type::not_found)
         return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     if (!std::filesystem::is_symlink(status)) return Fail(GuestEinval);
-    const auto target = std::filesystem::read_symlink(resolved, error).generic_string();
+    const auto target = std::filesystem::read_symlink(resolved, error);
     if (error) return Fail(GuestError(error));
-    return CopyLinkTarget(target, buffer, size);
+#ifdef _WIN32
+    return CopyLinkTarget(target.generic_string(), buffer, size);
+#else
+    return CopyLinkTarget(target.native(), buffer, size);
+#endif
 }
 
 bool HasLongComponent(std::string_view path) {

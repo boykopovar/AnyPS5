@@ -2171,12 +2171,7 @@ bool StorageFormatAvailable(const Context& context, std::uint32_t guestFormat) {
 std::array<std::uint64_t, 2> StorageReadFormats(PFN_vkGetPhysicalDeviceFormatProperties2 formatProperties, VkPhysicalDevice physical) {
     std::array<std::uint64_t, 2> formats{};
     for (std::uint32_t guest = 1u; guest < 128u; ++guest) {
-        VkFormat format = VK_FORMAT_UNDEFINED;
-        try {
-            format = ResolveTextureFormat(guest);
-        } catch (const std::exception&) {
-            continue;
-        }
+        const auto format = ProbeTextureFormat(guest);
         if (format == VK_FORMAT_UNDEFINED || PackedStorageViewFormat(format) != VK_FORMAT_UNDEFINED) continue;
         VkFormatProperties3 features{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
         VkFormatProperties2 properties{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &features};
@@ -7129,6 +7124,12 @@ bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, c
 
 bool StorageTexture::hashedAtUnwatch(std::uint64_t address, std::size_t bytes) const {
     return (guestBytes > GenerationBaselineBytes || anyBaselineDue.load(std::memory_order_relaxed)) && overlapsLive(address, bytes);
+}
+
+void StorageTexture::AgeTrafficReportForTest(std::chrono::steady_clock::duration age) {
+    auto& traffic = Traffic();
+    std::lock_guard lock(traffic.mutex);
+    traffic.lastReport -= age;
 }
 
 void StorageTexture::SetPublishHookForTest(void (*hook)()) {
