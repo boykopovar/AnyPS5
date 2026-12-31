@@ -154,9 +154,9 @@ std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
     return Emit(at, OpSetUconfigReg, {0x200, 0xe0000000u});
 }
 
-std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size, std::uint32_t scModeCntl1) {
+std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size, std::uint32_t scModeCntl1, const char* function) {
     if (size < HwInitPacketWords) return 0;
-    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    if (cmd == nullptr) GuestFault_nid_no_patch(function);
     std::array<std::uint32_t, HwInitPacketWords> local{};
     auto* at = Emit(local.data(), OpContextControl, {0x80000000u, 0x80000000u});
     at = Emit(at, OpClearState, {0});
@@ -164,8 +164,8 @@ std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t si
     at = DefaultState(at, scModeCntl1);
     Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
     const GuestArena::HostWrite scope(cmd, sizeof(local));
-    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
-    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
+    if (!scope.Open() || !GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local))) GuestFault_nid_no_patch(function);
+    return HwInitPacketWords;
 }
 
 constexpr std::array<std::uint32_t, 124> BaseHardwareState350 = [] {
@@ -513,7 +513,7 @@ void PatchFlip(const char* func, std::uint32_t* reserve, std::span<const std::ui
     if (kind == PrepareFlipLabel || kind == PrepareFlipLabelInterrupt) at = Emit(at, OpWriteData, {WriteDataToMemory, labelLow & ~3u, labelHigh, labelValue});
     Nop(at, static_cast<std::uint32_t>(patched.data() + patched.size() - at) - 1);
     const GuestArena::HostWrite scope(reserve, sizeof(patched));
-    if (!scope.Open() || !GuestWritable_nid_no_patch(reserve, sizeof(patched)) || !GuestCopyOut_nid_no_patch(reserve, patched.data(), sizeof(patched)))
+    if (!scope.Open() || !GuestCopyOut_nid_no_patch(reserve, patched.data(), sizeof(patched)))
         GuestFault_nid_no_patch(func);
 }
 
@@ -658,11 +658,11 @@ int APS5_VABI sceGnmSetLsShader(std::uint32_t* cmd, std::uint32_t size, const st
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {
-    return WriteDrawDefaultHardwareState(cmd, size, 0x6000000);
+    return WriteDrawDefaultHardwareState(cmd, size, 0x6000000, __func__);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState175(std::uint32_t* cmd, std::uint32_t size) {
-    return WriteDrawDefaultHardwareState(cmd, size, 0x6020000);
+    return WriteDrawDefaultHardwareState(cmd, size, 0x6020000, __func__);
 }
 
 std::uint32_t APS5_VABI sceGnmDrawInitDefaultHardwareState200_nid_disambig1(std::uint32_t* cmd, std::uint32_t size) {

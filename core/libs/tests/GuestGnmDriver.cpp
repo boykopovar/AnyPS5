@@ -460,19 +460,6 @@ void TestEmbeddedShaders() {
 }
 
 void TestUnwritableBuffers() {
-    static constexpr std::array<std::uint32_t, 0x100> readOnly{0xdeadbeefu};
-    check(sceGnmDrawInitDefaultHardwareState_nid_disambig1(nullptr, 0x100) == static_cast<std::uint32_t>(-1), "a null base draw default state buffer was accepted");
-    check(sceGnmDrawInitDefaultHardwareState175(nullptr, 0x100) == static_cast<std::uint32_t>(-1), "a null 175 draw default state buffer was accepted");
-    for (auto* cmd : {reinterpret_cast<std::uint32_t*>(0x10), const_cast<std::uint32_t*>(readOnly.data())}) {
-        check(sceGnmDrawInitDefaultHardwareState_nid_disambig1(cmd, 0x100) == static_cast<std::uint32_t>(-1), "an unwritable base draw default state buffer was accepted");
-        check(sceGnmDrawInitDefaultHardwareState175(cmd, 0x100) == static_cast<std::uint32_t>(-1), "an unwritable 175 draw default state buffer was accepted");
-        check(sceGnmInsertPopMarker(cmd, 6) == -1, "an unwritable pop marker buffer was accepted");
-        check(sceGnmInsertDingDongMarker_nid_disambig1(cmd, 4) == -1, "an unwritable ding dong marker buffer was accepted");
-        check(sceGnmSetEmbeddedPsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded pixel shader buffer was accepted");
-        check(sceGnmSetEmbeddedVsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded vertex shader buffer was accepted");
-    }
-    check(readOnly[0] == 0xdeadbeefu, "a read-only command buffer was written");
-
     auto throwsGuestFault = [](auto&& call) {
         try {
             call();
@@ -481,6 +468,18 @@ void TestUnwritableBuffers() {
         }
         return false;
     };
+    static constexpr std::array<std::uint32_t, 0x100> readOnly{0xdeadbeefu};
+    check(throwsGuestFault([] { sceGnmDrawInitDefaultHardwareState_nid_disambig1(nullptr, 0x100); }), "a null base draw default state buffer did not fault");
+    check(throwsGuestFault([] { sceGnmDrawInitDefaultHardwareState175(nullptr, 0x100); }), "a null 175 draw default state buffer did not fault");
+    for (auto* cmd : {reinterpret_cast<std::uint32_t*>(0x10), const_cast<std::uint32_t*>(readOnly.data())}) {
+        check(throwsGuestFault([cmd] { sceGnmDrawInitDefaultHardwareState_nid_disambig1(cmd, 0x100); }), "an unwritable base draw default state buffer did not fault");
+        check(throwsGuestFault([cmd] { sceGnmDrawInitDefaultHardwareState175(cmd, 0x100); }), "an unwritable 175 draw default state buffer did not fault");
+        check(sceGnmInsertPopMarker(cmd, 6) == -1, "an unwritable pop marker buffer was accepted");
+        check(sceGnmInsertDingDongMarker_nid_disambig1(cmd, 4) == -1, "an unwritable ding dong marker buffer was accepted");
+        check(sceGnmSetEmbeddedPsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded pixel shader buffer was accepted");
+        check(sceGnmSetEmbeddedVsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded vertex shader buffer was accepted");
+    }
+    check(readOnly[0] == 0xdeadbeefu, "a read-only command buffer was written");
     std::array<std::uint32_t, 64> validWords{};
     std::uint32_t* const validDcbs[1] = {validWords.data()};
     std::uint32_t* const badDcbs[1] = {reinterpret_cast<std::uint32_t*>(0x10)};
