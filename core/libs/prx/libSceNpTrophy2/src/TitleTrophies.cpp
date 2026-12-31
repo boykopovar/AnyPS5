@@ -1,6 +1,7 @@
 #include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
 #include "prx/libSceNpTrophy2/include/NpTrophy2Constants.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -34,14 +35,25 @@ std::string labelled(const char* format, std::uint32_t serviceLabel) {
 }
 
 std::optional<std::string> readTitleFile(const std::string& guestPath) {
-    const auto path = ResolvePath_nid_no_patch(guestPath.c_str());
-    std::error_code error;
-    const bool exists = std::filesystem::exists(path, error);
-    if (error) throw std::filesystem::filesystem_error("cannot check the file", path, error);
-    if (!exists) return std::nullopt;
-    const auto size = std::filesystem::file_size(path);
+    const auto path = ResolveArchivedPath_nid_no_patch(guestPath.c_str());
+    const bool archived = AppArchiveOnly_nid_no_patch(path);
+    AppArchiveNode node{};
+    if (archived) {
+        if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory) throw std::runtime_error("cannot open " + guestPath + " in app0.zar");
+    } else {
+        std::error_code error;
+        const bool exists = std::filesystem::exists(path, error);
+        if (error) throw std::filesystem::filesystem_error("cannot check the file", path, error);
+        if (!exists) return std::nullopt;
+    }
+    const auto size = archived ? node.Size : std::filesystem::file_size(path);
     if (size > MaxUcpSize) throw std::runtime_error("it has " + std::to_string(size) + " bytes, more than " + std::to_string(MaxUcpSize));
     std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (archived) {
+        if (size && AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.data(), size) != size)
+            throw std::runtime_error("cannot read " + guestPath + " in app0.zar");
+        return bytes;
+    }
     std::ifstream file(path, std::ios::binary);
     if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) throw std::runtime_error("cannot read " + path.string());
     return bytes;

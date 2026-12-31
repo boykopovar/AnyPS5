@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 #include "SceTypes.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/RenameReplacing.hpp"
@@ -82,6 +83,7 @@ struct Context {
     std::uint32_t serviceLabel;
     bool registered = false;
     std::filesystem::path package;
+    std::optional<AppArchiveNode> archivedPackage;
     std::optional<TrpEntry> gameIcon;
     std::array<std::optional<TrpEntry>, NP_TROPHY_NUM_MAX> groupIcons{};
     std::array<std::optional<TrpEntry>, NP_TROPHY_NUM_MAX> trophyIcons{};
@@ -119,22 +121,17 @@ bool ParseNumberedPng(std::string_view name, std::string_view prefix, int& index
     return value >= 0 && value < NP_TROPHY_NUM_MAX;
 }
 
-std::optional<PackageIndex> ReadPackage(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) return std::nullopt;
-    const auto end = file.tellg();
-    if (end < static_cast<std::streamoff>(TrpHeaderBytes)) return PackageIndex{};
-    const auto fileSize = static_cast<std::uint64_t>(end);
-    file.seekg(0);
+PackageIndex ReadPackageIndex(std::uint64_t fileSize, auto read) {
+    if (fileSize < TrpHeaderBytes) return {};
     std::array<std::uint8_t, TrpHeaderBytes> header{};
-    if (!file.read(reinterpret_cast<char*>(header.data()), header.size()) || BigEndian32(header.data()) != TrpMagic) return PackageIndex{};
+    if (!read(header) || BigEndian32(header.data()) != TrpMagic) return PackageIndex{};
     const auto count = BigEndian32(header.data() + 0x10);
     if (BigEndian32(header.data() + 0x14) != TrpEntryBytes) return PackageIndex{};
     if (count > (fileSize - TrpHeaderBytes) / TrpEntryBytes) return PackageIndex{};
     PackageIndex index;
     for (std::uint32_t i = 0; i < count; ++i) {
         std::array<std::uint8_t, TrpEntryBytes> entry{};
-        if (!file.read(reinterpret_cast<char*>(entry.data()), entry.size())) return PackageIndex{};
+        if (!read(entry)) return PackageIndex{};
         const char* rawName = reinterpret_cast<const char*>(entry.data());
         const std::string_view name(rawName, strnlen(rawName, 32));
         const TrpEntry contents{BigEndian64(entry.data() + 32), BigEndian64(entry.data() + 40)};
@@ -148,6 +145,28 @@ std::optional<PackageIndex> ReadPackage(const std::filesystem::path& path) {
     while (index.trophies < NP_TROPHY_NUM_MAX && index.trophyIcons[index.trophies]) ++index.trophies;
     while (index.groups < NP_TROPHY_NUM_MAX && index.groupIcons[index.groups]) ++index.groups;
     return index;
+}
+
+std::optional<PackageIndex> ReadPackage(Context& context) {
+    context.archivedPackage.reset();
+    if (AppArchiveOnly_nid_no_patch(context.package)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(context.package, &node) || node.Directory) return PackageIndex{};
+        context.archivedPackage = node;
+        return ReadPackageIndex(node.Size, [handle = node.Handle, offset = std::uint64_t{0}](auto& bytes) mutable {
+            const auto count = AppArchiveRead_nid_no_patch(handle, offset, bytes.data(), bytes.size());
+            offset += count;
+            return count == bytes.size();
+        });
+    }
+    std::ifstream file(context.package, std::ios::binary | std::ios::ate);
+    if (!file) return std::nullopt;
+    const auto end = file.tellg();
+    if (end < 0) return PackageIndex{};
+    file.seekg(0);
+    return ReadPackageIndex(static_cast<std::uint64_t>(end), [&](auto& bytes) {
+        return static_cast<bool>(file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    });
 }
 
 bool IsUnlocked(const TrophyFlagArray& flags, int id) {
@@ -247,11 +266,16 @@ int CopyIcon(const Context& context, const std::optional<TrpEntry>& entry, void*
         if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
     if (capacity < iconSize) return NP_TROPHY_ERROR_INSUFFICIENT_BUFFER;
-    std::ifstream file(context.package, std::ios::binary);
-    file.seekg(static_cast<std::streamoff>(entry->offset));
     const GuestArena::HostWrite destination(buffer, entry->size);
     if (!destination.Open()) throw std::runtime_error("sceNpTrophy: the icon buffer is not writable");
-    if (!file.read(static_cast<char*>(buffer), static_cast<std::streamsize>(entry->size))) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+    if (context.archivedPackage) {
+        if (entry->size && AppArchiveRead_nid_no_patch(context.archivedPackage->Handle, entry->offset, buffer, entry->size) != entry->size)
+            return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+    } else {
+        std::ifstream file(context.package, std::ios::binary);
+        file.seekg(static_cast<std::streamoff>(entry->offset));
+        if (!file.read(static_cast<char*>(buffer), static_cast<std::streamsize>(entry->size))) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+    }
     const bool copied = GuestCopyOut_nid_no_patch(size, &iconSize, sizeof(iconSize));
     return copied ? 0 : NP_TROPHY_ERROR_INVALID_ARGUMENT;
 }
@@ -310,8 +334,8 @@ int APS5_VABI sceNpTrophyRegisterContext(int contextId, int handle, std::uint64_
     if (context->registered) return NP_TROPHY_ERROR_ALREADY_REGISTERED;
     char name[32];
     std::snprintf(name, sizeof(name), "trophy%02u.trp", context->serviceLabel);
-    context->package = ResolvePath_nid_no_patch((std::string("/app0/sce_sys/trophy/") + name).c_str());
-    const auto entries = ReadPackage(context->package);
+    context->package = ResolveArchivedPath_nid_no_patch((std::string("/app0/sce_sys/trophy/") + name).c_str());
+    const auto entries = ReadPackage(*context);
     if (!entries) return NP_TROPHY_ERROR_TITLE_CONF_NOT_INSTALLED;
     if (!entries->nonEmpty) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
     context->gameIcon = entries->gameIcon;

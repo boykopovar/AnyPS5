@@ -195,7 +195,7 @@ void CarryComputeInputs(const std::filesystem::path& path, const Graphics::Pipel
             bytes += record.size();
             held += recordHeld;
         };
-        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(), 0u);
+        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(Graphics::NewPipelineInputStoreGeneration()), 0u);
         for (const auto& recipe : recipes) {
             const auto& [identity, pushConstants] = recipe.key;
             if (storedRequests.insert(recipe.translation->input->id).second) {

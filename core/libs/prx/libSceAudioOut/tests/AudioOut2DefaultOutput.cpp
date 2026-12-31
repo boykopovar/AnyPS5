@@ -153,6 +153,44 @@ void AwaitPush(const std::shared_ptr<PendingPush>& pending, const char* message)
     Require(pending->result == 0, message);
 }
 
+void CheckAdvancesBeforeFirstOutput() {
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 4;
+    AudioOut2ContextHandle context = 0;
+    failNextOpens = 1000;
+    Require(CreateWithTestClock(params, context) == 0 && failedOpens == 1 && opened == 0, "the first open did not fail");
+    const auto checkLevel = [&](std::uint32_t expected) {
+        std::uint32_t level = 0;
+        std::uint32_t available = 0;
+        Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == expected && available == 5 - expected,
+                "the queue did not count completed grains before the first output opened");
+    };
+    checkLevel(0);
+    for (int i = 0; i < 5; ++i) Require(sceAudioOut2ContextAdvance(context) == 0, "an advance before the first output failed");
+    checkLevel(5);
+    AwaitPush(StartPush(context), "the first completed grain was not pushed");
+    checkLevel(5);
+    AdvanceClock(context, std::chrono::milliseconds(100));
+    checkLevel(4);
+    for (int i = 0; i < 4; ++i) AwaitPush(StartPush(context), "a remaining completed grain was not pushed");
+    AdvanceClock(context, std::chrono::milliseconds(100));
+    checkLevel(0);
+    AwaitPush(StartPush(context), "a push without an advance blocked before the first output opened");
+    checkLevel(1);
+
+    Require(sceAudioOut2ContextAdvance(context) == 0 && sceAudioOut2ContextAdvance(context) == 0, "the advances before retry failed");
+    failNextOpens = 0;
+    AdvanceClock(context, std::chrono::milliseconds(1000));
+    AwaitPush(StartPush(context), "the push that opened the output blocked");
+    Require(opened == 1, "the first output did not open on retry");
+    Require(sceAudioOut2ContextAdvance(context) == 0, "the advance after retry failed");
+    AwaitPush(StartPush(context), "the second grain from before retry was lost");
+    AwaitPush(StartPush(context), "the last push waited for an extra advance");
+    Require(sceAudioOut2ContextDestroy(context) == 0 && closed == 1, "the output was not closed");
+    opened = closed = failedOpens = 0;
+}
+
 void CheckAdvancedPushWithoutOutput() {
     AudioOut2ContextParam params{};
     Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
@@ -451,6 +489,7 @@ int main() {
         CheckUnnamedOutputResumesTracking();
         opened = closed = 0;
         CheckOutputThatAppearsLater();
+        CheckAdvancesBeforeFirstOutput();
         AudioOut2ContextParam params{};
         Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
         params.queue_depth = 64;
