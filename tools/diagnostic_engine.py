@@ -485,7 +485,7 @@ def mapping_data(item, path, options):
             if label != "samples at":
                 finding(item, "audio", "audio", label, evidence, "medium",
                         "Repeated messages may be sampled", "Check the selected audio device and port")
-        if not counts:
+        if not mapped:
             return
     if not mapped:
         raise ValueError("no memory mapping records")

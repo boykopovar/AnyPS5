@@ -766,6 +766,16 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["total_groups"], 2)
         self.assertEqual(len(result["errors"]), 2)
 
+    def test_audio_log_keeps_memory_without_matching_mappings(self):
+        log = self.folder / "run.log"
+        audio = "[audioout] port 1: device 3 did not drain in 200 ms\n"
+        empty = {"events": [], "omitted": 0, "operations": {}}
+        for lines, expected in ((audio + "[memory] map anon 0x100+0x20\n", empty), (audio, None)):
+            log.write_text(lines, encoding="utf8")
+            artifact = self.cli("analyze", log, "--address", "0x9000")["artifacts"][0]
+            self.assertEqual(artifact.get("memory"), expected)
+            self.assertIn("did not drain", artifact["audio"])
+
     def test_evidence_index(self):
         import diagnostic_history as history
 
