@@ -1,15 +1,91 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cstdint>
 #include <exception>
+
+namespace {
+
+void LoadExceptionPointerObject(void* destination, const void* source, const char* function) {
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(void*));
+    const bool loaded = GuestCopyIn_nid_no_patch(destination, source, sizeof(void*));
+    errno = savedErrno;
+    if (!loaded) GuestFault_nid_no_patch(function);
+}
+
+void StoreExceptionPointerObject(void* destination, const void* source, const char* function) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(destination, sizeof(void*));
+    const bool stored = writable && GuestCopyOut_nid_no_patch(destination, source, sizeof(void*));
+    errno = savedErrno;
+    if (!stored) GuestFault_nid_no_patch(function);
+}
+
+void* ReadExceptionPointerObject(const void* self, const char* function) {
+    void* object = nullptr;
+    LoadExceptionPointerObject(&object, self, function);
+    return object;
+}
+
+void WriteExceptionPointerObject(void* self, void* object, const char* function) {
+    StoreExceptionPointerObject(self, &object, function);
+}
+
+void ConstructExceptionPointer(void* self, void* exception, const char* function) {
+    WriteExceptionPointerObject(self, exception, function);
+    __cxa_increment_exception_refcount_nid_postfix(exception);
+}
+
+void AddrefExceptionPointer(void* self, const char* function) {
+    __cxa_increment_exception_refcount_nid_postfix(ReadExceptionPointerObject(self, function));
+}
+
+void ReleaseExceptionPointer(void* self, const char* function) {
+    void* const object = ReadExceptionPointerObject(self, function);
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(void*));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(function);
+    __cxa_decrement_exception_refcount_nid_postfix(object);
+    void* empty = nullptr;
+    WriteExceptionPointerObject(self, empty, function);
+}
+
+void CopyExceptionPointer(void* self, const void* source, const char* function) {
+    void* const object = ReadExceptionPointerObject(source, function);
+    WriteExceptionPointerObject(self, object, function);
+    __cxa_increment_exception_refcount_nid_postfix(object);
+}
+
+void* AssignExceptionPointer(void* self, const void* source, const char* function) {
+    void* const previous = ReadExceptionPointerObject(self, function);
+    void* const assigned = ReadExceptionPointerObject(source, function);
+    if (previous == assigned) return self;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(void*));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(function);
+    __cxa_increment_exception_refcount_nid_postfix(assigned);
+    __cxa_decrement_exception_refcount_nid_postfix(previous);
+    WriteExceptionPointerObject(self, assigned, function);
+    return self;
+}
+
+const std::type_info* ExceptionPointerTypeOf(const void* self, const char* function) {
+    if (!self) return nullptr;
+    void* const object = ReadExceptionPointerObject(self, function);
+    if (!object) return nullptr;
+    return LibcException::FromObject(object)->type;
+}
+
+}
 
 #ifndef _LIBCPP_VERSION
 #include <future>
 
 extern "C" {
-void ExceptionPointerAddref(std::exception_ptr* self) noexcept asm("_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv");
-void ExceptionPointerRelease(std::exception_ptr* self) noexcept asm("_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv");
-void* ExceptionPointerGet(const std::exception_ptr* self) noexcept asm("_ZNKSt15__exception_ptr13exception_ptr6_M_getEv");
-void ExceptionPointerConstruct(std::exception_ptr* self, void* exception) noexcept asm("_ZNSt15__exception_ptr13exception_ptrC1EPv");
-const std::type_info* ExceptionPointerType(const std::exception_ptr* self) noexcept asm("_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv");
 void FutureResultDestroy(std::__future_base::_Result_base* self) noexcept asm("_ZNSt13__future_base12_Result_baseD2Ev");
 
 void FutureResultDestroy(std::__future_base::_Result_base* self) noexcept {
@@ -20,29 +96,28 @@ void APS5_VABI _ZNSt13__future_base12_Result_baseD2Ev_nid_postfix(std::__future_
     FutureResultDestroy(self);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix(std::exception_ptr* self) noexcept {
-    ExceptionPointerAddref(self);
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix(std::exception_ptr* self) {
+    AddrefExceptionPointer(self, __func__);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix(std::exception_ptr* self) noexcept {
-    ExceptionPointerRelease(self);
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix(std::exception_ptr* self) {
+    ReleaseExceptionPointer(self, __func__);
 }
 
-void* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(const std::exception_ptr* self) noexcept {
-    return ExceptionPointerGet(self);
+void* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(const std::exception_ptr* self) {
+    return ReadExceptionPointerObject(self, __func__);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(std::exception_ptr* self, void* exception) noexcept {
-    ExceptionPointerConstruct(self, exception);
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(std::exception_ptr* self, void* exception) {
+    ConstructExceptionPointer(self, exception, __func__);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix(std::exception_ptr* self, void* exception) noexcept {
-    ExceptionPointerConstruct(self, exception);
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix(std::exception_ptr* self, void* exception) {
+    ConstructExceptionPointer(self, exception, __func__);
 }
 
-const std::type_info* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(const std::exception_ptr* self) noexcept {
-    if (!self) return nullptr;
-    return ExceptionPointerType(self);
+const std::type_info* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(const std::exception_ptr* self) {
+    return ExceptionPointerTypeOf(self, __func__);
 }
 
 std::exception_ptr APS5_VABI _ZSt17current_exceptionv_nid_postfix() noexcept {
@@ -101,35 +176,28 @@ const type_info* exception_ptr::__cxa_exception_type() const noexcept {
 #else
 
 extern "C" {
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix(GuestExceptionPointer* self) noexcept {
-    __cxa_increment_exception_refcount_nid_postfix(self->object);
-
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix(GuestExceptionPointer* self) {
+    AddrefExceptionPointer(self, __func__);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix(GuestExceptionPointer* self) noexcept {
-    __cxa_decrement_exception_refcount_nid_postfix(self->object);
-
-    self->object = nullptr;
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix(GuestExceptionPointer* self) {
+    ReleaseExceptionPointer(self, __func__);
 }
 
-void* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(const GuestExceptionPointer* self) noexcept {
-    return self->object;
+void* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(const GuestExceptionPointer* self) {
+    return ReadExceptionPointerObject(self, __func__);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(GuestExceptionPointer* self, void* exception) noexcept {
-    self->object = exception;
-    __cxa_increment_exception_refcount_nid_postfix(exception);
-
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(GuestExceptionPointer* self, void* exception) {
+    ConstructExceptionPointer(self, exception, __func__);
 }
 
-void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix(GuestExceptionPointer* self, void* exception) noexcept {
-    _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(self, exception);
-
+void APS5_VABI _ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix(GuestExceptionPointer* self, void* exception) {
+    ConstructExceptionPointer(self, exception, __func__);
 }
 
-const std::type_info* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(const GuestExceptionPointer* self) noexcept {
-    if (!self || !self->object) return nullptr;
-    return LibcException::FromObject(self->object)->type;
+const std::type_info* APS5_VABI _ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(const GuestExceptionPointer* self) {
+    return ExceptionPointerTypeOf(self, __func__);
 }
 
 GuestExceptionPointer APS5_VABI _ZSt17current_exceptionv_nid_postfix() noexcept {
@@ -137,7 +205,7 @@ GuestExceptionPointer APS5_VABI _ZSt17current_exceptionv_nid_postfix() noexcept 
 }
 
 [[noreturn]] void APS5_VABI _ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE_nid_postfix(GuestExceptionPointer& exception) {
-    __cxa_rethrow_primary_exception_nid_postfix(exception.object);
+    __cxa_rethrow_primary_exception_nid_postfix(ReadExceptionPointerObject(&exception, __func__));
 
     LibcException::Terminate();
 }
@@ -147,33 +215,25 @@ GuestExceptionPointer APS5_VABI _ZSt17current_exceptionv_nid_postfix() noexcept 
 
 extern "C" {
 
-void APS5_VABI _ZNSt13exception_ptrC1ERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) noexcept {
-    self->object = source->object;
-    __cxa_increment_exception_refcount_nid_postfix(self->object);
+void APS5_VABI _ZNSt13exception_ptrC1ERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) {
+    CopyExceptionPointer(self, source, __func__);
 }
 
-GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptraSERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) noexcept {
-    void* const previous = self->object;
-    void* const assigned = source->object;
-    if (previous == assigned) return self;
-    __cxa_increment_exception_refcount_nid_postfix(assigned);
-    __cxa_decrement_exception_refcount_nid_postfix(previous);
-    self->object = assigned;
-    return self;
+GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptraSERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) {
+    return static_cast<GuestLibcxxExceptionPointer*>(AssignExceptionPointer(self, source, __func__));
 }
 
-GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(GuestLibcxxExceptionPointer* result, void* exception) noexcept {
-    result->object = exception;
-    __cxa_increment_exception_refcount_nid_postfix(exception);
+GuestLibcxxExceptionPointer* APS5_VABI _ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(GuestLibcxxExceptionPointer* result, void* exception) {
+    ConstructExceptionPointer(result, exception, __func__);
     return result;
 }
 
-void APS5_VABI _ZNSt13exception_ptrD1Ev_nid_postfix(GuestLibcxxExceptionPointer* self) noexcept {
-    __cxa_decrement_exception_refcount_nid_postfix(self->object);
+void APS5_VABI _ZNSt13exception_ptrD1Ev_nid_postfix(GuestLibcxxExceptionPointer* self) {
+    __cxa_decrement_exception_refcount_nid_postfix(ReadExceptionPointerObject(self, __func__));
 }
 
 [[noreturn]] void APS5_VABI _ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix(const GuestLibcxxExceptionPointer* exception) {
-    __cxa_rethrow_primary_exception_nid_postfix(exception->object);
+    __cxa_rethrow_primary_exception_nid_postfix(ReadExceptionPointerObject(exception, __func__));
     LibcException::Terminate();
 }
 

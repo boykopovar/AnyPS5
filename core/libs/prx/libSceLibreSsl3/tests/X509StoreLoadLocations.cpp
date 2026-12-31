@@ -220,6 +220,17 @@ const LibreSslX509Object* StoredObject(const LibreSslX509Store* store, int index
     return reinterpret_cast<const LibreSslX509Object*>(stack->data[index]);
 }
 
+void CheckDecodedCertificateRelease(const unsigned char* der, std::int64_t length) {
+    const unsigned char* input = der;
+    LibreSslX509* certificate = d2i_X509_nid_postfix(nullptr, &input, length);
+    Require(certificate != nullptr && input == der + length);
+    auto* key = X509_get_pubkey_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(certificate));
+    Require(key != nullptr && key->references == 2);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    Require(key->references == 1);
+    X509_free_nid_disambig1_nid_postfix(certificate);
+}
+
 void TestFileBundle() {
     const std::string path = WriteFile("libressl3-load-locations-bundle.pem", std::string(CertificateA) + CertificateB);
     LibreSslX509Store* store = NewStore();
@@ -255,9 +266,10 @@ void TestFileBundle() {
         for (std::size_t byte = 0; byte < sizeof(derDigest); ++byte)
             std::snprintf(text + byte * 2, 3, "%02x", derDigest[byte]);
         Require(std::string(text) == expected);
+        CheckDecodedCertificateRelease(der, 748);
         free_nid_postfix(der);
     }
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -270,7 +282,7 @@ void TestDuplicateCertificate() {
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == 1);
     Require(ObjectCount(store) == 1);
     Require(LookupCount(store) == 1);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -362,7 +374,7 @@ Codes ErrorsOf(const std::string& path, std::uint64_t earlier, int expectedResul
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
     const Codes codes = Drain();
     Require(ObjectCount(store) == expectedObjects);
-    Throws([store] { X509_STORE_free_nid_postfix(store); });
+    X509_STORE_free_nid_postfix(store);
     return codes;
 }
 
@@ -447,8 +459,7 @@ int LoadedFrom(const std::string& name, const std::string& contents, int expecte
     LibreSslX509Store* store = NewStore();
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
     const int count = ObjectCount(store);
-    if (count) Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
-    else X509_STORE_free_nid_postfix(store);
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
     return count;
 }
@@ -546,7 +557,7 @@ void TestHashedDirectory() {
     LibreSslX509Object kept{};
     Require(bySubject(partialLookup, LibreSslX509LookupX509, &name, &kept) == 1);
     Require(ObjectCount(partial) == 1 && kept.data == StoredObject(partial, 0)->data);
-    Require(Throws([partial] { X509_STORE_free_nid_postfix(partial); }));
+    X509_STORE_free_nid_postfix(partial);
     RemovePathAlias_nid_no_patch("/ca-partial");
 
     unsigned char bmpSubject[] = {0x00, 'T', 0x00, 'E', 0x00, 'S', 0x00, 'T', 0x00, ' ', 0x00, '\t', 0x00, 'C', 0x00, 'a',
@@ -563,7 +574,7 @@ void TestHashedDirectory() {
     LibreSslX509Store* empty = NewStore();
     Require(X509_STORE_load_locations_nid_postfix(empty, nullptr, "") == 0);
     X509_STORE_free_nid_postfix(empty);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     RemovePathAlias_nid_no_patch("/ca-test");
 }
 
@@ -578,7 +589,7 @@ void TestAddCertificate() {
     Require(certificate->references == 1);
     Require(X509_STORE_add_cert_nid_postfix(store, nullptr) == 0);
     Require(Throws([certificate] { X509_STORE_add_cert_nid_postfix(nullptr, certificate); }));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -596,7 +607,7 @@ void TestNegativeControl() {
     Require(!HoldsCertificates(store, 2));
     stack->num += 1;
     Require(HoldsCertificates(store, 2));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -689,7 +700,7 @@ void TestConvertedNameStrings() {
             Require(std::memcmp(name->canonEnc, test.canonical.data(), test.canonical.size()) == 0);
             Require(HashedFileName(name->canonEnc, test.canonical.size()) == test.hashedName);
         }
-        Throws([store] { X509_STORE_free_nid_postfix(store); });
+        X509_STORE_free_nid_postfix(store);
         Require(remove_nid_postfix(path.c_str()) == 0);
     }
 }
@@ -759,7 +770,7 @@ void TestLatin1LookupName() {
     result = {};
     Require(Throws([&] { bySubject(lookup, LibreSslX509LookupX509, &name, &result); }));
     sk_free_nid_postfix(entries);
-    Throws([store] { X509_STORE_free_nid_postfix(store); });
+    X509_STORE_free_nid_postfix(store);
     RemovePathAlias_nid_no_patch("/ca-latin1");
 }
 

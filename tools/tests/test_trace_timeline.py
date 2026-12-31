@@ -54,6 +54,40 @@ class TimelineTests(unittest.TestCase):
         durations = sorted(slice_["dur"] for slice_ in slices)
         self.assertEqual(durations, [1000, 2000, 3000])
 
+    def test_fractional_slice_ends_on_the_window_boundary(self):
+        trace = trace_of([complete(1, "outer", 10000.1, 20000.2),
+                          complete(1, "nested", 30000.299, 0.001),
+                          complete(1, "next", 30000.3, 1)])
+        before = trace_timeline.window_slices(trace, 0, 30000.3)
+        self.assertEqual([(s["name"], s["clipped"]) for s in before], [("outer", None), ("nested", None)])
+        after = trace_timeline.window_slices(trace, 30000.3, 30001.3)
+        self.assertEqual([s["name"] for s in after], ["next"])
+
+    def test_cli_window_can_start_at_the_last_fractional_slice_end(self):
+        path = Path(self.tmp.name) / "capture.json"
+        path.write_text(json.dumps(document([complete(1, "last", 20000.1, 1.1)])), encoding="utf-8")
+        self.assertEqual(trace_timeline.main([str(path), "--from-ms", "20.0012"]), 0)
+        self.assertIn("0 threads, 0 bars", path.with_suffix(".html").read_text(encoding="utf-8"))
+
+    def test_cli_shows_nanosecond_times_in_the_window_and_tooltips(self):
+        path = Path(self.tmp.name) / "capture.json"
+        capture = document([
+            complete(1, "outer", 1000.1, 0.301),
+            complete(1, "inner", 1000.253, 0.001),
+            {"name": "present", "ph": "i", "ts": 1000.2, "tid": 2, "args": {"present": 6}},
+            {"name": "present", "ph": "i", "ts": 1000.3, "tid": 2, "args": {"present": 7}},
+            {"name": "trace buffer full", "ph": "i", "ts": 1000.401, "tid": 1, "args": {"events_lost": 5}},
+        ])
+        path.write_text(json.dumps(capture), encoding="utf-8")
+        self.assertEqual(trace_timeline.main([str(path), "--from-ms", "1.0002", "--to-ms", "1.0003"]), 0)
+        page = path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("window 1.0002 to 1.0003 ms", page)
+        self.assertIn("outer (0.0001 ms visible of 0.000301 ms, clipped at both edges)", page)
+        self.assertIn("inner (0.000001 ms)", page)
+        self.assertIn("Present 6 at 1.0002 ms", page)
+        self.assertIn("Present 7 at 1.0003 ms", page)
+        self.assertIn("buffer full at 1.000401 ms", page)
+
     def test_cli_fractional_window_preserves_exact_boundaries(self):
         path = Path(self.tmp.name) / "capture.json"
         events = [complete(1, "before", 951, 50), complete(1, "after", 2007, 50)]
@@ -74,9 +108,24 @@ class TimelineTests(unittest.TestCase):
                 self.assertEqual(trace_timeline.main([str(path), "--from-ms", start, "--to-ms", end]), 0)
                 page = path.with_suffix(".html").read_text(encoding="utf-8")
                 self.assertIn(f", {bars} bars", page)
-                self.assertEqual(page.count("<line "), len(markers))
-                for number in markers:
-                    self.assertIn(f"<title>Present {number} at ", page)
+                root = ElementTree.fromstring(page[page.index("<svg"):page.index("</svg>") + len("</svg>")])
+                titles = [label for title in root.findall("{*}line/{*}title") for label in title.text.splitlines()]
+                self.assertEqual([label.split(" at ")[0] for label in titles], [f"Present {n}" for n in markers])
+
+    def test_coincident_present_markers_share_a_tooltip(self):
+        laid = trace_timeline.layout([], 100, 100, 800, presents=[(99, 4), (100, 5), (100, None), (101, 6)])
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        self.assertEqual([title.text for title in root.findall("{*}line/{*}title")],
+                         ["Present 5 at 0.100 ms\nPresent at 0.100 ms"])
+
+    def test_coincident_nested_bars_share_a_tooltip_only_on_the_same_row(self):
+        items = [complete(1, "outer", 0, 10000), complete(1, "first", 9998, 1),
+                 complete(1, "second", 9999, 1), complete(2, "other", 9999, 1)]
+        laid = trace_timeline.layout(trace_timeline_slices(items), 0, 10000, 100)
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        self.assertEqual([title.text for title in root.findall("{*}rect/{*}title")],
+                         ["outer (10.000 ms), tid 1", "first (0.001 ms), tid 1\nsecond (0.001 ms), tid 1",
+                          "other (0.001 ms), tid 2"])
 
     def test_cli_ranks_clipped_durations_before_applying_the_slice_cap(self):
         path = Path(self.tmp.name) / "capture.json"
@@ -95,6 +144,19 @@ class TimelineTests(unittest.TestCase):
         self.assertIn("inside (4.000 ms), tid 2", page)
         self.assertEqual(page.count("<rect "), 1)
         self.assertIn("2 shorter slices left out by --max-slices", page)
+
+    def test_cli_keeps_the_first_equal_visible_duration_at_the_limit(self):
+        path = Path(self.tmp.name) / "capture.json"
+        for first, second in ((complete(1, "first", 10000.1, 100.3), complete(1, "second", 20000.1, 100.3)),
+                              (complete(1, "first", 9999.1, 101.3), complete(1, "second", 20000.1, 101.3))):
+            with self.subTest(start=first["ts"]):
+                path.write_text(json.dumps(document([first, second])), encoding="utf-8")
+                self.assertEqual(trace_timeline.main([str(path), "--from-ms", "10.0001", "--to-ms", "20.1004",
+                                                      "--max-slices", "1"]), 0)
+                page = path.with_suffix(".html").read_text(encoding="utf-8")
+                self.assertIn("<title>first (", page)
+                self.assertNotIn("<title>second (", page)
+                self.assertIn("1 slice left out by --max-slices. Visible durations tied at the cutoff.", page)
 
     def test_cli_saves_trace_labels_with_invalid_svg_characters(self):
         path = Path(self.tmp.name) / "capture.json"
@@ -263,6 +325,22 @@ class TimelineTests(unittest.TestCase):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000)
         self.assertEqual(laid["threads"], [("presenter", 0), ("queue worker", trace_timeline.ROW_HEIGHT)])
 
+    def test_long_thread_label_does_not_overlap_bars_or_shorten_the_axis(self):
+        name = "queue worker 0x0000000100112233"
+        trace = trace_of([{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": name}},
+                          complete(1, "full", 0, 1000)])
+        laid = trace_timeline.layout(trace_timeline.window_slices(trace, 0, 1000), 0, 1000, 350,
+                                     presents=[(0, 1), (1000, 2)])
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        label = next(text for text in root.findall("{*}text") if text.text == name)
+        bar = root.find("{*}rect")
+        left = float(bar.get("x"))
+        self.assertGreater(left, trace_timeline.LABEL_WIDTH)
+        self.assertLess(float(label.get("x")) + float(label.get("textLength")), left)
+        self.assertEqual(float(bar.get("width")), 350)
+        self.assertEqual(float(root.get("width")), left + 350)
+        self.assertEqual([float(line.get("x1")) for line in root.findall("{*}line")], [left, left + 350])
+
     def test_layout_scales_narrow_windows_and_their_present_markers_to_the_full_axis(self):
         trace = trace_of([complete(1, "tiny interval", 5e-11, 5e-11)])
         slices = trace_timeline.window_slices(trace, 0, 1e-10)
@@ -270,6 +348,27 @@ class TimelineTests(unittest.TestCase):
         self.assertAlmostEqual(result["bars"][0]["x"], trace_timeline.LABEL_WIDTH + 500)
         self.assertAlmostEqual(result["bars"][0]["w"], 500)
         self.assertEqual(result["presents"][0][0], result["width"])
+
+    def test_layout_aligns_fractional_offsets_with_the_clipped_duration(self):
+        start, middle, end = 60000000.123, 60000000.124, 60000000.126
+        trace = trace_of([complete(1, "outer", 60000000, 1), complete(1, "inner", middle, 0.001)])
+        slices = trace_timeline.window_slices(trace, start, end)
+        laid = trace_timeline.layout(slices, start, end, 900, presents=[(middle, 8)])
+        outer, inner = laid["bars"]
+        self.assertEqual(outer["w"], 900)
+        self.assertEqual(inner["w"], 300)
+        self.assertEqual(inner["x"], outer["x"] + 300)
+        self.assertEqual(laid["presents"][0][0], inner["x"])
+
+    def test_bar_stays_in_narrow_window(self):
+        for begin, end, offset in [(1000, 1000.0000000000001, 0), (1000.0000000000001, 1000.0000000000002, 500)]:
+            with self.subTest(begin=begin):
+                trace = trace_of([complete(1, "brief", begin, 1.4e-13)])
+                slices = trace_timeline.window_slices(trace, 1000, end)
+                bar = trace_timeline.layout(slices, 1000, end, 1000)["bars"][0]
+                self.assertEqual(bar["x"], trace_timeline.LABEL_WIDTH + offset)
+                self.assertEqual(bar["w"], 1000 - offset)
+                self.assertEqual(bar["ms"], 1.4e-16)
 
     def test_last_subpixel_slice_keeps_its_visible_width_inside_the_plot(self):
         slices = trace_timeline_slices([complete(1, "last", 9999, 1)])
@@ -311,7 +410,7 @@ class TimelineTests(unittest.TestCase):
         names = [{"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": tid, "args": {"name": "shader prepare"}} for tid in (1, 2)]
         items = names + [complete(tid, "Shader.Prepare", 0, 8000) for tid in (1, 2)]
         laid = trace_timeline.layout(trace_timeline.window_slices(trace_digest.Trace(items), 0, 10000), 0, 10000, 1000)
-        self.assertEqual(laid["threads"], [("shader prepare", 0), ("shader prepare", trace_timeline.ROW_HEIGHT)])
+        self.assertEqual(laid["threads"], [("shader prepare (tid 1)", 0), ("shader prepare (tid 2)", trace_timeline.ROW_HEIGHT)])
         self.assertEqual(sorted((bar["tid"], bar["y"]) for bar in laid["bars"]),
                          [(1, 0), (2, trace_timeline.ROW_HEIGHT)])
         path = Path(self.tmp.name) / "a.json"
@@ -322,9 +421,33 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         text = out.read_text(encoding="utf-8")
         self.assertIn("2 threads, 2 bars", text)
-        self.assertEqual(text.count(">shader prepare</text>"), 2)
         for tid in (1, 2):
+            self.assertIn(f">shader prepare (tid {tid})</text>", text)
             self.assertIn(f"<title>Shader.Prepare (8.000 ms), tid {tid}</title>", text)
+
+    def test_capped_tracks_with_the_same_name_keep_their_thread_ids(self):
+        items = [{"name": "thread_name", "ph": "M", "tid": tid, "args": {"name": "shader prepare"}}
+                 for tid in (3, 7, 19)]
+        items.extend(complete(tid, "prepare", 0, dur) for tid, dur in ((3, 10), (7, 2), (19, 1)))
+        laid = trace_timeline.layout(trace_timeline_slices(items), 0, 10, 300, max_slices=1)
+        self.assertEqual([bar["tid"] for bar in laid["bars"]], [3])
+        root = ElementTree.fromstring(trace_timeline.svg(laid))
+        self.assertEqual([text.text for text in root.findall("{*}text")],
+                         ["shader prepare (tid 3)", "shader prepare (tid 7)", "shader prepare (tid 19)"])
+
+    def test_generated_track_labels_preserve_literal_names(self):
+        names = {7: "Pool 1", 12: "Pool 1", 42: "Pool 1 (tid 7)", 43: "Pool 1 (tid 7) #2"}
+        items = [{"name": "thread_name", "ph": "M", "tid": tid, "args": {"name": name}}
+                 for tid, name in names.items()]
+        items.extend(complete(tid, "work", 0, 10 if tid == 12 else 5) for tid in names)
+        for cap in (1, 4):
+            with self.subTest(cap=cap):
+                laid = trace_timeline.layout(trace_timeline_slices(items), 0, 10, 300, max_slices=cap)
+                root = ElementTree.fromstring(trace_timeline.svg(laid))
+                labels = [text.text for text in root.findall("{*}text")]
+                self.assertEqual(len(set(labels)), len(names))
+                self.assertIn("tid 7", labels[0])
+                self.assertEqual(labels[1:], ["Pool 1 (tid 12)", names[42], names[43]])
 
     def test_layout_keeps_the_longest_slices_and_counts_the_rest(self):
         laid = trace_timeline.layout(trace_timeline_slices(self.items), 0, 10000, 1000, max_slices=1)

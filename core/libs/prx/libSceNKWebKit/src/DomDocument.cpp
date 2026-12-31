@@ -119,8 +119,11 @@
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -130,6 +133,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace NKWebKit::Dom {
@@ -184,14 +188,16 @@ bool IsEmpty(const WtfAbi::URL& url) {
     return !url.impl || !url.impl->length;
 }
 
-bool IsValid(const WtfAbi::URL& url) {
-    return (url.bits & 1) != 0;
+OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding = nullptr) {
+    OwnedUrl result;
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
+    return result;
 }
 
-OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative) {
-    OwnedUrl result;
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, nullptr);
-    return result;
+const void* UrlEncodingOf(const Document& document) {
+    if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
+    const LoadedPage* page = LoadedPageOf(document);
+    return page ? QueryEncodingOf(UnitsOf(page->encoding.impl)) : nullptr;
 }
 
 bool IsBaseUrlSchemeAllowed(const WtfAbi::URL& url) {
@@ -203,11 +209,32 @@ bool ShouldIgnoreHost(const WtfAbi::URL& url) {
         [&](const char* protocol) { return _ZNK3WTF3URL10protocolIsEPKc(&url, protocol); });
 }
 
+bool ShouldInheritOriginFromOwner(const WtfAbi::URL& url) {
+    const std::u16string text = UnitsOf(url.impl);
+    const std::u16string address = text.substr(0, text.find_first_of(u"?#"));
+    return address.empty() || address == u"about:blank" || address == u"about:srcdoc";
+}
+
+void ApplySettings(SecurityOrigin& object, const OriginSettings& settings) {
+    WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) {
+        auto& origin = reinterpret_cast<TOrigin&>(object);
+        origin.needsStorageAccessFromFileURLsQuirk = settings.needsStorageAccessFromFilesQuirk;
+        if (!settings.isWebSecurityEnabled || (origin.isLocal && settings.allowsUniversalAccessFromFiles)) origin.universalAccess = true;
+        else if (origin.isLocal && !settings.allowsFileAccessFromFiles) origin.enforcesFilePathSeparation = true;
+        if constexpr (!std::is_same_v<TOrigin, SecurityOrigin>)
+            origin.storageBlockingPolicy = static_cast<decltype(origin.storageBlockingPolicy)>(settings.storageBlockingPolicy);
+    });
+}
+
 void InitializeSecurityContext(Document& document) {
-    document.cookieURL = ParseUrl(WtfAbi::URL{}, String(WtfAbi::EmptyStringImpl()));
-    auto origin = _ZN7WebCore14SecurityOrigin12createUniqueEv();
+    const LoadedPage* page = LoadedPageOf(document);
+    document.cookieURL = page ? CopyOf(document.url) : ParseUrl(WtfAbi::URL{}, String(WtfAbi::EmptyStringImpl()));
+    const bool isBlob = page && _ZNK3WTF3URL10protocolIsEPKc(&document.url, "blob");
+    UnsupportedStateOf(document).isOriginUnknown = isBlob;
+    auto origin = page && !isBlob ? _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(&document.url) : _ZN7WebCore14SecurityOrigin12createUniqueEv();
+    if (page) ApplySettings(*origin.m_ptr, page->originSettings);
     document.context.securityOriginPolicy = new (_ZN3WTF10fastMallocEm(sizeof(SecurityOriginPolicy))) SecurityOriginPolicy{1, std::exchange(origin.m_ptr, nullptr)};
-    document.context.haveInitializedSecurityOrigin = true;
+    document.context.haveInitializedSecurityOrigin = !page || !ShouldInheritOriginFromOwner(document.url);
 }
 
 void DestroySvgExtensions(SvgDocumentExtensions* extensions) {
@@ -235,7 +262,7 @@ void ReleaseConsoleMessageListener(StringCallback* listener) {
 
 SvgDocumentExtensions& EnsureSvgExtensions(Document& document) {
     if (document.svgExtensions) return *document.svgExtensions;
-    RequireNoFrame(document, "WebCore::Page::isVisible");
+    RequireNoPage(document, "WebCore::Page::isVisible");
     auto* cache = new (_ZN3WTF10fastMallocEm(sizeof(SvgResourcesCache))) SvgResourcesCache{};
     document.svgExtensions = new (_ZN3WTF10fastMallocEm(sizeof(SvgDocumentExtensions))) SvgDocumentExtensions{.document = &document, .resourcesCache = cache};
     return *document.svgExtensions;
@@ -260,6 +287,11 @@ void RequireNoFrame(const Document& document, const char* function) {
     if (document.frame && document.frame->ptr) NotImplemented_nid_no_patch(function);
 }
 
+void RequireNoPage(const Document& document, const char* function) {
+    RequireNoFrame(document, function);
+    if (LoadedPageOf(document)) NotImplemented_nid_no_patch(function);
+}
+
 Document& TopDocumentOf(const Document& document) {
     RequireNoFrame(document, "WebCore::Frame::mainFrame");
     return const_cast<Document&>(document);
@@ -268,7 +300,7 @@ Document& TopDocumentOf(const Document& document) {
 Document& EnsureTemplateDocument(Document& document) {
     if (document.templateDocumentHost && document.templateDocumentHost->ptr) return document;
     if (document.templateDocument) return *document.templateDocument;
-    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}}, _ZN3WTF13aboutBlankURLEv()).Leak();
+    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}, {}, document.settings}, _ZN3WTF13aboutBlankURLEv()).Leak();
     document.templateDocument = &templateDocument;
     Node* contextDocument = document.contextDocument ? static_cast<Node*>(document.contextDocument->ptr) : nullptr;
     templateDocument.contextDocument = CreateWeakPointer(contextDocument ? *contextDocument : document);
@@ -302,6 +334,7 @@ void DestroyDocumentMembers(Document& document) {
     DestroySvgExtensions(std::exchange(document.svgExtensions, nullptr));
     ReleaseWeakImpl(std::exchange(document.contextDocument, nullptr));
     ReleasePolicy(std::exchange(document.context.securityOriginPolicy, nullptr));
+    WebCoreAbi::SettingsHandle(std::exchange(document.settings, nullptr)).reset();
 }
 
 void SetDocumentUrl(Document& document, const WtfAbi::URL& url) {
@@ -335,12 +368,18 @@ void SetBaseElementUrl(Document& document, const String& href) {
 OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8Forced) {
     if (!url.impl) return OwnedUrl();
     RequireNoFrame(document, "WebCore::Document::parentDocument");
-    if (document.decoder && !isUtf8Forced) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
+    const void* encoding = isUtf8Forced ? nullptr : UrlEncodingOf(document);
     if (UnsupportedStateOf(document).isBaseUrlUnknown) NotImplemented_nid_no_patch("WebCore::ContentSecurityPolicy::allowBaseURI");
-    return ParseUrl(document.baseURL, url);
+    return ParseUrl(document.baseURL, url, encoding);
+}
+
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url) {
+    RequireNoFrame(document, "WebCore::Document::fallbackBaseURL");
+    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, UrlEncodingOf(document));
 }
 
 SecurityOrigin& SecurityOriginOf(const Document& document) {
+    if (UnsupportedStateOf(document).isOriginUnknown) NotImplemented_nid_no_patch("WebCore::ThreadableBlobRegistry::getCachedOrigin");
     return *document.context.securityOriginPolicy->securityOrigin;
 }
 

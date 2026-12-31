@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -17,6 +18,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -291,7 +293,8 @@ void readTrappableImportTests(const Context& context) {
 
 #if defined(__linux__)
 void trappedImportTests(const Context& context) {
-    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) {})) {
+    static std::atomic<unsigned> resolves{0};
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) { resolves.fetch_add(1, std::memory_order_acq_rel); })) {
         std::cout << "trapped import tests skipped, the device lacks the userfaultfd write watch read traps need\n";
         return;
     }
@@ -313,11 +316,15 @@ void trappedImportTests(const Context& context) {
     };
     Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(first + page, page), "a page of the import range was not trapped");
     registry(true);
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&LabelTrapBypassed);
     {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         GuestBufferMemory leased(importing);
         leased.AcquireRegistered();
         Require(HostImportFor(importing, first, 2 * half) == nullptr && !HostImportCovers(importing, first, 2 * half), "an import pinned a range with a read-trapped page");
+        Require(resolves.load(std::memory_order_acquire) == 0 && !GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(block, 2 * half), "the read trap in a refused import range was resolved although the GPU mutex was held");
     }
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(nullptr);
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(first + page, page);
     {
         GuestBufferMemory leased(importing);

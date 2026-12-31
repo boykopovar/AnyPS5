@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/UCharsTrieBuilderObject.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include "unicode/ucharstrie.h"
 #include "unicode/ucharstriebuilder.h"
 #include "unicode/unistr.h"
@@ -30,6 +31,7 @@ constexpr std::int32_t Small = 1;
 constexpr std::size_t BuilderSize = 112;
 constexpr std::size_t BuilderSlots = 20;
 constexpr std::size_t StringsFlags = 24;
+constexpr std::size_t Elements = 80;
 constexpr std::size_t ElementsLength = 92;
 constexpr std::size_t UChars = 96;
 constexpr std::size_t UCharsCapacity = 104;
@@ -489,6 +491,64 @@ void Writes() {
     ExpectInt(liveAllocations, before, "the write tests release everything");
 }
 
+void InaccessibleStatus() {
+    BuilderMemory memory;
+    void* builder = memory.get();
+    std::int32_t status = Success;
+    _ZN6icu_6817UCharsTrieBuilderC1ER10UErrorCode_nid_postfix(builder, &status);
+    Add(builder, u"kept", 1, status);
+    for (auto* const bad : {static_cast<std::int32_t*>(nullptr), reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10})}) {
+        Expect(Rejects([&] { _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErrorCode_nid_postfix(builder, nullptr, 0, bad); }),
+               "add rejects an inaccessible status");
+        Expect(Rejects([&] { _ZN6icu_6817UCharsTrieBuilder5buildE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(builder, Fast, bad); }),
+               "build rejects an inaccessible status");
+        Expect(Rejects([&] { _ZN6icu_6817StringTrieBuilder20createCompactBuilderEiR10UErrorCode_nid_postfix(builder, 16, bad); }),
+               "createCompactBuilder rejects an inaccessible status");
+        Expect(Rejects([&] { _ZN6icu_6817StringTrieBuilder18registerFinalValueEiR10UErrorCode_nid_postfix(builder, 5, bad); }),
+               "registerFinalValue rejects an inaccessible status");
+    }
+    ExpectInt(Read<std::int32_t>(builder, ElementsLength), 1, "the rejected calls leave the elements");
+    _ZN6icu_6817UCharsTrieBuilderD1Ev_nid_postfix(builder);
+}
+
+void ReadOnlyStatus() {
+    const int before = liveAllocations;
+    GuardedBuffer statuses;
+    auto* const readOnly = statuses.At<std::int32_t>(1);
+    *readOnly = Success;
+    statuses.ReadOnly();
+    BuilderMemory memory;
+    void* builder = memory.get();
+    std::int32_t status = Success;
+    _ZN6icu_6817UCharsTrieBuilderC1ER10UErrorCode_nid_postfix(builder, &status);
+    for (char16_t unit = 0; unit < 1024; ++unit) Add(builder, std::u16string{static_cast<char16_t>(0x4e00 + unit)}, unit, status);
+    const auto* elements = Read<const void*>(builder, Elements);
+    const GuestString oversized(std::u16string(0x10000, u'w'), true);
+    Expect(Rejects([&] { _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErrorCode_nid_postfix(builder, oversized.get(), 0, readOnly); }),
+           "add rejects a read-only status for an oversized string");
+    Expect(Read<const void*>(builder, Elements) != elements, "the builder keeps the elements array that add allocated");
+    ExpectInt(Read<std::int32_t>(builder, ElementsLength), 1025, "the oversized string takes an element");
+    _ZN6icu_6817UCharsTrieBuilderD1Ev_nid_postfix(builder);
+    ExpectInt(liveAllocations, before, "a read-only status in add leaves the builder safe to destroy");
+
+    _ZN6icu_6817UCharsTrieBuilderC1ER10UErrorCode_nid_postfix(builder, &status);
+    Add(builder, u"first", 1, status);
+    _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(builder, Fast, &status);
+    ExpectInt(status, Success, "buildUChars before the read-only status");
+    Write<std::int32_t>(builder, UCharsLength, 0);
+    Add(builder, std::u16string(4096, u'z'), 2, status, true);
+    ExpectInt(status, Success, "the longer string");
+    for (int limit = 0; limit < 3 && Read<const void*>(builder, UChars); ++limit) {
+        allocationsBeforeFailure = limit;
+        Expect(Rejects([&] { _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(builder, Fast, readOnly); }),
+               "buildUChars rejects a read-only status after a failed allocation");
+        allocationsBeforeFailure = -1;
+    }
+    Expect(Read<const void*>(builder, UChars) == nullptr && Read<std::int32_t>(builder, UCharsCapacity) == 0, "the released output is cleared");
+    _ZN6icu_6817UCharsTrieBuilderD1Ev_nid_postfix(builder);
+    ExpectInt(liveAllocations, before, "a read-only status in buildUChars leaves the builder safe to destroy");
+}
+
 void Nodes() {
     const int before = liveAllocations;
     BuilderMemory memory;
@@ -542,6 +602,8 @@ int main() {
     Layout();
     Builds();
     Errors();
+    InaccessibleStatus();
+    ReadOnlyStatus();
     AllocationFailures();
     VirtualDispatch();
     Writes();
