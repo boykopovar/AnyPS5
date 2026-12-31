@@ -2347,6 +2347,88 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyMeshAsCompute() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const auto mode = !PipelineSpecialization::RuntimeGraphicsFields(false) ? RuntimeGraphicsFieldsOff : PipelineSpecialization::RuntimeGraphicsFormats(false) ? RuntimeGraphicsFieldsAll : RuntimeGraphicsFieldsStride;
+    const bool descriptorFields = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool graphicsState = mode != RuntimeGraphicsFieldsOff;
+    const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    const std::vector<std::uint32_t> splitState{3u, 7u, 11u};
+    const std::vector<std::uint32_t> liftedOffsets{0x1e8cu, 0x1ea4u};
+    const auto refuses = [&](const std::vector<std::uint8_t>& bytes, std::string_view message) {
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()) == message;
+        }
+        return false;
+    };
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                for (const bool limited : {false, true}) {
+                    for (const bool shared : {false, true}) {
+                        for (const bool coupled : {false, true}) {
+                            for (const bool split : {false, true}) {
+                                for (const bool lifted : {false, true}) {
+                                    for (const bool barycentrics : {false, true}) {
+                                        RecompileRequest request{};
+                                        request.target.bindlessImages = heap;
+                                        request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+                                        request.gcnGuestShaders = gcn;
+                                        request.target.sharedInt64Atomics = shared;
+                                        request.target.coupledF16F64Denorms = coupled;
+                                        if (limited) request.target.descriptorLimits = limits;
+                                        if (split) request.context.splitState = splitState;
+                                        if (lifted) request.context.liftedOffsets = liftedOffsets;
+                                        request.graphics.emplace();
+                                        request.graphics->emulateBarycentrics = barycentrics;
+                                        const bool written = limited && (graphicsState || descriptorFields);
+                                        const auto plain = serializer.Serialize(request);
+                                        Require(RequestSerializer::Version(plain) != FieldListRequestVersion);
+                                        const auto plainReplay = serializer.Deserialize(plain);
+                                        Require(!plainReplay.request.target.meshAsCompute);
+                                        Require(plainReplay.request.target.sharedInt64Atomics == shared && plainReplay.request.target.coupledF16F64Denorms == coupled);
+                                        Require(plainReplay.request.target.descriptorLimits.has_value() == written);
+                                        Require(plainReplay.request.graphics.has_value() && plainReplay.request.graphics->emulateBarycentrics == barycentrics);
+                                        Require(serializer.Serialize(plainReplay.request) == plain);
+                                        request.target.meshAsCompute = true;
+                                        const auto encoded = serializer.Serialize(request);
+                                        Require(RequestSerializer::Version(encoded) == FieldListRequestVersion);
+                                        const auto replay = serializer.Deserialize(encoded);
+                                        Require(replay.request.target.meshAsCompute && replay.request.target.sharedInt64Atomics == shared && replay.request.target.coupledF16F64Denorms == coupled);
+                                        Require(replay.request.target.bindlessImages == heap && replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups && replay.request.gcnGuestShaders == gcn);
+                                        Require(replay.request.target.descriptorLimits.has_value() == written && (!written || replay.request.target.descriptorLimits == request.target.descriptorLimits));
+                                        Require(std::ranges::equal(replay.request.context.splitState, split ? splitState : std::vector<std::uint32_t>{}));
+                                        Require(std::ranges::equal(replay.request.context.liftedOffsets, lifted ? liftedOffsets : std::vector<std::uint32_t>{}));
+                                        Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == barycentrics);
+                                        Require(serializer.Serialize(replay.request) == encoded);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    RecompileRequest simple{};
+    simple.target.meshAsCompute = true;
+    const auto simpleEncoded = serializer.Serialize(simple);
+    Require(RequestSerializer::Version(simpleEncoded) == FieldListRequestVersion);
+    const auto simpleReplay = serializer.Deserialize(simpleEncoded);
+    Require(simpleReplay.request.target.meshAsCompute && serializer.Serialize(simpleReplay.request) == simpleEncoded);
+    auto bytes = DecodeBase64(simpleEncoded);
+    Require(bytes.back() == 1u);
+    auto clear = bytes;
+    clear.back() = 0u;
+    Require(refuses(clear, "RequestSerializer: a written mesh as compute flag is clear"));
+    auto truncated = bytes;
+    truncated.pop_back();
+    Require(refuses(truncated, "RequestSerializer: truncated data"));
+}
+
 void VerifyTargetOptionsField() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -2384,6 +2466,7 @@ int main(int argc, char** argv) {
     VerifyRequestLayouts();
     VerifyTargetOptionsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
+    VerifyMeshAsCompute();
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();

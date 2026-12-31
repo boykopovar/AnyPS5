@@ -238,6 +238,10 @@ int EmulatedBarycentrics() {
             std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
             return VulkanTestSkipped;
         }
+        if (device->Target().meshAsCompute) {
+            std::puts("skipped, the compute fallback has no barycentric path (MeshComputeStages requires native mesh)");
+            return VulkanTestSkipped;
+        }
         Require(!TargetHasCapability(device->Target(), spv::CapabilityFragmentBarycentricKHR), "the emulated barycentrics test needs APS5_NO_FRAGMENT_SHADER_BARYCENTRIC=1");
     }
     std::copy(Corners.begin(), Corners.end(), Vertices.begin());

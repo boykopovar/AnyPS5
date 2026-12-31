@@ -75,6 +75,7 @@ struct SpirvTargetOptions {
     bool twoLaneSpanReadInline = false;
     bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
+    bool meshAsCompute = false;
     bool inlineNanRepairs = false;
     bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
@@ -91,6 +92,7 @@ struct SpirvEmitInfo {
     std::uint32_t scratchPoolSlotDwords = 0;
     bool orderedAppend = false;
     bool anySubgroupSize = false;
+    bool ldsLock = false;
     std::uint32_t meshLayerLocation = 0xffffffffu;
     std::string keptPastUnreachable;
 };

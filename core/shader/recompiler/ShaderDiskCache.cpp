@@ -915,7 +915,9 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.bdaWrites);
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
+    writer.Value(result.meshRecordLayout);
     writer.Value(result.bindlessHeap);
+    writer.Value(result.ldsLock);
     writer.Values(std::span<const std::uint32_t>(result.liftedOffsetValues));
 }
 
@@ -997,7 +999,9 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.bdaWrites);
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);
+    reader.Value(result.meshRecordLayout);
     reader.Value(result.bindlessHeap);
+    reader.Value(result.ldsLock);
     reader.Values(result.liftedOffsetValues);
     result.variantId = 0;
 }

@@ -212,7 +212,11 @@ int main() {
         auto before = Snapshot();
         AgcDriver::Graphics::Draw(device->graphicsContext(), MeshState(), cpuDraw, shaders);
         auto after = Snapshot();
-        ExpectContinued(before, after, "a mesh indirect draw whose arguments are resolved on the CPU");
+        if (target.meshAsCompute) {
+            ExpectForced(before, after, "a mesh indirect draw whose arguments are resolved on the CPU");
+        } else {
+            ExpectContinued(before, after, "a mesh indirect draw whose arguments are resolved on the CPU");
+        }
         before = after;
         AgcDriver::Graphics::Draw(device->graphicsContext(), MeshState(), MeshDraw(true), shaders);
         after = Snapshot();

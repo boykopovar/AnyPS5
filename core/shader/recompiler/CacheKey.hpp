@@ -446,6 +446,7 @@ private:
         append(key, value.laneReadShuffle);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
+        append(key, value.meshAsCompute);
         append(key, value.inlineNanRepairs);
         append(key, value.sharedInt64Atomics);
     }

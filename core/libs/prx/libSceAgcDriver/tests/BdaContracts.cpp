@@ -607,6 +607,13 @@ void RunBdaContractTests() {
     AgcDriver::Graphics::Require(!SpirvStoresThroughAddresses(MakeBdaDwordReadTestShader(0x1000, 4, false, false)), "BDA dword reads were taken for a store through an address");
     AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(MakeBdaStoreTestShader(0x1000, 7, 32, false)), "a BDA store was not seen");
     AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(MakeBdaWriteTestShader(0x1000, 7, 32, false)), "a BDA write was not seen");
+    RecompileResult storing{};
+    storing.spirv = MakeBdaStoreTestShader(0x1000, 7, 32, false);
+    AgcDriver::Graphics::Require(AgcDriver::Graphics::ProgramStoresThroughAddresses(storing), "a program with a BDA store was taken for one without guest stores");
+    storing.meshRecordLayout = MeshRecordLayout(0u, 0u, false, 0u, 3u);
+    AgcDriver::Graphics::Require(!AgcDriver::Graphics::ProgramStoresThroughAddresses(storing), "the output stores of a mesh program run as compute were taken for guest stores");
+    storing.bdaWrites = true;
+    AgcDriver::Graphics::Require(AgcDriver::Graphics::ProgramStoresThroughAddresses(storing), "the guest stores of a mesh program run as compute were not seen");
     const std::array<std::uint32_t, 2> stored{7u, 9u};
     AgcDriver::Graphics::Require(SpirvStoresThroughAddresses(MakeBdaDwordWriteTestShader(0x1000, static_cast<std::uint32_t>(stored.size()), stored.data())), "BDA dword writes were not seen");
     const std::array<std::uint32_t, 5> headerOnly{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u};
