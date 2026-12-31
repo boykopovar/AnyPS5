@@ -208,6 +208,32 @@ void CheckScriptDialog() {
     Expect("new scripted press after an unsampled release", Cross);
 }
 
+void CheckPhysicalTimeline() {
+    const auto origin = nowUs;
+    Expect("script start", 0);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    nowUs = origin + 150000;
+    Publish(static_cast<std::uint32_t>(Pad::PadButton::Triangle));
+    nowUs = origin + 160000;
+    Publish(0);
+    nowUs = origin + 455000;
+    Pad::ReadState();
+    nowUs = origin + 460000;
+    PadData samples[8]{};
+    const int count = Pad::Read(samples, 8);
+    for (int i = 0; i < count; ++i)
+        std::fprintf(stderr, "sample %d at %llu buttons %x\n", i, static_cast<unsigned long long>(samples[i].timestamp - origin), samples[i].buttons);
+    const auto triangle = static_cast<std::uint32_t>(Pad::PadButton::Triangle);
+    if (count != 3 || samples[0].timestamp != origin + 150000 || samples[0].buttons != triangle ||
+        samples[1].timestamp != origin + 160000 || samples[1].buttons != 0 ||
+        samples[2].timestamp != origin + 460000 || samples[2].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "physical timeline was not preserved with room for current script state\n");
+    }
+}
+
 void CheckMixedDialog() {
     constexpr auto path = "pad-mixed.commands";
     auto* file = std::fopen(path, "w");
@@ -469,6 +495,7 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 
 int main(int argc, char**) {
     Pad::Initialize();
+    if (argc == 4) { CheckPhysicalTimeline(); return failures == 0 ? 0 : 1; }
     if (argc == 2 || argc == 3) {
         if (argc == 3) CheckMixedDialog();
         else CheckScriptDialog();

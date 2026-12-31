@@ -542,6 +542,14 @@ std::uint64_t LatchExpiry(const PadSlot& slot) {
     return std::clamp(slot.readInterval + slot.readInterval / 2, kLatchExpiry, kLatchExpiryLimit);
 }
 
+bool NeedsFreshScriptFrame(std::uint64_t at, const Pad::InputCommandFile::Input& change, std::uint32_t captured) {
+    const auto check = scriptFrame.buttons & captured & ~injectedHeldThroughCapture & ~change.buttons;
+    if (!check || at >= scriptSampleAt) return false;
+    const auto held = Script()->HeldUntil(at, scriptSampleAt, check,
+        [](std::uint64_t time, std::uint64_t span, std::uint32_t button) { return InjectedCommands().ExtendHold(time, span, button, false); });
+    return held != check;
+}
+
 void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state, std::uint64_t at, const Pad::InputCommandFile::Input& change, int port, std::uint32_t captured, bool current) {
     auto input = change;
     const auto check = scriptFrame.buttons & captured & ~injectedHeldThroughCapture & ~input.buttons;
@@ -559,7 +567,7 @@ void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state
     }
     MergeScriptFrame(input, mask);
     input.buttons &= ~injectedHeldThroughCapture;
-    FillData(data, slot, state, std::max(sampleAt, scriptTimestamp), at, input, port);
+    FillData(data, slot, state, mask == ~0u ? std::max(sampleAt, scriptTimestamp) : sampleAt, at, input, port);
     ApplyRecording(data, PadReplay().first.Active() ? at : sampleAt);
 }
 }
@@ -698,12 +706,19 @@ int Pad::Read(PadData* data, int num, int port) {
                 continue;
             }
         }
+        const bool last = slot.queue.empty() && taken == changes.size();
+        const bool appendCurrent = port == 0 && last && count + 1 < num && NeedsFreshScriptFrame(at, current, captured);
         if (port == 0) {
-            FillBufferedSample(data[count], slot, slot.queueBase, at, current, port, captured, count + 1 == num || (slot.queue.empty() && taken == changes.size()));
+            FillBufferedSample(data[count], slot, slot.queueBase, at, current, port, captured, count + 1 == num || (last && !appendCurrent));
         } else {
             FillData(data[count], slot, slot.queueBase, at, at, current, port);
         }
         ++count;
+        if (appendCurrent) {
+            FillData(data[count], slot, slot.state, now, now, injected, port);
+            ApplyRecording(data[count], now);
+            ++count;
+        }
     }
     if (hasCommands) InjectedCommands().TakeTransitions(now, taken);
     return count;

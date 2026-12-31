@@ -445,4 +445,8 @@ if(BUILD_TESTING)
     add_test(NAME pad_mixed_dialog COMMAND pad_press_expiry_tests script mixed)
     set_tests_properties(pad_mixed_dialog PROPERTIES TIMEOUT 20 ENVIRONMENT
         "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-mixed.script;APS5_PAD_INPUT_FILE=pad-mixed.commands;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_physical_timeline COMMAND pad_press_expiry_tests script mixed physical)
+    set_tests_properties(pad_physical_timeline PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 endif()
