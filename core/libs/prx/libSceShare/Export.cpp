@@ -24,7 +24,12 @@ namespace {
 
 constexpr std::int32_t ERROR_INVALID_PARAM = static_cast<std::int32_t>(0x81960002);
 constexpr std::int32_t ERROR_NOT_SUPPORTED = static_cast<std::int32_t>(0x81960007);
+constexpr std::int32_t ERROR_ALREADY_INITIALIZED = static_cast<std::int32_t>(0x8196000d);
 constexpr std::int32_t REQUEST_ID_INVALID = -1;
+
+std::mutex shareStateMutex;
+bool shareInitialized = false;
+std::vector<void*> contentEventCallbacks;
 
 std::mutex uploadCallbacksMutex;
 std::vector<void*> uploadCallbacks;
@@ -88,6 +93,9 @@ int APS5_VABI sceShareInitialize(size_t heap_size, int thread_priority, uint64_t
     (void)heap_size;
     (void)thread_priority;
     (void)affinity_mask;
+    std::lock_guard lock(shareStateMutex);
+    if (shareInitialized) return ERROR_ALREADY_INITIALIZED;
+    shareInitialized = true;
     return 0;
 }
 
@@ -97,8 +105,11 @@ int APS5_VABI sceShareOpenMenuForContent(const void* content_id) {
 }
 
 int APS5_VABI sceShareRegisterContentEventCallback(void* callback, void* user_data) {
-    (void)callback;
     (void)user_data;
+    if (callback == nullptr) return 0;
+    std::lock_guard lock(shareStateMutex);
+    if (std::find(contentEventCallbacks.begin(), contentEventCallbacks.end(), callback) != contentEventCallbacks.end()) return ERROR_INVALID_PARAM;
+    contentEventCallbacks.push_back(callback);
     return 0;
 }
 
@@ -122,11 +133,15 @@ int APS5_VABI sceShareSetScreenshotOverlayImage(const char* file_path, int32_t m
 }
 
 int APS5_VABI sceShareTerminate(void) {
+    std::lock_guard lock(shareStateMutex);
+    shareInitialized = false;
+    contentEventCallbacks.clear();
     return 0;
 }
 
 int APS5_VABI sceShareUnregisterContentEventCallback(void* callback) {
-    (void)callback;
+    std::lock_guard lock(shareStateMutex);
+    std::erase(contentEventCallbacks, callback);
     return 0;
 }
 

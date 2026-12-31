@@ -19,6 +19,13 @@ void Require(bool value) { if (!value) std::abort(); }
 }
 
 int main() {
+    {
+        constexpr std::int32_t alreadyInitialized = static_cast<std::int32_t>(0x8196000d);
+        Require(sceShareInitialize(0x20000, 700, 0x1fff) == 0);
+        Require(sceShareInitialize(0x20000, 700, 0x1fff) == alreadyInitialized);
+        Require(sceShareInitialize(0x20000, 700, 0x1fff) == alreadyInitialized);
+        Require(sceShareTerminate() == 0);
+    }
     Require(sceShareInitialize(0, 0, 0) == 0);
     Require(sceShareFeaturePermit(0) == 0);
     Require(sceShareFeaturePermit(1) == 0);
@@ -45,6 +52,23 @@ int main() {
         Require(sceShareUnregisterUploadCallback(&first) == 0);
         Require(sceShareUnregisterUploadCallback(&second) == 0);
     }
+    {
+        constexpr std::int32_t invalid = static_cast<std::int32_t>(0x81960002);
+        void* first[6]{};
+        void* second[6]{};
+        Require(sceShareRegisterContentEventCallback(first, nullptr) == 0);
+        Require(sceShareRegisterContentEventCallback(first, nullptr) == invalid);
+        Require(sceShareRegisterContentEventCallback(second, nullptr) == 0);
+        Require(sceShareUnregisterContentEventCallback(first) == 0);
+        Require(sceShareRegisterContentEventCallback(first, nullptr) == 0);
+        Require(sceShareRegisterContentEventCallback(second, nullptr) == invalid);
+        Require(sceShareTerminate() == 0);
+        Require(sceShareInitialize(0x20000, 700, 0x1fff) == 0);
+        Require(sceShareRegisterContentEventCallback(first, nullptr) == 0);
+        Require(sceShareUnregisterContentEventCallback(first) == 0);
+        Require(sceShareUnregisterContentEventCallback(second) == 0);
+    }
+    Require(sceShareRegisterContentEventCallback(nullptr, nullptr) == 0);
     Require(sceShareRegisterContentEventCallback(nullptr, nullptr) == 0);
     Require(sceShareUnregisterContentEventCallback(nullptr) == 0);
     Require(sceShareSetCaptureSource(0, nullptr) == 0);
