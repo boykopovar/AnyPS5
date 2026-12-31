@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libSceNKWebKit/src/MimeAbi.hpp"
+#include "prx/libSceNKWebKit/src/MimeTypeSets.hpp"
 
 extern "C" {
 
@@ -35,6 +36,7 @@ const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv(v
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType);
 const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv(void* result);
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType);
+NKWebKit::WtfAbi::CaseInsensitiveStringSet* APS5_VABI _ZN7WebCore16MIMETypeRegistry26supportedNonImageMIMETypesEv();
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType);
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry28isSupportedTextTrackMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType);
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry29isSupportedJavaScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType);

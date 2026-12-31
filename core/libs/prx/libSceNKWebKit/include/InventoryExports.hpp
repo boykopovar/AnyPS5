@@ -1822,7 +1822,6 @@ int APS5_VABI _ZN7WebCore16JSXMLHttpRequestC2ERKS0_();
 int APS5_VABI _ZN7WebCore16JSXMLHttpRequestD1Ev();
 int APS5_VABI _ZN7WebCore16JSXMLHttpRequestD2Ev();
 int APS5_VABI _ZN7WebCore16MIMETypeRegistry23supportedMediaMIMETypesEv();
-int APS5_VABI _ZN7WebCore16MIMETypeRegistry26supportedNonImageMIMETypesEv();
 int APS5_VABI _ZN7WebCore16NavigationActionC1ERKS0_();
 int APS5_VABI _ZN7WebCore16NavigationActionC1ERNS_8DocumentERKNS_15ResourceRequestENS_20InitiatedByMainFrameENS_14NavigationTypeENS_28ShouldOpenExternalURLsPolicyEPNS_5EventERKN3WTF10AtomStringE();
 int APS5_VABI _ZN7WebCore16NavigationActionC2ERKS0_();
