@@ -17,6 +17,13 @@ using PathWork = std::function<void(const std::string&, Fios::Completion&)>;
 constexpr std::int32_t ReadIntent = 0;
 constexpr std::int32_t WriteIntent = 1;
 
+bool RefuseArchivedFile(const std::string& path, Fios::Completion& completion) {
+    SceFiosStat stat{};
+    if (!Fios::ArchiveStatPath(path, stat) || (stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0) return false;
+    completion.error = SCE_FIOS_ERROR_READ_ONLY;
+    return true;
+}
+
 SceFiosOp SubmitPath(const SceFiosOpAttr* attr, const char* path, std::int32_t intent, std::int64_t request, std::int64_t offset, void* buffer, PathWork work, Fios::ExecutionPolicy policy = Fios::Async) {
     Fios::OpInfo info;
     info.request = request;
@@ -42,6 +49,7 @@ bool IsDirectory(const std::string& path, std::int32_t& error) {
 }
 
 void RemoveFile(const std::string& path, Fios::Completion& completion) {
+    if (RefuseArchivedFile(path, completion)) return;
     std::int32_t error = SCE_FIOS_OK;
     if (IsDirectory(path, error)) completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
     else if (error != SCE_FIOS_OK) completion.error = error;
@@ -56,6 +64,7 @@ void RemoveDirectoryAt(const std::string& path, Fios::Completion& completion) {
 
 SceFiosOp StartDelete(const SceFiosOpAttr* attr, const char* path, Fios::ExecutionPolicy policy = Fios::Async) {
     return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, [](const std::string& target, Fios::Completion& completion) {
+        if (RefuseArchivedFile(target, completion)) return;
         std::int32_t error = SCE_FIOS_OK;
         if (IsDirectory(target, error)) RemoveDirectoryAt(target, completion);
         else if (error != SCE_FIOS_OK) completion.error = error;
@@ -83,7 +92,9 @@ SceFiosOp StartRename(const SceFiosOpAttr* attr, const char* oldPath, const char
         return SubmitPath(attr, oldPath, WriteIntent, 0, 0, nullptr, [error](const std::string&, Fios::Completion& completion) { completion.error = error; }, policy);
     }
     return SubmitPath(attr, oldPath, WriteIntent, 0, 0, nullptr, [destination](const std::string& source, Fios::Completion& completion) {
-        completion.error = Fios::FromKernelError(sceKernelRename(source.c_str(), Fios::ResolveOverlay(destination, WriteIntent).c_str()));
+        const std::string target = Fios::ResolveOverlay(destination, WriteIntent);
+        if (RefuseArchivedFile(source, completion) || RefuseArchivedFile(target, completion)) return;
+        completion.error = Fios::FromKernelError(sceKernelRename(source.c_str(), target.c_str()));
     }, policy);
 }
 
@@ -126,6 +137,7 @@ SceFiosOp StartFileWrite(const SceFiosOpAttr* attr, const char* path, const void
             completion.error = invalid;
             return;
         }
+        if (RefuseArchivedFile(target, completion)) return;
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, DefaultFileMode);
         if (descriptor < 0) {
             completion.error = Fios::FromKernelError(descriptor);
@@ -144,6 +156,7 @@ SceFiosOp StartFileTruncate(const SceFiosOpAttr* attr, const char* path, SceFios
             completion.error = SCE_FIOS_ERROR_BAD_SIZE;
             return;
         }
+        if (RefuseArchivedFile(target, completion)) return;
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_WRONLY, 0);
         if (descriptor < 0) {
             completion.error = Fios::FromKernelError(descriptor);
