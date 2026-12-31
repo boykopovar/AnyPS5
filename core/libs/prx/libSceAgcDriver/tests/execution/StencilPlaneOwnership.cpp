@@ -297,6 +297,8 @@ void OtherSwizzle(Fixture& fixture, std::string_view mode) {
     Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see " + (drawn ? "the draw of a surface with another swizzle" : cleared ? "the HTILE clear of a surface with another swizzle" : filled ? "a fill of the plane" : "a CPU store") + " once the first surface has the stencil plane back");
 }
 
+struct CopyRefused {};
+
 void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the unwatched handoff fixture must not use write watch");
     const bool reused = mode == "unwatched_cpu_reused";
@@ -313,7 +315,8 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     if (mode == "unwatched_copy_other_swizzle_drawn") {
         std::memset(reinterpret_cast<void*>(fixture.Stencil(2u)), 5, Block);
         AgcDriver::GuestMemory::BumpCollectEpoch();
-        static_cast<void>(fixture.device.CopyBuffer(fixture.Stencil(), fixture.Stencil(2u), Block, 0, std::numeric_limits<std::size_t>::max(), 0, 0, 0, [](std::span<const std::byte>, std::uint64_t) {}));
+        const auto outcome = fixture.device.CopyBuffer(fixture.Stencil(), fixture.Stencil(2u), Block, 0, std::numeric_limits<std::size_t>::max(), 0, 0, 0, [](std::span<const std::byte>, std::uint64_t) {});
+        if (outcome.path == 2) throw CopyRefused{};
         OtherSwizzle(fixture, mode);
         return;
     }
@@ -515,6 +518,9 @@ int main(int argc, char** argv) {
             MixedPlanes(fixture);
         } else if (mode == "copy_failure") CopyFailure(fixture);
         else throw std::runtime_error("unknown stencil ownership test arguments");
+    } catch (const CopyRefused&) {
+        std::puts("skipped, the device imports no memory for a copy into a stencil plane");
+        return VulkanTestSkipped;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
