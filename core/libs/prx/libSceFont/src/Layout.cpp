@@ -96,6 +96,11 @@ void FillImageMetrics(FontRenderOutput& result, const FontGlyphMetrics& metrics,
     result.ImageMetrics.height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, top - bottom));
 }
 
+FT_Error LoadUnhintedGlyph(FT_Face face, FT_UInt glyphIndex, FT_Int32 flags) {
+    flags |= FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP;
+    return FreeType::RoundsComponentOffsets(face, flags) ? FreeType::LoadRoundedComponents(face, glyphIndex, flags) : FT_Load_Glyph(face, glyphIndex, flags);
+}
+
 void ApplyRenderSlant(FT_GlyphSlot slot, float slantRatio, FontGlyphMetrics& metrics, float scaleX) {
     if (slantRatio == 0.0f || slot->format != FT_GLYPH_FORMAT_OUTLINE || slot->outline.n_points == 0) return;
     const FT_Matrix transform{0x10000, TruncateFloatToInt(slantRatio * 65536.0f), 0, 0x10000};
@@ -207,7 +212,7 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
         blitPitch = glyphW;
     } else {
         FT_Set_Transform(face, nullptr, nullptr);
-        FT_Error error = FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT);
+        FT_Error error = LoadUnhintedGlyph(face, glyphIndex, FT_LOAD_VERTICAL_LAYOUT);
         if (error != 0 || !face->glyph) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
         const FT_GlyphSlot slot = face->glyph;
         localMetrics.width = static_cast<float>(slot->metrics.width) / 64.0f;
@@ -506,7 +511,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     FT_F26Dot6 usedH = key.charH;
     if (SetStateFaceCharSize(*state, face, key.charW, key.charH, key.dpiX, key.dpiY, &usedW, &usedH) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     FT_Set_Transform(face, nullptr, nullptr);
-    if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+    if (LoadUnhintedGlyph(face, glyphIndex, FT_LOAD_VERTICAL_LAYOUT) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     const auto ratio = [](FT_F26Dot6 requested, FT_F26Dot6 applied) {
         if (requested == 0 || applied == 0) return 1.0f;
         const double value = static_cast<double>(std::llabs(static_cast<long long>(requested))) / static_cast<double>(std::llabs(static_cast<long long>(applied)));
@@ -676,7 +681,7 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     FT_F26Dot6 usedH = charH;
     if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72, &usedW, &usedH) != 0 || usedW != charW || usedH != charH) return false;
     FT_Set_Transform(face, nullptr, nullptr);
-    if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return false;
+    if (LoadUnhintedGlyph(face, glyphIndex, FT_LOAD_DEFAULT) != 0) return false;
     const FT_GlyphSlot slot = face->glyph;
     if (!slot || slot->format != FT_GLYPH_FORMAT_OUTLINE) return false;
     const FT_Outline& outline = slot->outline;
