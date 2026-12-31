@@ -247,6 +247,14 @@ class ImportEvidenceTests(unittest.TestCase):
         for i in (2, 3):
             self.logs[i][2:4] = ["PR_NUMBER: 4 8", f"PR_HEAD: {HEAD} {OTHER}"]
 
+    def test_dispatch_uses_the_nested_linux_job(self):
+        self.dispatch()
+        self.jobs[1]["conclusion"] = "skipped"
+        self.jobs[3].update(name="build / linux / linux", conclusion="success")
+        self.logs[4] = self.logs[2].copy()
+        self.render()
+        self.assert_verdict("success", "Passed on Linux and Windows")
+
     def test_dispatch_checks_the_ordered_batch(self):
         self.dispatch()
         result, = self.render()
