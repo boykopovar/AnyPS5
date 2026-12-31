@@ -188,6 +188,9 @@ struct SpirvEmitterState {
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
     std::uint32_t condxchgResultVariable = 0;
+    std::array<std::uint32_t, 2> wrxchgTmpVariables{};
+    std::array<std::array<std::uint32_t, 2>, 2> wrxchgRes32Variables{};
+    std::array<std::array<std::uint32_t, 2>, 2> wrxchgRes64Variables{};
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
     bool narrowSubgroupClock = false;

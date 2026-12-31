@@ -252,7 +252,7 @@ inline int SonyCtimeS(char* buffer, std::size_t size, const std::int64_t* time) 
 
 inline int SonyAsctimeS(char* buffer, std::size_t size, const GuestTm* time) {
     if (!SonyAsctimeDestination(buffer, size)) return SonyAsctimeViolation("asctime_s: bad destination argument", nullptr, "asctime_s");
-    if (!time) return SonyAsctimeViolation("asctime_s: bad argument", buffer, "asctime_s");
+    if (size < 26 || !time) return SonyAsctimeViolation("asctime_s: bad argument", buffer, "asctime_s");
     GuestTm parts{};
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&parts, time, offsetof(GuestTm, tm_isdst));

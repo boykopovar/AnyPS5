@@ -47,10 +47,12 @@ Document& EnsureTemplateDocument(Document& document);
 void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_t documentClasses);
 void DestroyDocumentMembers(Document& document);
 
+inline bool IsValid(const WtfAbi::URL& url) { return (url.bits & 1) != 0; }
 void SetDocumentUrl(Document& document, const WtfAbi::URL& url);
 void UpdateBaseUrl(Document& document);
 void SetBaseElementUrl(Document& document, const String& href);
 OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8Forced);
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url);
 WebCoreAbi::SecurityOrigin& SecurityOriginOf(const Document& document);
 String CreateUniqueOriginIdentifier();
 

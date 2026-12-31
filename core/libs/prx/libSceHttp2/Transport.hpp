@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Authentication.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 
 #include <atomic>
@@ -71,7 +72,7 @@ struct Settings {
     std::uint32_t sendTimeout = 120000000;
     std::uint32_t recvTimeout = 120000000;
     std::uint32_t resolveTimeout = 30000000;
-    void* authInfoCallback = nullptr;
+    Http2AuthInfoCallback authInfoCallback = nullptr;
     void* authInfoArgument = nullptr;
     void* preSendCallback = nullptr;
     void* preSendArgument = nullptr;
@@ -80,6 +81,7 @@ struct Settings {
     Http2CookieSendCallback cookieSendCallback = nullptr;
     void* cookieSendArgument = nullptr;
     int cookieBox = 0;
+    std::shared_ptr<AuthCache> authCache;
 };
 
 struct Capacity {

@@ -59,6 +59,124 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.linked_operations([a, dict(c, start_us=2)])
 
+    def test_critical_path_reports_work_elapsed_span_and_unique_pair_gaps(self):
+        producer = dict(name="producer", lane="cpu", start_us=0, end_us=5,
+                        signals=["first", "second"])
+        consumer = dict(name="consumer", lane="gpu", start_us=6, end_us=9,
+                        waits=["first", "second"])
+        graph = subject.linked_operations([producer, consumer])
+        self.assertEqual(len(graph["links"]), 2)
+        self.assertEqual(graph["path_work_us"], 8)
+        self.assertEqual(graph["path_elapsed_us"], 9)
+        self.assertEqual(graph["path_gap_us"], 1)
+
+        single = subject.linked_operations([dict(producer, signals=[])])
+        self.assertEqual((single["path_work_us"], single["path_elapsed_us"], single["path_gap_us"]),
+                         (5, 5, 0))
+        empty = subject.linked_operations([])
+        self.assertEqual((empty["path_work_us"], empty["path_elapsed_us"], empty["path_gap_us"]),
+                         (0, 0, 0))
+
+    def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
+        time = 2 ** 53
+        producer = dict(name="producer", lane="cpu", start_us=time - 2,
+                        end_us=time + 1, signals=["fence"])
+        consumer = dict(name="consumer", lane="gpu", start_us=float(time),
+                        end_us=time + 4, waits=["fence"])
+        for rows in ([producer, consumer], [consumer, producer]):
+            with self.subTest(order=[row["name"] for row in rows]):
+                with self.assertRaisesRegex(ValueError, "wait precedes producer completion"):
+                    subject.linked_operations(rows)
+
+        touching = subject.linked_operations([
+            dict(producer, end_us=time),
+            dict(consumer, end_us=time + 4),
+        ])
+        self.assertEqual(touching["links"][0]["gap_us"], 0)
+        fractional = subject.linked_operations([
+            dict(producer, start_us=7, end_us=10),
+            dict(consumer, start_us=10.25, end_us=14.25),
+        ])
+        self.assertEqual(fractional["links"][0]["gap_us"], 0.25)
+
+    def test_nonfinite_derived_costs_fail_before_writing_reports(self):
+        import gzip
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json.gz"
+            trace.write_bytes(gzip.compress(b"[]"))
+            cases = [
+                ([dict(lane="cpu", name="wide", start_us=-1e308, end_us=1e308)], "duration"),
+                ([dict(lane="cpu", name="source", start_us=-1e308, end_us=-9e307,
+                       signals=["f"]),
+                  dict(lane="gpu", name="target", start_us=9.5e307, end_us=1e308,
+                       waits=["f"])], "gap"),
+                ([dict(lane="cpu", name="source", start_us=-1e308, end_us=0,
+                       signals=["f"]),
+                  dict(lane="gpu", name="target", start_us=0, end_us=1e308,
+                       waits=["f"])], "accumulated cost"),
+            ]
+            for index, (operations, diagnostic) in enumerate(cases):
+                sidecar = root / f"operations-{index}.json"
+                sidecar.write_text(json.dumps(operations), encoding="utf-8")
+                dot = root / f"report-{index}.dot"
+                run = subprocess.run(
+                    [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                     "--dot", str(dot)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertEqual(run.stdout, "")
+                self.assertIn(diagnostic, run.stderr)
+                self.assertFalse(dot.exists())
+
+            finite = [dict(lane="cpu", name="cross-zero", start_us=-1e100,
+                           end_us=1e100)]
+            sidecar = root / "finite-operations.json"
+            sidecar.write_text(json.dumps(finite), encoding="utf-8")
+            dot = root / "finite.dot"
+            run = subprocess.run(
+                [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                 "--dot", str(dot)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            result = json.loads(run.stdout, parse_constant=lambda value: self.fail(value))
+            self.assertEqual(result["synchronization"]["path_work_us"], 2e100)
+            self.assertTrue(dot.is_file())
+
+    def test_dot_encoding_failure_leaves_output_path_available(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            sidecar = root / "operations.json"
+            output = root / "report.dot"
+            command = [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                       "--dot", str(output)]
+
+            sidecar.write_text(json.dumps([
+                dict(name="bad\ud800", lane="cpu", start_us=0, end_us=1)]), encoding="utf-8")
+            invalid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(invalid.returncode, 2, invalid.stderr)
+            self.assertIn(str(output), invalid.stderr)
+            self.assertIn("UTF-8", invalid.stderr)
+            self.assertNotIn("Traceback", invalid.stderr)
+            self.assertFalse(output.exists())
+
+            sidecar.write_text(json.dumps([
+                dict(name="café", lane="cpu", start_us=0, end_us=1)]), encoding="utf-8")
+            valid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            graph = output.read_bytes()
+            self.assertIn("café".encode("utf-8"), graph)
+
+            existing = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(existing.returncode, 2, existing.stderr)
+            self.assertEqual(output.read_bytes(), graph)
+
     def test_truncated_and_corrupt_gzip_traces_fail_cleanly(self):
         import gzip
         import subprocess

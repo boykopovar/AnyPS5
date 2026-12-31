@@ -704,16 +704,40 @@ RegisteredFrames& Registry() {
     return frames;
 }
 
+template<class T>
+T ReadRegistered(const void* address) {
+    T value;
+    if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch("__register_frame");
+    return value;
+}
+
+bool RegisteredRecordsReadable(const Byte* fde) {
+    constexpr std::uint32_t FieldSize = sizeof(std::uint32_t);
+    constexpr std::uint32_t ExtendedLength = 0xffffffff;
+    const auto length = ReadRegistered<std::uint32_t>(fde);
+    if (length < FieldSize || length == ExtendedLength) return false;
+    const Byte* const ciePointer = fde + FieldSize;
+    const auto cieOffset = ReadRegistered<std::uint32_t>(ciePointer);
+    if (cieOffset < FieldSize * 2 || Word(ciePointer) < cieOffset) return false;
+    if (!GuestReadable_nid_no_patch(fde, std::size_t{length} + FieldSize)) GuestFault_nid_no_patch("__register_frame");
+    const Byte* const cie = ciePointer - cieOffset;
+    const auto cieLength = ReadRegistered<std::uint32_t>(cie);
+    if (cieLength < FieldSize || cieLength > cieOffset - FieldSize * 2) return false;
+    if (!GuestReadable_nid_no_patch(cie, std::size_t{cieLength} + FieldSize)) GuestFault_nid_no_patch("__register_frame");
+    return true;
+}
+
 void RegisterFrame(const Byte* fde) {
-    Byte header[8];
-    if (!GuestCopyIn_nid_no_patch(header, fde, sizeof(header))) GuestFault_nid_no_patch("__register_frame");
+    if (!RegisteredRecordsReadable(fde)) return;
     Lookup query {};
     query.fde = fde;
     Frame frame;
     const Byte* augmentationData;
     const char* augmentation;
     Byte lsdaEncoding;
-    if (!DecodeRange(frame, query, augmentationData, augmentation, lsdaEncoding)) return;
+    if (!DecodeRange(frame, query, augmentationData, augmentation, lsdaEncoding, false)) return;
+    if (!DecodeFdeAugmentation(frame, query, augmentationData, augmentation, lsdaEncoding, false)) return;
+    if ((frame.pointerEncoding & 128) && frame.start) frame.start = ReadRegistered<Word>(reinterpret_cast<const void*>(frame.start));
     auto& frames = Registry();
     std::lock_guard lock(frames.mutex);
     frames.entries.push_back({frame.start, frame.start + frame.length, fde});
@@ -1320,8 +1344,8 @@ _Unwind_Ptr APS5_VABI _Unwind_GetRegionStart_nid_postfix(_Unwind_Context*) { std
 _Unwind_Ptr APS5_VABI _Unwind_GetDataRelBase_nid_postfix(_Unwind_Context*) { std::abort(); }
 _Unwind_Ptr APS5_VABI _Unwind_GetTextRelBase_nid_postfix(_Unwind_Context*) { std::abort(); }
 _Unwind_Ptr APS5_VABI _Unwind_FindEnclosingFunction_nid_postfix(void*) { std::abort(); }
-void APS5_VABI __register_frame_nid_postfix(const void*) { std::abort(); }
-void APS5_VABI __deregister_frame_nid_postfix(const void*) { std::abort(); }
+void APS5_VABI __register_frame_nid_postfix(const void*) { NotImplemented_nid_no_patch(__func__); }
+void APS5_VABI __deregister_frame_nid_postfix(const void*) { NotImplemented_nid_no_patch(__func__); }
 _Unwind_Reason_Code APS5_VABI _Unwind_ForcedUnwind_nid_postfix(_Unwind_Exception*, _Unwind_Stop_Fn, void*) { std::abort(); }
 _Unwind_Reason_Code APS5_VABI _Unwind_Backtrace_nid_postfix(_Unwind_Trace_Fn, void*) { std::abort(); }
 }
