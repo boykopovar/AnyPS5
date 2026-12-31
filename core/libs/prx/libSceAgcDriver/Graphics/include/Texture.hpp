@@ -538,7 +538,7 @@ public:
     // The pending image whose surface starts at `address` and covers at least `bytes` (a mip chain
     // contains a descriptor of its first mips), if any; the caller decides whether the geometry fits
     // (Texture::CanCopyFrom, ResidentPresentable).
-    static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes);
+    static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes, bool newest = false);
     bool PendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
     bool IsPendingAlias(const StorageTexture& pending) const;
     VkDevice Device() const;

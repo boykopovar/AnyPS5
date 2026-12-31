@@ -385,7 +385,7 @@ void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> quer
     std::vector<StorageTexture::PendingQuery> foreign;
     for (std::size_t index = 0; index < queries.size(); ++index) {
         if (queries[index].resolution->owner != nullptr || !pending[index].overlaps || pending[index].found == nullptr) continue;
-        auto source = StorageTexture::FindPending(queries[index].begin, queries[index].end - queries[index].begin);
+        auto source = StorageTexture::FindPending(queries[index].begin, queries[index].end - queries[index].begin, true);
         if (source == nullptr) continue;
         const auto state = std::static_pointer_cast<Prepared>(queries[index].resolution->state);
         if (state == nullptr || state->resource.baseAddress != queries[index].begin || state->guestBytes != queries[index].end - queries[index].begin || !PendingSourceServesSample(context, *source, state->resource, state->guestBytes, state->depthCompare)) continue;

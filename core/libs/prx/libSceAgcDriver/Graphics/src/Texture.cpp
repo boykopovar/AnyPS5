@@ -7966,18 +7966,25 @@ std::uint64_t StorageTexture::EightBitWrites() {
     return eightBitWrites().load(std::memory_order_acquire);
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes) {
+std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes, bool newest) {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
+    StorageTexture* exact = nullptr;
     StorageTexture* containing = nullptr;
+    const auto recorded = [](const StorageTexture& texture) { return texture.layerRecorded.empty() ? 0u : std::ranges::max(texture.layerRecorded); };
     for (auto* texture : pending.textures) {
         if (texture->descriptor.baseAddress != address || texture->guestBytes < bytes) continue;
         if (!texture->pendingOverlapsRange(address, static_cast<std::size_t>(bytes))) continue;
-        if (texture->guestBytes == bytes) return texture->weak_from_this().lock();
+        if (texture->guestBytes == bytes) {
+            if (!newest) return texture->weak_from_this().lock();
+            if (exact == nullptr || recorded(*exact) <= recorded(*texture)) exact = texture;
+            continue;
+        }
         // Containment, not equality: a descriptor of a chain's first mips (its own guestBytes are
         // shorter) is served by the chain's image; CanCopyFrom then checks the geometry.
         if (containing == nullptr) containing = texture;
     }
+    if (exact != nullptr) return exact->weak_from_this().lock();
     return containing != nullptr ? containing->weak_from_this().lock() : nullptr;
 }
 
