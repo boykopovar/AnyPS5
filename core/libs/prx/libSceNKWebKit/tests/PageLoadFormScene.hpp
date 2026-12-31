@@ -95,6 +95,29 @@ inline std::string PostTextWith(const std::string& body) {
     return "POST /a.html HTTP/1.1\n" + TypeAndOrigin("null") + "User-Agent\nContent-Length: " + std::to_string(body.size()) + "\n[" + body + "]\n";
 }
 
+inline SessionFormElement FileAt(const std::string& path) { return {.kind = SessionFormElement::Kind::File, .filePath = SavedText(path)}; }
+
+inline std::string BodyWith(const std::string& path) {
+    FormScene scene("a.html", PostWith({DataOf("x"), FileAt(path), DataOf("y")}));
+    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+    scene.RunUntil({"\nfail CurlErrorDomain ", "\nfinish"});
+    const auto events = scene.Take();
+    const auto requests = server->TakeRequests();
+    if (events.find("\nfail CurlErrorDomain 42 ") != std::string::npos) return "42";
+    RequirePart(events, "\nfinish");
+    return requests.at(0).substr(requests[0].find("\r\n\r\n") + 4);
+}
+
+inline std::string TitleWithError(const Scene& scene, const std::string& events) {
+    return TitleOf(scene) + (events.find("\nfail CurlErrorDomain 37 ") == std::string::npos ? "" : " 37");
+}
+
+inline std::string TitleOfEntry(const std::string& path) {
+    ShortListScene scene("file://" + path);
+    const auto events = scene.Go(-1);
+    return TitleWithError(scene, events);
+}
+
 inline int CountOf(std::string_view text, std::string_view part) {
     int count = 0;
     for (auto start = text.find(part); start != std::string_view::npos; start = text.find(part, start + 1)) ++count;

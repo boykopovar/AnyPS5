@@ -95,19 +95,6 @@ void TestCopiedStatesWithFiles() {
     RequireText(scene.ReloadAgain(), whole);
 }
 
-SessionFormElement FileAt(const std::string& path) { return {.kind = SessionFormElement::Kind::File, .filePath = SavedText(path)}; }
-
-std::string BodyWith(const std::string& path) {
-    FormScene scene("a.html", PostWith({DataOf("x"), FileAt(path), DataOf("y")}));
-    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
-    scene.RunUntil({"\nfail CurlErrorDomain ", "\nfinish"});
-    const auto events = scene.Take();
-    const auto requests = server->TakeRequests();
-    if (events.find("\nfail CurlErrorDomain 42 ") != std::string::npos) return "42";
-    RequirePart(events, "\nfinish");
-    return requests.at(0).substr(requests[0].find("\r\n\r\n") + 4);
-}
-
 void TestFilesOutsideTheGuestFolders() {
     const Folder folder;
     RequireText(BodyWith("/page/./in/../a.html"), "x<title>A</title><p>ay");
@@ -122,17 +109,12 @@ void TestFilesBehindALink() {
     Link(link, other);
     for (const auto& path : {other, folder.root / "in"}) std::ofstream(path / "module.html.guest.prx") << "<title>Module</title>";
     std::ofstream(other / "a.html") << "<title>Other</title>";
-    const auto titleOf = [](const std::string& path) {
-        ShortListScene scene("file://" + path);
-        const auto events = scene.Go(-1);
-        return TitleOf(scene) + (events.find("\nfail CurlErrorDomain 37 ") == std::string::npos ? "" : " 37");
-    };
     for (const std::string path : {"/page/out/a.html", "/page/out/module.html", "/page/out/module.html.guest.prx"}) {
         RequireText(BodyWith(path), "42");
-        RequireText(titleOf(path), "Network Error 37");
+        RequireText(TitleOfEntry(path), "Network Error 37");
     }
     RequireText(BodyWith("/page/in/module.html"), "x<title>Module</title>y");
-    RequireText(titleOf("/page/in/module.html"), "Module");
+    RequireText(TitleOfEntry("/page/in/module.html"), "Module");
     std::filesystem::remove(link);
     std::filesystem::remove_all(other);
 }
