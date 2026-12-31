@@ -1207,7 +1207,7 @@ void AppendLargeSavedRequests(const std::filesystem::path& path, AgcDriver::Grap
 void ComputeInputIdentityTests() {
     using namespace NarrowConstantStoreFixture;
     namespace Inputs = AgcDriver::Graphics;
-    const auto device = OpenVulkanTestDevice();
+    auto device = OpenVulkanTestDevice();
     Require(device != nullptr, "the journal recording device could not be opened");
     device->WaitForPipelineJournalReplay();
     Block compute(BlockBytes);
@@ -1407,6 +1407,7 @@ void ComputeInputIdentityTests() {
         return jobs;
     };
     const auto refusedJobs = markedJobs();
+    device.reset();
     {
         using Use = Inputs::PipelineJournalUse;
         const auto warmer = Use::TryAcquire(journalPath.parent_path(), Use::Mode::Exclusive);
