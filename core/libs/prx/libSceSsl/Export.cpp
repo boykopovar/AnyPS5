@@ -1238,7 +1238,7 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
             continue;
         }
         if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == MBEDTLS_ERR_SSL_CONN_EOF) {
-            session->ended = true;
+            session->ended = result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
             break;
         }
         const int code = session->Code(result, Operation::Read);
