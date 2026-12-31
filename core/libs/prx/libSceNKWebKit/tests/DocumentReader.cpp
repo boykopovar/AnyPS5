@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
@@ -195,6 +196,57 @@ void TestStops() {
     Require(stop("<p><img src=x></p><frameset></frameset>") == "Document reader tests: a document with the element img not implemented");
 }
 
+void TestNeedsOverPieces() {
+    const auto stop = [](std::initializer_list<std::string_view> pieces) -> std::string {
+        Page page("utf-8");
+        std::size_t index = 0;
+        try {
+            for (const auto piece : pieces) {
+                page.Add(piece);
+                ++index;
+            }
+        } catch (const std::runtime_error& error) {
+            const std::string_view message = error.what(), start = "Document reader tests: a document with the ", end = " not implemented";
+            Require(message.starts_with(start) && message.ends_with(end));
+            return std::to_string(index) + " " + std::string(message.substr(start.size(), message.size() - start.size() - end.size()));
+        }
+        return "";
+    };
+    const bool is613 = ProgramWebKitVersion() == WebKitVersion::V613;
+    Require(stop({"<video>", "<p>", "</p>", "<source>", "x"}) == "3 element video");
+    Require(stop({"<audio><p>", "<source>", "</p></audio>", "<source>"}).empty());
+    Require(stop({"<object>x", "<param name=a>"}) == "1 element object");
+    Require(stop({"<div>", "<param name=a>", "<object></object>"}).empty());
+    Require(stop({"<picture>", "<source srcset=x>", "<b>", "</b>", "<img>"}) == "4 element img");
+    Require(stop({"<picture>", "<source srcset=x>", "</picture>", "<img>", "<picture><img>", "<source srcset=x>"}).empty());
+    Require(stop({"<style>", "@import", " 'x';", "p{}", "</style>"}) == "4 style text @import");
+    Require(stop({"<svg><style>", "@import 'x';", "<g>", "</g>", "</style>"}) == "4 style text @import");
+    Require(stop({"<p>x", "<html lang=a>", "<html manifest=x>"}) == "2 attribute manifest");
+    Require(stop({"<p>x", "<body class=a>", "<body background=x>"}) == "2 attribute background");
+    Require(stop({"<table>", "<tr>", "<img src=x>"}) == "2 element img");
+    Require(stop({"<template>", "<img src=x>", "</template>", "<img>"}).empty());
+    Require(stop({"<form>", "</form>", "<input type=hidden>", "<input>"}) == (is613 ? "" : "3 element form"));
+    Require(stop({"<button>", "</button>", "<form>"}) == (is613 ? "" : "2 element form"));
+    Require(stop({"<form><b>", "</b></form>", "<frameset>", "</frameset>"}).empty());
+    Require(stop({"<p>", "<audio src=x></audio><frameset>"}) == "1 element audio");
+    Require(stop({"<b background=x><p>", "x</b>", "y"}).empty());
+}
+
+void TestPlacedElements() {
+    const auto placed = [](std::string_view text) {
+        std::string names;
+        const auto note = [&](Dom::Element& element) { names += EncodeUtf8(Dom::UnitsOf(element.tagName->m_localName)) + " "; };
+        const auto document = Dom::CreateDocument(true, {true, false, "Document reader tests", {}, nullptr, {}, note}, {});
+        Html::DocumentParser parser(*document);
+        parser.Append(std::u16string(text.begin(), text.end()));
+        return names;
+    };
+    Require(placed("<p>a<br>b") == "html head body p br ");
+    Require(placed("<b><p>x</b>") == "html head body b p p b ");
+    Require(placed("<b><i><p>x</b>") == "html head body b i p p i b ");
+    Require(placed("<p><html a=b><body c=d>") == "html head body p html body ");
+}
+
 }  // namespace
 
 int main() {
@@ -206,6 +258,8 @@ int main() {
             TestTitles();
             TestInsecureContent();
             TestStops();
+            TestNeedsOverPieces();
+            TestPlacedElements();
         }
         ProgramSdkVersion::Set(0);
     } catch (const std::exception& error) {

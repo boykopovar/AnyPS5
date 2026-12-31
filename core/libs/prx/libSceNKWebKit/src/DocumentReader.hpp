@@ -54,6 +54,7 @@ private:
     std::string caller;
     DocumentDecoder decoder;
     bool isMarkup;
+    std::shared_ptr<UncheckedElements> unchecked = std::make_shared<UncheckedElements>();
     Dom::Ref<Dom::Document> document;
     std::unique_ptr<Html::DocumentParser> parser;
     DocumentTitle lastTitle;
