@@ -207,6 +207,8 @@
 #include "prx/libSceNKWebKit/include/LengthValueExports.hpp"
 #include "prx/libSceNKWebKit/include/TransformOperationExports.hpp"
 #include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
+#include "prx/libSceNKWebKit/include/FileHandleExports.hpp"
 #include "prx/libSceNKWebKit/include/FloatRectFitExports.hpp"
 #include "prx/libSceNKWebKit/include/PatternExports.hpp"
+#include "prx/libSceNKWebKit/include/MimeTypeCacheExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"

@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -491,7 +492,11 @@ const TParam& ParamAs(const Ngs2VoiceParamHeader& param) {
     return reinterpret_cast<const TParam&>(param);
 }
 
-std::vector<Ngs2Rack*>& Ngs2DetachedRacks();
+struct Ngs2DetachedRack {
+    Ngs2Rack* rack = nullptr;
+    std::span<Ngs2Voice> voices;
+};
+std::vector<Ngs2DetachedRack>& Ngs2DetachedRacks();
 Ngs2Rack* Ngs2FindRack(Ngs2Handle handle);
 Ngs2Voice* Ngs2FindVoice(Ngs2Handle handle);
 Ngs2Stream* Ngs2FindStream(Ngs2Handle handle);
