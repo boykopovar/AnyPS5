@@ -106,6 +106,10 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_an_unclosed_label_after_many_links(self):
         self.assertEqual(feature("heading_anchors")("## [" + "[a](b)" * 4000 + "[[](u)\n"), {"a" * 4000})
 
+    def test_a_non_ascii_attribute_name_is_not_a_tag(self):
+        text = '## x <a \u00e9="1"> y\n\n## z <a data-e="\u00e9"> y\n'
+        self.assertEqual(feature("heading_anchors")(text), {"x-a-\u00e91-y", "z--y"})
+
     def test_a_code_span_after_an_escaped_backtick(self):
         self.assertEqual(feature("heading_anchors")("## \\``_foo_`\n"), {"_foo_"})
 
