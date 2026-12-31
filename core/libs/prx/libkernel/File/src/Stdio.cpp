@@ -689,6 +689,7 @@ static constexpr int GUEST_EFAULT = 14;
 static constexpr int GUEST_EEXIST = 17;
 static constexpr int GUEST_EINVAL = 22;
 static constexpr int GUEST_ESPIPE = 29;
+static constexpr int GUEST_EROFS = 30;
 static constexpr int GUEST_ENAMETOOLONG = 63;
 static constexpr int GUEST_ENOTDIR = 20;
 static constexpr int GUEST_EISDIR = 21;
@@ -1157,7 +1158,7 @@ int APS5_VABI chflags_nid_postfix(const char* path, std::uint64_t flags) {
 int APS5_VABI fchflags_nid_postfix(int d, std::uint64_t flags) {
     if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EINVAL);
-    File::RefuseArchivedFile(d, "fchflags");
+    if (File::IsArchivedFile(d) || AppArchiveMaterializedDescriptor_nid_no_patch(d, nullptr)) return PosixFailure(GUEST_EROFS);
     if (!File::IsVnode(d)) {
         if (!DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
         if (NativeIsPipe(d)) return PosixFailure(GUEST_EINVAL);
