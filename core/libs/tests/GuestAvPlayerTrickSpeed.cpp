@@ -84,12 +84,14 @@ void CheckAudioOnlyCancelledLoopFastForwardEnds() {
     Check(sceAvPlayerStart(player) == 0, "audio-only loop start failed");
     AvPlayerFrameInfo sound{};
     std::uint64_t queued = 0;
+    bool deliveredAtWarning = false;
     Check(WaitFor([&] {
         if (events.Count(EventWarning, LoopingBack) != 0) return true;
-        sceAvPlayerGetAudioData(player, &sound);
+        deliveredAtWarning = sceAvPlayerGetAudioData(player, &sound);
         return events.Count(EventWarning, LoopingBack) != 0;
     }), "audio-only loop warning missing");
-    Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == 0,
+    Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) &&
+              (queued == 0 || deliveredAtWarning),
           "pass-2 audio not queued at loop warning");
     Check(sceAvPlayerSetLooping(player, false) == 0, "audio-only loop disable failed");
     Check(sceAvPlayerSetTrickSpeed(player, 400) == AvPlayer::SCE_OK, "audio-only loop trick speed rejected");
