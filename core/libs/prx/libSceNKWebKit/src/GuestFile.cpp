@@ -60,8 +60,9 @@ bool IsMissing(const std::filesystem::path& path) {
 #ifdef _WIN32
 std::optional<std::filesystem::path> WithoutLinks(const std::filesystem::path& path) {
     std::error_code error;
-    const auto native = NativeVerbatimPath_nid_no_patch(path, error);
+    auto native = NativeVerbatimPath_nid_no_patch(path, error);
     if (error) return std::nullopt;
+    if (native.native().ends_with(L':')) native += L'\\';
     const std::unique_ptr<void, decltype([](HANDLE handle) { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); })> handle(
         CreateFileW(native.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     if (handle.get() == INVALID_HANDLE_VALUE) return std::nullopt;

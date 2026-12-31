@@ -155,8 +155,8 @@ void TestWholeDrive([[maybe_unused]] const Folders& folders) {
 #ifdef _WIN32
     const auto drive = folders.root.root_name().string();
     const auto path = "/drive/" + (folders.root / "mount" / "a.txt").relative_path().generic_string();
-    for (const auto* separator : {"/", "\\"}) {
-        AddPathAlias_nid_no_patch("/drive", (drive + separator).c_str());
+    for (const auto& target : {drive + "/", drive + "\\", "\\\\?\\" + drive + "\\"}) {
+        AddPathAlias_nid_no_patch("/drive", target.c_str());
         const bool isInside = StaysInGuestFolder(path);
         RemovePathAlias_nid_no_patch("/drive");
         Require(isInside);
