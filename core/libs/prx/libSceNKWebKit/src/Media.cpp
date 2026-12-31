@@ -1,7 +1,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfTimeDumpExports.hpp"
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
+#include "prx/libSceNKWebKit/src/WtfPrintStream.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -16,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1310,6 +1313,33 @@ unsigned int APS5_VABI _ZNK7WebCore18PlatformTimeRanges6lengthEv(const WebCore::
     if (!loadTimeRangeVector(vector, self))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return vector.m_size;
+}
+
+void APS5_VABI _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(const WebCore::PlatformTimeRanges* self, NKWebKit::WtfDumpAbi::PrintStream& out) {
+    TimeRangeVector vector;
+    HostTimeRanges ranges;
+    if (!loadTimeRanges(vector, ranges, self))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (ranges.ranges.empty()) return;
+    const auto requireSlot = [&](std::size_t slot) {
+        const void* const* vtable = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&vtable, &out.vtable, sizeof(vtable)) || !vtable)
+            throw std::invalid_argument(std::string(__func__) + ": unreadable WTF::PrintStream vtable");
+        void* fn = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&fn, vtable + slot, sizeof(fn)) || !fn)
+            throw std::invalid_argument(std::string(__func__) + ": invalid WTF::PrintStream vtable slot");
+    };
+    requireSlot(NKWebKit::WtfDumpAbi::PrintStreamVprintf);
+    requireSlot(NKWebKit::WtfDumpAbi::PrintStreamBegin);
+    requireSlot(NKWebKit::WtfDumpAbi::PrintStreamEnd);
+    for (const auto& range : ranges.ranges) {
+        NKWebKit::WtfDumpAbi::AtomicPrint print(out);
+        NKWebKit::WtfDumpAbi::PrintValue(print.Stream(), "[");
+        _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(&range.start, &print.Stream());
+        NKWebKit::WtfDumpAbi::PrintValue(print.Stream(), "..");
+        _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(&range.end, &print.Stream());
+        NKWebKit::WtfDumpAbi::PrintValue(print.Stream(), "] ");
+    }
 }
 
 WebCore::Ref<WebCore::TimeRanges> APS5_VABI _ZN7WebCore10TimeRanges6createEv() {

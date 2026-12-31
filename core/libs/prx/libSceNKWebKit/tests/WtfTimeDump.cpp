@@ -428,6 +428,57 @@ int main() {
         Require(log == "<AA!");
     }
 
+    {
+        WebCore::PlatformTimeRanges empty;
+        _ZN7WebCore18PlatformTimeRangesC1Ev(&empty);
+        std::string log;
+        TestStream outer{testVtable, &log, 'A', nullptr};
+        outer.target = &outer;
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(&empty, *stream);
+        Require(log.empty());
+
+        WebCore::PlatformTimeRanges ranges;
+        _ZN7WebCore18PlatformTimeRangesC1Ev(&ranges);
+        WTF::MediaTime t0{0, 1, WTF::MediaTime::Valid};
+        WTF::MediaTime t2{2, 1, WTF::MediaTime::Valid};
+        WTF::MediaTime t5{5, 1, WTF::MediaTime::Valid};
+        WTF::MediaTime t7{7, 1, WTF::MediaTime::Valid};
+        _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&ranges, t0, t2);
+        _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(&ranges, *stream);
+        Require(log.find("[A:[]") != std::string::npos);
+        Require(log.find("[A:..]") != std::string::npos);
+        Require(log.find("[A:] ]") != std::string::npos);
+
+        log.clear();
+        _ZN7WebCore18PlatformTimeRanges3addERKN3WTF9MediaTimeES4_(&ranges, t5, t7);
+        _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(&ranges, *stream);
+        std::size_t firstBracket = log.find("[A:[]");
+        Require(firstBracket != std::string::npos);
+        Require(log.find("[A:[]", firstBracket + 1) != std::string::npos);
+        _ZN7WebCore18PlatformTimeRangesD1Ev(&ranges);
+        _ZN7WebCore18PlatformTimeRangesD1Ev(&empty);
+
+        bool threw = false;
+        try {
+            _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(nullptr, *stream);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Require(threw);
+        threw = false;
+        WebCore::PlatformTimeRanges badRange;
+        badRange.m_ranges.m_buffer = reinterpret_cast<WebCore::PlatformTimeRanges::Range*>(std::uintptr_t{0x10});
+        badRange.m_ranges.m_capacity = 1;
+        badRange.m_ranges.m_size = 1;
+        try {
+            _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(&badRange, *stream);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Require(threw);
+    }
+
     std::puts("libSceNKWebKit WTF time dumps passed");
     return 0;
 }

@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
+#include "prx/libSceNKWebKit/src/WtfDumpStreamAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -97,6 +98,7 @@ WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges13totalDurationEv(const
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges19maximumBufferedTimeEv(const WebCore::PlatformTimeRanges* self);
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges3endEj(const WebCore::PlatformTimeRanges* self, unsigned int index);
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges3endEjRb(const WebCore::PlatformTimeRanges* self, unsigned int index, bool& valid);
+void APS5_VABI _ZNK7WebCore18PlatformTimeRanges4dumpERN3WTF11PrintStreamE(const WebCore::PlatformTimeRanges* self, NKWebKit::WtfDumpAbi::PrintStream& out);
 std::size_t APS5_VABI _ZNK7WebCore18PlatformTimeRanges4findERKN3WTF9MediaTimeE(const WebCore::PlatformTimeRanges* self, const WTF::MediaTime& time);
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges5startEj(const WebCore::PlatformTimeRanges* self, unsigned int index);
 WTF::MediaTime APS5_VABI _ZNK7WebCore18PlatformTimeRanges5startEjRb(const WebCore::PlatformTimeRanges* self, unsigned int index, bool& valid);
