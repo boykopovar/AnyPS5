@@ -449,6 +449,20 @@ void TestFormAttributes() {
     const auto document = Load("<table><form id=f><tr><td><input id=a type=submit form=f><button id=b></button><input id=c type=radio name=g checked><input id=d type=radio name=g form=x checked></table>");
     for (const std::string_view id : {"a", "b"}) Require(Matches(*ById(*document, id), ":default") == "stop");
     for (const std::string_view state : {":checked", ":indeterminate"}) Require(Matches(*ById(*document, "d"), state) == "stop");
+    struct Case {
+        std::string_view other;
+        std::string_view checked;
+        std::string_view valid;
+    };
+    constexpr Case cases[] = {{"form=h", "yes", "yes"}, {"form=h checked", "stop", "stop"}, {"form=f", "stop", "stop"}, {"form=none", "yes", "yes"}, {"form=none checked", "stop", "stop"}};
+    for (const auto& [other, checked, valid] : cases) {
+        for (const std::string_view place : {"in f", "in h"}) {
+            const auto radio = "<input id=b type=radio name=g " + std::string(other) + ">";
+            const auto page = Load("<form id=f><input id=a type=radio name=g checked>" + (place == "in f" ? radio : "") + "</form><form id=h>" + (place == "in h" ? radio : "") + "</form>");
+            Require(Matches(*ById(*page, "a"), ":checked") == checked && Matches(*ById(*page, "a"), ":valid") == valid);
+            Require(Matches(*ById(*page, "b"), ":indeterminate") == "stop");
+        }
+    }
 }
 
 void TestElementsWithoutTheirTree() {

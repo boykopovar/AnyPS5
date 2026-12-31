@@ -250,8 +250,9 @@ std::vector<const Element*> RadioGroupOf(const Element& button) {
     if (!form && !IsInTreeScope(button)) return group;
     FindElement(RootOf(button), [&](const Element& other) {
         if (!IsInputOf(other, InputType::Radio) || !WtfAbi::EqualStrings(AttributeValue(other, NodeName::nameAttr), name)) return false;
-        if (HasAttribute(other, NodeName::formAttr)) NotImplemented_nid_no_patch("WebCore::FormAssociatedElement::formAttributeTargetChanged");
-        if (FormOwnerOf(other) == form) group.push_back(&other);
+        const bool isMember = FormOwnerOf(other) == form;
+        if (HasAttribute(other, NodeName::formAttr) && (isMember || IsTicked(other))) NotImplemented_nid_no_patch("WebCore::FormAssociatedElement::formAttributeTargetChanged");
+        if (isMember) group.push_back(&other);
         return false;
     });
     return group;
