@@ -60,7 +60,7 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_np_trophy_stats_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpTrophyStats.cpp)
     target_include_directories(guest_np_trophy_stats_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_np_trophy_stats_tests PRIVATE libSceNpUniversalDataSystem libSceNpTrophy2 libc)
+    target_link_libraries(guest_np_trophy_stats_tests PRIVATE libSceNpUniversalDataSystem libSceNpTrophy2 libc zarchive)
     configure_windows_unwind(guest_np_trophy_stats_tests)
     add_test(NAME guest_np_trophy_stats COMMAND guest_np_trophy_stats_tests)
     if(WIN32)
