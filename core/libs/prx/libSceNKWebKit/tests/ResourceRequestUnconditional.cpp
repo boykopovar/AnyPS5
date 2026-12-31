@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/HttpHeaderMapAbi.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <array>
 #include <cstddef>
@@ -14,7 +15,7 @@ namespace {
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::HttpAbi::HeaderVector;
-using NKWebKit::WebCoreAbi::ResourceRequestBase;
+using ResourceRequestPrograms::ForEachRequestLayout;
 using NKWebKit::WtfAbi::String;
 
 void Check(bool value, int line) {
@@ -30,7 +31,7 @@ String Text(const char* text) {
     return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text), std::strlen(text));
 }
 
-HTTPHeaderMap& Headers(ResourceRequestBase& request) {
+HTTPHeaderMap& Headers(auto& request) {
     return *reinterpret_cast<HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
@@ -42,13 +43,13 @@ void Destroy(HeaderVector<TEntry>& vector) {
     vector = {};
 }
 
-void DestroyRequestHeaders(ResourceRequestBase& request) {
+void DestroyRequestHeaders(auto& request) {
     auto& headers = Headers(request);
     Destroy(headers.common);
     Destroy(headers.uncommon);
 }
 
-void CheckPreserved(ResourceRequestBase& request, const String& commonValue, const String& uncommonKey, const String& uncommonValue) {
+void CheckPreserved(auto& request, const String& commonValue, const String& uncommonKey, const String& uncommonValue) {
     auto& headers = Headers(request);
     Require(headers.common.size == 1);
     Require(headers.uncommon.size == 1);
@@ -75,7 +76,8 @@ void CheckPreserved(ResourceRequestBase& request, const String& commonValue, con
 
 }
 
-int main() {
+template<typename Request>
+static void TestMakeUnconditional() {
     constexpr std::array<HTTPHeaderName, 5> conditionalHeaders = {
         HTTPHeaderName::IfMatch,
         HTTPHeaderName::IfModifiedSince,
@@ -94,7 +96,7 @@ int main() {
     const String keptUncommonKey = Text("X-Custom-Keep");
     const String keptUncommonValue = Text("keep-value");
 
-    ResourceRequestBase request{};
+    Request request{};
     request.resourceRequestUpdated = true;
     auto* headers = &Headers(request);
     _ZN7WebCore13HTTPHeaderMapC1Ev(headers);
@@ -134,12 +136,16 @@ int main() {
     Require(keptUncommonKey.impl->refCount == 2);
     Require(keptUncommonValue.impl->refCount == 2);
 
-    ResourceRequestBase emptyRequest{};
+    Request emptyRequest{};
     emptyRequest.resourceRequestUpdated = true;
     _ZN7WebCore13HTTPHeaderMapC1Ev(&Headers(emptyRequest));
     _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(&emptyRequest);
     Require(Headers(emptyRequest).common.size == 0);
     Require(Headers(emptyRequest).uncommon.size == 0);
     DestroyRequestHeaders(emptyRequest);
+}
+
+int main() {
+    ForEachRequestLayout([]<typename Request>() { TestMakeUnconditional<Request>(); });
     return 0;
 }

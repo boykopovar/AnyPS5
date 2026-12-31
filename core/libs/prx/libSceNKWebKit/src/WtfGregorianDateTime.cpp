@@ -68,7 +68,10 @@
 
 #include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -163,9 +166,17 @@ WTF::GregorianDateTime Make(double ms, WTF::LocalTimeOffset localTime) {
     return result;
 }
 
-void Construct(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime) {
+void CopyOutDate(WTF::GregorianDateTime* self, const WTF::GregorianDateTime& date, const char* function) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(date));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(date)) && GuestCopyOut_nid_no_patch(self, &date, sizeof(date));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+void Construct(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime, const char* function) {
     if (!self) throw std::invalid_argument("null WTF::GregorianDateTime");
-    *self = Make(ms, localTime);
+    CopyOutDate(self, Make(ms, localTime), function);
 }
 
 static_assert(sizeof(WTF::GregorianDateTime) == 40);
@@ -188,11 +199,11 @@ static_assert(offsetof(WTF::LocalTimeOffset, offset) == 4);
 extern "C" {
 
 void APS5_VABI _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime) {
-    Construct(self, ms, localTime);
+    Construct(self, ms, localTime, __func__);
 }
 
 void APS5_VABI _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime) {
-    Construct(self, ms, localTime);
+    Construct(self, ms, localTime, __func__);
 }
 
 }

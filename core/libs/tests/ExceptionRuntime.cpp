@@ -1,4 +1,6 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
@@ -7,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <cerrno>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -18,7 +21,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <malloc.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #endif
 
 thread_local int destroyed = 0;
@@ -196,8 +203,438 @@ void CheckForcedUnwind() {
     int status; assert(waitpid(child, &status, 0) == child);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 63);
 }
+#ifdef __linux__
+void CheckMessageReleasedWhenCopyThrows() {
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        if (setenv("APS5_GUEST_COPY_SYSCALL", "1", 1) != 0) _exit(2);
+        sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_writev, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) _exit(2);
+        const std::string message(65536, 'm');
+        LibcException::ExceptionObject object {};
+        std::memset(&object, 0xa5, sizeof(object));
+        const auto before = mallinfo2().uordblks;
+        bool threw = false;
+        try {
+            _ZNSt11logic_errorC1EPKc_nid_postfix(&object, message.c_str());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        const auto after = mallinfo2().uordblks;
+        if (!threw) _exit(3);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&object);
+        for (std::size_t index = 0; index < sizeof(object); ++index) {
+            if (bytes[index] != 0xa5) _exit(5);
+        }
+        if (after > before + 4096) _exit(4);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+template<typename TCall>
+bool FaultsAs(TCall&& call, const char* function) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::strstr(error.what(), function) != nullptr;
+    }
+    return false;
+}
+
+void FillBytes(void* destination, unsigned char value, std::size_t bytes) {
+    std::memset(destination, value, bytes);
+}
+
+bool BytesEqual(const void* pointer, unsigned char value, std::size_t bytes) {
+    const auto* data = static_cast<const unsigned char*>(pointer);
+    for (std::size_t index = 0; index < bytes; ++index) {
+        if (data[index] != value) return false;
+    }
+    return true;
+}
+
+void CheckGuestExceptionConstructors() {
+    using PlainConstructor = void (APS5_VABI*)(LibcException::ExceptionObject*);
+    using MessageConstructor = void (APS5_VABI*)(LibcException::ExceptionObject*, const char*);
+    using CopyConstructor = void (APS5_VABI*)(LibcException::ExceptionObject*, const LibcException::ExceptionObject*);
+    struct PlainCase {
+        const char* name;
+        PlainConstructor construct;
+        void (APS5_VABI* destroy)(LibcException::ExceptionObject*);
+    };
+    const PlainCase plainCases[] {
+        {"_ZNSt9exceptionC1Ev_nid_postfix", _ZNSt9exceptionC1Ev_nid_postfix, _ZNSt9exceptionD1Ev_nid_postfix},
+        {"_ZNSt9exceptionC2Ev_nid_postfix", _ZNSt9exceptionC2Ev_nid_postfix, _ZNSt9exceptionD1Ev_nid_postfix},
+        {"_ZNSt8bad_castC1Ev_nid_postfix", _ZNSt8bad_castC1Ev_nid_postfix, _ZNSt8bad_castD1Ev_nid_postfix},
+        {"_ZNSt8bad_castC2Ev_nid_postfix", _ZNSt8bad_castC2Ev_nid_postfix, _ZNSt8bad_castD1Ev_nid_postfix},
+        {"_ZNSt10bad_typeidC1Ev_nid_postfix", _ZNSt10bad_typeidC1Ev_nid_postfix, _ZNSt10bad_typeidD1Ev_nid_postfix},
+        {"_ZNSt10bad_typeidC2Ev_nid_postfix", _ZNSt10bad_typeidC2Ev_nid_postfix, _ZNSt10bad_typeidD1Ev_nid_postfix},
+        {"_ZNSt9bad_allocC1Ev_nid_postfix", _ZNSt9bad_allocC1Ev_nid_postfix, _ZNSt9bad_allocD1Ev_nid_postfix},
+        {"_ZNSt9bad_allocC2Ev_nid_postfix", _ZNSt9bad_allocC2Ev_nid_postfix, _ZNSt9bad_allocD1Ev_nid_postfix},
+        {"_ZNSt20bad_array_new_lengthC1Ev_nid_postfix", _ZNSt20bad_array_new_lengthC1Ev_nid_postfix, _ZNSt20bad_array_new_lengthD1Ev_nid_postfix},
+        {"_ZNSt20bad_array_new_lengthC2Ev_nid_postfix", _ZNSt20bad_array_new_lengthC2Ev_nid_postfix, _ZNSt20bad_array_new_lengthD1Ev_nid_postfix},
+        {"_ZNSt17bad_function_callC1Ev_nid_postfix", _ZNSt17bad_function_callC1Ev_nid_postfix, _ZNSt17bad_function_callD1Ev_nid_postfix},
+        {"_ZNSt17bad_function_callC2Ev_nid_postfix", _ZNSt17bad_function_callC2Ev_nid_postfix, _ZNSt17bad_function_callD1Ev_nid_postfix},
+        {"_ZNSt19bad_optional_accessC1Ev_nid_postfix", _ZNSt19bad_optional_accessC1Ev_nid_postfix, _ZNSt19bad_optional_accessD1Ev_nid_postfix},
+        {"_ZNSt19bad_optional_accessC2Ev_nid_postfix", _ZNSt19bad_optional_accessC2Ev_nid_postfix, _ZNSt19bad_optional_accessD1Ev_nid_postfix},
+    };
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    assert(pageSize > 0);
+    for (const auto& test : plainCases) {
+        LibcException::ExceptionObject object {};
+        errno = 41;
+        test.construct(&object);
+        assert(errno == 41);
+        assert(object.vtable != nullptr);
+        test.destroy(&object);
+
+        errno = 42;
+        assert(FaultsAs([&] { test.construct(nullptr); }, test.name));
+        assert(errno == 42);
+
+        GuardedBuffer unmapped;
+        auto* unmappedObject = unmapped.Front<LibcException::ExceptionObject>();
+        unmapped.NoAccess();
+        errno = 43;
+        assert(FaultsAs([&] { test.construct(unmappedObject); }, test.name));
+        assert(errno == 43);
+
+        GuardedBuffer readOnly;
+        auto* readOnlyObject = readOnly.Front<LibcException::ExceptionObject>();
+        FillBytes(readOnlyObject, 0xa5, sizeof(*readOnlyObject));
+        readOnly.ReadOnly();
+        errno = 44;
+        assert(FaultsAs([&] { test.construct(readOnlyObject); }, test.name));
+        assert(errno == 44);
+        assert(BytesEqual(readOnlyObject, 0xa5, sizeof(*readOnlyObject)));
+
+        GuardedBuffer straddling;
+        auto* straddlingBytes = straddling.Front<unsigned char>() + static_cast<std::size_t>(pageSize) - 4;
+        FillBytes(straddlingBytes, 0xa5, 4);
+        errno = 45;
+        assert(FaultsAs([&] { test.construct(reinterpret_cast<LibcException::ExceptionObject*>(straddlingBytes)); }, test.name));
+        assert(errno == 45);
+        assert(BytesEqual(straddlingBytes, 0xa5, 4));
+
+        GuardedBuffer mappedStraddle;
+        mappedStraddle.ReadableAfter();
+        auto* mappedBytes = mappedStraddle.Front<unsigned char>() + static_cast<std::size_t>(pageSize) - 4;
+        FillBytes(mappedBytes, 0xa5, 4);
+        mappedStraddle.ReadOnly();
+        errno = 46;
+        assert(FaultsAs([&] { test.construct(reinterpret_cast<LibcException::ExceptionObject*>(mappedBytes)); }, test.name));
+        assert(errno == 46);
+        assert(BytesEqual(mappedBytes, 0xa5, 4));
+    }
+
+    struct MessageCase {
+        const char* name;
+        MessageConstructor construct;
+        CopyConstructor copy;
+        void (APS5_VABI* destroy)(LibcException::ExceptionObject*);
+        const char* (APS5_VABI* what)(const LibcException::ExceptionObject*);
+    };
+    const MessageCase messageCases[] {
+        {"_ZNSt11logic_errorC1EPKc_nid_postfix", _ZNSt11logic_errorC1EPKc_nid_postfix, nullptr, _ZNSt11logic_errorD1Ev_nid_postfix, _ZNKSt11logic_error4whatEv_nid_postfix},
+        {"_ZNSt11logic_errorC2EPKc_nid_postfix", _ZNSt11logic_errorC2EPKc_nid_postfix, nullptr, _ZNSt11logic_errorD1Ev_nid_postfix, _ZNKSt11logic_error4whatEv_nid_postfix},
+        {"_ZNSt11logic_errorC1ERKS__nid_postfix", nullptr, _ZNSt11logic_errorC1ERKS__nid_postfix, _ZNSt11logic_errorD1Ev_nid_postfix, _ZNKSt11logic_error4whatEv_nid_postfix},
+        {"_ZNSt11logic_errorC2ERKS__nid_postfix", nullptr, _ZNSt11logic_errorC2ERKS__nid_postfix, _ZNSt11logic_errorD1Ev_nid_postfix, _ZNKSt11logic_error4whatEv_nid_postfix},
+        {"_ZNSt13runtime_errorC1EPKc_nid_postfix", _ZNSt13runtime_errorC1EPKc_nid_postfix, nullptr, _ZNSt13runtime_errorD1Ev_nid_postfix, _ZNKSt13runtime_error4whatEv_nid_postfix},
+        {"_ZNSt13runtime_errorC2EPKc_nid_postfix", _ZNSt13runtime_errorC2EPKc_nid_postfix, nullptr, _ZNSt13runtime_errorD1Ev_nid_postfix, _ZNKSt13runtime_error4whatEv_nid_postfix},
+        {"_ZNSt13runtime_errorC1ERKS__nid_postfix", nullptr, _ZNSt13runtime_errorC1ERKS__nid_postfix, _ZNSt13runtime_errorD1Ev_nid_postfix, _ZNKSt13runtime_error4whatEv_nid_postfix},
+        {"_ZNSt13runtime_errorC2ERKS__nid_postfix", nullptr, _ZNSt13runtime_errorC2ERKS__nid_postfix, _ZNSt13runtime_errorD1Ev_nid_postfix, _ZNKSt13runtime_error4whatEv_nid_postfix},
+    };
+    for (const auto& test : messageCases) {
+        LibcException::ExceptionObject object {};
+        LibcException::ExceptionObject source {};
+        if (test.construct) {
+            errno = 51;
+            test.construct(&object, "guest message");
+            assert(errno == 51);
+            assert(std::strcmp(test.what(&object), "guest message") == 0);
+            test.destroy(&object);
+            errno = 52;
+            test.construct(&object, nullptr);
+            assert(errno == 52);
+            assert(std::strcmp(test.what(&object), "") == 0);
+            test.destroy(&object);
+        } else {
+            _ZNSt11logic_errorC1EPKc_nid_postfix(&source, "copied message");
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix) {
+                _ZNSt11logic_errorD1Ev_nid_postfix(&source);
+                _ZNSt13runtime_errorC1EPKc_nid_postfix(&source, "copied message");
+            }
+            errno = 53;
+            test.copy(&object, &source);
+            assert(errno == 53);
+            assert(std::strcmp(test.what(&object), "copied message") == 0);
+            test.destroy(&object);
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorD1Ev_nid_postfix(&source);
+            else
+                _ZNSt11logic_errorD1Ev_nid_postfix(&source);
+        }
+
+        errno = 54;
+        if (test.construct) assert(FaultsAs([&] { test.construct(nullptr, "guest message"); }, test.name));
+        else assert(FaultsAs([&] { test.copy(nullptr, &source); }, test.name));
+        assert(errno == 54);
+
+        GuardedBuffer unmapped;
+        auto* unmappedObject = unmapped.Front<LibcException::ExceptionObject>();
+        unmapped.NoAccess();
+        errno = 55;
+        if (test.construct) assert(FaultsAs([&] { test.construct(unmappedObject, "guest message"); }, test.name));
+        else {
+            LibcException::ExceptionObject live {};
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorC1EPKc_nid_postfix(&live, "copied message");
+            else
+                _ZNSt11logic_errorC1EPKc_nid_postfix(&live, "copied message");
+            assert(FaultsAs([&] { test.copy(unmappedObject, &live); }, test.name));
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorD1Ev_nid_postfix(&live);
+            else
+                _ZNSt11logic_errorD1Ev_nid_postfix(&live);
+        }
+        assert(errno == 55);
+
+        GuardedBuffer readOnly;
+        auto* readOnlyObject = readOnly.Front<LibcException::ExceptionObject>();
+        FillBytes(readOnlyObject, 0xa5, sizeof(*readOnlyObject));
+        readOnly.ReadOnly();
+        errno = 56;
+        if (test.construct) assert(FaultsAs([&] { test.construct(readOnlyObject, "guest message"); }, test.name));
+        else {
+            LibcException::ExceptionObject live {};
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorC1EPKc_nid_postfix(&live, "copied message");
+            else
+                _ZNSt11logic_errorC1EPKc_nid_postfix(&live, "copied message");
+            assert(FaultsAs([&] { test.copy(readOnlyObject, &live); }, test.name));
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorD1Ev_nid_postfix(&live);
+            else
+                _ZNSt11logic_errorD1Ev_nid_postfix(&live);
+        }
+        assert(errno == 56);
+        assert(BytesEqual(readOnlyObject, 0xa5, sizeof(*readOnlyObject)));
+
+        GuardedBuffer straddling;
+        auto* straddlingBytes = straddling.Front<unsigned char>() + static_cast<std::size_t>(pageSize) - 4;
+        FillBytes(straddlingBytes, 0xa5, 4);
+        errno = 57;
+        if (test.construct)
+            assert(FaultsAs([&] { test.construct(reinterpret_cast<LibcException::ExceptionObject*>(straddlingBytes), "guest message"); }, test.name));
+        else {
+            LibcException::ExceptionObject live {};
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorC1EPKc_nid_postfix(&live, "copied message");
+            else
+                _ZNSt11logic_errorC1EPKc_nid_postfix(&live, "copied message");
+            assert(FaultsAs([&] { test.copy(reinterpret_cast<LibcException::ExceptionObject*>(straddlingBytes), &live); }, test.name));
+            if (test.copy == _ZNSt13runtime_errorC1ERKS__nid_postfix || test.copy == _ZNSt13runtime_errorC2ERKS__nid_postfix)
+                _ZNSt13runtime_errorD1Ev_nid_postfix(&live);
+            else
+                _ZNSt11logic_errorD1Ev_nid_postfix(&live);
+        }
+        assert(errno == 57);
+        assert(BytesEqual(straddlingBytes, 0xa5, 4));
+
+        if (test.construct) {
+            GuardedBuffer unmappedMessage;
+            auto* messageBytes = unmappedMessage.Front<char>();
+            unmappedMessage.NoAccess();
+            LibcException::ExceptionObject destination {};
+            FillBytes(&destination, 0xa5, sizeof(destination));
+            errno = 58;
+            assert(FaultsAs([&] { test.construct(&destination, messageBytes); }, test.name));
+            assert(errno == 58);
+            assert(BytesEqual(&destination, 0xa5, sizeof(destination)));
+        } else {
+            GuardedBuffer unmappedSource;
+            auto* sourceObject = unmappedSource.Front<LibcException::ExceptionObject>();
+            unmappedSource.NoAccess();
+            LibcException::ExceptionObject destination {};
+            FillBytes(&destination, 0xa5, sizeof(destination));
+            errno = 59;
+            assert(FaultsAs([&] { test.copy(&destination, sourceObject); }, test.name));
+            assert(errno == 59);
+            assert(BytesEqual(&destination, 0xa5, sizeof(destination)));
+        }
+    }
+}
+
+void CheckGuestExceptionPointers() {
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    assert(pageSize > 0);
+
+    GuestExceptionPointer live {};
+    errno = 61;
+    _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(&live, nullptr);
+    assert(errno == 61);
+    assert(_ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(&live) == nullptr);
+    _ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix(&live, nullptr);
+    _ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix(&live);
+    _ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix(&live);
+    assert(_ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(&live) == nullptr);
+    assert(_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(nullptr) == nullptr);
+    assert(_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(&live) == nullptr);
+
+    struct PointerCase {
+        const char* name;
+        void (*invoke)(GuestExceptionPointer*);
+        bool writes;
+        bool faultsOnNull;
+    };
+    const PointerCase pointerCases[] {
+        {"_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix", [](GuestExceptionPointer* self) { _ZNSt15__exception_ptr13exception_ptr9_M_addrefEv_nid_postfix(self); }, false, true},
+        {"_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix", [](GuestExceptionPointer* self) { _ZNSt15__exception_ptr13exception_ptr10_M_releaseEv_nid_postfix(self); }, true, true},
+        {"_ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix", [](GuestExceptionPointer* self) { static_cast<void>(_ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(self)); }, false, true},
+        {"_ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix", [](GuestExceptionPointer* self) { _ZNSt15__exception_ptr13exception_ptrC1EPv_nid_postfix(self, nullptr); }, true, true},
+        {"_ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix", [](GuestExceptionPointer* self) { _ZNSt15__exception_ptr13exception_ptrC2EPv_nid_postfix(self, nullptr); }, true, true},
+        {"_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix", [](GuestExceptionPointer* self) { static_cast<void>(_ZNKSt15__exception_ptr13exception_ptr20__cxa_exception_typeEv_nid_postfix(self)); }, false, false},
+    };
+    for (const auto& test : pointerCases) {
+        if (test.faultsOnNull) {
+            errno = 62;
+            assert(FaultsAs([&] { test.invoke(nullptr); }, test.name));
+            assert(errno == 62);
+        }
+
+        GuardedBuffer unmapped;
+        auto* unmappedPointer = unmapped.Front<GuestExceptionPointer>();
+        unmapped.NoAccess();
+        errno = 63;
+        assert(FaultsAs([&] { test.invoke(unmappedPointer); }, test.name));
+        assert(errno == 63);
+
+        GuardedBuffer straddling;
+        auto* straddlingBytes = straddling.Front<unsigned char>() + static_cast<std::size_t>(pageSize) - 4;
+        FillBytes(straddlingBytes, 0xa5, 4);
+        errno = 64;
+        assert(FaultsAs([&] { test.invoke(reinterpret_cast<GuestExceptionPointer*>(straddlingBytes)); }, test.name));
+        assert(errno == 64);
+        assert(BytesEqual(straddlingBytes, 0xa5, 4));
+
+        if (test.writes) {
+            GuardedBuffer readOnly;
+            auto* readOnlyPointer = readOnly.Front<GuestExceptionPointer>();
+            FillBytes(readOnlyPointer, 0xa5, sizeof(*readOnlyPointer));
+            readOnly.ReadOnly();
+            errno = 65;
+            assert(FaultsAs([&] { test.invoke(readOnlyPointer); }, test.name));
+            assert(errno == 65);
+            assert(BytesEqual(readOnlyPointer, 0xa5, sizeof(*readOnlyPointer)));
+        } else {
+            GuardedBuffer readOnly;
+            auto* readOnlyPointer = readOnly.Front<GuestExceptionPointer>();
+            void* empty = nullptr;
+            std::memcpy(readOnlyPointer, &empty, sizeof(empty));
+            readOnly.ReadOnly();
+            errno = 66;
+            test.invoke(readOnlyPointer);
+            assert(errno == 66);
+        }
+    }
+
+    GuestLibcxxExceptionPointer libcxxSelf {};
+    GuestLibcxxExceptionPointer libcxxSource {};
+    errno = 71;
+    _ZNSt13exception_ptrC1ERKS__nid_postfix(&libcxxSelf, &libcxxSource);
+    assert(errno == 71);
+    assert(libcxxSelf.object == nullptr);
+    auto* assigned = _ZNSt13exception_ptraSERKS__nid_postfix(&libcxxSelf, &libcxxSource);
+    assert(assigned == &libcxxSelf);
+    _ZNSt13exception_ptrD1Ev_nid_postfix(&libcxxSelf);
+    GuestLibcxxExceptionPointer native {};
+    assert(_ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(&native, nullptr) == &native);
+
+    struct LibcxxCase {
+        const char* name;
+        void (*invoke)(GuestLibcxxExceptionPointer*, GuestLibcxxExceptionPointer*);
+        bool writesSelf;
+        bool readsSource;
+    };
+    const LibcxxCase libcxxCases[] {
+        {"_ZNSt13exception_ptrC1ERKS__nid_postfix", [](GuestLibcxxExceptionPointer* self, GuestLibcxxExceptionPointer* source) { _ZNSt13exception_ptrC1ERKS__nid_postfix(self, source); }, true, true},
+        {"_ZNSt13exception_ptraSERKS__nid_postfix", [](GuestLibcxxExceptionPointer* self, GuestLibcxxExceptionPointer* source) { static_cast<void>(_ZNSt13exception_ptraSERKS__nid_postfix(self, source)); }, true, true},
+        {"_ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix", [](GuestLibcxxExceptionPointer* self, GuestLibcxxExceptionPointer*) { static_cast<void>(_ZNSt13exception_ptr31__from_native_exception_pointerEPv_nid_postfix(self, nullptr)); }, true, false},
+        {"_ZNSt13exception_ptrD1Ev_nid_postfix", [](GuestLibcxxExceptionPointer* self, GuestLibcxxExceptionPointer*) { _ZNSt13exception_ptrD1Ev_nid_postfix(self); }, false, false},
+        {"_ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix", [](GuestLibcxxExceptionPointer* self, GuestLibcxxExceptionPointer*) { _ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix(self); }, false, false},
+    };
+    for (const auto& test : libcxxCases) {
+        GuestLibcxxExceptionPointer source {};
+        errno = 72;
+        assert(FaultsAs([&] { test.invoke(nullptr, &source); }, test.name));
+        assert(errno == 72);
+
+        GuardedBuffer unmapped;
+        auto* unmappedPointer = unmapped.Front<GuestLibcxxExceptionPointer>();
+        unmapped.NoAccess();
+        errno = 73;
+        assert(FaultsAs([&] { test.invoke(unmappedPointer, &source); }, test.name));
+        assert(errno == 73);
+
+        GuardedBuffer straddling;
+        auto* straddlingBytes = straddling.Front<unsigned char>() + static_cast<std::size_t>(pageSize) - 4;
+        FillBytes(straddlingBytes, 0xa5, 4);
+        errno = 74;
+        assert(FaultsAs([&] { test.invoke(reinterpret_cast<GuestLibcxxExceptionPointer*>(straddlingBytes), &source); }, test.name));
+        assert(errno == 74);
+        assert(BytesEqual(straddlingBytes, 0xa5, 4));
+
+        if (test.writesSelf) {
+            GuardedBuffer readOnly;
+            auto* readOnlyPointer = readOnly.Front<GuestLibcxxExceptionPointer>();
+            FillBytes(readOnlyPointer, 0, sizeof(*readOnlyPointer));
+            readOnly.ReadOnly();
+            errno = 75;
+            if (test.readsSource) {
+                GuestLibcxxExceptionPointer other {};
+                other.object = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+                assert(FaultsAs([&] { test.invoke(readOnlyPointer, &other); }, test.name));
+            } else {
+                assert(FaultsAs([&] { test.invoke(readOnlyPointer, &source); }, test.name));
+            }
+            assert(errno == 75);
+            assert(BytesEqual(readOnlyPointer, 0, sizeof(*readOnlyPointer)));
+        }
+
+        if (test.readsSource) {
+            GuestLibcxxExceptionPointer destination {};
+            errno = 76;
+            assert(FaultsAs([&] { test.invoke(&destination, nullptr); }, test.name));
+            assert(errno == 76);
+            GuardedBuffer unmappedSource;
+            auto* sourcePointer = unmappedSource.Front<GuestLibcxxExceptionPointer>();
+            unmappedSource.NoAccess();
+            FillBytes(&destination, 0xa5, sizeof(destination));
+            errno = 77;
+            assert(FaultsAs([&] { test.invoke(&destination, sourcePointer); }, test.name));
+            assert(errno == 77);
+            assert(BytesEqual(&destination, 0xa5, sizeof(destination)));
+        }
+    }
+}
 
 int main() {
+#ifdef __linux__
+    CheckMessageReleasedWhenCopyThrows();
+#endif
+    CheckGuestExceptionConstructors();
+    CheckGuestExceptionPointers();
     try { ThrowInt(); assert(false); } catch (int value) { assert(value == 42); }
     assert(destroyed == 1);
     try { ThrowClass(); assert(false); } catch (const Base& value) { assert(value.value == 7); }

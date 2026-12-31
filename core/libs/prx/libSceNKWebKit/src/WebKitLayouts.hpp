@@ -16,6 +16,12 @@
 #define NKWEBKIT_TEMPLATE_ELEMENT_LAYOUT(X) \
     X(content, 0x78)
 
+#define NKWEBKIT_INPUT_ELEMENT_LAYOUT(X) \
+    X(inputType, 0xf8)
+
+#define NKWEBKIT_MEDIA_ELEMENT_LAYOUT(X) \
+    X(networkState, 0x2e4) X(error, 0x320)
+
 #define NKWEBKIT_TEMPLATE_CONTENT_LAYOUT(X) \
     X(host, 0x60)
 
@@ -24,6 +30,25 @@
 
 #define NKWEBKIT_DOCUMENT_TYPE_LAYOUT(X) \
     X(name, 0x50) X(publicId, 0x58) X(systemId, 0x60)
+
+#define NKWEBKIT_ATTR_LAYOUT(X) \
+    X(element, 0x50) X(name, 0x58) X(standaloneValue, 0x60) X(style, 0x68)
+
+#define NKWEBKIT_NAMED_NODE_MAP_LAYOUT(X) \
+    X(wrapper, 0x0) X(element, 0x8)
+
+#define NKWEBKIT_DOM_TOKEN_LIST_LAYOUT(X) \
+    X(element, 0x0) X(attributeName, 0x8) X(inUpdateAssociatedAttributeFromTokens, 0x10) X(tokensNeedUpdating, 0x11) \
+    X(tokens, 0x18) X(isSupportedToken, 0x28)
+
+#define NKWEBKIT_NODE_RARE_DATA_LAYOUT(X) \
+    X(unusualTabIndex, 0x0) X(childIndex, 0x4) X(isElementRareData, 0x6) X(nodeLists, 0x8) X(mutationObserverData, 0x10)
+
+#define NKWEBKIT_ELEMENT_RARE_DATA_LAYOUT(X) \
+    X(minimumSizeForResizing, 0x18) X(savedLayerScrollPosition, 0x20) X(computedStyle, 0x28) X(dataset, 0x30) \
+    X(classList, 0x38) X(shadowRoot, 0x40) X(customElementReactionQueue, 0x48) X(attributeMap, 0x50) \
+    X(intersectionObserverData, 0x58) X(resizeObserverData, 0x60) X(animationRareData, 0x68) \
+    X(beforePseudoElement, 0x78) X(afterPseudoElement, 0x80) X(partList, 0x88) X(partNames, 0x90) X(nonce, 0x98)
 
 #define NKWEBKIT_ATTRIBUTE_LAYOUT(X) \
     X(name, 0x0) X(value, 0x8)
@@ -149,12 +174,43 @@
 #define NKWEBKIT_HTML_DOCUMENT_LAYOUT(X) \
     X(documentNamedItem, 0x9e0) X(windowNamedItem, 0x9e8)
 
+#define NKWEBKIT_SETTINGS_LAYOUT(X) \
+    X(vtable, 0x0) X(page, 0x8) X(minimumDOMTimerInterval, 0x10) X(imageLoadingSettingsTimer, 0x18) \
+    X(mediaContentTypesRequiringHardwareSupport, 0x48) X(refCount, 0x58) X(values, 0x60)
+
+#define NKWEBKIT_SETTINGS_VALUES_LAYOUT(X) \
+    X(authorAndUserStylesEnabledInspectorOverride, 0x0) X(iceCandidateFilteringEnabledInspectorOverride, 0x2) \
+    X(imagesEnabledInspectorOverride, 0x4) X(mediaCaptureRequiresSecureConnectionInspectorOverride, 0x6) \
+    X(mockCaptureDevicesEnabledInspectorOverride, 0x8) X(needsSiteSpecificQuirksInspectorOverride, 0xa) \
+    X(scriptEnabledInspectorOverride, 0xc) X(showDebugBordersInspectorOverride, 0xe) \
+    X(showRepaintCounterInspectorOverride, 0x10) X(webRTCEncryptionEnabledInspectorOverride, 0x12) \
+    X(webSecurityEnabledInspectorOverride, 0x14) X(fontGenericFamilies, 0x18) X(backForwardCacheExpirationInterval, 0x50) \
+    X(clipboardAccessPolicy, 0x58) X(defaultFixedFontSize, 0x60) X(defaultFontSize, 0x68) X(defaultTextEncodingName, 0x70) \
+    X(defaultVideoPosterURL, 0x78) X(deviceHeight, 0x80) X(deviceWidth, 0x84) X(editableLinkBehavior, 0x88) \
+    X(editingBehaviorType, 0x89) X(fontLoadTimingOverride, 0x8a) X(fontRenderingMode, 0x8b) \
+    X(forcedColorsAreInvertedAccessibilityValue, 0x8c) X(forcedDisplayIsMonochromeAccessibilityValue, 0x8d) \
+    X(forcedPrefersContrastAccessibilityValue, 0x8e) X(forcedPrefersReducedMotionAccessibilityValue, 0x8f) \
+    X(forcedSupportsHighDynamicRangeValue, 0x90) X(frameFlattening, 0x91) X(ftpDirectoryTemplatePath, 0x98) \
+    X(htmlParserScriptingFlagPolicy, 0xa0) X(incrementalRenderingSuppressionTimeoutInSeconds, 0xa8) \
+    X(javaScriptRuntimeFlags, 0xb0) X(layoutFallbackWidth, 0xb4) X(layoutViewportHeightExpansionFactor, 0xb8) \
+    X(localStorageDatabasePath, 0xc0) X(maxParseDuration, 0xc8) X(maximumAccelerated2dCanvasSize, 0xd0) \
+    X(maximumHTMLParserDOMTreeDepth, 0xd4) X(mediaKeysStorageDirectory, 0xd8) X(mediaTypeOverride, 0xe0) \
+    X(minimumAccelerated2dCanvasSize, 0xe8) X(minimumFontSize, 0xf0) X(minimumLogicalFontSize, 0xf8) \
+    X(passwordEchoDurationInSeconds, 0x100) X(pdfImageCachingPolicy, 0x108) X(pitchCorrectionAlgorithm, 0x109) \
+    X(sampledPageTopColorMaxDifference, 0x110) X(sampledPageTopColorMinHeight, 0x118) X(sessionStorageQuota, 0x120) \
+    X(storageBlockingPolicy, 0x124) X(systemLayoutDirection, 0x125) X(textDirectionSubmenuInclusionBehavior, 0x126) \
+    X(timeWithoutMouseMovementBeforeHidingControls, 0x128) X(userInterfaceDirectionPolicy, 0x130) \
+    X(userStyleSheetLocation, 0x138) X(validationMessageTimerMagnification, 0x160) X(visibleDebugOverlayRegions, 0x164)
+
 namespace NKWebKit::WebKitLayouts {
 
 constexpr std::size_t NodeSize = 0x50;
 constexpr std::size_t ContainerNodeSize = 0x60;
 constexpr std::size_t ElementSize = 0x78;
 constexpr std::size_t TemplateElementSize = 0x80;
+constexpr std::size_t InputElementSize = 0x108;
+constexpr std::size_t MediaElementSize = 0x540;
+constexpr std::size_t VideoElementSize = 0x588;
 constexpr std::size_t TemplateContentSize = 0x68;
 constexpr std::size_t CharacterDataSize = 0x58;
 constexpr std::size_t DocumentTypeSize = 0x68;
@@ -172,5 +228,8 @@ constexpr std::size_t SvgDocumentExtensionsSize = 0x58;
 constexpr std::size_t StringCallbackSize = 0x18;
 constexpr std::size_t DocumentSize = 0x9e0;
 constexpr std::size_t HtmlDocumentSize = 0x9f0;
+constexpr std::size_t FontGenericFamiliesSize = 0x38;
+constexpr std::size_t SettingsValuesSize = 0x190;
+constexpr std::size_t SettingsSize = 0x1f0;
 
 }
