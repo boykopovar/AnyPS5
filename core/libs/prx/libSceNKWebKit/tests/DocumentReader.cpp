@@ -1,4 +1,6 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
@@ -193,6 +195,138 @@ void TestStops() {
     Require(stop("<p><embed src=x></p><frameset></frameset>") == "Document reader tests: a document with the element embed not implemented");
 }
 
+void TestEncodingOverPieces() {
+    const auto title = [](std::initializer_list<std::string_view> pieces, std::string_view encoding = {}) {
+        Page page(encoding);
+        for (const auto piece : pieces) page.Add(piece);
+        return page.End().TakeTitles();
+    };
+    const std::string_view asUtf8 = "'\xc3\xa9' ", asWindows1252 = "'\xc3\x83\xc2\xa9' ";
+    Require(title({"<meta c", "harset=utf-8><title>\xc3\xa9</title>"}) == asWindows1252);
+    Require(title({"<meta ch", "arset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<title>\xc3\xa9", "</title>", "<meta char", "set=utf-8>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' encoding='windows-1252'?>", "<meta charset=utf-8><title>\xc3\xa9</title>"}) == asWindows1252);
+    Require(title({"<?xml version='1.0' encoding='windows-1252'?><meta charset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' enc", "oding='utf-8'?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' enc", "oding='utf-8'", "?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml version='1.0' encoding='windows-1252'", "?><meta charset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<?xml ", "version='1.0' encoding='utf-8'?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"a", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
+    Require(title({"a", "b", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
+    Require(title({"abc", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asWindows1252);
+    Require(title({"\xef", "\xbb", "\xbf<title>\xc3\xa9</title>"}) == asUtf8);
+
+    Page marked("windows-1252");
+    marked.Add("\xe9").Add("\xef\xbb\xbfx").End("\xef\xbb\xbf\xc3\xa9");
+    Require(marked.Tree() == "quirks html(head body('\\u00e9x\\ufeff\\u00e9'))");
+    Require(EncodeUtf8(marked.reader.KnownEncoding().name) == "UTF-8" && !marked.reader.KnownEncoding().isDefault);
+}
+
+void TestNeedsOverPieces() {
+    const auto stop = [](std::initializer_list<std::string_view> pieces) -> std::string {
+        Page page("utf-8");
+        std::size_t index = 0;
+        try {
+            for (const auto piece : pieces) {
+                page.Add(piece);
+                ++index;
+            }
+        } catch (const std::runtime_error& error) {
+            const std::string_view message = error.what(), start = "Document reader tests: a document with the ", end = " not implemented";
+            Require(message.starts_with(start) && message.ends_with(end));
+            return std::to_string(index) + " " + std::string(message.substr(start.size(), message.size() - start.size() - end.size()));
+        }
+        return "";
+    };
+    const bool is613 = ProgramWebKitVersion() == WebKitVersion::V613;
+    Require(stop({"<video>", "<p>", "</p>", "<source>", "x"}) == "3 element video");
+    Require(stop({"<audio><p>", "<source>", "</p></audio>", "<source>"}).empty());
+    Require(stop({"<audio>", "<source>"}) == "1 element audio");
+    Require(stop({"<audio>", "<track kind=metadata default src=x>"}) == "1 element track");
+    Require(stop({"<video>", "<track kind=metadata default src=x>"}) == "1 element track");
+    Require(stop({"<video>", "<track kind=metadata default sr", "c=x>"}) == "2 element track");
+    Require(stop({"<video>", "<track kind=captions default src=x>", "a</video>", "<track kind=metadata default src=x>"}).empty());
+    Require(stop({"<object>", "<param>"}) == "1 element object");
+    Require(stop({"<object>", "<embed src=x>"}) == "1 element embed");
+    Require(stop({"<object>", "<b><param></b>", "<img src=x>a</object>"}).empty());
+    Require(stop({"<object>x", "<param name=a>"}) == "1 element object");
+    Require(stop({"<div>", "<param name=a>", "<object></object>"}).empty());
+    Require(stop({"<picture>", "<source srcset=x>", "<b>", "</b>", "<img>"}).empty());
+    Require(stop({"<style>", "@import", " 'x';", "p{}", "</style>"}).empty());
+    Require(stop({"<svg><style>", "@import 'x';", "<g>", "</g>", "</style>"}).empty());
+    Require(stop({"<p>x", "<html lang=a>", "<html manifest=x>"}) == "2 attribute manifest");
+    Require(stop({"<p>x", "<body class=a>", "<body background=x>"}).empty());
+    Require(stop({"<table>", "<tr>", "<embed src=x>"}) == "2 element embed");
+    Require(stop({"<template>", "<embed src=x>", "</template>", "<embed>"}).empty());
+    Require(stop({"<form>", "</form>", "<input type=hidden>", "<input>"}) == (is613 ? "" : "3 element form"));
+    Require(stop({"<button>", "</button>", "<form>"}) == (is613 ? "" : "2 element form"));
+    Require(stop({"<form><b>", "</b></form>", "<frameset>", "</frameset>"}).empty());
+    Require(stop({"<p>", "<audio src=x></audio><frameset>"}) == "1 element audio");
+    Require(stop({"<b background=x><p>", "x</b>", "y"}).empty());
+}
+
+void TestPlacedElements() {
+    const auto placed = [](std::string_view text) {
+        std::string names;
+        const auto note = [&](Dom::Element& element) { names += EncodeUtf8(Dom::UnitsOf(element.tagName->m_localName)) + " "; };
+        const auto document = Dom::CreateDocument(true, {true, false, "Document reader tests", {}, nullptr, {}, note}, {});
+        Html::DocumentParser parser(*document);
+        parser.Append(std::u16string(text.begin(), text.end()));
+        return names;
+    };
+    Require(placed("<p>a<br>b") == "html head body p br ");
+    Require(placed("<b><p>x</b>") == "html head body b p p b ");
+    Require(placed("<b><i><p>x</b>") == "html head body b i p p i b ");
+    Require(placed("<p><html a=b><body c=d>") == "html head body p html body ");
+}
+
+void TestUncheckedElements() {
+    UncheckedElements unchecked;
+    const auto note = [&](Dom::Element& element) { unchecked.elements.emplace_back(&element); };
+    const auto document = Dom::CreateDocument(true, {true, false, "Document reader tests", {}, nullptr, {}, note}, {});
+    Html::DocumentParser parser(*document);
+    const auto check = [&](std::u16string_view text, std::size_t placed, std::size_t left) {
+        parser.Append(text);
+        Require(unchecked.elements.size() == placed);
+        CheckDocument(*document, unchecked, {}, "Document reader tests");
+        Require(unchecked.elements.size() == left);
+    };
+    check(u"<p>a<b>b", 5, 0);
+    check(u"c", 0, 0);
+    check(u"</b><i>d", 1, 0);
+    check(u"<style>p{", 1, 0);
+    check(u"}</style>", 0, 0);
+    unchecked = {};
+}
+
+void TestDocumentsAreFreed() {
+    const auto count = Dom::AllDocumentsMap().KeyCount();
+    for (const std::string_view text : {"<picture><source srcset=a></picture>", "<style>p{", "<svg><style>p{", "<p>x"}) {
+        for (const bool isStopped : {false, true}) {
+            Page page("utf-8");
+            page.Add(text);
+            Require(Dom::AllDocumentsMap().KeyCount() == count + 1);
+            if (isStopped) page.reader.Stop();
+        }
+        Require(Dom::AllDocumentsMap().KeyCount() == count);
+        Dom::Ref<Dom::Document> document;
+        {
+            Page page("utf-8");
+            page.Add(text);
+            document = Dom::Ref<Dom::Document>(&page.reader.Document());
+        }
+        Require(Dom::AllDocumentsMap().KeyCount() == count + 1);
+        document = nullptr;
+        Require(Dom::AllDocumentsMap().KeyCount() == count);
+    }
+    try {
+        Page("utf-8").Add("<video><source>");
+        Require(false);
+    } catch (const std::runtime_error&) {
+    }
+    Require(Dom::AllDocumentsMap().KeyCount() == count);
+}
+
 }  // namespace
 
 int main() {
@@ -204,6 +338,11 @@ int main() {
             TestTitles();
             TestInsecureContent();
             TestStops();
+            TestEncodingOverPieces();
+            TestNeedsOverPieces();
+            TestUncheckedElements();
+            TestPlacedElements();
+            TestDocumentsAreFreed();
         }
         ProgramSdkVersion::Set(0);
     } catch (const std::exception& error) {

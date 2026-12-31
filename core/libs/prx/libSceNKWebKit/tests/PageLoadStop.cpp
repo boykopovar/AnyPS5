@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/tests/PageLoadServer.hpp"
 
 #include <algorithm>
+#include <thread>
 
 namespace {
 
@@ -291,6 +292,12 @@ void TestNeedsInParts() {
         {"<p>x", "<p>y", "the encoding detector", kNoEncoding, "windows-1252", true},
         {"<object da", "ta=x>", "a document with the element object"},
         {"<embed alt='>' src", "=x>", "a document with the element embed"},
+        {"<audio>", "<source src=x>", "a document with the element audio"},
+        {"<video>", "<source src=x>", "a document with the element video"},
+        {"<audio>", "<track kind=metadata default src=x>", "a document with the element track"},
+        {"<video>", "<track kind=metadata default src=x>", "a document with the element track"},
+        {"<object>", "<param name=a value=x>", "a document with the element object"},
+        {"<object>", "<p>x</p></object>", ""},
         {"<meta http-equiv=refresh conte", "nt=0>", "a document with the http-equiv refresh"},
         {"<p>x", "", "the encoding \"shift_jis\"", kNoEncoding, "shift_jis"},
     };
@@ -462,6 +469,48 @@ void TestTextWithoutACharacter() {
     RequireText(contents, "");
 }
 
+void TestNeedInHeldText() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100\r\n\r\n";
+    for (const auto& [text, need] : {std::pair{"<title>T</title><embed src=x>", "element embed"}, {"<img src=x><object data=x></object>", "element object"}, {"<?xml <iframe></iframe><iframe>", "element iframe"}}) {
+        server->Serve("held", {{head + text, true}});
+        NetworkScene scene;
+        scene.RunURL("a.html");
+        SetEncoding(scene, "windows-1252", true);
+        const auto* const shown = &DocumentOf(scene);
+        scene.Take();
+        scene.LoadURL("held");
+        RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the " + std::string(need) + " not implemented");
+        Require(scene.Take().find("\ncommit") == std::string::npos && &DocumentOf(scene) == shown);
+        RequireText(TitleOf(scene), "A");
+    }
+}
+
+void TestStopAfterANeed() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\n\r\n";
+    const auto requireNoOpenAnswer = [] {
+        for (int tries = 0; tries < 1000 && server->waitingAnswers; ++tries) {
+            RunUntilIdle();
+            std::this_thread::sleep_for(1ms);
+        }
+        Require(!server->waitingAnswers);
+    };
+    requireNoOpenAnswer();
+    server->Serve("need", {{head + "<title>T</title><p>x", true, "<embed src=x>"}});
+    NetworkScene scene;
+    scene.LoadURL("need");
+    scene.RunUntil({"\ncommit"});
+    RunUntilIdle();
+    scene.Take();
+    server->SendRest();
+    RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the element embed not implemented");
+    Require(server->waitingAnswers == 1 && scene.Take().find("\nbroken") == std::string::npos);
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+    RequirePart(scene.Take(), "\nbroken WebKitErrorDomain 302 'Load request cancelled' need");
+    requireNoOpenAnswer();
+    RequireText(TitleOf(scene), "T");
+}
+
 void TestTitleThatIsRemoved() {
     ServeInParts("removed", "<div><title>a</title>", "<frameset></frameset>");
     NetworkScene scene;
@@ -501,5 +550,5 @@ void TestSettingsWhileArriving() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestNeedInHeldText, &TestStopAfterANeed, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
 }

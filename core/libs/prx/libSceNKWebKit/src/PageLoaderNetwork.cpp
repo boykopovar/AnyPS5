@@ -380,10 +380,16 @@ void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uin
     load->source.bytes.insert(load->source.bytes.end(), bytes.begin(), bytes.end());
     if (const auto progress = load->progress.Receive(LoadProgress::kDocument, bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
     if (provisionalLoad == load) return webPageCommitArrivingDocument(load);
-    arrivingLoad = nullptr;
-    const auto found = load->content->Read(load->source.bytes, false);
-    arrivingLoad = load;
-    webPageTellWhatParsingFinds(load, found);
+    if (load->content->IsReading()) webPageReadArrivingDocument(load, false);
+}
+
+void PageLoader::webPageReadArrivingDocument(const Load& load, bool isComplete) {
+    try {
+        webPageTellWhatParsingFinds(load, load->content->Read(load->source.bytes, isComplete));
+    } catch (...) {
+        load->content->Break();
+        throw;
+    }
 }
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
@@ -393,7 +399,8 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
         if (error) return webPageEndProvisionalLoad(*error, true);
         webPageCommitArrivingDocument(load);
     }
-    if (arrivingLoad != load) return;
+    if (arrivingLoad != load || !load->content->IsReading()) return;
+    if (!error) webPageReadArrivingDocument(load, true);
     arrivingLoad = nullptr;
     if (error) {
         load->content->Break();
@@ -403,7 +410,6 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
         load->files->documentError = *error;
         webPageCheckFiles(load);
     } else {
-        webPageTellWhatParsingFinds(load, load->content->Read(load->source.bytes, true));
         webPageFinishDocument(load);
     }
     webPageTellNetworkRequests();

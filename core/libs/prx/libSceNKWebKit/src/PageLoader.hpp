@@ -438,6 +438,7 @@ private:
     void webPageReceivedResponsePolicyDecision(const Load& load, bool use);
     void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
+    void webPageReadArrivingDocument(const Load& load, bool isComplete);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
     void webPageShowDocument(const Load& load);
     std::pair<DocumentFindings, DocumentFindings> webPageCommitDocument(const Load& load, bool isComplete);

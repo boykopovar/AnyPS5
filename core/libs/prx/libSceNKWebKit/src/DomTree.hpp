@@ -113,6 +113,7 @@ struct ParserEnvironment {
     std::optional<LoadedPage> page{};
     WebCoreAbi::Settings* settings{};
     std::function<void(const Document& document)> willRemoveBody{};
+    std::function<void(Element& element)> didPlaceElement{};
 };
 
 enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };

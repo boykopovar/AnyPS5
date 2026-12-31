@@ -20,7 +20,13 @@ struct DocumentSettings {
     bool operator==(const DocumentSettings&) const = default;
 };
 
+struct UncheckedElements {
+    std::vector<Dom::Ref<Dom::Element>> elements;
+    bool hasForm = false;
+    bool hasControl = false;
+};
+
 void CheckStyle(std::u16string_view style, const std::string& caller);
-void CheckDocument(const Dom::Document& document, const DocumentSettings& settings, const std::string& caller);
+void CheckDocument(const Dom::Document& document, UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller);
 
 }  // namespace NKWebKit

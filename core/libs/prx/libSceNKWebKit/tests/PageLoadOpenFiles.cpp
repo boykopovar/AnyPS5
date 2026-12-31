@@ -141,6 +141,41 @@ void TestOpenFiles() {
     server->Release();
 }
 
+void TestFilesOfHeldText() {
+    ServeFiles();
+    const std::string files = "<title>Held</title><img src=a.png><style>@import 'b.css';</style><link rel=stylesheet href=c.css>";
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLink: <d.png>; rel=preload; as=image\r\nContent-Length: ";
+    const auto requestsUntilNow = [] {
+        NetworkScene other;
+        RequirePart(other.RunURL("a.html"), "\nfinish");
+        return Sorted(server->TakeRequests());
+    };
+    for (const bool isRefused : {true, false}) {
+        const auto text = files + (isRefused ? "<embed src=x>" : "<p>x"), rest = std::string("<p>y");
+        server->Serve("held.html", {{head + std::to_string(text.size() + rest.size()) + "\r\n\r\n" + text, false, rest}});
+        server->TakeRequests();
+        NetworkScene scene;
+        scene.LoadURL("held.html");
+        if (isRefused) {
+            RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the element embed not implemented");
+            Require(scene.events.find("\ncommit") == std::string::npos);
+            RequireText(requestsUntilNow(), "a.html held.html");
+            server->Release();
+            RequireText(requestsUntilNow(), "a.html");
+            continue;
+        }
+        scene.RunUntil({"\ncommit"});
+        std::string seen;
+        WaitUntil([&] { return (seen += " " + Sorted(server->TakeRequests())).find("d.png") != std::string::npos; }, __LINE__);
+        for (const char* name : {"a.png", "b.css", "c.css"}) Require(seen.find(name) == std::string::npos);
+        RequireText(requestsUntilNow(), "a.html");
+        server->Release();
+        scene.RunUntil({"\nfinish"});
+        RequireText(requestsUntilNow(), "a.html a.png b.css c.css");
+        RequireText(TitleOf(scene), "Held");
+    }
+}
+
 void TestStop() {
     server->Serve("never.png", {Never()});
     server->Serve("never.html", {PageOf("<title>Never</title><img src=never.png>")});
@@ -242,5 +277,5 @@ void TestManySlowFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestStop, &TestLocalFiles, &TestImagesOff, &TestManySlowFiles});
+    RunNetworkTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalFiles, &TestImagesOff, &TestManySlowFiles});
 }

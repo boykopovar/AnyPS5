@@ -65,19 +65,25 @@ std::optional<std::u16string> TitleOf(const Dom::Document& document) {
     return text;
 }
 
-Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller) {
+Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller, const std::shared_ptr<UncheckedElements>& unchecked) {
     const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), {}, settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
         source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), WtfAbi::MakeString(source.policy), WtfAbi::MakeString(source.reportOnlyPolicy), settings.policyBypassingSchemes, source.lastModified};
     if (!source.isMarkup) return Html::CreateTextDocument({true, false, caller, page, pageSettings}, source.url);
-    const auto check = [settings, caller](const Dom::Document& document) { CheckDocument(document, settings, caller); };
-    return Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, check}, source.url);
+    const std::weak_ptr<UncheckedElements> known = unchecked;
+    const auto willRemoveBody = [settings, caller, known](const Dom::Document& document) {
+        if (const auto elements = known.lock()) CheckDocument(document, *elements, settings, caller);
+    };
+    const auto didPlaceElement = [known](Dom::Element& element) {
+        if (const auto elements = known.lock()) elements->elements.emplace_back(&element);
+    };
+    return Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, willRemoveBody, didPlaceElement}, source.url);
 }
 
 }  // namespace
 
 DocumentReader::DocumentReader(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, std::string callerName)
     : settings(settings), caller(std::move(callerName)), decoder(source.encoding, settings.defaultEncoding, source.isMarkup), isMarkup(source.isMarkup),
-      document(CreateDocumentOf(source, settings, pageSettings, caller)), parser(std::make_unique<Html::DocumentParser>(*document)) {
+      document(CreateDocumentOf(source, settings, pageSettings, caller, unchecked)), parser(std::make_unique<Html::DocumentParser>(*document)) {
     document->bParsing = true;
     document->readyState = WebCoreAbi::ReadyStateLoading;
     Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
@@ -87,21 +93,27 @@ DocumentReader::DocumentReader(const DocumentSource& source, const DocumentSetti
 DocumentFindings DocumentReader::Read(std::span<const std::uint8_t> bytes, bool isComplete) {
     const auto insecureContent = Dom::UnsupportedStateOf(*document).insecureContent;
     const bool hadDecided = decoder.HasDecided();
+    const auto knownBefore = KnownEncoding().decodedAs;
     const auto text = decoder.Read(bytes, isComplete);
-    if (!hadDecided && decoder.HasDecided()) {
+    if (hadDecided != decoder.HasDecided() || knownBefore != KnownEncoding().decodedAs) {
         if (isMarkup) RequireEncoding(KnownEncoding(), settings, caller);
         Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
     }
     if (!isMarkup && !text.empty()) parser->BeginPlainText();
     parser->Append(text);
     if (isComplete) parser->Finish();
-    if (isMarkup) CheckDocument(*document, settings, caller);
+    if (isMarkup) CheckDocument(*document, *unchecked, settings, caller);
     if (isComplete) {
         Stop();
         document->readyState = WebCoreAbi::ReadyStateComplete;
     }
     if (insecureContent == Dom::InsecureContent::None) findings.insecureContent = Dom::UnsupportedStateOf(*document).insecureContent;
     return std::exchange(findings, {});
+}
+
+void DocumentReader::Break() {
+    parser.reset();
+    *unchecked = {};
 }
 
 void DocumentReader::Stop() {

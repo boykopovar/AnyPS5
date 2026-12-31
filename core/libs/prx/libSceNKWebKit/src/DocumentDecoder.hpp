@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,26 +17,31 @@ struct DocumentEncoding {
     Encoding decodedAs = Encoding::Unknown;
     bool isDefault = false;
     bool isSupported = true;
-    std::size_t markLength = 0;
 };
 
 class DocumentDecoder {
 public:
     DocumentDecoder(std::u16string encoding, std::u16string defaultEncoding, bool isMarkup);
+    ~DocumentDecoder();
 
     std::u16string Read(std::span<const std::uint8_t> bytes, bool isComplete);
     const DocumentEncoding& KnownEncoding() const { return encoding; }
     bool HasDecided() const { return hasDecided; }
 
 private:
-    bool decide(std::span<const std::uint8_t> bytes, bool isComplete);
+    class MetaSearch;
+
     void useMark(std::span<const std::uint8_t> bytes);
-    bool useDeclared(std::span<const std::uint8_t> bytes, bool isComplete);
+    bool useDeclared(std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> piece);
+    void use(std::u16string declared);
 
     DocumentEncoding encoding;
     bool isMarkup;
+    bool hasCheckedMark = false;
     bool hasDecided = false;
+    std::size_t seenLength = 0;
     std::size_t readLength = 0;
+    std::unique_ptr<MetaSearch> metaSearch;
 };
 
 struct DecodedSheet {

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 namespace NKWebKit {
@@ -115,17 +116,16 @@ bool HasFragment(std::u16string_view address) {
 
 class DocumentCheck {
 public:
-    DocumentCheck(const DocumentSettings& settings, const std::string& caller) : settings(settings), caller(caller) {}
+    DocumentCheck(UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller) : unchecked(unchecked), settings(settings), caller(caller) {}
 
     void Check(const Dom::Document& document) {
-        for (const Node* node = document.firstChild; node; node = Dom::NextInTree(*node, nullptr)) {
-            const auto* element = Dom::As<Element>(node);
-            if (!element) continue;
+        for (const auto& element : std::exchange(unchecked.elements, {})) {
+            if (!Dom::HasFlag(*element, WebCoreAbi::NodeFlagIsConnected)) continue;
             checkAttributes(*element);
             checkElement(*element);
         }
         if (Dom::UnsupportedStateOf(document).hasUncertainFormAction) stop(u"a form action that may be insecure");
-        if (hasForm && hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
+        if (unchecked.hasForm && unchecked.hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
     }
 
 private:
@@ -168,9 +168,12 @@ private:
         case ElementName::HTML_iframe:
         case ElementName::HTML_frame:
             stopAt(element);
+        case ElementName::HTML_source:
+            if (const auto* media = mediaAround(element)) stopAt(*media);
+            return;
         case ElementName::HTML_audio:
         case ElementName::HTML_video:
-            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source) || showsFailedLoad(element)) stopAt(element);
+            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || showsFailedLoad(element)) stopAt(element);
             return;
         case ElementName::HTML_track:
             if (loadsWithoutMedia(element)) stopAt(element);
@@ -179,7 +182,10 @@ private:
             if (has(element, NodeName::srcAttr) || has(element, NodeName::typeAttr)) stopAt(element);
             return;
         case ElementName::HTML_object:
-            if (has(element, NodeName::dataAttr) || has(element, NodeName::typeAttr) || has(element, NodeName::classidAttr) || hasChild(element, ElementName::HTML_param)) stopAt(element);
+            if (has(element, NodeName::dataAttr) || has(element, NodeName::typeAttr) || has(element, NodeName::classidAttr)) stopAt(element);
+            return;
+        case ElementName::HTML_param:
+            if (element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_object)) stopAt(static_cast<const Element&>(*element.parentNode));
             return;
         case ElementName::HTML_link:
             checkLink(element);
@@ -194,15 +200,15 @@ private:
             if (makesShadowRoot(element)) stop(u"the attribute shadowrootmode");
             return;
         case ElementName::HTML_form:
-            hasForm = true;
+            unchecked.hasForm = true;
             return;
         case ElementName::HTML_input:
-            hasControl = hasControl || Lowered(valueOf(element, NodeName::typeAttr)) != u"hidden";
+            if (Lowered(valueOf(element, NodeName::typeAttr)) != u"hidden") unchecked.hasControl = true;
             return;
         case ElementName::HTML_button:
         case ElementName::HTML_select:
         case ElementName::HTML_textarea:
-            hasControl = true;
+            unchecked.hasControl = true;
             return;
         case ElementName::SVG_use:
             if (NamesAnotherDocument(Dom::UnitsOf(addressOf(element)))) stopAt(element);
@@ -218,10 +224,9 @@ private:
         }
     }
 
-    static bool hasChild(const Element& element, ElementName name) {
-        for (const Node* child = element.firstChild; child; child = child->next)
-            if (Dom::HasElementName(*child, name)) return true;
-        return false;
+    static const Element* mediaAround(const Element& element) {
+        const auto* parent = Dom::ParentElement(element);
+        return parent && (Dom::HasElementName(*parent, ElementName::HTML_audio) || Dom::HasElementName(*parent, ElementName::HTML_video)) ? parent : nullptr;
     }
 
     static bool showsFailedLoad(const Element& media) {
@@ -233,8 +238,7 @@ private:
         if (!kind || !Dom::AttributeValue(track, NodeName::defaultAttr) || !has(track, NodeName::srcAttr)) return false;
         const auto name = Lowered(Dom::UnitsOf(kind));
         if (name == u"captions" || name == u"forced" || name == u"subtitles") return false;
-        const auto* parent = track.parentNode;
-        return parent && (Dom::HasElementName(*parent, ElementName::HTML_audio) || Dom::HasElementName(*parent, ElementName::HTML_video));
+        return mediaAround(track);
     }
 
     static bool mayHostShadowRoot(const Element* element) {
@@ -302,10 +306,9 @@ private:
             stop(u"the http-equiv refresh");
     }
 
+    UncheckedElements& unchecked;
     const DocumentSettings& settings;
     const std::string& caller;
-    bool hasForm = false;
-    bool hasControl = false;
 };
 
 }  // namespace
@@ -314,8 +317,8 @@ void CheckStyle(std::u16string_view style, const std::string& caller) {
     CheckStyleText(style, caller, LoadsFragmentAsImage());
 }
 
-void CheckDocument(const Dom::Document& document, const DocumentSettings& settings, const std::string& caller) {
-    DocumentCheck(settings, caller).Check(document);
+void CheckDocument(const Dom::Document& document, UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller) {
+    DocumentCheck(unchecked, settings, caller).Check(document);
 }
 
 }  // namespace NKWebKit
