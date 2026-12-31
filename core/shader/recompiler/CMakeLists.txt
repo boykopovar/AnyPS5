@@ -26,6 +26,7 @@ function(add_shader_recompiler target runtimeTarget)
         set(ENABLE_GLSLANG_BINARIES OFF)
         set(ENABLE_SPIRV ON)
         set(ENABLE_SPVREMAPPER OFF)
+        set(ENABLE_HLSL OFF)
         set(ENABLE_OPT OFF)
         set(ALLOW_EXTERNAL_SPIRV_TOOLS OFF)
 
