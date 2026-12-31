@@ -4866,6 +4866,10 @@ std::uint32_t BindlessAddWrapping(SpirvEmitterState& state, std::uint32_t addres
     return sum;
 }
 
+std::uint32_t BindlessDwordBase(SpirvEmitterState& state, std::uint32_t pointer) {
+    return Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), pointer, BdaConstant(state, ~std::uint64_t{3u}));
+}
+
 std::uint32_t BindlessAddSignedWrapping(SpirvEmitterState& state, std::uint32_t address, std::uint32_t immediate, std::uint32_t& wrapped) {
     const auto delta = static_cast<std::int32_t>(immediate & ~3u);
     if (delta == 0) return address;
@@ -4908,10 +4912,9 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     if (info.address) {
         if (heap.size() != 2u) ctx.Fail(inst, "has a bindless pointer column without its two address dwords");
         auto wrapped = ConstantBool(state, false);
-        auto address = BindlessAddWrapping(state, BindlessPair(state, word(0), word(1)), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))), wrapped);
+        auto address = BindlessAddWrapping(state, BindlessDwordBase(state, BindlessPair(state, word(0), word(1))), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))), wrapped);
         address = BindlessAddSignedWrapping(state, address, info.offset, wrapped);
-        const auto unaligned = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, address, BdaConstant(state, 3u)), BdaConstant(state, 0u));
-        const auto invalid = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalOr, boolean, unaligned, carried), wrapped);
+        const auto invalid = Binary(state, spv::OpLogicalOr, boolean, carried, wrapped);
         const auto count = Select(state, u32, invalid, ConstantU32(state, 0u), ConstantU32(state, info.dwordCount));
         return {address, count, invalid, address, 0u, invalid};
     }
@@ -4977,7 +4980,7 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     };
     const auto addLink = [&](std::uint32_t from, std::uint32_t offset, std::uint32_t immediate) {
         auto linkWrapped = ConstantBool(state, false);
-        const auto sum = BindlessAddSignedWrapping(state, BindlessAddWrapping(state, from, BdaConstant(state, offset & ~3u), linkWrapped), immediate, linkWrapped);
+        const auto sum = BindlessAddSignedWrapping(state, BindlessAddWrapping(state, BindlessDwordBase(state, from), BdaConstant(state, offset & ~3u), linkWrapped), immediate, linkWrapped);
         if (!recording) linkWrapped = Binary(state, spv::OpLogicalAnd, boolean, read, linkWrapped);
         wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, linkWrapped);
         return sum;

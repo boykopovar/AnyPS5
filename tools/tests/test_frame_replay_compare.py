@@ -70,6 +70,18 @@ ANYPS5_HOST_REPORT: 1
 """
 
 
+class RecipeLoadTests(unittest.TestCase):
+    def test_bad_recipe_json_names_the_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recipe.json"
+            path.write_bytes(b"{not json")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                code = runner.main(["validate", str(path)])
+            self.assertEqual(code, 2)
+            self.assertIn(str(path), errors.getvalue())
+
+
 class ReplayFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
