@@ -245,7 +245,8 @@ std::vector<DocumentFile> DocumentFiles::FindNew(std::vector<Dom::Ref<Element>> 
             continue;
         }
         const bool isNew = knownElements.insert(element.Get()).second;
-        if (!isNew && !Dom::HasElementName(*element, ElementName::HTML_body)) continue;
+        const bool mayBeMerged = Dom::HasElementName(*element, ElementName::HTML_html) || Dom::HasElementName(*element, ElementName::HTML_body);
+        if (!isNew && !mayBeMerged) continue;
         readStyleAttribute(*element);
         readElement(*element);
     }
@@ -370,7 +371,7 @@ void DocumentFiles::add(const Element& element, DocumentFile file) {
 
 bool DocumentFiles::matchesMedia(std::u16string_view media, const char* subject) const {
     const auto answer = AnswerForMedia(media);
-    if (answer == MediaAnswer::Unknown) NotImplemented_nid_no_patch((caller + " with " + subject + " for the media "" + EncodeUtf8(media) + """).c_str());
+    if (answer == MediaAnswer::Unknown) NotImplemented_nid_no_patch((caller + " with " + subject + " for the media \"" + EncodeUtf8(media) + "\"").c_str());
     return answer == MediaAnswer::Yes;
 }
 
