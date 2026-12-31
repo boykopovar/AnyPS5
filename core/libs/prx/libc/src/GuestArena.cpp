@@ -114,18 +114,44 @@ std::size_t joinClosestRanges(std::array<std::uintptr_t, 2 * ListedRanges>& list
     }
     return count;
 }
+
+constexpr std::size_t KeptListings = 1024;
+constexpr std::size_t KeptListingBytes = 0x10000;
+
+struct KeptListing {
+    std::uint64_t aliasSerial = 0;
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    WriteRecord record;
+};
+
+KeptListing& keptListing(std::uintptr_t address, std::size_t bytes) {
+    static thread_local std::vector<KeptListing> kept(KeptListings);
+    const auto mixed = (static_cast<std::uint64_t>(address >> 8) ^ (static_cast<std::uint64_t>(bytes) << 20)) * 0x9e3779b97f4a7c15ull;
+    return kept[mixed >> 54];
+}
 #endif
 
 WriteRecord rangedRecord(std::uintptr_t address, std::size_t bytes, bool hostWrite) {
     WriteRecord record{0, hostWrite};
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return record;
 #ifdef _WIN32
+    auto& mappings = WindowsMappings::Get();
+    const auto serial = mappings.AliasSerial();
+    auto* const kept = bytes >= KeptListingBytes ? &keptListing(address, bytes) : nullptr;
+    if (kept != nullptr && kept->aliasSerial == serial && kept->address == address && kept->bytes == bytes) {
+        record = kept->record;
+        record.hostWrite = hostWrite;
+        return record;
+    }
     std::array<std::uintptr_t, 2 * ListedRanges> listed;
     std::size_t count = 0;
-    if (!WindowsMappings::Get().AliasRanges(address, bytes, listed.data(), ListedRanges, &count)) return record;
-    if (count > WriteRanges) count = joinClosestRanges(listed, count);
-    std::copy_n(listed.begin(), 2 * count, record.ranges.begin());
-    record.count = count;
+    if (mappings.AliasRanges(address, bytes, listed.data(), ListedRanges, &count)) {
+        if (count > WriteRanges) count = joinClosestRanges(listed, count);
+        std::copy_n(listed.begin(), 2 * count, record.ranges.begin());
+        record.count = count;
+    }
+    if (kept != nullptr) *kept = {serial, address, bytes, record};
 #endif
     return record;
 }
