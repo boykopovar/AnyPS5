@@ -5957,11 +5957,49 @@ void multisampleTests() {
     queue.context[0x202] = 0x00cc0060;
     const auto decompressPass = DecodeColorMetadataPass(queue);
     Require(decompressPass.has_value() && decompressPass->mode == ColorMetadataPass::Mode::DccDecompress && decompressPass->targets.size() == 1 && decompressPass->targets[0].samples == 4 && decompressPass->targets[0].dccAddress != 0, "a DCC decompress of a 4x multisampled target did not decode");
+    queue.context[0x2f8] = 0x00208002u;
+    for (const auto [control, mode] : {std::pair{0x00cc0020u, ColorMetadataPass::Mode::EliminateFastClear}, std::pair{0x00cc0050u, ColorMetadataPass::Mode::FmaskDecompress}, std::pair{0x00cc0060u, ColorMetadataPass::Mode::DccDecompress}}) {
+        const auto name = "the CB_COLOR_CONTROL 0x" + std::to_string(control >> 4u & 7u) + "0 pass over a 4x target ";
+        queue.context[0x202] = control;
+        for (const auto config : {0x00208002u, 0x20208002u}) {
+            auto rasterized = queue;
+            rasterized.context[0x2f8] = config;
+            const auto multisampledPass = DecodeColorMetadataPass(rasterized);
+            Require(multisampledPass.has_value() && multisampledPass->mode == mode && multisampledPass->targets.size() == 1 && multisampledPass->targets[0].samples == 4, name + "did not decode with a 4x rasterizer");
+        }
+        auto masked = queue;
+        masked.context.erase(0x30e);
+        masked.context.erase(0x30f);
+        Require(DecodeColorMetadataPass(masked).has_value(), name + "did not decode with a 4x rasterizer and unwritten sample masks");
+        for (const auto offset : {0x30eu, 0x30fu}) {
+            masked = queue;
+            masked.context[offset] = 0xfffffffeu;
+            expectFailure([&] { DecodeColorMetadataPass(masked); }, "CB metadata pass with a sample mask");
+        }
+        for (const auto config : {0x00100001u, 0x00300003u}) {
+            auto differing = queue;
+            differing.context[0x2f8] = config;
+            expectFailure([&] { DecodeColorMetadataPass(differing); }, "CB metadata pass over a target whose sample count differs from the rasterizer's");
+        }
+        auto converted = queue;
+        converted.context[0x2f8] |= 0x10u;
+        expectFailure([&] { DecodeColorMetadataPass(converted); }, "coverage conversion or nonstandard multisampling");
+        converted.context[0x2f8] = 0x00108002u;
+        expectFailure([&] { DecodeColorMetadataPass(converted); }, "exposing fewer samples than are rasterized");
+        converted.context[0x2f8] = 0x00200000u;
+        expectFailure([&] { DecodeColorMetadataPass(converted); }, "multisampling or coverage conversion");
+    }
     queue = multisampled();
     queue.context[0x2f8] = 0;
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0060;
     expectFailure([&] { DecodeColorMetadataPass(queue); }, "DCC decompress of a multisampled target without a DCC address");
+    queue = makeState();
+    queue.context[0x0] = 0;
+    queue.context[0x202] = 0x00cc0020;
+    Require(DecodeColorMetadataPass(queue).has_value(), "a fast-clear eliminate of a single-sample target did not decode");
+    queue.context[0x2f8] = 0x00208002u;
+    expectFailure([&] { DecodeColorMetadataPass(queue); }, "CB metadata pass over a target whose sample count differs from the rasterizer's");
     queue = makeState();
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0050;
@@ -17849,6 +17887,14 @@ void compactListRestartTests() {
     Require(CompactListRestart(std::as_writable_bytes(std::span(restartOnly)), 2, 3) == 0, "a draw of only restart indices kept an index");
 }
 
+void meshStripRestartTableTests() {
+    using AgcDriver::Graphics::MeshStripRestartTable;
+    const std::array<std::uint16_t, 6> lines{0, 1, 2, 0xffff, 3, 4};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(lines)), 2, 2) == std::vector<std::uint32_t>{6, 0, 0, 0, 4, 4, 4, 0, 1, 2, 2, 2, 3}, "the lines after a restart in a line strip are numbered wrong");
+    const std::array<std::uint32_t, 8> triangles{0, 1, 2, 3, 0xffffffffu, 4, 5, 6};
+    Require(MeshStripRestartTable(std::as_bytes(std::span(triangles)), 4, 3) == std::vector<std::uint32_t>{8, 0, 0, 0, 0, 5, 5, 5, 5, 0, 1, 2, 2, 2, 2, 3, 3}, "the triangles after a restart in a triangle strip are numbered wrong");
+}
+
 void storeAtFlipTests() {
     using AgcDriver::Graphics::StorageTexture;
     Require(!StorageTexture::StoreAtFlipRequested(nullptr), "an unset APS5_STORE_AT_FLIP stored at each flip");
@@ -22741,6 +22787,7 @@ int main(int argc, char** argv) {
         highestDrawIndexTests();
         drawIndexRangeTests();
         compactListRestartTests();
+        meshStripRestartTableTests();
         storeAtFlipTests();
         storeAtLabelTests();
         nullVertexDescriptorTests();

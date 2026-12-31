@@ -1687,7 +1687,7 @@ std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts) {
 
 namespace {
 
-ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request) {
+ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation) {
     require(part < parts.programs.size(), "split table call part is out of range");
     std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> program;
     {
@@ -1695,6 +1695,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
         program = parts.programs[part];
     }
     if (program == nullptr) {
+        const PipelineBuildClockPause pause(pausePreparation);
         require(parts.frame != nullptr && part - 1u < parts.callees->size(), "split table call part has no program");
         auto built = std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(ShaderRecompiler::BuildTableCallContinuationCallee(*parts.frame, (*parts.callees)[part - 1u]));
         std::lock_guard lock(parts.mutex);
@@ -1715,7 +1716,10 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
             handle = parts.handles[part];
         }
         if (handle != nullptr) break;
-        auto prepared = PrepareShaderWithDiagnostics(source);
+        auto prepared = [&] {
+            const PipelineBuildClockPause pause(pausePreparation);
+            return PrepareShaderWithDiagnostics(source);
+        }();
         std::lock_guard lock(parts.mutex);
         if (parts.samples[part] != std::pair{source.context.convertedSamples, source.context.layerRowSamples}) continue;
         if (parts.handles[part] == nullptr) parts.handles[part] = std::move(prepared);
@@ -1726,6 +1730,14 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
     auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle);
     if (!invocation.has_value()) throw std::runtime_error("AGC driver: a split table call part does not match its prepared shader");
     return std::move(*invocation);
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeSplitTableCallPart(const ShaderRecompiler::PreparedShaderInvocation& invocation, const ShaderRecompiler::ResourceCapture& capture, bool pausePreparation) {
+    if (pausePreparation && PipelineBuildClockPause::Enabled()) {
+        if (auto memoized = invocation.MaterializeIfMemoized(capture)) return memoized;
+    }
+    const PipelineBuildClockPause pause(pausePreparation);
+    return invocation.Materialize(capture);
 }
 
 constexpr std::size_t ParallelStackBytes = 64u << 20u;
@@ -1793,14 +1805,10 @@ void RunParallel(std::size_t count, const std::function<void(std::size_t)>& work
 
 SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation) {
     while (true) {
-        auto invocation = [&] {
-            const PipelineBuildClockPause pause(pausePreparation);
-            return SplitTableCallPartInvocation(parts, part, request);
-        }();
+        auto invocation = SplitTableCallPartInvocation(parts, part, request, pausePreparation);
         try {
             auto capture = memory.Capture(invocation);
-            const PipelineBuildClockPause pause(pausePreparation);
-            return {capture, invocation.Materialize(*capture)};
+            return {capture, MaterializeSplitTableCallPart(invocation, *capture, pausePreparation)};
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (invocation.Request().context.convertedSamples) throw;
             std::lock_guard lock(parts.mutex);
@@ -1824,10 +1832,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     const auto compile = [&](std::size_t part) {
         DrawPipeline::Active() = pipelined;
         try {
-            {
-                const PipelineBuildClockPause pause(pausePreparation);
-                invocations[part] = SplitTableCallPartInvocation(parts, which[part], request);
-            }
+            invocations[part] = SplitTableCallPartInvocation(parts, which[part], request, pausePreparation);
             compiled[part].capture = memories[part]->Capture(*invocations[part]);
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             retry[part] = 1;
@@ -1840,8 +1845,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
             return;
         }
         try {
-            const PipelineBuildClockPause pause(pausePreparation);
-            compiled[part].result = invocations[part]->Materialize(*compiled[part].capture);
+            compiled[part].result = MaterializeSplitTableCallPart(*invocations[part], *compiled[part].capture, pausePreparation);
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             sampled[part] = 1;
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {

@@ -183,8 +183,21 @@ def linked_operations(rows):
         while current is not None:
             path.append(current)
             current = previous.get(current)
-    return dict(operations=rows, links=links, external=external, critical_path=path[::-1],
-                path_work_us=max(costs.values(), default=0))
+    path.reverse()
+    if path:
+        path_elapsed = rows[path[-1]]["end_us"] - rows[path[0]]["start_us"]
+        path_gap = sum(rows[target]["start_us"] - rows[source]["end_us"]
+                       for source, target in zip(path, path[1:]))
+        if not math.isfinite(path_elapsed):
+            raise ValueError("critical path has a nonfinite elapsed span")
+        if not math.isfinite(path_gap):
+            raise ValueError("critical path has a nonfinite accumulated gap")
+    else:
+        path_elapsed = 0
+        path_gap = 0
+    return dict(operations=rows, links=links, external=external, critical_path=path,
+                path_work_us=max(costs.values(), default=0), path_elapsed_us=path_elapsed,
+                path_gap_us=path_gap)
 
 
 def dot(result):

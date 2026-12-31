@@ -6304,6 +6304,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
         for (std::uint32_t layer = first; layer < first + count; ++layer) layerBeneath[layer] = layerBeneath[layer] && layerPending[layer];
         layerPending.SetRange(first, count, true);
     }
+    if (count != 0) GuestMemory::NoteGpuWrite(layerBegin(first), static_cast<std::size_t>(layerBegin(first + count - 1) + layerBytes(first + count - 1) - layerBegin(first)));
     const auto pendingSince = GuestMemory::TrackerGeneration();
     StampUnkeptUnits(keptAtUnwatch, {descriptor.baseAddress, trackedLayerBytes, guestBytes}, layerGeneration, layerPendingSince, first, count, pendingSince);
     if (layerResultsSince.size() != trackedLayers) layerResultsSince.assign(trackedLayers, 0);

@@ -310,6 +310,7 @@
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
+#include "prx/libSceNKWebKit/src/MixedContent.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -794,6 +795,7 @@ void AttributeAdded(Element& element, const Attribute& attribute) {
     if (!attribute.value) return;
     if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
     if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
+    if (IsAttributeNamed(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
     const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
     if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
     if (IsAttributeNamed(attribute, NodeName::nameAttr)) {
