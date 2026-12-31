@@ -24,9 +24,10 @@ struct LoadedDocument {
     DecodedDocument decoded;
     Dom::Ref<Dom::Document> document;
     std::optional<std::u16string> title;
+    Dom::InsecureContent insecureContent{};
 };
 
-LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, const std::string& caller);
+LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller);
 void RequireEncoding(const DecodedDocument& decoded, const DocumentSettings& settings, const std::string& caller);
 
 }  // namespace NKWebKit

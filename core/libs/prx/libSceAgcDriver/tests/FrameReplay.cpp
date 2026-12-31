@@ -1552,12 +1552,15 @@ void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
 
     flip();
     auto* const gate = layout.label + 1;
+    auto* const landed = layout.label + 2;
     auto* const control = submitRewound(layout.firstCommands, [&](CommandBuffer& buffer) {
         sceAgcDcbWaitRegMem(&buffer, 0, 3, 0, 0, gate, Done, 0xffffffffu, 0);
         sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
+        writeDone(buffer, landed);
     }, [&](CommandBuffer& buffer) { writeDone(buffer, layout.label); });
     std::atomic_ref<std::uint32_t>(*gate).store(Done, std::memory_order_release);
-    waitUntil([&] { return equal(layout.firstTarget, copied); }, "the copy before the REWIND did not land");
+    waitUntil([&] { return std::atomic_ref<std::uint32_t>(*landed).load(std::memory_order_acquire) == Done; }, "the copy before the REWIND did not land");
+    check(equal(layout.firstTarget, copied), "the label after the copy before the REWIND landed ahead of the copy");
     std::memcpy(layout.firstTarget, stored.data(), stored.size());
     flip();
     release(control);
@@ -2352,7 +2355,12 @@ void testQueueBusyPastPacing(const std::filesystem::path& tool) {
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
-    check(replayed(tool, checkCapture(0), layout.firstTarget, DataBytes, " --pace-timeout-ms 1") == copied, "the replay gave up pacing or released the compute queue while the graphics queue was still copying");
+    const auto capture = checkCapture(0);
+    check(replayed(tool, capture, layout.firstTarget, DataBytes, " --pace-timeout-ms 1") == copied, "the replay gave up pacing or released the compute queue while the graphics queue was still copying");
+    const auto log = capture / "busy.log";
+    const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --pace-timeout-ms 0 --busy-timeout-ms 0 2> \"" + log.string() + "\"");
+    const auto text = readFile(log);
+    check(code != 0 && std::string_view(reinterpret_cast<const char*>(text.data()), text.size()).find("agc_frame_replay: frame replay: ") != std::string_view::npos, "the replay waited for a busy queue past --busy-timeout-ms");
 }
 
 std::filesystem::path withDeltaByte(const std::filesystem::path& capture, const std::uint32_t* beside, std::uint32_t besideValue, const std::uint32_t* address, std::byte value) {
