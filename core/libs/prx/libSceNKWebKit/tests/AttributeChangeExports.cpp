@@ -568,6 +568,43 @@ void TestAttributeMaps() {
     Require(NodeResult(_ZN7WebCore12NamedNodeMap15removeNamedItemERKN3WTF10AtomStringE(empty, &id)).error == NotFoundError);
 }
 
+bool IsMuted(const Element* media) {
+    return _ZNK7WebCore16HTMLMediaElement5mutedEv(media);
+}
+
+void TestMutedMedia() {
+    const auto document = Parse(u"<div id=d><video id=v></video><audio id=a muted></audio></div><p id=p>");
+    Element* video = ById(*document, "v");
+    Element* audio = ById(*document, "a");
+    Require(Set(video, "muted", "") == NoError && Has(video, "id=v muted=") && !IsMuted(video));
+    Require(Remove(audio, "muted") && Has(audio, "id=a") && IsMuted(audio));
+    Element* parent = ById(*document, "p");
+    for (Element* media : {video, audio}) {
+        const Ref<Node> kept(media);
+        Dom::ParserRemoveChild(*media->parentNode, *media);
+        Require(IsMuted(media) == (media == audio));
+        Dom::ParserAppendChild(*parent, *media);
+        Require(IsMuted(media) == (media == audio));
+    }
+
+    for (const ElementName name : {ElementName::HTML_video, ElementName::HTML_audio}) {
+        for (int round = 0; round < 8; ++round) {
+            const bool isMuted = round % 2;
+            const auto media = Create(*document, name);
+            Require(!IsMuted(media.Get()) && Set(media.Get(), "muted", "x") == NoError && IsMuted(media.Get()) && Remove(media.Get(), "muted") && !IsMuted(media.Get()));
+            if (isMuted) Set(media.Get(), "muted", "");
+            const auto inner = Create(*document, ElementName::HTML_b);
+            Dom::ParserAppendChild(*inner, *media);
+            if (isMuted) Remove(media.Get(), "muted");
+            else Set(media.Get(), "muted", "");
+            Require(IsMuted(media.Get()) == isMuted);
+            Dom::ParserAppendChild(*parent, *inner);
+            Require(IsMuted(media.Get()) == isMuted);
+            Dom::ParserRemoveChild(*parent, *inner);
+        }
+    }
+}
+
 void TestLifetimes() {
     const auto document = Parse(u"<p id=a title=x>");
     const auto other = Parse(u"<p id=b title=y>");
@@ -722,6 +759,7 @@ void Tests() {
     TestAttributeNodes();
     TestNodesWithTheSameLocalName();
     TestAttributeMaps();
+    TestMutedMedia();
     TestLifetimes();
     TestPagesWithoutALoad();
     TestLoadedPages();

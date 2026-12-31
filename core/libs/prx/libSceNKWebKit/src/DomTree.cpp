@@ -312,6 +312,7 @@
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/HtmlFormControls.hpp"
 #include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
+#include "prx/libSceNKWebKit/src/HtmlMediaState.hpp"
 #include "prx/libSceNKWebKit/src/MixedContent.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
@@ -626,6 +627,7 @@ void NotifyChildInserted(ContainerNode& parent, Node& child) {
         InsertedIntoAncestor(*const_cast<Node*>(node), change, parent);
         auto* element = const_cast<Element*>(As<Element>(node));
         if (element && IsFormAssociated(*element)) FormControlInserted(*element);
+        if (element) KeepMediaState(*element);
     }
 }
 
@@ -711,6 +713,7 @@ void DestroyElementData(ElementData* data) {
 void DestroyElement(Node& node, DeletionQueue& queue) {
     auto& element = static_cast<Element&>(node);
     ForgetFormOwner(element);
+    ForgetMediaState(element);
     RemoveDetachedChildren(element, queue);
     DestroyRareData(element);
     DestroyElementData(std::exchange(element.elementData, nullptr));
