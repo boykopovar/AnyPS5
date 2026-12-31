@@ -7,13 +7,16 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace NKWebKit {
+
+class PageLoader;
 
 class Preferences final : public ObjectOf<ObjectType::Preferences> {
 public:
     using StringValue = std::optional<std::u16string>;
-    using Value = std::variant<std::monostate, bool, std::uint32_t, double, StringValue>;
+    using Value = std::variant<bool, std::uint32_t, double, StringValue, std::monostate>;
 
     explicit Preferences(StringValue identifier = std::nullopt);
     Preferences(const Preferences& other);
@@ -22,15 +25,23 @@ public:
     double GetDouble(std::u16string_view key) const;
     StringValue GetString(std::u16string_view key) const;
     void Set(std::u16string_view key, Value value);
-    void SetFeature(std::u16string_view key, bool value);
+    void SetExperimentalFeature(std::u16string_view key, bool value);
+    static bool WasKeygenElementEnabled();
+    void SetInternalDebugFeature(std::u16string_view key, bool value);
     void EnableAllExperimentalFeatures();
     void ResetAllInternalDebugFeatures();
+    Retained<Preferences> ExactCopy() const;
+    void AddPage(PageLoader& page) { pages.push_back(&page); }
+    void RemovePage(PageLoader& page) { std::erase(pages, &page); }
 
 private:
+    bool assign(std::u16string_view key, Value value);
+    void didChange() const;
     const Value* findValue(std::u16string_view key, std::size_t type) const;
     StringValue identifier;
     std::map<std::u16string, Value, std::less<>> values;
     std::map<std::u16string, Value, std::less<>> overriddenDefaults;
+    std::vector<PageLoader*> pages;
 };
 
 }  // namespace NKWebKit

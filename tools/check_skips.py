@@ -21,7 +21,10 @@ NO_RAW_SOCKET = re.compile(r"skipped,.*cannot create a raw socket", re.IGNORECAS
 
 HIGH_REFRESH_LIMITATION = re.compile(r"current display does not provide 120 Hz", re.IGNORECASE)
 DEVICE_LOG_SOURCE = re.compile(r"\[[^\]]*:\d+ [^\]]*\] ")
-DEVICE_LOG_SUBSYSTEM = re.compile(r"\[(?:detile|float-controls|gpu|pipeline-cache|pipeline-journal|shader-disk-cache|time|write-watch)\] ")
+DEVICE_LOG_SUBSYSTEM = re.compile(
+    r"\[(?:barycentrics|detile|float-controls|gpu|lane-operations|pipeline-cache|pipeline-journal|shader-disk-cache|time|write-watch)\] "
+    r"|\[features\] (?!manifest failed)"
+    r"|\[image-lod\] (?!.*the probe is inconclusive)")
 VULKAN_LOADER_LOG = re.compile(r"\[Vulkan Loader\] (?:(?:DEBUG|INFO|WARNING) \| )?(?:LAYER|DRIVER):(?:\s|$)")
 HDR_OUTPUT_STATUS = re.compile(
     r"\[videoout\] HDR output (?:available: peak [0-9]+\.[0-9] nits, full frame [0-9]+\.[0-9] nits, black [0-9]+\.[0-9]{4} nits"
@@ -111,7 +114,11 @@ def skips(path, require_tests=False):
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name!r}")
         skipped = case.find("skipped")
-        ctest_skip = skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
+        if skipped is not None and (status == "fail" or case.find("failure") is not None or case.find("error") is not None):
+            raise ValueError(f"{path}: testcase {name!r} is both skipped and failed")
+        if len(case.findall("skipped")) > 1:
+            raise ValueError(f"{path}: testcase {name!r} has more than one skipped record")
+        ctest_skip =skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
         if status == "disabled" or (status == "notrun" and not ctest_skip):
             raise ValueError(f"{path}: testcase {name!r} is {status} and was not run")
         if skipped is None:

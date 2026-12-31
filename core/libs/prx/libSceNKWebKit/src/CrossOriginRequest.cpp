@@ -148,6 +148,7 @@ using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::HttpAbi::ProgramHeaderName;
 using NKWebKit::HttpAbi::UncommonHeader;
+using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
@@ -155,6 +156,8 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
@@ -175,20 +178,14 @@ struct RawCommonHeader {
     StringImpl* value{nullptr};
 };
 
-struct PrimaryRequestFlags {
-    bool isTopSite : 1;
-    bool allowCookies : 1;
-    bool isAppInitiated : 1;
-    bool privacyProxyFailClosedForUnreachableNonMainHosts : 1;
-    bool useAdvancedPrivacyProtections : 1;
-};
-
-struct UpdatedRequestFlags {
-    bool resourceRequestUpdated : 1;
-    bool platformRequestUpdated : 1;
-    bool resourceRequestBodyUpdated : 1;
-    bool platformRequestBodyUpdated : 1;
-    bool hiddenFromInspector : 1;
+struct RequestPlaces {
+    std::size_t size;
+    std::size_t headerFields;
+    std::size_t cookiesByte;
+    std::uint8_t allowCookies;
+    std::size_t updatedByte;
+    std::uint8_t resourceRequestUpdated;
+    std::uint8_t platformRequestUpdated;
 };
 
 static_assert(std::is_trivially_copyable_v<StringImpl>);
@@ -196,16 +193,17 @@ static_assert(std::is_trivially_copyable_v<RawHeaderMap>);
 static_assert(sizeof(RawHeaderMap) == sizeof(HTTPHeaderMap));
 static_assert(std::is_trivially_copyable_v<RawCommonHeader>);
 static_assert(sizeof(RawCommonHeader) == sizeof(CommonHeader));
-static_assert(std::is_trivially_copyable_v<PrimaryRequestFlags>);
-static_assert(sizeof(PrimaryRequestFlags) == 1);
-static_assert(std::is_trivially_copyable_v<UpdatedRequestFlags>);
-static_assert(sizeof(UpdatedRequestFlags) == 1);
 
-constexpr std::size_t kPrimaryFlagsByteOffset = offsetof(ResourceRequestBase, requester) + sizeof(std::uint8_t);
-constexpr std::size_t kUpdatedFlagsByteOffset =
-    offsetof(ResourceRequestBase, inspectorInitiatorNodeIdentifier) + sizeof(std::optional<int>);
-static_assert(kPrimaryFlagsByteOffset == 148);
-static_assert(kUpdatedFlagsByteOffset == 184);
+constexpr std::size_t EndOfNodeIdentifier616 = offsetof(ResourceRequestBase, inspectorInitiatorNodeIdentifier) + sizeof(std::optional<int>);
+constexpr std::size_t EndOfEarlierNodeIdentifier = offsetof(LegacyResourceRequestBase, inspectorInitiatorNodeIdentifier) + sizeof(NKWebKit::WebCoreAbi::LegacyOptionalInt32);
+constexpr RequestPlaces Places616{sizeof(ResourceRequestBase), offsetof(ResourceRequestBase, httpHeaderFields), offsetof(ResourceRequestBase, requester) + 1, 0x02, EndOfNodeIdentifier616, 0x01, 0x02};
+constexpr RequestPlaces EarlierPlaces{sizeof(LegacyResourceRequestBase), offsetof(LegacyResourceRequestBase, httpHeaderFields), EndOfEarlierNodeIdentifier, 0x01, EndOfEarlierNodeIdentifier, 0x02, 0x04};
+static_assert(Places616.size == 192 && Places616.headerFields == 96 && Places616.cookiesByte == 148 && Places616.updatedByte == 184);
+static_assert(EarlierPlaces.size == 184 && EarlierPlaces.headerFields == 112 && EarlierPlaces.cookiesByte == 180);
+
+const RequestPlaces& PlacesOfProgram() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616 ? Places616 : EarlierPlaces;
+}
 
 void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char* function) {
     if (!size) return;
@@ -268,6 +266,18 @@ struct PlannedReleaseState {
     unsigned hashAndFlags;
 };
 
+void ValidateGuestStringReadable(const StringImpl* guestImpl, const char* function) {
+    if (!guestImpl) return;
+    const StringImpl header = ReadGuestStringImpl(guestImpl, function);
+    if (!header.length) return;
+    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
+    const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
+    const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
+    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
+}
+
 void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& states, const char* function, unsigned depth = 0) {
     if (!impl) return;
     if (depth >= 64u) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -289,8 +299,9 @@ void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& 
         return;
     }
     state->refCount = 0u;
-    if ((state->hashAndFlags & 48u) != 0u || (state->hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
+    if ((state->hashAndFlags & kStringImplFlagSymbol) != 0u || (state->hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if ((state->hashAndFlags & kStringImplFlagAtom) != 0u) ValidateGuestStringReadable(impl, function);
     if ((state->hashAndFlags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
         StringImpl* owner = nullptr;
@@ -298,18 +309,6 @@ void ValidatePlannedRelease(StringImpl* impl, std::vector<PlannedReleaseState>& 
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         if (owner) ValidatePlannedRelease(owner, states, function, depth + 1u);
     }
-}
-
-void ValidateGuestStringReadable(const StringImpl* guestImpl, const char* function) {
-    if (!guestImpl) return;
-    const StringImpl header = ReadGuestStringImpl(guestImpl, function);
-    if (!header.length) return;
-    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
-    const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
-    const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
-    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
 }
 
 void ValidateGuestHeaderMapModifiable(const void* guestHeaderMap, const char* function) {
@@ -479,27 +478,34 @@ bool IsSafeHeader(HTTPHeaderName name, const String& value) {
     }
 }
 
-void EnsureRequestUpdated(const ResourceRequestBase* request, const char* function) {
-    UpdatedRequestFlags flags{};
-    if (!GuestCopyIn_nid_no_patch(&flags, reinterpret_cast<const unsigned char*>(request) + kUpdatedFlagsByteOffset, sizeof(flags)))
+std::uint8_t RequestByte(const void* request, std::size_t offset, const char* function) {
+    std::uint8_t byte = 0;
+    if (!GuestCopyIn_nid_no_patch(&byte, static_cast<const unsigned char*>(request) + offset, sizeof(byte)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (!flags.resourceRequestUpdated) throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceRequest is not implemented");
+    return byte;
 }
 
-void ClearPlatformRequestUpdated(ResourceRequestBase* request, const char* function) {
-    UpdatedRequestFlags flags{};
-    auto* flagByte = reinterpret_cast<unsigned char*>(request) + kUpdatedFlagsByteOffset;
-    if (!GuestCopyIn_nid_no_patch(&flags, flagByte, sizeof(flags)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    flags.platformRequestUpdated = false;
-    if (!GuestCopyOut_nid_no_patch(flagByte, &flags, sizeof(flags)))
+void SetRequestFlag(void* request, std::size_t offset, std::uint8_t mask, bool value, const char* function) {
+    const std::uint8_t before = RequestByte(request, offset, function);
+    const auto after = static_cast<std::uint8_t>(value ? before | mask : before & ~mask);
+    if (!GuestCopyOut_nid_no_patch(static_cast<unsigned char*>(request) + offset, &after, sizeof(after)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
-void RemoveRequestHeader(ResourceRequestBase* request, HTTPHeaderName name, const char* function) {
-    EnsureRequestUpdated(request, function);
+void MarkRequestUpdated(void* request, const char* function) {
+    const RequestPlaces& places = PlacesOfProgram();
+    SetRequestFlag(request, places.updatedByte, places.resourceRequestUpdated, true, function);
+}
+
+void ClearPlatformRequestUpdated(void* request, const char* function) {
+    const RequestPlaces& places = PlacesOfProgram();
+    SetRequestFlag(request, places.updatedByte, places.platformRequestUpdated, false, function);
+}
+
+void RemoveRequestHeader(void* request, HTTPHeaderName name, const char* function) {
+    MarkRequestUpdated(request, function);
     _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(
-        reinterpret_cast<HTTPHeaderMap*>(reinterpret_cast<unsigned char*>(request) + offsetof(ResourceRequestBase, httpHeaderFields)),
+        reinterpret_cast<HTTPHeaderMap*>(static_cast<unsigned char*>(request) + PlacesOfProgram().headerFields),
         name);
     ClearPlatformRequestUpdated(request, function);
 }
@@ -545,12 +551,12 @@ bool IsSimpleRequestImpl(const String* method, const HTTPHeaderMap* headers, con
     return true;
 }
 
-void CleanHeadersImpl(ResourceRequestBase* request, std::uint8_t headersToKeep, const char* function) {
+void CleanHeadersImpl(void* request, std::uint8_t headersToKeep, const char* function) {
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
-    RequireReadableGuestBytes(request, sizeof(ResourceRequestBase), function);
-    RequireWritableGuestBytes(request, sizeof(ResourceRequestBase), function);
-    EnsureRequestUpdated(request, function);
-    ValidateGuestHeaderMapModifiable(reinterpret_cast<const unsigned char*>(request) + offsetof(ResourceRequestBase, httpHeaderFields), function);
+    const RequestPlaces& places = PlacesOfProgram();
+    RequireReadableGuestBytes(request, places.size, function);
+    RequireWritableGuestBytes(request, places.size, function);
+    ValidateGuestHeaderMapModifiable(static_cast<const unsigned char*>(request) + places.headerFields, function);
     if (!(headersToKeep & NKWebKit::CorsAbi::KeepContentType)) {
         const String contentType = _ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(request);
         if (contentType.impl && !IsSafeHeader(HTTPHeaderName::ContentType, contentType))
@@ -560,47 +566,44 @@ void CleanHeadersImpl(ResourceRequestBase* request, std::uint8_t headersToKeep, 
     if (!(headersToKeep & NKWebKit::CorsAbi::KeepOrigin)) _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(request);
     if (!(headersToKeep & NKWebKit::CorsAbi::KeepUserAgent)) RemoveRequestHeader(request, HTTPHeaderName::UserAgent, function);
     if (!(headersToKeep & NKWebKit::CorsAbi::KeepAcceptEncoding)) RemoveRequestHeader(request, HTTPHeaderName::AcceptEncoding, function);
+    const NKWebKit::WebKitVersion version = NKWebKit::ProgramWebKitVersion();
+    if (version == NKWebKit::WebKitVersion::V610) return;
     if (!(headersToKeep & NKWebKit::CorsAbi::KeepCacheControl)) RemoveRequestHeader(request, HTTPHeaderName::CacheControl, function);
+    if (version != NKWebKit::WebKitVersion::V616) return;
     RemoveRequestHeader(request, HTTPHeaderName::SecFetchDest, function);
     RemoveRequestHeader(request, HTTPHeaderName::SecFetchMode, function);
     RemoveRequestHeader(request, HTTPHeaderName::SecFetchSite, function);
 }
 
-void UpdateRequestImpl(ResourceRequestBase* request, SecurityOrigin* securityOrigin, std::uint8_t storedCredentialsPolicy, const char* function) {
+void UpdateRequestImpl(void* request, SecurityOrigin* securityOrigin, std::uint8_t storedCredentialsPolicy, const char* function) {
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    RequireReadableGuestBytes(request, sizeof(ResourceRequestBase), function);
-    RequireWritableGuestBytes(request, sizeof(ResourceRequestBase), function);
+    const RequestPlaces& places = PlacesOfProgram();
+    RequireReadableGuestBytes(request, places.size, function);
+    RequireWritableGuestBytes(request, places.size, function);
     RequireReadableGuestBytes(securityOrigin, sizeof(SecurityOrigin), function);
-    EnsureRequestUpdated(request, function);
 
     StringImpl* urlImpl = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&urlImpl, reinterpret_cast<const unsigned char*>(request) + offsetof(ResourceRequestBase, url), sizeof(urlImpl)))
+    if (!GuestCopyIn_nid_no_patch(&urlImpl, request, sizeof(urlImpl)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     if (urlImpl) {
         ValidateGuestStringReadable(urlImpl, function);
         std::vector<PlannedReleaseState> urlReleaseStates;
         ValidatePlannedRelease(urlImpl, urlReleaseStates, function);
     }
-    ValidateGuestHeaderMapModifiable(reinterpret_cast<const unsigned char*>(request) + offsetof(ResourceRequestBase, httpHeaderFields), function);
+    ValidateGuestHeaderMapModifiable(static_cast<const unsigned char*>(request) + places.headerFields, function);
 
     CopiedSecurityOrigin copiedOrigin;
     CopyGuestSecurityOrigin(securityOrigin, copiedOrigin, function);
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(copiedOrigin.get());
 
     _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(request);
-    PrimaryRequestFlags primaryFlags{};
-    auto* primaryFlagByte = reinterpret_cast<unsigned char*>(request) + kPrimaryFlagsByteOffset;
-    if (!GuestCopyIn_nid_no_patch(&primaryFlags, primaryFlagByte, sizeof(primaryFlags)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (primaryFlags.allowCookies) {
-        const bool allowCookies = storedCredentialsPolicy == NKWebKit::CorsAbi::StoredCredentialsUse;
-        if (primaryFlags.allowCookies != allowCookies) {
-            primaryFlags.allowCookies = allowCookies;
-            if (!GuestCopyOut_nid_no_patch(primaryFlagByte, &primaryFlags, sizeof(primaryFlags)))
-                NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-            ClearPlatformRequestUpdated(request, function);
-        }
+    const bool allowsCookies = RequestByte(request, places.cookiesByte, function) & places.allowCookies;
+    const bool allowCookies = storedCredentialsPolicy == NKWebKit::CorsAbi::StoredCredentialsUse;
+    const bool onlyTakesCookiesAway = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+    if (allowsCookies != allowCookies && (allowsCookies || !onlyTakesCookiesAway)) {
+        SetRequestFlag(request, places.cookiesByte, places.allowCookies, allowCookies, function);
+        ClearPlatformRequestUpdated(request, function);
     }
     _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(request, HTTPHeaderName::Origin, &origin);
 }
@@ -617,11 +620,11 @@ extern "C" bool APS5_VABI _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6
 }
 
 extern "C" void APS5_VABI _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(
-    ResourceRequestBase* request, std::uint8_t headersToKeep) {
+    void* request, std::uint8_t headersToKeep) {
     CleanHeadersImpl(request, headersToKeep, __func__);
 }
 
 extern "C" void APS5_VABI _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(
-    ResourceRequestBase* request, SecurityOrigin* securityOrigin, std::uint8_t storedCredentialsPolicy) {
+    void* request, SecurityOrigin* securityOrigin, std::uint8_t storedCredentialsPolicy) {
     UpdateRequestImpl(request, securityOrigin, storedCredentialsPolicy, __func__);
 }

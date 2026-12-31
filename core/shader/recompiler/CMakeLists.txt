@@ -26,6 +26,7 @@ function(add_shader_recompiler target runtimeTarget)
         set(ENABLE_GLSLANG_BINARIES OFF)
         set(ENABLE_SPIRV ON)
         set(ENABLE_SPVREMAPPER OFF)
+        set(ENABLE_HLSL OFF)
         set(ENABLE_OPT OFF)
         set(ALLOW_EXTERNAL_SPIRV_TOOLS OFF)
 
@@ -44,6 +45,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/StereoGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaOpcode.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/src/RdnaProgram.cpp
@@ -285,6 +287,11 @@ function(add_shader_recompiler target runtimeTarget)
             BdaAbi::WrittenBufferBytes
             BdaAbi::WrittenPageCount
             BuildBarycentricGeometryShader
+            TryBuildBarycentricGeometryShader
+            BuildStereoGeometryShader
+            StereoGeometryRoute
+            SharedStereoGeometryShader
+            SharedStereoGeometryShaderCount
             BuildBarycentricTessellationShaders
             BuildPreparedShaderKey
             BuildRectListShaders
@@ -321,6 +328,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::RuntimeGraphicsFields
+            PipelineSpecialization::RuntimeGraphicsFieldsValue
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
@@ -383,8 +391,12 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::PipelineJournalName
             ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::ReadScope
+            ShaderDiskCache::ReleaseRead
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::SwitchKey
+            RecompileCacheKey::Build
             PipelineSpecialization::RuntimeDescriptorFields
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
@@ -437,6 +449,7 @@ function(add_shader_recompiler target runtimeTarget)
     add_custom_command(
             OUTPUT "${shaderCacheVersionSource}"
             COMMAND ${CMAKE_COMMAND}
+            -DSHADER_CACHE_STEP=version
             "-DROOT=${PROJECT_SOURCE_DIR}"
             "-DLIST_FILE=${shaderCacheListFile}"
             "-DRECOMPILER_DIR=${CMAKE_CURRENT_FUNCTION_LIST_DIR}"
@@ -444,11 +457,28 @@ function(add_shader_recompiler target runtimeTarget)
             "-DEXTRA=${shaderCacheExtra}"
             "-DOUTPUT=${shaderCacheVersionSource}"
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCacheVersion.cmake"
-            DEPENDS ${shaderCacheRecompilerSources} ${shaderCacheGuardSources} ${shaderCacheSubmoduleStamps} "${shaderCacheListFile}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCacheVersion.cmake"
+            DEPENDS ${shaderCacheRecompilerSources} ${shaderCacheSubmoduleStamps} "${shaderCacheListFile}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCacheVersion.cmake"
             COMMENT "Hashing the shader recompiler sources for the shader disk cache"
             VERBATIM
     )
     target_sources(${target} PRIVATE "${shaderCacheVersionSource}")
+    if(shaderCacheGuardSources)
+        set(shaderCacheGuardStamp "${shaderCacheGeneratedDir}/guard.stamp")
+        add_custom_command(
+                OUTPUT "${shaderCacheGuardStamp}"
+                COMMAND ${CMAKE_COMMAND}
+                -DSHADER_CACHE_STEP=guard
+                "-DROOT=${PROJECT_SOURCE_DIR}"
+                "-DLIST_FILE=${shaderCacheListFile}"
+                "-DOUTPUT=${shaderCacheGuardStamp}"
+                -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCacheVersion.cmake"
+                DEPENDS ${shaderCacheGuardSources} "${shaderCacheListFile}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCacheVersion.cmake"
+                COMMENT "Checking driver calls against the shader disk cache key"
+                VERBATIM
+        )
+        add_custom_target(${target}_cache_guard DEPENDS "${shaderCacheGuardStamp}")
+        add_dependencies(${target} ${target}_cache_guard)
+    endif()
 
     set_target_properties(${target} PROPERTIES
             POSITION_INDEPENDENT_CODE ON

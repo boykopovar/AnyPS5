@@ -22,6 +22,7 @@
 #include "ProcessParametersFixture.hpp"
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
+#include <mbedtls/md.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
@@ -98,7 +99,8 @@ bool Throws(TCall call) {
     return false;
 }
 
-enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
+enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, AuthOnce, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, ResetUpload, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
+constexpr std::size_t ResetUploadAfter = 1024 * 1024;
 const char* Protocols[] = {"h2", nullptr};
 const char* Http1Protocols[] = {"http/1.1", nullptr};
 const char* UnsupportedProtocols[] = {"spdy/3", nullptr};
@@ -357,7 +359,7 @@ private:
         body = (mode == Mode::Large || mode == Mode::EarlyLarge) ? std::string(200000, 'x') : "response body";
         if (mode == Mode::ResetBody || mode == Mode::CloseBody) body = std::string(100, 'x');
         const bool redirect = mode == Mode::Redirect || mode == Mode::GzipRedirectEmpty || mode == Mode::GzipRedirectBody || (mode == Mode::RedirectOnce && accepted == 1);
-        std::string status = IsEarly() ? "413" : mode == Mode::NotFound ? "404" : redirect ? std::to_string(redirectStatus) : mode == Mode::Auth ? "401" : "200";
+        std::string status = IsEarly() ? "413" : mode == Mode::NotFound ? "404" : redirect ? std::to_string(redirectStatus) : mode == Mode::Auth || (mode == Mode::AuthOnce && accepted == 1) ? "401" : "200";
         if (configured.status) status = std::to_string(configured.status);
         if (mode == Mode::EarlyEmpty) body.clear();
         auto length = std::to_string(body.size());
@@ -413,7 +415,7 @@ private:
         if (mode == Mode::CookieFlood) {
             for (int i = 0; i < 1500; ++i) fields.emplace_back("set-cookie", "f" + std::to_string(i) + "=v; Path=/");
         }
-        if (mode == Mode::Auth) fields.emplace_back("www-authenticate", "Basic realm=\"loopback\"");
+        if (mode == Mode::Auth || (mode == Mode::AuthOnce && accepted == 1)) fields.emplace_back("www-authenticate", "Basic realm=\"loopback\"");
         fields.insert(fields.end(), configured.headers.begin(), configured.headers.end());
         std::vector<nghttp2_nv> response;
         for (auto& [name, value] : fields) response.push_back({reinterpret_cast<std::uint8_t*>(name.data()), reinterpret_cast<std::uint8_t*>(value.data()), name.size(), value.size(), 0});
@@ -423,7 +425,7 @@ private:
     }
 
     void Serve() {
-        const unsigned connections = mode == Mode::RedirectOnce ? 2 : 1;
+        const unsigned connections = mode == Mode::RedirectOnce || mode == Mode::AuthOnce ? 2 : 1;
         while (accepted < connections) {
             for (;;) {
                 const int ready = mbedtls_net_poll(&listener, MBEDTLS_NET_POLL_READ, 20);
@@ -466,6 +468,7 @@ private:
                     if (mode == Mode::CloseHeaders || mode == Mode::ResetBody || mode == Mode::CloseBody || mode == Mode::GoAway ||
                         mode == Mode::GoAwayLast)
                         CloseAfterDrain(client);
+                    if (mode == Mode::ResetUpload) ResetConnection(client);
                 }
             }
         }
@@ -481,6 +484,16 @@ private:
 #endif
         std::array<unsigned char, 4096> drain;
         while (mbedtls_net_poll(&client, MBEDTLS_NET_POLL_READ, 2000) > 0 && mbedtls_net_recv(&client, drain.data(), drain.size()) > 0) {}
+    }
+
+    void ResetConnection(mbedtls_net_context& client) {
+        const linger option{1, 0};
+        Require(setsockopt(client.fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&option), sizeof(option)) == 0, "server reset option");
+#ifdef _WIN32
+        closesocket(static_cast<SOCKET>(std::exchange(client.fd, -1)));
+#else
+        close(std::exchange(client.fd, -1));
+#endif
     }
 
     void RefuseHello(mbedtls_net_context& client) {
@@ -564,16 +577,7 @@ private:
         }
         if (mode == Mode::Http11StallHeaders) { Stage(2); Stall(); return; }
         if (mode == Mode::Http11ResponseClose) return;
-        if (mode == Mode::Http11ResponseReset) {
-            const linger option{1, 0};
-            Require(setsockopt(client.fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&option), sizeof(option)) == 0, "server reset option");
-#ifdef _WIN32
-            closesocket(static_cast<SOCKET>(std::exchange(client.fd, -1)));
-#else
-            close(std::exchange(client.fd, -1));
-#endif
-            return;
-        }
+        if (mode == Mode::Http11ResponseReset) { ResetConnection(client); return; }
         if (mode == Mode::Http11HeadersClose) {
             std::string cut = "HTTP/1.1 200 OK\r\n";
             for (const auto& cookie : responseCookies) cut += "Set-Cookie: " + cookie + "\r\n";
@@ -643,7 +647,10 @@ private:
         Require(nghttp2_session_server_new2(&session, callbacks, this, options) == 0, "server session");
         nghttp2_option_del(options);
         nghttp2_session_callbacks_del(callbacks);
-        Require(nghttp2_submit_settings(session, 0, nullptr, 0) == 0, "server settings");
+        const nghttp2_settings_entry window{NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, NGHTTP2_MAX_WINDOW_SIZE};
+        const bool resetsUpload = mode == Mode::ResetUpload;
+        Require(nghttp2_submit_settings(session, 0, resetsUpload ? &window : nullptr, resetsUpload ? 1 : 0) == 0, "server settings");
+        if (resetsUpload) Require(nghttp2_session_set_local_window_size(session, 0, 0, NGHTTP2_MAX_WINDOW_SIZE) == 0, "server upload window");
         bool resetSent = false;
         for (;;) {
             const std::uint8_t* output = nullptr;
@@ -688,7 +695,7 @@ private:
                 while (mbedtls_ssl_read(&ssl, drain.data(), drain.size()) > 0) {}
                 break;
             }
-            if (!sent || (mode == Mode::StallHeaders && responded)) break;
+            if (!sent || (mode == Mode::StallHeaders && responded) || (resetsUpload && upload.size() > ResetUploadAfter)) break;
             std::array<std::uint8_t, 8192> input;
             const int count = mbedtls_ssl_read(&ssl, input.data(), input.size());
             if (count <= 0 || nghttp2_session_mem_recv2(session, input.data(), static_cast<std::size_t>(count)) < 0) {
@@ -770,6 +777,38 @@ struct AsyncPhases {
         std::unique_lock lock(mutex);
         Require(changed.wait_for(lock, std::chrono::seconds(5), [&] { return seen[static_cast<std::size_t>(AsyncPhase::WaitPending)] || finished; }), "resolved waiter decision deadline");
         Require(!finished, "resolved waiter remains pending while deletion owes abort");
+    }
+};
+
+struct AsyncQueue {
+    KernelEqueue eq = 0;
+    int tag = 0;
+    Http2AsyncOption option{};
+    explicit AsyncQueue(int request) {
+        Require(sceKernelCreateEqueue(&eq, "http2-async") == 0, "async equeue");
+        Require(sceKernelAddUserEventEdge(eq, request) == 0, "async user event");
+        option.equeue = eq;
+        option.user_event_id = request;
+        option.user_data = &tag;
+    }
+    AsyncQueue(const AsyncQueue&) = delete;
+    AsyncQueue& operator=(const AsyncQueue&) = delete;
+    ~AsyncQueue() {
+        Require(sceKernelDeleteUserEvent(eq, option.user_event_id) == 0, "delete async user event");
+        Require(sceKernelDeleteEqueue(eq) == 0, "delete async equeue");
+    }
+    void ExpectEvent() {
+        KernelEvent event{};
+        int count = 0;
+        const KernelUseconds timeout = 10000000;
+        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1, "async event");
+        Require(event.ident == static_cast<std::uintptr_t>(option.user_event_id) && event.udata == option.user_data, "async event payload");
+    }
+    void ExpectNoEvent() {
+        KernelEvent event{};
+        int count = 0;
+        const KernelUseconds timeout = 200000;
+        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) != 0, "deleted request drops completion");
     }
 };
 
@@ -890,6 +929,77 @@ void AsyncWorkerStartFailure(int ssl, bool read) {
     Require(completion.req_id == client.request && completion.event_type == (read ? 1 : 0) && completion.result == (read ? 13 : 0), "successful retry result after worker failure");
     if (read) Require(std::string(buffer.data(), 13) == "response body", "successful read after worker failure");
     else server.Join();
+}
+
+void AsyncSendSubmission(int ssl) {
+    std::fprintf(stderr, "HTTP2 async send submission scenario\n");
+    constexpr int busy = static_cast<int>(0x817b1021);
+    constexpr int networkError = static_cast<int>(0x80431063);
+    {
+        Server server(Mode::StallResponse);
+        Client client(ssl);
+        client.Create(server.Url(), "POST", 4);
+        AsyncQueue queue(client.request);
+        const std::array<char, 4> body{'b', 'o', 'd', 'y'};
+        Require(sceHttp2SendRequestAsync(client.request, body.data(), body.size(), &queue.option, nullptr) == 0, "in-flight async send submission");
+        server.WaitStage(2);
+        Require(sceHttp2SendRequestAsync(client.request, body.data(), body.size(), &queue.option, nullptr) == busy, "second async send while in flight is busy");
+        queue.ExpectNoEvent();
+        server.Release();
+        queue.ExpectEvent();
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "in-flight async send completion");
+        Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "in-flight async send result");
+        std::uint32_t poll = 0;
+        Http2AsyncResult extra{};
+        Require(sceHttp2WaitAsync(client.request, &extra, &poll, nullptr) == static_cast<int>(0x817b1065), "busy submission queues no extra completion");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete in-flight async send request");
+        server.Join();
+    }
+    {
+        Client client(ssl);
+        client.Create("http://127.0.0.1:1/busy", "POST", 0);
+        AsyncPhases phases(client.request);
+        const char byte = 'x';
+        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "queued-failure async send submission");
+        phases.Wait(AsyncPhase::Published);
+        Require(sceHttp2SendRequestAsync(client.request, &byte, 1, nullptr, nullptr) == 0, "async send while completion is unconsumed is accepted");
+        phases.Wait(AsyncPhase::Published, 2);
+        Http2AsyncResult result{};
+        Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "queued async send failure reaches waiter");
+        Require(Throws([&] { sceHttp2WaitAsync(client.request, &result, nullptr, nullptr); }), "second queued async send failure reaches waiter");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete queued-failure async send request");
+    }
+    const char* previous = std::getenv("APS5_NET_DISCONNECTED");
+    const bool hadPrevious = previous != nullptr;
+    const std::string saved = previous ? previous : "";
+#ifdef _WIN32
+    Require(::_putenv_s("APS5_NET_DISCONNECTED", "1") == 0, "enable offline async send submission");
+#else
+    Require(::setenv("APS5_NET_DISCONNECTED", "1", 1) == 0, "enable offline async send submission");
+#endif
+    {
+        Client client(ssl);
+        client.Create("https://example.invalid/async-send-busy");
+        AsyncQueue queue(client.request);
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send submission");
+        queue.ExpectEvent();
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "offline async send while completion is unconsumed is accepted");
+        queue.ExpectEvent();
+        Http2AsyncResult first{};
+        Require(sceHttp2WaitAsync(client.request, &first, nullptr, nullptr) == 0, "offline async send completion");
+        Require(first.req_id == client.request && first.event_type == 0 && first.result == networkError, "offline async send result");
+        Http2AsyncResult second{};
+        Require(sceHttp2WaitAsync(client.request, &second, nullptr, nullptr) == 0, "second offline async send completion");
+        Require(second.req_id == client.request && second.event_type == 0 && second.result == networkError, "second offline async send result");
+        queue.ExpectNoEvent();
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete offline async send request");
+    }
+#ifdef _WIN32
+    Require(::_putenv_s("APS5_NET_DISCONNECTED", hadPrevious ? saved.c_str() : "") == 0, "restore offline state");
+#else
+    Require((hadPrevious ? ::setenv("APS5_NET_DISCONNECTED", saved.c_str(), 1) : ::unsetenv("APS5_NET_DISCONNECTED")) == 0, "restore offline state");
+#endif
 }
 
 void AsyncCompletionStorage(int ssl, bool offline) {
@@ -1355,6 +1465,17 @@ void Response(Client& client, int expectedStatus) {
     Require(received == "response body", "redirect preserves final response body");
 }
 
+std::string ReadAll(int request) {
+    std::string body;
+    std::array<char, 64> buffer{};
+    for (;;) {
+        const int count = sceHttp2ReadData(request, buffer.data(), buffer.size());
+        Require(count >= 0 && count <= static_cast<int>(buffer.size()), "read a whole body");
+        if (count == 0) return body;
+        body.append(buffer.data(), static_cast<std::size_t>(count));
+    }
+}
+
 void RedirectPolicies(int ssl) {
     for (int policy = 0; policy < 6; ++policy) {
         Server server(Mode::Redirect, policy == 4 ? "" : "/another");
@@ -1417,6 +1538,37 @@ void RedirectFollow(int ssl, int status, const char* replacement = nullptr, bool
     Require(target.Headers().find("content-length")->second == std::to_string(target.Upload().size()), "redirect wire content length");
     Require(observed.calls == (clearCallback ? 0 : 1), "follow callback count");
     if (!clearCallback) Require(observed.request == client.request && observed.status == status && observed.method == (retrieve ? "GET" : "POST") && observed.location == destination, "follow callback arguments");
+}
+
+void RedirectHost(int ssl) {
+    for (const bool http2 : {true, false}) {
+        const std::string name = http2 ? ":authority" : "host";
+        Server target(http2 ? Mode::Normal : Mode::Http11);
+        const std::string destination = target.Url();
+        Server redirect(http2 ? Mode::Redirect : Mode::Http11Redirect, destination);
+        Client client(ssl, 1, 0, http2 ? 3 : 2);
+        client.Create(redirect.Url());
+        Require(sceHttp2AddRequestHeader(client.request, "host", "origin.example", 0) == 0, "redirect host header");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "redirect with a host header");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Headers().count(name) == 1 && redirect.Headers().find(name)->second == "origin.example", "first origin receives the host header");
+        const auto start = destination.find("//") + 2;
+        const std::string authority = destination.substr(start, destination.find('/', start) - start);
+        Require(target.Headers().count(name) == 1, "one authority at a new origin");
+        const std::string received = target.Headers().find(name)->second;
+        Require(received == authority, ("new origin " + authority + " received " + name + " " + received).c_str());
+    }
+    Server server(Mode::RedirectOnce, "/another", 307);
+    Client client(ssl, 1);
+    client.Create(server.Url());
+    Require(sceHttp2AddRequestHeader(client.request, "host", "origin.example", 0) == 0, "same origin host header");
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "same origin redirect with a host header");
+    Response(client, 200);
+    server.Join();
+    Require(server.Headers().find(":path")->second == "/another", "same origin redirect followed");
+    Require(server.Headers().count(":authority") == 1 && server.Headers().find(":authority")->second == "origin.example", "same origin retains the host header");
 }
 
 void RelativeRedirects(int ssl) {
@@ -1643,6 +1795,30 @@ void Http1FoldedFields(int ssl) {
     server.Join();
 }
 
+void AsyncUpload(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    std::string upload(32769, '\0');
+    for (std::size_t index = 0; index < upload.size(); ++index) upload[index] = static_cast<char>(index % 127);
+    for (const auto& [mode, version] : cases) {
+        for (const std::size_t chunk : {upload.size(), std::size_t{16385}}) {
+            Server server(mode);
+            Client client(ssl, 1, 0, version);
+            client.Create(server.Url(), "POST", upload.size());
+            for (std::size_t offset = 0; offset < upload.size(); offset += chunk) {
+                auto piece = upload.substr(offset, chunk);
+                Require(sceHttp2SendRequestAsync(client.request, piece.data(), piece.size(), nullptr, nullptr) == 0, "async upload submission");
+                std::fill(piece.begin(), piece.end(), '?');
+                Http2AsyncResult result{};
+                Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "async upload completion");
+                Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "async upload result");
+            }
+            Response(client, 200);
+            server.Join();
+            Require(server.Upload() == upload, "async upload preserves submitted bytes");
+        }
+    }
+}
+
 void StreamedUpload(int ssl) {
     const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
     std::string upload(8192 + 8192 + 412, 'u');
@@ -1676,6 +1852,29 @@ void StreamedUpload(int ssl) {
     excess.Create("https://127.0.0.1:1/", "POST", 6);
     Require(sceHttp2SendRequest(excess.request, "abcd", 4) == 0, "piece before an excess");
     Require(Throws([&] { sceHttp2SendRequest(excess.request, "efgh", 4); }), "bytes past the declared length");
+}
+
+void ContentLengthHeader(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    const std::string upload = "request body";
+    for (const auto& [mode, version] : cases) {
+        for (const std::uint32_t headerMode : {0u, 1u}) {
+            for (const bool withoutLength : {false, true}) {
+                std::fprintf(stderr, "content length header version %d mode %u without length %d\n", version, headerMode, withoutLength ? 1 : 0);
+                Server server(mode);
+                Client client(ssl, 1, 0, version);
+                client.Create(server.Url(), "POST", 0);
+                if (withoutLength) Require(sceHttp2SetRequestNoContentLength(client.request) == 0, "request without a length");
+                Require(sceHttp2AddRequestHeader(client.request, "Content-Length", std::to_string(upload.size()).c_str(), headerMode) == 0, "content length header");
+                Require(sceHttp2SendRequest(client.request, upload.data(), upload.size()) == 0, "content length header send");
+                Response(client, 200);
+                server.Join();
+                Require(server.Upload() == upload, "content length header body");
+                Require(server.Headers().count("content-length") == 1 && server.Headers().find("content-length")->second == std::to_string(upload.size()), "single content length field");
+                Require(server.Headers().count("transfer-encoding") == 0, "content length header framing");
+            }
+        }
+    }
 }
 
 void Http1Transport(int ssl) {
@@ -2562,38 +2761,6 @@ void AsyncUnregisteredEvent(int ssl) {
     Require(sceKernelDeleteEqueue(eq) == 0, "delete unregistered event equeue");
 }
 
-struct AsyncQueue {
-    KernelEqueue eq = 0;
-    int tag = 0;
-    Http2AsyncOption option{};
-    explicit AsyncQueue(int request) {
-        Require(sceKernelCreateEqueue(&eq, "http2-async") == 0, "async equeue");
-        Require(sceKernelAddUserEventEdge(eq, request) == 0, "async user event");
-        option.equeue = eq;
-        option.user_event_id = request;
-        option.user_data = &tag;
-    }
-    AsyncQueue(const AsyncQueue&) = delete;
-    AsyncQueue& operator=(const AsyncQueue&) = delete;
-    ~AsyncQueue() {
-        Require(sceKernelDeleteUserEvent(eq, option.user_event_id) == 0, "delete async user event");
-        Require(sceKernelDeleteEqueue(eq) == 0, "delete async equeue");
-    }
-    void ExpectEvent() {
-        KernelEvent event{};
-        int count = 0;
-        const KernelUseconds timeout = 10000000;
-        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1, "async event");
-        Require(event.ident == static_cast<std::uintptr_t>(option.user_event_id) && event.udata == option.user_data, "async event payload");
-    }
-    void ExpectNoEvent() {
-        KernelEvent event{};
-        int count = 0;
-        const KernelUseconds timeout = 200000;
-        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) != 0, "deleted request drops completion");
-    }
-};
-
 char* GuestTestPages(bool readOnly) {
 #ifdef _WIN32
     SYSTEM_INFO info{};
@@ -3108,21 +3275,31 @@ void OverriddenHost(int ssl) {
     HostNotFound(ssl);
 }
 
-void Refused(int ssl) {
-    mbedtls_net_context listener;
-    mbedtls_net_init(&listener);
-    Require(mbedtls_net_bind(&listener, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0, "refused bind");
-    sockaddr_in address{};
+struct Listener {
+    mbedtls_net_context socket;
+    std::string authority;
+    Listener() {
+        mbedtls_net_init(&socket);
+        Require(mbedtls_net_bind(&socket, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP) == 0, "listener bind");
+        sockaddr_in address{};
 #ifdef _WIN32
-    int size = sizeof(address);
+        int size = sizeof(address);
 #else
-    socklen_t size = sizeof(address);
+        socklen_t size = sizeof(address);
 #endif
-    Require(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &size) == 0, "refused port");
-    const auto url = "https://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/";
-    mbedtls_net_free(&listener);
+        Require(getsockname(socket.fd, reinterpret_cast<sockaddr*>(&address), &size) == 0, "listener port");
+        authority = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    }
+    Listener(const Listener&) = delete;
+    Listener& operator=(const Listener&) = delete;
+    ~Listener() { mbedtls_net_free(&socket); }
+};
+
+std::string RefusedAuthority() { return Listener().authority; }
+
+void Refused(int ssl) {
     Client client(ssl);
-    client.Create(url);
+    client.Create("https://" + RefusedAuthority() + "/");
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8041013d), "raw connection refused error");
     AfterFailedSend(client, static_cast<int>(0x8041013d));
 }
@@ -3243,6 +3420,20 @@ void Capacity(int ssl) {
     Client client(ssl, 1);
     client.Create(server.Url());
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "first capacity slot");
+    for (const bool async : {false, true}) {
+        const int aborted = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
+        Require(sceHttp2AbortRequest(aborted) == 0, "abort before send while the slot is occupied");
+        if (async) {
+            Require(sceHttp2SendRequestAsync(aborted, nullptr, 0, nullptr, nullptr) == 0, "submit aborted send");
+            Http2AsyncResult result{};
+            std::uint32_t timeout = 3000000;
+            Require(sceHttp2WaitAsync(aborted, &result, &timeout, nullptr) == 0, "wait for aborted send");
+            Require(result.req_id == aborted && result.event_type == 0 && result.result == static_cast<int>(0x817b1080), "aborted send completion");
+        } else {
+            Require(sceHttp2SendRequest(aborted, nullptr, 0) == static_cast<int>(0x817b1080), "aborted send needs no slot");
+        }
+        Require(sceHttp2DeleteRequest(aborted) == 0, "delete aborted request");
+    }
     const int second = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
     Require(Throws([&] { sceHttp2SendRequest(second, nullptr, 0); }), "capacity wait throws before another connection");
     Require(sceHttp2DeleteRequest(client.request) == 0, "release capacity slot");
@@ -3322,6 +3513,19 @@ void PeerReadFailure(int ssl, Mode mode, int expected, bool plain = false) {
     int status = 0;
     Require(sceHttp2GetStatusCode(client.request, &status) == 0 && status == 200, "status after a peer read failure");
     server.Join();
+}
+
+void UploadReset(int ssl) {
+    std::fprintf(stderr, "HTTP2 upload reset scenario\n");
+    Server server(Mode::ResetUpload);
+    Client client(ssl);
+    const std::string upload(32 * 1024 * 1024, 'u');
+    client.Create(server.Url(), "POST", upload.size());
+    const int expected = static_cast<int>(0x817b1064);
+    Require(sceHttp2SendRequest(client.request, upload.data(), upload.size()) == expected, "TLS reset during an upload send result");
+    AfterFailedSend(client, expected);
+    server.Join();
+    Require(server.Upload().size() > ResetUploadAfter && server.Upload().size() < upload.size(), "reset arrived in the middle of the upload");
 }
 
 void UnboundedPhases(int ssl) {
@@ -3569,10 +3773,328 @@ void AuthenticationStatuses(int ssl) {
             const auto& other = status == 401 ? proxy : origin;
             AuthenticationStatus(ssl, version, {status, {}, {}}, true);
             AuthenticationStatus(ssl, version, {status, {{other, challenge}}, {}}, true);
-            AuthenticationStatus(ssl, version, {status, {{matching, challenge}}, {}}, false);
+            for (const bool enabled : {false, true}) AuthenticationStatus(ssl, version, {status, {{matching, challenge}}, {}}, enabled);
             if (version != 1) AuthenticationStatus(ssl, version, {status, {}, {{matching, challenge}}}, true);
         }
         AuthenticationStatus(ssl, version, {200, {{origin, challenge}, {proxy, challenge}}, {}}, true);
+    }
+}
+
+class Script {
+public:
+    explicit Script(std::vector<std::string> replies) : replies(std::move(replies)), worker([this] { Serve(); }) {}
+    ~Script() {
+        stop = true;
+        worker.join();
+    }
+    Script(const Script&) = delete;
+    Script& operator=(const Script&) = delete;
+    std::string Url(const std::string& path = "/private?id=1") const { return "http://" + listener.authority + path; }
+    std::vector<std::string> Requests() {
+        std::lock_guard lock(mutex);
+        return requests;
+    }
+private:
+    Listener listener;
+    const std::vector<std::string> replies;
+    std::mutex mutex;
+    std::vector<std::string> requests;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+
+    void Serve() {
+        for (const auto& reply : replies) {
+            while (mbedtls_net_poll(&listener.socket, MBEDTLS_NET_POLL_READ, 10) == 0) if (stop) return;
+            mbedtls_net_context client;
+            mbedtls_net_init(&client);
+            Require(mbedtls_net_accept(&listener.socket, &client, nullptr, 0, nullptr) == 0, "script accept");
+            std::string request;
+            std::array<unsigned char, 1024> buffer{};
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                const int count = mbedtls_net_recv_timeout(&client, buffer.data(), buffer.size(), 5000);
+                Require(count > 0, "script request");
+                request.append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(count));
+            }
+            {
+                std::lock_guard lock(mutex);
+                requests.push_back(std::move(request));
+            }
+            Require(mbedtls_net_send(&client, reinterpret_cast<const unsigned char*>(reply.data()), reply.size()) == static_cast<int>(reply.size()), "script reply");
+            mbedtls_net_free(&client);
+        }
+    }
+};
+
+std::string Refusal(const std::string& challenges) {
+    return "HTTP/1.1 401 Unauthorized\r\n" + challenges + "Content-Length: 7\r\n\r\nrefused";
+}
+
+const std::string Accepted = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nwelcome";
+const std::string BasicChallenge = "WWW-Authenticate: Basic realm=\"loop\\\"back\"\r\n";
+
+std::string AuthorizationOf(const std::string& request) {
+    const std::string name = "\r\nauthorization: ";
+    const auto start = request.find(name);
+    if (start == std::string::npos) return "";
+    Require(request.find(name, start + 1) == std::string::npos, "one authorization field");
+    return request.substr(start + name.size(), request.find("\r\n", start + name.size()) - start - name.size());
+}
+
+struct Login {
+    struct Call { int request, type; std::string realm; int needEntity; };
+    std::vector<Call> calls;
+    struct Answer { std::string username, password; int save = 0; };
+    std::vector<Answer> answers;
+    int decision = 0;
+};
+
+int APS5_VABI AnswerLogin(int request, int type, const char* realm, char* username, char* password, int needEntity, std::uint8_t**, std::size_t*, int* save, void* argument) {
+    auto& login = *static_cast<Login*>(argument);
+    login.calls.push_back({request, type, realm, needEntity});
+    const auto& answer = login.answers[std::min(login.calls.size(), login.answers.size()) - 1];
+    std::strcpy(username, answer.username.c_str());
+    std::strcpy(password, answer.password.c_str());
+    *save = answer.save;
+    return login.decision;
+}
+
+struct LoginClient : Client {
+    Login login;
+    explicit LoginClient(int ssl, int version = 2) : Client(ssl, 4, 0, version) {
+        login.answers = {{"Aladdin", "open sesame"}};
+        Require(sceHttp2SetAuthInfoCallback(tmpl, AnswerLogin, &login) == 0, "authentication callback");
+    }
+    void Expect(const std::string& url, int status, const std::string& body) {
+        Create(url);
+        Require(sceHttp2SendRequest(request, nullptr, 0) == 0, "authenticated send");
+        int received = 0;
+        Require(sceHttp2GetStatusCode(request, &received) == 0 && received == status, "authenticated status");
+        Require(ReadAll(request) == body, "authenticated body");
+    }
+};
+
+std::string TestHash(mbedtls_md_type_t type, const std::string& text) {
+    const auto* info = mbedtls_md_info_from_type(type);
+    std::array<unsigned char, MBEDTLS_MD_MAX_SIZE> digest{};
+    Require(mbedtls_md(info, reinterpret_cast<const unsigned char*>(text.data()), text.size(), digest.data()) == 0, "test digest");
+    std::string result;
+    for (std::size_t i = 0; i < mbedtls_md_get_size(info); ++i) {
+        std::array<char, 3> digits{};
+        std::snprintf(digits.data(), digits.size(), "%02x", digest[i]);
+        result += digits.data();
+    }
+    return result;
+}
+
+std::string DigestResponse(mbedtls_md_type_t type, bool session, const std::string& user, const std::string& realm, const std::string& password,
+    const std::string& uri, const std::string& nonce, const std::string& clientNonce) {
+    auto secret = TestHash(type, user + ":" + realm + ":" + password);
+    if (session) secret = TestHash(type, secret + ":" + nonce + ":" + clientNonce);
+    return TestHash(type, secret + ":" + nonce + ":" + (clientNonce.empty() ? "" : "00000001:" + clientNonce + ":auth:") + TestHash(type, "GET:" + uri));
+}
+
+std::string DigestField(const std::string& authorization, const std::string& name) {
+    auto start = authorization.find(" " + name + "=");
+    if (start == std::string::npos) return "";
+    start += name.size() + 2;
+    if (authorization[start] == '"') return authorization.substr(start + 1, authorization.find('"', start + 1) - start - 1);
+    return authorization.substr(start, authorization.find(',', start) - start);
+}
+
+void DigestLogin(int ssl, const std::string& algorithm, mbedtls_md_type_t type, bool session, bool quality) {
+    const std::string realm = "http-auth@example.org", nonce = "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v";
+    const std::string challenge = "WWW-Authenticate: Digest realm=\"" + realm + "\", " + (quality ? "qop=\"auth-int, auth\", " : "") +
+        (algorithm.empty() ? "" : "algorithm=" + algorithm + ", ") + "nonce=\"" + nonce + "\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\"\r\n";
+    Script server({Refusal(BasicChallenge + challenge), Accepted});
+    LoginClient client(ssl);
+    client.login.answers = {{"Mufasa", "Circle of Life"}};
+    client.Expect(server.Url("/dir/index.html"), 200, "welcome");
+    Require(client.login.calls.size() == 1 && client.login.calls[0].type == 1 && client.login.calls[0].realm == realm, "digest preferred to basic");
+    const auto authorization = AuthorizationOf(server.Requests().at(1));
+    const auto clientNonce = DigestField(authorization, "cnonce");
+    Require(authorization.starts_with("Digest ") && DigestField(authorization, "username") == "Mufasa" && DigestField(authorization, "realm") == realm &&
+        DigestField(authorization, "nonce") == nonce && DigestField(authorization, "uri") == "/dir/index.html" && DigestField(authorization, "algorithm") == algorithm &&
+        DigestField(authorization, "opaque") == "FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS", "digest fields");
+    Require(quality ? DigestField(authorization, "qop") == "auth" && DigestField(authorization, "nc") == "00000001" && clientNonce.size() == 32 :
+        DigestField(authorization, "qop").empty() && clientNonce.empty(), "digest quality fields");
+    Require(DigestField(authorization, "response") == DigestResponse(type, session, "Mufasa", realm, "Circle of Life", "/dir/index.html", nonce, clientNonce), "digest response");
+}
+
+struct Overtaking {
+    int request = 0;
+    int result = -1;
+};
+
+int APS5_VABI SendDuringRefusal(int, const char*, const char*, std::size_t, void* argument) {
+    auto& overtaking = *static_cast<Overtaking*>(argument);
+    overtaking.result = sceHttp2SendRequest(overtaking.request, nullptr, 0);
+    return 1;
+}
+
+void Authentication(int ssl) {
+    std::fprintf(stderr, "HTTP2 authentication scenarios\n");
+    const std::string basic = "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
+    const std::string exampleNonce = "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", exampleClient = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ";
+    Require(DigestResponse(MBEDTLS_MD_MD5, false, "Mufasa", "http-auth@example.org", "Circle of Life", "/dir/index.html", exampleNonce, exampleClient) ==
+        "8ca523f5e9506fed4657c9700eebdbec", "RFC 7616 MD5 example");
+    Require(DigestResponse(MBEDTLS_MD_SHA256, false, "Mufasa", "http-auth@example.org", "Circle of Life", "/dir/index.html", exampleNonce, exampleClient) ==
+        "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1", "RFC 7616 SHA-256 example");
+    {
+        Script server({Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        Require(sceHttp2AddRequestHeader(client.tmpl, "Authorization", "stale", 0) == 0, "title authorization");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 1 && client.login.calls[0].request == client.request && client.login.calls[0].type == 0 &&
+            client.login.calls[0].realm == "loop\"back" && client.login.calls[0].needEntity == 0, "basic callback arguments");
+        const auto requests = server.Requests();
+        Require(requests.size() == 2 && AuthorizationOf(requests[0]) == "stale" && AuthorizationOf(requests[1]) == basic, "basic authorization");
+    }
+    for (const bool enabled : {false, true}) {
+        const std::string challenge = enabled ? "WWW-Authenticate: Bearer realm=\"api\", error=\"invalid_token\"\r\nWWW-Authenticate: Negotiate YII/+w==, Digest realm=\"r\", nonce=\"n\", algorithm=SHA-1\r\n" : BasicChallenge;
+        Script server({Refusal(challenge)});
+        LoginClient client(ssl);
+        Require(sceHttp2SetAuthEnabled(client.tmpl, enabled) == 0, "authentication switch");
+        client.Expect(server.Url(), 401, "refused");
+        Require(client.login.calls.empty(), "no callback without a supported challenge");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}, {"Aladdin", "open sesame", 1}};
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2, "a refused login asks again");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2, "saved credentials answer the next request");
+        Require(sceHttp2AuthCacheFlush(client.context) == 0, "flush saved credentials");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 3, "flushed credentials are asked for again");
+        const auto requests = server.Requests();
+        Require(AuthorizationOf(requests[2]) == basic && AuthorizationOf(requests[4]) == basic && AuthorizationOf(requests[6]) == basic, "saved authorization");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame"}};
+        for (const std::size_t calls : {1u, 2u, 3u}) {
+            client.Expect(server.Url(), 200, "welcome");
+            Require(client.login.calls.size() == calls, "refused saved credentials are dropped");
+        }
+        Require(server.Requests().size() == 7, "refused saved credentials are not sent again");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}, {"Aladdin", "open sesame"}};
+        client.Expect(server.Url(), 200, "welcome");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 3 && server.Requests().size() == 5, "a refused new login is not kept");
+    }
+    {
+        const std::string other = "WWW-Authenticate: Basic realm=\"other\"\r\n", third = "WWW-Authenticate: Basic realm=\"third\"\r\n";
+        Script server({Refusal(BasicChallenge), Refusal(other), Accepted, Refusal(BasicChallenge), Refusal(other), Accepted, Refusal(third), Refusal(other), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"first", "1", 1}, {"other", "2", 1}, {"first", "3"}, {"third", "4"}};
+        for (const std::size_t calls : {2u, 3u, 4u}) {
+            client.Expect(server.Url(), 200, "welcome");
+            Require(client.login.calls.size() == calls, "a login is dropped and found under its own realm");
+        }
+        const auto requests = server.Requests();
+        Require(AuthorizationOf(requests[2]) == AuthorizationOf(requests[5]) && AuthorizationOf(requests[5]) == AuthorizationOf(requests[8]), "authorization of another realm");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal("WWW-Authenticate: Bearer realm=\"api\"\r\n"), Refusal(BasicChallenge), Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame"}};
+        client.Expect(server.Url(), 200, "welcome");
+        client.Expect(server.Url(), 401, "refused");
+        Require(client.login.calls.size() == 1, "no callback when a saved login meets an unsupported challenge");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2 && AuthorizationOf(server.Requests().at(5)) == basic, "a login refused with an unsupported challenge is dropped");
+    }
+    {
+        Script server({Refusal(BasicChallenge), Accepted, Refusal(BasicChallenge), Refusal("Set-Cookie: a=b\r\n" + BasicChallenge),
+            Refusal(BasicChallenge), Refusal(BasicChallenge), Accepted, Accepted});
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "expired", 1}, {"Aladdin", "open sesame", 1}, {"Aladdin", "unexpected"}};
+        client.Expect(server.Url(), 200, "welcome");
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Overtaking overtaking;
+        Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0 && sceHttp2SetCookieRecvCallback(client.tmpl, SendDuringRefusal, &overtaking) == 0, "cookie callback");
+        client.Create(server.Url());
+        const int overtaken = client.request;
+        client.Create(server.Url());
+        overtaking.request = client.request;
+        Require(sceHttp2SendRequest(overtaken, nullptr, 0) == 0 && overtaking.result == 0 && ReadAll(overtaken) == "welcome" && ReadAll(client.request) == "welcome", "overtaken login");
+        const auto requests = server.Requests();
+        Require(client.login.calls.size() == 2 && AuthorizationOf(requests.at(6)) == basic && AuthorizationOf(requests.at(7)) == basic, "refusing an old login keeps a newer saved one");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete cookie box");
+    }
+    {
+        const std::string digest = "WWW-Authenticate: Digest realm=\"";
+        Script server({Refusal(digest + "first\", qop=\"auth\", nonce=\"1\"\r\n"), Refusal(digest + "second\", qop=\"auth\", nonce=\"2\", stale=true\r\n"), Accepted});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 2 && client.login.calls[1].realm == "second", "a stale nonce of another realm asks again");
+    }
+    {
+        const std::string digest = "WWW-Authenticate: Digest realm=\"r\", qop=\"auth\", nonce=\"";
+        Script server({Refusal(digest + "first\"\r\n"), Refusal(digest + "second\", stale=TRUE\r\n"), Accepted});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 1 && DigestField(AuthorizationOf(server.Requests().at(2)), "nonce") == "second", "a stale nonce keeps the credentials");
+    }
+    {
+        Script target({Accepted});
+        Script server({Refusal(BasicChallenge), "HTTP/1.1 302 Found\r\nLocation: " + target.Url() + "\r\nContent-Length: 0\r\n\r\n"});
+        LoginClient client(ssl);
+        client.Expect(server.Url(), 200, "welcome");
+        Require(AuthorizationOf(target.Requests().at(0)).empty(), "a redirect does not carry the credentials");
+    }
+    {
+        Script server({Refusal(BasicChallenge)});
+        LoginClient client(ssl);
+        client.login.decision = -5;
+        client.Create(server.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == -5 && sceHttp2SendRequest(client.request, nullptr, 0) == -5, "a refusing callback fails the request");
+    }
+    {
+        Script server(std::vector<std::string>(7, Refusal(BasicChallenge)));
+        LoginClient client(ssl);
+        client.Create(server.Url());
+        Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }) && client.login.calls.size() == 6, "bounded authentication");
+    }
+    {
+        std::vector<std::string> replies(8, Refusal(BasicChallenge));
+        replies.push_back(Accepted);
+        Script server(std::move(replies));
+        LoginClient client(ssl);
+        client.login.answers = {{"Aladdin", "wrong", 1}};
+        client.Create(server.Url());
+        Require(Throws([&] { sceHttp2SendRequest(client.request, nullptr, 0); }), "bounded saved authentication");
+        client.Expect(server.Url(), 200, "welcome");
+        Require(client.login.calls.size() == 7, "the last refused login is dropped");
+    }
+    {
+        Script server({Refusal(BasicChallenge)});
+        LoginClient client(ssl);
+        client.Create(server.Url(), "POST", 4);
+        Require(Throws([&] { sceHttp2SendRequest(client.request, "body", 4); }) && client.login.calls.empty(), "authentication of an upload");
+    }
+    for (const bool quality : {false, true}) {
+        DigestLogin(ssl, "", MBEDTLS_MD_MD5, false, quality);
+        DigestLogin(ssl, "MD5", MBEDTLS_MD_MD5, false, quality);
+        DigestLogin(ssl, "SHA-256", MBEDTLS_MD_SHA256, false, quality);
+    }
+    DigestLogin(ssl, "MD5-sess", MBEDTLS_MD_MD5, true, true);
+    DigestLogin(ssl, "SHA-256-sess", MBEDTLS_MD_SHA256, true, true);
+    {
+        Server server(Mode::AuthOnce);
+        LoginClient client(ssl, 3);
+        client.Expect(server.Url(), 200, "response body");
+        server.Join();
+        Require(server.Negotiated() && client.login.calls.size() == 1, "HTTP/2 authentication callback");
+        const auto [first, last] = server.Headers().equal_range("authorization");
+        Require(first != last && first->second == basic && std::next(first) == last, "HTTP/2 authorization");
     }
 }
 
@@ -3865,6 +4387,8 @@ int main(int argc, char** argv) {
     Require(sceSslLoadCert(ssl, 1, authorities, nullptr, nullptr) == 0, "trust loopback CA");
     if (argc == 2 && std::string_view(argv[1]) == "--async-deletion-publication-race") {
         AsyncDeletionPublicationRace(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--async-send-submission") {
+        AsyncSendSubmission(ssl);
     } else if (argc == 3 && std::string_view(argv[1]) == "--async-completion-storage") {
         Require(std::string_view(argv[2]) == "read" || std::string_view(argv[2]) == "offline", "completion storage probe mode");
         AsyncCompletionStorage(ssl, std::string_view(argv[2]) == "offline");
@@ -3889,6 +4413,8 @@ int main(int argc, char** argv) {
         Require(sceSslTerm_nid_postfix(unloaded) == 0, "SSL context without certificates term");
     } else if (argc == 2 && std::string_view(argv[1]) == "--auth-status") {
         AuthenticationStatuses(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--authentication") {
+        Authentication(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--gzip-members") {
         GzipMembers(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--gzip-content-length") {
@@ -3918,6 +4444,7 @@ int main(int argc, char** argv) {
         GzipByDefault(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1") {
         StreamedUpload(ssl);
+        ContentLengthHeader(ssl);
         Http1GzipPolicy(ssl);
         Http1Transport(ssl);
         Version3Fallback(ssl);
@@ -3947,6 +4474,7 @@ int main(int argc, char** argv) {
         RedirectFollow(ssl, 303, "HEAD");
         RedirectFollow(ssl, 307, nullptr, true);
         RedirectFollow(ssl, 308, nullptr, false, true);
+        RedirectHost(ssl);
         RedirectRequestMethods(ssl);
         RelativeRedirects(ssl);
         Version3CrossProtocolRedirects(ssl);
@@ -3963,6 +4491,7 @@ int main(int argc, char** argv) {
         PeerFailure(ssl, Mode::ResetCode, 0, 14);
         PeerReadFailure(ssl, Mode::ResetBody, static_cast<int>(0x817b1232));
         PeerReadFailure(ssl, Mode::CloseBody, static_cast<int>(0x80410136));
+        UploadReset(ssl);
         UnboundedPhases(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--deadlines") {
         for (const auto mode : {Mode::StallHandshake, Mode::StallHeaders, Mode::StallBody, Mode::StallUpload}) {
@@ -3976,6 +4505,7 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--async") {
         Async(ssl);
         AsyncWithoutQueue(ssl);
+        AsyncUpload(ssl);
         AsyncOptionalArguments(ssl);
         AsyncUnregisteredEvent(ssl);
         AsyncBlockingWait(ssl);
@@ -3998,7 +4528,7 @@ int main(int argc, char** argv) {
         GzipLarge(ssl);
         GzipFailure(ssl, Mode::GzipTruncated, "truncated gzip throws");
         GzipFailure(ssl, Mode::GzipChecksum, "gzip checksum mismatch throws");
-        for (const auto mode : {Mode::Truncate, Mode::Auth}) Failure(ssl, mode);
+        Failure(ssl, Mode::Truncate);
         Handshake(ssl, Mode::UnsupportedAlpn, static_cast<int>(0x8095f010));
         CookieBox(ssl);
         CookieBoxDelete(ssl);

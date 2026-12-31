@@ -71,12 +71,17 @@ static void MutexBasics() {
     void* mutex = CreateMutex(tryable);
     Require(_Mtx_lock_nid_postfix(&mutex) == success);
     Require(_Mtx_lock_nid_postfix(&mutex) == busy);
-    RequireThrows<std::logic_error>([&] { _Mtx_destroy_nid_postfix(&mutex); });
+    void* const locked = mutex;
+    _Mtx_destroy_nid_postfix(&mutex);
+    Require(mutex == locked && _Mtx_lock_nid_postfix(&mutex) == busy);
     std::thread([&] { Require(_Mtx_unlock_nid_postfix(&mutex) == success); }).join();
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
-    void* invalidMutex = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Mtx_lock_nid_postfix(&invalidMutex); });
+    void* zeroedMutex = nullptr;
+    Require(_Mtx_lock_nid_postfix(&zeroedMutex) == success && zeroedMutex != nullptr);
+    Require(_Mtx_lock_nid_postfix(&zeroedMutex) == busy);
+    Require(_Mtx_unlock_nid_postfix(&zeroedMutex) == success);
+    _Mtx_destroy_nid_postfix(&zeroedMutex);
     void* foreignCondition = nullptr;
     Require(_Cnd_init_nid_postfix(&foreignCondition) == success && foreignCondition != nullptr);
     void* foreignMutex = foreignCondition;
@@ -85,7 +90,8 @@ static void MutexBasics() {
     _Mtx_destroy_nid_postfix(&mutex);
 
     Require(_Mtx_trylock_nid_postfix(&mutex) == 4);
-    RequireThrows<std::invalid_argument>([&] { _Mtx_lock_nid_postfix(&mutex); });
+    Require(_Mtx_lock_nid_postfix(&mutex) == 4);
+    Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     void* emptyMutex = nullptr;
     _Mtx_destroy_nid_postfix(&emptyMutex);
 
@@ -271,16 +277,22 @@ static void ConditionBroadcast() {
     _Mtx_destroy_nid_postfix(&recursiveMutex);
 
     RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&mutex, &mutex); });
-    void* invalidCondition = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&invalidCondition); });
+    void* unset = nullptr;
+    Require(_Cnd_broadcast_nid_postfix(&unset) == success);
+    _Cnd_destroy_nid_postfix(&unset);
+    unset = nullptr;
+    Require(_Cnd_signal_nid_postfix(&unset) == success);
+    _Cnd_destroy_nid_postfix(&unset);
     RequireThrows<std::invalid_argument>([] { _Cnd_broadcast_nid_postfix(nullptr); });
     RequireThrows<GuestFaultError>([] { _Cnd_init_nid_postfix(nullptr); });
     _Cnd_destroy_nid_postfix(&condition);
 
     Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
-    RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&condition); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&condition); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&condition, &mutex); });
+    Require(_Cnd_broadcast_nid_postfix(&condition) == success);
+    Require(_Cnd_signal_nid_postfix(&condition) == success);
+    Require(_Cnd_wait_nid_postfix(&condition, &mutex) == success);
+    const Xtime passed{0, 0};
+    Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &passed) == 4);
     _Cnd_destroy_nid_postfix(&condition);
     Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
     Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_signal_nid_postfix(&condition) == success);
@@ -801,6 +813,57 @@ static void CheckThrdAbort(const char* executable) {
     Require(std::filesystem::remove_all(probeDirectory));
 }
 
+static void CheckZeroedMutexAndCondition() {
+    void* unowned = nullptr;
+    Require(_Mtx_unlock_nid_postfix(&unowned) == success);
+    _Mtx_destroy_nid_postfix(&unowned);
+    void* condition = nullptr;
+    void* destroyedCondition = nullptr;
+    Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_init_nid_postfix(&destroyedCondition) == success);
+    _Cnd_destroy_nid_postfix(&destroyedCondition);
+    const Xtime past{};
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(nullptr, &unowned); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&destroyedCondition, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, nullptr, &past); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, &unowned, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, &condition, &past); });
+    Require(_Cnd_wait_nid_postfix(&destroyedCondition, &unowned) == success);
+    _Cnd_destroy_nid_postfix(&condition);
+    for (int round = 0; round < 50; ++round) {
+        void* mutex = nullptr;
+        void* condition = nullptr;
+        int total = 0;
+        bool woken = false;
+        std::barrier start(3);
+        const auto add = [&] {
+            start.arrive_and_wait();
+            for (int count = 0; count < 200; ++count) {
+                Require(_Mtx_lock_nid_postfix(&mutex) == success);
+                ++total;
+                Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+            }
+        };
+        std::thread first(add);
+        std::thread second(add);
+        std::thread waiter([&] {
+            start.arrive_and_wait();
+            Require(_Mtx_lock_nid_postfix(&mutex) == success);
+            while (!woken) Require(_Cnd_wait_nid_postfix(&condition, &mutex) == success);
+            Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+        });
+        first.join();
+        second.join();
+        Require(_Mtx_lock_nid_postfix(&mutex) == success);
+        Require(total == 400);
+        woken = true;
+        Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+        Require(_Cnd_signal_nid_postfix(&condition) == success);
+        waiter.join();
+        _Cnd_destroy_nid_postfix(&condition);
+        _Mtx_destroy_nid_postfix(&mutex);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--thrd-abort-child") {
         Require(argc == 4);
@@ -818,6 +881,7 @@ int main(int argc, char** argv) {
     TimedMutex();
     MutualExclusion();
     ConditionBroadcast();
+    CheckZeroedMutexAndCondition();
     ConditionSignal();
     PadLaunchAndJoin();
     PadLaunchWithAttributes();

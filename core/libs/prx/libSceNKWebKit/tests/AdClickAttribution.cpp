@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,13 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -456,6 +464,149 @@ void TestToString() {
     Require(Throws<std::invalid_argument>([] { ToString(nullptr); }));
 }
 
+template<typename TAction> bool GuestFaults(TAction action) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        return message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestGuestPointerGuards() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<unsigned char*>(mapped);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* const unmappedResult = reinterpret_cast<ExpectedConversion*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedSeconds = reinterpret_cast<OptionalSeconds*>(static_cast<std::uintptr_t>(0x10));
+    const auto* const unmappedUrl = reinterpret_cast<const URL*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedAttribution = reinterpret_cast<AdClickAttribution*>(static_cast<std::uintptr_t>(0x10));
+    const auto* const unmappedConversion = reinterpret_cast<const Conversion*>(static_cast<std::uintptr_t>(0x10));
+    auto* const unmappedImpl = reinterpret_cast<StringImpl*>(static_cast<std::uintptr_t>(0x10));
+
+    Text localhost(std::string("localhost"));
+    Text destination(std::string("destination.example"));
+    Text validUrlText(std::string("https://example.com/.well-known/ad-click-attribution/12"));
+    const OwnedURL validUrl(ParseBase(validUrlText));
+    AdClickAttribution valid = Make(12, &localhost.impl, &destination.impl);
+    valid.conversion = {true, {5, 2, false}};
+    valid.earliestTimeToSend = {true, 1.0};
+    const Conversion higher{7, 10, false};
+
+    auto* const readOnlyPage = pages + pageSize * 2;
+    auto* const readOnlyExpected = reinterpret_cast<ExpectedConversion*>(readOnlyPage);
+    std::memset(readOnlyExpected, 0x5A, sizeof(*readOnlyExpected));
+    auto* const readOnlySeconds = reinterpret_cast<OptionalSeconds*>(readOnlyPage + 64);
+    std::memset(readOnlySeconds, 0x5A, sizeof(*readOnlySeconds));
+    auto* const readOnlyAttribution = reinterpret_cast<AdClickAttribution*>(readOnlyPage + 128);
+    *readOnlyAttribution = valid;
+#ifdef _WIN32
+    Require(VirtualProtect(readOnlyPage, pageSize, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(readOnlyPage, pageSize, PROT_READ) == 0);
+#endif
+
+    ExpectedConversion expectedOut{};
+    OptionalSeconds secondsOut{};
+
+    errno = 73;
+    Require(GuestFaults([&] { ParseConversionRequest(unmappedResult, &validUrl.value); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { ParseConversionRequest(readOnlyExpected, &validUrl.value); }) && errno == 73);
+    Require(readOnlyPage[0] == 0x5A);
+    errno = 73;
+    Require(GuestFaults([&] { ParseConversionRequest(&expectedOut, unmappedUrl); }) && errno == 73);
+
+    URL badImplUrl = validUrl.value;
+    badImplUrl.impl = unmappedImpl;
+    errno = 73;
+    Require(GuestFaults([&] { ParseConversionRequest(&expectedOut, &badImplUrl); }) && errno == 73);
+
+    StringImpl hugeUnmappedImpl{2, 0x7fffffffu, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), 4};
+    URL hugeUnmappedUrl = validUrl.value;
+    hugeUnmappedUrl.impl = &hugeUnmappedImpl;
+    errno = 73;
+    Require(GuestFaults([&] { ParseConversionRequest(&expectedOut, &hugeUnmappedUrl); }) && errno == 73);
+
+    errno = 73;
+    Require(GuestFaults([&] { Convert(unmappedSeconds, &valid, &higher); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { Convert(readOnlySeconds, &valid, &higher); }) && errno == 73);
+    Require(readOnlyPage[64] == 0x5A);
+    errno = 73;
+    Require(GuestFaults([&] { Convert(&secondsOut, unmappedAttribution, &higher); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { Convert(&secondsOut, readOnlyAttribution, &higher); }) && errno == 73);
+    Require(readOnlyAttribution->conversion.value.priority == 2);
+    errno = 73;
+    Require(GuestFaults([&] { Convert(&secondsOut, &valid, unmappedConversion); }) && errno == 73);
+
+    errno = 73;
+    Require(GuestFaults([&] { HasHigherPriorityThan(unmappedAttribution, &valid); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { HasHigherPriorityThan(&valid, unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { Url(unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { Referrer(unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { UrlForTesting(unmappedAttribution, &validUrl.value); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { UrlForTesting(&valid, unmappedUrl); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { UrlForTesting(&valid, &badImplUrl); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { MarkAsExpired(unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { MarkAsExpired(readOnlyAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { HasExpired(unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { MarkConversionAsSent(unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { MarkConversionAsSent(readOnlyAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { WasConversionSent(unmappedAttribution); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { ToString(unmappedAttribution); }) && errno == 73);
+
+    AdClickAttribution badSource = valid;
+    badSource.source = unmappedImpl;
+    errno = 73;
+    Require(GuestFaults([&] { Url(&badSource); }) && errno == 73);
+    errno = 73;
+    Require(GuestFaults([&] { ToString(&badSource); }) && errno == 73);
+
+    const std::size_t urlLen = validUrlText.narrow.size();
+    std::memcpy(pages + pageSize - urlLen, validUrlText.narrow.data(), urlLen);
+    StringImpl boundaryImpl{2, static_cast<unsigned>(urlLen), pages + pageSize - urlLen, 4};
+    URL boundaryUrl = validUrl.value;
+    boundaryUrl.impl = &boundaryImpl;
+    ExpectedConversion boundaryOut{};
+    errno = 73;
+    Require(ParseConversionRequest(&boundaryOut, &boundaryUrl) == &boundaryOut && errno == 73);
+    Require(boundaryOut.has && boundaryOut.value.data == 12 && boundaryOut.value.priority == 0);
+
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(mapped, pageSize * 3) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -466,5 +617,6 @@ int main() {
     TestUrlForTesting();
     TestParseConversionRequest();
     TestToString();
+    TestGuestPointerGuards();
     return 0;
 }

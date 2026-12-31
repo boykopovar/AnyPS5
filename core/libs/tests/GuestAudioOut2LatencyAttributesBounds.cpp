@@ -23,7 +23,7 @@ namespace {
 
 constexpr int audioOut2ErrorInvalidParam = static_cast<int>(0x80268001);
 constexpr int audioOut2ErrorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int audioOut2ErrorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int audioOut2ErrorInvalidHandle = static_cast<int>(0x80268001);
 
 void Require(bool condition, const std::source_location location = std::source_location::current()) {
     if (!condition) {

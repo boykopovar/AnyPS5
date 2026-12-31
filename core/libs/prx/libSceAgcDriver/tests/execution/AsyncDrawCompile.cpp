@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "HeldPrebuildPool.hpp"
 #include "RuntimeAbi.hpp"
 #include "SceShaders.hpp"
 #include "VulkanTestDevice.hpp"
@@ -63,64 +64,6 @@ bool Done(std::uint32_t expected = Stored) {
     }
     return true;
 }
-
-unsigned PrebuildThreads() {
-    const char* text = std::getenv("APS5_PREBUILD_THREADS");
-    return text != nullptr ? std::max(1u, static_cast<unsigned>(std::strtoul(text, nullptr, 10))) : std::max(2u, std::thread::hardware_concurrency() / 2u);
-}
-
-struct PrebuildGate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    unsigned blocked = 0;
-    bool open = false;
-};
-
-class HeldPrebuildPool {
-public:
-    HeldPrebuildPool() : gate(std::make_shared<PrebuildGate>()), expected(PrebuildThreads()) {
-        for (unsigned index = 0; index < expected; ++index) {
-            AgcDriver::DriverDetail::SubmitLibraryPrebuild([gate = gate] {
-                std::unique_lock lock(gate->mutex);
-                ++gate->blocked;
-                gate->changed.notify_all();
-                gate->changed.wait(lock, [&] { return gate->open; });
-            });
-        }
-    }
-
-    ~HeldPrebuildPool() {
-        {
-            std::lock_guard lock(gate->mutex);
-            gate->open = true;
-        }
-        gate->changed.notify_all();
-        if (releaser.joinable()) releaser.join();
-        AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
-    }
-
-    HeldPrebuildPool(const HeldPrebuildPool&) = delete;
-    HeldPrebuildPool& operator=(const HeldPrebuildPool&) = delete;
-
-    void ReleaseAfter(std::chrono::milliseconds delay) {
-        releaser = std::thread([gate = gate, delay] {
-            std::unique_lock lock(gate->mutex);
-            gate->changed.wait_for(lock, delay, [&] { return gate->open; });
-            gate->open = true;
-            gate->changed.notify_all();
-        });
-    }
-
-    void WaitBlocked() {
-        std::unique_lock lock(gate->mutex);
-        Require(gate->changed.wait_for(lock, std::chrono::seconds(10), [&] { return gate->blocked == expected; }), "only " + std::to_string(gate->blocked) + " of " + std::to_string(expected) + " prebuild threads held the dispatch's background shader preparation");
-    }
-
-private:
-    std::shared_ptr<PrebuildGate> gate;
-    std::thread releaser;
-    unsigned expected;
-};
 
 void CheckPendingDispatchPreparationWaits() {
     const bool pipelineSkips = AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0 && AgcDriver::DriverDetail::AsyncComputeWait().count() == 0;
@@ -198,6 +141,27 @@ void CheckFailedBuildAhead() {
     Require(first == Ahead::Start, "a compute pipeline that is not built yet was not handed out for a build ahead");
     Require(device->ComputePipelineAhead(failing) == Ahead::Building, "a compute pipeline queued for a build ahead was not reported as building");
     Require(!device->AwaitComputePipelineAhead(failing, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)), "a dispatch waiting for a compute pipeline still queued for a build ahead went ahead before the build");
+    const auto awaited = [&](std::chrono::milliseconds total) {
+        const auto begin = std::chrono::steady_clock::now();
+        Require(!device->AwaitComputePipelineAhead(failing, begin + std::chrono::milliseconds(300), total), "a dispatch waiting for a compute pipeline still queued for a build ahead went ahead before the build");
+        return std::chrono::steady_clock::now() - begin;
+    };
+    Require(awaited(std::chrono::milliseconds(400)) >= std::chrono::milliseconds(300), "the first long wait for a build ahead ended before its deadline");
+    Require(awaited(std::chrono::milliseconds(400)) < std::chrono::milliseconds(250), "the second wait for a build ahead ran past the total allowed for its compute pipeline");
+    Require(awaited(std::chrono::milliseconds(400)) < std::chrono::milliseconds(50), "a dispatch waited again for a build ahead that had used up its total wait");
+    Require(device->ComputePipelineWaitSpent(failing, std::chrono::milliseconds(400)) && !device->ComputePipelineWaitSpent(failing, std::chrono::minutes(1)), "the total wait of a compute pipeline is not reported as used up");
+    ShaderRecompiler::RecompileResult shared = failing;
+    shared.spirv[3] = 18u;
+    Require(device->ComputePipelineAhead(shared) == Ahead::Start, "a compute pipeline two queues wait for was not handed out for a build ahead");
+    const auto sharedWait = [&] {
+        const auto begin = std::chrono::steady_clock::now();
+        Require(!device->AwaitComputePipelineAhead(shared, begin + std::chrono::milliseconds(300), std::chrono::milliseconds(400)), "a dispatch went ahead before a build two queues wait for");
+        return std::chrono::steady_clock::now() - begin;
+    };
+    auto otherQueue = std::async(std::launch::async, sharedWait);
+    const auto ownWait = sharedWait();
+    Require(ownWait + otherQueue.get() < std::chrono::milliseconds(550), "two dispatches waiting at once ran past the total allowed for their compute pipeline");
+    device->AbandonComputePipelineAhead(shared);
     bool threw = false;
     try {
         device->PrebuildComputePipeline(failing);

@@ -574,6 +574,13 @@ const char16_t* APS5_VABI ures_getNextString_nid_postfix(UResourceBundle* bundle
         status.Fail(U_INDEX_OUTOFBOUNDS_ERROR);
         return nullptr;
     }
+    const auto state = Read<UResourceBundle>(bundle, __func__);
+    if (!state.fData && state.fRes == 0) {
+        Write(FieldAt(bundle, offsetof(UResourceBundle, fIndex)), static_cast<std::int32_t>(static_cast<std::uint32_t>(state.fIndex) + 1u), __func__);
+        if (length) Write(length, std::int32_t{0}, __func__);
+        static constexpr char16_t empty = 0;
+        return &empty;
+    }
     std::int32_t foundLength = Unwritten;
     const char* foundKey = nullptr;
     const char16_t* const text = ures_getNextString(bundle, &foundLength, &foundKey, &status.Host());

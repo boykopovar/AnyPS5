@@ -1,12 +1,15 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
-#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -19,9 +22,6 @@ using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtable;
 using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
-using NKWebKit::WebCoreAbi::SecurityOrigin;
-using NKWebKit::WebCoreAbi::SecurityOriginTuple;
 using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
 using NKWebKit::WtfAbi::ExpectedVoidString;
 using NKWebKit::WtfAbi::String;
@@ -42,7 +42,9 @@ static const std::u16string credentialsMessage = u"Credentials flag is true, but
 static std::u16string OriginMessage(std::u16string_view origin, std::u16string_view statusCode) {
     std::u16string message = u"Origin ";
     message += origin;
-    message += u" is not allowed by Access-Control-Allow-Origin. Status code: ";
+    message += u" is not allowed by Access-Control-Allow-Origin.";
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return message;
+    message += u" Status code: ";
     message += statusCode;
     return message;
 }
@@ -64,27 +66,9 @@ static std::u16string Contents(const StringImpl* impl) {
     return {static_cast<const char16_t*>(impl->data), impl->length};
 }
 
-template<class Entry>
-static void ReleaseHeaders(NKWebKit::HttpAbi::HeaderVector<Entry>& entries) {
-    if (entries.buffer) {
-        std::destroy_n(entries.buffer, entries.size);
-        _ZN3WTF8fastFreeEPv(entries.buffer);
-    }
-}
-
-struct Response {
-    ResourceResponseStatusLayout layout{};
-
-    Response() = default;
-    Response(const Response&) = delete;
-    Response& operator=(const Response&) = delete;
-    ~Response() {
-        ReleaseHeaders(layout.head.httpHeaderFields.common);
-        ReleaseHeaders(layout.head.httpHeaderFields.uncommon);
-    }
-
+struct Response : ProgramResponse {
     void Set(HTTPHeaderName name, std::string_view value, bool wide = false) {
-        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&layout.head, name, Text(value, wide));
+        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&Head(), name, Text(value, wide));
     }
 
     void AllowOrigin(std::string_view value, bool wide = false) {
@@ -96,32 +80,9 @@ struct Response {
     }
 };
 
-struct Origin {
-    SecurityOrigin origin{};
-    bool tupleConstructed = false;
-
-    Origin(std::string_view protocol, std::string_view host, std::optional<std::uint16_t> port = std::nullopt, bool wide = false) {
-        new (&origin.data.storage.tuple) SecurityOriginTuple{Text(protocol, wide), Text(host, wide), {port.value_or(0), port.has_value()}};
-        origin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
-        tupleConstructed = true;
-    }
-    explicit Origin(OpaqueOriginIdentifier identifier) {
-        origin.data.storage.opaque = identifier;
-        origin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex;
-    }
-    Origin(const Origin&) = delete;
-    Origin& operator=(const Origin&) = delete;
-    ~Origin() {
-        if (tupleConstructed) origin.data.storage.tuple.~SecurityOriginTuple();
-    }
-
-    void ForgetTuple(std::uint32_t index) {
-        origin.data.storage.tuple.~SecurityOriginTuple();
-        tupleConstructed = false;
-        origin.data.storage.opaque = OpaqueOriginIdentifier{};
-        origin.data.index = index;
-    }
-};
+static ProgramOrigin Origin(std::string_view protocol, std::string_view host, std::optional<std::uint16_t> port = std::nullopt, bool wide = false) {
+    return ProgramOrigin(Text(protocol, wide), Text(host, wide), port);
+}
 
 static int enabledCalls = 0;
 static bool enabledAnswer = true;
@@ -142,10 +103,10 @@ static CrossOriginAccessControlCheckDisabler Disabler(bool answer) {
     return CrossOriginAccessControlCheckDisabler{&countingVtable, !answer};
 }
 
-static ExpectedVoidString Run(const Response& response, StoredCredentialsPolicy policy, const Origin& origin,
+static ExpectedVoidString Run(const Response& response, StoredCredentialsPolicy policy, const ProgramOrigin& origin,
                               const CrossOriginAccessControlCheckDisabler* disabler = nullptr) {
     return _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-        &response.layout.head, policy, &origin.origin, disabler);
+        &response.Head(), policy, origin.Get(), disabler);
 }
 
 static bool Passes(const ExpectedVoidString& result) {
@@ -175,7 +136,7 @@ static constexpr auto use = StoredCredentialsPolicy::Use;
 static constexpr auto ephemeralStateless = StoredCredentialsPolicy::EphemeralStateless;
 
 static void TestWildcard() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response response;
     response.AllowOrigin("*");
     Require(Passes(Run(response, doNotUse, origin)));
@@ -202,20 +163,20 @@ static void TestWildcard() {
 static void TestWildcardSkipsTheOrigin() {
     Response response;
     response.AllowOrigin("*");
-    Origin broken("https", "example.com");
-    broken.ForgetTuple(7);
+    StringImpl oversized{4, std::numeric_limits<std::int32_t>::max(), "a", 4};
+    const ProgramOrigin broken(Text("https"), String(&oversized));
     Require(Passes(Run(response, doNotUse, broken)));
     bool rejected = false;
     try {
         Run(response, use, broken);
-    } catch (const std::logic_error&) {
+    } catch (const std::length_error&) {
         rejected = true;
     }
     Require(rejected);
 }
 
 static void TestDisabler() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response response;
     response.AllowOrigin("*");
 
@@ -256,7 +217,7 @@ static void TestDisabler() {
 }
 
 static void TestOriginComparison() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response match;
     match.AllowOrigin("https://example.com");
     Require(Passes(Run(match, doNotUse, origin)));
@@ -266,10 +227,10 @@ static void TestOriginComparison() {
     wideHeader.AllowOrigin("https://example.com", true);
     Require(Passes(Run(wideHeader, doNotUse, origin)));
 
-    Origin wideOrigin("https", "example.com", std::nullopt, true);
+    const ProgramOrigin wideOrigin = Origin("https", "example.com", std::nullopt, true);
     Require(Passes(Run(match, doNotUse, wideOrigin)));
 
-    Origin withPort("http", "example.com", std::uint16_t{8080});
+    const ProgramOrigin withPort = Origin("http", "example.com", std::uint16_t{8080});
     Response port;
     port.AllowOrigin("http://example.com:8080");
     Require(Passes(Run(port, doNotUse, withPort)));
@@ -293,7 +254,7 @@ static void TestOriginComparison() {
 }
 
 static void TestSeveralOrigins() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     for (const char* list : {"https://a.example, https://example.com", "https://example.com,https://example.com", ",", "*,*", "https://example.com,"}) {
         Response response;
         response.AllowOrigin(list);
@@ -307,7 +268,7 @@ static void TestSeveralOrigins() {
 }
 
 static void TestOpaqueAndFileOrigins() {
-    Origin opaque(OpaqueOriginIdentifier{1, 2});
+    const ProgramOrigin opaque(OpaqueOriginIdentifier{1, 2});
     Response null;
     null.AllowOrigin("null");
     Require(Passes(Run(null, doNotUse, opaque)));
@@ -315,33 +276,38 @@ static void TestOpaqueAndFileOrigins() {
     other.AllowOrigin("https://example.com");
     Require(Fails(Run(other, doNotUse, opaque), OriginMessage(u"null", u"0")));
 
-    Origin file("file", "");
+    ProgramOrigin file = Origin("file", "");
     Response fileHeader;
     fileHeader.AllowOrigin("file://");
     Require(Passes(Run(fileHeader, doNotUse, file)));
     Require(Fails(Run(null, doNotUse, file), OriginMessage(u"file://", u"0")));
-    file.origin.enforcesFilePathSeparation = true;
+    file.Edit([](auto& origin) { origin.enforcesFilePathSeparation = true; });
     Require(Passes(Run(null, doNotUse, file)));
     Require(Fails(Run(fileHeader, doNotUse, file), OriginMessage(u"null", u"0")));
 }
 
 static void TestEmptyOrigin() {
-    Origin empty("", "");
+    const ProgramOrigin empty = Origin("", "");
+    const bool isWebKit610 = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610;
+    const std::u16string_view text = isWebKit610 ? u"://" : u"";
     Response absent;
-    Require(Passes(Run(absent, doNotUse, empty)));
-    Require(Fails(Run(absent, use, empty), credentialsMessage));
+    Require(Passes(Run(absent, doNotUse, empty)) != isWebKit610);
+    Response same;
+    if (isWebKit610) same.AllowOrigin("://");
+    Require(Passes(Run(same, doNotUse, empty)));
+    Require(Fails(Run(same, use, empty), credentialsMessage));
     Response present;
     present.AllowOrigin("https://example.com");
     const auto result = Run(present, doNotUse, empty);
-    Require(Fails(result, OriginMessage(u"", u"0")));
+    Require(Fails(result, OriginMessage(text, u"0")));
     Require(Is8Bit(result));
     Response emptyHeader;
     emptyHeader.AllowOrigin("");
-    Require(Fails(Run(emptyHeader, doNotUse, empty), OriginMessage(u"", u"0")));
+    Require(Fails(Run(emptyHeader, doNotUse, empty), OriginMessage(text, u"0")));
 }
 
 static void TestCredentials() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response response;
     response.AllowOrigin("https://example.com");
     Require(Fails(Run(response, use, origin), credentialsMessage));
@@ -362,13 +328,11 @@ static void TestCredentials() {
 }
 
 static void TestStatusCode() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response response;
     response.AllowOrigin("https://other.example");
-    std::memset(&response.layout.networkLoadMetrics, 0xFF, sizeof(response.layout.networkLoadMetrics));
-    std::memset(&response.layout.certificateInfo, 0xFF, sizeof(response.layout.certificateInfo));
-    auto* bytes = reinterpret_cast<unsigned char*>(&response.layout);
-    for (std::size_t offset = 178; offset < sizeof(response.layout); ++offset) bytes[offset] = 0xFF;
+    constexpr std::size_t headSize = sizeof(NKWebKit::WebCoreAbi::ResourceResponseBase);
+    std::memset(response.bytes.data() + headSize, 0xFF, response.bytes.size() - headSize);
 
     struct Case {
         short code;
@@ -376,15 +340,14 @@ static void TestStatusCode() {
     };
     for (const Case& item : {Case{0, u"0"}, Case{200, u"200"}, Case{404, u"404"}, Case{258, u"258"}, Case{32767, u"32767"}, Case{-1, u"-1"},
                              Case{-32768, u"-32768"}}) {
-        std::memcpy(bytes + 176, &item.code, sizeof(item.code));
-        Require(response.layout.httpStatusCode == item.code);
+        response.SetStatus(item.code);
         Require(Fails(Run(response, doNotUse, origin), OriginMessage(u"https://example.com", item.text)));
         Require(Fails(Run(response, use, origin), OriginMessage(u"https://example.com", item.text)));
     }
 }
 
 static void TestReturnedObject() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response response;
     response.AllowOrigin("*");
 
@@ -418,36 +381,37 @@ static void TestReturnedObject() {
 }
 
 static void TestArgumentsAreLeftAlone() {
-    Origin origin("https", "example.com");
+    const String protocol = Text("https");
+    const ProgramOrigin origin(protocol, Text("example.com"));
     Response response;
     response.AllowOrigin("https://example.com");
     response.AllowCredentials("true");
-    const auto& headers = response.layout.head.httpHeaderFields.common;
+    const auto& headers = response.Head().httpHeaderFields.common;
     Require(headers.size == 2);
     const unsigned originCount = headers.buffer[0].value.impl->refCount;
     const unsigned credentialsCount = headers.buffer[1].value.impl->refCount;
-    const unsigned protocolCount = origin.origin.data.storage.tuple.protocol.impl->refCount;
-    const unsigned references = origin.origin.refCount.load();
+    const unsigned protocolCount = protocol.impl->refCount;
+    const auto before = origin.bytes;
     Require(Passes(Run(response, use, origin)));
     Require(Fails(Run(response, use, Origin("https", "other.example")), OriginMessage(u"https://other.example", u"0")));
     Require(headers.size == 2);
     Require(headers.buffer[0].value.impl->refCount == originCount);
     Require(headers.buffer[1].value.impl->refCount == credentialsCount);
-    Require(origin.origin.data.storage.tuple.protocol.impl->refCount == protocolCount);
-    Require(origin.origin.refCount.load() == references);
+    Require(protocol.impl->refCount == protocolCount);
+    Require(origin.bytes == before);
 }
 
 static void TestInvalidArguments() {
-    Origin origin("https", "example.com");
+    const ProgramOrigin origin = Origin("https", "example.com");
     Response response;
     response.AllowOrigin("*");
     Require(ThrowsInvalidArgument([&] {
         _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            nullptr, doNotUse, &origin.origin, nullptr);
+            nullptr, doNotUse, origin.Get(), nullptr);
     }));
     Require(ThrowsInvalidArgument([&] {
         _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            &response.layout.head, doNotUse, nullptr, nullptr);
+            &response.Head(), doNotUse, nullptr, nullptr);
     }));
     CrossOriginAccessControlCheckDisabler withoutTable{nullptr, false};
     Require(ThrowsInvalidArgument([&] { Run(response, use, origin, &withoutTable); }));
@@ -455,19 +419,21 @@ static void TestInvalidArguments() {
 }
 
 int main() {
-    ProgramSdkVersion::Set(0x09000000u);
-    TestWildcard();
-    TestWildcardSkipsTheOrigin();
-    TestDisabler();
-    TestOriginComparison();
-    TestSeveralOrigins();
-    TestOpaqueAndFileOrigins();
-    TestEmptyOrigin();
-    TestCredentials();
-    TestStatusCode();
-    TestReturnedObject();
-    TestArgumentsAreLeftAlone();
-    TestInvalidArguments();
+    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestWildcard();
+        TestWildcardSkipsTheOrigin();
+        TestDisabler();
+        TestOriginComparison();
+        TestSeveralOrigins();
+        TestOpaqueAndFileOrigins();
+        TestEmptyOrigin();
+        TestCredentials();
+        TestStatusCode();
+        TestReturnedObject();
+        TestArgumentsAreLeftAlone();
+        TestInvalidArguments();
+    }
     std::puts("passesAccessControlCheck tests passed");
     return 0;
 }
