@@ -121,10 +121,41 @@ void CheckLibcxxInputStreamTypes() {
     Require(__dynamic_cast_nid_postfix(&stream[2], reinterpret_cast<const ClassType*>(base), inputType, -1) == stream.data());
 }
 
+void CheckMemberPointerCatch() {
+    struct Outer { int value; };
+    struct Inner : Outer {};
+    const auto* table = _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
+    using Catch = bool (APS5_VABI *)(const std::type_info*, const std::type_info*, void**, unsigned);
+    Catch catches;
+    std::memcpy(&catches, table + 6 * sizeof(void*), sizeof(catches));
+    int Outer::* data = &Outer::value;
+    void* object = &data;
+    Require(!catches(&typeid(int Outer::*), &typeid(int Inner::*), &object, 0));
+    Require(!catches(&typeid(Outer Outer::*), &typeid(Inner Outer::*), &object, 0));
+    Require(catches(&typeid(const int Outer::*), &typeid(int Outer::*), &object, 0) && object == &data);
+    Require(!catches(&typeid(int Outer::*), &typeid(const int Outer::*), &object, 0));
+    Require(catches(&typeid(int Outer::*), &typeid(std::nullptr_t), &object, 0) && object != &data);
+    Require(*static_cast<const std::ptrdiff_t*>(object) == -1);
+    Require(catches(&typeid(void (Outer::*)()), &typeid(std::nullptr_t), &object, 0));
+    Require(static_cast<const std::ptrdiff_t*>(object)[0] == 0 && static_cast<const std::ptrdiff_t*>(object)[1] == 0);
+    const auto& plain = static_cast<const __cxxabiv1::__pointer_to_member_type_info&>(typeid(void (Outer::*)()));
+    const struct {
+        const void* vtable;
+        const char* name;
+        unsigned flags;
+        const std::type_info* pointee;
+        const std::type_info* context;
+    } record{*reinterpret_cast<const void* const*>(&plain), "M5OuterDoFvvE", 0x40, plain.__pointee, plain.__context};
+    const auto* nothrowing = reinterpret_cast<const std::type_info*>(&record);
+    Require(catches(&typeid(void (Outer::*)()), nothrowing, &object, 0));
+    Require(!catches(nothrowing, &typeid(void (Outer::*)()), &object, 0));
+}
+
 } // namespace
 
 int main() {
     CheckLibcxxInputStreamTypes();
+    CheckMemberPointerCatch();
     const Object derived{&DerivedVtable.first};
     const Object base{&BaseVtable.first};
     Require(__dynamic_cast_nid_postfix(&derived, reinterpret_cast<const __cxxabiv1::__class_type_info*>(&BaseType), reinterpret_cast<const __cxxabiv1::__class_type_info*>(&DerivedType), 0) == &derived);

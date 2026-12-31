@@ -821,16 +821,22 @@ static void TraceSleep(const void* caller, std::uint64_t microseconds) {
     std::fprintf(stderr, "\n");
 }
 
+static std::mutex g_waitTraceMutex;
+static std::uint64_t g_waitTraceLastReport = 0;
+
+void KernelAgeWaitTraceForTests_nid_no_patch(std::uint64_t nanos) {
+    std::lock_guard lock(g_waitTraceMutex);
+    g_waitTraceLastReport -= nanos;
+}
+
 void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint64_t waitedNanos, bool timedOut) {
     if (!KernelTraceWaitEnabled()) return;
     struct Site { std::uint64_t calls = 0; std::uint64_t timeouts = 0; std::uint64_t nanos = 0; std::uint64_t longest = 0; unsigned long lastThread = 0; };
-    static std::mutex mutex;
     static std::unordered_map<std::string, Site> sites;
-    static std::uint64_t lastReport = 0;
     static std::unordered_map<const void*, std::string> callSites;
     char key[224];
     const unsigned long thread = CurrentThreadIdForTrace();
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(g_waitTraceMutex);
     auto callSite = callSites.find(caller);
     if (callSite == callSites.end()) callSite = callSites.emplace(caller, DescribeCallSite(caller)).first;
     std::snprintf(key, sizeof(key), "%s %s", kind, callSite->second.c_str());
@@ -841,9 +847,9 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     site.longest = std::max(site.longest, waitedNanos);
     site.lastThread = thread;
     const auto now = GetMonotonicNanos();
-    if (lastReport == 0) lastReport = now;
-    if (now - lastReport < 3000000000ULL) return;
-    lastReport = now;
+    if (g_waitTraceLastReport == 0) g_waitTraceLastReport = now;
+    if (now - g_waitTraceLastReport < 3000000000ULL) return;
+    g_waitTraceLastReport = now;
     std::vector<std::pair<std::string, Site>> hot(sites.begin(), sites.end());
     std::erase_if(hot, [](const auto& item) { return item.second.calls == 0; });
     std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.second.nanos > b.second.nanos; });

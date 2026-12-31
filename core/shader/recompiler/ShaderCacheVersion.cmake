@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 
 file(STRINGS "${LIST_FILE}" entries ENCODING UTF-8)
+if(SHADER_CACHE_STEP STREQUAL "guard")
+    list(FILTER entries INCLUDE REGEX "^(guard|reviewed) ")
+elseif(SHADER_CACHE_STEP STREQUAL "version")
+    list(FILTER entries EXCLUDE REGEX "^(guard|reviewed) ")
+endif()
 set(sources)
 set(guard)
 set(submodules)
@@ -195,6 +200,11 @@ if(failures)
     list(REMOVE_DUPLICATES failures)
     list(JOIN failures "\n  " failureText)
     message(FATAL_ERROR "Shader disk cache key check failed:\n  ${failureText}")
+endif()
+
+if(SHADER_CACHE_STEP STREQUAL "guard")
+    file(TOUCH "${OUTPUT}")
+    return()
 endif()
 
 string(SHA256 version "${manifest}")

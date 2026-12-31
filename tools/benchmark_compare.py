@@ -1,6 +1,8 @@
 import argparse
 import bisect
+from decimal import Decimal
 import errno
+from fractions import Fraction
 import gzip
 import hashlib
 import io
@@ -24,6 +26,7 @@ MAX_FRAMES = 2_000_000
 MAX_TOTAL_FRAMES = 8_000_000
 MAX_INTERVALS = 240
 MAX_RUNS = 64
+TIMESTAMP_ROUNDING_US = 500
 UINT32_MAX = 2**32 - 1
 UINT64_MAX = 2**64 - 1
 IDENTITY_STRINGS = ("cpu", "title_id", "title", "content_version")
@@ -174,10 +177,15 @@ def load_benchmark(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def benchmark_ratio(count, elapsed):
+    return count / Fraction(str(elapsed))
+
+
 def benchmark_metrics(intervals):
     frames = sorted(frame for interval in intervals for frame in interval["frame_us"])
     count = len(frames)
-    elapsed = math.fsum(interval["end_s"] - interval["start_s"] for interval in intervals)
+    elapsed = float(sum(Decimal(str(interval["end_s"])) - Decimal(str(interval["start_s"]))
+                        for interval in intervals))
     fps = count / elapsed if count and elapsed > 0 else None
     if fps is not None and not math.isfinite(fps):
         raise ValueError("selected wall span yields a non-finite FPS")
@@ -189,8 +197,8 @@ def benchmark_metrics(intervals):
     return {
         "frames": count,
         "elapsed_s": elapsed,
-        "fps": fps,
-        "mean_frame_ms": sum(frames) / count / 1000 if count and not saturated else None,
+        "fps": float(benchmark_ratio(count, elapsed)) if fps is not None else None,
+        "mean_frame_ms": sum(frames) / (count * 1000) if count and not saturated else None,
         "frame_ms": quantiles,
         "gpu_busy_ms_per_frame": math.fsum(interval["gpu_busy_ms"] for interval in intervals) / count if count else None,
         "zero_frames": bisect.bisect_right(frames, 0),
@@ -242,12 +250,23 @@ def summarize_benchmark(loaded, intervals=None):
     if len(resolutions) > 1:
         warnings.append("Recorded closing-present resolution changes within the selection; pooled timings cover multiple resolutions.")
     rows = []
+    earliest_us = latest_us = None
     for index, interval in enumerate(selected, start):
         current = benchmark_metrics([interval])
-        raw_seconds = sum(interval["frame_us"]) / 1e6
-        tolerance = (len(interval["frame_us"]) + 2000) / 1e6
-        if current["frames"] and not current["saturated_frames"] and abs(raw_seconds - current["elapsed_s"]) > tolerance:
-            warnings.append(f"Retained interval {index}: raw durations and wall span differ beyond serialization precision.")
+        if not current["frames"] or current["saturated_frames"]:
+            earliest_us = latest_us = None
+        else:
+            if earliest_us is None:
+                start_us = Decimal(str(interval["start_s"])) * 1_000_000
+                earliest_us = start_us - TIMESTAMP_ROUNDING_US
+                latest_us = start_us + TIMESTAMP_ROUNDING_US
+            end_us = Decimal(str(interval["end_s"])) * 1_000_000
+            raw_us = sum(interval["frame_us"])
+            earliest_us = max(end_us - TIMESTAMP_ROUNDING_US, earliest_us + raw_us)
+            latest_us = min(end_us + TIMESTAMP_ROUNDING_US, latest_us + raw_us + current["frames"])
+            if earliest_us > latest_us:
+                warnings.append(f"Through retained interval {index}, raw durations and wall span differ beyond serialization precision.")
+                earliest_us = latest_us = None
         rows.append({
             "index": index,
             "ordinal": data["intervals_dropped"] + index,
@@ -363,6 +382,24 @@ def benchmark_metric_value(summary, key):
     return value
 
 
+def benchmark_pair_metrics(summary, intervals):
+    metrics = summary["metrics"]
+    count = metrics["frames"]
+    values = {}
+    for key in METRICS:
+        value = benchmark_metric_value(summary, key)
+        if value is None:
+            continue
+        if key == "fps":
+            values[key] = benchmark_ratio(count, metrics["elapsed_s"])
+        elif key == "mean_frame_ms":
+            total_us = sum(sum(intervals[i]["frame_us"]) for i in summary["selection"]["indices"])
+            values[key] = Fraction(total_us, count * 1000)
+        else:
+            values[key] = Fraction(str(value))
+    return values
+
+
 def benchmark_capture_digest(data):
     intervals = []
     for interval in data["intervals"]:
@@ -389,6 +426,7 @@ def compare_benchmark_runs(path, require_matching_context=False):
         status = attempt.get("status", "included")
         row = {key: attempt[key] for key in ("id", "arm", "pair")}
         row["status"] = status
+        run_metrics = {}
         if status != "included":
             row["reason"] = attempt["reason"]
             row["summary"] = None
@@ -416,6 +454,7 @@ def compare_benchmark_runs(path, require_matching_context=False):
                 raise ValueError(f"{attempt['id']}: {error}") from error
             summary["source"]["path"] = attempt["capture"]
             row["summary"] = summary
+            run_metrics = benchmark_pair_metrics(summary, loaded["data"]["intervals"])
             warnings.extend(f"{row['id']}: {warning}" for warning in summary["warnings"])
             context = benchmark_context(summary)
             if reference is None:
@@ -435,30 +474,29 @@ def compare_benchmark_runs(path, require_matching_context=False):
                                         "reference": previous_build[field], "value": build[field]})
         runs.append(row)
         pair = pairs.setdefault(row["pair"], {})
-        pair[row["arm"]] = row
+        pair[row["arm"]] = row["id"], run_metrics
     pair_rows = []
+    effects = {key: [] for key in METRICS}
     for name, pair in pairs.items():
-        baseline, candidate = pair.get("baseline"), pair.get("candidate")
-        before = baseline.get("summary") if baseline else None
-        after = candidate.get("summary") if candidate else None
-        complete = bool(before and after and before["metrics"]["frames"] and after["metrics"]["frames"])
-        metrics = {key: delta(benchmark_metric_value(before, key) if before else None,
-                              benchmark_metric_value(after, key) if after else None)
-                   for key in METRICS}
-        pair_rows.append({"id": name, "baseline": baseline["id"] if baseline else None,
-                          "candidate": candidate["id"] if candidate else None, "complete": complete,
-                          "metrics": metrics})
+        baseline, before = pair.get("baseline", (None, {}))
+        candidate, after = pair.get("candidate", (None, {}))
+        complete = bool(before and after)
+        metrics = {}
+        for key in METRICS:
+            change = delta(before.get(key), after.get(key))
+            if change["change_pct"] is not None:
+                effects[key].append(change["change_pct"])
+            metrics[key] = {field: float(value) if value is not None else None for field, value in change.items()}
+        pair_rows.append({"id": name, "baseline": baseline, "candidate": candidate, "complete": complete, "metrics": metrics})
         if not complete:
             warnings.append(f"Pair {name} has missing, failed, excluded or empty-frame evidence; it is not a complete timing pair.")
     aggregate = {"complete_pairs": sum(row["complete"] for row in pair_rows), "metrics": {}}
-    for key in METRICS:
-        effects = [row["metrics"][key]["change_pct"] for row in pair_rows
-                   if row["complete"] and row["metrics"][key]["change_pct"] is not None]
+    for key, values in effects.items():
         aggregate["metrics"][key] = {
-            "n": len(effects),
-            "mean_change_pct": statistics.mean(effects) if effects else None,
-            "min_change_pct": min(effects) if effects else None,
-            "max_change_pct": max(effects) if effects else None,
+            "n": len(values),
+            "mean_change_pct": float(statistics.mean(values)) if values else None,
+            "min_change_pct": float(min(values)) if values else None,
+            "max_change_pct": float(max(values)) if values else None,
         }
     if differences:
         warnings.append("Recorded configuration or within-arm build identity differs; results do not isolate the code change.")
@@ -496,96 +534,121 @@ def benchmark_display(value):
     return "n/a" if value is None else f"{value:.6g}"
 
 
+def benchmark_duration_display(value):
+    return "n/a" if value is None else f"{value:.10g}"
+
+
+def benchmark_percent_display(value):
+    text = benchmark_display(value)
+    return str(value) if text == "-100" and value != -100 else text
+
+
+def benchmark_selection_text(summary):
+    selection = summary["selection"]
+    span = f"{selection['start_s']} to {selection['end_s']} s" if selection["count"] else "n/a"
+    return (f"retained intervals {selection['indices']}; wall span {span}; "
+            f"{summary['intervals_dropped']} older intervals dropped.")
+
+
+def benchmark_cell(value):
+    text = re.sub(r"([\\`*_\[\]~]|^[#+-])", r"\\\1", cell(value))
+    return re.sub(r"^(\d+)([.)])(?=\s|$)", r"\1\\\2", text)
+
+
 def benchmark_report(report):
     if report["format"] == "aps5-bench-summary/1":
         metadata, metrics = report["metadata"], report["metrics"]
-        selection = report["selection"]
+        quantiles = " / ".join(benchmark_duration_display(metrics["frame_ms"][key]) for key in ("p50", "p90", "p99"))
         lines = ["# Native benchmark", "",
-                 f"Capture: {cell(report['source']['path'])}; SHA-256 {report['source']['sha256']}.",
-                 f"Commit: {cell(metadata['commit'])}; dirty: {cell(metadata['dirty'])}; "
-                 f"GPU: {cell(metadata['gpu'])}; driver: {cell(metadata['driver'])}; OS: {cell(metadata['os'])}.",
-                 f"Title: {cell(metadata.get('title'))}; ID: {cell(metadata.get('title_id'))}; "
-                 f"content version: {cell(metadata.get('content_version'))}.",
-                 f"CPU: {cell(metadata.get('cpu'))}; threads: {cell(metadata.get('cpu_threads'))}; "
-                 f"memory: {cell(metadata.get('memory_mib'))} MiB; environment: {cell(metadata['env'])}.",
-                 f"Selected retained intervals {selection['indices']}; wall span {selection['start_s']} to {selection['end_s']} s; "
-                 f"{report['intervals_dropped']} older intervals dropped.",
+                 f"Capture: {benchmark_cell(report['source']['path'])}; SHA-256 {report['source']['sha256']}.",
+                 f"Commit: {benchmark_cell(metadata['commit'])}; dirty: {benchmark_cell(metadata['dirty'])}; "
+                 f"GPU: {benchmark_cell(metadata['gpu'])}; driver: {benchmark_cell(metadata['driver'])}; "
+                 f"OS: {benchmark_cell(metadata['os'])}.",
+                 f"Title: {benchmark_cell(metadata.get('title'))}; ID: {benchmark_cell(metadata.get('title_id'))}; "
+                 f"content version: {benchmark_cell(metadata.get('content_version'))}.",
+                 f"CPU: {benchmark_cell(metadata.get('cpu'))}; threads: {benchmark_cell(metadata.get('cpu_threads'))}; "
+                 f"memory: {benchmark_cell(metadata.get('memory_mib'))} MiB; "
+                 f"environment: {benchmark_cell(metadata['env'])}.",
+                 f"Selected {benchmark_selection_text(report)}",
                  f"Frames: {metrics['frames']}; wall FPS: {benchmark_display(metrics['fps'])}; "
-                 f"raw p50/p90/p99: {' / '.join(benchmark_display(metrics['frame_ms'][key]) for key in ('p50', 'p90', 'p99'))} ms.",
-                 f"Raw mean/max: {benchmark_display(metrics['mean_frame_ms'])} / {benchmark_display(metrics['frame_ms']['max'])} ms; "
+                 f"raw p50/p90/p99: {quantiles} ms.",
+                 f"Raw mean/max: {benchmark_duration_display(metrics['mean_frame_ms'])} / "
+                 f"{benchmark_duration_display(metrics['frame_ms']['max'])} ms; "
                  f"GPU busy per frame: {benchmark_display(metrics['gpu_busy_ms_per_frame'])} ms.",
                  "", "| Retained interval | Ordinal | Start (s) | End (s) | Presents | Frames | Resolution at close | FPS | p99 (ms) |",
                  "| ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: |"]
         for row in report["intervals"]:
             lines.append(f"| {row['index']} | {row['ordinal']} | {row['start_s']} | {row['end_s']} | "
-                         f"{row['first_present']}–{row['last_present']} | {row['metrics']['frames']} | {cell(row['resolution'])} | "
-                         f"{benchmark_display(row['metrics']['fps'])} | {benchmark_display(row['metrics']['frame_ms']['p99'])} |")
+                         f"{row['first_present']}–{row['last_present']} | {row['metrics']['frames']} | "
+                         f"{benchmark_cell(row['resolution'])} | {benchmark_display(row['metrics']['fps'])} | "
+                         f"{benchmark_duration_display(row['metrics']['frame_ms']['p99'])} |")
     else:
         lines = ["# Native benchmark comparison", "",
                  f"Series SHA-256: {report['manifest']['sha256']}.",
                  f"Complete run pairs: {report['aggregate']['complete_pairs']}.", ""]
         if report["recipe"]:
             lines.extend(["## Declared recipe", ""])
-            lines.extend(f"- {cell(key)}: {cell(value)}" for key, value in report["recipe"].items())
+            lines.extend(f"- {benchmark_cell(key)}: {benchmark_cell(value)}" for key, value in report["recipe"].items())
             lines.append("")
         lines.extend(["| Order | Run | Arm | Pair | Status | Frames | FPS | p50 (ms) | p99 (ms) | Reason |",
                       "| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |"])
         for index, row in enumerate(report["runs"], 1):
             metrics = row["summary"]["metrics"] if row["summary"] else None
             values = ([str(metrics["frames"]), benchmark_display(metrics["fps"]),
-                       benchmark_display(metrics["frame_ms"]["p50"]), benchmark_display(metrics["frame_ms"]["p99"])]
+                       benchmark_duration_display(metrics["frame_ms"]["p50"]),
+                       benchmark_duration_display(metrics["frame_ms"]["p99"])]
                       if metrics else ["n/a"] * 4)
-            lines.append(f"| {index} | {cell(row['id'])} | {row['arm']} | {cell(row['pair'])} | {row['status']} | "
-                         f"{' | '.join(values)} | {cell(row.get('reason', ''))} |")
+            lines.append(f"| {index} | {benchmark_cell(row['id'])} | {row['arm']} | {benchmark_cell(row['pair'])} | "
+                         f"{row['status']} | {' | '.join(values)} | {benchmark_cell(row.get('reason', ''))} |")
         lines.extend(["", "## Run-pair changes", "",
                       "| Pair | Baseline | Candidate | Complete | FPS change (%) | p99 change (%) |",
                       "| --- | --- | --- | --- | ---: | ---: |"])
         for row in report["pairs"]:
-            lines.append(f"| {cell(row['id'])} | {cell(row['baseline'])} | {cell(row['candidate'])} | {row['complete']} | "
-                         f"{benchmark_display(row['metrics']['fps']['change_pct'])} | "
-                         f"{benchmark_display(row['metrics']['frame_ms.p99']['change_pct'])} |")
+            lines.append(f"| {benchmark_cell(row['id'])} | {benchmark_cell(row['baseline'])} | "
+                         f"{benchmark_cell(row['candidate'])} | {row['complete']} | "
+                         f"{benchmark_percent_display(row['metrics']['fps']['change_pct'])} | "
+                         f"{benchmark_percent_display(row['metrics']['frame_ms.p99']['change_pct'])} |")
         lines.extend(["", "## Descriptive run-pair effects", "",
                       "| Metric | Pairs | Mean change (%) | Min (%) | Max (%) |",
                       "| --- | ---: | ---: | ---: | ---: |"])
         for name, values in report["aggregate"]["metrics"].items():
-            lines.append(f"| {cell(name)} | {values['n']} | {benchmark_display(values['mean_change_pct'])} | "
-                         f"{benchmark_display(values['min_change_pct'])} | {benchmark_display(values['max_change_pct'])} |")
+            changes = [benchmark_percent_display(values[key]) for key in ("mean_change_pct", "min_change_pct", "max_change_pct")]
+            lines.append(f"| {cell(name)} | {values['n']} | {' | '.join(changes)} |")
         lines.extend(["", "## Capture selections and hashes", ""])
         for row in report["runs"]:
             if row["summary"]:
                 summary = row["summary"]
-                lines.append(f"- {cell(row['id'])}: {cell(summary['source']['path'])}; "
-                             f"SHA-256 {summary['source']['sha256']}; retained intervals {summary['selection']['indices']}; "
-                             f"wall span {summary['selection']['start_s']} to {summary['selection']['end_s']} s; "
-                             f"{summary['intervals_dropped']} older intervals dropped.")
+                lines.append(f"- {benchmark_cell(row['id'])}: {benchmark_cell(summary['source']['path'])}; "
+                             f"SHA-256 {summary['source']['sha256']}; {benchmark_selection_text(summary)}")
         lines.extend(["", "## Recorded build and title", "",
                       "| Run | Commit | Dirty | Title ID | Title | Content version |",
                       "| --- | --- | --- | --- | --- | --- |"])
         for row in report["runs"]:
             if row["summary"]:
                 metadata = row["summary"]["metadata"]
-                values = [cell(metadata.get(key)) for key in
+                values = [benchmark_cell(metadata.get(key)) for key in
                           ("commit", "dirty", "title_id", "title", "content_version")]
-                lines.append(f"| {cell(row['id'])} | {' | '.join(values)} |")
+                lines.append(f"| {benchmark_cell(row['id'])} | {' | '.join(values)} |")
         lines.extend(["", "## Recorded host", "",
                       "| Run | GPU | Driver | OS | CPU | CPU threads | Memory (MiB) |",
                       "| --- | --- | --- | --- | --- | ---: | ---: |"])
         for row in report["runs"]:
             if row["summary"]:
                 metadata = row["summary"]["metadata"]
-                values = [cell(metadata.get(key)) for key in
+                values = [benchmark_cell(metadata.get(key)) for key in
                           ("gpu", "driver", "os", "cpu", "cpu_threads", "memory_mib")]
-                lines.append(f"| {cell(row['id'])} | {' | '.join(values)} |")
+                lines.append(f"| {benchmark_cell(row['id'])} | {' | '.join(values)} |")
         lines.extend(["", "## Recorded environment", ""])
         for row in report["runs"]:
             if row["summary"]:
-                lines.append(f"- {cell(row['id'])}: {cell(row['summary']['metadata']['env'])}")
+                lines.append(f"- {benchmark_cell(row['id'])}: {benchmark_cell(row['summary']['metadata']['env'])}")
         if report["configuration_differences"]:
             lines.extend(["", "## Recorded configuration differences", "",
                           "| Run | Field | Reference | Value |", "| --- | --- | --- | --- |"])
             for row in report["configuration_differences"]:
-                lines.append(f"| {cell(row['run'])} | {cell(row['field'])} | {cell(row['reference'])} | {cell(row['value'])} |")
-    lines.extend(["", *[f"- {cell(note)}" for note in [*report["warnings"], *report["notes"]]]])
+                values = [benchmark_cell(row[key]) for key in ("run", "field", "reference", "value")]
+                lines.append(f"| {' | '.join(values)} |")
+    lines.extend(["", *[f"- {benchmark_cell(note)}" for note in [*report["warnings"], *report["notes"]]]])
     return "\n".join(lines) + "\n"
 
 

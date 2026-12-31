@@ -4213,6 +4213,8 @@ struct UploadCopies {
     std::map<Key, Entry> entries;
     std::list<Key> recency;
     std::size_t bytes = 0;
+    std::optional<Key> oversized;
+    std::uint64_t oversizedPresent = 0;
 };
 
 std::size_t uploadCacheBudget() {
@@ -4234,7 +4236,18 @@ void resetUploadCache(UploadCopies& copies, VkDevice device) {
     copies.entries.clear();
     copies.recency.clear();
     copies.bytes = 0;
+    copies.oversized.reset();
     copies.device = device;
+}
+
+void eraseUploaded(UploadCopies& copies, std::map<UploadCopies::Key, UploadCopies::Entry>::iterator found) {
+    if (copies.oversized == found->first) {
+        copies.oversized.reset();
+    } else {
+        copies.recency.erase(found->second.recent);
+        copies.bytes -= std::get<1>(found->first);
+    }
+    copies.entries.erase(found);
 }
 
 std::uint64_t collectUploadWrites(std::uint64_t begin, bool sparse, const UploadCopies::Pieces& backed, std::size_t bytes) {
@@ -4277,7 +4290,8 @@ std::shared_ptr<Buffer> findUploaded(const Context& context, std::uint64_t begin
     std::lock_guard lock(copies.mutex);
     const auto found = copies.entries.find(key);
     if (found == copies.entries.end() || found->second.generation != generation) return nullptr;
-    copies.recency.splice(copies.recency.end(), copies.recency, found->second.recent);
+    if (copies.oversized == key) copies.oversizedPresent = Recorder::Presents();
+    else copies.recency.splice(copies.recency.end(), copies.recency, found->second.recent);
     return found->second.buffer;
 }
 
@@ -4316,11 +4330,7 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
         spans = *found->second.sparseSpans;
         exclusive = (std::get<2>(key) & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0 && found->second.buffer.use_count() == 1;
         buffer = found->second.buffer;
-        if (exclusive) {
-            copies.bytes -= std::get<1>(key);
-            copies.recency.erase(found->second.recent);
-            copies.entries.erase(found);
-        }
+        if (exclusive) eraseUploaded(copies, found);
     }
 
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::BufferUpload);
@@ -4369,22 +4379,20 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
 
 void insertUploaded(const Context& context, std::uint64_t begin, const UploadCopies::Pieces& backed, std::size_t bytes, VkBufferUsageFlags usage, const std::shared_ptr<Buffer>& buffer, std::uint64_t generation, std::shared_ptr<const UploadCopies::Spans> sparseSpans = {}) {
     const auto budget = uploadCacheBudget();
-    if (budget == 0 || (!generation && !sparseSpans) || bytes > budget) return;
+    if (budget == 0 || (!generation && !sparseSpans)) return;
     auto& copies = UploadCopyCache();
     const UploadCopies::Key key{begin, bytes, usage};
     std::lock_guard lock(copies.mutex);
     if (copies.device != context.device) resetUploadCache(copies, context.device);
-    if (const auto found = copies.entries.find(key); found != copies.entries.end()) {
-        copies.recency.erase(found->second.recent);
-        copies.bytes -= std::get<1>(found->first);
-        copies.entries.erase(found);
+    if (const auto found = copies.entries.find(key); found != copies.entries.end()) eraseUploaded(copies, found);
+    if (bytes > budget) {
+        if (copies.oversized) eraseUploaded(copies, copies.entries.find(*copies.oversized));
+        copies.entries.emplace(key, UploadCopies::Entry{buffer, generation, backed, std::move(sparseSpans), copies.recency.end()});
+        copies.oversized = key;
+        copies.oversizedPresent = Recorder::Presents();
+        return;
     }
-    while (!copies.recency.empty() && (copies.bytes + bytes > budget || copies.entries.size() >= uploadCacheEntries)) {
-        const auto oldest = copies.entries.find(copies.recency.front());
-        copies.bytes -= std::get<1>(oldest->first);
-        copies.entries.erase(oldest);
-        copies.recency.pop_front();
-    }
+    while (!copies.recency.empty() && (copies.bytes + bytes > budget || copies.recency.size() >= uploadCacheEntries)) eraseUploaded(copies, copies.entries.find(copies.recency.front()));
     copies.recency.push_back(key);
     copies.entries.emplace(key, UploadCopies::Entry{buffer, generation, backed, std::move(sparseSpans), std::prev(copies.recency.end())});
     copies.bytes += bytes;
@@ -4394,12 +4402,13 @@ void forgetUploaded(const Context& context, std::uint64_t begin, std::size_t byt
     auto& copies = UploadCopyCache();
     std::lock_guard lock(copies.mutex);
     if (copies.device != context.device) return;
-    const UploadCopies::Key key{begin, bytes, usage};
-    if (const auto found = copies.entries.find(key); found != copies.entries.end()) {
-        copies.recency.erase(found->second.recent);
-        copies.bytes -= std::get<1>(found->first);
-        copies.entries.erase(found);
-    }
+    if (const auto found = copies.entries.find({begin, bytes, usage}); found != copies.entries.end()) eraseUploaded(copies, found);
+}
+
+void forgetOversizedUpload(const Context& context) {
+    auto& copies = UploadCopyCache();
+    std::lock_guard lock(copies.mutex);
+    if (copies.device == context.device && copies.oversized) eraseUploaded(copies, copies.entries.find(*copies.oversized));
 }
 
 bool mirrorsEnabled() {
@@ -4775,7 +4784,7 @@ void syncRange(std::uint64_t address, std::uint64_t bytes) {
 }
 
 void prepareRange(std::uint64_t address, std::uint64_t bytes) {
-    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes)), "image mirror range became inaccessible");
+    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false, GuestMemory::Protection::Logical), "image mirror range became inaccessible");
     syncRange(address, bytes);
 }
 
@@ -4802,7 +4811,7 @@ void syncHeapRange(std::uint64_t address, std::uint64_t bytes, std::span<ImageMi
 }
 
 void prepareHeapRange(std::uint64_t address, std::uint64_t bytes, std::span<ImageMirror* const> mirrors) {
-    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes)), "image mirror range became inaccessible");
+    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), false, GuestMemory::Protection::Logical), "image mirror range became inaccessible");
     syncHeapRange(address, bytes, mirrors);
 }
 
@@ -4981,7 +4990,7 @@ Pieces piecesWithin(const Pieces& pieces, const Pieces& spans) {
 }
 
 Pieces committedPieces(std::uint64_t base, std::uint64_t reserved, const Pieces& spans) {
-    auto pieces = GuestMemory::DescribeCommitted(base, static_cast<std::size_t>(reserved)).ranges;
+    auto pieces = GuestMemory::DescribeCommitted(base, static_cast<std::size_t>(reserved), false, GuestMemory::Protection::Logical).ranges;
     return spans.empty() ? pieces : piecesWithin(pieces, spans);
 }
 
@@ -5161,7 +5170,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         if (refreshSparseMirror(*mirror, blocks)) return mirror;
     }
     Pieces pieces;
-    if (!spans.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap)) {
+    if (!spans.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap, GuestMemory::Protection::Logical)) {
         if (!heap || !sparseMirrorsEnabled()) return nullptr;
         pieces = committedPieces(selected.address, selected.bytes, spans);
         if (pieces.empty()) return nullptr;
@@ -6997,18 +7006,14 @@ bool HostImportOverlaps(const Context& context, std::uint64_t address, std::size
 }
 
 bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes) {
-#ifdef _WIN32
-    static_cast<void>(context);
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
-#else
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+#ifdef _WIN32
+    if (settlesPrivateImports(context, state)) return false;
+#endif
     const auto* import = state.device == context.device ? peekImport(state, address, address + bytes) : nullptr;
     return import != nullptr && import->unwatched;
-#endif
 }
 
 GuestBufferMemory::GuestBufferMemory(const Context& context) : context(context) {}
@@ -8099,6 +8104,17 @@ void ClearUploadCopies(VkDevice device) {
     auto& copies = UploadCopyCache();
     std::lock_guard lock(copies.mutex);
     if (copies.device == device) resetUploadCache(copies, VK_NULL_HANDLE);
+}
+
+void ReleaseIdleUploadCopy() {
+    constexpr std::uint64_t idlePresents = 8;
+    auto& copies = UploadCopyCache();
+    std::shared_ptr<Buffer> released;
+    std::lock_guard lock(copies.mutex);
+    if (!copies.oversized || Recorder::Presents() < copies.oversizedPresent + idlePresents) return;
+    const auto found = copies.entries.find(*copies.oversized);
+    released = std::move(found->second.buffer);
+    eraseUploaded(copies, found);
 }
 
 std::size_t RetainedSpaceCount() {
@@ -9859,6 +9875,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
             forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
         }
         uploadGeneration = collectUploadWrites(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated));
+        if (uploadGeneration != 0 && allocated > uploadCacheBudget()) forgetOversizedUpload(context);
     } else if (written) {
         forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
     }
@@ -11820,7 +11837,7 @@ Pieces outside(const Pieces& runs, const Pieces& covered) {
 }
 
 void storeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, ChangedStore store, Pieces* stored = nullptr) {
-    const auto writable = GuestMemory::DescribeCommitted(address, current.size(), true);
+    const auto writable = GuestMemory::DescribeCommitted(address, current.size(), true, GuestMemory::Protection::Logical);
     if (writable.whole) {
         writeChanged(address, current, original, store, stored);
         return;
@@ -11851,7 +11868,7 @@ void storeSparse(ImageMirror& mirror, std::uint64_t address, std::span<const std
         if (from >= to || std::memcmp(current.data() + at, original.data() + at, static_cast<std::size_t>(to - from)) == 0) return;
         for (auto index = from / block - mirror.base / block; index <= (to - 1) / block - mirror.base / block; ++index) mirror.generations[static_cast<std::size_t>(index)] = 0;
     };
-    auto pieces = GuestMemory::DescribeCommitted(address, current.size(), true).ranges;
+    auto pieces = GuestMemory::DescribeCommitted(address, current.size(), true, GuestMemory::Protection::Logical).ranges;
     if (!mirror.spans.empty()) pieces = piecesWithin(pieces, mirror.spans);
     auto cursor = address;
     for (const auto& [first, last] : pieces) {

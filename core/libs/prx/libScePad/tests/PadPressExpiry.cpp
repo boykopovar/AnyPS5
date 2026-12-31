@@ -274,6 +274,57 @@ PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, uns
     return data;
 }
 
+void CheckCachedGyroBias() {
+    constexpr float degree = 0.017453292f;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+    }
+    const auto start = nowUs;
+    PadInputState sample;
+    sample.hasMotion = true;
+    PadInputState controller;
+    for (int tick = 0; tick <= 100; ++tick) {
+        const auto at = start + tick * 10000;
+        if (tick >= 91 && tick <= 98) {
+            nowUs = at - 1000;
+            PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+        }
+        nowUs = at;
+        sample.gyro[0] = (tick < 50 ? 4.0f : 5.995f) * degree;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(2, sample);
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const float control = Pad::ReadState(2).angular_velocity_x / degree;
+    const float replay = Pad::ReadState(3).angular_velocity_x / degree;
+    if (!(control > 0.98f && control < 1.0f && replay == control)) {
+        ++failures;
+        std::fprintf(stderr, "expected matching corrected gyro near 0.988 deg/s, got %f and %f with cached input\n", control, replay);
+    }
+
+    nowUs += 1000;
+    auto pressed = controller.TakeForPublication();
+    pressed.buttons = Cross;
+    PadPublishInputForPort_nid_postfix(3, pressed);
+    const auto cached = Pad::ReadState(3);
+    if (cached.buttons != Cross || cached.angular_velocity_x / degree != control) {
+        ++failures;
+        std::fprintf(stderr, "cached gyro should preserve the correction and deliver Cross\n");
+    }
+
+    for (int tick = 101; tick <= 201; ++tick) {
+        nowUs = start + tick * 10000;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const auto settled = Pad::ReadState(3);
+    if (settled.buttons != 0 || settled.angular_velocity_x != 0.0f) {
+        ++failures;
+        std::fprintf(stderr, "identical fresh samples should learn the full offset and release Cross\n");
+    }
+}
+
 void CheckContactIds() {
     constexpr PadTouchPoint first{true, 400, 500, 0};
     constexpr PadTouchPoint next{true, 1500, 300, 0};
@@ -404,5 +455,6 @@ int main() {
     CheckBoundaries();
     CheckTouchpad();
     CheckContactIds();
+    CheckCachedGyroBias();
     return failures == 0 ? 0 : 1;
 }
