@@ -7761,10 +7761,6 @@ int APS5_VABI WKPageLoadWebArchiveDataWithUserData() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageLoadedSubresourceDomains() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPagePostMessageToInjectedBundle() {
     NotImplemented_nid_no_patch(__func__);
 }

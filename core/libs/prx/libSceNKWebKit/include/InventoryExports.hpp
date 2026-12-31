@@ -219,7 +219,6 @@ int APS5_VABI WKPageHideFindUI();
 int APS5_VABI WKPageIsMockRealtimeMediaSourceCenterEnabled();
 int APS5_VABI WKPageLoadWebArchiveData();
 int APS5_VABI WKPageLoadWebArchiveDataWithUserData();
-int APS5_VABI WKPageLoadedSubresourceDomains();
 int APS5_VABI WKPagePostMessageToInjectedBundle();
 int APS5_VABI WKPageReloadExpiredOnly();
 int APS5_VABI WKPageReloadFromOrigin();

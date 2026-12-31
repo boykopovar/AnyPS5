@@ -445,6 +445,8 @@ bool APS5_VABI WKPageCanGoForward(const void* page);
 void APS5_VABI WKPageGoBack(const void* page);
 void APS5_VABI WKPageGoForward(const void* page);
 void APS5_VABI WKPageGoToBackForwardListItem(const void* page, const void* itemRef);
+using WKPageLoadedSubresourceDomainsFunction = void (APS5_VABI*)(const void* domains, void* context);
+void APS5_VABI WKPageLoadedSubresourceDomains(const void* pageRef, WKPageLoadedSubresourceDomainsFunction callback, void* context);
 void APS5_VABI WKPageClearLoadedSubresourceDomains(const void* pageRef);
 void APS5_VABI WKPageClearUserMediaState(const void* pageRef);
 void APS5_VABI WKPageClearWheelEventTestMonitor(const void* pageRef);
