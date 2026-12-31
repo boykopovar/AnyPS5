@@ -110,19 +110,32 @@ void KeepsUnwrittenPagesUnwritten(const Context& context) {
     ClearHostImports(context.device);
 }
 
+constexpr std::uintptr_t Stored = 12288;
 std::atomic<std::uintptr_t> guardedPage{0};
-std::atomic<bool> queryEnded{false};
+std::atomic<bool> queryBegun{false}, queryEnded{false}, accessesCame{false};
+
+bool StoredPartIsGuarded(std::uintptr_t page) {
+    MEMORY_BASIC_INFORMATION part{};
+    return VirtualQuery(reinterpret_cast<const void*>(page + Stored), &part, sizeof(part)) == sizeof(part) && (part.Protect & PAGE_GUARD) != 0;
+}
+
+template<typename TCondition>
+bool AwaitFor(std::chrono::milliseconds time, TCondition condition) {
+    for (const auto limit = std::chrono::steady_clock::now() + time; !condition(); std::this_thread::yield()) {
+        if (std::chrono::steady_clock::now() >= limit) return false;
+    }
+    return true;
+}
 
 void HoldAtGuardedPage(std::uintptr_t page) {
-    std::uintptr_t none = 0;
-    if (!guardedPage.compare_exchange_strong(none, page, std::memory_order_acq_rel)) return;
-    const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    while (!queryEnded.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+    if (guardedPage.load(std::memory_order_acquire) != 0 || !StoredPartIsGuarded(page)) return;
+    guardedPage.store(page, std::memory_order_release);
+    accessesCame.store(AwaitFor(std::chrono::seconds(10), [&] { return queryBegun.load(std::memory_order_acquire) && !StoredPartIsGuarded(page); }), std::memory_order_release);
+    AwaitFor(std::chrono::milliseconds(50), [] { return queryEnded.load(std::memory_order_acquire); });
 }
 
 void AccessesWaitForTheImport(const Context& context) {
     constexpr std::size_t Tracked = 65536;
-    constexpr std::uintptr_t Stored = 12288;
     DirectMemory direct(1);
     const auto address = reinterpret_cast<std::uint64_t>(direct.memory);
     std::memset(direct.memory, 7, BlockBytes);
@@ -136,6 +149,7 @@ void AccessesWaitForTheImport(const Context& context) {
     };
     std::thread query([&] {
         if (awaitGuard() == 0) return;
+        queryBegun.store(true, std::memory_order_release);
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(address), BlockBytes);
         const auto ranges = AgcDriver::GuestMemory::CommittedRanges(address, BlockBytes);
         whole = ranges.size() == 1 && ranges.front() == std::pair{address, address + BlockBytes};
@@ -153,6 +167,7 @@ void AccessesWaitForTheImport(const Context& context) {
     Require(import != nullptr && import->alias != nullptr, "the import did not share the direct memory beside other accesses");
     const auto page = guardedPage.load(std::memory_order_acquire);
     Require(page != 0, "the import kept no page unwritten");
+    Require(accessesCame.load(std::memory_order_acquire), "the query and the store did not begin while the import held a guarded page");
     Require(whole, "guest memory was missing for a query while an import shared its pages");
     AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
     std::size_t wrong = 0;
