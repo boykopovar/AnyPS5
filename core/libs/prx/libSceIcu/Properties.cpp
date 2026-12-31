@@ -19,19 +19,20 @@ UProperty Property(std::int32_t which) {
     return static_cast<UProperty>(which);
 }
 
-UErrorCode& Status(std::int32_t* error) {
-    if (!error) APS5_INVALID_ARG_EX;
-    return *reinterpret_cast<UErrorCode*>(error);
-}
-
 }
 
 extern "C" {
 
 const UCPMap* APS5_VABI u_getIntPropertyMap_nid_postfix(std::int32_t property, std::int32_t* error) {
-    auto& status = Status(error);
+    if (!error) APS5_INVALID_ARG_EX;
+    std::int32_t rawStatus = 0;
+    if (!GuestCopyIn_nid_no_patch(&rawStatus, error, sizeof(rawStatus))) GuestFault_nid_no_patch(__func__);
+    auto status = static_cast<UErrorCode>(rawStatus);
     if (U_FAILURE(status)) return nullptr;
-    return u_getIntPropertyMap(Property(property), &status);
+    const UCPMap* result = u_getIntPropertyMap(Property(property), &status);
+    rawStatus = static_cast<std::int32_t>(status);
+    if (!GuestCopyOut_nid_no_patch(error, &rawStatus, sizeof(rawStatus))) GuestFault_nid_no_patch(__func__);
+    return result;
 }
 
 std::int8_t APS5_VABI u_charType_nid_postfix(std::int32_t character) {
