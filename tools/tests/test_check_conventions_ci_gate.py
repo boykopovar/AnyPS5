@@ -53,6 +53,11 @@ CASES = {
     "if_on_another_condition": workflow(PULL_REQUEST, "  tests:\n    needs: eligibility\n    if: github.event_name == 'pull_request'\n"),
     "gated_job": workflow(PULL_REQUEST, "  tests:\n    needs: eligibility\n    if: ${{ needs.eligibility.outputs.tests == 'true' }}\n"),
     "gate_over_several_lines": workflow(PULL_REQUEST, "  tests:\n    needs:\n      - other\n      - eligibility\n    if: >-\n      github.event_name == 'push' ||\n      needs.eligibility.outputs.tests == 'true'\n"),
+    "push_only_job": workflow(PULL_REQUEST, "  tests:\n    if: ${{ !github.event.repository.fork && github.event_name == 'push' }}\n    runs-on: ubuntu-latest\n"),
+    "push_or_pull_request_job": workflow(PULL_REQUEST, "  tests:\n    if: github.event_name == 'push' || github.event_name == 'pull_request'\n    runs-on: ubuntu-latest\n"),
+    "every_event_but_push_job": workflow(PULL_REQUEST, "  tests:\n    if: github.event_name != 'push'\n    runs-on: ubuntu-latest\n"),
+    "negated_push_job": workflow(PULL_REQUEST, "  tests:\n    if: ${{ !(github.ref == 'refs/heads/main' && github.event_name == 'push') }}\n    runs-on: ubuntu-latest\n"),
+    "push_beside_an_expression_job": workflow(PULL_REQUEST, "  tests:\n    if: ${{ !github.event.repository.fork }} && github.event_name == 'push'\n    runs-on: ubuntu-latest\n"),
     "paths_filter": workflow("  pull_request:\n    paths:\n      - 'core/**'\n", TESTS),
     "paths_of_another_trigger": workflow("  push:\n    paths:\n      - 'core/**'\n  pull_request:\n    branches: [main]\n", TESTS),
     "flow_mapping_paths": workflow("  pull_request: {paths: ['core/**']}\n", TESTS),
@@ -164,6 +169,15 @@ class CiGateTests(unittest.TestCase):
 
     def test_gate_written_over_several_lines_passes(self):
         self.assertGated("gate_over_several_lines")
+
+    def test_job_that_only_runs_on_a_push_passes(self):
+        self.assertGated("push_only_job")
+
+    def test_job_that_can_run_on_a_pull_request_fails(self):
+        self.assertUngated("push_or_pull_request_job", "tests")
+        self.assertUngated("every_event_but_push_job", "tests")
+        self.assertUngated("negated_push_job", "tests")
+        self.assertUngated("push_beside_an_expression_job", "tests")
 
     def test_paths_filter_passes(self):
         self.assertGated("paths_filter")

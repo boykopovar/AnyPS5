@@ -34,7 +34,7 @@ RULES = {
     "heap-table": ("error", "CONTRIBUTING.md#code", "ApplicationHeapRegister_nid_no_patch copies 10 allocator entries: pass a table of 10, the entries you do not use null"),
     "notes-file": ("error", "CONTRIBUTING.md#branches-and-pull-requests", "Notes, investigation and agent files go in the pull request, not in the repository; only the root AGENTS.md is allowed"),
     "binary": ("error", "docs/dev/CONVENTIONS.md", "Only UTF-8 text files in the repository; images go in the gist comments"),
-    "ci-gate": ("error", "CONTRIBUTING.md#build-and-test", "A job that runs for pull requests needs a file filter: paths on the pull_request trigger, or needs eligibility and an if on its outputs"),
+    "ci-gate": ("error", "CONTRIBUTING.md#build-and-test", "A job that runs for pull requests needs a file filter: paths on the pull_request trigger, needs eligibility and an if on its outputs, or an if that allows only push"),
     "doc-link": ("error", "CONTRIBUTING.md#documentation", "Relative link to a file that does not exist"),
     "doc-anchor": ("error", "CONTRIBUTING.md#documentation", "The #fragment of a link to a Markdown file does not match any heading of that file"),
     "commit-subject": ("error", "docs/dev/CONVENTIONS.md", "Commit subject is not Conventional Commits"),
@@ -740,7 +740,7 @@ class Check:
             if not triggers or pull_request_filtered(lines, triggers[0], source):
                 continue
             for number, name, needs, condition in jobs(lines, source):
-                if name != "eligibility" and ("eligibility" not in needs or "needs.eligibility.outputs." not in condition):
+                if name != "eligibility" and not push_only(condition) and ("eligibility" not in needs or "needs.eligibility.outputs." not in condition):
                     self.report("ci-gate", path, number, name)
 
     def commits(self):
@@ -1215,6 +1215,11 @@ def jobs(lines, source):
         fields = {entry[2]: field(source, entry) for entry in children if entry[1] == child}
         result.append((number, name, re.findall(r"[A-Za-z0-9_-]+", fields.get("needs", "")), fields.get("if", "")))
     return result
+
+
+def push_only(condition):
+    expression = re.sub(r"^\$\{\{|\}\}$", "", condition.strip())
+    return not re.search(r"\|\||[({}]", expression) and "github.event_name == 'push'" in (part.strip() for part in expression.split("&&"))
 
 
 def listed(debt, name, path):
