@@ -6,6 +6,8 @@
 #include "SceTypes.hpp"
 #include <streambuf>
 
+struct GuestLocaleFacade;
+
 namespace LibcException {
 struct ExceptionObject;
 struct SystemErrorObject;
@@ -37,16 +39,16 @@ int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryC2ERS2__nid_no_pat
 int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryD2Ev_nid_no_patch();
 std::streamsize APS5_VABI _ZNSt15basic_streambufIcSt11char_traitsIcEE9showmanycEv_nid_no_patch(std::basic_streambuf<char>*);
 std::streamsize APS5_VABI _ZNSt15basic_streambufIwSt11char_traitsIwEE9showmanycEv_nid_no_patch(std::basic_streambuf<wchar_t>*);
-int APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch();
+void APS5_VABI _ZNSt5ctypeIwED0Ev_nid_no_patch(GuestLocale::CtypeFacet* self);
 void APS5_VABI _ZNSt6_WinitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt6_WinitC2Ev_nid_no_patch(void* self);
-int APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch();
+GuestLocaleFacade* APS5_VABI _ZNSt6locale5emptyEv_nid_no_patch(GuestLocaleFacade* result);
 int APS5_VABI _ZNSt6locale7_Locimp8_MakelocERKSt8_LocinfoiPS0_PKS__nid_no_patch();
 int APS5_VABI _ZNSt6locale7_Locimp9_MakewlocERKSt8_LocinfoiPS0_PKS__nid_no_patch();
 int APS5_VABI _ZNSt6locale7_Locimp9_MakexlocERKSt8_LocinfoiPS0_PKS__nid_no_patch();
-int APS5_VABI _ZNSt6locale7_LocimpD1Ev_nid_no_patch();
-int APS5_VABI _ZNSt6locale7_LocimpD2Ev_nid_no_patch();
-int APS5_VABI _ZNSt6localeD1Ev_nid_no_patch();
+void APS5_VABI _ZNSt6locale7_LocimpD1Ev_nid_no_patch(GuestLocale::Implementation* self);
+void APS5_VABI _ZNSt6locale7_LocimpD2Ev_nid_no_patch(GuestLocale::Implementation* self);
+void APS5_VABI _ZNSt6localeD1Ev_nid_no_patch(GuestLocaleFacade* self);
 void APS5_VABI _ZNSt7codecvtIDic9_MbstatetED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7codecvtIDic9_MbstatetED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7codecvtIDsc9_MbstatetED0Ev_nid_no_patch(void* self);
@@ -61,10 +63,10 @@ void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo);
-int APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_no_patch();
-int APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_no_patch();
-int APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_no_patch();
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_no_patch(GuestLocale::Facet* self, std::size_t refs);
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_no_patch(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs);
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_no_patch(GuestLocale::Facet* self, std::size_t refs);
 void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_no_patch(void* self);
@@ -78,7 +80,6 @@ void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED2Ev_
 void APS5_VABI _ZNSt8ios_base4InitC1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD2Ev_nid_postfix(void* self);
-int APS5_VABI _ZNSt8ios_base5clearENSt5_IosbIiE8_IostateEb_nid_no_patch();
 void APS5_VABI _ZNSt8messagesIcE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo);
 void APS5_VABI _ZNSt8messagesIcED1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8messagesIcED2Ev_nid_no_patch(void* self);
@@ -124,7 +125,7 @@ void APS5_VABI _ZNSt9type_infoD0Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt9type_infoD1Ev_nid_no_patch(void* self);
 void APS5_VABI _ZNSt9type_infoD2Ev_nid_no_patch(void* self);
 [[noreturn]] void APS5_VABI _ZSt10_Rng_abortPKc_nid_no_patch(const char* message);
-int APS5_VABI _ZSt14_Debug_messagePKcS0_j_nid_no_patch();
+[[noreturn]] void APS5_VABI _ZSt14_Debug_messagePKcS0_j_nid_no_patch(const char* message, const char* file, std::uint32_t line);
 [[noreturn]] void APS5_VABI _ZSt6_ThrowRKSt9exception_nid_no_patch(const LibcException::ExceptionObject* error);
 std::size_t APS5_VABI _ZSt9_LStrxfrmIcEmPT_S1_PKS0_S3_PKSt8_Collvec_nid_no_patch(char* first1, char* last1, const char* first2, const char* last2, const void* collvec);
 std::size_t APS5_VABI _ZSt9_LStrxfrmIwEmPT_S1_PKS0_S3_PKSt8_Collvec_nid_no_patch(char16_t* first1, char16_t* last1, const char16_t* first2, const char16_t* last2, const void* collvec);

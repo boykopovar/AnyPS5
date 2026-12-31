@@ -102,14 +102,17 @@
 
 #include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
 
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/HtmlTokenizer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <iterator>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -243,6 +246,40 @@ std::u16string DecodeUtf8(std::span<const std::uint8_t> bytes) {
     return text;
 }
 
+std::optional<std::uint8_t> Windows1252ByteOf(std::uint32_t character) {
+    if (character < 0x80 || (character >= 0xa0 && character <= 0xff)) return static_cast<std::uint8_t>(character);
+    const auto* found = std::ranges::find(kWindows1252, character);
+    if (found == kWindows1252.end()) return std::nullopt;
+    return static_cast<std::uint8_t>(0x80 + (found - kWindows1252.begin()));
+}
+
+struct QueryEncoding {
+    const void* const* vtable;
+};
+
+struct EncodedQuery {
+    char* buffer;
+    std::uint32_t capacity;
+    std::uint32_t size;
+};
+
+void APS5_VABI EncodeQueryAsWindows1252(EncodedQuery* result, const QueryEncoding*, WtfAbi::StringView text) {
+    std::string bytes;
+    for (unsigned index = 0; index < text.length; ++index) {
+        std::uint32_t character = WtfAbi::CodeUnitAt(text, index);
+        const std::uint32_t next = index + 1 < text.length ? WtfAbi::CodeUnitAt(text, index + 1) : 0;
+        if ((character & 0xfc00) == 0xd800 && (next & 0xfc00) == 0xdc00) {
+            character = 0x10000 + ((character & 0x3ff) << 10) + (next & 0x3ff);
+            ++index;
+        }
+        if (const auto byte = Windows1252ByteOf(character)) bytes.push_back(static_cast<char>(*byte));
+        else bytes += "%26%23" + std::to_string(character) + "%3B";
+    }
+    const auto size = static_cast<std::uint32_t>(bytes.size());
+    *result = {static_cast<char*>(_ZN3WTF10fastMallocEm(size)), size, size};
+    std::ranges::copy(bytes, result->buffer);
+}
+
 std::size_t SkipControls(std::u16string_view text, std::size_t index) {
     while (index < text.size() && text[index] <= u' ') ++index;
     return index;
@@ -365,6 +402,17 @@ std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encodi
     return std::nullopt;
 }
 
+std::u16string_view KnownNameOf(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Windows1252: return u"windows-1252";
+    case Encoding::Utf8: return u"UTF-8";
+    case Encoding::Utf16LittleEndian: return u"UTF-16LE";
+    case Encoding::Utf16BigEndian: return u"UTF-16BE";
+    case Encoding::Unknown: break;
+    }
+    return {};
+}
+
 DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup) {
     const auto startsWith = [&](std::string_view mark) {
         return bytes.size() >= mark.size() && std::equal(mark.begin(), mark.end(), bytes.begin(), [](char expected, std::uint8_t byte) { return static_cast<std::uint8_t>(expected) == byte; });
@@ -393,6 +441,12 @@ DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u
     const auto known = defaultEncoding.empty() ? Encoding::Windows1252 : EncodingOf(defaultEncoding);
     const bool isSupported = known == Encoding::Windows1252 || known == Encoding::Utf8;
     return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt, known, isReadAtEnd};
+}
+
+const void* QueryEncodingOf(std::u16string_view knownEncoding) {
+    static const void* const vtable[] = {reinterpret_cast<const void*>(&EncodeQueryAsWindows1252)};
+    static constexpr QueryEncoding windows1252{vtable};
+    return knownEncoding == KnownNameOf(Encoding::Windows1252) ? &windows1252 : nullptr;
 }
 
 }  // namespace NKWebKit

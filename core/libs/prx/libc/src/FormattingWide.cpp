@@ -391,12 +391,22 @@ int FormatWideSecure(const char* name, bool terminated, char16_t* buffer, std::s
         const std::string message = std::string(name) + ": " + what;
         SonyInvokeConstraintHandler(message.c_str(), nullptr, error);
     };
+    const auto store = [name, buffer](const std::u16string& units) {
+        if (!GuestCopyOut_nid_no_patch(buffer, units.data(), units.size() * sizeof(char16_t))) GuestFault_nid_no_patch(name);
+    };
+    const auto storeCleared = [&store, size](const std::u16string& text) {
+        std::u16string units = text.substr(0, size - 1);
+        if (units.empty()) units.push_back(0);
+        units[0] = 0;
+        store(units);
+    };
+    const std::u16string empty(1, u'\0');
     if (buffer == nullptr || size == 0 || size > RsizeMax) {
         report("bad argument", GuestEinval);
         return terminated ? 0 : -1;
     }
     if (format == nullptr) {
-        buffer[0] = 0;
+        store(empty);
         report("bad format argument", GuestEinval);
         return terminated ? 0 : -1;
     }
@@ -404,29 +414,28 @@ int FormatWideSecure(const char* name, bool terminated, char16_t* buffer, std::s
     try {
         FormatWideInto(text, format, args, true);
     } catch (const WideFormatViolation& violation) {
-        std::memcpy(buffer, text.data(), std::min(text.size(), size - 1) * sizeof(char16_t));
-        buffer[0] = 0;
+        storeCleared(text);
         SonyInvokeConstraintHandler(violation.what(), nullptr, GuestEinval);
         if (terminated && text.size() >= size) report("buffer overflow", GuestErange);
         return terminated ? 0 : -23;
     } catch (const std::invalid_argument&) {
-        buffer[0] = 0;
+        store(empty);
         return -1;
     }
     if (text.size() > static_cast<std::size_t>(INT_MAX)) {
-        buffer[0] = 0;
+        store(empty);
         return -1;
     }
     if (terminated && text.size() >= size) {
-        std::memcpy(buffer, text.data(), (size - 1) * sizeof(char16_t));
-        buffer[0] = 0;
+        storeCleared(text);
         report("buffer overflow", GuestErange);
         return 0;
     }
-    const std::size_t copied = text.size() < size - 1 ? text.size() : size - 1;
-    std::memcpy(buffer, text.data(), copied * sizeof(char16_t));
-    buffer[copied] = 0;
-    return static_cast<int>(text.size());
+    const auto length = static_cast<int>(text.size());
+    text.resize(std::min(text.size(), size - 1));
+    text.push_back(0);
+    store(text);
+    return length;
 }
 
 }  // namespace

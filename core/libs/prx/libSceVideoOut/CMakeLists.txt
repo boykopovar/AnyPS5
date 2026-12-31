@@ -19,7 +19,6 @@ add_library(libSceVideoOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostHdrProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPauseSettings.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPause.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libkernel/Time/TimedWait.cpp
 )
 
 target_include_directories(libSceVideoOut PRIVATE
@@ -293,7 +292,7 @@ if(BUILD_TESTING)
     endforeach()
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/flip_ps4_initial_status")
     set_tests_properties(video_out_flip_ps4_initial_status PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/flip_ps4_initial_status")
-    foreach(flipMode IN ITEMS eop eop_main eop_aftergpu cpuflip)
+    foreach(flipMode IN ITEMS eop eop_main eop_aftergpu eop_wait cpuflip)
         add_test(NAME video_out_flip_${flipMode} COMMAND video_out_flip_tests ${flipMode})
         set_tests_properties(video_out_flip_${flipMode} PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT "APS5_NO_WGI=1;SDL_VIDEODRIVER=${ANYPS5_VIDEO_OUT_TEST_DRIVER}")
         if(WIN32)
@@ -357,8 +356,11 @@ if(BUILD_TESTING)
     configure_windows_unwind(pad_sdl_tests)
     add_test(NAME pad_sdl COMMAND pad_sdl_tests)
     set_tests_properties(pad_sdl PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "${padTestSdlEnvironment}")
+    add_test(NAME pad_sdl_touch_release COMMAND pad_sdl_tests touch-release)
+    set_tests_properties(pad_sdl_touch_release PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0
+        ENVIRONMENT "${padTestSdlEnvironment};SDL_VIDEODRIVER=${ANYPS5_VIDEO_OUT_TEST_DRIVER};ANYPS5_MOUSE_TOUCHPAD=1")
     if(WIN32)
-        set_tests_properties(pad_sdl PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(pad_sdl pad_sdl_touch_release PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideoOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUserService>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test_executable(pad_identify_pad_input_tests tests/PadIdentify.cpp)

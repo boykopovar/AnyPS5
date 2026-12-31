@@ -132,6 +132,17 @@ void TestInaccessible() {
     RequireInvalid([&] { Swap(nullptr, &ios); });
     RequireInvalid([&] { Swap(&ios, reinterpret_cast<std::byte*>(partial) + 8); });
     Require(std::memcmp(&ios, &before, sizeof(ios)) == 0);
+
+    LibcxxIosBase stored{};
+    stored.flags = 9;
+    GuardedBuffer constant;
+    auto* const readOnly = constant.At<LibcxxIosBase>(1);
+    std::memcpy(readOnly, &stored, sizeof(stored));
+    constant.ReadOnly();
+    RequireInvalid([&] { Swap(&ios, readOnly); });
+    RequireInvalid([&] { Swap(readOnly, &ios); });
+    Require(std::memcmp(&ios, &before, sizeof(ios)) == 0);
+    Require(std::memcmp(readOnly, &stored, sizeof(stored)) == 0);
 }
 
 }

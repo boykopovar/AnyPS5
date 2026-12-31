@@ -52,7 +52,8 @@ constexpr std::uint32_t formatStereoFloat = 2u << 8;
 constexpr std::uint32_t attributeData = 0;
 constexpr int queueFull = static_cast<int>(0x80260507);
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
+constexpr int errorPortAlreadyDestroyed = static_cast<int>(0x80268009);
 constexpr float masterGain = 0.5f;
 constexpr float tolerance = 1e-5f;
 
@@ -456,7 +457,7 @@ void TestLowLatencyCallsRejectBadArguments() {
     Require(extra == 0);
     const auto destroyed = session.port;
     Require(sceAudioOut2LoPortDestroy(destroyed) == 0);
-    Require(sceAudioOut2LoPortDestroy(destroyed) == errorInvalidHandle);
+    Require(sceAudioOut2LoPortDestroy(destroyed) == errorPortAlreadyDestroyed);
     Require(sceAudioOut2LoPortGetState(destroyed, &state) == errorInvalidHandle);
     extra = 0xBB;
     Require(sceAudioOut2LoPortGetStateEx(destroyed, &state, &extra) == errorInvalidHandle);

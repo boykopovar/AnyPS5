@@ -110,10 +110,12 @@ const GuestLocale::WideMoneyPutVtable g_wideMoneyPutVtable{
     WideMoneyDoPutString,
 };
 
-void InitMoneyFacet(GuestLocale::Facet* self, const GuestLocale::FacetVtable* vtable, std::size_t refs) {
-    self->vtable = vtable;
-    self->references = static_cast<std::uint32_t>(refs);
-    self->reserved = static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32);
+void InitMoneyFacet(GuestLocale::Facet* self, const GuestLocale::FacetVtable* vtable, std::size_t refs, const char* function) {
+    const GuestLocale::Facet facet{vtable, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
+    const int savedErrno = errno;
+    const bool copied = GuestWritable_nid_no_patch(self, sizeof(facet)) && GuestCopyOut_nid_no_patch(self, &facet, sizeof(facet));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 void PutWideElement(GuestLocale::OutputIterator& out, std::uint16_t element) {
@@ -165,12 +167,12 @@ void CreateWideMoneyFacet(GuestLocale::Facet** facet, const GuestLocale::FacetVt
 void ConstructWideMoneyFacet(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, const GuestLocale::FacetVtable* vtable, std::size_t refs, const char* function) {
     if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
     if (info == nullptr) throw std::invalid_argument(std::string(function) + ": null _Locinfo");
-    InitMoneyFacet(self, vtable, refs);
+    InitMoneyFacet(self, vtable, refs, function);
 }
 
 void ConstructDefaultWideMoneyPut(GuestLocale::Facet* self, std::size_t refs, const char* function) {
     if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
-    InitMoneyFacet(self, &g_wideMoneyPutVtable.facet, refs);
+    InitMoneyFacet(self, &g_wideMoneyPutVtable.facet, refs, function);
 }
 
 }
@@ -212,7 +214,7 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorI
 
 void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
     if (self == nullptr) throw std::invalid_argument("money_get<wchar_t>::money_get: null object");
-    InitMoneyFacet(self, &g_wideMoneyGetVtable.facet, refs);
+    InitMoneyFacet(self, &g_wideMoneyGetVtable.facet, refs, __func__);
 }
 
 std::size_t APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
@@ -223,7 +225,7 @@ std::size_t APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsI
 void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
     if (self == nullptr) throw std::invalid_argument("money_put<wchar_t>::money_put: null object");
     if (info == nullptr) throw std::invalid_argument("money_put<wchar_t>::money_put: null _Locinfo");
-    InitMoneyFacet(self, &g_wideMoneyPutVtable.facet, refs);
+    InitMoneyFacet(self, &g_wideMoneyPutVtable.facet, refs, __func__);
 }
 
 GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE4_PutES3_St22_String_const_iteratorISt11_String_valISt13_Simple_typesIwEEEm_nid_postfix(GuestLocale::OutputIterator out, const std::uint16_t* source, std::size_t count) {
@@ -250,7 +252,8 @@ void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2E
 }
 
 void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(self, refs);
+    if (self == nullptr) throw std::invalid_argument("money_get<wchar_t>::money_get: null object");
+    InitMoneyFacet(self, &g_wideMoneyGetVtable.facet, refs, __func__);
 }
 
 void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {

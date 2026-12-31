@@ -485,8 +485,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME agc_read_written_staging COMMAND agc_driver_recorder_tests --read-written-staging-only)
     add_test(NAME agc_read_written_staging_all_written COMMAND agc_driver_recorder_tests --read-written-staging-only)
-    set_tests_properties(agc_read_written_staging agc_read_written_staging_all_written PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
-    set_tests_properties(agc_read_written_staging_all_written PROPERTIES ENVIRONMENT "APS5_ALL_BUFFERS_WRITTEN=1")
+    set_tests_properties(agc_read_written_staging agc_read_written_staging_all_written PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD"
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+    set_property(TEST agc_read_written_staging_all_written APPEND PROPERTY ENVIRONMENT "APS5_ALL_BUFFERS_WRITTEN=1")
     if(WIN32)
         set_tests_properties(agc_read_written_staging agc_read_written_staging_all_written PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

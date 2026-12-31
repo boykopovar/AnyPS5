@@ -11,10 +11,7 @@ struct WindowsLazyStub {
     std::uint32_t StubRva;
 };
 
-struct PeRelroRange {
-    std::uint32_t Rva;
-    std::uint32_t Size;
-};
+using PeRelroRange = Domain::GuestRelroRange;
 
 struct WindowsEntryStub {
     PeSection Data;

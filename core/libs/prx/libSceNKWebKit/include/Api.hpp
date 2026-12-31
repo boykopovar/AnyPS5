@@ -34,7 +34,6 @@ int APS5_VABI _ZN3JSC49throwConstructorCannotBeCalledAsFunctionTypeErrorEPNS_14J
 int APS5_VABI WKNotificationManagerProviderDidUpdateNotificationPolicy();
 bool APS5_VABI _ZN7WebCore29isCharacterSmartReplaceExemptEib(int character, bool isPreviousCharacter);
 int APS5_VABI _ZNK7WebCore11MediaPlayer9userAgentEv();
-int APS5_VABI _ZNK7WebCore8Document7fgColorEv();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocal23stopProfilingJavaScriptEv();
 int APS5_VABI _ZNK7WebCore11WindowProxy6windowEv();
 int APS5_VABI WKPageLoadFile();

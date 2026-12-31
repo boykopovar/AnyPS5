@@ -13,8 +13,6 @@
 
 #include <cstddef>
 #include <new>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace {
@@ -29,12 +27,12 @@ using Comparator = std::int32_t (APS5_VABI*)(const void*, const void*, const voi
 
 void ReadElement(char* destination, const char* source, std::size_t bytes) {
     if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
-        throw std::invalid_argument("uprv_sortArray: unreadable array element");
+        GuestFault_nid_no_patch("uprv_sortArray_nid_postfix");
 }
 
 void WriteElement(char* destination, const char* source, std::size_t bytes) {
     if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
-        throw std::invalid_argument("uprv_sortArray: unwritable array element");
+        GuestFault_nid_no_patch("uprv_sortArray_nid_postfix");
 }
 
 char* ElementAt(char* array, std::int32_t index, std::size_t itemBytes) {
@@ -128,11 +126,11 @@ void APS5_VABI uprv_sortArray_nid_postfix(void* array, std::int32_t length, std:
     if (pErrorCode == nullptr) return;
     std::int32_t errorCode = 0;
     if (!GuestCopyIn_nid_no_patch(&errorCode, pErrorCode, sizeof(errorCode)))
-        throw std::invalid_argument("uprv_sortArray: unreadable error code");
+        GuestFault_nid_no_patch("uprv_sortArray_nid_postfix");
     if (errorCode > ZeroError) return;
     const auto writeError = [&](std::int32_t value) {
         if (!GuestCopyOut_nid_no_patch(pErrorCode, &value, sizeof(value)))
-            throw std::invalid_argument("uprv_sortArray: unwritable error code");
+            GuestFault_nid_no_patch("uprv_sortArray_nid_postfix");
     };
     if ((length > 0 && array == nullptr) || length < 0 || itemSize <= 0 || cmp == nullptr) {
         writeError(IllegalArgumentError);

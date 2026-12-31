@@ -151,6 +151,38 @@ void TestTreeWalkerOnParsedTree() {
     document->refCountAndParentBit -= 2 * WebCoreAbi::NodeRefCountIncrement;
 }
 
+void TestLinks() {
+    const auto document = Parse(u"<body><a id=empty href=''></a><a id=none name=x></a><p id=paragraph href=x></p><link id=resource href=x>"
+        u"<map><area id=area href=x><area id=plain></map><a id=colon xlink:href=x></a>"
+        u"<svg><a id=shape href=x /><a id=old xlink:href=x /><a id=bare /><g id=group href=x /></svg>"
+        u"<math id=math href=x><mi id=identifier href=x>i</mi></math><p><a href=x>1<p id=second>2");
+    for (const char* id : {"empty", "area", "shape", "old"}) Require(Dom::HasFlag(*ById(*document, id), WebCoreAbi::NodeFlagIsLink));
+    for (const char* id : {"none", "paragraph", "resource", "plain", "colon", "bare", "group", "math", "identifier"})
+        Require(!Dom::HasFlag(*ById(*document, id), WebCoreAbi::NodeFlagIsLink));
+    const Node* copy = ById(*document, "second")->firstChild;
+    Require(Dom::HasElementName(*copy, Dom::ElementName::HTML_a) && Dom::HasFlag(*copy, WebCoreAbi::NodeFlagIsLink));
+    const auto anchor = Dom::CreateElement(*document, Markup::NameForNode(Dom::ElementName::HTML_a));
+    const Dom::NewAttribute attributes[] = {{Markup::NameForNode(Dom::NodeName::XLink_hrefAttr), WtfAbi::MakeString(u"x")}};
+    Dom::ParserSetAttributes(*anchor, attributes);
+    Require(!Dom::HasFlag(*anchor, WebCoreAbi::NodeFlagIsLink));
+
+    const Dom::NewAttribute withoutValue[] = {{Markup::NameForNode(Dom::NodeName::hrefAttr), String()}};
+    Dom::MergeAttributes(*ById(*document, "plain"), withoutValue);
+    Dom::MergeAttributes(*ById(*document, "bare"), withoutValue);
+    Require(!Dom::HasFlag(*ById(*document, "plain"), WebCoreAbi::NodeFlagIsLink) && !Dom::HasFlag(*ById(*document, "bare"), WebCoreAbi::NodeFlagIsLink));
+}
+
+void TestAttributesWithoutValue() {
+    const auto document = Parse(u"<body title=x>");
+    Element* body = _ZNK7WebCore8Document4bodyEv(document.Get());
+    const Dom::NewAttribute attributes[] = {
+        {Markup::NameForNode(Dom::NodeName::nameAttr), String()}, {Markup::NameForNode(Dom::NodeName::idAttr), String()}, {Markup::NameForNode(Dom::NodeName::onwheelAttr), String()}};
+    Dom::MergeAttributes(*body, attributes);
+    Require(Dom::AttributesOf(*body).size() == 4 && !body->elementData->idForStyleResolution);
+    Require(!(body->elementData->arraySizeAndFlags & WebCoreAbi::ElementDataFlagHasNameAttribute));
+    Require(!Dom::UnsupportedStateOf(*document).hasWheelEventHandler);
+}
+
 void TestVirtualFunctions() {
     const auto document = Parse(u"<body>a<!--b-->");
     const auto functions = [](const Node& node) { return static_cast<const WebCoreAbi::NodeVtable*>(node.vtable); };
@@ -615,6 +647,8 @@ int main() {
         ProgramSdkVersion::Set(0x06000000u);
         TestTree();
         TestFinishedWalkersOnParsedTree();
+        TestLinks();
+        TestAttributesWithoutValue();
         TestVirtualFunctions();
         TestTreeWalkerOnParsedTree();
         TestPositions();

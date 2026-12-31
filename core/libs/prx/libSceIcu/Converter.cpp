@@ -19,7 +19,7 @@ namespace {
 
 constexpr std::int32_t MissingResource = 2;
 constexpr std::int32_t FileAccess = 4;
-constexpr std::int32_t MaxNameLength = 60;
+constexpr std::size_t MaxNameLength = 60;
 constexpr std::size_t StarterCount = 256;
 constexpr std::size_t MaxSmallLength = std::numeric_limits<std::int8_t>::max();
 
@@ -104,9 +104,20 @@ void RequireName(const char* name) {
     if (!name) NotImplemented_nid_no_patch("libSceIcu: default converter");
 }
 
+int CopyNameTo(const char* name, std::string& copied, const char* caller) {
+    char leading[MaxNameLength];
+    for (std::size_t length = 0; length < MaxNameLength; ++length) {
+        Read(&leading[length], name + length, sizeof(char), caller);
+        if (leading[length] == 0 || leading[length] == UCNV_OPTION_SEP_CHAR)
+            return CopyGuestString_nid_no_patch(name, std::numeric_limits<std::size_t>::max(), copied);
+    }
+    copied.assign(leading, MaxNameLength);
+    return 0;
+}
+
 std::string CopyName(const char* name, const char* caller) {
     std::string copied;
-    if (CopyGuestString_nid_no_patch(name, std::numeric_limits<std::size_t>::max(), copied) != 0) GuestFault_nid_no_patch(caller);
+    if (CopyNameTo(name, copied, caller) != 0) GuestFault_nid_no_patch(caller);
     return copied;
 }
 
@@ -126,11 +137,11 @@ bool Empty(const char* source, std::int32_t length, const char* caller) {
 }
 
 template <typename T, typename TGet>
-void GetInvalid(T* units, std::int8_t* length, std::int32_t* error, const char* caller, TGet get) {
+void GetInvalid(const Icu::Converter* converter, T* units, std::int8_t* length, std::int32_t* error, const char* caller, TGet get) {
     WithStatus(error, caller, [&](UErrorCode* status) {
         std::array<T, MaxSmallLength> local{};
         std::int8_t size = 0;
-        if (status && U_SUCCESS(*status) && length) Read(&size, length, sizeof(size), caller);
+        if (status && U_SUCCESS(*status) && converter && units && length) Read(&size, length, sizeof(size), caller);
         get(units ? local.data() : nullptr, length ? &size : nullptr, status);
         if (!status || U_FAILURE(*status)) return;
         Write(length, &size, sizeof(size), caller);
@@ -158,7 +169,7 @@ Icu::Converter* APS5_VABI ucnv_createConverter_nid_postfix(Icu::Converter* stora
     if (initial > 0) return nullptr;
     RequireName(name);
     std::string copied;
-    const auto rc = CopyGuestString_nid_no_patch(name, std::numeric_limits<std::size_t>::max(), copied);
+    const auto rc = CopyNameTo(name, copied, __func__);
     if (rc == 12) {
         const std::int32_t failed = U_MEMORY_ALLOCATION_ERROR;
         if (!GuestCopyOut_nid_no_patch(error, &failed, sizeof(failed))) GuestFault_nid_no_patch(__func__);
@@ -192,7 +203,7 @@ Icu::Converter* APS5_VABI ucnv_openU_nid_postfix(const char16_t* name, std::int3
     if (!name) NotImplemented_nid_no_patch("libSceIcu: default converter");
     char ascii[MaxNameLength];
     bool plain = true;
-    for (std::int32_t length = 0;; ++length) {
+    for (std::size_t length = 0;; ++length) {
         if (length == MaxNameLength) {
             *status.Native() = U_ILLEGAL_ARGUMENT_ERROR;
             status.Publish();
@@ -311,14 +322,14 @@ void APS5_VABI ucnv_setSubstString_nid_postfix(Icu::Converter* converter, const 
 }
 
 void APS5_VABI ucnv_getInvalidChars_nid_postfix(const Icu::Converter* converter, char* bytes, std::int8_t* length, std::int32_t* error) {
-    GetInvalid(bytes, length, error, __func__, [&](char* local, std::int8_t* size, UErrorCode* status) {
+    GetInvalid(converter, bytes, length, error, __func__, [&](char* local, std::int8_t* size, UErrorCode* status) {
         ucnv_getInvalidChars(Native(converter), local, size, status);
     });
 }
 
 void APS5_VABI ucnv_getInvalidUChars_nid_postfix(const Icu::Converter* converter, char16_t* units, std::int8_t* length,
                                                  std::int32_t* error) {
-    GetInvalid(units, length, error, __func__, [&](char16_t* local, std::int8_t* size, UErrorCode* status) {
+    GetInvalid(converter, units, length, error, __func__, [&](char16_t* local, std::int8_t* size, UErrorCode* status) {
         ucnv_getInvalidUChars(Native(converter), local, size, status);
     });
 }

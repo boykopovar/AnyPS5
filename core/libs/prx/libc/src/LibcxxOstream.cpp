@@ -235,25 +235,22 @@ LibcxxLocaleId* FacetId(LibcxxLocaleId& narrow, LibcxxLocaleId& wide) {
 
 template <typename TChar>
 const LibcxxFacet* Ctype(const LibcxxLocale& locale) {
-    return LibcxxProvidedFacet_nid_no_patch(&locale, FacetId<TChar>(_ZNSt3__15ctypeIcE2idE_nid_postfix, _ZNSt3__15ctypeIwE2idE_nid_postfix));
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, FacetId<TChar>(_ZNSt3__15ctypeIcE2idE_nid_postfix, _ZNSt3__15ctypeIwE2idE_nid_postfix));
 }
 
 template <typename TChar>
 const LibcxxFacet* Numpunct(const LibcxxLocale& locale) {
-    return LibcxxProvidedFacet_nid_no_patch(&locale, FacetId<TChar>(_ZNSt3__18numpunctIcE2idE_nid_postfix, _ZNSt3__18numpunctIwE2idE_nid_postfix));
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, FacetId<TChar>(_ZNSt3__18numpunctIcE2idE_nid_postfix, _ZNSt3__18numpunctIwE2idE_nid_postfix));
 }
 
 template <typename TChar>
 TChar Widen(const LibcxxFacet* ctype, char value) {
-    return ctype == nullptr ? static_cast<TChar>(value) : FacetVirtual(ctype, &CtypeVtable<TChar>::widen)(ctype, value);
+    return FacetVirtual(ctype, &CtypeVtable<TChar>::widen)(ctype, value);
 }
 
 template <typename TChar>
 void Widen(const LibcxxFacet* ctype, const char* first, const char* last, TChar* destination) {
-    if (ctype == nullptr)
-        std::copy(first, last, destination);
-    else
-        FacetVirtual(ctype, &CtypeVtable<TChar>::widenRange)(ctype, first, last, destination);
+    FacetVirtual(ctype, &CtypeVtable<TChar>::widenRange)(ctype, first, last, destination);
 }
 
 template <typename TResult, typename TChar>
@@ -284,25 +281,21 @@ std::basic_string<TResult> CallString(const LibcxxFacet* numpunct, StringMethod 
 
 template <typename TChar>
 std::string Grouping(const LibcxxFacet* numpunct) {
-    return numpunct == nullptr ? std::string() : CallString<char>(numpunct, &NumpunctVtable<TChar>::grouping);
+    return CallString<char>(numpunct, &NumpunctVtable<TChar>::grouping);
 }
 
 template <typename TChar>
 TChar ThousandsSeparator(const LibcxxFacet* numpunct) {
-    return numpunct == nullptr ? TChar(',') : FacetVirtual(numpunct, &NumpunctVtable<TChar>::thousandsSep)(numpunct);
+    return FacetVirtual(numpunct, &NumpunctVtable<TChar>::thousandsSep)(numpunct);
 }
 
 template <typename TChar>
 TChar DecimalPoint(const LibcxxFacet* numpunct) {
-    return numpunct == nullptr ? TChar('.') : FacetVirtual(numpunct, &NumpunctVtable<TChar>::decimalPoint)(numpunct);
+    return FacetVirtual(numpunct, &NumpunctVtable<TChar>::decimalPoint)(numpunct);
 }
 
 template <typename TChar>
 std::basic_string<TChar> BoolName(const LibcxxFacet* numpunct, bool value) {
-    if (numpunct == nullptr) {
-        const std::string_view name = value ? "true" : "false";
-        return {name.begin(), name.end()};
-    }
     return CallString<TChar>(numpunct, value ? &NumpunctVtable<TChar>::truename : &NumpunctVtable<TChar>::falsename);
 }
 

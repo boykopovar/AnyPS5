@@ -33,6 +33,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 
 using namespace NKWebKit::BmallocAbi;
 
@@ -40,6 +41,7 @@ namespace {
 
 std::mutex mutex;
 std::array<PerProcessData*, 100> table{};
+constexpr std::size_t MaximumDisambiguator = 1u << 16;
 
 void* AllocateZeroed(std::size_t size, std::size_t alignment) {
     const std::size_t allocated = std::max<std::size_t>(size, 1);
@@ -60,7 +62,12 @@ PerProcessData* APS5_VABI _ZN7bmalloc17getPerProcessDataEjPKcmm(unsigned hash, c
         for (Layout* entry = first; entry; entry = entry->next) {
             const PerProcessData& data = entry->data;
             if (!disambiguator || !data.disambiguator) GuestFault_nid_no_patch(function);
-            if (std::strcmp(data.disambiguator, disambiguator) != 0) continue;
+            std::string stored;
+            std::string wanted;
+            if (CopyGuestString_nid_no_patch(data.disambiguator, MaximumDisambiguator, stored) != 0 ||
+                CopyGuestString_nid_no_patch(disambiguator, MaximumDisambiguator, wanted) != 0)
+                GuestFault_nid_no_patch(function);
+            if (stored != wanted) continue;
             if (data.size != size || data.alignment != alignment) GuestFault_nid_no_patch(function);
             return &entry->data;
         }

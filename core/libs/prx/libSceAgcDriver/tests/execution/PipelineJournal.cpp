@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -19,6 +20,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "BindlessImageAbi.hpp"
 #include "ShaderDiskCache.hpp"
@@ -43,6 +45,12 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <cerrno>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -65,6 +73,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -265,10 +281,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
-    if (heap) {
-        auto drawnPixel = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
-        drawnPixel->bindlessHeap = true;
-        pixelResult = std::move(drawnPixel);
+    if (pixelResult->bindlessHeap != heap) {
+        auto adjusted = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        adjusted->bindlessHeap = heap;
+        pixelResult = std::move(adjusted);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
     if (copiedStage) {
@@ -308,16 +324,16 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         auto entered = std::make_shared<std::promise<void>>();
         auto started = entered->get_future();
         std::promise<void> release;
-        Require(RunOnPipelineJournalWriter([entered = std::move(entered), released = release.get_future().share()] {
+        Require(RunOnPipelineJournalWriter([entered = std::move(entered), released = release.get_future().share()](const SetPipelineInputGeneration&) {
             entered->set_value();
             released.wait();
         }, 0), "could not pause the journal writer");
         started.get();
         constexpr std::size_t queueBytes = std::size_t{64} << 20u;
         constexpr std::size_t reserve = std::size_t{1} << 20u;
-        Require(RunOnPipelineJournalWriter([] {}, queueBytes - reserve), "could not reserve the input queue");
+        Require(RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, queueBytes - reserve), "could not reserve the input queue");
         device.Draw(state, draw, shaders);
-        const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
+        const bool kept = RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, reserve);
         release.set_value();
         FlushPipelineInputs();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
@@ -592,9 +608,11 @@ void JournalTests() {
     }
     Require(std::filesystem::exists(journalPath) && std::filesystem::file_size(journalPath) > 0, "the journal file was not written");
     {
+        const auto beforeReplay = KernelGuestClockPauseGeneration_nid_no_patch();
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the second device could not be opened");
         device->WaitForPipelineJournalReplay();
+        Require(KernelGuestClockPauseGeneration_nid_no_patch() == beforeReplay, "pipeline journal replay held the guest clock");
         const auto replayed = Snapshot();
         Require(replayed.journal.loadedRecipes == 2 && replayed.journal.loadedModules == 3 && replayed.journal.droppedRecords == 0, "the second run did not load the two recorded pipelines and their three modules");
         Require(replayed.journal.replayedGraphics == 1 && replayed.journal.replayedCompute == 1 && replayed.journal.replayRejected == 0 && replayed.journal.replayFailed == 0 && replayed.journal.replayPresent == 0, "the replay did not build one graphics and one compute pipeline");
@@ -1198,18 +1216,97 @@ std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
     return bytes;
 }
 
-void CompileOnlyReplayTests() {
+#ifdef __APPLE__
+void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory) {
+    using namespace NarrowConstantStoreFixture;
+    {
+        Block compute(BlockBytes);
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the journal recording device could not be opened");
+        const auto code = ComputeCode(0);
+        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    const auto warm = [&](const char* cap, int expectedStatus, bool dryRun = false) {
+        std::vector<std::string> arguments{tool, "--cache-root", directory.string(), "--workers", "2",
+            "--reserve-mib", "1024", "--stop-free-mib", "512", "--kill-free-mib", "256", "--memory-cap-mib", cap};
+        if (dryRun) arguments.emplace_back("--dry-run");
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        pid_t child = 0;
+        Require(posix_spawn(&child, tool, nullptr, nullptr, argv.data(), *_NSGetEnviron()) == 0, "could not start the pipeline warmer");
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+        Require(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == expectedStatus,
+                std::string("unexpected pipeline warm status with a ") + cap + " MiB process cap" + (dryRun ? " in a dry run" : ""));
+    };
+    warm("1", 3);
+    warm("2048", 0);
+    const auto lockPath = AgcDriver::Graphics::PipelineJournalPath().parent_path() / "pipelines.journal.users";
+    std::filesystem::remove(lockPath);
+    Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock that cannot be opened");
+    warm("2048", 1, true);
+    std::filesystem::remove(lockPath);
+}
+#endif
+
+int CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    using Use = AgcDriver::Graphics::PipelineJournalUse;
     const auto journalPath = AgcDriver::Graphics::PipelineJournalPath();
+    const auto directory = journalPath.parent_path();
+    {
+        const auto use = Use::TryAcquire(directory, Use::Mode::Exclusive);
+        Require(use != nullptr, "the warmer could not claim the unused cache");
+        bool refused = false;
+        try {
+            AgcDriver::VulkanDevice device;
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).starts_with("could not claim the shared pipeline cache");
+        }
+        Require(refused, "a device opened the pipeline cache while the warmer held it");
+    }
+    if (OpenVulkanTestDevice() == nullptr) return VulkanTestSkipped;
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
     bool driverHasCache = false;
     {
+        const auto lockPath = directory / "pipelines.journal.users";
+        std::filesystem::remove(lockPath);
+        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
+        const auto before = Snapshot();
+        const auto previousBlobs = PipelineBlobs(directory);
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "a cache lock open failure prevented device creation");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            Require((context.hostImportAlignment != 0) == (context.hostPointerImport || context.dmaBufImport),
+                "the graphics context lost its host-import alignment");
+            const auto code = ComputeCode(0);
+            std::memset(compute.data, Fill, compute.bytes);
+            device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            Draw(*device, DecodeTarget(target), Program(red));
+            device->WaitIdle();
+            device->SavePipelineCache();
+            ExpectConstantStore(compute, "compute without a writable cache lock");
+            ExpectTexel(*device, target, 0x801f, "graphics without a writable cache lock");
+        }
+        AgcDriver::Graphics::FlushPipelineJournal();
+        const auto after = Snapshot();
+        Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
+        Require(PipelineBlobs(directory) == previousBlobs, "a device without a writable cache claim changed the pipeline cache");
+        std::filesystem::remove(lockPath);
+    }
+    {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
         device->WaitForPipelineJournalReplay();
         recordedLimits = device->Target().descriptorLimits;
         Require(recordedLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true), "the recording device's descriptor limits do not follow APS5_RUNTIME_DESCRIPTOR_FIELDS");
@@ -1220,7 +1317,7 @@ void CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
         driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
-    const auto directory = journalPath.parent_path();
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
     for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
     if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);
@@ -1272,6 +1369,7 @@ void CompileOnlyReplayTests() {
                 "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
     }
     SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    return 0;
 }
 
 void ComputeInputIdentityTests() {
@@ -1300,13 +1398,13 @@ void ComputeInputIdentityTests() {
     request.output = identity;
     request.id = Inputs::PipelineRequestInputId(request);
     Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
-    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
-    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
+    const auto inputsPath = Inputs::PipelineInputsPath();
+    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false, std::uint64_t generation = 42u) {
         std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
         const auto write = [&](const std::vector<std::byte>& bytes) {
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         };
-        write(Inputs::EncodePipelineInputsHeader());
+        write(Inputs::EncodePipelineInputsHeader(generation));
         if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
         write(Inputs::EncodePipelineInputCompute(recipe));
         if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
@@ -1355,6 +1453,83 @@ void ComputeInputIdentityTests() {
             "a portable record above the read limit made the store unreadable or was not reported");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
+    auto marker = inputsPath;
+    marker += ".incomplete";
+    const auto writeMark = [&](const char* contents) {
+        std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+        out << contents;
+        out.close();
+        Require(static_cast<bool>(out), "the input store marker fixture could not be written");
+    };
+    writeMark("shutdown timed out\ngeneration 000000000000002a\n");
+    Require(!check().readable, "a marker for this store generation was ignored");
+    writeMark("shutdown timed out\ngeneration 000000000000002b\n");
+    Require(check().matched == 1, "a stale marker hid the replacement store");
+    writeMark("shutdown timed out\nunknown generation\n");
+    Require(!check().readable, "a marker with an unresolved generation was ignored");
+    const std::array<std::uint64_t, 1> staleGeneration{43u};
+    Require(Inputs::MarkPipelineInputsIncomplete(inputsPath, 1u, staleGeneration), "could not merge the shutdown marker");
+    Require(!check().readable, "merging a stale generation erased unresolved input loss");
+    const auto hasIncompleteMark = [&] {
+        const auto contents = Inputs::ReadPipelineInputs(inputsPath);
+        return std::ranges::any_of(contents.skipped, [](const auto& entry) {
+            return entry.first.starts_with("incomplete: the input store's writer");
+        });
+    };
+    Require(std::filesystem::remove(inputsPath), "could not remove the input-store fixture");
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store was absent");
+    {
+        std::ofstream partial(inputsPath, std::ios::binary);
+        const auto header = Inputs::EncodePipelineInputsHeader(43u);
+        partial.put(static_cast<char>(header.front()));
+        partial.close();
+        Require(static_cast<bool>(partial), "could not seed the partial header");
+    }
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store header was incomplete");
+    writeStore(true);
+    writeMark("shutdown timed out\ngeneration incomplete\n");
+    Require(!check().readable, "an unreadable marker was accepted as complete");
+    Require(Inputs::MarkPipelineInputsIncomplete(inputsPath, 2u, staleGeneration), "could not replace the unreadable marker");
+    {
+        std::ifstream saved(marker);
+        std::string line;
+        Require(std::getline(saved, line) && line.starts_with("2 input writes"), "publication did not replace the unreadable marker");
+        Require(std::getline(saved, line) && line == "unknown generation", "the replacement lost the unresolved generation");
+    }
+    Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
+    std::promise<void> release;
+    std::promise<void> active;
+    const auto wait = release.get_future().share();
+    std::array<std::uint64_t, JournalHeaderBytes / sizeof(std::uint64_t)> header{};
+    std::ifstream journalFile(journalPath, std::ios::binary);
+    journalFile.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+    Require(static_cast<bool>(journalFile), "could not read the replay fixture's device fingerprint");
+    journalFile.close();
+    const bool submitted = Inputs::RunOnPipelineJournalWriter([wait, &active](const Inputs::SetPipelineInputGeneration& setTarget) {
+        setTarget(43u);
+        active.set_value();
+        wait.wait();
+    }, 1u);
+    const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool queued = started && Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    auto replay = started ? Inputs::StartPipelineJournalReplay({}, header.back(), {}) : nullptr;
+    bool waitedForLock = false;
+    if (replay) {
+        const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!(waitedForLock = replay->WaitedForJournalLock()) && !replay->Done() && std::chrono::steady_clock::now() < lockDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        replay->Cancel();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!replay->Done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool cancelled = replay && replay->Done();
+    if (queued) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    release.set_value();
+    if (replay) replay->Wait();
+    Inputs::FlushPipelineJournal();
+    Require(waitedForLock, "journal replay finished or timed out before it waited for the stalled writer's journal lock");
+    Require(cancelled, "journal replay cancellation waited for a stalled writer");
+    Require(queued && !check().readable, "an unverified queued write inherited the active job's stale generation");
+    Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
     const auto mismatchedPush = check();
@@ -1378,6 +1553,48 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+    recipe.pushConstants = pushConstants;
+    writeStore(true);
+    Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {
+                setTarget(42u);
+                throw std::runtime_error("test input write refused");
+            }, 1u), "the failed-write fixture could not enqueue a write");
+    Inputs::FlushPipelineJournal();
+    writeStore(true, false, 43u);
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+    Require(check().matched == 1, "shutdown marked the replacement store incomplete");
+    writeStore(true);
+    Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
+    Require(std::filesystem::remove(marker), "the known-generation marker was not retained");
+    writeStore(true, false, 43u);
+    constexpr std::size_t queueBytes = std::size_t{64} << 20u;
+    std::promise<void> releaseQueue;
+    const auto waitQueue = releaseQueue.get_future().share();
+    const bool full = Inputs::RunOnPipelineJournalWriter([waitQueue](const Inputs::SetPipelineInputGeneration&) {
+        waitQueue.wait();
+    }, queueBytes);
+    const bool refused = full && !Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    releaseQueue.set_value();
+    Inputs::FlushPipelineJournal();
+    Require(full && refused, "a full input writer queue accepted another job");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+    Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
+    Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
+
+    std::promise<void> releaseMismatched;
+    auto activeMismatched = std::make_shared<std::promise<void>>();
+    auto startedMismatched = activeMismatched->get_future();
+    Require(Inputs::RunOnPipelineJournalWriter([active = std::move(activeMismatched), wait = releaseMismatched.get_future().share()](const Inputs::SetPipelineInputGeneration&) {
+        active->set_value();
+        wait.wait();
+    }, 1u), "could not pause the journal writer before mismatching the device");
+    startedMismatched.get();
+    const bool mismatched = !Inputs::StartPipelineJournalReplay({}, header.back() ^ 1u, {});
+    auto flush = std::async(std::launch::async, [] { Inputs::FlushPipelineJournal(); });
+    const bool completedWhilePaused = flush.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+    releaseMismatched.set_value();
+    flush.get();
+    Require(mismatched && !completedWhilePaused, "flushing skipped an accepted callback after a device mismatch");
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1742,6 +1959,42 @@ int main(int argc, char** argv) {
             BackgroundCreateFallback(*device);
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--pipeline-clock") {
+            const auto before = KernelGuestClockPausedNanos_nid_no_patch();
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == before, "opening a device paused guest time during probes");
+            Block output(BlockBytes);
+            std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+            const auto code = ComputeCode(0);
+            const auto words = AddressWords(output);
+            const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+            AgcDriver::DriverDetail::ShaderSnapshot snapshot{address, 0, 0, {code.begin(), code.end()}, {}};
+            const std::span<const std::uint32_t> snapshotCode(snapshot.code);
+            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{address, std::as_bytes(snapshotCode)}}};
+            const ShaderRecompiler::ShaderComputeStageInfo compute{{NarrowConstantStoreFixture::Threads, 1, 1}, 0, {false, false, false}, false, 1, {}};
+            const ShaderRecompiler::RecompileRequest request{
+                {ShaderStage::Compute, address, snapshotCode, 0, {}},
+                {32, 0, words, compute, std::nullopt, std::nullopt, memory},
+                device->Target(), {0, 0, 0, 128}, std::nullopt, false,
+            };
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterPreparation = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(afterPreparation > before, "first-use shader preparation missed its guest clock hold");
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == afterPreparation, "a prepared shader hit paused guest time");
+            snapshot.prepared->deferredAbis.emplace_back();
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterDeferred = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(snapshot.prepared->deferredAbis.empty() && afterDeferred > afterPreparation, "deferred ABI processing missed its guest clock hold");
+            const auto shader = CompileCompute(*device, code, words, 32);
+            device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            device->WaitIdle();
+            Require(KernelGuestClockPausedNanos_nid_no_patch() > afterDeferred, "the first queue pipeline missed its guest clock hold");
+            ExpectConstantStore(output, "pipeline clock test");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-start-peer") {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -1837,6 +2090,10 @@ int main(int argc, char** argv) {
                 const auto refused = ReadPipelineInputs(PipelineInputsPath());
                 Require(refused.graphics.size() == extended.graphics.size() && refused.requests.size() == extended.requests.size(),
                         "the module cap admitted a second input for the blended pipeline");
+                FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+                auto marker = PipelineInputsPath();
+                marker += ".incomplete";
+                Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
                 return 0;
             }
             if (graphicsStoreChange) {
@@ -2103,12 +2360,15 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                auto marker = path;
+                marker += ".incomplete";
+                Require(std::filesystem::exists(marker), "cutting the torn tail did not record the store's loss first");
                 {
                     auto foreign = input;
                     ++foreign.sourceVersion;
                     const auto writerStamp = std::filesystem::last_write_time(path);
                     std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
-                    for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
+                    for (const auto& bytes : {EncodePipelineInputsHeader(recovered.generation), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
                         rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                     }
                     rewritten.close();
@@ -2134,7 +2394,7 @@ int main(int argc, char** argv) {
                 auto active = std::make_shared<std::promise<void>>();
                 auto started = active->get_future();
                 auto finished = std::make_shared<std::atomic<bool>>(false);
-                Require(RunOnPipelineJournalWriter([active = std::move(active), wait = release.get_future().share(), finished] {
+                Require(RunOnPipelineJournalWriter([active = std::move(active), wait = release.get_future().share(), finished](const SetPipelineInputGeneration&) {
                     active->set_value();
                     wait.wait();
                     finished->store(true);
@@ -2149,6 +2409,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+#ifdef __APPLE__
+        if (argc == 3 && std::string_view(argv[1]) == "--warm-memory-cap") {
+            WarmMemoryCapTests(argv[2], directory);
+            return 0;
+        }
+#endif
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
             return 0;
@@ -2158,10 +2424,7 @@ int main(int argc, char** argv) {
             std::puts("pipeline journal identity log passed");
             return 0;
         }
-        if (argc >= 2 && std::string(argv[1]) == "--compile-only") {
-            CompileOnlyReplayTests();
-            return 0;
-        }
+        if (argc >= 2 && std::string(argv[1]) == "--compile-only") return CompileOnlyReplayTests();
         if (argc >= 2 && std::string(argv[1]) == "--verify-compute-inputs") {
             ComputeInputIdentityTests();
             return 0;
@@ -2176,6 +2439,11 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--replay-clock") {
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            JournalTests();
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--shared-start" || std::string_view(argv[1]) == "--foreign-start")) {

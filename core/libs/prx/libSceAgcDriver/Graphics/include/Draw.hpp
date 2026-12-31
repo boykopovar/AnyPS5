@@ -198,7 +198,7 @@ void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
 void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
-bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
+bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
 std::uint64_t IndirectRecordCheckCountForTest();
 
 struct DrawPassCounts {
@@ -239,6 +239,10 @@ std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> micr
 // which the switch can turn into APS5_NO_RECORD_COPIED_DRAWS. Until then such draws are recorded and
 // waited for at once. Read and written under GuestMemory::GpuMutex, like the device's list.
 std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters();
+void AddCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, std::shared_ptr<ShaderResources> writer);
+void DropCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer);
+void FinishCopiedWriter(std::vector<std::shared_ptr<ShaderResources>>& writers, const std::shared_ptr<ShaderResources>& writer);
+void DropCopiedWriters(std::vector<std::shared_ptr<ShaderResources>>& writers);
 
 void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass);
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassWrites(const ColorMetadataPass& pass);

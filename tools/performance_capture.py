@@ -131,8 +131,6 @@ def validate_summary(summary, window_kind, window, title_id, content_version):
     if not isinstance(summary, dict):
         raise ValueError("native summary must be an object")
     performance_compare.validate(summary)
-    if not summary["trace_dropped"] and performance_compare.unbound_counts(summary):
-        raise ValueError("unbound counts disagree with trace_dropped")
     if not summary["commit"].strip() or len(summary["commit"]) > 1024:
         raise ValueError("native summary commit must be nonempty")
     for name in ("title_id", "title", "content_version"):

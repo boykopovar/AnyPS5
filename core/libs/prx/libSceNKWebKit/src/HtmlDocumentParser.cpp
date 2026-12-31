@@ -75,8 +75,8 @@ Dom::Ref<Dom::Document> ParseDocument(std::u16string_view text, const Dom::Parse
     return document;
 }
 
-Dom::Ref<Dom::Document> ParseTextDocument(std::u16string_view text, const WtfAbi::URL& url) {
-    Dom::Ref<Dom::Document> document = Dom::CreateDocument(true, {}, url);
+Dom::Ref<Dom::Document> ParseTextDocument(std::u16string_view text, const Dom::ParserEnvironment& environment, const WtfAbi::URL& url) {
+    Dom::Ref<Dom::Document> document = Dom::CreateDocument(true, environment, url);
     document->documentClasses |= WebCoreAbi::DocumentClassText;
     Dom::SetCompatibilityMode(*document, Dom::CompatibilityMode::Quirks);
     document->compatibilityModeLocked = true;

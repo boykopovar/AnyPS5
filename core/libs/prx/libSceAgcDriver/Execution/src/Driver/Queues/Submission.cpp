@@ -142,6 +142,7 @@ bool progressEligible(const Submission& submission) {
         if (count == 0 || count > packet.size()) return false;
         const auto opcode = (packet[0] >> 8u) & 0xffu;
         const bool type3 = (packet[0] >> 30u) == 3;
+        if (Pm4::SemaphoreWait(packet.first(count))) return false;
         if (type3 && (opcode == 0x3c || opcode == 0x93)) {
             if (!knownWrite || Pm4::Predicated(packet[0]) || ((packet[1] >> 4u) & 3u) != 1u) return false;
             const auto wait = Pm4::DecodeWait(packet.first(count));
@@ -926,6 +927,7 @@ void Driver::reserveOutputs(Submission& submission, bool late) {
             if (flip != eopFlips.end()) {
                 require(submission.queue == 0, "EOP flips on async queues are not implemented");
                 require(eopTokens.insert(token).second, "EOP flip token repeated in a submission");
+                flip->second.request->Submitted();
                 submission.flips.emplace(cursor, flip->second.request);
                 submission.flipHandles.emplace(cursor, flip->second.info.handle);
             }
@@ -1380,6 +1382,7 @@ bool Driver::waitFree(const Submission& submission) {
         const auto header = submission.commands[at];
         const auto opcode = (header >> 8u) & 0xffu;
         if ((header >> 30u) == 3u && (opcode == 0x3c || opcode == 0x93)) return false;
+        if (Pm4::SemaphoreWait(std::span<const std::uint32_t>(submission.commands).subspan(at))) return false;
     }
     return true;
 }
@@ -1535,7 +1538,7 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto wait = Pm4::DecodeWait(packet);
     const auto address = wait.address;
     const std::size_t bytes = wait.bytes;
-    if (address % bytes != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
     const auto worker = workers.find(submission.queue);
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
