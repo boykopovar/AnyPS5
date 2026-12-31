@@ -1424,7 +1424,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                     continue;
                 }
             }
-            if (DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
+            if (param->id != SCE_NGS2_VOICE_PARAM_PORT_DELAY && DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
                 EnqueueControl(voice, CaptureParamControl(voice, *param));
                 if (param->next == 0) break;
                 continue;

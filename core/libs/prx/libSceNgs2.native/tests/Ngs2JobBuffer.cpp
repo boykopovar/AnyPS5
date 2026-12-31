@@ -557,6 +557,32 @@ static void TestCaptureValidation() {
     ResetBuffers(firstBuffer);
 }
 
+static void TestBufferedPortDelay() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto voice = MonoSampler(setup.system);
+    bool accepted = false;
+    unsigned unexpected = 0;
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        Ngs2VoicePortDelayParam delay{{sizeof(delay), 0, SCE_NGS2_VOICE_PARAM_PORT_DELAY}, 0, 0};
+        try { accepted = sceNgs2VoiceControl(voice, &delay.header) == SCE_NGS2_OK; }
+        catch (const std::runtime_error&) {}
+        if (!accepted) return;
+        delay.num_samples = 1;
+        ExpectRejected<std::runtime_error>(unexpected, "a nonzero port delay", [&] { sceNgs2VoiceControl(voice, &delay.header); });
+        delay.num_samples = 0;
+        delay.port = 0xffffffffu;
+        ExpectRejected<std::invalid_argument>(unexpected, "a delay on a missing port", [&] { sceNgs2VoiceControl(voice, &delay.header); });
+    };
+    RenderGrain(setup.system);
+    Require(accepted && unexpected == 0);
+    RenderGrain(setup.system);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 struct QueriedShape {
     std::uint32_t channels;
     std::uint32_t levels;
@@ -1378,7 +1404,8 @@ int main(int argc, char** argv) {
     TestBlockQueueRace();
     if (!Ps4Library) { TestScheduledPcmReset(); ++cases; }
     TestBufferedEmptyMatrixLevels();
-    cases += 8;
+    TestBufferedPortDelay();
+    cases += 9;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
     return 0;
 }
