@@ -722,7 +722,7 @@ int APS5_VABI sceAudioOutInit() {
     return 0;
 }
 
-int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, std::uint32_t param, std::uint64_t* generation) {
+int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, std::uint32_t param, std::uint64_t* generation, bool rejectHighFormat) {
     if (!portTypeValid(type)) {
         return -2144993270;
     }
@@ -732,7 +732,7 @@ int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, s
     if (freq == 0) {
         return -2144993272;
     }
-    if (type == PORT_TYPE_MAIN && param > 7u) {
+    if (rejectHighFormat && type == PORT_TYPE_MAIN && param > 7u) {
         return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT;
     }
 
@@ -755,7 +755,7 @@ int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, s
 }
 
 int APS5_VABI sceAudioOutOpen(int, int type, int, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
-    return AudioOutOpen_nid_no_patch(type, len, freq, param, nullptr);
+    return AudioOutOpen_nid_no_patch(type, len, freq, param, nullptr, true);
 }
 
 int AudioOutClose_nid_no_patch(int handle, std::uint64_t generation) {
