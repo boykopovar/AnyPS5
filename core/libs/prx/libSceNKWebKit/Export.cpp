@@ -11729,26 +11729,6 @@ int APS5_VABI _ZN7WebCore13CSSStyleSheet8cssRulesEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore13CharacterData10appendDataERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13CharacterData10deleteDataEjj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13CharacterData10insertDataEjRKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore13ContainerNode11appendChildERNS_4NodeE() {
     NotImplemented_nid_no_patch(__func__);
 }

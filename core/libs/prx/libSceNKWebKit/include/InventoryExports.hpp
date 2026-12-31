@@ -1321,11 +1321,6 @@ int APS5_VABI _ZN7WebCore13AXObjectCache37setEnhancedUserInterfaceAccessibilityE
 int APS5_VABI _ZN7WebCore13CSSStyleSheet10deleteRuleEj();
 int APS5_VABI _ZN7WebCore13CSSStyleSheet10insertRuleERKN3WTF6StringEj();
 int APS5_VABI _ZN7WebCore13CSSStyleSheet8cssRulesEv();
-int APS5_VABI _ZN7WebCore13CharacterData10appendDataERKN3WTF6StringE();
-int APS5_VABI _ZN7WebCore13CharacterData10deleteDataEjj();
-int APS5_VABI _ZN7WebCore13CharacterData10insertDataEjRKN3WTF6StringE();
-int APS5_VABI _ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE();
-int APS5_VABI _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE();
 int APS5_VABI _ZN7WebCore13ContainerNode11appendChildERNS_4NodeE();
 int APS5_VABI _ZN7WebCore13ContainerNode11removeChildERNS_4NodeE();
 int APS5_VABI _ZN7WebCore13ContainerNode13querySelectorERKN3WTF6StringE();

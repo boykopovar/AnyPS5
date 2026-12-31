@@ -300,6 +300,46 @@ void TestCharacterData() {
     const auto outside = _ZN7WebCore13CharacterData13substringDataEjj(text, 7, 1);
     Require(!outside.hasValue && outside.exception.code == 0 && !outside.exception.message);
 
+    const String tail = WtfAbi::MakeString(u"gh");
+    _ZN7WebCore13CharacterData10appendDataERKN3WTF6StringE(text, &tail);
+    Require(Is(text->data, "abcdefgh"));
+
+    const String ins = WtfAbi::MakeString(u"XY");
+    Require(_ZN7WebCore13CharacterData10insertDataEjRKN3WTF6StringE(text, 2, &ins).hasValue);
+    Require(Is(text->data, "abXYcdefgh"));
+    const auto badInsert = _ZN7WebCore13CharacterData10insertDataEjRKN3WTF6StringE(text, 11, &ins);
+    Require(!badInsert.hasValue && badInsert.exception.code == 0 && Is(text->data, "abXYcdefgh"));
+
+    Require(_ZN7WebCore13CharacterData10deleteDataEjj(text, 2, 2).hasValue);
+    Require(Is(text->data, "abcdefgh"));
+    Require(_ZN7WebCore13CharacterData10deleteDataEjj(text, 6, 999999u).hasValue);
+    Require(Is(text->data, "abcdef"));
+    const auto badDelete = _ZN7WebCore13CharacterData10deleteDataEjj(text, 7, 1);
+    Require(!badDelete.hasValue && badDelete.exception.code == 0 && Is(text->data, "abcdef"));
+
+    const String repl = WtfAbi::MakeString(u"123");
+    Require(_ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE(text, 1, 2, &repl).hasValue);
+    Require(Is(text->data, "a123def"));
+    Require(_ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE(text, 4, 999999u, &tail).hasValue);
+    Require(Is(text->data, "a123gh"));
+    const auto badReplace = _ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE(text, 7, 1, &repl);
+    Require(!badReplace.hasValue && badReplace.exception.code == 0 && Is(text->data, "a123gh"));
+
+    const String empty;
+    _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE(text, &empty);
+    Require(Is(text->data, ""));
+    const String fresh = WtfAbi::MakeString(u"ok");
+    _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE(text, &fresh);
+    Require(Is(text->data, "ok"));
+
+    bool threwNull = false;
+    try {
+        _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE(nullptr, &fresh);
+    } catch (const std::invalid_argument&) {
+        threwNull = true;
+    }
+    Require(threwNull);
+
     const auto split = Html::ParseDocument(std::u16string(70000, u'x') + u"<i></i>y", false);
     Node* last = _ZNK7WebCore8Document4bodyEv(split.Get())->firstChild->next;
     Require(_ZNK7WebCore4Text9wholeTextEv(static_cast<WebCoreAbi::CharacterData*>(last)).impl->length == 70000);

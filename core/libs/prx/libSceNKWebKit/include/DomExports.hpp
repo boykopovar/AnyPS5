@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
 #include "prx/libSceNKWebKit/include/QualifiedNameExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
@@ -56,6 +57,11 @@ void APS5_VABI _ZN7WebCore4Node14removedLastRefEv(NKWebKit::WebCoreAbi::Node* se
 unsigned APS5_VABI _ZNK7WebCore13ContainerNode15countChildNodesEv(const NKWebKit::WebCoreAbi::ContainerNode* self);
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore4Text9wholeTextEv(const NKWebKit::WebCoreAbi::CharacterData* self);
 NKWebKit::WebCoreAbi::ExceptionOrString APS5_VABI _ZN7WebCore13CharacterData13substringDataEjj(NKWebKit::WebCoreAbi::CharacterData* self, unsigned offset, unsigned count);
+void APS5_VABI _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE(NKWebKit::WebCoreAbi::CharacterData* self, const NKWebKit::WtfAbi::String* data);
+void APS5_VABI _ZN7WebCore13CharacterData10appendDataERKN3WTF6StringE(NKWebKit::WebCoreAbi::CharacterData* self, const NKWebKit::WtfAbi::String* data);
+NKWebKit::WebCoreAbi::ExceptionOrVoid APS5_VABI _ZN7WebCore13CharacterData10insertDataEjRKN3WTF6StringE(NKWebKit::WebCoreAbi::CharacterData* self, unsigned offset, const NKWebKit::WtfAbi::String* data);
+NKWebKit::WebCoreAbi::ExceptionOrVoid APS5_VABI _ZN7WebCore13CharacterData10deleteDataEjj(NKWebKit::WebCoreAbi::CharacterData* self, unsigned offset, unsigned count);
+NKWebKit::WebCoreAbi::ExceptionOrVoid APS5_VABI _ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE(NKWebKit::WebCoreAbi::CharacterData* self, unsigned offset, unsigned count, const NKWebKit::WtfAbi::String* data);
 
 const NKWebKit::WtfAbi::AtomString* APS5_VABI _ZNK7WebCore7Element12getAttributeERKNS_13QualifiedNameE(const NKWebKit::WebCoreAbi::Element* self, const WebCore::QualifiedName* name);
 const NKWebKit::WtfAbi::AtomString* APS5_VABI _ZNK7WebCore7Element12getAttributeERKN3WTF10AtomStringE(const NKWebKit::WebCoreAbi::Element* self, const NKWebKit::WtfAbi::AtomString* qualifiedName);

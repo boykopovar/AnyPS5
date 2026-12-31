@@ -217,6 +217,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -514,6 +515,69 @@ ExceptionOrString APS5_VABI _ZN7WebCore13CharacterData13substringDataEjj(Charact
     if (offset > data.length) return ExceptionOrString(DomException{IndexSizeError, nullptr});
     data.refCount += 2;
     return ExceptionOrString(WtfAbi::SubstringSharingImpl(String(&data), offset, count));
+}
+
+namespace {
+
+std::u16string ReadCharacterUnits(const StringImpl* impl) {
+    if (!impl || !impl->length) return {};
+    const auto view = WtfAbi::ViewOf(impl);
+    std::u16string text;
+    text.reserve(view.length);
+    for (unsigned index = 0; index < view.length; ++index) text.push_back(WtfAbi::CodeUnitAt(view, index));
+    return text;
+}
+
+void StoreCharacterData(CharacterData& node, const std::u16string& text) {
+    String next = WtfAbi::MakeString(text);
+    WtfAbi::Release(std::exchange(node.data, std::exchange(next.impl, nullptr)));
+}
+
+}
+
+void APS5_VABI _ZN7WebCore13CharacterData7setDataERKN3WTF6StringE(CharacterData* self, const String* data) {
+    CharacterData& node = Checked(self, __func__);
+    const String& value = Checked(data, __func__);
+    StoreCharacterData(node, ReadCharacterUnits(value.impl));
+}
+
+void APS5_VABI _ZN7WebCore13CharacterData10appendDataERKN3WTF6StringE(CharacterData* self, const String* data) {
+    CharacterData& node = Checked(self, __func__);
+    const String& value = Checked(data, __func__);
+    std::u16string text = ReadCharacterUnits(node.data);
+    text += ReadCharacterUnits(value.impl);
+    StoreCharacterData(node, text);
+}
+
+ExceptionOrVoid APS5_VABI _ZN7WebCore13CharacterData10insertDataEjRKN3WTF6StringE(CharacterData* self, unsigned offset, const String* data) {
+    CharacterData& node = Checked(self, __func__);
+    const String& value = Checked(data, __func__);
+    std::u16string text = ReadCharacterUnits(node.data);
+    if (offset > text.size()) return ExceptionOrVoid(DomException{IndexSizeError, nullptr});
+    text.insert(offset, ReadCharacterUnits(value.impl));
+    StoreCharacterData(node, text);
+    return ExceptionOrVoid();
+}
+
+ExceptionOrVoid APS5_VABI _ZN7WebCore13CharacterData10deleteDataEjj(CharacterData* self, unsigned offset, unsigned count) {
+    CharacterData& node = Checked(self, __func__);
+    std::u16string text = ReadCharacterUnits(node.data);
+    if (offset > text.size()) return ExceptionOrVoid(DomException{IndexSizeError, nullptr});
+    const std::size_t realCount = std::min<std::size_t>(count, text.size() - offset);
+    text.erase(offset, realCount);
+    StoreCharacterData(node, text);
+    return ExceptionOrVoid();
+}
+
+ExceptionOrVoid APS5_VABI _ZN7WebCore13CharacterData11replaceDataEjjRKN3WTF6StringE(CharacterData* self, unsigned offset, unsigned count, const String* data) {
+    CharacterData& node = Checked(self, __func__);
+    const String& value = Checked(data, __func__);
+    std::u16string text = ReadCharacterUnits(node.data);
+    if (offset > text.size()) return ExceptionOrVoid(DomException{IndexSizeError, nullptr});
+    const std::size_t realCount = std::min<std::size_t>(count, text.size() - offset);
+    text.replace(offset, realCount, ReadCharacterUnits(value.impl));
+    StoreCharacterData(node, text);
+    return ExceptionOrVoid();
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore7Element12getAttributeERKNS_13QualifiedNameE(const Element* self, const WebCore::QualifiedName* name) {
