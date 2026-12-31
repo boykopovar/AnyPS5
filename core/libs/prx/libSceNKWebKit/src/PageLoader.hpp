@@ -149,14 +149,29 @@ private:
 
 class LoadProgress {
 public:
-    void Expect(std::int64_t length);
-    std::optional<double> Receive(std::size_t length);
+    using Item = std::uint64_t;
+
+    static constexpr Item kDocument = 0;
+
+    void Expect(Item item, std::int64_t length);
+    std::optional<double> Receive(Item item, std::size_t length);
+    void Complete(Item item);
+    void AddRequest() { ++requests; }
+    void RemoveRequest() { --requests; }
+    void EndFirstLayout() { isFirstLayoutDone = true; }
 
 private:
+    struct Part {
+        std::int64_t expected = 0;
+        std::int64_t received = 0;
+    };
+
     double value = 0.1;
-    std::int64_t expected = 0;
+    std::map<Item, Part> parts;
     std::int64_t total = 0;
     std::int64_t received = 0;
+    std::int64_t requests = 0;
+    bool isFirstLayoutDone = false;
     std::optional<std::chrono::steady_clock::time_point> lastNotice;
 };
 
@@ -425,6 +440,8 @@ private:
     void webPageSaveScaleOfItem();
     void webPageCommitArrivingDocument(const Load& load);
     void webPageFinishDocument(const Load& load);
+    void webPageShowFirstLayout(const Load& load);
+    void webPageFinishLoad(const Load& load);
     void webPageTellWhatParsingFinds(const Load& load, const DocumentFindings& found);
     void webPageChangeTitle(const Load& load, const DocumentTitle& title);
     void webPageSetPageScaleFactor(double scale);

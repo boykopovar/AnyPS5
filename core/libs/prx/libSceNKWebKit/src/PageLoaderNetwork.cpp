@@ -161,6 +161,7 @@ constexpr const char* kPageLoad = "NKWebKit page load";
 constexpr int kMaximumRedirects = 20;
 constexpr std::int64_t kDefaultExpectedLength = 16384;
 constexpr double kMaximumProgressBeforeLayout = 0.5;
+constexpr double kMaximumProgress = 0.9;
 constexpr std::chrono::milliseconds kProgressNoticeInterval{200};
 constexpr double kDefaultTimeout = 60;
 constexpr double kLongestTimeout = 1e9;
@@ -215,21 +216,29 @@ std::string TargetOf(DocumentLoad& load, const std::string& location) {
 
 }  // namespace
 
-void LoadProgress::Expect(std::int64_t length) {
-    expected = length < 0 ? kDefaultExpectedLength : length;
-    total = expected;
+void LoadProgress::Expect(Item item, std::int64_t length) {
+    const auto expected = length < 0 ? kDefaultExpectedLength : length;
+    parts[item] = {expected, 0};
+    total += expected;
 }
 
-std::optional<double> LoadProgress::Receive(std::size_t length) {
+void LoadProgress::Complete(Item item) {
+    const auto part = parts.extract(item);
+    if (part) total += part.mapped().received - part.mapped().expected;
+}
+
+std::optional<double> LoadProgress::Receive(Item item, std::size_t length) {
     const auto count = static_cast<std::int64_t>(length);
-    const auto receivedBefore = std::exchange(received, received + count);
-    if (received > expected) {
-        total += received * 2 - expected;
-        expected = received * 2;
+    auto& part = parts[item];
+    part.received += count;
+    if (part.received > part.expected) {
+        total += part.received * 2 - part.expected;
+        part.expected = part.received * 2;
     }
-    const auto remaining = total - receivedBefore;
-    const double part = remaining > 0 ? static_cast<double>(count) / static_cast<double>(remaining) : 1.0;
-    value = std::min(value + (kMaximumProgressBeforeLayout - value) * part, kMaximumProgressBeforeLayout);
+    const auto remaining = total + requests * kDefaultExpectedLength - std::exchange(received, received + count);
+    const double share = remaining > 0 ? static_cast<double>(count) / static_cast<double>(remaining) : 1.0;
+    const double maximum = isFirstLayoutDone ? kMaximumProgress : kMaximumProgressBeforeLayout;
+    value = std::min(value + (maximum - value) * share, maximum);
 
     const auto now = std::chrono::steady_clock::now();
     if (lastNotice && now - *lastNotice < kProgressNoticeInterval) return std::nullopt;
@@ -298,7 +307,7 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
         load->source.policy = Latin1Text(received.Header("content-security-policy"));
         load->source.reportOnlyPolicy = Latin1Text(received.Header("content-security-policy-report-only"));
         load->source.lastModified = EncodeUtf8(Latin1Text(received.Header("last-modified")));
-        load->progress.Expect(received.expectedLength);
+        load->progress.Expect(LoadProgress::kDocument, received.expectedLength);
         loader.webPageReceiveResponse(load);
     });
 }
@@ -362,7 +371,7 @@ void PageLoader::webPageReceivedRedirectPolicyDecision(const Load& load, bool us
 void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes) {
     if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.bytes.insert(load->source.bytes.end(), bytes.begin(), bytes.end());
-    if (const auto progress = load->progress.Receive(bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
+    if (const auto progress = load->progress.Receive(LoadProgress::kDocument, bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
     if (provisionalLoad == load) return webPageCommitArrivingDocument(load);
     arrivingLoad = nullptr;
     const auto found = load->content->Read(load->source.bytes, false);
@@ -372,6 +381,7 @@ void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uin
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
     if (provisionalLoad != load && arrivingLoad != load) return;
+    load->progress.Complete(LoadProgress::kDocument);
     if (provisionalLoad == load) {
         if (error) return webPageEndProvisionalLoad(*error, true);
         webPageCommitArrivingDocument(load);

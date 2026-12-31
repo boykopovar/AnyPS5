@@ -1958,7 +1958,7 @@ void PageLoader::webPageReceiveFile(const Load& load, const std::optional<LoadEr
     if (provisionalLoad != load) return;
     if (error) return webPageEndProvisionalLoad(*error);
     RequireShownType(*load);
-    if (!load->source.bytes.empty()) post([progress = load->progress.Receive(load->source.bytes.size())](PageLoader& loader) { loader.didChangeProgress(*progress); });
+    if (!load->source.bytes.empty()) post([progress = load->progress.Receive(LoadProgress::kDocument, load->source.bytes.size())](PageLoader& loader) { loader.didChangeProgress(*progress); });
     webPageShowDocument(load);
 }
 
@@ -2027,8 +2027,17 @@ void PageLoader::webPageShowDocument(const Load& load) {
 
 void PageLoader::webPageFinishDocument(const Load& load) {
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
+    webPageShowFirstLayout(load);
+    webPageFinishLoad(load);
+}
+
+void PageLoader::webPageShowFirstLayout(const Load& load) {
+    load->progress.EndFirstLayout();
     post(&PageLoader::didReachLayoutMilestone);
     if (load->targetItem) post([scale = webPageScaleFactor](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
+}
+
+void PageLoader::webPageFinishLoad(const Load& load) {
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFinishLoad(load); });
 }
