@@ -832,7 +832,7 @@ def _address_only_accesses(body, names, parameter_names=(), macros=()):
         before = text_before(body, match.start())
         if before.endswith((".", "->")) or _MEMBER_TEMPLATE.search(before) or _qualified_name(before):
             continue
-        if match.group(2):
+        if match.group(2).strip():
             continue
         open_paren = match.end(2)
         inside = body[open_paren + 1:closing(body, open_paren)]

@@ -175,6 +175,9 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleMixed(Info* info) { return info->size + (FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 1 : 0); }\n"
             "int APS5_VABI sceExampleOther(Info* info) { return SomeChecker(&info->bitmap) ? 0 : 1; }\n"
             "int APS5_VABI sceExampleMemberCall(Info* info) { return info->checker(&info->bitmap); }\n"
+            "int APS5_VABI sceExampleSpace(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch (&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleNewline(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch\n (&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleComment(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch/*gap*/(&info->bitmap) ? 0 : 1; }\n"
         )
         self.assertEqual(findings(source), [
             ("sceExampleValue", "info", ["member"]),
