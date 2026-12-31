@@ -6727,6 +6727,8 @@ void storeResultsOverPlane(const DepthTarget& target) {
 }
 
 void bindSurface(const Context& context, DepthSurface* surface, const DepthTarget& target, bool created, bool cleared, VkImageAspectFlags htileCleared, bool depthWritten, bool stencilTested, bool stencilWritten, std::span<DepthSurface* const> drawing, bool retiled = false) {
+    if (mirrorable(target)) CompletePendingCpuWrites(context, target.address, static_cast<std::size_t>(surface->MirrorBytes()));
+    if (surface->StencilMirrorable()) CompletePendingCpuWrites(context, target.stencilAddress, static_cast<std::size_t>(surface->StencilMirrorBytes()));
     const bool wasRetired = surface->retired;
     if (wasRetired) surfacesSerial.fetch_add(1, std::memory_order_release);
     surface->retired = false;

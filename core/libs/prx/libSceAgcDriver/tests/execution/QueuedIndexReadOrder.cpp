@@ -568,6 +568,53 @@ std::string DrawnTexelsOnTwoQueues() {
     return unseen;
 }
 
+std::string DrawOverStoredPlane(bool stencil, bool together) {
+    constexpr float SecondDepth = 0.25f;
+    constexpr std::uint32_t StoredWords = 256;
+    constexpr std::uint8_t FirstStencil = 0x5b;
+    constexpr std::uint8_t SecondStencil = 0x3c;
+    auto* const plane = stencil ? Copied + Block : DepthPlane;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane));
+    std::memset(DepthPlane, Sentinel, PoolBytes);
+    std::memset(Copied, Sentinel, PoolBytes);
+    ResetPool();
+    const auto registers = [&](std::uint8_t reference) {
+        auto depth = DepthRegisters();
+        if (!stencil) return depth;
+        const auto low = static_cast<std::uint32_t>(address >> 8u);
+        const auto high = static_cast<std::uint32_t>(address >> 40u);
+        depth.insert(depth.end(), {{0x011, 1u | (24u << 4u)}, {0x013, low}, {0x015, low}, {0x01b, high}, {0x01d, high}, {0x200, DepthTestAlwaysAndWrite | 0x701u}, {0x10b, 0x333u}, {0x10c, 0x01ffff00u | reference}});
+        return depth;
+    };
+    static std::array<Vertex, 3> nearer;
+    nearer = Vertices;
+    for (auto& vertex : nearer) vertex.position[2] = SecondDepth;
+    const std::array<std::vector<std::uint32_t>, 3> draws{
+        Draw(Vertices.data(), Vertices.size(), Pool, PixelShader, {}, ColorMemory, registers(FirstStencil)),
+        DispatchCopy(Pool + Block, plane, StoredWords),
+        Draw(nearer.data(), nearer.size(), Pool, PixelShader, {}, ColorMemory, registers(SecondStencil)),
+    };
+    const std::string phase = std::string("a draw over a ") + (stencil ? "stencil" : "depth") + " plane that a dispatch stored into " + (together ? "in the same submission" : "in an earlier submission");
+    std::vector<std::uint32_t> words;
+    for (const auto& draw : draws) {
+        words.insert(words.end(), draw.begin(), draw.end());
+        if (together) continue;
+        Submit(words, phase.c_str());
+        words.clear();
+    }
+    if (together) Submit(words, phase.c_str());
+    Submit(CopyFrom(plane, Block), phase.c_str());
+    WaitForCommits();
+    AgcDriverWaitIdle_nid_postfix();
+    std::vector<std::uint32_t> copied(Block / sizeof(std::uint32_t));
+    AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Copied)), std::as_writable_bytes(std::span(copied)));
+    const auto second = stencil ? SecondStencil * 0x01010101u : std::bit_cast<std::uint32_t>(SecondDepth);
+    const auto drawn = static_cast<std::size_t>(std::count(copied.begin(), copied.end(), second));
+    const auto expected = std::min(copied.size(), static_cast<std::size_t>(Width) * Height / (stencil ? 4u : 1u));
+    if (drawn == expected) return {};
+    return "\n  " + phase + ": " + std::to_string(drawn) + " of " + std::to_string(expected) + " words";
+}
+
 void CopyDrawnDepth(std::size_t bytes, bool together, const char* phase) {
     std::memset(DepthPlane, Sentinel, PoolBytes);
     std::memset(Copied, 0, PoolBytes);
@@ -708,6 +755,11 @@ int main() {
         Require(PoolWord(ConstantTexelWord + 8) == ConstantTexelValue, "queued index read: the earlier image's results beside the draw's buffer store were lost");
         DrawOverEarlierTarget(1, "the draw that loads an earlier draw's color target through a buffer");
         DrawOverEarlierTarget(2, "the draw that loads the color target of two earlier draws through a buffer");
+        std::string lost;
+        for (const bool stencil : {false, true}) {
+            for (const bool together : {false, true}) lost += DrawOverStoredPlane(stencil, together);
+        }
+        Require(lost.empty(), "queued index read: draws kept less than they drew" + lost);
         for (const std::size_t bytes : {2 * Block, Block, std::size_t{4096}}) {
             CopyDrawnDepth(bytes, false, "a copy out of a depth plane drawn in an earlier submission");
             CopyDrawnDepth(bytes, true, "a copy out of a depth plane whose draw is still queued");
