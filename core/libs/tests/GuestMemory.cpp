@@ -3060,7 +3060,7 @@ static void CheckGuestModuleImageProtection() {
     }
     Require(rejected);
 
-    const auto prxPath = std::filesystem::path(path).parent_path() / "guest_memory_module_foreign.prx";
+    const auto prxPath = std::filesystem::path(path).parent_path() / ("guest_memory_module_foreign_" + std::to_string(GetCurrentProcessId()) + ".prx");
     std::filesystem::copy_file(path, prxPath, std::filesystem::copy_options::overwrite_existing);
     void* foreignModule = dlopen_nid_postfix(prxPath.generic_string().c_str(), 2);
     Require(foreignModule != nullptr);
