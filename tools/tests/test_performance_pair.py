@@ -141,7 +141,7 @@ class Report(unittest.TestCase):
         for count, chance in ((2, "33.3%"), (4, "2.9%")):
             with self.subTest(count=count):
                 text = performance_pair.render(pair((20.0,) * count, (10.0,) * count), "menu", ["main"])
-                self.assertIn(f"by chance in {chance} of comparisons", text)
+                self.assertIn(f"is separate by chance {chance} of the time", text)
 
     def test_zero_baseline_has_no_percentage(self):
         captures = {"main": [run(MAIN, gpu_busy_ms_per_present=0.0)] * 2, "change": [run(CHANGE)] * 2}
@@ -427,7 +427,7 @@ class EndToEnd(unittest.TestCase):
         (self.root / "fail").touch()
         code, output = self.invoke("--retries", "0")
         self.assertEqual(code, 2, output)
-        self.assertRegex(output, "main capture 1 is (incomplete|invalid): ")
+        self.assertRegex(output, r"main capture 1 is (incomplete|invalid): .* \(the title ended with exit code 3\); see run1")
         self.assertNotIn("capture 2 of 4", output)
 
     def test_stale_library_is_rejected(self):

@@ -166,7 +166,8 @@ def capture(title_id, build_dir, out, forwarded):
     document = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
     run = document["titles"][title_id]["runs"][0]
     if code or run.get("state") != "complete":
-        raise Incomplete(f"{run.get('state')}: {run.get('reason')}; see run1 and relink.log in {directory / title_id}")
+        ended = f" (the title ended with exit code {run['exit_code']})" if run.get("exit_code") else ""
+        raise Incomplete(f"{run.get('state')}: {run.get('reason')}{ended}; see run1 and relink.log in {directory / title_id}")
     path = directory / title_id / "run1" / "aps5-summary.jsonl"
     return {"line": path.read_text(encoding="utf-8").strip(), "summary": performance_compare.load_summary(path),
             "trace": path.with_name(run["native_summary"]["trace"]), "warnings": run["warnings"],
@@ -230,7 +231,7 @@ def render(captures, scene, order, repeated=()):
         lines.append(f"| {name} | {middle:.2f} ({spread(before)}) | {moved:.2f} ({spread(after)}) | "
                      f"{moved - middle:+.2f}{percent} | {'separate' if apart else 'overlap'} |")
     chance = 200 / math.comb(sum(len(captures[side]) for side in SIDES), len(captures["main"]))
-    lines += ["", f"Two equally fast builds give separate ranges by chance in {chance:.1f}% of comparisons with this number of captures. "
+    lines += ["", f"With this number of captures, a row of two equally fast builds is separate by chance {chance:.1f}% of the time. "
               "Overlapping ranges do not show a difference. The scene is the operator's description and was not verified."]
     warnings = [f"- {side} capture {number}: {warning}" for side in SIDES
                 for number, run in enumerate(captures[side], 1) for warning in run["warnings"]]
