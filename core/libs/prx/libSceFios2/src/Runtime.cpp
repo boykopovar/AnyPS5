@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Fios {
@@ -59,11 +61,16 @@ struct State {
     std::map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
     std::deque<SceFiosOp> pending;
     std::map<std::thread::id, std::vector<SceFiosOp>> callbackStackByThread;
+    std::map<std::thread::id, std::shared_ptr<Op>> endlessWaits;
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
     bool terminating = false;
+    const void* terminatingOwner = nullptr;
+    std::uint64_t terminationGeneration = 0;
+    bool terminationAbandoned = false;
     bool workerRunning = false;
     Pthread worker = nullptr;
+    std::thread::id workerThread{};
     std::exception_ptr retainedException;
     std::vector<std::uint8_t> parameters;
     std::uint32_t suspendCount = 0;
@@ -252,8 +259,58 @@ bool CancelQueuedLocked(std::unique_lock<std::mutex>& lock, const std::shared_pt
     return true;
 }
 
+void CompleteDetachedCancellationLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
+    if (!op->queued && op->cancelled) CancelQueuedLocked(lock, op);
+}
+
+void RequestCompletionLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
+    if (op->queued) {
+        op->syncRequested = true;
+        Global().workAvailable.notify_one();
+    }
+    CompleteDetachedCancellationLocked(lock, op);
+}
+
+std::thread::id FinishingThread(const State& state, const Op& op) {
+    if (op.callbackExecuting) return op.callbackThread;
+    if (op.queued) return state.workerThread;
+    if (!op.executing) return {};
+    return op.policy == Inline ? op.inlineOwner : state.workerThread;
+}
+
+bool WaitsForCaller(const State& state, const Op& op) {
+    const Op* awaited = &op;
+    for (std::size_t followed = 0; followed <= state.endlessWaits.size(); ++followed) {
+        const std::thread::id finisher = FinishingThread(state, *awaited);
+        if (finisher == std::this_thread::get_id()) return true;
+        const auto next = state.endlessWaits.find(finisher);
+        if (next == state.endlessWaits.end()) return false;
+        awaited = next->second.get();
+    }
+    return false;
+}
+
+void WaitUntilFinishedLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
+    auto& waits = Global().endlessWaits;
+    const auto thread = std::this_thread::get_id();
+    const auto outer = std::exchange(waits[thread], op);
+    const auto restore = [&] {
+        if (!lock.owns_lock()) lock.lock();
+        if (outer) waits[thread] = outer;
+        else waits.erase(thread);
+    };
+    try {
+        Global().finished.Wait(lock, [&] { return op->callbackFinished && !op->callbackExecuting; });
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+}
+
 void* APS5_VABI FiosWorkerEntry_nid_no_patch(void*) {
     std::unique_lock lock(Global().mutex);
+    Global().workerThread = std::this_thread::get_id();
     while (Global().workerRunning) {
         if (!Global().terminating && ReadyPending(Global()) == Global().pending.end()) {
             Global().workAvailable.wait(lock, [&] {
@@ -282,6 +339,7 @@ void* APS5_VABI FiosWorkerEntry_nid_no_patch(void*) {
         ExecuteOpLocked(lock, op);
     }
     Global().workerRunning = false;
+    Global().workerThread = {};
     Global().finished.NotifyAll();
     return nullptr;
 }
@@ -339,7 +397,7 @@ SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work, ExecutionPol
     {
         std::unique_lock lock(Global().mutex);
         State& state = Global();
-        if (state.terminating) {
+        if (state.terminating || state.terminationAbandoned) {
             NotImplemented_nid_no_patch(__func__);
         }
         const SceFiosHandle id = NextHandle(state);
@@ -403,18 +461,14 @@ std::int32_t Wait(SceFiosOp op) {
     const auto found = FindOp(Global(), op);
     if (!found) return SCE_FIOS_ERROR_BAD_OP;
 
-    const std::thread::id threadId = std::this_thread::get_id();
-    if (IsInAnyCallback(Global(), threadId)) {
-        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-            if (found->exception) std::rethrow_exception(found->exception);
-            return found->error;
-        }
-        if (!found->done && !found->ioDone) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+    if (IsSelfOrAncestorCallback(Global(), std::this_thread::get_id(), op)) {
+        if (found->exception) std::rethrow_exception(found->exception);
+        return found->error;
     }
+    CompleteDetachedCancellationLocked(lock, found);
+    if (WaitsForCaller(Global(), *found)) NotImplemented_nid_no_patch(__func__);
 
-    Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
+    WaitUntilFinishedLocked(lock, found);
     if (found->exception) std::rethrow_exception(found->exception);
     return found->error;
 }
@@ -424,15 +478,9 @@ std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline) {
     const auto found = FindOp(Global(), op);
     if (!found) return SCE_FIOS_ERROR_BAD_OP;
 
-    const std::thread::id threadId = std::this_thread::get_id();
-    if (IsInAnyCallback(Global(), threadId)) {
-        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-            if (found->exception) std::rethrow_exception(found->exception);
-            return found->error;
-        }
-        if (!found->done && !found->ioDone) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+    if (IsSelfOrAncestorCallback(Global(), std::this_thread::get_id(), op)) {
+        if (found->exception) std::rethrow_exception(found->exception);
+        return found->error;
     }
 
     const SceFiosTime now = sceFiosTimeGetCurrent();
@@ -478,29 +526,19 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
     }
     if (!found) return false;
 
-    if (IsInAnyCallback(Global(), threadId)) {
-        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-            completion.error = found->error;
-            completion.result = found->result;
-            const auto ex = found->exception;
-            lock.unlock();
-            if (ex) std::rethrow_exception(ex);
-            DeleteOp(op);
-            return true;
-        }
-        if (!found->done && !found->ioDone) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+    if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
+        completion.error = found->error;
+        completion.result = found->result;
+        const auto ex = found->exception;
+        lock.unlock();
+        if (ex) std::rethrow_exception(ex);
+        DeleteOp(op);
+        return true;
     }
+    if (WaitsForCaller(Global(), *found)) NotImplemented_nid_no_patch(__func__);
+    RequestCompletionLocked(lock, found);
 
-    if (found->queued) {
-        found->syncRequested = true;
-        Global().workAvailable.notify_one();
-    } else if (found->cancelled) {
-        CancelQueuedLocked(lock, found);
-    }
-
-    Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
+    WaitUntilFinishedLocked(lock, found);
 
     completion.error = found->error;
     completion.result = found->result;
@@ -553,27 +591,20 @@ bool DeleteOp(SceFiosOp op) {
         if (!found) return false;
 
         const std::thread::id threadId = std::this_thread::get_id();
-        if (IsInAnyCallback(Global(), threadId)) {
-            if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-                found->deleteDeferred = true;
-                return true;
-            }
-            if (!found->done && !found->ioDone) {
-                NotImplemented_nid_no_patch(__func__);
-            }
+        if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
+            found->deleteDeferred = true;
+            return true;
         }
+        if (WaitsForCaller(Global(), *found)) NotImplemented_nid_no_patch(__func__);
 
         if (found->deleteFired) {
-            Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
+            WaitUntilFinishedLocked(lock, found);
             if (found->exception) std::rethrow_exception(found->exception);
             return false;
         }
 
-        CancelQueuedLocked(lock, found);
-
-        Global().finished.Wait(lock, [&] {
-            return found->callbackFinished && !found->callbackExecuting;
-        });
+        RequestCompletionLocked(lock, found);
+        WaitUntilFinishedLocked(lock, found);
 
         if (found->deleteFired) {
             if (found->exception) std::rethrow_exception(found->exception);
@@ -822,7 +853,7 @@ bool StoreParameters(State& state, const void* params) {
 
 bool Initialize(const void* params) {
     const std::lock_guard lock(Global().mutex);
-    if (Global().terminating) NotImplemented_nid_no_patch(__func__);
+    if (Global().terminating || Global().terminationAbandoned) NotImplemented_nid_no_patch(__func__);
     if (!StoreParameters(Global(), params)) return false;
     Global().initialized = true;
     return true;
@@ -830,84 +861,151 @@ bool Initialize(const void* params) {
 
 bool UpdateParameters(const void* params) {
     const std::lock_guard lock(Global().mutex);
-    if (Global().terminating) NotImplemented_nid_no_patch(__func__);
+    if (Global().terminating || Global().terminationAbandoned) NotImplemented_nid_no_patch(__func__);
     if (!Global().initialized) return false;
     return StoreParameters(Global(), params);
 }
 
+namespace {
+
+struct TerminateExitContext {
+    Pthread joinedWorker = nullptr;
+    bool workerJoined = false;
+    std::unique_lock<std::mutex>* lock = nullptr;
+};
+
+void ReleaseFiosTerminatingOnThreadExit(void* raw) {
+    auto* context = static_cast<TerminateExitContext*>(raw);
+    if (context->lock != nullptr && context->lock->owns_lock()) context->lock->unlock();
+    const std::lock_guard lock(Global().mutex);
+    State& state = Global();
+    if (state.terminatingOwner != context) return;
+    state.terminating = false;
+    state.terminatingOwner = nullptr;
+    state.terminationAbandoned = true;
+    if (context->workerJoined && state.worker == context->joinedWorker) state.worker = nullptr;
+    state.finished.NotifyAll();
+}
+
+}
+
 void Terminate() {
-    Pthread workerToJoin = nullptr;
-    std::exception_ptr retainedException = nullptr;
-    {
-        std::unique_lock lock(Global().mutex);
-        State& state = Global();
-        const std::thread::id threadId = std::this_thread::get_id();
-        if (IsInAnyCallback(state, threadId) || (state.worker != nullptr && scePthreadSelf() == state.worker)) {
-            NotImplemented_nid_no_patch(__func__);
-        }
-        if (state.terminating) {
-            state.finished.Wait(lock, [&] { return !state.terminating; });
-            return;
-        }
-        state.terminating = true;
-
-        for (const SceFiosOp id : state.pending) {
-            if (const auto op = FindOp(state, id)) {
-                op->cancelled = true;
+    TerminateExitContext exitContext;
+    TimedWait::ThreadExitCleanup exitCleanup;
+    for (;;) {
+        Pthread workerToJoin = nullptr;
+        std::exception_ptr retainedException = nullptr;
+        {
+            std::unique_lock lock(Global().mutex);
+            State& state = Global();
+            const std::thread::id threadId = std::this_thread::get_id();
+            if (IsInAnyCallback(state, threadId) || (state.worker != nullptr && scePthreadSelf() == state.worker)) {
+                NotImplemented_nid_no_patch(__func__);
             }
-        }
-        state.workAvailable.notify_all();
+            if (state.terminating) {
+                const std::uint64_t observedGeneration = state.terminationGeneration;
+                state.finished.Wait(lock, [&] { return !state.terminating; });
+                if (state.terminationGeneration != observedGeneration) return;
+                continue;
+            }
+            state.terminating = true;
+            state.terminatingOwner = &exitContext;
+            state.terminationAbandoned = false;
+            exitContext.joinedWorker = nullptr;
+            exitContext.workerJoined = false;
+            exitContext.lock = &lock;
+            exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, &exitContext);
 
-        if (state.workerRunning) {
-            state.finished.Wait(lock, [&] {
-                return !state.workerRunning;
-            });
+            for (const SceFiosOp id : state.pending) {
+                if (const auto op = FindOp(state, id)) {
+                    op->cancelled = true;
+                }
+            }
+            state.workAvailable.notify_all();
+
+            if (state.workerRunning) {
+                state.finished.Wait(lock, [&] {
+                    return !state.workerRunning;
+                });
+            }
             workerToJoin = state.worker;
-            state.worker = nullptr;
-        }
 
-        state.finished.Wait(lock, [&] {
-            if (!state.callbackStackByThread.empty()) return false;
+            state.finished.Wait(lock, [&] {
+                if (!state.callbackStackByThread.empty()) return false;
+                for (const auto& entry : state.ops) {
+                    const auto& op = entry.second;
+                    if (op->executing || op->callbackExecuting) return false;
+                }
+                return state.inlineCompletions.empty();
+            });
+
+            retainedException = state.retainedException;
             for (const auto& entry : state.ops) {
-                const auto& op = entry.second;
-                if (op->executing || op->callbackExecuting) return false;
+                if (entry.second->exception && !retainedException) {
+                    retainedException = entry.second->exception;
+                }
             }
-            return state.inlineCompletions.empty();
-        });
+            exitContext.lock = nullptr;
+        }
 
-        retainedException = state.retainedException;
-        for (const auto& entry : state.ops) {
-            if (entry.second->exception && !retainedException) {
-                retainedException = entry.second->exception;
+        if (workerToJoin != nullptr) {
+            const int joined = scePthreadJoin(workerToJoin, nullptr);
+            exitContext.workerJoined = joined == 0;
+            exitContext.joinedWorker = workerToJoin;
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            if (joined == 0 || joined == SCE_KERNEL_ERROR_ESRCH) {
+                if (state.worker == workerToJoin) state.worker = nullptr;
+            } else {
+                if (state.terminatingOwner == &exitContext) {
+                    state.terminating = false;
+                    state.terminatingOwner = nullptr;
+                    state.terminationAbandoned = true;
+                    state.finished.NotifyAll();
+                }
+                exitCleanup.Unregister();
+                throw std::runtime_error("libSceFios2: scePthreadJoin failed");
             }
         }
-    }
 
-    if (workerToJoin != nullptr) {
-        if (scePthreadJoin(workerToJoin, nullptr) != 0) {
-            throw std::runtime_error("libSceFios2: scePthreadJoin failed");
+        try {
+            ArchiveUnmountAll();
+            CloseAllFiles();
+        } catch (...) {
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            if (state.terminatingOwner == &exitContext) {
+                state.terminating = false;
+                state.terminatingOwner = nullptr;
+                state.terminationAbandoned = true;
+                state.finished.NotifyAll();
+            }
+            exitCleanup.Unregister();
+            throw;
         }
+
+        {
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            state.directories.clear();
+            state.ops.clear();
+            state.inlineCompletions.clear();
+            state.pending.clear();
+            state.parameters.clear();
+            state.suspendCount = 0;
+            state.initialized = false;
+            state.retainedException = nullptr;
+            state.terminating = false;
+            state.terminatingOwner = nullptr;
+            state.terminationAbandoned = false;
+            ++state.terminationGeneration;
+            exitCleanup.Unregister();
+            state.finished.NotifyAll();
+        }
+
+        if (retainedException) std::rethrow_exception(retainedException);
+        return;
     }
-
-    ArchiveUnmountAll();
-    CloseAllFiles();
-
-    {
-        const std::lock_guard lock(Global().mutex);
-        State& state = Global();
-        state.directories.clear();
-        state.ops.clear();
-        state.inlineCompletions.clear();
-        state.pending.clear();
-        state.parameters.clear();
-        state.suspendCount = 0;
-        state.initialized = false;
-        state.retainedException = nullptr;
-        state.terminating = false;
-        state.finished.NotifyAll();
-    }
-
-    if (retainedException) std::rethrow_exception(retainedException);
 }
 
 namespace {

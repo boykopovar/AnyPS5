@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "StoreLoad.hpp"
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -272,37 +273,39 @@ int APS5_VABI SSL_CTX_use_certificate_nid_postfix(LibreSslCtx* ctx, void* certif
 }
 
 int APS5_VABI SSL_CTX_get_verify_mode_nid_postfix(LibreSslCtx* ctx) {
-    return Context(ctx, __func__).verifyMode;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    return ReadField(ctx, &LibreSslCtx::verifyMode, __func__);
 }
 
 void* APS5_VABI SSL_CTX_get_cert_store_nid_postfix(LibreSslCtx* ctx) {
-    return Context(ctx, __func__).certStore;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    return ReadField(ctx, &LibreSslCtx::certStore, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_cert_store_nid_postfix(LibreSslCtx* ctx, LibreSslX509Store* store) {
-    LibreSslCtx& context = Context(ctx, __func__);
-    X509_STORE_free_nid_postfix(static_cast<LibreSslX509Store*>(context.certStore));
-    context.certStore = store;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    auto* const oldStore = static_cast<LibreSslX509Store*>(ReadField(ctx, &LibreSslCtx::certStore, __func__));
+    WriteField(ctx, &LibreSslCtx::certStore, static_cast<void*>(store), __func__);
+    X509_STORE_free_nid_postfix(oldStore);
 }
 
 int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const char* file, const char* path) {
-    Context(ctx, __func__);
-    if (file || path) NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    return LibreSsl::StoreLoadLocations_nid_no_patch(static_cast<LibreSslX509Store*>(ReadField(ctx, &LibreSslCtx::certStore, __func__)), file, path);
 }
 
 void APS5_VABI SSL_CTX_set_quiet_shutdown_nid_postfix(LibreSslCtx* ctx, int mode) {
-    LibreSslCtx& context = Context(ctx, __func__);
-    if (!context.internal) throw std::invalid_argument(std::string(__func__) + ": null internal state");
-    context.internal->quietShutdown = mode;
+    WriteField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::quietShutdown, mode, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_default_passwd_cb_nid_postfix(LibreSslCtx* ctx, void* callback) {
-    Context(ctx, __func__).defaultPasswdCallback = callback;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    WriteField(ctx, &LibreSslCtx::defaultPasswdCallback, callback, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_default_passwd_cb_userdata_nid_postfix(LibreSslCtx* ctx, void* userdata) {
-    Context(ctx, __func__).defaultPasswdCallbackUserdata = userdata;
+    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    WriteField(ctx, &LibreSslCtx::defaultPasswdCallbackUserdata, userdata, __func__);
 }
 
 int APS5_VABI SSL_CTX_set_ex_data_nid_postfix(LibreSslCtx* ctx, int index, void* value) {
@@ -454,7 +457,7 @@ int APS5_VABI SSL_CTX_check_private_key_nid_postfix(const LibreSslCtx* ctx) {
 }
 
 void APS5_VABI SSL_CTX_set_msg_callback_nid_postfix(LibreSslCtx* ctx, void* callback) {
-    Internal(ctx, __func__).msgCallback = callback;
+    WriteField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::msgCallback, callback, __func__);
 }
 
 void APS5_VABI SSL_CTX_set_verify_nid_postfix(LibreSslCtx* ctx, int mode, void* callback) {
@@ -465,7 +468,7 @@ void APS5_VABI SSL_CTX_set_verify_nid_postfix(LibreSslCtx* ctx, int mode, void* 
 }
 
 int APS5_VABI SSL_CTX_add_client_CA_nid_postfix(LibreSslCtx* ctx, void* certificate) {
-    Internal(ctx, __func__);
+    GuestInternal(ctx, __func__);
     if (!certificate) return 0;
     NotImplemented_nid_no_patch(__func__);
 }

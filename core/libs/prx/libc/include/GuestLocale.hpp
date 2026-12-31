@@ -103,25 +103,31 @@ static_assert(offsetof(LibcxxIosBase, integers) == 0x58);
 static_assert(offsetof(LibcxxIosBase, pointers) == 0x70);
 static_assert(sizeof(LibcxxIosBase) == 0x88);
 
-template <typename TValue>
-using LibcxxPutMethod = LibcxxBasicStreambuf<char>* (APS5_VABI*)(const LibcxxFacet*, LibcxxBasicStreambuf<char>*, LibcxxIosBase*, char, TValue);
+template <typename TChar, typename TValue>
+using LibcxxBasicPutMethod = LibcxxBasicStreambuf<TChar>* (APS5_VABI*)(const LibcxxFacet*, LibcxxBasicStreambuf<TChar>*, LibcxxIosBase*, TChar, TValue);
 
-struct LibcxxNumPutVtable {
+template <typename TChar>
+struct LibcxxBasicNumPutVtable {
     LibcxxFacetVtable facet;
-    LibcxxPutMethod<bool> putBool;
-    LibcxxPutMethod<std::int64_t> putLong;
-    LibcxxPutMethod<std::int64_t> putLongLong;
-    LibcxxPutMethod<std::uint64_t> putUnsignedLong;
-    LibcxxPutMethod<std::uint64_t> putUnsignedLongLong;
-    LibcxxPutMethod<double> putDouble;
-    LibcxxPutMethod<long double> putLongDouble;
-    LibcxxPutMethod<const void*> putPointer;
+    LibcxxBasicPutMethod<TChar, bool> putBool;
+    LibcxxBasicPutMethod<TChar, std::int64_t> putLong;
+    LibcxxBasicPutMethod<TChar, std::int64_t> putLongLong;
+    LibcxxBasicPutMethod<TChar, std::uint64_t> putUnsignedLong;
+    LibcxxBasicPutMethod<TChar, std::uint64_t> putUnsignedLongLong;
+    LibcxxBasicPutMethod<TChar, double> putDouble;
+    LibcxxBasicPutMethod<TChar, long double> putLongDouble;
+    LibcxxBasicPutMethod<TChar, const void*> putPointer;
 };
+
+template <typename TValue>
+using LibcxxPutMethod = LibcxxBasicPutMethod<char, TValue>;
+using LibcxxNumPutVtable = LibcxxBasicNumPutVtable<char>;
+using LibcxxWideNumPutVtable = LibcxxBasicNumPutVtable<char16_t>;
 
 static_assert(offsetof(LibcxxNumPutVtable, putBool) == 0x18);
 static_assert(offsetof(LibcxxNumPutVtable, putUnsignedLong) == 0x30);
 static_assert(offsetof(LibcxxNumPutVtable, putPointer) == 0x50);
-static_assert(sizeof(LibcxxNumPutVtable) == 0x58);
+static_assert(sizeof(LibcxxNumPutVtable) == 0x58 && sizeof(LibcxxWideNumPutVtable) == 0x58);
 
 struct CtypeFacet {
     Facet base;
@@ -528,7 +534,7 @@ extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocal
 extern "C" GuestLocale::OutputIterator LibcNumPutFloat_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcTimePutDoPut_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const GuestTm* time, char format, char modifier);
 extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch();
-extern "C" GuestLocale::LibcxxFacet* LibcxxProvidedFacet_nid_no_patch(const GuestLocale::LibcxxLocale* locale, GuestLocale::LibcxxLocaleId* id);
+extern "C" GuestLocale::LibcxxFacet* LibcxxWideNumPutFacet_nid_no_patch();
 extern "C" GuestLocale::String* LibcAssignCString_nid_no_patch(GuestLocale::String* result, const char* source);
 extern "C" GuestLocale::String* LibcAssignWideCString_nid_no_patch(GuestLocale::String* result, const std::uint16_t* source);
 extern "C" void LibcReleaseStringStorage_nid_no_patch(GuestLocale::String* value);
@@ -584,6 +590,7 @@ extern "C" const char* APS5_VABI CtypeDoToupperRange_nid_no_patch(const GuestLoc
 extern "C" void APS5_VABI CtypeDestroy_nid_no_patch(GuestLocale::CtypeFacet* self);
 extern "C" void APS5_VABI CtypeDelete_nid_no_patch(GuestLocale::CtypeFacet* self);
 extern "C" const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch();
+extern "C" bool LibcOwnsLocaleVtable_nid_no_patch(const GuestLocale::FacetVtable* table);
 extern "C" GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Implementation* next);
 extern "C" GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch();
 extern "C" void LibcReleaseLocale_nid_no_patch(GuestLocale::Implementation* locale);
