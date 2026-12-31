@@ -887,6 +887,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
             output = macos ? withTail([&](const auto& report) { return Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, report); }) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
         }
+        std::vector<std::uint8_t>().swap(image.Bytes);
         if (windows) {
             for (const auto& [name, provider] : guestNames) {
                 if (provider == index && std::find(runtime.Names.begin(), runtime.Names.end(), name) == runtime.Names.end()) runtime.Names.push_back(name);

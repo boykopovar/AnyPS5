@@ -371,6 +371,7 @@ public:
     static void InstallUnwatchHook();
     static void SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     static bool UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static void AgeTrafficReportForTest(std::chrono::steady_clock::duration age);
     static void SetPublishHookForTest(void (*hook)());
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());

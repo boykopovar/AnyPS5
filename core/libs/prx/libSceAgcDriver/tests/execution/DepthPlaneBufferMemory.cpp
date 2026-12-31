@@ -187,7 +187,7 @@ void DrawSharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     alignas(256) static std::array<std::byte, whole * 4u> pixels{};
     const auto depthPlane = [] {
         auto* plane = static_cast<float*>(AllocateWatched(whole * sizeof(float)));
-        std::fill_n(plane, whole, 0.75f);
+        std::fill_n(plane, whole, 0.625f);
         return plane;
     };
     const auto stencilPlane = [] {
@@ -207,7 +207,7 @@ void DrawSharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     const auto draw = [&](const Surface& target, std::uint32_t value, bool writes) {
         DepthFastClearHarness::DrawOptions options{.depthTest = !sharesStencil, .depthWrite = !sharesStencil && writes, .depthCompare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, .stencilTest = sharesStencil};
         options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, options.depthCompare, 0xffu, writes ? 0xffu : 0u, value};
-        options.maxDepth = static_cast<float>(value) / 4.0f;
+        options.minDepth = options.maxDepth = static_cast<float>(value) / 4.0f;
         const auto passed = Draw(device, shaders, target, options, extent, pixels);
         Require(passed == whole, std::to_string(passed) + " of " + std::to_string(whole) + " samples pass a draw that " + (writes ? "writes " : "expects ") + std::to_string(value) + " in the " + what);
     };
@@ -219,7 +219,7 @@ void DrawSharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     draw(first, 3u, false);
     draw(first, 4u, true);
     Draw(device, reader, any, {.depthTest = false});
-    const bool stored = sharesStencil ? std::all_of(stencil, stencil + whole, [](std::uint8_t texel) { return texel == 4u; }) : Holding({depth, Block / sizeof(float)}, 0.5f) == Block / sizeof(float);
+    const bool stored = sharesStencil ? std::all_of(stencil, stencil + whole, [](std::uint8_t texel) { return texel == 4u; }) : Holding({depth, Block / sizeof(float)}, 1.0f) == Block / sizeof(float);
     Require(stored, "memory does not hold the last draw into the " + what);
     constexpr float filled = 0.125f;
     if (sharesStencil) std::fill_n(stencil, whole, std::uint8_t{1});
@@ -233,6 +233,14 @@ void DrawSharedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     AgcDriver::Graphics::NoteDepthMetadataFill(htile, HtileBytes, 0u);
     draw(second, 3u, true);
     draw(first, 3u, false);
+    ViewedHtile.fill(0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto rebound = first;
+    rebound.htile = address(ViewedHtile.data());
+    draw(rebound, 2u, true);
+    draw(second, 3u, true);
+    AgcDriver::Graphics::NoteDepthMetadataFill(rebound.htile, HtileBytes, 0u);
+    draw(rebound, sharesStencil ? 0u : 4u, false);
 }
 
 void DrawPatternedPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, std::uint32_t sliceXor, bool sharesHtile) {
