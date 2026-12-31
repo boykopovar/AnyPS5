@@ -1,3 +1,4 @@
+#include "tests/AppArchiveFixture.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libSceFreeTypeOt/include/System.hpp"
 #include "tests/LongHostDirectory.hpp"
@@ -12,7 +13,9 @@
 #include <fstream>
 #include <ios>
 #include <limits>
-#include <random>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -521,19 +524,65 @@ void GuestPointers() {
 
 }
 
-int main() {
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5_freetype_ot_system-" + std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(root);
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     const auto previous = std::filesystem::current_path();
+#ifdef _WIN32
+    if (argc == 1) {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto directory = AppArchiveFixture::EnterFreshRoot("GuestFreeTypeOtSystem");
+        const wchar_t* arguments[] = {L"GuestFreeTypeOtSystem", L"--archive", nullptr};
+        const auto status = _wspawnv(_P_WAIT, executable.c_str(), arguments);
+        std::filesystem::current_path(previous);
+        std::filesystem::remove_all(directory);
+        return status == 0 ? 0 : 1;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--archive") != 0) return 2;
+    const auto root = previous / "fixture";
+    if (!std::filesystem::create_directory(root)) return 2;
+    std::filesystem::create_directory(root / "app0");
     std::filesystem::current_path(root);
+#else
+    const auto root = AppArchiveFixture::EnterFreshRoot("GuestFreeTypeOtSystem");
+#endif
+    const auto bytes = Pattern(9000);
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {
+        {"fonts/packed.bin", {bytes.begin(), bytes.end()}},
+        {"fonts/empty.bin", {}},
+        {"data.bin", {'x'}},
+    });
+    GuestStreamRec packed{};
+    Require(FT_Stream_Open_nid_postfix(&packed, "/app0/fonts/packed.bin") == 0 && packed.size == bytes.size(), "an archived file opens");
+    std::vector<std::uint8_t> buffer(5000);
+    Require(FT_Stream_ReadAt_nid_postfix(&packed, 3000, buffer.data(), buffer.size()) == 0 &&
+            std::memcmp(buffer.data(), bytes.data() + 3000, buffer.size()) == 0, "an archived read spans multiple chunks");
+    Require(FT_Stream_TryRead_nid_postfix(&packed, buffer.data(), buffer.size()) == 1000 &&
+            std::memcmp(buffer.data(), bytes.data() + 8000, 1000) == 0, "the archived read stops at EOF");
+    Require(FT_Stream_Seek_nid_postfix(&packed, 9001) == InvalidStreamOperation, "archived seeks reject offsets past EOF");
+    Require(FT_Stream_ReadAt_nid_postfix(&packed, 1, buffer.data(), 16) == 0 &&
+            std::memcmp(buffer.data(), bytes.data() + 1, 16) == 0, "a backward archived read succeeds");
+    FT_Stream_Close_nid_postfix(&packed);
+    Require(!packed.descriptor && !packed.size, "archive close releases the stream");
+    Require(FT_Stream_Open_nid_postfix(&packed, "/app0/fonts/empty.bin") == CannotOpenStream, "an empty archived file is rejected");
+    Library owner;
+    GuestStreamOpenArgs args{};
+    args.flags = 0x4;
+    args.pathname = const_cast<char*>("/app0/fonts/packed.bin");
+    GuestStreamRec* opened = nullptr;
+    Require(FT_Stream_New_nid_postfix(&owner.library, &args, &opened) == 0 && opened && opened->size == bytes.size(), "a pathname stream opens an archive entry");
+    FT_Stream_Close_nid_postfix(opened);
+    ft_mem_free_nid_postfix(&owner.recorder.memory, opened);
+    Require(owner.recorder.allocs == owner.recorder.frees, "the archived pathname stream is released");
+
     OpenFile();
     OpenLongHostPath();
     HugeOffsets();
     NewStream();
     GuessForks();
     GuestPointers();
+#ifndef _WIN32
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
+#endif
     std::puts("Guest FreeType Ot system tests passed");
     return 0;
 }

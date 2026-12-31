@@ -87,13 +87,6 @@ public:
         : data(std::move(str)), kind(k) {}
 };
 
-class SessionState final : public ObjectOf<ObjectType::SessionState> {
-public:
-    explicit SessionState(std::vector<std::uint8_t> data) : data(std::move(data)) {}
-
-    std::vector<std::uint8_t> data;
-};
-
 class CertificateInfo final : public ObjectOf<ObjectType::CertificateInfo> {
 };
 
@@ -527,9 +520,6 @@ public:
     Retained<URL> lastUnreachableURL;
     Object* page = nullptr;
     Retained<CertificateInfo> certificateInfo;
-    Retained<Data> mainResourceData;
-    Retained<Data> webArchive;
-    bool hasWebPage = false;
     InstanceCounter<Frame> counter;
 };
 
@@ -598,6 +588,7 @@ public:
     std::optional<std::uint16_t> port;
     bool protocolNull = false;
     bool hostNull = false;
+    bool isUnique = false;
 };
 
 class View final : public ObjectOf<ObjectType::View> {

@@ -98,6 +98,7 @@ struct TextureCacheUse {
 };
 TextureCacheUse TextureCacheUsage();
 void RechargeCachedStorageImage(const StorageTexture& image);
+void AgeSampledRescanForTest(std::chrono::steady_clock::duration age);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
@@ -457,6 +458,7 @@ public:
     bool HasHostGpuCopies() const { return guestMemory.HasHostGpuCopies(); }
     bool HasStagedCopies() const { return guestMemory.HasStagedCopies(); }
     const void* MemoryOwner() const { return &guestMemory; }
+    std::vector<ResidentOwed::Key> ResidentOwnerKeys() const { return guestMemory.ResidentOwnerKeys(); }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true, bool unknownImageReads = false) const;
     void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
@@ -662,6 +664,7 @@ private:
         ShaderRecompiler::DescriptorRole role = ShaderRecompiler::DescriptorRole::ShaderData;
         // Guest buffers: whether the shader may store to the range (see addGuestBuffer).
         bool written = true;
+        bool stored = false;
         bool writeOnly = false;
         // Data buffers: the words the buffer holds once the recorded work ran (see RefreshData).
         std::vector<std::uint32_t> dataWords;
@@ -744,7 +747,7 @@ private:
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
-    void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
+    void requireGuestBuffers(std::span<const MovedBuffer> moved = {}, bool claim = true) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
     // Stage A: the layout entry of an image binding (samplers are taken at once, the sampler cache
     // locks itself); stage B looks the sampled textures and storage images up (resolveImageBinding).

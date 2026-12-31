@@ -225,6 +225,14 @@ bool nativeLineCompareRemap(const ImageResource& image) {
     return image.depthCompare && !image.remappedDepth1D && image.dimension == RdnaImageDimension::Dim2D && image.resourceClass == ImageResourceClass::Sampled && image.table == NoTable && image.flatLineCompatible && image.depthBitsCompatible && !image.r128 && !image.packed && image.byElements == 0u;
 }
 
+bool volumeCompare(const ImageResource& image) {
+    return image.depthCompare && image.dimension == RdnaImageDimension::Dim3D;
+}
+
+bool volumeLineCompareRemap(const ImageResource& image) {
+    return volumeCompare(image) && image.table == NoTable && !image.gathered && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) == 0u;
+}
+
 bool undefinedImageWords(const DescriptorValue& descriptor) {
     const auto type = static_cast<std::uint32_t>(rawImageType(descriptor));
     return !nullImageDescriptor(descriptor) && type >= 2u && (type < static_cast<std::uint32_t>(ImageType::Color1D) || !IsDefinedImageFormat(rawImageFormat(descriptor)));
@@ -359,7 +367,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     if (base.depthCompare) {
         if ((decoded.dimension == RdnaImageDimension::Dim1D || decoded.dimension == RdnaImageDimension::Dim1DArray) && !base.remappedDepth1D) {
             const auto format = rawImageFormat(descriptor);
-            decoded.remappedDepth1D = rawImageType(descriptor) == ImageType::Color1D && nativeLineCompareRemap(base) && (format == IrBufferFormat::Format32Float || format == IrBufferFormat::Format16UNorm);
+            decoded.remappedDepth1D = rawImageType(descriptor) == ImageType::Color1D && (nativeLineCompareRemap(base) || volumeLineCompareRemap(base)) && (format == IrBufferFormat::Format32Float || format == IrBufferFormat::Format16UNorm);
         }
         if (decoded.dimension == RdnaImageDimension::Dim1D) {
             decoded.dimension = RdnaImageDimension::Dim2D;
@@ -1307,7 +1315,7 @@ private:
                 records.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
                 return;
             }
-            records.base = heap.Base48();
+            records.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
             records.size = heap.GetSize();
             if (column.selected) {
                 Select(column, records);
@@ -2102,7 +2110,7 @@ private:
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
             } else {
-                child.base = heap.Base48();
+                child.base = ImageTableAbi::ScalarBufferBase(heap.Base48());
                 child.size = heap.GetSize();
                 child.records = std::min(ImageTableAbi::ScalarBufferRecords(column.addend, column.stride, column.offset, child.size), ImageTableAbi::KeyRecords(column.maxKey, column.stride));
                 if (child.size != 0u) {
@@ -2370,9 +2378,9 @@ void materializeForcedDegamma(const IrResourcePlan& plan, ResourceSnapshot& snap
     }
 }
 
-std::uint32_t colorCompareReference(IrBufferFormat format) {
+void requireColorCompareFormat(IrBufferFormat format) {
     const auto value = static_cast<std::uint32_t>(format);
-    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedSampleTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
+    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedSampleTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return;
     throw std::runtime_error("comparison sampling of a color texture is implemented only for floating-point, UNORM and SNORM formats (format " + std::to_string(value) + ")");
 }
 
@@ -2423,57 +2431,21 @@ std::uint32_t emulatedCompareState(const ShaderInfo& info, const ResourceSnapsho
     const auto format = rawImageFormat(descriptor);
     if (format == IrBufferFormat::Format32Float || format == IrBufferFormat::Format16UNorm || IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3])) return 0u;
     if (image.table != NoTable || (image.emulatedCompare & EmulatedCompare::Unsupported) != 0u) throw std::runtime_error("unsupported color comparison image instructions");
-    if ((image.emulatedCompare & EmulatedCompare::RequiresSingleLevel) != 0u && ((descriptor.dwords[3] >> 12u) & 0xfu) != ((descriptor.dwords[3] >> 16u) & 0xfu)) throw std::runtime_error("color comparison requires a single mip level");
-    const auto reference = colorCompareReference(format);
+    requireColorCompareFormat(format);
     const auto type = rawImageType(descriptor);
     if (type != ImageType::Color2D && type != ImageType::Color2DArray && type != ImageType::Cube) throw std::runtime_error("comparison sampling of a color texture is implemented only for 2D, 2D array and cube views");
-    bool redChannel = false;
-    bool compareChannel = false;
-    for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
-        const auto select = (descriptorImageSwizzle(descriptor) >> (channel * 3u)) & 0x7u;
-        if (select == 2u || select == 3u) throw std::runtime_error("comparison sampling of a color texture is implemented only when every view channel is a constant or a color channel");
-        redChannel = redChannel || select == 4u;
-        compareChannel = compareChannel || select >= 4u;
-    }
-    if (compareChannel && !redChannel) throw std::runtime_error("comparison sampling of a color texture is implemented only when a view channel selects red");
-    std::optional<std::uint32_t> samplerState;
+    bool paired = false;
     for (const auto& pair : info.sampledPairs) {
         if (pair.image != index) continue;
         if (pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table != NoTable) throw std::runtime_error("comparison sampling of a color texture through a sampler table is not implemented");
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("comparison sampling of a color texture has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
-        const auto clampX = words[0] & 0x7u;
-        const auto clampY = (words[0] >> 3u) & 0x7u;
-        const auto function = (words[0] >> 12u) & 0x7u;
-        const bool unnormalized = ((words[0] >> 15u) & 0x1u) != 0u;
-        if (((words[0] >> 29u) & 0x3u) != 0u) throw std::runtime_error("comparison sampling of a color texture through a min or max reduction sampler is not implemented");
-        const auto magFilter = (words[2] >> 20u) & 0x3u;
-        const auto minFilter = (words[2] >> 22u) & 0x3u;
-        const bool constantZero = reference == EmulatedCompare::ReferenceZero;
-        if (type == ImageType::Cube && magFilter == 1u && ((words[0] >> 28u) & 1u) == 0u && !constantZero) {
-            throw std::runtime_error("bilinear cube comparison requires DISABLE_CUBE_WRAP to avoid seamless face filtering");
-        }
-        const auto addressMode = [](std::uint32_t clamp) {
-            if (clamp == 0u) return EmulatedCompare::AddressWrap;
-            if (clamp == 2u) return EmulatedCompare::AddressEdge;
-            if (clamp == 6u) return EmulatedCompare::AddressBorder;
-            throw std::runtime_error("comparison sampling of a color texture is implemented only with wrap, clamp-to-edge or clamp-to-border addressing");
-        };
-        const auto addressX = addressMode(clampX);
-        const auto addressY = addressMode(clampY);
-        const auto borderType = (words[3] >> 30u) & 0x3u;
-        const bool border = addressX == EmulatedCompare::AddressBorder || addressY == EmulatedCompare::AddressBorder;
-        if (border && borderType == 3u) throw std::runtime_error("comparison sampling of a color texture with a border color table is not implemented");
-        if (!constantZero && (magFilter != minFilter || magFilter > 1u)) throw std::runtime_error("comparison sampling of a color texture is implemented only with equal point or bilinear minification and magnification filters");
-        if (unnormalized) throw std::runtime_error("comparison sampling of a color texture does not implement unnormalized coordinates");
-        const auto state = EmulatedCompare::Enabled | (function << EmulatedCompare::FunctionShift) | (magFilter == 1u ? EmulatedCompare::Linear : 0u)
-            | (addressX << EmulatedCompare::ClampXShift) | (addressY << EmulatedCompare::ClampYShift) | (border && borderType == 2u ? EmulatedCompare::BorderWhite : 0u);
-        if (samplerState.has_value() && *samplerState != state) throw std::runtime_error("comparison sampling of a color texture through samplers that disagree is not implemented");
-        samplerState = state;
+        const bool border = (words[0] & 0x4u) != 0u || (words[0] & 0x20u) != 0u;
+        if (border && ((words[3] >> 30u) & 0x3u) == 3u) throw std::runtime_error("comparison sampling of a color texture with a border color table is not implemented");
+        paired = true;
     }
-    if (!samplerState.has_value()) throw std::runtime_error("comparison sampling of a color texture has no paired sampler");
-    const bool singleLevel = ((descriptor.dwords[3] >> 12u) & 0xfu) == ((descriptor.dwords[3] >> 16u) & 0xfu);
-    return *samplerState | (reference << EmulatedCompare::ReferenceShift) | (singleLevel ? EmulatedCompare::SingleLevel : 0u);
+    if (!paired) throw std::runtime_error("comparison sampling of a color texture has no paired sampler");
+    return EmulatedCompare::Enabled;
 }
 
 bool disabledBufferDescriptor(const BufferResource& buffer, const DescriptorValue& descriptor) {
@@ -2535,7 +2507,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             std::snprintf(detail, sizeof(detail), " (buffer %u V# %08x %08x %08x %08x) first used at pc 0x%x", i, words[0], words[1], words[2], words[3], buffer.firstUsePc);
             throw std::runtime_error(std::string("buffer descriptor uses an unsupported type") + detail);
         }
-        if (plan.stage != IrShaderStage::Compute && decoded.AddTid()) throw std::runtime_error("buffer ADD_TID is only valid for compute shaders");
+        if (decoded.Type() != 2u && plan.stage != IrShaderStage::Compute && decoded.AddTid()) throw std::runtime_error("buffer ADD_TID is only valid for compute shaders");
     }
     if (snapshot.flattenedSrt.size() != plan.srtReads.size()) throw std::runtime_error("runtime SRT size differs from the static interface");
     for (std::uint32_t i = 0u; i < plan.info.images.size(); ++i) {
@@ -3686,15 +3658,24 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
         const auto stride = linear ? column.stride : DescriptorBytes;
         const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
+        std::map<const Bindless::TableUse*, std::pair<Bindless::TableUses, Bindless::TableUses>> unions;
         std::uint64_t first = 0;
         std::uint32_t count = 0;
         const auto addRun = [&](std::uint64_t runFirst, std::uint32_t runCount) {
             if (runCount == 0u) return;
             const auto [run, inserted] = runs.try_emplace({runFirst, runCount, stride, dwords}, shared);
             if (!inserted && run->second != shared) {
+                const auto reused = unions.find(run->second.data());
+                if (reused != unions.end()) {
+                    run->second = reused->second.second;
+                    return;
+                }
                 std::vector<Bindless::TableUse> combined;
+                combined.reserve(run->second.size() + shared.size());
                 std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                const auto previous = run->second;
                 run->second = Bindless::TableUses(std::move(combined));
+                unions.emplace(previous.data(), std::pair{previous, run->second});
             }
         };
         if (column.lazyLinear && linear && column.keys != 0u) {
@@ -3808,7 +3789,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
         }
-        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || image.dimension == RdnaImageDimension::Dim3D) && storage && image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
+        if ((image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || (image.dimension == RdnaImageDimension::Dim3D && !image.atomic)) && storage && ((image.written && !image.read) || image.atomic) && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
             auto line = mode;
             line.dimension = RdnaImageDimension::Dim1D;
             modes.push_back(line);
@@ -3895,7 +3876,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         append(IrTextureNumericClass::Uint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
         if (!storage) append(IrTextureNumericClass::Sint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
     } else {
-        if ((image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) == 0u) append(IrTextureNumericClass::Float, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
+        if ((image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) == 0u && !volumeCompare(image)) append(IrTextureNumericClass::Float, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
         if (!image.depthCompare) {
             append(IrTextureNumericClass::Uint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
             if (!storage) append(IrTextureNumericClass::Sint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
@@ -3949,7 +3930,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         constexpr std::array formats{IrBufferFormat::Format16Float, IrBufferFormat::Format16_16Float, IrBufferFormat::Format16_16_16_16Float};
         for (const auto format : formats) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
     }
-    if (image.depthCompare && !table && (image.emulatedCompare & EmulatedCompare::Unsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray)) {
+    if (image.depthCompare && !table && (image.emulatedCompare & EmulatedCompare::Unsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || (volumeCompare(image) && !image.gathered))) {
         auto mode = image;
         mode.numericClass = IrTextureNumericClass::Float;
         mode.depthCompare = false;
@@ -3966,6 +3947,14 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             mode.cube = true;
             modes.push_back(mode);
         }
+    }
+    if (volumeLineCompareRemap(image)) {
+        auto line = image;
+        line.numericClass = IrTextureNumericClass::Float;
+        line.dimension = RdnaImageDimension::Dim2D;
+        line.remappedDepth1D = true;
+        line.shaderSwizzle = ShaderImageIdentitySwizzle;
+        modes.push_back(line);
     }
     if (image.srgbDecodeFormats != 0u && image.srgbDecodeCompatible && !image.depthCompare && !storage && !image.packed) {
         const auto count = modes.size();
@@ -4103,7 +4092,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
-    const bool emulated = image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]);
+    const bool emulated = (volumeCompare(image) && rawImageType(descriptor) != ImageType::Color1D) || (image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]));
     if (!emulated && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) != 0u) return reject(PoisonReason::UnsupportedOperation, "native comparison with a nonconstant texel offset requires VK_KHR_maintenance8 and shaderImageGatherExtended");
     if (image.packed && decoded.packedFormat != IrBufferFormat::Invalid) {
         const auto packedFormat = GetImageFormatInfo(decoded.packedFormat);
@@ -4203,7 +4192,7 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D gather has no sampler descriptor");
         const auto& words = snapshot.samplers[pair.sampler].dwords;
         if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D gather with unnormalized coordinates is not implemented");
-        if (rawImageType(descriptor) == ImageType::Color1D) {
+        if (const auto type = rawImageType(descriptor); type == ImageType::Color1D || type == ImageType::Color2D || type == ImageType::Color2DArray) {
             samplerState = 0u;
             continue;
         }
@@ -4221,6 +4210,59 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
     }
     if (!samplerState.has_value()) throw std::runtime_error("a 3D gather has no paired sampler");
     return *samplerState;
+}
+
+std::uint32_t ResourceMaterializer::VolumeCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
+    const auto& image = info.images[index];
+    const auto& descriptor = snapshot.images[index];
+    if (image.table != NoTable) throw std::runtime_error("a 3D depth comparison of an image table entry is not implemented");
+    if (descriptor.dwordCount != 8u) throw std::runtime_error("a 3D depth comparison of an image without an 8-dword descriptor is not implemented");
+    if (nullImageDescriptor(image, descriptor) || rawImageType(descriptor) == ImageType::Color1D) return 0u;
+    if ((image.emulatedCompare & EmulatedCompare::RequiresSingleLevel) != 0u && ((descriptor.dwords[3] >> 12u) & 0xfu) != ((descriptor.dwords[3] >> 16u) & 0xfu)) throw std::runtime_error("a 3D depth comparison at a LOD that is not 0 requires a single mip level");
+    const auto format = rawImageFormat(descriptor);
+    const bool unorm = format == IrBufferFormat::Format16UNorm;
+    const bool compared = unorm || format == IrBufferFormat::Format32Float;
+    if (!compared) requireColorCompareFormat(format);
+    bool redChannel = false;
+    bool compareChannel = false;
+    for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+        const auto select = (descriptorImageSwizzle(descriptor) >> (channel * 3u)) & 0x7u;
+        if (select == 2u || select == 3u) throw std::runtime_error("a 3D depth comparison is implemented only when every view channel is a constant or a color channel");
+        redChannel = redChannel || select == 4u;
+        compareChannel = compareChannel || select >= 4u;
+    }
+    if (compareChannel && !redChannel) throw std::runtime_error("a 3D depth comparison is implemented only when a view channel selects red");
+    std::optional<std::uint32_t> samplerState;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.image != index) continue;
+        if (pair.sampler >= info.samplers.size() || info.samplers[pair.sampler].table != NoTable) throw std::runtime_error("a 3D depth comparison through a sampler table is not implemented");
+        if (pair.sampler >= snapshot.samplers.size() || snapshot.samplers[pair.sampler].dwordCount != 4u) throw std::runtime_error("a 3D depth comparison has no sampler descriptor");
+        const auto& words = snapshot.samplers[pair.sampler].dwords;
+        if (((words[0] >> 15u) & 0x1u) != 0u) throw std::runtime_error("a 3D depth comparison with unnormalized coordinates is not implemented");
+        if (((words[0] >> 29u) & 0x3u) != 0u) throw std::runtime_error("a 3D depth comparison through a min or max reduction sampler is not implemented");
+        const auto magFilter = (words[2] >> 20u) & 0x3u;
+        const auto minFilter = (words[2] >> 22u) & 0x3u;
+        const auto zFilter = (words[2] >> 24u) & 0x3u;
+        if (magFilter != minFilter || magFilter > 1u || zFilter > 2u) throw std::runtime_error("a 3D depth comparison is implemented only with equal point or bilinear minification and magnification filters");
+        const bool linearXy = magFilter == 1u;
+        const bool linearZ = zFilter == 2u || (zFilter == 0u && linearXy);
+        const auto address = [&](std::uint32_t shift, bool linear) {
+            const auto clamp = (words[0] >> shift) & 0x7u;
+            return !linear && (clamp & 6u) == 4u ? (clamp & 1u) | 2u : clamp;
+        };
+        const auto clampX = address(0u, linearXy);
+        const auto clampY = address(3u, linearXy);
+        const auto clampZ = address(6u, linearZ);
+        const bool bordered = clampX >= 4u || clampY >= 4u || clampZ >= 4u;
+        const auto border = (words[3] >> 30u) & 0x3u;
+        if (bordered && border == 3u) throw std::runtime_error("a 3D depth comparison with a border color table is not implemented");
+        const auto state = VolumeGather::Compared | (clampX << VolumeGather::ClampXShift) | (clampY << VolumeGather::ClampYShift) | (clampZ << VolumeGather::ClampZShift) | ((bordered ? border : 0u) << VolumeGather::BorderShift)
+            | (((words[0] >> 12u) & 0x7u) << VolumeGather::FunctionShift) | (static_cast<std::uint32_t>(linearXy) << VolumeGather::LinearXyShift) | (static_cast<std::uint32_t>(linearZ) << VolumeGather::LinearZShift) | (static_cast<std::uint32_t>(unorm) << VolumeGather::UnormShift);
+        if (samplerState.has_value() && *samplerState != state) throw std::runtime_error("a 3D depth comparison through samplers that disagree is not implemented");
+        samplerState = state;
+    }
+    if (!samplerState.has_value()) throw std::runtime_error("a 3D depth comparison has no paired sampler");
+    return compared ? *samplerState : VolumeGather::Compared;
 }
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {

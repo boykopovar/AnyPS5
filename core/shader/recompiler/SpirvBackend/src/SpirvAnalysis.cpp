@@ -510,6 +510,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 if (program.Resources().stage == IrShaderStage::Compute && inst->Opcode() == IrOpcode::SharedAtomicMskor32 && memory.orderedConditionalExchange) {
                     requirements.orderedLdsLanes = true;
                 }
+                if (program.Resources().stage == IrShaderStage::Compute && (inst->Opcode() == IrOpcode::SharedAtomicSwap32 || inst->Opcode() == IrOpcode::SharedAtomicSwap64) && memory.orderedWriteExchange) {
+                    requirements.orderedWriteExchange = true;
+                }
                 if (kind != ResourceKind::Lds && kind != ResourceKind::Gds) {
                     throw std::runtime_error("shared operation has invalid resource kind");
                 }

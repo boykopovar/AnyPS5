@@ -2,6 +2,8 @@
 #include "prx/libSceFont/libSceFont.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include "prx/libSceFont/include/FontDriver.hpp"
+#include "prx/libc/include/General.hpp"
+#include "GuardedBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -10,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -287,6 +291,161 @@ static void CheckBindUsesTheNewScale(FontLibrary library, FontRenderer renderer,
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
 
+template<typename TCall>
+static bool FaultsAs(TCall&& call, const char* function) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+enum class OutputKind {
+    Valid,
+    Unmapped,
+    ReadOnly,
+    Straddle
+};
+
+struct OutputCase {
+    const char* exportName;
+    OutputKind metricsKind;
+    OutputKind resultKind;
+    bool glyph;
+    int direction;
+};
+
+static void FillSentinel(void* destination, std::size_t bytes) {
+    std::memset(destination, 0x5A, bytes);
+}
+
+static bool BytesAreSentinel(const void* source, std::size_t bytes) {
+    const auto* data = static_cast<const unsigned char*>(source);
+    return std::all_of(data, data + bytes, [](unsigned char value) { return value == 0x5A; });
+}
+
+template<typename T>
+static T* PlaceOutput(GuardedBuffer& buffer, OutputKind kind, T& host) {
+    if (kind == OutputKind::Valid) return &host;
+    if (kind == OutputKind::Unmapped) return reinterpret_cast<T*>(static_cast<std::uintptr_t>(0x10));
+    T* placed = kind == OutputKind::Straddle
+        ? reinterpret_cast<T*>(buffer.At<unsigned char>(sizeof(T)) + 1)
+        : buffer.Front<T>();
+    FillSentinel(&host, sizeof(T));
+    const std::size_t mapped = kind == OutputKind::Straddle ? sizeof(T) - 1 : sizeof(T);
+    std::memcpy(placed, &host, mapped);
+    if (kind == OutputKind::ReadOnly) buffer.ReadOnly();
+    return placed;
+}
+
+static bool OutputUntouched(OutputKind kind, const void* placed, const void* host, std::size_t bytes) {
+    if (kind == OutputKind::Unmapped) return true;
+    if (kind == OutputKind::Valid) return BytesAreSentinel(host, bytes);
+    const std::size_t mapped = kind == OutputKind::Straddle ? bytes - 1 : bytes;
+    unsigned char copy[sizeof(FontRenderOutput)]{};
+    std::memcpy(copy, placed, mapped);
+    return BytesAreSentinel(copy, mapped);
+}
+
+static int CallCharRender(int direction, FontHandle font, FontRenderSurface* surface, FontGlyphMetrics* metrics, FontRenderOutput* result) {
+    if (direction == 1) return sceFontRenderCharGlyphImageHorizontal(font, 'A', surface, 10.0f, 10.0f, metrics, result);
+    if (direction == 2) return sceFontRenderCharGlyphImageVertical(font, 'A', surface, 10.0f, 10.0f, metrics, result);
+    return sceFontRenderCharGlyphImage(font, 'A', surface, 10.0f, 10.0f, metrics, result);
+}
+
+static int CallGlyphRender(int direction, FontGlyph glyph, FontRenderer renderer, FontRenderSurface* surface, FontGlyphMetrics* metrics, FontRenderOutput* result) {
+    if (direction == 1) return sceFontGlyphRenderImageHorizontal(glyph, nullptr, renderer, surface, 10.0f, 10.0f, metrics, result);
+    if (direction == 2) return sceFontGlyphRenderImageVertical(glyph, nullptr, renderer, surface, 10.0f, 10.0f, metrics, result);
+    return sceFontGlyphRenderImage(glyph, nullptr, renderer, surface, 10.0f, 10.0f, metrics, result);
+}
+
+static void CheckRenderOutputPointers(FontHandle font, FontRenderer renderer) {
+    std::vector<unsigned char> pixels(128u * 128u, 0);
+    FontRenderSurface surface{};
+    sceFontRenderSurfaceInit(&surface, pixels.data(), 128, 1, 128, 128);
+    FontGlyph glyph = nullptr;
+    Require(sceFontGenerateCharGlyph(font, 'A', nullptr, &glyph) == SCE_FONT_OK && glyph != nullptr);
+
+    const OutputCase cases[] = {
+        {"sceFontRenderCharGlyphImage", OutputKind::Valid, OutputKind::Valid, false, 0},
+        {"sceFontRenderCharGlyphImageHorizontal", OutputKind::Valid, OutputKind::Valid, false, 1},
+        {"sceFontRenderCharGlyphImageVertical", OutputKind::Valid, OutputKind::Valid, false, 2},
+        {"sceFontGlyphRenderImage", OutputKind::Valid, OutputKind::Valid, true, 0},
+        {"sceFontGlyphRenderImageHorizontal", OutputKind::Valid, OutputKind::Valid, true, 1},
+        {"sceFontRenderCharGlyphImage", OutputKind::Unmapped, OutputKind::Valid, false, 0},
+        {"sceFontRenderCharGlyphImage", OutputKind::Valid, OutputKind::Unmapped, false, 0},
+        {"sceFontRenderCharGlyphImageHorizontal", OutputKind::Unmapped, OutputKind::Valid, false, 1},
+        {"sceFontRenderCharGlyphImageHorizontal", OutputKind::Valid, OutputKind::Unmapped, false, 1},
+        {"sceFontRenderCharGlyphImageVertical", OutputKind::Unmapped, OutputKind::Valid, false, 2},
+        {"sceFontRenderCharGlyphImageVertical", OutputKind::Valid, OutputKind::Unmapped, false, 2},
+        {"sceFontGlyphRenderImage", OutputKind::Unmapped, OutputKind::Valid, true, 0},
+        {"sceFontGlyphRenderImage", OutputKind::Valid, OutputKind::Unmapped, true, 0},
+        {"sceFontGlyphRenderImageHorizontal", OutputKind::Unmapped, OutputKind::Valid, true, 1},
+        {"sceFontGlyphRenderImageHorizontal", OutputKind::Valid, OutputKind::Unmapped, true, 1},
+        {"sceFontRenderCharGlyphImage", OutputKind::ReadOnly, OutputKind::Valid, false, 0},
+        {"sceFontRenderCharGlyphImage", OutputKind::Valid, OutputKind::ReadOnly, false, 0},
+        {"sceFontRenderCharGlyphImageHorizontal", OutputKind::ReadOnly, OutputKind::Valid, false, 1},
+        {"sceFontRenderCharGlyphImageVertical", OutputKind::Valid, OutputKind::ReadOnly, false, 2},
+        {"sceFontGlyphRenderImage", OutputKind::ReadOnly, OutputKind::Valid, true, 0},
+        {"sceFontGlyphRenderImageHorizontal", OutputKind::Valid, OutputKind::ReadOnly, true, 1},
+        {"sceFontRenderCharGlyphImage", OutputKind::Straddle, OutputKind::Valid, false, 0},
+        {"sceFontRenderCharGlyphImage", OutputKind::Valid, OutputKind::Straddle, false, 0},
+        {"sceFontRenderCharGlyphImageHorizontal", OutputKind::Straddle, OutputKind::Valid, false, 1},
+        {"sceFontRenderCharGlyphImageVertical", OutputKind::Valid, OutputKind::Straddle, false, 2},
+        {"sceFontGlyphRenderImage", OutputKind::Straddle, OutputKind::Valid, true, 0},
+        {"sceFontGlyphRenderImageHorizontal", OutputKind::Valid, OutputKind::Straddle, true, 1},
+        {"sceFontRenderCharGlyphImage", OutputKind::Unmapped, OutputKind::Unmapped, false, 0},
+        {"sceFontGlyphRenderImage", OutputKind::ReadOnly, OutputKind::ReadOnly, true, 0},
+    };
+
+    for (const OutputCase& test : cases) {
+        FontGlyphMetrics hostMetrics{};
+        FontRenderOutput hostResult{};
+        FillSentinel(&hostMetrics, sizeof(hostMetrics));
+        FillSentinel(&hostResult, sizeof(hostResult));
+        GuardedBuffer metricsGuard;
+        GuardedBuffer resultGuard;
+        FontGlyphMetrics* metrics = PlaceOutput(metricsGuard, test.metricsKind, hostMetrics);
+        FontRenderOutput* result = PlaceOutput(resultGuard, test.resultKind, hostResult);
+        const bool expectFault = test.metricsKind != OutputKind::Valid || test.resultKind != OutputKind::Valid;
+        if (!expectFault) {
+            const int rc = test.glyph
+                ? CallGlyphRender(test.direction, glyph, renderer, &surface, metrics, result)
+                : CallCharRender(test.direction, font, &surface, metrics, result);
+            Require(rc == SCE_FONT_OK);
+            Require(hostMetrics.width > 0.0f && hostResult.ImageMetrics.advance > 0.0f);
+            continue;
+        }
+        const bool faulted = FaultsAs([&] {
+            if (test.glyph) CallGlyphRender(test.direction, glyph, renderer, &surface, metrics, result);
+            else CallCharRender(test.direction, font, &surface, metrics, result);
+        }, test.exportName);
+        Require(faulted);
+        Require(OutputUntouched(test.metricsKind, metrics, &hostMetrics, sizeof(hostMetrics)));
+        Require(OutputUntouched(test.resultKind, result, &hostResult, sizeof(hostResult)));
+    }
+
+    const FontGlyphMetrics emptyMetrics{};
+    const FontRenderOutput emptyResult{};
+    FontGlyphMetrics clearedMetrics{};
+    FontRenderOutput clearedResult{};
+    FillSentinel(&clearedMetrics, sizeof(clearedMetrics));
+    FillSentinel(&clearedResult, sizeof(clearedResult));
+    Require(sceFontRenderCharGlyphImage(font, 'A', &surface, 10.0f, 10.0f, nullptr, &clearedResult) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(std::memcmp(&clearedResult, &emptyResult, sizeof(clearedResult)) == 0);
+    FillSentinel(&clearedMetrics, sizeof(clearedMetrics));
+    FillSentinel(&clearedResult, sizeof(clearedResult));
+    Require(sceFontRenderCharGlyphImage(font, 'A', &surface, 10.0f, 10.0f, &clearedMetrics, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(std::memcmp(&clearedMetrics, &emptyMetrics, sizeof(clearedMetrics)) == 0);
+    FillSentinel(&clearedMetrics, sizeof(clearedMetrics));
+    FillSentinel(&clearedResult, sizeof(clearedResult));
+    Require(sceFontRenderCharGlyphImage(nullptr, 'A', &surface, 10.0f, 10.0f, reinterpret_cast<FontGlyphMetrics*>(static_cast<std::uintptr_t>(0x10)), &clearedResult) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    Require(std::memcmp(&clearedResult, &emptyResult, sizeof(clearedResult)) == 0);
+
+    Require(sceFontDeleteGlyph(nullptr, &glyph) == SCE_FONT_OK && glyph == nullptr);
+}
+
 static void CheckUnreadableSurfaceAndFrame(FontHandle font) {
     FontGlyphMetrics metrics{};
     FontRenderOutput output{};
@@ -319,6 +478,7 @@ int main() {
     Require(sceFontSetupRenderScalePixel(font, 40.0f, 40.0f) == SCE_FONT_OK);
     CheckStyleError(library, font);
     CheckUnreadableSurfaceAndFrame(font);
+    CheckRenderOutputPointers(font, renderer);
     for (const auto render : {sceFontRenderCharGlyphImage, sceFontRenderCharGlyphImageHorizontal, sceFontRenderCharGlyphImageVertical}) {
         for (const int bpp : {1, 4}) {
             for (const auto dimensions : {std::array<int, 2>{128, 64}, {80, 64}, {80, 1}, {0, 64}, {80, 0}}) {

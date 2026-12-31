@@ -1,0 +1,9 @@
+# libScePad
+
+## change [scePadOpen and scePadOpenExt]
+
+- [scePadOpen on the special port](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - the special port (type 2) opens a handle per user (`PAD_SPECIAL_HANDLE` + slot, 16 slots for the console's 16 accounts, a 17th user gets the unknown-user code 0x809b0081) that every pad call accepts: reads give the rest record (sticks 0x80, orientation w 1, acceleration y 1, `connected` false), information is zeroed, extended information has device class -1, setters succeed without effect. Not measured: the console's own handle values (fresh per open), a PS5, and the calls the PS4 Pro survey (firmware 10.71, no special controller) did not cover; it measured open, `ALREADY_OPENED`, `scePadGetHandle`, both reads, both informations, the five setters above, close, and that two logged-in users get independent handles.
+
+## add Unknown function info
+
+- [scePadOpenExt](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - before `scePadInit` the call returns `NOT_INITIALIZED`, following the [13.60 module reading](https://github.com/boykopovar/AnyPS5/pull/34200). [PS5 firmware 13.40 measurements in PPSA01317](https://github.com/boykopovar/AnyPS5/pull/5038#issuecomment-6408526452) give `INVALID_ARG` for a type other than 0 or 2, a nonzero index, a null parameter, a reversed product range or a kind above 3. The first seven bytes hold a 16-bit vendor, two 16-bit product IDs and a kind byte. The type rule also excludes the system user's remote port, a combination not separately reported. An unreadable prefix gives `INVALID_ARG` as a host fallback. With valid parameters the console opens a handle even without a device and rejects a repeated range with `ALREADY_OPENED`. AnyPS5 still throws on standard ports and returns `DEVICE_NOT_CONNECTED` on special ports, so PPSA01317 skips that user.
