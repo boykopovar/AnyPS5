@@ -248,10 +248,14 @@ constexpr int NET_SO_TYPE = 0x1008;
 constexpr int NET_SO_ACCEPTCONN = 0x2;
 constexpr int NET_MSG_PEEK = 0x2;
 constexpr int NET_MSG_TRUNC = 0x10;
+constexpr int NET_MSG_CTRUNC = 0x20;
 constexpr int NET_MSG_WAITALL = 0x40;
 constexpr int NET_MSG_DONTWAIT = 0x80;
 constexpr int NET_MSG_NOSIGNAL = 0x20000;
 constexpr int NET_UIO_MAXIOV = 1024;
+constexpr int NET_SCM_TIMESTAMP = 2;
+constexpr int NET_SCM_BINTIME = 4;
+constexpr std::uint32_t NET_CONTROL_RECORD_BYTES = 32;
 
 bool KeptSocketOption(int option) {
     switch (option) {
@@ -1146,6 +1150,37 @@ std::int64_t message_length(const NetMsghdr* message) {
 
 bool message_flags_supported(int flags, int accepted) {
     return (flags & ~accepted) == 0;
+}
+
+struct ArrivalControl {
+    std::array<std::uint8_t, 2 * NET_CONTROL_RECORD_BYTES> bytes{};
+    std::size_t size = 0;
+};
+
+void append_arrival_control(ArrivalControl& control, int type, std::int64_t seconds, std::uint64_t fraction) {
+    constexpr int level = NET_SOL_SOCKET;
+    auto* record = control.bytes.data() + control.size;
+    std::memcpy(record, &NET_CONTROL_RECORD_BYTES, sizeof(NET_CONTROL_RECORD_BYTES));
+    std::memcpy(record + 4, &level, sizeof(level));
+    std::memcpy(record + 8, &type, sizeof(type));
+    std::memcpy(record + 16, &seconds, sizeof(seconds));
+    std::memcpy(record + 24, &fraction, sizeof(fraction));
+    control.size += NET_CONTROL_RECORD_BYTES;
+}
+
+ArrivalControl arrival_control(const Sock& socket, int keptFlags) {
+    ArrivalControl control;
+    if (socket.type != NET_SOCK_DGRAM || (socket.family != NET_AF_INET && socket.family != NET_AF_INET6)) return control;
+    const bool binary = socket.family == NET_AF_INET && (keptFlags & NET_SO_BINTIME) != 0;
+    const bool micro = (keptFlags & NET_SO_TIMESTAMP) != 0;
+    if (!binary && !micro) return control;
+    KernelTimespec now{};
+    if (clock_gettime_nid_postfix(0, &now) != 0)
+        throw std::runtime_error("sceNetRecvmsg: reading CLOCK_REALTIME for the arrival time failed");
+    const auto nanoseconds = static_cast<std::uint64_t>(now.tv_nsec);
+    if (binary) append_arrival_control(control, NET_SCM_BINTIME, now.tv_sec, nanoseconds * 18446744073ull);
+    if (micro) append_arrival_control(control, NET_SCM_TIMESTAMP, now.tv_sec, nanoseconds / 1000);
+    return control;
 }
 
 #ifdef _WIN32
@@ -2862,6 +2897,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     const auto total = message_length(&validated);
     if (total < 0) return total;
     if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT | NET_MSG_WAITALL)) return fail(NET_EOPNOTSUPP);
+    const int outputFlags = flags;
     const bool waitAll = (flags & NET_MSG_WAITALL) != 0 && (flags & NET_MSG_PEEK) == 0;
     flags &= ~NET_MSG_WAITALL;
     Sock socket;
@@ -2881,7 +2917,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     const bool datagram = socket.type != NET_SOCK_STREAM;
     if (const int wait = wait_for_local_address(s, socket, total == 0, flags)) {
         if (wait != RECEIVE_NOTHING) return fail(wait);
-        header.flags = 0;
+        header.flags = outputFlags;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
         if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
@@ -2897,7 +2933,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         return fail(55);
     }
     if (total == 0 && datagram_queue_empty(socket)) {
-        header.flags = 0;
+        header.flags = outputFlags;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
         if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
@@ -2938,7 +2974,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     if (received < 0) {
 #ifdef _WIN32
         if (receive_shut_down(socket)) {
-            header.flags = 0;
+            header.flags = outputFlags;
             if (header.name) header.name_length = 0;
             header.control_length = 0;
             if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
@@ -2952,10 +2988,19 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
 #endif
     }
     if (const auto peerOverride = g_receivePeerOverrideForTests.load(std::memory_order_acquire)) peerOverride(peer);
-    header.flags = 0;
+    ArrivalControl arrivals;
+    if (header.control && !(received == 0 && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0)) {
+        int keptFlags = 0;
+        {
+            std::lock_guard statusLock(socket.native->statusMutex);
+            keptFlags = socket.native->ipOptions.keptFlags;
+        }
+        arrivals = arrival_control(socket, keptFlags);
+    }
+    header.flags = outputFlags;
     if (received > total) {
         received = total;
-        header.flags = NET_MSG_TRUNC;
+        header.flags |= NET_MSG_TRUNC;
     }
     std::size_t offset = 0;
     for (const auto& entry : vectors) {
@@ -2977,7 +3022,16 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
             }
         }
     }
-    header.control_length = 0;
+    const std::size_t controlCapacity = header.control_length;
+    const std::size_t controlBytes = std::min(arrivals.size, controlCapacity);
+    if (controlBytes != 0) {
+        const GuestArena::HostWrite controlOutput(header.control, controlBytes);
+        if (!controlOutput.Open() || !GuestWritable_nid_no_patch(header.control, controlBytes) ||
+            !GuestCopyOut_nid_no_patch(header.control, arrivals.bytes.data(), controlBytes))
+            return fail(NET_EFAULT);
+    }
+    if (controlBytes < arrivals.size) header.flags |= NET_MSG_CTRUNC;
+    header.control_length = static_cast<std::uint32_t>(controlBytes);
     if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
     return received;
 }

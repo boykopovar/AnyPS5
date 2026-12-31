@@ -73,7 +73,7 @@ Result Receive(std::string_view api, int descriptor, int flags, bool nullBuffer,
         count = sceNetRecvmsg(descriptor, &message, flags);
         if (count >= 0) {
             Require(message.control_length == 0, "control length is not zero");
-            Require(message.flags == (datagram ? 0x10 : 0), "unexpected output flags");
+            Require(message.flags == (flags | (datagram ? 0x10 : 0)), "unexpected output flags");
             addressLength = message.name_length;
         }
     }

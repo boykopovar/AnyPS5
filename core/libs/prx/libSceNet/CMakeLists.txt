@@ -361,10 +361,13 @@ if(BUILD_TESTING)
     set_tests_properties(guest_net_inet_pton_source_faults guest_sce_net_connect_timeout PROPERTIES TIMEOUT 20)
     add_test(NAME guest_net_recvmsg_name_faults COMMAND guest_sce_net_tests --recvmsg-name-faults)
     set_tests_properties(guest_net_recvmsg_name_faults PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_net_recvmsg_control_ipv4 COMMAND guest_sce_net_tests --recvmsg-control 2)
+    add_test(NAME guest_net_recvmsg_control_ipv6 COMMAND guest_sce_net_tests --recvmsg-control 28)
+    set_tests_properties(guest_net_recvmsg_control_ipv4 guest_net_recvmsg_control_ipv6 PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(guest_net_inet_pton_source_faults PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
-        set_tests_properties(guest_net_recvmsg_name_faults PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_net_recvmsg_name_faults guest_net_recvmsg_control_ipv4 guest_net_recvmsg_control_ipv6 PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
     endif()
     add_test_executable(guest_sce_net_reuseport_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceNetReusePort.cpp)
