@@ -124,6 +124,12 @@ void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool store
     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
 
+void GuestWritesPieceOfPage(std::uint64_t address, std::size_t bytes, bool stored) {
+    const auto begin = hookBegin.load(std::memory_order_relaxed);
+    if (stored || address >= begin + 0x1000 || address + bytes <= begin || hookCalls.fetch_add(1, std::memory_order_relaxed) != 0) return;
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(std::max(address, begin))), GuestPattern, static_cast<std::size_t>(std::min(address + bytes, begin + 0x1000) - std::max(address, begin)));
+}
+
 constexpr std::size_t PageWords = 0x1000 / sizeof(std::uint64_t);
 
 std::uint64_t HeapWord(std::size_t index) {
@@ -311,12 +317,14 @@ void ReuseAsHeap(GuestSurface& surface, std::span<const std::byte> produced, boo
     Require(AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes) == watched, "idle store guest writes: the surface is not watched as the test needs it for " + when);
     if (&reuse == &BetweenBytes) std::memset(surface.Data() + page - 0x1000, GuestPattern, 0x1000);
     hookCalls.store(0, std::memory_order_relaxed);
+    const auto dropped = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
     AgcDriver::GuestMemory::SetWriteChangedHookForTest(reuse.store);
     StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, reuse.roundTrip);
     IdleStore();
     AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
     StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
     Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the guest did not reuse " + when);
+    Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) - dropped == (&reuse == &AfterBytes ? 0u : 1u), "idle store guest writes: the idle store did not count the results it left out for the guest in " + when);
     std::vector<std::uint64_t> words(2 * PageWords);
     AgcDriver::GuestMemory::Read(surface.Address() + page, std::as_writable_bytes(std::span(words)));
     std::array<std::size_t, 3> lost{};
@@ -1025,6 +1033,42 @@ void StoreDrawnRectangle(GuestSurface& surface, const AgcDriver::Graphics::Conte
     Require(!reused && refreshesUnchanged.load(std::memory_order_relaxed) == 0, "overlapping pending images: the drawn image counted the older results outside its rectangle as already in it");
 }
 
+void StoreBetweenRows(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
+    constexpr std::uint64_t page = 0x1000;
+    constexpr std::size_t rowBytes = 400;
+    constexpr std::size_t pitchBytes = 512;
+    const auto create = [&](const GuestTextureResource& resource, std::uint32_t seed) {
+        FillGuest(surface, 0, Texels(SurfaceBytes, seed));
+        return StorageTexture::Create(context, *context.detiler, resource, 0);
+    };
+    const auto older = create(StorageSurface(surface.Address(), 2u * Width), 18);
+    auto resource = StorageSurface(surface.Address(), Height);
+    resource.width = rowBytes / 4u;
+    resource.tileMode = TextureTileMode::kLinear;
+    Require(DescribeSurface(resource).guestBytes == pitchBytes * Height, "overlapping pending images: the image with gaps between its rows has an unexpected size");
+    const auto newer = create(resource, 19);
+    const auto guest = Texels(SurfaceBytes, 3);
+    FillGuest(surface, 0, guest);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    older->MarkWholeWritten();
+    newer->MarkWholeWritten();
+    hookCalls.store(0, std::memory_order_relaxed);
+    hookBegin.store(surface.Address() + page, std::memory_order_relaxed);
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestWritesPieceOfPage);
+    older->WriteBack();
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+    Require(hookCalls.load(std::memory_order_relaxed) != 0, "overlapping pending images: the guest did not write between two rows");
+    StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
+    std::vector<std::byte> stored(page);
+    AgcDriver::GuestMemory::Read(surface.Address() + page, stored);
+    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(rowBytes, pitchBytes - rowBytes), GuestPattern);
+    std::size_t replaced = 0;
+    for (auto at = pitchBytes; at < page; ++at) replaced += at % pitchBytes >= rowBytes && stored[at] != guest[page + at] ? 1u : 0u;
+    std::printf("overlapping pending images, a guest write between two rows of a newer image: %zu of its %zu bytes are lost and %zu bytes between the later rows of its page changed\n", lost, pitchBytes - rowBytes, replaced);
+    Require(lost == 0, "overlapping pending images: a store between the rows of a newer image overwrote a guest write");
+    Require(replaced == 0, "overlapping pending images: the older image was stored into a page after the guest had changed an earlier part of it");
+}
+
 void StoreDrawnRectangleOutsideWatch(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
     constexpr std::size_t pitch = Width * 4u;
     constexpr std::uint32_t rows = 16;
@@ -1163,6 +1207,8 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
             }
         }
         StoreDrawnRectangle(surface, device->graphicsContext());
+        device->WaitIdle();
+        StoreBetweenRows(surface, device->graphicsContext());
         device->WaitIdle();
         ClearLayerBesideOlderImage(surface, device->graphicsContext());
         device->WaitIdle();

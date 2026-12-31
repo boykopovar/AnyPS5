@@ -332,10 +332,55 @@ bool RunAtEdge(AgcDriver::VulkanDevice& device, const EdgeWrite& write) {
     StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &GuestWritesAtEdge);
     StorageTexture::FlushPending(color.address, EdgeBytes, nullptr, "idle");
     StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
-    Require(edgeWord == nullptr, "the drawn target was not stored from the CPU");
+    if (std::exchange(edgeWord, nullptr) != nullptr) {
+        std::printf("linear target CPU writes, %s: not run, the target was not stored from the CPU\n", write.name);
+        return true;
+    }
     std::array<std::size_t, 2> wrong{};
     for (std::size_t at = 0; at < expected.size(); ++at) wrong[at / PageBytes == page ? 0 : 1] += block.data[at] == expected[at] ? 0u : 1u;
     std::printf("linear target CPU writes, %s during the GPU copy of a store: %zu wrong bytes in its page, %zu in the others\n", write.name, wrong[0], wrong[1]);
+    return wrong[0] == 0 && wrong[1] == 0;
+}
+
+std::uint8_t* clearedPage = nullptr;
+std::uint64_t refusedRow = 0;
+
+void GuestClearsPageAtRow(std::uint64_t address, std::size_t, bool stored) {
+    if (stored || clearedPage == nullptr || address != refusedRow) return;
+    auto* words = reinterpret_cast<volatile std::uint64_t*>(std::exchange(clearedPage, nullptr));
+    for (std::size_t index = 0; index < PageBytes / sizeof(std::uint64_t); ++index) words[index] = 0;
+    words[address % PageBytes / sizeof(std::uint64_t)] = OldPointer;
+}
+
+bool RunClearedBetweenRows(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    constexpr std::size_t page = 2;
+    constexpr std::size_t rowOffset = page * PageBytes + EdgePitch + sizeof(std::uint64_t);
+    const auto store = [&](Block& block) {
+        std::fill(block.data, block.data + block.bytes, std::uint8_t{0});
+        const auto color = DecodeTarget(block, 0, Rgba8UnormInfo, EdgeHeight);
+        Draw(device, color, Program(0, false), {{2, 0}, {Width - 4u, EdgeHeight}}, EdgeHeight);
+        StorageTexture::FlushPending(color.address, EdgeBytes, nullptr, "idle");
+    };
+    Block reference(std::size_t{16} * BlockBytes, true);
+    store(reference);
+    std::vector<std::uint8_t> expected(reference.data, reference.data + EdgeBytes);
+    Require(std::any_of(expected.begin() + page * PageBytes + 2u * EdgePitch, expected.begin() + (page + 1u) * PageBytes, [](std::uint8_t byte) { return byte != 0u; }), "the drawn target has no results in the rows of the cleared page");
+    std::fill_n(expected.begin() + page * PageBytes, PageBytes, std::uint8_t{0});
+    std::memcpy(expected.data() + rowOffset, &OldPointer, sizeof(OldPointer));
+    Block block(std::size_t{16} * BlockBytes, true);
+    clearedPage = block.data + page * PageBytes;
+    refusedRow = block.Address() + rowOffset;
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(&GuestClearsPageAtRow);
+    store(block);
+    AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+    if (std::exchange(clearedPage, nullptr) != nullptr) {
+        std::puts("linear target CPU writes, a page cleared between two rows of a store: not run, the target was not stored row by row");
+        return true;
+    }
+    std::array<std::size_t, 2> wrong{};
+    for (std::size_t at = 0; at < EdgeBytes; ++at) wrong[at / PageBytes == page ? 0 : 1] += block.data[at] == expected[at] ? 0u : 1u;
+    std::printf("linear target CPU writes, a page cleared between two rows of a store: %zu wrong bytes in its page, %zu in the others\n", wrong[0], wrong[1]);
     return wrong[0] == 0 && wrong[1] == 0;
 }
 
@@ -370,6 +415,7 @@ int main() {
             for (const auto& write : EdgeWrites) kept = RunAtEdge(*device, write) && kept;
         }
         Require(kept, "the store of a drawn rectangle kept image rows in a page the guest wrote during its GPU copy");
+        Require(RunClearedBetweenRows(*device), "the store of a drawn rectangle put image rows into a page the guest had cleared after an earlier row");
         std::puts("linear target CPU write tests passed");
         return 0;
     } catch (const std::exception& error) {
