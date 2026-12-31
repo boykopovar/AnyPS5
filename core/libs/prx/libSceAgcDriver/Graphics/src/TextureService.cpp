@@ -777,6 +777,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     if (resolution.storageImage != VK_NULL_HANDLE) stagedStorage.try_emplace(resolution.storageImage);
     decltype(perUseKeys) stagedPerUse;
     if (resolution.perUse) stagedPerUse.insert(key);
+    if (resolution.owner != nullptr) heldKeys.insert(key);
     auto value = resolution.value;
     value.slot = acquireImage(resolution.view, resolution.layout, recorder, lock);
     const bool imageFresh = freshImageSlot(resolution.view);
@@ -918,6 +919,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
             fresh.state = prepared.state != nullptr ? prepared.state : found->second.resolution.state;
         }
     }
+    if (fresh.owner != nullptr || retryProducer) heldKeys.insert(key);
     auto value = fresh.value;
     const auto restoreUse = [&] {
         if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
@@ -1140,6 +1142,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                     if (missed) missPendingKeys.erase(item.key);
                     if (retryProducer) {
                         auto& queued = entries.at(item.key);
+                        heldKeys.insert(item.key);
                         queued.retryProducer = true;
                         queued.producerPending = true;
                     }
@@ -2047,8 +2050,11 @@ void TextureService::PrepareRevalidation() {
     {
         Lock lock(mutex);
         early.clear();
-        candidates.reserve(entries.size());
-        for (const auto& [key, entry] : entries) {
+        candidates.reserve(heldKeys.size());
+        for (const auto& key : heldKeys) {
+            const auto found = entries.find(key);
+            if (found == entries.end()) continue;
+            const auto& entry = found->second;
             if (entry.resolution.owner == nullptr || entry.resolution.bytes == 0) continue;
             candidates.push_back({key, entry.resolution.address, entry.resolution.bytes, entry.resolution.generation});
         }
@@ -2081,9 +2087,14 @@ void TextureService::Revalidate(Recorder& recorder) {
     }
     checkMapping(recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    for (const auto& [key, entry] : entries) {
-        if (entry.resolution.bytes != 0 && (entry.resolution.owner != nullptr || entry.retryProducer)) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
-    }
+    std::erase_if(heldKeys, [&](const DeviceImageKeys::Key& key) {
+        ++totals.revalidateVisited;
+        const auto found = entries.find(key);
+        if (found == entries.end() || (found->second.resolution.owner == nullptr && !found->second.retryProducer)) return true;
+        const auto& resolution = found->second.resolution;
+        if (resolution.bytes != 0) ranges.emplace_back(resolution.address, resolution.address + resolution.bytes);
+        return false;
+    });
     std::sort(ranges.begin(), ranges.end());
     ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
@@ -2107,9 +2118,10 @@ void TextureService::Revalidate(Recorder& recorder) {
     totals.revalidateCollectNanoseconds += collectNanoseconds;
     const auto checkStarted = std::chrono::steady_clock::now();
     std::vector<DeviceImageKeys::Key> keys;
-    keys.reserve(entries.size());
-    for (const auto& [key, entry] : entries) {
-        if (entry.resolution.owner != nullptr || entry.retryProducer) keys.push_back(key);
+    keys.reserve(heldKeys.size());
+    for (const auto& key : heldKeys) {
+        const auto found = entries.find(key);
+        if (found != entries.end() && (found->second.resolution.owner != nullptr || found->second.retryProducer)) keys.push_back(key);
     }
     scanProducers(keys);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
