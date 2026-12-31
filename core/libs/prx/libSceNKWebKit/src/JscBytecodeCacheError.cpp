@@ -55,20 +55,29 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <cinttypes>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
 
 namespace {
 
 using NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError;
+using NKWebKit::JscBytecodeCacheErrorAbi::ParserError;
 using NKWebKit::JscBytecodeCacheErrorAbi::StandardError;
 using NKWebKit::JscBytecodeCacheErrorAbi::WriteError;
+using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
 static_assert(std::is_trivially_copyable_v<BytecodeCacheError>);
+static_assert(std::is_trivially_copyable_v<ParserError>);
 static_assert(std::is_trivially_copyable_v<StandardError>);
 static_assert(std::is_trivially_copyable_v<WriteError>);
 static_assert(std::is_trivially_copyable_v<StringImpl>);
@@ -180,6 +189,38 @@ void ReleaseStringImplNoThrow(StringImpl* impl) noexcept {
     ReleaseChainWithHostWrite(impl, impl, 0);
 }
 
+unsigned RetainStringImpl(StringImpl* impl, const char* function) {
+    RequireReadableGuestBytes(impl, sizeof(StringImpl), function);
+    RequireWritableGuestBytes(impl, sizeof(StringImpl), function);
+    const StringImpl header = ReadGuestValue(impl, function);
+    const unsigned nextRefCount = header.refCount + 2u;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(impl, sizeof(StringImpl));
+        ok = guard.Open() && GuestCopyOut_nid_no_patch(&impl->refCount, &nextRefCount, sizeof(nextRefCount));
+    }
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return header.refCount;
+}
+
+void RestoreRefCountNoThrow(StringImpl* impl, unsigned previousRefCount) noexcept {
+    try {
+        const GuestArena::HostWrite guard(impl, sizeof(StringImpl));
+        if (!guard.Open()) return;
+        static_cast<void>(GuestCopyOut_nid_no_patch(&impl->refCount, &previousRefCount, sizeof(previousRefCount)));
+    } catch (...) {
+    }
+}
+
+String Make8BitString(std::string_view text) {
+    if (text.size() > std::numeric_limits<unsigned>::max())
+        throw std::length_error("JSC::BytecodeCacheError message overflow");
+    void* characters = nullptr;
+    String result(NKWebKit::WtfAbi::CreateUninitialized(static_cast<unsigned>(text.size()), true, characters));
+    if (!text.empty() && characters) std::memcpy(characters, text.data(), text.size());
+    return result;
+}
+
 }  // namespace
 
 extern "C" {
@@ -195,6 +236,76 @@ bool APS5_VABI _ZNK3JSC18BytecodeCacheError7isValidEv(const BytecodeCacheError* 
         return true;
     }
     throw std::invalid_argument("valueless JSC::BytecodeCacheError");
+}
+
+String APS5_VABI _ZNK3JSC18BytecodeCacheError7messageEv(const BytecodeCacheError* self) {
+    if (!self) throw std::invalid_argument("null JSC::BytecodeCacheError");
+    RequireReadableGuestBytes(self, sizeof(BytecodeCacheError), __func__);
+    const BytecodeCacheError error = ReadGuestValue(self, __func__);
+    switch (Alternative(error)) {
+    case ParserErrorIndex: {
+        StringImpl* const message = error.parserError.message;
+        if (!message) return String();
+        static_cast<void>(RetainStringImpl(message, __func__));
+        return String(message);
+    }
+    case StandardErrorIndex: {
+        char fallback[32];
+        const char* text = StrerrorText_nid_no_patch(error.standardError.error);
+        if (!text) {
+            std::snprintf(fallback, sizeof(fallback), "error_code=0x%08x", static_cast<unsigned>(error.standardError.error));
+            text = fallback;
+        }
+        return Make8BitString(text);
+    }
+    case WriteErrorIndex: {
+        char buffer[160];
+        const int length = std::snprintf(
+            buffer,
+            sizeof(buffer),
+            "Could not write the full cache file to disk. Only wrote %" PRIu64 " of the expected %" PRIu64 " bytes.",
+            error.writeError.written,
+            error.writeError.expected);
+        if (length < 0 || static_cast<std::size_t>(length) >= sizeof(buffer))
+            throw std::length_error("JSC::BytecodeCacheError::WriteError message overflow");
+        return Make8BitString(std::string_view(buffer, static_cast<std::size_t>(length)));
+    }
+    }
+    throw std::invalid_argument("valueless JSC::BytecodeCacheError");
+}
+
+BytecodeCacheError* APS5_VABI _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(BytecodeCacheError* self, const ParserError* error) {
+    if (!self) throw std::invalid_argument("null JSC::BytecodeCacheError");
+    if (!error) throw std::invalid_argument("null JSC::ParserError");
+    RequireReadableGuestBytes(self, sizeof(BytecodeCacheError), __func__);
+    RequireWritableGuestBytes(self, sizeof(BytecodeCacheError), __func__);
+    RequireReadableGuestBytes(error, sizeof(ParserError), __func__);
+    const BytecodeCacheError previous = ReadGuestValue(self, __func__);
+    const ParserError value = ReadGuestValue(error, __func__);
+    const std::uint32_t index = Alternative(previous);
+    StringImpl* const previousMessage = (index == ParserErrorIndex) ? previous.parserError.message : nullptr;
+    StringImpl* const nextMessage = value.message;
+    bool retained = false;
+    unsigned previousRefCount = 0;
+    if (previousMessage != nextMessage) {
+        if (previousMessage) ValidateReleasableStringImpl(previousMessage, __func__);
+        if (nextMessage) {
+            previousRefCount = RetainStringImpl(nextMessage, __func__);
+            retained = true;
+        }
+    } else if (nextMessage) {
+        RequireReadableGuestBytes(nextMessage, sizeof(StringImpl), __func__);
+        RequireWritableGuestBytes(nextMessage, sizeof(StringImpl), __func__);
+    }
+    BytecodeCacheError updated = previous;
+    if (index != ParserErrorIndex) updated.index = ParserErrorIndex;
+    updated.parserError = value;
+    if (!TryPublishGuestValue(self, updated, previous)) {
+        if (retained) RestoreRefCountNoThrow(nextMessage, previousRefCount);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    if (previousMessage != nextMessage && previousMessage) ReleaseStringImplNoThrow(previousMessage);
+    return self;
 }
 
 BytecodeCacheError* APS5_VABI _ZN3JSC18BytecodeCacheErroraSERKNS0_13StandardErrorE(BytecodeCacheError* self, const StandardError* error) {

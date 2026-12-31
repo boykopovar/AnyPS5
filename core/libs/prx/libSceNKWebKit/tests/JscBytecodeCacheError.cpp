@@ -16,9 +16,19 @@
 #endif
 
 using NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError;
+using NKWebKit::JscBytecodeCacheErrorAbi::ParserError;
 using NKWebKit::JscBytecodeCacheErrorAbi::StandardError;
 using NKWebKit::JscBytecodeCacheErrorAbi::WriteError;
+using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
+
+static bool Equals8Bit(const String& value, const char* expected) {
+    if (!value.impl) return false;
+    const auto view = NKWebKit::WtfAbi::ViewOf(value.impl);
+    const std::size_t expectedLength = std::strlen(expected);
+    if (!view.is8Bit || view.length != expectedLength) return false;
+    return expectedLength == 0 || std::memcmp(view.data, expected, expectedLength) == 0;
+}
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -340,6 +350,136 @@ int main() {
         BytecodeCacheError parserWithLiveSubWrite = Parser(2, &heapSubWrite->header);
         Require(_ZN3JSC18BytecodeCacheErroraSERKNS0_10WriteErrorE(&parserWithLiveSubWrite, &write) == &parserWithLiveSubWrite);
         Require(parserWithLiveSubWrite.index == 2 && parserWithLiveSubWrite.writeError.written == 7 && parserWithLiveSubWrite.writeError.expected == 8 && liveOwnerWrite.refCount == 2);
+
+        StringImpl nextMsg{4, 0, nullptr, 0};
+        ParserError parserSource{};
+        std::memset(&parserSource, 0x3C, sizeof(parserSource));
+        parserSource.message = &nextMsg;
+        parserSource.line = 123;
+        parserSource.type = 4;
+        parserSource.syntaxErrorType = 1;
+
+        BytecodeCacheError fromStandard = Filled(1);
+        fromStandard.standardError.error = 22;
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromStandard, &parserSource) == &fromStandard);
+        Require(fromStandard.index == 0);
+        Require(std::memcmp(&fromStandard.parserError, &parserSource, sizeof(parserSource)) == 0);
+        Require(nextMsg.refCount == 6);
+
+        BytecodeCacheError fromWrite = Filled(2);
+        fromWrite.writeError = WriteError{3, 4};
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromWrite, &parserSource) == &fromWrite);
+        Require(fromWrite.index == 0);
+        Require(std::memcmp(&fromWrite.parserError, &parserSource, sizeof(parserSource)) == 0);
+        Require(nextMsg.refCount == 8);
+
+        BytecodeCacheError fromValueless = Filled(0xFFFFFFFFu);
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromValueless, &parserSource) == &fromValueless);
+        Require(fromValueless.index == 0);
+        Require(std::memcmp(&fromValueless.parserError, &parserSource, sizeof(parserSource)) == 0);
+        Require(nextMsg.refCount == 10);
+
+        StringImpl oldMsg{4, 0, nullptr, 0};
+        BytecodeCacheError fromParser = Parser(4, &oldMsg);
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromParser, &parserSource) == &fromParser);
+        Require(fromParser.index == 0 && oldMsg.refCount == 2 && nextMsg.refCount == 12);
+
+        StringImpl selfMsg{2, 0, nullptr, 0};
+        BytecodeCacheError selfAssign = Parser(4, &selfMsg);
+        ParserError sameSource = selfAssign.parserError;
+        sameSource.line = 77;
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&selfAssign, &sameSource) == &selfAssign);
+        Require(selfAssign.index == 0 && selfAssign.parserError.message == &selfMsg && selfAssign.parserError.line == 77 && selfMsg.refCount == 2);
+
+        ParserError nullMsgSource{};
+        nullMsgSource.type = 2;
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromParser, &nullMsgSource) == &fromParser);
+        Require(fromParser.index == 0 && fromParser.parserError.message == nullptr && nextMsg.refCount == 10);
+
+        StringImpl liveOwnerParser{4, 0, nullptr, 0};
+        auto* const heapSubParser = static_cast<SubstringBuffer*>(_ZN3WTF10fastMallocEm(sizeof(SubstringBuffer)));
+        heapSubParser->header = StringImpl{2, 0, nullptr, 2};
+        heapSubParser->owner = &liveOwnerParser;
+        BytecodeCacheError parserWithLiveSubParser = Parser(2, &heapSubParser->header);
+        Require(_ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&parserWithLiveSubParser, &nullMsgSource) == &parserWithLiveSubParser);
+        Require(parserWithLiveSubParser.index == 0 && parserWithLiveSubParser.parserError.message == nullptr && liveOwnerParser.refCount == 2);
+
+        BytecodeCacheError invalidIdx = Filled(3);
+        Require(Throws([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&invalidIdx, &parserSource); }));
+        Require(Throws([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(nullptr, &parserSource); }));
+        Require(Throws([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromStandard, nullptr); }));
+
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(reinterpret_cast<BytecodeCacheError*>(pages.Guard()), &parserSource); });
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(reinterpret_cast<BytecodeCacheError*>(pages.ReadOnly()), &parserSource); });
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&fromStandard, reinterpret_cast<const ParserError*>(pages.Guard())); });
+        Require(nextMsg.refCount == 10);
+
+        ParserError guardMsgSource{};
+        guardMsgSource.message = reinterpret_cast<StringImpl*>(pages.Guard());
+        BytecodeCacheError unchangedParser = Parser(4, &oldMsg);
+        const BytecodeCacheError unchangedOriginal = unchangedParser;
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&unchangedParser, &guardMsgSource); });
+        Require(Same(unchangedParser, unchangedOriginal) && oldMsg.refCount == 2);
+
+        ParserError roMsgSource{};
+        roMsgSource.message = reinterpret_cast<StringImpl*>(pages.ReadOnly() + 192);
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&unchangedParser, &roMsgSource); });
+        Require(Same(unchangedParser, unchangedOriginal) && oldMsg.refCount == 2);
+
+        BytecodeCacheError guardPrevMsgParser = Parser(2, reinterpret_cast<StringImpl*>(pages.Guard()));
+        const BytecodeCacheError guardPrevOriginal = guardPrevMsgParser;
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&guardPrevMsgParser, &parserSource); });
+        Require(Same(guardPrevMsgParser, guardPrevOriginal) && nextMsg.refCount == 10);
+
+        BytecodeCacheError guardOwnerPrevParser = Parser(2, &guardOwnerSub.header);
+        const BytecodeCacheError guardOwnerPrevOriginal = guardOwnerPrevParser;
+        requireNotImplemented([&] { _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(&guardOwnerPrevParser, &parserSource); });
+        Require(Same(guardOwnerPrevParser, guardOwnerPrevOriginal) && nextMsg.refCount == 10);
+
+        BytecodeCacheError parserNullMsg = Parser(4, nullptr);
+        {
+            String msg = _ZNK3JSC18BytecodeCacheError7messageEv(&parserNullMsg);
+            Require(msg.impl == nullptr);
+        }
+
+        StringImpl returnedMsg{4, 0, nullptr, 0};
+        BytecodeCacheError parserWithMsg = Parser(4, &returnedMsg);
+        {
+            String msg = _ZNK3JSC18BytecodeCacheError7messageEv(&parserWithMsg);
+            Require(msg.impl == &returnedMsg && returnedMsg.refCount == 6);
+        }
+        Require(returnedMsg.refCount == 4);
+
+        BytecodeCacheError stdZero = Filled(1);
+        stdZero.standardError.error = 0;
+        Require(Equals8Bit(_ZNK3JSC18BytecodeCacheError7messageEv(&stdZero), "No error"));
+        BytecodeCacheError stdInvalid = Filled(1);
+        stdInvalid.standardError.error = 22;
+        Require(Equals8Bit(_ZNK3JSC18BytecodeCacheError7messageEv(&stdInvalid), "Invalid argument"));
+        BytecodeCacheError stdUnknown = Filled(1);
+        stdUnknown.standardError.error = 9999;
+        Require(Equals8Bit(_ZNK3JSC18BytecodeCacheError7messageEv(&stdUnknown), "error_code=0x0000270f"));
+
+        BytecodeCacheError writeZero = Filled(2);
+        writeZero.writeError = WriteError{0, 0};
+        Require(Equals8Bit(_ZNK3JSC18BytecodeCacheError7messageEv(&writeZero), "Could not write the full cache file to disk. Only wrote 0 of the expected 0 bytes."));
+        BytecodeCacheError writeSample = Filled(2);
+        writeSample.writeError = WriteError{7, 8};
+        Require(Equals8Bit(_ZNK3JSC18BytecodeCacheError7messageEv(&writeSample), "Could not write the full cache file to disk. Only wrote 7 of the expected 8 bytes."));
+        BytecodeCacheError writeMax = Filled(2);
+        writeMax.writeError = WriteError{UINT64_MAX, UINT64_MAX};
+        Require(Equals8Bit(_ZNK3JSC18BytecodeCacheError7messageEv(&writeMax), "Could not write the full cache file to disk. Only wrote 18446744073709551615 of the expected 18446744073709551615 bytes."));
+
+        BytecodeCacheError valuelessMsg = Filled(0xFFFFFFFFu);
+        Require(Throws([&] { static_cast<void>(_ZNK3JSC18BytecodeCacheError7messageEv(&valuelessMsg)); }));
+        BytecodeCacheError invalidMsg = Filled(3);
+        Require(Throws([&] { static_cast<void>(_ZNK3JSC18BytecodeCacheError7messageEv(&invalidMsg)); }));
+        Require(Throws([&] { static_cast<void>(_ZNK3JSC18BytecodeCacheError7messageEv(nullptr)); }));
+        requireNotImplemented([&] { static_cast<void>(_ZNK3JSC18BytecodeCacheError7messageEv(reinterpret_cast<const BytecodeCacheError*>(pages.Guard()))); });
+        BytecodeCacheError parserGuardMsg = Parser(4, reinterpret_cast<StringImpl*>(pages.Guard()));
+        requireNotImplemented([&] { static_cast<void>(_ZNK3JSC18BytecodeCacheError7messageEv(&parserGuardMsg)); });
+        BytecodeCacheError parserRoMsg = Parser(4, reinterpret_cast<StringImpl*>(pages.ReadOnly() + 192));
+        requireNotImplemented([&] { static_cast<void>(_ZNK3JSC18BytecodeCacheError7messageEv(&parserRoMsg)); });
     }
     return 0;
 }

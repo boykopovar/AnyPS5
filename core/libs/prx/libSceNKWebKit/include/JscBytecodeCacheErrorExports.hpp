@@ -69,6 +69,8 @@ static_assert(std::is_trivially_copyable_v<BytecodeCacheError>);
 extern "C" {
 
 bool APS5_VABI _ZNK3JSC18BytecodeCacheError7isValidEv(const NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* self);
+NKWebKit::WtfAbi::String APS5_VABI _ZNK3JSC18BytecodeCacheError7messageEv(const NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* self);
+NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* APS5_VABI _ZN3JSC18BytecodeCacheErroraSERKNS_11ParserErrorE(NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* self, const NKWebKit::JscBytecodeCacheErrorAbi::ParserError* error);
 NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* APS5_VABI _ZN3JSC18BytecodeCacheErroraSERKNS0_13StandardErrorE(NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* self, const NKWebKit::JscBytecodeCacheErrorAbi::StandardError* error);
 NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* APS5_VABI _ZN3JSC18BytecodeCacheErroraSERKNS0_10WriteErrorE(NKWebKit::JscBytecodeCacheErrorAbi::BytecodeCacheError* self, const NKWebKit::JscBytecodeCacheErrorAbi::WriteError* error);
 
