@@ -1,3 +1,4 @@
+#include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "SceTypes.hpp"
 #include <cstdint>
@@ -10,6 +11,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 static constexpr int InvalidId = static_cast<int>(0x817B1100);
 static constexpr int NotFound = static_cast<int>(0x817B1025);
 static constexpr int InvalidValue = static_cast<int>(0x817B11FE);
+static constexpr int UnsupportedScheme = static_cast<int>(0x817B1061);
 static constexpr int HttpInvalidValue = static_cast<int>(0x804311FE);
 
 template <typename TCall>
@@ -35,7 +37,9 @@ static int AutoRedirect(int id) {
 }
 
 int main() {
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
     Require(context > 0);
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 3, 0);
     Require(tmpl > 0);
@@ -159,6 +163,47 @@ int main() {
     Require(sceHttp2DeleteRequest(sized) == 0);
     Require(sceHttp2SetRequestContentLength(sized, 42) == InvalidId);
 
+    const int headerSized = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://localhost/", 0);
+    Require(headerSized > 0);
+    Require(sceHttp2AddRequestHeader(headerSized, "Content-Length", "4", 0) == 0);
+    for (const char* value : {"", "four", "-1", "4 ", "4, 4", "18446744073709551616"})
+        Require(Throws([&] { sceHttp2AddRequestHeader(headerSized, "Content-Length", value, 0); }));
+    Require(sceHttp2SendRequest(headerSized, "ab", 2) == 0);
+    Require(Throws([&] { sceHttp2SendRequest(headerSized, "cde", 3); }));
+    Require(sceHttp2DeleteRequest(headerSized) == 0);
+
+    for (const char* url : {"account/openid/token/", "", "ftp://localhost/"}) {
+        const int unsupported = sceHttp2CreateRequestWithURL(tmpl, "GET", url, 0);
+        Require(unsupported > 0);
+        Require(sceHttp2SendRequest(unsupported, nullptr, 0) == UnsupportedScheme);
+        Require(sceHttp2DeleteRequest(unsupported) == 0);
+
+        const int asynchronous = sceHttp2CreateRequestWithURL(tmpl, "GET", url, 0);
+        Require(asynchronous > 0);
+        Require(sceHttp2SendRequestAsync(asynchronous, nullptr, 0, nullptr, nullptr) == 0);
+        Http2AsyncResult completion{};
+        std::uint32_t timeout = 5000000;
+        Require(sceHttp2WaitAsync(asynchronous, &completion, &timeout, nullptr) == 0);
+        Require(completion.result == UnsupportedScheme);
+        Require(sceHttp2AbortRequest(asynchronous) == 0);
+        Require(sceHttp2DeleteRequest(asynchronous) == 0);
+
+        const int partial = sceHttp2CreateRequestWithURL(tmpl, "POST", url, 2);
+        Require(partial > 0);
+        Require(sceHttp2SendRequest(partial, "a", 1) == UnsupportedScheme);
+        Require(sceHttp2DeleteRequest(partial) == 0);
+
+        const int partialAsync = sceHttp2CreateRequestWithURL(tmpl, "POST", url, 2);
+        Require(partialAsync > 0);
+        Require(sceHttp2SendRequestAsync(partialAsync, "a", 1, nullptr, nullptr) == 0);
+        completion = {};
+        timeout = 5000000;
+        Require(sceHttp2WaitAsync(partialAsync, &completion, &timeout, nullptr) == 0);
+        Require(completion.result == UnsupportedScheme);
+        Require(sceHttp2AbortRequest(partialAsync) == 0);
+        Require(sceHttp2DeleteRequest(partialAsync) == 0);
+    }
+
     Require(sceHttp2DeleteRequest(request) == 0);
     Require(sceHttp2SetRequestContentLength(tmpl, 42) == 0);
     const int invalidIds[] = {0, -1, 0x7fffffff, request, context, box};
@@ -183,6 +228,7 @@ int main() {
 
     Require(sceHttp2DeleteCookieBox(box) == 0);
     Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
     Require(sceHttp2AuthCacheFlush(context) == InvalidId);
     Require(sceHttp2SetAuthEnabled(tmpl, 1) == InvalidId);
 }

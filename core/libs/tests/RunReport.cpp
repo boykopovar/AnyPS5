@@ -1136,6 +1136,7 @@ void ObservationPrivacyTest() {
 
 void ObservationsTest() {
     Directory executable, user;
+    const auto started = std::chrono::steady_clock::now();
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
     Require(collector.Start(), "the collector did not start");
     collector.NoteMilestone(0);
@@ -1169,6 +1170,13 @@ void ObservationsTest() {
     collector.NoteImageFormat(12, "GuestFormat12", RunReport::Status::Rejected, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
+    Require(!collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed.graphicsWarnings, "a run without a graphics library claims to have counted graphics warnings");
+    RunReportGraphicsWarning warnings[5];
+    collector.SetGraphicsWarnings({"once", "never", "Not An Id", "often", "past-the-limit"}, warnings);
+    for (const auto& [index, count] : {std::pair{0, 1ull}, {2, 9ull}, {3, 7ull}, {4, ~0ull}}) {
+        warnings[index].count = count;
+        warnings[index].first = std::chrono::steady_clock::now().time_since_epoch().count();
+    }
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     const auto callerReport = Read(collector.ReportPath());
     Require(Contains(callerReport, "KnownGuest+0x112c"),
@@ -1193,6 +1201,14 @@ void ObservationsTest() {
                              "\"kind\": \"none\"", "\"reason\": \"guest-exit\"", "\"missing\": true", "\"descriptors\": true"}) {
         Require(Contains(text, part), std::string("the report lacks ") + part + ": " + text);
     }
+    Require(Contains(text, "\"graphics\": {\n    \"warnings\": [\n      {\n        \"id\": \"past-the-limit\",\n        \"count\": 9007199254740991,"), "a count above the schema's maximum was written: " + text);
+    const std::string often = "\"id\": \"often\",\n        \"count\": 7,\n        \"firstSeconds\": ";
+    const auto warningsAt = text.find(often);
+    Require(warningsAt != std::string::npos, "a graphics warning is missing: " + text);
+    const auto firstSeconds = std::strtod(text.c_str() + warningsAt + often.size(), nullptr);
+    Require(firstSeconds >= 0.0 && firstSeconds <= std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() + 0.001, "a graphics warning has a time outside the run: " + text);
+    Require(text.find("\"id\": \"once\",\n        \"count\": 1,", warningsAt) != std::string::npos, "the graphics warnings are not sorted by count: " + text);
+    Require(!Contains(text, "\"never\"") && !Contains(text, "Not An Id"), "a graphics warning that did not happen or has no valid id was written: " + text);
     Require(!Contains(text, "\"averageFps\": null") && !Contains(text, "\"fpsWindowSeconds\": null"), "five presented frames gave no frame rate: " + text);
 }
 
@@ -1330,6 +1346,29 @@ void LongestFrameTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
 }
 
+void RedZoneRecordTest() {
+    Require(!RunReport::ParseRedZoneRecord(nullptr, 12u).has_value(), "a null red-zone record must be rejected");
+    const std::array<std::uint8_t, 11> tooShort{};
+    Require(!RunReport::ParseRedZoneRecord(tooShort.data(), tooShort.size()).has_value(), "a short red-zone record must be rejected");
+    const std::array<std::uint8_t, 16> raw{
+        0xf8, 0x02, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00,
+        0xaa, 0xbb, 0xcc, 0xdd,
+    };
+    const auto parsed = RunReport::ParseRedZoneRecord(raw.data(), raw.size());
+    Require(parsed && parsed->leaves == 760u && parsed->unframed == 6u && parsed->imagesWithoutBounds == 1u,
+            "red-zone record fields were not parsed as little-endian u32s");
+    auto report = SampleReport();
+    Require(!Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"redZone\""),
+            "redZone must be omitted when absent");
+    report.redZone = parsed;
+    const auto text = RunReport::Serialize(report, RunReport::HostIdentifiers{});
+    Require(Contains(text, "\"redZone\": {") && Contains(text, "\"leaves\": 760")
+            && Contains(text, "\"unframed\": 6") && Contains(text, "\"imagesWithoutBounds\": 1"),
+            "redZone object was not serialized properly: " + text);
+}
+
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1389,7 +1428,7 @@ void RecipeEnvironmentTest() {
 #else
     Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
 #endif
-    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
+    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE", "ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_pad_player_2_serial"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
     const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
@@ -1460,8 +1499,10 @@ void RecipeSerializeTest() {
     Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
             "the input settings are missing: " + input);
     Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
-    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
-    Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
+    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}, {"ANYPS5_PAD_PLAYER_1_SERIAL", "10a2b3c4d5e6"}};
+    const auto filtered = RunReport::SerializeRecipe(recipe, host);
+    Require(!Contains(filtered, "hidden"), "a secret variable value reached the recipe");
+    Require(!Contains(filtered, "10a2b3c4d5e6") && !Contains(filtered, "ANYPS5_PAD_PLAYER_1_SERIAL"), "a controller serial variable reached the recipe");
 }
 
 void InputSetupTest() {
@@ -1750,7 +1791,7 @@ void ChildGpuTest() {
     Directory directory;
     RunChild(CopySelf(directory), directory.path, "gpu");
     const auto text = Report(directory);
-    for (const char* part : {"\"vendor\": \"NVIDIA\"", "\"name\": \"Test GPU 4090\"", "\"driver\": \"NVIDIA 575.64.03\"", "\"vulkan\": \"1.3.280\""}) {
+    for (const char* part : {"\"vendor\": \"NVIDIA\"", "\"name\": \"Test GPU 4090\"", "\"driver\": \"NVIDIA 575.64.03\"", "\"vulkan\": \"1.3.280\"", "\"id\": \"snapshot-changed\",\n        \"count\": 5"}) {
         Require(Contains(text, part), std::string("the GPU the device code reported is not in the report: ") + part + ": " + text);
     }
     const auto probe = RunReport::ProbeHost();
@@ -1913,6 +1954,10 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (mode == "gpu") {
+                const char* const id = "snapshot-changed";
+                auto* const warning = LibcRunReportGraphicsWarnings_nid_no_patch(&id, 1);
+                warning->first = std::chrono::steady_clock::now().time_since_epoch().count();
+                warning->count = 5;
                 LibcRunReportSetGpu_nid_no_patch(0x10deu, "Test GPU 4090", "NVIDIA 575.64.03", (1u << 22u) | (3u << 12u) | 280u);
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
@@ -1984,6 +2029,7 @@ int main(int argc, char** argv) {
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
         Run("longest-frame", LongestFrameTest);
+        Run("red-zone-record", RedZoneRecordTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);

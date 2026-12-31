@@ -23,15 +23,18 @@ using Jsc::WtfAbi::StringImpl;
 using Jsc::YarrAbi::RegularExpression;
 using Jsc::YarrAbi::RegularExpressionPrivate;
 using Jsc::YarrAbi::StringReference;
+using NKWebKit::WtfAbi::String;
 
 namespace {
 
 const auto Construct = &_ZN3JSC4Yarr17RegularExpressionC1ERKN3WTF6StringENS0_19TextCaseSensitivityENS0_13MultilineModeENS0_11UnicodeModeE;
 const auto Match = &_ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi;
+const auto SearchRev = &_ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6StringE;
 const auto Destroy = &_ZN3JSC4Yarr17RegularExpressionD1Ev;
 const auto DestroyBase = &_ZN3JSC4Yarr17RegularExpressionD2Ev;
 const auto Assign = &_ZN3JSC4Yarr17RegularExpressionaSERKS1_;
 const auto MatchedLength = &_ZNK3JSC4Yarr17RegularExpression13matchedLengthEv;
+const auto Replace = &_ZN3JSC4Yarr7replaceERN3WTF6StringERKNS0_17RegularExpressionERKS2_;
 
 std::set<void*> live;
 
@@ -82,6 +85,19 @@ int MatchIn(const RegularExpression& expression, const std::string& text) {
     StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), 4};
     const StringReference reference{&impl};
     return Match(&expression, &reference, 0, nullptr);
+}
+
+String Latin1(const std::string& text) {
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+}
+
+void ReplaceIn(String& string, const RegularExpression& expression, const std::string& replacement) {
+    const String text = Latin1(replacement);
+    Replace(reinterpret_cast<StringReference*>(&string), &expression, reinterpret_cast<const StringReference*>(&text));
+}
+
+bool IsOnlyReference(const String& string, const std::string& text) {
+    return string.impl->refCount == 2 && string.impl->length == text.size() && !std::memcmp(string.impl->data, text.data(), text.size());
 }
 
 template<typename TCall>
@@ -196,6 +212,53 @@ void TestMatchedLength() {
     Require(ThrowsInvalid([&] { MatchedLength(&empty); }));
 }
 
+void TestReplaceReleasesTheOldString() {
+    RegularExpression space = Make(" ");
+    RegularExpression dash = Make("-");
+    const String base = Latin1("one two three four five six seven eight");
+    String text = _ZNK3WTF6String20substringSharingImplEjj(&base, 4, 35);
+    Require(base.impl->refCount == 4);
+    ReplaceIn(text, space, "-");
+    Require(IsOnlyReference(text, "two-three-four-five-six-seven-eight"));
+    Require(IsOnlyReference(base, "one two three four five six seven eight"));
+
+    const String shared = text;
+    ReplaceIn(text, dash, " ");
+    Require(IsOnlyReference(shared, "two-three-four-five-six-seven-eight"));
+    for (int round = 0; round < 1000; ++round) {
+        ReplaceIn(text, space, "-");
+        Require(IsOnlyReference(text, "two-three-four-five-six-seven-eight"));
+        ReplaceIn(text, dash, " ");
+        Require(IsOnlyReference(text, "two three four five six seven eight"));
+    }
+    Destroy(&space);
+    Destroy(&dash);
+    Require(live.empty());
+}
+
+void TestStartInsideSurrogatePair() {
+    const std::u16string pattern = u"\U0001F600|^\\uDE00|\\uDE00(?=a)";
+    const std::u16string text = u"\U0001F600a";
+    StringImpl patternImpl{2, static_cast<unsigned>(pattern.size()), reinterpret_cast<const char*>(pattern.data()), 0};
+    StringImpl textImpl{2, static_cast<unsigned>(text.size()), reinterpret_cast<const char*>(text.data()), 0};
+    const StringReference patternReference{&patternImpl};
+    const StringReference textReference{&textImpl};
+    RegularExpression expression{};
+    Construct(&expression, &patternReference, 0, 0, 1);
+    Require(Match(&expression, &textReference, 0, nullptr) == 0);
+    Require(Match(&expression, &textReference, 1, nullptr) == 1);
+    Require(SearchRev(&expression, &textReference) == 0);
+    Require(MatchedLength(&expression) == 2);
+    Destroy(&expression);
+
+    const std::u16string laterPattern = u"\U0001F600|\\uDE00a";
+    StringImpl laterImpl{2, static_cast<unsigned>(laterPattern.size()), reinterpret_cast<const char*>(laterPattern.data()), 0};
+    const StringReference laterReference{&laterImpl};
+    Construct(&expression, &laterReference, 0, 0, 1);
+    Require(SearchRev(&expression, &textReference) == 1);
+    Destroy(&expression);
+}
+
 void TestGuestPointers() {
     RegularExpression expression = Make("a+");
     RegularExpressionPrivate* const d = expression.d;
@@ -266,6 +329,8 @@ int main() {
     TestAssignment();
     TestGuestPointers();
     TestMatchedLength();
+    TestStartInsideSurrogatePair();
+    TestReplaceReleasesTheOldString();
     Require(live.empty());
     return 0;
 }

@@ -193,7 +193,7 @@ int main() {
     require("timed wait", static_cast<std::uint32_t>(sceKernelWaitEventFlag(
                               flag, 8, EVF_WAITMODE_OR, &timedPattern, &timedTimeout)),
             static_cast<std::uint32_t>(SCE_KERNEL_ERROR_ETIMEDOUT));
-    require("timed wait errno", errno, 12345);
+    require("timed wait errno", errno, 60);
     require("timed wait pattern", timedPattern, 4);
     require("timed wait waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
 

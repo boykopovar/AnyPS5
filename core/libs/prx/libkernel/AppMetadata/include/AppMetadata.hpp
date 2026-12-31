@@ -25,6 +25,7 @@ extern "C" {
 AppTitle GetAppTitle_nid_postfix();
 AppTitleId GetAppTitleId_nid_postfix();
 bool HasAppParamJson_nid_no_patch();
+bool HasAppMetadata_nid_no_patch();
 AppContentVersion GetAppContentVersion_nid_no_patch();
 bool GetAppCategoryType_nid_no_patch(std::uint32_t* categoryType);
 bool HasAppIcon_nid_postfix();

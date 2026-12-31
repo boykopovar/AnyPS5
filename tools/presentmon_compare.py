@@ -35,6 +35,8 @@ LOSS_FIELDS = ("EtwEventsLost", "EtwBuffersLost", "OverflowedPresents")
 METRICS = ("present_fps", "present_ms_p50", "present_ms_p99")
 MAX_TIME = 10**9
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
+INTERVAL_TOLERANCE_MS = Decimal("0.001")
+RELATIVE_TOLERANCE = Decimal("1e-7")
 NOTES = [
     "Present FPS is selected presents divided by the declared window duration. Dropped counts rows marked by PresentMon.",
     "Timing statistics use native intervals with both endpoints inside the capture-relative window. "
@@ -95,11 +97,13 @@ def csv_decimal(value, label, maximum=MAX_TIME):
     return number
 
 
-def presentmon_stream(raw, run):
+def presentmon_stream(raw, run, recording=None):
     reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
     header = next((row for row in reader if row), [])
     if len(header) != len(set(header)) or not set(CSV_FIELDS).issubset(header):
         raise ValueError("expected distinct PresentMon v1 CSV columns: " + ", ".join(CSV_FIELDS))
+    if recording is not None:
+        recording.update(json.dumps(header).encode())
     columns = [header.index(field) for field in CSV_FIELDS]
     loss_columns = [(field, header.index(field)) for field in LOSS_FIELDS if field in header]
     pid = run["pid"]
@@ -110,6 +114,8 @@ def presentmon_stream(raw, run):
             continue
         if len(row) != len(header):
             raise ValueError(f"CSV line {reader.line_num} has the wrong column count")
+        if recording is not None:
+            recording.update(json.dumps(row).encode())
         for field, index in loss_columns:
             counter = row[index]
             if not re.fullmatch(r"[0-9]{1,10}", counter) or int(counter) > UINT32_MAX:
@@ -134,14 +140,14 @@ def presentmon_stream(raw, run):
         )
 
 
-def presentmon_metrics(raw, run, duration):
+def presentmon_metrics(raw, run, duration, recording=None):
     start = Decimal(str(run["start_s"]))
     end = start + Decimal(str(duration))
     first = previous = runtime = None
     samples = []
     dropped = presents = 0
     try:
-        for row_runtime, row_dropped, timestamp, interval in presentmon_stream(raw, run):
+        for row_runtime, row_dropped, timestamp, interval in presentmon_stream(raw, run, recording):
             if runtime is not None and row_runtime != runtime:
                 raise ValueError("selected PID and swapchain have multiple Runtime values")
             runtime = row_runtime
@@ -149,15 +155,16 @@ def presentmon_metrics(raw, run, duration):
                 if timestamp <= previous:
                     raise ValueError("selected TimeInSeconds must increase strictly")
                 if previous < end and timestamp >= start:
-                    elapsed_ms = float((timestamp - previous) * 1000)
-                    if not interval or not math.isclose(float(interval), elapsed_ms, rel_tol=1e-7, abs_tol=0.001):
+                    elapsed_ms = (timestamp - previous) * 1000
+                    tolerance = max(INTERVAL_TOLERANCE_MS, RELATIVE_TOLERANCE * max(interval, elapsed_ms))
+                    if not interval or abs(interval - elapsed_ms) > tolerance:
                         raise ValueError("msBetweenPresents disagrees with adjacent TimeInSeconds; "
                                          "use the original CSV with all presents")
             else:
                 first = timestamp
             if start <= timestamp < end:
                 if previous is not None and previous >= start:
-                    samples.append(float(interval))
+                    samples.append(interval)
                 presents += 1
                 dropped += row_dropped
             previous = timestamp
@@ -181,8 +188,8 @@ def presentmon_metrics(raw, run, duration):
             "dropped": dropped,
             "intervals": len(samples),
             "present_fps": fps,
-            "present_ms_p50": statistics.median(samples),
-            "present_ms_p99": samples[(len(samples) * 99 + 99) // 100 - 1],
+            "present_ms_p50": float(statistics.median(samples)),
+            "present_ms_p99": float(samples[(len(samples) * 99 + 99) // 100 - 1]),
         },
     }
 
@@ -248,6 +255,7 @@ def load_presentmon_runs(runs, directory, duration):
     results = []
     seen_digests = set()
     seen_files = set()
+    seen_recordings = set()
     total_bytes = 0
     for run in runs:
         result = {**run, "metrics": None}
@@ -262,7 +270,12 @@ def load_presentmon_runs(runs, directory, duration):
                 total_bytes += source["bytes"]
                 if total_bytes > MAX_TOTAL_BYTES:
                     raise ValueError(f"captures exceed {MAX_TOTAL_BYTES} bytes in total")
-                result.update(presentmon_metrics(raw, run, duration), source=source)
+                recording = hashlib.sha256()
+                result.update(presentmon_metrics(raw, run, duration, recording), source=source)
+                digest = recording.digest()
+                if digest in seen_recordings:
+                    raise ValueError("capture is reused across attempts")
+                seen_recordings.add(digest)
             except (ValueError, OSError) as error:
                 raise ValueError(f"run {run['id']!r} ({capture}): {error}") from error
         results.append(result)

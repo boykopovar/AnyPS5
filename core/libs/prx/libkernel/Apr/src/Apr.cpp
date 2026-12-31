@@ -18,6 +18,7 @@
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Apr/include/AmmPool.hpp"
+#include "prx/libkernel/Apr/include/SubmissionDelivery.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
@@ -72,7 +73,7 @@ struct AprFile {
     bool cacheHandle = false;
     AppArchiveNode node{};
     mutable std::mutex eligibilityLock;
-    mutable std::atomic<std::uint64_t> checkedGeneration{0};
+    mutable std::atomic<std::uint64_t> checkedGeneration{std::numeric_limits<std::uint64_t>::max()};
     mutable std::atomic<bool> checkedEligible{false};
 };
 
@@ -285,7 +286,7 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             return false;
         }
     }
-    const bool cacheHandle = !archived && _isReadOnlyAppContent(guestPath, hostPath);
+    const bool cacheHandle = !archived && listed;
     std::lock_guard lock(g_filesLock);
     const auto key = hostPath.string();
     auto found = g_idsByPath.find(key);
@@ -299,8 +300,6 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
         entry->archived = archived;
         entry->cacheHandle = cacheHandle;
         entry->node = node;
-        entry->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
-        entry->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
         found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
         g_files.push_back(std::move(entry));
     } else {
@@ -317,8 +316,6 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             updated->archived = archived;
             updated->cacheHandle = cacheHandle;
             updated->node = node;
-            updated->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
-            updated->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
             current = std::move(updated);
         }
     }
@@ -472,8 +469,8 @@ bool _canDirectRead(std::uint64_t destination, std::uint64_t size) {
     if (size == 0) return true;
     const auto maxPtr = (std::numeric_limits<std::uintptr_t>::max)();
     if (destination == 0 || destination > maxPtr || size > maxPtr - static_cast<std::uintptr_t>(destination)) return false;
-    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(destination), static_cast<std::size_t>(size)) &&
-        !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(destination), static_cast<std::size_t>(size))) return true;
+    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(destination), 1) ||
+        GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(destination + size - 1), 1)) return false;
     std::uintptr_t current = static_cast<std::uintptr_t>(destination);
     const std::uintptr_t end = current + static_cast<std::uintptr_t>(size);
     while (current < end) {
@@ -1984,13 +1981,32 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
         Apr::CommandHeader header;
         std::memcpy(&header, buffer.base + cursor, sizeof(header));
         if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
-            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) reject("APR: truncated compact gather command");
-            Apr::CompactReadFileGatherCommand command;
-            std::memcpy(&command, buffer.base + cursor, sizeof(command));
-            const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
+            const bool inlineOffset = (first & Apr::CompactInlineOffset) != 0u;
+            const std::uint32_t bytes = inlineOffset ? 8u : 12u;
+            if (bytes > buffer.offset - cursor) reject("APR: truncated compact gather command");
+            Apr::CompactReadFileGatherCommand command{};
+            std::memcpy(&command, buffer.base + cursor, bytes);
+            const auto offset = inlineOffset
+                ? static_cast<std::uint64_t>((first & ~Apr::CompactInlineOffset) >> 8u)
+                : static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
             if (offset >= 0x10000000000ull) reject("APR: malformed compact gather offset");
             _queueRead(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, pendingReads, status);
-            cursor += sizeof(command);
+            cursor += bytes;
+            continue;
+        }
+        const auto compact = static_cast<Apr::Opcode>(first & 0xffu);
+        if (compact == Apr::Opcode::CompactReadFileScatter || compact == Apr::Opcode::CompactReadFileGatherScatter) {
+            const bool gather = compact == Apr::Opcode::CompactReadFileGatherScatter;
+            const std::uint32_t bytes = !gather ? Apr::ReadFileScatterBytes : (first & Apr::CompactWideOffset) != 0u ? 20u : 16u;
+            if (bytes > buffer.offset - cursor) reject("APR: truncated compact scatter command");
+            Apr::CompactReadFileScatterCommand command{};
+            std::memcpy(&command, buffer.base + cursor, bytes);
+            const auto destination = static_cast<std::uint64_t>(first >> 8u & 0xffffu) << 32u | command.destinationLow;
+            const auto offset = static_cast<std::uint64_t>(command.offsetHigh) << 32u | command.offsetLow;
+            if (offset >= 0x10000000000ull) reject("APR: malformed compact scatter offset");
+            _queueRead(gather ? Apr::Opcode::ReadFileGatherScatter : Apr::Opcode::ReadFileScatter,
+                Apr::ReadFileCommand{{}, 0, 0, destination, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, pendingReads, status);
+            cursor += bytes;
             continue;
         }
         if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) reject("APR: malformed command");
@@ -2070,8 +2086,10 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
                 return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(command.address)).load(std::memory_order_acquire);
             };
             const std::uint64_t reference = (command.reference & command.mask) << unused;
-            if (defer && !_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) return Deferred{cursor, read, status};
-            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) PreciseSleepUs(50);
+            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) {
+                if (defer) return Deferred{cursor, read, status};
+                PreciseSleepUs(50);
+            }
             break;
         }
         case Apr::Opcode::WriteKernelEventQueue: {
@@ -2188,6 +2206,40 @@ struct AprCompletion {
     std::uint32_t issued = 0;
 };
 
+class CompletionLock {
+public:
+    explicit CompletionLock(AprCompletion& completion) : mutex(completion.mutex) { lock(); }
+    ~CompletionLock() {
+        if (locked) unlock();
+    }
+    CompletionLock(const CompletionLock&) = delete;
+    CompletionLock& operator=(const CompletionLock&) = delete;
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+        locked = true;
+    }
+
+    void unlock() {
+        locked = false;
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+
+private:
+    std::mutex& mutex;
+    bool locked = false;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral;
+#endif
+};
+
 constexpr std::size_t MaxRecordedFailures = 4096;
 
 AprCompletion& _completion(bool amm) {
@@ -2253,6 +2305,7 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 }
 
 std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+    const SubmissionDelivery delivery;
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -2294,7 +2347,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
 
 int _submissionStatus(std::uint32_t id, bool amm, bool wait) {
     auto& completion = _completion(amm);
-    std::unique_lock lock(completion.mutex);
+    CompletionLock lock(completion);
     if (wait) completion.done.Wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
     const auto failure = completion.failures.find(id);
     return failure == completion.failures.end() ? 0 : failure->second;
@@ -2304,15 +2357,15 @@ void _waitSubmitted(std::uint32_t id, bool amm) {
     _submissionStatus(id, amm, true);
 }
 
-std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes) {
-    return *_submit(static_cast<const std::uint8_t*>(base), bytes, reinterpret_cast<std::uintptr_t>(base), true);
+std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes, std::uint32_t* guestId) {
+    return _submit(static_cast<const std::uint8_t*>(base), bytes, reinterpret_cast<std::uintptr_t>(base), true, 0, guestId).value_or(0u);
 }
 
 bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     if (id == 0) return false;
     {
         auto& completion = _completion(true);
-        std::lock_guard lock(completion.mutex);
+        CompletionLock lock(completion);
         if (id > completion.issued) return false;
     }
     _waitSubmitted(id, true);

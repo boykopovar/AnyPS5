@@ -79,7 +79,7 @@ AgcDriver::Graphics::HostImportRequesterCounts LabelCounts() {
 }
 
 int Store(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t value, std::uint64_t stamp) {
-    return device.WriteLabelOnGpu(address, std::as_bytes(std::span(&value, 1)), stamp, 0);
+    return device.WriteLabelOnGpu(address, std::as_bytes(std::span(&value, 1)), 4, stamp, 0);
 }
 
 }

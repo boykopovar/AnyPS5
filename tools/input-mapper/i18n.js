@@ -1786,10 +1786,25 @@ export function translate(locale, key, values = {}) {
 }
 
 const controllerSlotError = /^Controller slot must be P1, P2, P3 or P4\.$/u;
+const turboModeError = /Mode must be TURBO\.$/u;
+const turboRateError = /^(TurboRateHz) must be a whole number from (\d+) to (\d+)\.$/u;
+const sharedInput = /^((?:KEY|MOUSE|WHEEL|PAD):.+) controls (.+)\.$/u;
+const duplicateInput = /: duplicate (.+) will be omitted\.$/u;
+
+function diagnosticOwners(verb, conjunction, builtin, period = '.') {
+    return [sharedInput, (_, source, owners) => {
+        const list = owners.replaceAll(' (built-in)', builtin).replaceAll(' and ', ` ${conjunction} `);
+        return `${source} ${verb} ${list}${period}`;
+    }];
+}
 
 const diagnostics = {
     'zh-Hans': [
         [controllerSlotError, '手柄的玩家编号必须是 P1、P2、P3 或 P4。'],
+        [turboModeError, '模式必须是 TURBO。'],
+        ['Turbo can only be used on a pad button.', 'Turbo 只能用于手柄按键。'],
+        ['Turbo cannot use the mouse wheel.', 'Turbo 不能用于鼠标滚轮。'],
+        [turboRateError, '$1 必须是 $2 到 $3 之间的整数。'],
         [/^Unknown SDL controller button '(.*)'\.$/u, '无法识别 SDL 手柄按键“$1”。'],
         [/^Unknown SDL controller axis '(.*)'\.$/u, '无法识别 SDL 手柄轴“$1”。'],
         [/^(SDLAxis:(?:P[1-4]:)?\w+): expected a stick axis or None\.$/u, '$1 的值必须是摇杆轴名或 None。'],
@@ -1817,12 +1832,12 @@ const diagnostics = {
         [/^INI content must be text\.$/u, 'INI 内容必须是文本。'],
         [/^Expected Action = TYPE:VALUE\.$/u, '应使用 Action = TYPE:VALUE 格式。'],
         [/^Duplicate binding ignored\.$/u, '已忽略重复的绑定。'],
-        [/^((?:KEY|MOUSE|WHEEL|PAD):.+) controls (.+)\.$/u, (_, source, owners) =>
-            `${source} 同时控制 ${owners.replaceAll(' (built-in)', '（默认）').replaceAll(' and ', ' 和 ')}。`],
+        diagnosticOwners('同时控制', '和', '（默认）', '。'),
         [/^Binding: /u, '绑定：'],
     ],
     'ar-EG': [
         [controllerSlotError, 'رقم اللاعب لوحدة التحكم لازم يكون P1 أو P2 أو P3 أو P4.'],
+        [turboModeError, 'الوضع لازم يكون TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo ينفع يتستخدم على زرار pad بس.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo مينفعش يستخدم عجلة الماوس.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 لازم يكون رقم صحيح من $2 لـ $3.'],
@@ -1835,6 +1850,10 @@ const diagnostics = {
         [/(\w+) must be a number greater than 0 and at most 10\./gu, '$1 لازم يكون رقم أكبر من 0 وبحد أقصى 10.'],
         [/(\w+) must be a number from ([\d.]+) to ([\d.]+)\./gu, '$1 لازم يكون رقم من $2 لـ $3.'],
         [/(\w+): unknown input setting\./gu, 'الإعداد $1 مش معروف.'],
+        [/^(\w+) must be LEFT or RIGHT\.$/u, '$1 لازم يكون LEFT أو RIGHT.'],
+        [/^(\w+) has an empty action name\.$/u, '$1 فيه اسم حركة فاضي.'],
+        [/^(\w+): unknown action '(.*)'\.$/u, "$1: الحركة '$2' مش معروفة."],
+        [/^(\w+) only lists pad buttons, not '(.*)'\.$/u, "$1 بيقبل أزرار دراع التحكم بس، مش '$2'."],
         ['Configuration must be a list of bindings.', 'الإعدادات لازم تكون قائمة روابط أزرار.'],
         ['Unknown or empty action.', 'الحركة مش معروفة أو فاضية.'],
         ['Input type must be KEY, MOUSE, WHEEL or PAD.', 'نوع الإدخال لازم يكون KEY أو MOUSE أو WHEEL أو PAD.'],
@@ -1843,23 +1862,30 @@ const diagnostics = {
         ['This SDL key name cannot be represented in the current INI comment syntax.', 'اسم الزرار ده مينفعش يتحفظ بالصيغة الحالية لملف INI.'],
         [/duplicate (.+) will be omitted\./gu, 'الربط $1 متكرر وهيتحفظ مرة واحدة.'],
         ['Composition and dead keys are ambiguous. Select an SDL key from the list.', 'زرار تركيب الحروف مش واضح في التسجيل. اختار زرار SDL من القائمة.'],
-        [' controls ', ' بيشغّل '],
-        [' (built-in)', ' (افتراضي)', true],
-        [' and ', ' و ', true],
+        diagnosticOwners('بيشغّل', 'و', ' (افتراضي)'),
         ['Expected Action = TYPE:VALUE.', 'الصيغة المطلوبة: Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'الربط المتكرر تم تجاهله.'],
         ['This physical key cannot be captured in the current INI format. Select an SDL key from the list.', 'الزرار ده مينفعش يتسجل بالصيغة الحالية لملف INI. اختار زرار SDL من القائمة.'],
     ],
     'sv': [
         [controllerSlotError, 'Handkontrollens spelarplats måste vara P1, P2, P3 eller P4.'],
+        [turboModeError, 'Läget måste vara TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo kan bara användas på en pad-knapp.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo kan inte använda mushjulet.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 måste vara ett heltal från $2 till $3.'],
+        [/(\w+) must be a number greater than 0 and at most 10\./gu, '$1 måste vara ett tal större än 0 och högst 10.'],
         [/Unknown SDL controller button '(.*)'\./u, "Okänd SDL-handkontrollknapp '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Okänd SDL-handkontrollaxel '$1'."],
         ['expected a stick axis or None.', 'Förväntade en spakaxel eller None.'],
-        [/(SDL(?:Button|Axis):(?:P[1-4]:)?\w+) is set more than once\./u, '$1 anges mer än en gång.'],
+        [/^(\S+) is set more than once\.$/u, '$1 anges mer än en gång.'],
         ['expected a PlayStation button or None.', 'Förväntade en PlayStation-knapp eller None.'],
+        [/^(\w+) must be a whole percentage from 0 to 90\.$/u, '$1 måste anges i hela procent från 0 till 90.'],
+        [/^(\w+) must be a number from ([\d.]+) to ([\d.]+)\.$/u, '$1 måste vara ett tal från $2 till $3.'],
+        [/^(\w+): unknown input setting\.$/u, '$1: okänd inmatningsinställning.'],
+        [/^(\w+) must be LEFT or RIGHT\.$/u, '$1 måste vara LEFT eller RIGHT.'],
+        [/^(\w+) has an empty action name\.$/u, '$1 innehåller ett tomt åtgärdsnamn.'],
+        [/^(\w+): unknown action '(.*)'\.$/u, "$1: okänd åtgärd '$2'."],
+        [/^(\w+) only lists pad buttons, not '(.*)'\.$/u, "$1 får bara innehålla knappar på handkontrollen, inte '$2'."],
         ['Configuration must be a list of bindings.', 'Konfigurationen måste vara en lista med bindningar.'],
         ['Unknown or empty action.', 'Okänd eller tom åtgärd.'],
         ['Input type must be KEY, MOUSE, WHEEL or PAD.', 'Indatatypen måste vara KEY, MOUSE, WHEEL eller PAD.'],
@@ -1867,16 +1893,15 @@ const diagnostics = {
         [/Unknown or empty (\w+) value\./gu, 'Okänt eller tomt $1-värde.'],
         ['This SDL key name cannot be represented in the current INI comment syntax.', 'Det här SDL-tangentnamnet kan inte representeras med den aktuella INI-kommentarsyntaxen.'],
         [/duplicate (.+) will be omitted\./gu, 'den dubbla bindningen $1 utelämnas.'],
-        [' controls ', ' styr '],
-        [' (built-in)', ' (inbyggd)', true],
+        diagnosticOwners('styr', 'och', ' (inbyggd)'),
         ['Composition and dead keys are ambiguous. Select an SDL key from the list.', 'Döda tangenter och kombinationstangenter är tvetydiga. Välj en SDL-tangent i listan.'],
-        [' and ', ' och ', true],
         ['Expected Action = TYPE:VALUE.', 'Förväntat format: Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'Dubblettbindning ignorerades.'],
         ['This physical key cannot be captured in the current INI format. Select an SDL key from the list.', 'Den här fysiska tangenten kan inte fångas i det aktuella INI-formatet. Välj en SDL-tangent i listan.'],
     ],
     'pt-BR': [
         [controllerSlotError, 'O número do jogador atribuído ao controle deve ser P1, P2, P3 ou P4.'],
+        [turboModeError, 'O modo deve ser TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo só pode ser usado em um botão do controle.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo não pode usar a roda do mouse.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 deve ser um número inteiro de $2 a $3.'],
@@ -1901,9 +1926,7 @@ const diagnostics = {
         ['This SDL key name cannot be represented in the current INI comment syntax.', 'Este nome de tecla SDL não pode ser representado na sintaxe de comentário INI atual.'],
         [/duplicate (.+) will be omitted\./gu, 'duplicado $1 será omitido.'],
         ['Composition and dead keys are ambiguous. Select an SDL key from the list.', 'A composição e as teclas mortas são ambíguas. Escolha uma tecla SDL na lista.'],
-        [' controls ', ' controla '],
-        [' (built-in)', ' (padrão)', true],
-        [' and ', ' e ', true],
+        diagnosticOwners('controla', 'e', ' (padrão)'),
         ['Binding: ', 'Atribuição: '],
         ['Expected Action = TYPE:VALUE.', 'Formato esperado: Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'Atribuição duplicada ignorada.'],
@@ -1911,6 +1934,7 @@ const diagnostics = {
     ],
     'es': [
         [controllerSlotError, 'El número de jugador del mando debe ser P1, P2, P3 o P4.'],
+        [turboModeError, 'El modo debe ser TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo solo puede usarse en un botón del mando.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo no puede usar la rueda del ratón.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 debe ser un número entero de $2 a $3.'],
@@ -1941,13 +1965,15 @@ const diagnostics = {
         ['INI content must be text.', 'El contenido INI debe ser texto.'],
         ['Expected Action = TYPE:VALUE.', 'Formato esperado: Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'Entrada duplicada ignorada.'],
-        [' controls ', ' controla '],
-        [' (built-in)', ' (predeterminado)', true],
-        [' and ', ' y ', true],
+        diagnosticOwners('controla', 'y', ' (predeterminado)'),
         ['Binding: ', 'Entrada: '],
     ],
     'de': [
         [controllerSlotError, 'Der Controller-Slot muss P1, P2, P3 oder P4 sein.'],
+        [turboModeError, 'Der Modus muss TURBO sein.'],
+        ['Turbo can only be used on a pad button.', 'Turbo lässt sich nur auf einer Controller-Taste verwenden.'],
+        ['Turbo cannot use the mouse wheel.', 'Turbo kann das Mausrad nicht verwenden.'],
+        [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 muss eine ganze Zahl von $2 bis $3 sein.'],
         [/Unknown SDL controller button '(.*)'\./u, "Unbekannte SDL-Controllertaste '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Unbekannte SDL-Controllerachse '$1'."],
         ['expected a stick axis or None.', 'Stick-Achse oder None erwartet.'],
@@ -1975,13 +2001,12 @@ const diagnostics = {
         ['INI content must be text.', 'Der INI-Inhalt muss Text sein.'],
         ['Expected Action = TYPE:VALUE.', 'Erwartetes Format: Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'Doppelte Eingabe ignoriert.'],
-        [' controls ', ' steuert '],
-        [' (built-in)', ' (Standard)', true],
-        [' and ', ' und ', true],
+        diagnosticOwners('steuert', 'und', ' (Standard)'),
         ['Binding: ', 'Eingabe: '],
     ],
     'fr': [
         [controllerSlotError, 'Le numéro de joueur associé à la manette doit être P1, P2, P3 ou P4.'],
+        [turboModeError, 'Le mode doit être TURBO.'],
         ['Turbo can only be used on a pad button.', 'Turbo ne peut être utilisé que sur un bouton de manette.'],
         ['Turbo cannot use the mouse wheel.', 'Turbo ne peut pas utiliser la molette de la souris.'],
         [/(\w+) must be a whole number from ([\d.]+) to ([\d.]+)\./gu, '$1 doit être un nombre entier de $2 à $3.'],
@@ -2012,14 +2037,16 @@ const diagnostics = {
         ['INI content must be text.', 'Le contenu INI doit être du texte.'],
         ['Expected Action = TYPE:VALUE.', 'Format attendu : Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'Entrée en double ignorée.'],
-        [' controls ', ' déclenche '],
-        [' (built-in)', ' (par défaut)', true],
-        [' and ', ' et ', true],
+        diagnosticOwners('déclenche', 'et', ' (par défaut)'),
         ['Binding: ', 'Entrée : '],
         [/^(\S+): /u, '$1 : '],
     ],
     'tr': [
         [controllerSlotError, 'Kumandanın oyuncu numarası P1, P2, P3 veya P4 olmalıdır.'],
+        [turboModeError, 'Mod değeri TURBO olmalıdır.'],
+        ['Turbo can only be used on a pad button.', 'Turbo yalnızca kumanda düğmelerinde kullanılabilir.'],
+        ['Turbo cannot use the mouse wheel.', 'Turbo fare tekerleğiyle kullanılamaz.'],
+        [turboRateError, '$1, $2 ile $3 arasında bir tam sayı olmalıdır.'],
         [/Unknown SDL controller button '(.*)'\./u, "Bilinmeyen SDL kumanda düğmesi: '$1'."],
         [/Unknown SDL controller axis '(.*)'\./u, "Bilinmeyen SDL kumanda ekseni: '$1'."],
         ['expected a stick axis or None.', 'değer bir çubuk ekseni ya da None olmalıdır.'],
@@ -2047,29 +2074,31 @@ const diagnostics = {
         ['INI content must be text.', 'INI içeriği metin olmalıdır.'],
         ['Expected Action = TYPE:VALUE.', 'Beklenen biçim: Action = TYPE:VALUE.'],
         ['Duplicate binding ignored.', 'Yinelenen girdi yok sayıldı.'],
-        [' controls ', ' şunları tetikler: '],
-        [' (built-in)', ' (varsayılan)', true],
-        [' and ', ' ve ', true],
+        diagnosticOwners('şunları tetikler:', 've', ' (varsayılan)'),
         ['Binding: ', 'Girdi: '],
         [/^(\S+): /u, '$1: '],
     ]
 };
 
-function applyDiagnostic(message, [find, replace, all]) {
-    if (typeof find !== 'string') return message.replace(find, replace);
-    return all ? message.replaceAll(find, replace) : message.replace(find, replace);
-}
-
 export function diagnostic(locale, message) {
-    if (!Object.hasOwn(diagnostics, locale)) return message;
-    const entries = diagnostics[locale];
-    const scopedSource = /^Unknown SDL controller (button|axis) '([Pp][1-4]\s*:.*)'\.$/su.exec(message);
-    if (scopedSource) {
-        const [, kind, source] = scopedSource;
-        const template = `Unknown SDL controller ${kind} '{source}'.`;
-        return entries.reduce(applyDiagnostic, template).replace('{source}', () => source);
+    const rtl = locales.some(item => item.code === locale && item.direction === 'rtl');
+    const rules = Object.hasOwn(diagnostics, locale) ? diagnostics[locale] : [];
+    if (!rtl && !rules.length) return message;
+    const literal = value => rtl ? `\u2066${value}\u2069` : value;
+    const format = text => rules.reduce((result, [find, replace]) => result.replace(find, replace), text);
+    const quoted = /^(Unknown SDL controller (?:button|axis)|\w+: unknown action) '(.*)'\.$/su.exec(message);
+    if (quoted) {
+        const [, prefix, value] = quoted;
+        return format(`${prefix} '{value}'.`).replace('{value}', () => literal(value));
     }
-    return entries.reduce(applyDiagnostic, message);
+    const named = /^(.*): (unknown input setting|Unknown or empty action)\.$/su.exec(message);
+    if (named && message !== 'Binding: Unknown or empty action.') {
+        const [, name, reason] = named;
+        return format(`__name__: ${reason}.`).replace('__name__', () => literal(name));
+    }
+    const input = rtl && (sharedInput.exec(message) ?? duplicateInput.exec(message));
+    if (input) return format(message).replace(input[1], () => literal(input[1]));
+    return format(message);
 }
 
 export function initialLocale(savedLocale) {
