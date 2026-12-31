@@ -1,3 +1,4 @@
+#define SDL_MAIN_HANDLED
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include <cstdio>
 #include <cstdlib>
