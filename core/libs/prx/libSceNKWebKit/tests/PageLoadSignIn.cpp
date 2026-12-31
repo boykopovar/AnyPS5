@@ -161,6 +161,14 @@ void TestKeptLogin() {
     ServeRefused("two/a.html", "x");
     RequireText(scene.Visit("two/a.html"), "/two/a.html\n/two/a.html" + Known() + "\nIn");
     RequireText(scene.Visit("two/a.html"), "/two/a.html" + Known() + "\nIn");
+    ServeRefused("three/a.html", "x", 2);
+    RequireText(scene.Visit("three/a.html", {&Reject}), AskedIn("three/a.html", "x", 1) + "/three/a.html\n/three/a.html" + Known() + "\nRefused");
+    server->Serve("three/a.html", {PageOf("<title>In</title>")});
+    RequireText(scene.Visit("three/a.html"), "/three/a.html\nIn");
+    RequireText(scene.Visit("one/b.html"), "/one/b.html\nB");
+    ServeRefused("two/a.html", "x");
+    RequireText(scene.Visit("two/a.html", {Use("name", "word")}), AskedIn("two/a.html", "x") + "/two/a.html\n/two/a.html" + Known() + "\nIn");
+    RequireText(scene.Visit("one/b.html"), "/one/b.html" + Known() + "\nB");
     ServeRefused("two/b.html", "y");
     RequireText(scene.Visit("two/b.html", {&Reject}), "sign two/b.html 127.0.0.1 'y' 1 2 after 0\n/two/b.html" + Known() + "\nRefused");
 
@@ -381,6 +389,14 @@ void TestRedirects() {
     server->Serve("far.html", {Refusal(BasicOf("k"))});
     const auto askedFar = "sign " + remote + " localhost 'k' 1 2 after ";
     RequireText(scene.Visit(AddressWithName("away"), {&Reject}), "redirect\n" + askedFar + "0\n/away\n/far.html\nRefused");
+
+    const auto known = AddressOnLocalhost("known/a.html");
+    ServeRefused("known/a.html", "known");
+    scene.Visit(known, {Use("name", "word")});
+    RequireText(scene.Visit(known), "/known/a.html" + Known() + "\nIn");
+    server->Serve("toknown", {RedirectTo(known)});
+    ServeRefused("known/a.html", "known");
+    RequireText(scene.Visit("toknown"), "redirect\n/toknown\n/known/a.html\n/known/a.html" + Known() + "\nIn");
 
     server->Serve("tok", {RedirectTo("/k/a.html")});
     server->Serve("k/a.html", {PageOf("<title>In</title>")});

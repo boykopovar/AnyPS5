@@ -80,10 +80,6 @@ Login NamedIn(const WtfAbi::URL& address) {
     return {_ZNK3WTF3URL4userEv(&address), _ZNK3WTF3URL8passwordEv(&address)};
 }
 
-bool IsSameLogin(const Login& left, const Login& right) {
-    return left.persistence == right.persistence && NetworkAbi::SameText(left.user, right.user) && NetworkAbi::SameText(left.password, right.password);
-}
-
 WtfAbi::String StringOf(const std::u16string& text) {
     return _ZN3WTF10StringImpl6createEPKDsj(text.data(), static_cast<unsigned>(text.size()));
 }
@@ -243,10 +239,12 @@ bool LoadSignIn::AnswerFromKnownLogins(SessionLogins& logins, const SignInArea& 
         Use(std::exchange(named, {WtfAbi::String(), WtfAbi::String()}), area);
         return true;
     }
-    if (HasLogin(initial) || !isFirst) logins.Remove(area);
-    if (!isFirst) return false;
+    if (HasLogin(initial) || !isFirst) {
+        logins.Remove(area);
+        return false;
+    }
     const auto known = logins.Get(area);
-    if (!HasLogin(known) || IsSameLogin(known, initial)) return false;
+    if (!HasLogin(known)) return false;
     logins.Set(known, area, address);
     Use(known, area);
     return true;
