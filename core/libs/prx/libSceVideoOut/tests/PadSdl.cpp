@@ -513,6 +513,30 @@ void ControllerRemapping(PadInput& padInput, DisplayWindow& window, int device, 
         Require(config.good());
     };
 
+    writeConfig("SDLButton:back = TouchLeft\n"
+                "SDLButton:start = TouchLeft\n"
+                "SDLButton:P1:start = TouchRight\n"
+                "ReloadInputMapping = KEY:F1\n");
+    reload();
+    const auto requireTouch = [&](SDL_GameControllerButton which, int x, std::source_location where = std::source_location::current()) {
+        button(which, true);
+        const auto held = Pad::ReadState(0);
+        Require(held.buttons == TouchPad && held.touch_data_touch_num == 1, where);
+        Require(held.touch_data_touch0_x == x && held.touch_data_touch0_y == kTouchPadHeight / 2, where);
+        button(which, false);
+        const auto released = Pad::ReadState(0);
+        Require(released.buttons == 0 && released.touch_data_touch_num == 0, where);
+    };
+    requireTouch(SDL_CONTROLLER_BUTTON_BACK, kTouchPadWidth / 4);
+    requireTouch(SDL_CONTROLLER_BUTTON_START, kTouchPadWidth * 3 / 4);
+    button(SDL_CONTROLLER_BUTTON_START, true);
+    button(SDL_CONTROLLER_BUTTON_BACK, true);
+    Require(Pad::ReadState(0).touch_data_touch0_x == kTouchPadWidth * 3 / 4);
+    button(SDL_CONTROLLER_BUTTON_START, false);
+    Require(Pad::ReadState(0).touch_data_touch0_x == kTouchPadWidth / 4);
+    button(SDL_CONTROLLER_BUTTON_BACK, false);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+
     button(SDL_CONTROLLER_BUTTON_A, true);
     Require(Pad::ReadState(0).buttons == Cross);
     writeConfig("SDLButton:a = Circle\n"
@@ -676,6 +700,18 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     const auto half = Pad::ReadState(0);
     Require(half.buttons == L2 && half.analog_buttons_l2 >= 127 && half.analog_buttons_l2 <= 128 && half.analog_buttons_r2 == 0);
     move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Low);
+
+    apply("SDLAxis:lefttrigger = TouchRight\n");
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, High / 2);
+    requireTriggers(TouchPad, 0, 0);
+    const auto right = Pad::ReadState(0);
+    Require(right.touch_data_touch_num == 1 && right.touch_data_touch0_x == kTouchPadWidth * 3 / 4 && right.touch_data_touch0_y == kTouchPadHeight / 2);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
 
     apply("SDLAxis:lefttrigger = Cross\nSDLAxis:righttrigger = TouchPad\n");
     move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low / 2);
@@ -1170,59 +1206,91 @@ int main(int argc, char** argv) {
     Require(!padInput.SlotOccupied(1));
     Require(!padInput.SlotOccupied(2));
 
-    SDL_Event add0{};
-    add0.type = SDL_CONTROLLERDEVICEADDED;
-    add0.cdevice.which = dev0;
-    padInput.HandleEvent(add0, window);
+    const auto pump = [&] {
+        SDL_Event event{};
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_CONTROLLERDEVICEADDED || event.type == SDL_CONTROLLERDEVICEREMOVED) {
+                padInput.HandleEvent(event, window);
+            }
+        }
+    };
+    const auto attach = [&] {
+        const int device = SDL_JoystickAttachVirtualEx(&desc);
+        Require(device >= 0 && SDL_IsGameController(device));
+        pump();
+        return device;
+    };
+    const auto detach = [&](SDL_JoystickID instance) {
+        for (int device = 0; device < SDL_NumJoysticks(); ++device) {
+            if (SDL_JoystickGetDeviceInstanceID(device) == instance) {
+                Require(SDL_JoystickDetachVirtual(device) == 0);
+                pump();
+                return;
+            }
+        }
+        Require(false);
+    };
+    pump();
     Require(padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(!padInput.SlotOccupied(2));
 
     desc.name = "Virtual Controller 1";
-    const int dev1 = SDL_JoystickAttachVirtualEx(&desc);
-    Require(dev1 >= 0);
-    Require(SDL_IsGameController(dev1));
-
-    SDL_Event add1{};
-    add1.type = SDL_CONTROLLERDEVICEADDED;
-    add1.cdevice.which = dev1;
-    padInput.HandleEvent(add1, window);
+    const auto id1 = SDL_JoystickGetDeviceInstanceID(attach());
     Require(padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(padInput.SlotOccupied(2));
     Require(Pad::IsConnected(2));
 
-    const SDL_JoystickID id0 = SDL_JoystickGetDeviceInstanceID(dev0);
-    SDL_Event rem0{};
-    rem0.type = SDL_CONTROLLERDEVICEREMOVED;
-    rem0.cdevice.which = id0;
-    padInput.HandleEvent(rem0, window);
+    detach(SDL_JoystickGetDeviceInstanceID(dev0));
     Require(!padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(padInput.SlotOccupied(2));
     Require(Pad::IsConnected(2));
 
-    padInput.HandleEvent(add0, window);
+    desc.name = "Virtual Controller 0";
+    const int reconnected = attach();
+    const auto id0 = SDL_JoystickGetDeviceInstanceID(reconnected);
     Require(padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(padInput.SlotOccupied(2));
-    HandOff(padInput, window, dev0);
-    PressesReportedTogether(padInput, window, dev0);
-    ControllerHotkeysAfterModal(padInput, window, dev0, configPath);
-    ControllerRemapping(padInput, window, dev0, configPath);
-    ControllerAxisRemapping(padInput, window, dev0, configPath);
+    HandOff(padInput, window, reconnected);
+    PressesReportedTogether(padInput, window, reconnected);
+    ControllerHotkeysAfterModal(padInput, window, reconnected, configPath);
+    ControllerRemapping(padInput, window, reconnected, configPath);
+    ControllerAxisRemapping(padInput, window, reconnected, configPath);
 
-    const SDL_JoystickID id1 = SDL_JoystickGetDeviceInstanceID(dev1);
-    SDL_Event rem1{};
-    rem1.type = SDL_CONTROLLERDEVICEREMOVED;
-    rem1.cdevice.which = id1;
-    padInput.HandleEvent(rem1, window);
+    const auto id2 = SDL_JoystickGetDeviceInstanceID(attach());
+    const auto spare = SDL_JoystickGetDeviceInstanceID(attach());
+    const auto nextSpare = SDL_JoystickGetDeviceInstanceID(attach());
+    Require(padInput.SlotOccupied(3));
+    Require(SDL_GameControllerFromInstanceID(spare) == nullptr);
+    Require(SDL_GameControllerFromInstanceID(nextSpare) == nullptr);
+
+    detach(id1);
+    Require(!padInput.SlotOccupied(1));
+    Require(padInput.SlotOccupied(2));
+    Require(Pad::IsConnected(2));
+    auto* replacement = SDL_JoystickFromInstanceID(spare);
+    Require(replacement != nullptr);
+    Require(SDL_JoystickSetVirtualButton(replacement, SDL_CONTROLLER_BUTTON_A, 1) == 0);
+    SDL_GameControllerUpdate();
+    padInput.Update(window);
+    Require(Pad::ReadState(2).buttons == static_cast<std::uint32_t>(Pad::PadButton::Cross));
+    Require(Pad::ReadState(3).buttons == 0);
+
+    Require(SDL_GameControllerFromInstanceID(nextSpare) == nullptr);
+    detach(spare);
+    Require(padInput.SlotOccupied(2));
+    Require(SDL_GameControllerFromInstanceID(nextSpare) != nullptr);
+    detach(nextSpare);
     Require(padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(!padInput.SlotOccupied(2));
     Require(!Pad::IsConnected(2));
 
-    padInput.HandleEvent(rem0, window);
+    detach(id2);
+    detach(id0);
     Require(!padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(!padInput.SlotOccupied(2));
@@ -1235,8 +1303,6 @@ int main(int argc, char** argv) {
     CreatePressesMissingTouchpadButton(padInput, window, 0x09cc, SDL_CONTROLLER_TYPE_PS4, "a:b0,back:b4,touchpad:b5,");
     MuteButtonMutesTheMicrophone(padInput, window, configPath);
 
-    Require(SDL_JoystickDetachVirtual(dev1) == 0);
-    Require(SDL_JoystickDetachVirtual(dev0) == 0);
     SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
 
     return 0;

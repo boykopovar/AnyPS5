@@ -73,6 +73,7 @@ extern "C" {
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,
     // with their timeout rate; a site that times out once per frame is a lost wake-up.
     void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint64_t waitedNanos, bool timedOut);
+    void KernelAgeWaitTraceForTests_nid_no_patch(std::uint64_t nanos);
 
 }
 

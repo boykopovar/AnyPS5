@@ -76,6 +76,7 @@ public:
     void DidFailProvisionalLoad();
     void DidCommitLoad(Retained<CertificateInfo> certificateInfo);
     void DidFinishLoad();
+    void DidDisplayInsecureContent();
     void SetTitle(std::optional<std::u16string> title);
     void SetCanGoBack(bool canGoBack);
     void SetCanGoForward(bool canGoForward);
@@ -90,6 +91,7 @@ private:
         PendingAPIRequest pendingAPIRequest;
         std::optional<std::string> provisionalURL;
         std::optional<std::string> url;
+        bool hasInsecureContent = false;
         std::optional<std::string> unreachableURL;
         std::optional<std::u16string> title;
         bool canGoBack = false;

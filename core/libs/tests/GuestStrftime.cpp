@@ -1,8 +1,11 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestTime.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <cstddef>
 #include <climits>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +47,65 @@ std::string Render(const char* format, const GuestTm& time) {
     char text[256];
     strftime_nid_postfix(text, sizeof(text), format, &time);
     return text;
+}
+
+template<typename TCall> bool ThrowsInvalidArgument(TCall call) {
+    errno = 73;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return errno == 73;
+    }
+    return false;
+}
+
+template<typename TElement, typename TFormatCall>
+void CheckFormatMemory(const char* name, TFormatCall format) {
+    const auto expect = [&](bool condition, const char* message) {
+        if (condition) return;
+        std::fprintf(stderr, "%s %s\n", name, message);
+        correct = false;
+    };
+    TElement text[1024];
+    const auto fill = [&] {
+        for (TElement& element : text) element = '#';
+    };
+    const auto place = [](TElement* destination, const std::string& source, bool terminated) {
+        for (std::size_t index = 0; index < source.size(); ++index) destination[index] = static_cast<TElement>(source[index]);
+        if (terminated) destination[source.size()] = 0;
+    };
+    const auto matches = [&](const std::string& expected) {
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            if (text[index] != static_cast<TElement>(expected[index])) return false;
+        }
+        return text[expected.size()] == 0;
+    };
+    const GuestTm time = MakeTime();
+    for (const std::size_t padding : {std::size_t{0}, std::size_t{127}, std::size_t{254}, std::size_t{255}, std::size_t{256}, std::size_t{600}}) {
+        GuardedBuffer pages;
+        const std::string literal(padding, 'a');
+        const std::string pattern = literal + "%Y-%Om%%";
+        TElement* const start = pages.At<TElement>(pattern.size() + 1);
+        place(start, pattern, true);
+        fill();
+        expect(format(text, 1024, start, &time) == padding + 8 && matches(literal + "2026-10%"), "misreads a format that ends before an unreadable page");
+    }
+    for (const char* const pattern : {"ab", "ab%", "ab%E"}) {
+        GuardedBuffer pages;
+        const std::string source = pattern;
+        TElement* const start = pages.At<TElement>(source.size());
+        place(start, source, false);
+        fill();
+        expect(ThrowsInvalidArgument([&] { format(text, 1024, start, &time); }), "does not reject a format that runs into an unreadable page");
+        expect(text[0] == '#', "writes text for an unreadable format");
+    }
+    fill();
+    expect(ThrowsInvalidArgument([&] { format(text, 1024, reinterpret_cast<const TElement*>(std::uintptr_t{0x10}), &time); }), "does not reject an unmapped format");
+    GuardedBuffer pages;
+    TElement* const start = pages.At<TElement>(4);
+    place(start, "abcd", false);
+    fill();
+    expect(format(text, 3, start, &time) == 0 && text[0] == 'a', "reads a format past the text that fits");
 }
 
 void CheckDateConversions(const GuestTm& time) {
@@ -366,5 +428,7 @@ int main() {
     CheckAsctime("year -1", year, "Fri Oct  2 13:05:09 0000\n");
     CheckDateConversions(MakeTime());
     CheckHostDateConversions(MakeTime());
+    CheckFormatMemory<char>("strftime", strftime_nid_postfix);
+    CheckFormatMemory<std::uint16_t>("wcsftime", wcsftime_nid_postfix);
     return correct ? 0 : 1;
 }

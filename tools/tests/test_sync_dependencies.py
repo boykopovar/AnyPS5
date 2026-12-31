@@ -59,6 +59,24 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.linked_operations([a, dict(c, start_us=2)])
 
+    def test_critical_path_reports_work_elapsed_span_and_unique_pair_gaps(self):
+        producer = dict(name="producer", lane="cpu", start_us=0, end_us=5,
+                        signals=["first", "second"])
+        consumer = dict(name="consumer", lane="gpu", start_us=6, end_us=9,
+                        waits=["first", "second"])
+        graph = subject.linked_operations([producer, consumer])
+        self.assertEqual(len(graph["links"]), 2)
+        self.assertEqual(graph["path_work_us"], 8)
+        self.assertEqual(graph["path_elapsed_us"], 9)
+        self.assertEqual(graph["path_gap_us"], 1)
+
+        single = subject.linked_operations([dict(producer, signals=[])])
+        self.assertEqual((single["path_work_us"], single["path_elapsed_us"], single["path_gap_us"]),
+                         (5, 5, 0))
+        empty = subject.linked_operations([])
+        self.assertEqual((empty["path_work_us"], empty["path_elapsed_us"], empty["path_gap_us"]),
+                         (0, 0, 0))
+
     def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
         time = 2 ** 53
         producer = dict(name="producer", lane="cpu", start_us=time - 2,
@@ -125,6 +143,39 @@ class DependencyTests(unittest.TestCase):
             result = json.loads(run.stdout, parse_constant=lambda value: self.fail(value))
             self.assertEqual(result["synchronization"]["path_work_us"], 2e100)
             self.assertTrue(dot.is_file())
+
+    def test_dot_encoding_failure_leaves_output_path_available(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trace = root / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            sidecar = root / "operations.json"
+            output = root / "report.dot"
+            command = [sys.executable, subject.__file__, str(trace), "--operations", str(sidecar),
+                       "--dot", str(output)]
+
+            sidecar.write_text(json.dumps([
+                dict(name="bad\ud800", lane="cpu", start_us=0, end_us=1)]), encoding="utf-8")
+            invalid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(invalid.returncode, 2, invalid.stderr)
+            self.assertIn(str(output), invalid.stderr)
+            self.assertIn("UTF-8", invalid.stderr)
+            self.assertNotIn("Traceback", invalid.stderr)
+            self.assertFalse(output.exists())
+
+            sidecar.write_text(json.dumps([
+                dict(name="café", lane="cpu", start_us=0, end_us=1)]), encoding="utf-8")
+            valid = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            graph = output.read_bytes()
+            self.assertIn("café".encode("utf-8"), graph)
+
+            existing = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(existing.returncode, 2, existing.stderr)
+            self.assertEqual(output.read_bytes(), graph)
 
     def test_truncated_and_corrupt_gzip_traces_fail_cleanly(self):
         import gzip

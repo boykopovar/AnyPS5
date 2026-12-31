@@ -19,9 +19,10 @@ namespace {
 constexpr int StatusRunning = 2;
 constexpr int StatusFinished = 3;
 constexpr int ErrNotInitialized = static_cast<int>(0x80B80003u);
+constexpr int ErrAlreadyInitialized = static_cast<int>(0x80B80004u);
 constexpr int ErrNotFinished = static_cast<int>(0x80B80005u);
 constexpr int ErrInvalidState = static_cast<int>(0x80B80006u);
-constexpr int ErrParam = static_cast<int>(0x80B80001u);
+constexpr int ErrParam = static_cast<int>(0x80B8000Au);
 constexpr int ErrNotRunning = static_cast<int>(0x80B8000Bu);
 constexpr int ErrArgNull = static_cast<int>(0x80B8000Du);
 
@@ -69,6 +70,7 @@ void Results() {
     MsgDialogResult result{};
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result before initialize");
     Require(sceMsgDialogInitialize() == 0, "initialize");
+    Require(sceMsgDialogInitialize() == ErrAlreadyInitialized, "a second initialize was accepted");
     Require(sceMsgDialogGetResult(&result) == ErrNotFinished, "a result before any dialog");
     Require(sceMsgDialogGetResult(nullptr) == ErrArgNull, "a null result pointer");
     UserMessage focusNo{7, 0, "Delete?"};
@@ -104,7 +106,7 @@ void Results() {
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the first custom button was not returned");
     Require(sceMsgDialogOpen(&customParam) == 0, "the custom dialog did not reopen");
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
-    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "cancel did not choose the second custom button");
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 2, "cancel did not choose the second custom button");
     for (const int buttonType : {7, 8}) {
         UserMessage focusSecond{buttonType, 0, "Delete?"};
         Param secondParam(MsgDialog::ModeUserMsg, &focusSecond);
@@ -112,15 +114,45 @@ void Results() {
         ModalDialogView view;
         Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && !view.buttons[0].selected && view.buttons[1].selected, "the second button was not focused");
         ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
-        Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "confirming the focused second button did not return it");
+        Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0, "missing focused button result");
+        if (buttonType == MsgDialog::ButtonTypeOkCancelFocusCancel) {
+            Require(result.result == 1 && result.button_id == 0, "confirming Cancel reported a second choice");
+        } else {
+            Require(result.result == 0 && result.button_id == 2, "confirming No reported a cancellation");
+        }
     }
     Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing, "a third dialog was not shown");
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogClose() == ErrNotRunning, "an answered dialog could be closed before its status was read");
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
+    Require(sceMsgDialogOpen(&focusParam) == 0 && Session() == ModalDialogState::Showing, "open before title close");
+    Require(sceMsgDialogClose() == 0, "close unanswered question");
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 0, "closing an unanswered question picked the focused button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
+void WithoutStatusPoll() {
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0, "initialize without status polls");
+    UserMessage notice{MsgDialog::ButtonTypeOk, 0, "Download complete"};
+    Param first(MsgDialog::ModeUserMsg, &notice);
+    Require(sceMsgDialogOpen(&first) == 0, "open notice");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+
+    UserMessage question{MsgDialog::ButtonTypeYesNo, 0, "Install now?"};
+    Param next(MsgDialog::ModeUserMsg, &question);
+    Require(sceMsgDialogOpen(&next) == 0, "an acknowledged notice blocked the next question");
+    ModalDialogView view;
+    Require(ModalDialogReadView_nid_postfix(view) && view.message == u"Install now?", "the question was not shown");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    MsgDialogResult result{};
+    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == MsgDialog::ButtonIdNo, "a confirmed No required a status poll");
+    Require(sceMsgDialogGetStatus() == StatusFinished, "the question was still running");
+    Require(sceMsgDialogTerminate() == 0, "terminate without status polls");
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
@@ -154,7 +186,7 @@ void ClosePreservesConcurrentAnswer() {
             Require(chosen == 1 && result.button_id == MsgDialog::ButtonIdNo, "concurrent close discarded NO");
             Require(code == ErrNotRunning, "close succeeded after the answer");
         } else {
-            Require(state == ModalDialogState::Closed && code == 0 && result.button_id == MsgDialog::ButtonIdOk, "close lost to late input");
+            Require(state == ModalDialogState::Closed && code == 0 && result.result == 0 && result.button_id == 0, "close lost to late input");
         }
     }
     player.join();
@@ -301,6 +333,7 @@ void LogTextSanitization() {
 
 int main() {
     Results();
+    WithoutStatusPoll();
     ClosePreservesConcurrentAnswer();
     Headless();
     Shown();

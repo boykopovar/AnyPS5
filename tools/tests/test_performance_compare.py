@@ -182,6 +182,17 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(phases["steady"]["change"], 0)
         self.assertNotIn("other", phases)
 
+    def test_rank_changes_compare_phase_totals_at_the_same_precision(self):
+        self.baseline.update(presents=1000, top_phases_ms_per_frame={"falling": 0.001},
+                             phase_totals_ms={"falling": 0.600, "rising": 0.400})
+        self.candidate.update(presents=500, top_phases_ms_per_frame={"rising": 0.000},
+                              phase_totals_ms={"falling": 0.100, "rising": 0.200})
+        phases = performance_compare.compare(self.baseline, self.candidate)["top_phases_ms_per_frame"]
+        self.assertEqual(phases["rising"], {"baseline": 0.0004, "candidate": 0.0004, "change": 0, "change_pct": 0})
+        self.assertEqual(phases["falling"]["baseline"], 0.0006)
+        self.assertEqual(phases["falling"]["candidate"], 0.0002)
+        self.assertAlmostEqual(phases["falling"]["change_pct"], -200 / 3)
+
     def test_exact_trace_selection_does_not_pick_the_last_session(self):
         self.write(self.before, self.baseline, self.candidate)
         self.write(self.after, self.candidate, self.baseline)

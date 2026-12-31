@@ -7,6 +7,7 @@
 #include <string_view>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -616,15 +617,19 @@ PadInputState PadInput::sampleController(int slot) {
     const auto type = SDL_GameControllerGetType(controller);
     const bool hasTouchpadButton = (type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5)
         && SDL_GameControllerHasButton(controller, SDL_CONTROLLER_BUTTON_TOUCHPAD) == SDL_TRUE;
-    bool touchpadButtonPressed = false;
+    std::optional<Pad::TouchPosition> touch;
+    const auto press = [&](Pad::ControllerButtonTarget target, bool nativeTouchpad) {
+        result.buttons |= static_cast<std::uint32_t>(target.value);
+        if (target.value != Pad::PadButton::TouchPad) return;
+        if (nativeTouchpad && target.position == Pad::TouchPosition::Center) return;
+        if (!touch || target.position > *touch) touch = target.position;
+    };
     for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
         const auto source = static_cast<SDL_GameControllerButton>(index);
         const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->ControllerButton(slot, index).value_or(defaultButton);
-        if (button == Pad::PadButton::None || !slots[slot].hostButtons[index]) continue;
-        result.buttons |= static_cast<std::uint32_t>(button);
-        touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
+        if (slots[slot].hostButtons[index]) press(button, source == SDL_CONTROLLER_BUTTON_TOUCHPAD);
     }
 
     std::array<int, 4> stickAxes{};
@@ -646,8 +651,7 @@ PadInputState PadInput::sampleController(int slot) {
         } else if (target.button == Pad::PadButton::R2) {
             analogR2 = std::max(analogR2, travel);
         } else if (travel >= TriggerButtonThreshold) {
-            result.buttons |= static_cast<std::uint32_t>(target.button);
-            touchpadButtonPressed |= target.button == Pad::PadButton::TouchPad;
+            press(target.button, false);
         }
     }
     result.analogButtonsL2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0 ? 255 : analogL2;
@@ -688,9 +692,12 @@ PadInputState PadInput::sampleController(int slot) {
             result.touch[finger].y = static_cast<std::uint16_t>(std::clamp(y, 0.0f, 1.0f) * (kTouchPadHeight - 1));
         }
     }
-    slots[slot].touchFromButton = touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active;
+    slots[slot].touchFromButton = touch && !result.touch[0].active && !result.touch[1].active;
     if (slots[slot].touchFromButton) {
-        result.touch[0] = {true, kTouchPadWidth / 2, kTouchPadHeight / 2, 0};
+        std::uint16_t x = kTouchPadWidth / 2;
+        if (*touch == Pad::TouchPosition::Left) x = kTouchPadWidth / 4;
+        if (*touch == Pad::TouchPosition::Right) x = kTouchPadWidth * 3 / 4;
+        result.touch[0] = {true, x, kTouchPadHeight / 2, 0};
     }
     return result;
 }
@@ -706,6 +713,9 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == event.cdevice.which) {
                 closeController(slot);
                 publish(window.FrameNumber(), slot);
+                for (int device = 0; device < SDL_NumJoysticks(); ++device) {
+                    if (SDL_JoystickGetDeviceInstanceID(device) != event.cdevice.which) openController(device);
+                }
                 break;
             }
         }
@@ -874,7 +884,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
 
 void PadInput::publish(std::uint64_t frame, int slot) {
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
-    auto controller = slots[slot].state;
+    auto controller = slots[slot].state.TakeForPublication();
     if (slots[slot].touchFromButton && (slots[slot].heldThroughCapture & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
         const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};
