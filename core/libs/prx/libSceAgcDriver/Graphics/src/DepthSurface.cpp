@@ -5982,10 +5982,14 @@ void publishOwedStencilBaselines() {
 
 void noteStalePlane(std::uint64_t begin, std::uint64_t end) {
     auto& planes = stalePlanes();
-    bool first = false;
     {
         std::lock_guard lock(planes.mutex);
         if (std::find(planes.ranges.begin(), planes.ranges.end(), std::pair{begin, end}) != planes.ranges.end()) return;
+    }
+    bool first = false;
+    {
+        const MapImportGate::PublishHold publication(begin, end - begin);
+        std::lock_guard lock(planes.mutex);
         first = planes.ranges.empty();
         planes.ranges.emplace_back(begin, end);
         publishStaleHull(planes);

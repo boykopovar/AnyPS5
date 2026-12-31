@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -448,8 +449,41 @@ bool FailedLoadLeavesWatch(Fixture& fixture, bool ownStore) {
     return true;
 }
 
-void DebtWaitsForImport(Fixture& fixture) {
+void PublicationWaitsForImport(std::pair<std::uint64_t, std::uint64_t> range, const std::string& what, const std::function<void()>& publish) {
     namespace Gate = AgcDriver::Graphics::MapImportGate;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{range};
+    const auto needed = [&] { return AgcDriver::Graphics::StencilUnwatchLocksGpu(plane); };
+    Require(!needed(), what + " was published before the map-time import");
+    std::atomic<bool> held{false};
+    bool waited = false;
+    bool published = false;
+    std::jthread import([&] {
+        const Gate::ImportHold hold(Gate::StripesOf(range.first, range.second));
+        held.store(true, std::memory_order_release);
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!waited && !needed() && std::chrono::steady_clock::now() < limit) {
+            waited = Gate::WaitingPublishersForTest() != 0u;
+            std::this_thread::yield();
+        }
+        published = needed();
+    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    publish();
+    import.join();
+    Require(!published, what + " was published while a map-time import that had asked for it was running");
+    Require(waited, what + " did not wait for a map-time import");
+}
+
+void DrawnPlaneWaitsForImport(Fixture& fixture) {
+    fixture.WriteDepth(0u, 0u, 0.25f);
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Depth(0u), DepthBytes));
+    fixture.device.WaitIdle();
+    PublicationWaitsForImport({fixture.Depth(0u), fixture.Depth(0u) + DepthBytes}, "a drawn depth plane", [&] { fixture.WriteDepth(0u, 0u, 0.75f); });
+    const auto kept = fixture.DepthTexelsEqual(0u, 0u, 0.75f);
+    Require(kept == Texels, std::to_string(kept) + " of " + std::to_string(Texels) + " samples keep the depth drawn beside a map-time import");
+}
+
+void DebtWaitsForImport(Fixture& fixture) {
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
     const auto owed = [&] { return AgcDriver::Graphics::StencilUnwatchLocksGpu(plane); };
     const auto surface = fixture.Surface(0u);
@@ -459,24 +493,8 @@ void DebtWaitsForImport(Fixture& fixture) {
     Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block) && !owed(), "the stencil plane is not write-watched without a debt");
     std::memset(reinterpret_cast<void*>(fixture.Stencil()), 33, Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    std::atomic<bool> held{false};
-    bool waited = false;
-    bool published = false;
-    std::thread import([&] {
-        const Gate::ImportHold hold(Gate::StripesOf(plane[0].first, plane[0].second));
-        held.store(true, std::memory_order_release);
-        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!waited && !owed() && std::chrono::steady_clock::now() < limit) {
-            waited = Gate::WaitingPublishersForTest() != 0u;
-            std::this_thread::yield();
-        }
-        published = owed();
-    });
-    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
-    const auto tested = fixture.Draw(surface, Fixture::Options(33u, false));
-    import.join();
-    Require(!published, "a stencil plane took on a debt while a map-time import that had checked for one was running");
-    Require(waited, "the load of a stencil plane took on no debt beside a map-time import");
+    std::uint32_t tested = 0u;
+    PublicationWaitsForImport(plane[0], "the debt of a loaded stencil plane", [&] { tested = fixture.Draw(surface, Fixture::Options(33u, false)); });
     Require(owed() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "a loaded stencil plane that is still write-watched owes no baseline");
     Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see the CPU store loaded beside a map-time import");
 }
@@ -686,7 +704,8 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
             TakenFromOtherSwizzle(fixture, mode);
-        } else if (mode == "clear") PendingClear(fixture);
+        } else if (mode == "drawn_waits_for_import") DrawnPlaneWaitsForImport(fixture);
+        else if (mode == "clear") PendingClear(fixture);
         else if (mode == "independent") {
             Independent(fixture);
             RegisteredAgain(fixture);
