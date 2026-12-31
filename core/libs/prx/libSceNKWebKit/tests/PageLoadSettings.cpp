@@ -201,8 +201,7 @@ void TestPagesWithAPolicy() {
         RequireText(TitleOf(scene), "Policy");
         RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
         const Owned alternate(WKStringCreateWithUTF8CString(body.c_str())), shown(WKPageCopyActiveURL(scene.page));
-        WKPageLoadAlternateHTMLString(scene.page, alternate.Get(), shown.Get(), shown.Get());
-        RequireText(scene.NextStop(), script);
+        RequireText(Stopped([&] { WKPageLoadAlternateHTMLString(scene.page, alternate.Get(), shown.Get(), shown.Get()); }), "WKPageLoadAlternateHTMLString: a document with the element script not implemented");
     }
     {
         NetworkScene scene;
