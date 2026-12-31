@@ -17,7 +17,7 @@ struct PipelineSpecializationConstant {
 namespace PipelineSpecialization {
 
 inline constexpr std::uint32_t CompareBase = 49152u;
-inline constexpr std::uint32_t CompareWords = 6u;
+inline constexpr std::uint32_t CompareWords = 3u;
 inline constexpr std::uint32_t BufferBase = 0u;
 inline constexpr std::uint32_t BufferWords = 4u;
 inline constexpr std::uint32_t ImageBase = 1024u;
@@ -59,6 +59,7 @@ inline constexpr std::uint32_t CubeFaceLimitBase = 8448u;
 inline constexpr std::uint32_t DescriptorQueryBase = 8704u;
 inline constexpr std::uint32_t StoreQuantizeBase = 12288u;
 inline constexpr std::uint32_t StoreQuantizeWords = 4u;
+inline constexpr std::uint32_t StoreChannelsBase = 12800u;
 inline constexpr std::uint32_t DescriptorIndexBase = 16384u;
 inline constexpr std::uint32_t DescriptorIndexStride = 256u;
 inline constexpr std::uint32_t FoldOffsetBase = 59456u;

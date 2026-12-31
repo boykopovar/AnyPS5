@@ -54,8 +54,8 @@ class VertexBufferFormats;
 
 class PipelineCacheSynchronization {
 public:
-    using PipelineUseLock = std::shared_lock<std::shared_mutex>;
-    using SnapshotLock = std::unique_lock<std::shared_mutex>;
+    using PipelineUseLock = std::shared_lock<PrimedSharedMutex>;
+    using SnapshotLock = std::unique_lock<PrimedSharedMutex>;
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
@@ -356,6 +356,7 @@ struct Context {
     bool independentBlend = false;
     bool samplerFilterMinmax = false;
     bool samplerFilterMinmaxAcrossMips = false;
+    bool speculatesPointerLoads = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
     bool borderColorSwizzle = false;

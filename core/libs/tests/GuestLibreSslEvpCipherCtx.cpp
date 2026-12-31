@@ -1,8 +1,10 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -1607,6 +1609,261 @@ static void TestGuestPointers() {
 #endif
 }
 
+template<typename TAction> static void RequireGuestFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        Require(errno == 71, location);
+        Require(std::string(error.what()).find(function) != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+static void FillBytes(unsigned char* destination, const unsigned char* source, std::size_t size) {
+    std::memcpy(destination, source, size);
+}
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+static void TestUpdateFinalGuestPointers() {
+    const auto cipher = XorBlockCipher();
+    const auto* descriptor = EvpCipher(&cipher);
+    unsigned char context[ContextBytes] {};
+    unsigned char input[16];
+    unsigned char output[32];
+    int outl = 0x1234;
+    FillBytes(input, Pattern(16, 9).data(), sizeof(input));
+    std::memset(output, 0x5a, sizeof(output));
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    Require(EVP_EncryptUpdate_nid_postfix(Context(context), output, &outl, input, 16) == 1 && outl == 16);
+    Require(EVP_EncryptFinal_ex_nid_postfix(Context(context), output, &outl) == 1);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    auto* unmappedCtx = reinterpret_cast<LibreSslEvpCipherCtx*>(std::uintptr_t{0x10});
+    auto* unmappedOut = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+    auto* unmappedIn = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    auto* unmappedOutl = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    unsigned char snapshot[32];
+    std::memcpy(snapshot, output, sizeof(snapshot));
+
+    const Update updates[] = {EVP_EncryptUpdate_nid_postfix, EVP_DecryptUpdate_nid_postfix};
+    const Final finals[] = {EVP_EncryptFinal_ex_nid_postfix, EVP_DecryptFinal_ex_nid_postfix};
+    const char* updateNames[] = {"EVP_EncryptUpdate_nid_postfix", "EVP_DecryptUpdate_nid_postfix"};
+    const char* finalNames[] = {"EVP_EncryptFinal_ex_nid_postfix", "EVP_DecryptFinal_ex_nid_postfix"};
+
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    std::memset(output, 0x5a, sizeof(output));
+    std::memcpy(snapshot, output, sizeof(snapshot));
+    for (std::size_t index = 0; index < 2; ++index) {
+        std::memset(output, 0x5a, sizeof(output));
+        std::memcpy(snapshot, output, sizeof(snapshot));
+        outl = 0x1234;
+        RequireGuestFault([&] { updates[index](unmappedCtx, output, &outl, input, 16); }, updateNames[index]);
+        Require(outl == 0x1234 && std::memcmp(snapshot, output, sizeof(snapshot)) == 0);
+        RequireGuestFault([&] { updates[index](Context(context), output, unmappedOutl, input, 16); }, updateNames[index]);
+        std::memcpy(snapshot, output, sizeof(snapshot));
+        outl = 0x1234;
+        RequireGuestFault([&] { updates[index](Context(context), unmappedOut, &outl, input, 16); }, updateNames[index]);
+        Require(outl == 0x1234 && std::memcmp(snapshot, output, sizeof(snapshot)) == 0);
+        RequireGuestFault([&] { updates[index](Context(context), output, &outl, unmappedIn, 16); }, updateNames[index]);
+        Require(outl == 0x1234 && std::memcmp(snapshot, output, sizeof(snapshot)) == 0);
+        RequireGuestFault([&] { finals[index](unmappedCtx, output, &outl); }, finalNames[index]);
+        Require(std::memcmp(snapshot, output, sizeof(snapshot)) == 0);
+        RequireGuestFault([&] { finals[index](Context(context), output, unmappedOutl); }, finalNames[index]);
+        std::memcpy(snapshot, output, sizeof(snapshot));
+        if (index == 0) RequireGuestFault([&] { finals[index](Context(context), unmappedOut, &outl); }, finalNames[index]);
+        Require(std::memcmp(snapshot, output, sizeof(snapshot)) == 0);
+    }
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+    unsigned char encrypted[32];
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    Require(EVP_EncryptUpdate_nid_postfix(Context(context), encrypted, &outl, input, 5) == 1 && outl == 0);
+    Require(EVP_EncryptFinal_ex_nid_postfix(Context(context), encrypted, &outl) == 1 && outl == 16);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+    Require(EVP_DecryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    Require(EVP_DecryptUpdate_nid_postfix(Context(context), output, &outl, encrypted, 16) == 1);
+    std::memcpy(snapshot, output, sizeof(snapshot));
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_DecryptFinal_ex_nid_postfix(Context(context), unmappedOut, &outl); }, "EVP_DecryptFinal_ex_nid_postfix");
+    Require(outl == 0 && std::memcmp(snapshot, output, sizeof(snapshot)) == 0);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    GuardedBuffer readOnlyOut;
+    GuardedBuffer readOnlyOutl;
+    GuardedBuffer readOnlyCtx;
+    GuardedBuffer straddlingIn;
+    GuardedBuffer straddlingOut;
+    GuardedBuffer straddlingOutl;
+    GuardedBuffer straddlingCtx;
+    unsigned char* const guardedOut = readOnlyOut.Front();
+    std::memset(guardedOut, 0x3c, 32);
+    unsigned char guardedOutSnapshot[32];
+    std::memcpy(guardedOutSnapshot, guardedOut, sizeof(guardedOutSnapshot));
+    readOnlyOut.ReadOnly();
+    int* const guardedOutl = readOnlyOutl.Front<int>();
+    *guardedOutl = 0x1234;
+    readOnlyOutl.ReadOnly();
+
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(context), guardedOut, &outl, input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(outl == 0x1234);
+    RequireGuestFault([&] { EVP_DecryptUpdate_nid_postfix(Context(context), guardedOut, &outl, input, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(context), output, guardedOutl, input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(*guardedOutl == 0x1234 && std::memcmp(guardedOutSnapshot, guardedOut, sizeof(guardedOutSnapshot)) == 0);
+    RequireGuestFault([&] { EVP_EncryptFinal_ex_nid_postfix(Context(context), guardedOut, &outl); }, "EVP_EncryptFinal_ex_nid_postfix");
+    RequireGuestFault([&] { EVP_DecryptFinal_ex_nid_postfix(Context(context), output, guardedOutl); }, "EVP_DecryptFinal_ex_nid_postfix");
+    Require(*guardedOutl == 0x1234);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    unsigned char* const ctxBytes = readOnlyCtx.Front();
+    std::memset(ctxBytes, 0, ContextBytes);
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(ctxBytes), descriptor, nullptr, XorKey, nullptr) == 1);
+    unsigned char ctxSnapshot[ContextBytes];
+    std::memcpy(ctxSnapshot, ctxBytes, sizeof(ctxSnapshot));
+    readOnlyCtx.ReadOnly();
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(ctxBytes), output, &outl, input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_DecryptUpdate_nid_postfix(Context(ctxBytes), output, &outl, input, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_EncryptFinal_ex_nid_postfix(Context(ctxBytes), output, &outl); }, "EVP_EncryptFinal_ex_nid_postfix");
+    Require(std::memcmp(ctxSnapshot, ctxBytes, sizeof(ctxSnapshot)) == 0);
+
+    const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+    unsigned char* const splitInPages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    unsigned char* const splitOutPages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    unsigned char* const splitOutlPages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    unsigned char* const splitCtxPages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(splitInPages != nullptr && splitOutPages != nullptr && splitOutlPages != nullptr && splitCtxPages != nullptr);
+#else
+    unsigned char* const splitInPages = static_cast<unsigned char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    unsigned char* const splitOutPages = static_cast<unsigned char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    unsigned char* const splitOutlPages = static_cast<unsigned char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    unsigned char* const splitCtxPages = static_cast<unsigned char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(splitInPages != MAP_FAILED && splitOutPages != MAP_FAILED && splitOutlPages != MAP_FAILED && splitCtxPages != MAP_FAILED);
+#endif
+    unsigned char* const splitIn = splitInPages + pageSize - 8;
+    FillBytes(splitIn, input, 16);
+    unsigned char* const splitOut = splitOutPages + pageSize - 8;
+    std::memset(splitOut, 0x5a, 16);
+    int splitOutlStorage = -1;
+    auto* const splitOutl = reinterpret_cast<int*>(splitOutlPages + pageSize - 2);
+    std::memcpy(splitOutl, &splitOutlStorage, sizeof(splitOutlStorage));
+    unsigned char* const splitCtx = splitCtxPages + pageSize - 80;
+    std::memset(splitCtx, 0, ContextBytes);
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(splitCtx), descriptor, nullptr, XorKey, nullptr) == 1);
+    splitOutlStorage = -1;
+    std::memcpy(splitOutl, &splitOutlStorage, sizeof(splitOutlStorage));
+    Require(EVP_EncryptUpdate_nid_postfix(Context(splitCtx), splitOut, splitOutl, splitIn, 16) == 1);
+    std::memcpy(&splitOutlStorage, splitOutl, sizeof(splitOutlStorage));
+    Require(splitOutlStorage == 16);
+    std::memset(splitCtx, 0, ContextBytes);
+    Require(EVP_DecryptInit_ex_nid_postfix(Context(splitCtx), descriptor, nullptr, XorKey, nullptr) == 1);
+    Require(EVP_CIPHER_CTX_set_padding_nid_postfix(Context(splitCtx), 0) == 1);
+    splitOutlStorage = -1;
+    std::memcpy(splitOutl, &splitOutlStorage, sizeof(splitOutlStorage));
+    Require(EVP_DecryptUpdate_nid_postfix(Context(splitCtx), splitOut, splitOutl, splitIn, 16) == 1);
+    std::memcpy(&splitOutlStorage, splitOutl, sizeof(splitOutlStorage));
+    Require(splitOutlStorage == 16);
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    splitOutlStorage = -1;
+    std::memcpy(splitOutl, &splitOutlStorage, sizeof(splitOutlStorage));
+    Require(EVP_EncryptUpdate_nid_postfix(Context(context), splitOut, splitOutl, splitIn, 5) == 1);
+    std::memcpy(&splitOutlStorage, splitOutl, sizeof(splitOutlStorage));
+    Require(splitOutlStorage == 0);
+    Require(EVP_EncryptFinal_ex_nid_postfix(Context(context), splitOut, splitOutl) == 1);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+#ifdef _WIN32
+    VirtualFree(splitInPages, 0, MEM_RELEASE);
+    VirtualFree(splitOutPages, 0, MEM_RELEASE);
+    VirtualFree(splitOutlPages, 0, MEM_RELEASE);
+    VirtualFree(splitCtxPages, 0, MEM_RELEASE);
+#else
+    munmap(splitInPages, pageSize * 2);
+    munmap(splitOutPages, pageSize * 2);
+    munmap(splitOutlPages, pageSize * 2);
+    munmap(splitCtxPages, pageSize * 2);
+#endif
+
+    unsigned char* const tornIn = straddlingIn.Front() + pageSize - 8;
+    FillBytes(tornIn, input, 8);
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    outl = 0x1234;
+    std::memset(output, 0x5a, sizeof(output));
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(context), output, &outl, tornIn, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(outl == 0x1234);
+    for (unsigned char byte : output) Require(byte == 0x5a);
+    RequireGuestFault([&] { EVP_DecryptUpdate_nid_postfix(Context(context), output, &outl, tornIn, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    unsigned char* const tornOut = straddlingOut.Front() + pageSize - 8;
+    std::memset(tornOut, 0x7e, 8);
+    unsigned char tornOutSnapshot[8];
+    std::memcpy(tornOutSnapshot, tornOut, sizeof(tornOutSnapshot));
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(context), tornOut, &outl, input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(outl == 0x1234 && std::memcmp(tornOutSnapshot, tornOut, sizeof(tornOutSnapshot)) == 0);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    unsigned char* const tornCtx = straddlingCtx.Front() + pageSize - 4;
+    std::memset(tornCtx, 0, 4);
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(tornCtx), output, &outl, input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_DecryptUpdate_nid_postfix(Context(tornCtx), output, &outl, input, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_EncryptFinal_ex_nid_postfix(Context(tornCtx), output, &outl); }, "EVP_EncryptFinal_ex_nid_postfix");
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_DecryptFinal_ex_nid_postfix(Context(tornCtx), output, &outl); }, "EVP_DecryptFinal_ex_nid_postfix");
+
+    RequireGuestFault([&] { EVP_CipherUpdate_nid_postfix(unmappedCtx, output, &outl, input, 16); }, "EVP_CipherUpdate_nid_postfix");
+    RequireGuestFault([&] { EVP_CipherFinal_ex_nid_postfix(unmappedCtx, output, &outl); }, "EVP_CipherFinal_ex_nid_postfix");
+
+    GuardedBuffer tornOutl;
+    unsigned char* const tornOutlBytes = tornOutl.Front() + pageSize - 2;
+    const int tornSeed = 0x1234;
+    std::memcpy(tornOutlBytes, &tornSeed, 2);
+    unsigned char tornOutlPrefix[2];
+    std::memcpy(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix));
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(context), descriptor, nullptr, XorKey, nullptr) == 1);
+    std::memset(output, 0x5a, sizeof(output));
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(context), output, reinterpret_cast<int*>(tornOutlBytes), input, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(std::memcmp(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix)) == 0);
+    RequireGuestFault([&] { EVP_DecryptUpdate_nid_postfix(Context(context), output, reinterpret_cast<int*>(tornOutlBytes), input, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    Require(std::memcmp(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix)) == 0);
+    RequireGuestFault([&] { EVP_EncryptFinal_ex_nid_postfix(Context(context), output, reinterpret_cast<int*>(tornOutlBytes)); }, "EVP_EncryptFinal_ex_nid_postfix");
+    Require(std::memcmp(tornOutlPrefix, tornOutlBytes, sizeof(tornOutlPrefix)) == 0);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+
+    const auto* wrap = reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_wrap_nid_postfix());
+    const auto wrapKey = Hex("000102030405060708090a0b0c0d0e0f");
+    unsigned char wrapContext[ContextBytes] {};
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(wrapContext), wrap, nullptr, nullptr, nullptr) == 0);
+    SetFlags(wrapContext, 1);
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(wrapContext), wrap, nullptr, wrapKey.data(), nullptr) == 1);
+    int wrapLength = 0x1234;
+    Require(EVP_EncryptUpdate_nid_postfix(Context(wrapContext), nullptr, &wrapLength, unmappedIn, 16) == 1 && wrapLength == 24);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(wrapContext)) == 1);
+
+    const auto* gcm = reinterpret_cast<const LibreSslEvpCipher*>(EVP_aes_128_gcm_nid_postfix());
+    const auto gcmKey = Hex(Sp80038aKey128);
+    const auto gcmIv = Hex("000102030405060708090a0b0c0d0e0f");
+    unsigned char gcmContext[ContextBytes] {};
+    Require(EVP_EncryptInit_ex_nid_postfix(Context(gcmContext), gcm, nullptr, gcmKey.data(), gcmIv.data()) == 1);
+    outl = 0x1234;
+    RequireGuestFault([&] { EVP_EncryptUpdate_nid_postfix(Context(gcmContext), nullptr, &outl, unmappedIn, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    Require(outl == 0x1234);
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(gcmContext)) == 1);
+}
+
 int main() {
     InitializeHeap();
     TestInit();
@@ -1638,5 +1895,6 @@ int main() {
     TestEvpCleanup();
     TestInPlaceOverlapAndDecryptFailure();
     TestGuestPointers();
+    TestUpdateFinalGuestPointers();
     return 0;
 }

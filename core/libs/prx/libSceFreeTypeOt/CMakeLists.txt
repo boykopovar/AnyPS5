@@ -1,6 +1,6 @@
 add_library(libSceFreeTypeOt SHARED EXCLUDE_FROM_ALL Export.cpp ../libSceFreeType/src/OutlineBorders.cpp
         ../libSceFreeType/src/OutlineDecompose.cpp ../libSceFreeType/src/OutlineCopy.cpp
-        ../libSceFreeType/src/MemoryRecord.cpp)
+        ../libSceFreeType/src/MemoryRecord.cpp ../libSceFreeType/src/ClassicTrueType.cpp)
 target_include_directories(libSceFreeTypeOt PRIVATE ${LIBS_INCLUDE_DIR})
 include("${CMAKE_CURRENT_LIST_DIR}/Stream.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ModuleService.cmake")
@@ -233,7 +233,7 @@ target_sources(libSceFreeTypeOt PRIVATE src/TrueTypeSize.cpp)
 if(BUILD_TESTING)
     add_test_executable(guest_freetype_ot_system_tests ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOtSystem.cpp)
     target_include_directories(guest_freetype_ot_system_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_freetype_ot_system_tests PRIVATE libSceFreeTypeOt libc)
+    target_link_libraries(guest_freetype_ot_system_tests PRIVATE libSceFreeTypeOt libc zarchive)
     configure_windows_unwind(guest_freetype_ot_system_tests)
     add_test(NAME guest_freetype_ot_system COMMAND guest_freetype_ot_system_tests)
     set_tests_properties(guest_freetype_ot_system PROPERTIES TIMEOUT 20)
