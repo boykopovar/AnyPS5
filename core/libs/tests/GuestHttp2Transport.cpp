@@ -3779,6 +3779,14 @@ private:
     std::atomic<bool> stop{false};
     std::thread worker;
 
+    static bool Complete(const std::string& request) {
+        const auto end = request.find("\r\n\r\n");
+        if (end == std::string::npos) return false;
+        const std::string name = "\r\nContent-Length: ";
+        const auto length = request.find(name);
+        return length >= end || request.size() - end - 4 >= std::stoul(request.substr(length + name.size()));
+    }
+
     void Serve() {
         for (const auto& reply : replies) {
             while (mbedtls_net_poll(&listener.socket, MBEDTLS_NET_POLL_READ, 10) == 0) if (stop) return;
@@ -3787,7 +3795,7 @@ private:
             Require(mbedtls_net_accept(&listener.socket, &client, nullptr, 0, nullptr) == 0, "script accept");
             std::string request;
             std::array<unsigned char, 1024> buffer{};
-            while (request.find("\r\n\r\n") == std::string::npos) {
+            while (!Complete(request)) {
                 const int count = mbedtls_net_recv_timeout(&client, buffer.data(), buffer.size(), 5000);
                 Require(count > 0, "script request");
                 request.append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(count));
@@ -4056,6 +4064,7 @@ void Authentication(int ssl) {
         LoginClient client(ssl);
         client.Create(server.Url(), "POST", 4);
         Require(Throws([&] { sceHttp2SendRequest(client.request, "body", 4); }) && client.login.calls.empty(), "authentication of an upload");
+        Require(server.Requests().at(0).ends_with("\r\n\r\nbody"), "a refused upload is read before the reply");
     }
     for (const bool quality : {false, true}) {
         DigestLogin(ssl, "", MBEDTLS_MD_MD5, false, quality);
