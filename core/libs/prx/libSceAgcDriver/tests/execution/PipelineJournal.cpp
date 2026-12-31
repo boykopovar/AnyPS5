@@ -810,8 +810,10 @@ int BindlessSwitchTests() {
         unregistered.bindlessHeap = true;
         namespace Heap = ShaderRecompiler::BindlessImageAbi;
         const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(compute.data));
-        unregistered.bindlessTables.push_back({base, 1u, 32u,
+        auto registrations = unregistered.bindlessTables.Values();
+        registrations.push_back({base, 1u, 32u,
             Heap::TableUses(std::vector<Heap::TableUse>{{0x121e17e51ull, Heap::NoSamplerClass, {}}}), 8u});
+        unregistered.bindlessTables = Heap::TableRegistrations(std::move(registrations));
         const std::array<AgcDriver::Graphics::CompiledShader, 1> unregisteredStages{{{ShaderRecompiler::ShaderStage::Compute, &unregistered, 0}}};
         AgcDriver::Graphics::RecordComputePipeline(unregistered, AgcDriver::Graphics::PushConstantStages(unregisteredStages) != 0u);
         std::memset(target.data, 0, target.bytes);

@@ -1043,7 +1043,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
     });
     writer.Value(invocation.imageTableShader);
     writer.Value(invocation.imageTableFaults);
-    writer.List(invocation.bindlessTables, [](Writer& out, const BindlessImageAbi::TableRegistration& table) {
+    writer.List(invocation.bindlessTables.Values(), [](Writer& out, const BindlessImageAbi::TableRegistration& table) {
         out.Value(table.base);
         out.Value(table.records);
         out.Value(table.stride);
@@ -1103,7 +1103,8 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
     std::set<BindlessImageAbi::TableUses> useLists;
-    reader.List(invocation.bindlessTables, 24, [&](Reader& in, BindlessImageAbi::TableRegistration& table) {
+    std::vector<BindlessImageAbi::TableRegistration> registrations;
+    reader.List(registrations, 24, [&](Reader& in, BindlessImageAbi::TableRegistration& table) {
         in.Value(table.base);
         in.Value(table.records);
         in.Value(table.stride);
@@ -1116,6 +1117,7 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
         table.uses = *useLists.emplace(std::move(uses)).first;
         in.Value(table.dwords);
     });
+    invocation.bindlessTables = BindlessImageAbi::TableRegistrations(std::move(registrations));
 }
 
 void encodeLayout(Writer& writer, const IrBindingLayout& layout) {

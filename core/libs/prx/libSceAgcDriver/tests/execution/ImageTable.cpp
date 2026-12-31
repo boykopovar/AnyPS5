@@ -911,7 +911,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.imageTableRanges = result.imageTableRanges;
     outcome.imageTableReadRanges = result.imageTableReadRanges;
     outcome.bindlessHeap = result.bindlessHeap;
-    outcome.bindlessTables = result.bindlessTables;
+    outcome.bindlessTables = result.bindlessTables.Values();
     if (result.bindlessHeap) {
         RequireMissRingStoresExempt(result.spirv.Words());
         std::set<std::uint32_t> recordingLookup;
@@ -4947,7 +4947,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     result.vertexHeap = vertexResult.bindlessHeap;
     result.pixelHeap = pixelResult.bindlessHeap;
     result.pixelTableRegistrations = pixelResult.bindlessTables.size();
-    result.pixelTables = pixelResult.bindlessTables;
+    result.pixelTables = pixelResult.bindlessTables.Values();
     ForEachSpirvInstruction(pixelResult.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t>) {
         if (opcode == SpirvQuadBroadcast) ++result.quadBroadcasts;
     });

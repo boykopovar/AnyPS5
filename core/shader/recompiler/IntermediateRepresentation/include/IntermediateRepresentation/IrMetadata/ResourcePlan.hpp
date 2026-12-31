@@ -76,6 +76,8 @@ public:
     [[nodiscard]] std::span<const T> Span() const { return {data(), size()}; }
     [[nodiscard]] std::vector<T> Copy() const { return {begin(), end()}; }
     [[nodiscard]] bool Shares(const SharedValues& other) const { return block == other.block; }
+    [[nodiscard]] std::weak_ptr<const void> Identity() const { return block; }
+    [[nodiscard]] bool Shares(const std::weak_ptr<const void>& identity) const { return !identity.owner_before(block) && !block.owner_before(identity); }
 
     [[nodiscard]] std::uint64_t Hash() const {
         constexpr std::uint64_t Basis = 0xcbf29ce484222325ull;
