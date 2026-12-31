@@ -252,7 +252,7 @@ void APS5_VABI _ZNSt8_LocinfoC1ERKSs_nid_postfix(GuestLocale::LocinfoStorage* se
     GuestLocale::String name{};
     if (localeName == nullptr || !GuestCopyIn_nid_no_patch(&name, localeName, sizeof(name)))
         throw std::invalid_argument("_Locinfo: unreadable locale name string");
-    const char* text = name.capacity > GuestLocale::StringInlineCapacity ? name.pointer : localeName->buffer;
+    const char* text = name.capacity > GuestLocale::StringInlineCapacity ? name.pointer : name.buffer;
     _ZNSt8_LocinfoC1EPKc_nid_postfix(self, text);
 }
 

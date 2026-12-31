@@ -8,6 +8,10 @@
 
 namespace NKWebKit::WebCoreAbi {
 
+enum class InputMode : std::uint8_t { Unspecified, None, Text, Telephone, Url, Email, Numeric, Decimal, Search };
+
+enum class EnterKeyHint : std::uint8_t { Unspecified, Enter, Done, Go, Next, Previous, Search, Send };
+
 struct Attr : Node {
     Element* element;
     WebCore::QualifiedNameImpl* name;
@@ -32,6 +36,11 @@ struct DOMTokenList {
 struct IntPoint {
     std::int32_t x{};
     std::int32_t y{};
+};
+
+struct AutofillData {
+    WtfAbi::AtomString fieldName;
+    WtfAbi::String idlExposedValue;
 };
 
 constexpr std::int32_t LayoutUnitDenominator = 64;

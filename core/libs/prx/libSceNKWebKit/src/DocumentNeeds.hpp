@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace NKWebKit {
 
@@ -13,6 +14,7 @@ struct DocumentSettings {
     bool isScriptingEnabled = false;
     bool isHttpEquivEnabled = false;
     Dom::OriginSettings origin{};
+    std::vector<std::string> secureSchemes{};
 
     bool operator==(const DocumentSettings&) const = default;
 };

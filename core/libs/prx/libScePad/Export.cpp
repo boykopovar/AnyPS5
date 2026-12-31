@@ -19,6 +19,8 @@
 #include "prx/libkernel_sys/libkernel_sys.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/include/VrControllerState.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 
 static_assert(sizeof(PadVrControllerData) == 104);
 static_assert(offsetof(PadVrControllerData, triggers) == 8);
@@ -211,6 +213,36 @@ int VrControllerHandleStatus() {
     return Pad::IsInitialized() ? PAD_ERROR_INVALID_HANDLE : PAD_ERROR_NOT_INITIALIZED;
 }
 
+int HeadsetHand(int handle) {
+    const int slot = VrSlotOf(handle);
+    return slot >= 0 && slot < PAD_VR_PORT_TYPE_COUNT && Pad::IsInitialized() && AgcDriverOpenXrSessionActive_nid_no_patch() ? slot : -1;
+}
+
+PadVrControllerData HeadsetControllerData(int hand) {
+    PadVrControllerData state{};
+    state.stick[0] = state.stick[1] = 0x80;
+    state.acceleration[1] = 1.0f;
+    state.orientation[3] = 1.0f;
+    state.connected = 1;
+    state.connectedCount = 2;
+    state.timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    AgcDriverHmdController controller{};
+    if (!AgcDriverHmdController_nid_no_patch(static_cast<std::uint32_t>(hand), &controller)) return state;
+    AgcDriverHmdController other{};
+    static_cast<void>(AgcDriverHmdController_nid_no_patch(static_cast<std::uint32_t>(1 - hand), &other));
+    Pad::FillVrController(state, hand == 0, controller, other);
+    return state;
+}
+
+int VrTriggerEffectStates(int leftHandle, int rightHandle, PadTriggerEffectStateInformation* states) {
+    if (HeadsetHand(leftHandle) < 0 && HeadsetHand(rightHandle) < 0) return VrControllerHandleStatus();
+    const PadTriggerEffectStateInformation off{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(states, &off, sizeof(off));
+    errno = savedErrno;
+    return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
+}
+
 }
 
 static_assert(sizeof(PadUpdateData) == 32776);
@@ -239,18 +271,21 @@ int APS5_VABI scePadClose_nid_postfix(int handle) {
 }
 
 int APS5_VABI scePadVrControllerSetVibration(std::int32_t handle, std::uint8_t intensity) {
-    return VrControllerHandleStatus();
+    const int hand = HeadsetHand(handle);
+    if (hand < 0) return VrControllerHandleStatus();
+    AgcDriverHmdHaptic_nid_no_patch(static_cast<std::uint32_t>(hand), static_cast<float>(intensity) / 255.0f);
+    return PAD_OK;
 }
 
 int APS5_VABI scePadVrControllerSetVibrationMode(std::int32_t handle, std::uint32_t mode) {
     if (mode < 1 || mode > 5) return PAD_ERROR_INVALID_ARG;
     if (mode > 3 && ApplicationCompiledSdkVersion() < PAD_FIVE_VIBRATION_MODES_SDK_VERSION) return PAD_ERROR_INVALID_ARG;
-    return VrControllerHandleStatus();
+    return HeadsetHand(handle) >= 0 ? PAD_OK : VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadVrControllerReadCombinedState(std::int32_t leftHandle, std::int32_t rightHandle, PadVrControllerCombinedState* state) {
+    if (state == nullptr) return PAD_ERROR_INVALID_ARG;
     NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI scePadDeviceClassGetExtendedInformation(int handle, PadDeviceClassExtendedInformation* info) {
@@ -725,29 +760,41 @@ int APS5_VABI scePadVrControllerGetDeviceInformation(std::int32_t handle, PadVrC
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (!KnownHandle(handle) && !RemoteHandle(handle) && !VrHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
  if (!VrHandle(handle) && DeviceOf(handle) == PAD_OK) NotImplemented_nid_no_patch("scePadVrControllerGetDeviceInformation: a handle whose controller is connected");
- PadVrControllerDeviceInformation disconnected{};
- disconnected.connectedCount = Pad::Connection(PortOf(handle)).count;
+ PadVrControllerDeviceInformation local{};
+ local.connectedCount = Pad::Connection(PortOf(handle)).count;
+ if (HeadsetHand(handle) >= 0) {
+  local.connectedCount = 2;
+  local.connected = 1;
+ }
  const int savedErrno = errno;
- const bool copied = GuestCopyOut_nid_no_patch(info, &disconnected, sizeof(disconnected));
+ const bool copied = GuestCopyOut_nid_no_patch(info, &local, sizeof(local));
  errno = savedErrno;
  return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
 }
 
 int APS5_VABI scePadVrControllerRead(std::int32_t handle, PadVrControllerData* data, std::int32_t count) {
  if (data == nullptr || count < 1 || count > 64) return PAD_ERROR_INVALID_ARG;
- return VrControllerHandleStatus();
+ const int hand = HeadsetHand(handle);
+ if (hand < 0) return VrControllerHandleStatus();
+ const PadVrControllerData state = HeadsetControllerData(hand);
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(data, &state, sizeof(state));
+ errno = savedErrno;
+ return copied ? 1 : PAD_ERROR_INVALID_ARG;
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectState(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
  if (states == nullptr) return PAD_ERROR_INVALID_ARG;
- return VrControllerHandleStatus();
+ return VrTriggerEffectStates(leftHandle, rightHandle, states);
 }
 
 int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state) {
  if (state == nullptr) return PAD_ERROR_INVALID_ARG;
+ const int hand = HeadsetHand(handle);
  PadVrControllerData rest{};
  rest.stick[0] = rest.stick[1] = 0x80;
  rest.acceleration[1] = 1.0f;
+ if (hand >= 0) rest = HeadsetControllerData(hand);
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(state, &rest, sizeof(rest));
  errno = savedErrno;
@@ -756,8 +803,8 @@ int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffect(std::int32_t handle, const PadVrTriggerEffect* effect) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (HeadsetHand(handle) < 0) NotImplemented_nid_no_patch(__func__);
+ return PAD_OK;
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffects(std::int32_t leftHandle, std::int32_t rightHandle, const PadVrTriggerEffects* effects) {
@@ -767,7 +814,7 @@ int APS5_VABI scePadVrControllerSetTriggerEffects(std::int32_t leftHandle, std::
  const bool copied = GuestCopyIn_nid_no_patch(&mask, effects, sizeof(mask));
  errno = savedErrno;
  if (!copied || mask < 1 || mask > 3) return PAD_ERROR_INVALID_ARG;
- return VrControllerHandleStatus();
+ return HeadsetHand(leftHandle) >= 0 || HeadsetHand(rightHandle) >= 0 ? PAD_OK : VrControllerHandleStatus();
 }
 
 int APS5_VABI scePadIsRemoteController(int handle, bool* remote) {
@@ -793,7 +840,7 @@ int APS5_VABI scePadUnknown_n3kSX62fgNo() {
 
 int APS5_VABI scePadVrControllerGetTriggerEffectStates(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
     if (states == nullptr) return PAD_ERROR_INVALID_ARG;
-    return VrControllerHandleStatus();
+    return VrTriggerEffectStates(leftHandle, rightHandle, states);
 }
 
 int APS5_VABI scePadGetAccessibilityControllerState(int handle, std::uint32_t* state) {

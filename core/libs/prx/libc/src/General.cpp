@@ -431,6 +431,7 @@ struct WorkingDirectory {
     std::mutex mutex;
     const std::filesystem::path root = InitialWorkingDirectory();
     std::filesystem::path current = root;
+    bool archived = false;
 };
 WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
@@ -952,6 +953,7 @@ int SetLongWorkingDirectory(WorkingDirectory& state, const std::filesystem::path
     const auto relative = target->lexically_relative(*root);
     if (relative.empty() || *relative.begin() == "..") return 45;
     state.current = relative == "." ? state.root : state.root / relative;
+    state.archived = false;
     return 0;
 }
 #endif
@@ -1014,6 +1016,7 @@ int SetWorkingDirectory(WorkingDirectory& state, const std::filesystem::path& re
 #else
     state.current = canonical;
 #endif
+    state.archived = false;
     return 0;
 }
 }
@@ -1813,8 +1816,18 @@ extern "C" int GuestChdir_nid_no_patch(const char* path) {
         std::lock_guard lock(state.mutex);
         const auto aliases = SnapshotAliases();
         const auto resolved = Resolve(state, copy.c_str(), aliases, ModuleLookup::None, true);
-        AppArchiveRefuseOnly_nid_no_patch(resolved, copy.c_str(), "changing the working directory to");
+        if (AppArchiveOnly_nid_no_patch(resolved)) {
+            if (!AppArchiveHasDirectory_nid_no_patch(resolved)) { errno = 20; return -1; }
+            auto directory = resolved.lexically_normal();
+            if (!directory.has_filename()) directory = directory.parent_path();
+            const auto relative = directory.lexically_relative(state.root);
+            if (relative.empty() || *relative.begin() == "..") { errno = 45; return -1; }
+            state.current = std::move(directory);
+            state.archived = true;
+            return 0;
+        }
         const int error = SetWorkingDirectory(state, resolved);
+        if (error == 2 && AppArchiveHasFilePrefix_nid_no_patch(resolved)) { errno = 20; return -1; }
         if (error) { errno = error == 2 ? NotFoundError_nid_no_patch(resolved) : error; return -1; }
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
@@ -1834,10 +1847,11 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         std::lock_guard lock(state.mutex);
         std::error_code error;
 #ifdef _WIN32
-        if (!IsDirectory(state.current, error)) {
+        const bool onDisk = IsDirectory(state.current, error);
 #else
-        if (!std::filesystem::is_directory(ShortHostPath(state, state.current), error)) {
+        const bool onDisk = std::filesystem::is_directory(ShortHostPath(state, state.current), error);
 #endif
+        if (!onDisk && !(state.archived && AppArchiveOnly_nid_no_patch(state.current) && AppArchiveHasDirectory_nid_no_patch(state.current))) {
             errno = error ? DirectoryFailure(error) : 2; return nullptr;
         }
         const auto relative = state.current.lexically_relative(state.root);

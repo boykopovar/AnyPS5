@@ -49,6 +49,7 @@
 
 #include "prx/libSceNKWebKit/src/HtmlAutofill.hpp"
 
+#include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
@@ -116,13 +117,12 @@ bool AreValid(const std::vector<std::u16string>& tokens, bool isHidden) {
 
 }
 
-String AutofillValue(const StringImpl* autocomplete, bool isHidden) {
+WebCoreAbi::AutofillData AutofillDataFor(const StringImpl* autocomplete, bool isHidden, bool isFormOff) {
     const std::vector<std::u16string> tokens = LowercaseTokensOf(autocomplete);
+    if (!AreValid(tokens, isHidden)) return {isHidden ? EmptyAtom() : WtfAbi::AtomString{WtfAbi::AtomFrom(isFormOff ? "off" : "on")}, EmptyAtom().string};
     std::u16string value;
-    if (AreValid(tokens, isHidden)) {
-        for (const std::u16string& token : tokens) value.append(value.empty() ? u"" : u" ").append(token);
-    }
-    return WtfAbi::MakeString(value);
+    for (const std::u16string& token : tokens) value.append(value.empty() ? u"" : u" ").append(token);
+    return {WtfAbi::AtomString{WtfAbi::AtomFrom(tokens.back())}, WtfAbi::MakeString(value)};
 }
 
 }

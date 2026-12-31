@@ -70,6 +70,7 @@ struct KernelEqueueEvent {
     bool forcedOneshot = false;
     bool enabled = true;
     bool queued = false;
+    bool userActiveWhileDisabled = false;
     uint64_t deadlineNs = 0;
     uint64_t intervalNs = 0;
     std::int64_t lowWater = 0;
