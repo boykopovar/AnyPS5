@@ -428,6 +428,7 @@ struct Sock {
     std::uint64_t connectAttempt = 0;
 #endif
     bool aborted = false;
+    std::uint32_t aborts = 0;
     bool unboundReceiveStopped = false;
     bool oobInline = false;
     int reported_error = 0;
@@ -670,13 +671,16 @@ bool IsPeerDescriptor(int s) {
 struct LookupGeneration {
     std::uint64_t identity = 0;
     std::uint64_t aborts = 0;
+    std::shared_ptr<std::atomic<std::uint64_t>> abortCount;
+
+    bool Aborted() const { return abortCount && *abortCount != aborts; }
 };
 
 struct Resolver {
     std::uint64_t identity = 0;
     int error = 0;
     int running = 0;
-    std::uint64_t aborts = 0;
+    std::shared_ptr<std::atomic<std::uint64_t>> aborts = std::make_shared<std::atomic<std::uint64_t>>(0);
     bool abort_ntoa = false;
     bool abort_aton = false;
     std::uint64_t completions = 0;
@@ -730,6 +734,22 @@ int fail(int err) {
     return NET_ERROR_BASE | err;
 }
 
+bool kernel_socket(int s) {
+    {
+        std::lock_guard lk(g_mutex);
+        if (g_socks.count(s) != 0) return false;
+    }
+    return GuestSocketIsOpen_nid_no_patch(s);
+}
+
+static_assert(sizeof(NetMsghdr) == sizeof(GuestMsghdr) && offsetof(NetMsghdr, iov) == offsetof(GuestMsghdr, iov) &&
+    offsetof(NetMsghdr, control) == offsetof(GuestMsghdr, control) && offsetof(NetMsghdr, flags) == offsetof(GuestMsghdr, flags));
+
+template<typename TResult>
+TResult kernel_result(TResult result) {
+    return result < 0 ? fail(*__error_nid_postfix()) : result;
+}
+
 int fail_with_status(int result) {
     set_errno((result & 0xFF00) == 0x100 ? result & 0xFF : 205);
     return result;
@@ -743,23 +763,53 @@ bool net_initialized() {
 std::array<NetSyncObject, 5> g_net_syncs{};
 bool g_net_syncs_created = false;
 
+template <typename T>
+T* SyncField(NetSyncObject* sync, std::size_t offset) {
+    return reinterpret_cast<T*>(reinterpret_cast<std::uint8_t*>(sync) + offset);
+}
+
+bool ReadSyncSignals(NetSyncObject* sync, std::uint32_t& signals) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&signals, SyncField<std::uint32_t>(sync, offsetof(NetSyncObject, signals)), sizeof(signals));
+    errno = savedErrno;
+    return copied;
+}
+
+bool WriteSyncSignals(NetSyncObject* sync, std::uint32_t signals) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(SyncField<std::uint32_t>(sync, offsetof(NetSyncObject, signals)), &signals, sizeof(signals));
+    errno = savedErrno;
+    return copied;
+}
+
 int create_sync(NetSyncObject* sync, std::uint32_t signals, const char* name) {
-    sync->mutex = nullptr;
-    int result = scePthreadMutexInit(&sync->mutex, nullptr, name);
+    auto* mutex = SyncField<PthreadMutex>(sync, offsetof(NetSyncObject, mutex));
+    auto* condition = SyncField<PthreadCond>(sync, offsetof(NetSyncObject, condition));
+    const PthreadMutex emptyMutex = nullptr;
+    if (!GuestCopyOut_nid_no_patch(mutex, &emptyMutex, sizeof(emptyMutex))) return -NET_EFAULT;
+    int result = scePthreadMutexInit(mutex, nullptr, name);
     if (result < 0) return result;
-    sync->condition = nullptr;
-    result = scePthreadCondInit(&sync->condition, nullptr, name);
+    const PthreadCond emptyCondition = nullptr;
+    if (!GuestCopyOut_nid_no_patch(condition, &emptyCondition, sizeof(emptyCondition))) {
+        scePthreadMutexDestroy(mutex);
+        return -NET_EFAULT;
+    }
+    result = scePthreadCondInit(condition, nullptr, name);
     if (result < 0) {
-        scePthreadMutexDestroy(&sync->mutex);
+        scePthreadMutexDestroy(mutex);
         return result;
     }
-    sync->signals = signals;
+    if (!WriteSyncSignals(sync, signals)) {
+        scePthreadCondDestroy(condition);
+        scePthreadMutexDestroy(mutex);
+        return -NET_EFAULT;
+    }
     return 0;
 }
 
 void destroy_sync(NetSyncObject* sync) {
-    scePthreadCondDestroy(&sync->condition);
-    scePthreadMutexDestroy(&sync->mutex);
+    scePthreadCondDestroy(SyncField<PthreadCond>(sync, offsetof(NetSyncObject, condition)));
+    scePthreadMutexDestroy(SyncField<PthreadMutex>(sync, offsetof(NetSyncObject, mutex)));
 }
 
 int create_net_syncs() {
@@ -885,7 +935,7 @@ int begin_lookup(int rid, bool Resolver::*preservedAbort, LookupGeneration& gene
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
-    generation = {resolver->second.identity, resolver->second.aborts};
+    generation = {resolver->second.identity, *resolver->second.aborts, resolver->second.aborts};
     if (std::exchange(resolver->second.*preservedAbort, false)) {
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;
         return fail(NET_EINTR);
@@ -894,17 +944,36 @@ int begin_lookup(int rid, bool Resolver::*preservedAbort, LookupGeneration& gene
     return 0;
 }
 
-int end_lookup(int rid, LookupGeneration generation, int error) {
+int end_lookup(int rid, const LookupGeneration& generation, int error) {
     std::lock_guard lk(g_mutex);
+    if (generation.Aborted()) error = fail(NET_EINTR);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
     --resolver->second.running;
-    if (resolver->second.aborts != generation.aborts) error = fail(NET_EINTR);
     resolver->second.error = error;
     return error;
 }
 
-int complete_async_lookup(int rid, LookupGeneration generation, int error) {
+template<class TWork>
+auto run_abortable_lookup(const LookupGeneration& generation, TWork work) -> std::optional<decltype(work())> {
+    constexpr auto slice = std::chrono::milliseconds(10);
+    const auto task = std::make_shared<std::packaged_task<decltype(work())()>>(std::move(work));
+    auto found = task->get_future();
+    try {
+        Libc::StartDetachedHostThread([task] { (*task)(); });
+    } catch (const std::system_error&) {
+        (*task)();
+    }
+    while (found.wait_for(slice) == std::future_status::timeout) {
+        if (generation.Aborted()) return std::nullopt;
+#ifdef _WIN32
+        KernelReapRaisedDeliveries_nid_no_patch();
+#endif
+    }
+    return found.get();
+}
+
+int complete_async_lookup(int rid, const LookupGeneration& generation, int error) {
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
@@ -1020,7 +1089,16 @@ int connect_within(NativeSocket native, const sockaddr* address, NativeLength le
 #endif
 
 #ifdef _WIN32
-int wait_for_connect(NativeSocket native, int microseconds) {
+constexpr int CONNECT_ENDED = -2;
+
+bool socket_ended(int s, const Sock& socket) {
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    return current == g_socks.end() || current->second.native != socket.native || current->second.aborts != socket.aborts;
+}
+
+int wait_for_connect(int s, const Sock& socket, int microseconds) {
+    const NativeSocket native = socket.native->value;
     constexpr std::int64_t slice = 10000;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
     for (;;) {
@@ -1035,18 +1113,19 @@ int wait_for_connect(NativeSocket native, int microseconds) {
         const timeval limit{0, static_cast<long>(wait)};
         const int ready = ::select(0, nullptr, &writable, &failed, &limit);
         if (ready != 0 || wait == 0) return ready;
+        if (socket_ended(s, socket)) return CONNECT_ENDED;
         KernelReapRaisedDeliveries_nid_no_patch();
     }
 }
 
-short closed_stream_events(const Sock& socket, short native, short requested) {
-    if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
+short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP) return native;
     native = static_cast<short>(native | (requested & POLLRDNORM));
-    return (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
+    return (owner.shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
 }
 #elif defined(__APPLE__)
-short closed_stream_events(const Sock& socket, short native, short requested) {
-    if (socket.type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
+short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (owner.shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
     return static_cast<short>((native & ~POLLHUP) | (requested & POLLOUT));
 }
 #endif
@@ -1299,44 +1378,60 @@ int wait_for_local_address(int s, const Sock& socket, bool empty, int flags) {
 }
 #endif
 
-bool parse_ipv4_parts(const char* text, std::uint32_t& address) {
+enum class ParseIpv4Result { Valid, Invalid, Fault };
+
+ParseIpv4Result parse_ipv4_parts(const char* text, std::uint32_t& address) {
+    auto current = reinterpret_cast<std::uintptr_t>(text);
+    const auto readByte = [&](char& out) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&out, reinterpret_cast<const void*>(current), sizeof(out));
+        errno = savedErrno;
+        return copied;
+    };
+    const auto advance = [&](char& out) {
+        if (current == UINTPTR_MAX) return false;
+        ++current;
+        return readByte(out);
+    };
+    char c = 0;
+    if (!readByte(c)) return ParseIpv4Result::Fault;
     std::array<std::uint32_t, 3> parts{};
     std::size_t count = 0;
     std::uint32_t value = 0;
     for (;;) {
-        if (*text < '0' || *text > '9') return false;
+        if (c < '0' || c > '9') return ParseIpv4Result::Invalid;
         std::uint32_t base = 10;
-        if (*text == '0') {
-            ++text;
-            if (*text == 'x' || *text == 'X') {
+        if (c == '0') {
+            if (!advance(c)) return ParseIpv4Result::Fault;
+            if (c == 'x' || c == 'X') {
                 base = 16;
-                ++text;
-            } else if (*text != '9') {
+                if (!advance(c)) return ParseIpv4Result::Fault;
+            } else if (c != '9') {
                 base = 8;
             }
         }
         value = 0;
-        for (;; ++text) {
-            const char c = *text;
+        for (;;) {
             if (c >= '0' && c <= '9') {
-                if (base == 8 && c >= '8') return false;
+                if (base == 8 && c >= '8') return ParseIpv4Result::Invalid;
                 value = value * base + static_cast<std::uint32_t>(c - '0');
             } else if (base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
                 value = value * 16 + static_cast<std::uint32_t>((c | 0x20) - 'a' + 10);
             } else {
                 break;
             }
+            if (!advance(c)) return ParseIpv4Result::Fault;
         }
-        if (*text != '.') break;
-        if (count == parts.size() || value > 0xff) return false;
+        if (c != '.') break;
+        if (count == parts.size() || value > 0xff) return ParseIpv4Result::Invalid;
         parts[count++] = value;
-        ++text;
+        if (!advance(c)) return ParseIpv4Result::Fault;
     }
-    if (*text != '\0' && std::strchr(" \t\n\v\f\r", *text) == nullptr) return false;
-    if (value > (0xffffffffu >> (8 * count))) return false;
+    if (c != '\0' && std::strchr(" \t\n\v\f\r", c) == nullptr) return ParseIpv4Result::Invalid;
+    if (value > (0xffffffffu >> (8 * count))) return ParseIpv4Result::Invalid;
     for (std::size_t i = 0; i < count; ++i) value |= parts[i] << (24 - 8 * i);
     address = value;
-    return true;
+    return ParseIpv4Result::Valid;
 }
 
 std::optional<std::uint32_t> InterfaceIdOfName(std::string_view name) {
@@ -1819,6 +1914,7 @@ int APS5_VABI sceNetSocketAbort(int s, int flags) {
         auto it = g_socks.find(s);
         if (it == g_socks.end()) return fail(NET_EBADF);
         it->second.aborted = true;
+        ++it->second.aborts;
         native = it->second.native;
     }
 #ifdef _WIN32
@@ -1881,6 +1977,7 @@ static int GuestAddressError(const Sock& socket, const std::array<std::uint8_t, 
 }
 
 int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) {
+    if (kernel_socket(s)) return kernel_result(bind_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -1913,6 +2010,7 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) 
 }
 
 int APS5_VABI sceNetListen(int s, int backlog) {
+    if (kernel_socket(s)) return kernel_result(listen_nid_postfix(s, backlog));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -1955,6 +2053,7 @@ static bool host_timeout_ended_accept(const NativeSocketHandle& listener) {
 }
 
 int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(accept_nid_postfix(s, addr, addrlen));
     std::uint32_t capacity = 0;
     if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
         !GuestCopyOut_nid_no_patch(addrlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
@@ -1977,6 +2076,13 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
             result = ::accept(listener.native->value,
                 addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
         } while (result == INVALID_NATIVE_SOCKET && host_timeout_ended_accept(*listener.native));
+#ifdef _WIN32
+        if (result == INVALID_NATIVE_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !listener.native->nonblock) {
+            const bool ended = socket_ended(s, listener);
+            WSASetLastError(ended ? WSAECONNABORTED : WSAEWOULDBLOCK);
+            if (ended) return result;
+        }
+#endif
         if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
 #ifdef _WIN32
         readShut = WSAGetLastError() == WSAEWOULDBLOCK;
@@ -2227,6 +2333,7 @@ static bool send_before_connect(int s, const Sock& snapshot) {
 #endif
 
 int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
+    if (kernel_socket(s)) return kernel_result(connect_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2371,7 +2478,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     WSASetLastError(connectError);
     if (connectError == WSAEWOULDBLOCK) {
         if (socket.native->nonblock) return fail(NET_EINPROGRESS);
-        const int ready = wait_for_connect(socket.native->value, connectTimeout);
+        const int ready = wait_for_connect(s, socket, connectTimeout);
+        if (ready == CONNECT_ENDED) return fail(NET_ECONNABORTED);
         if (ready < 0) return fail(native_error());
         if (ready == 0) {
             socket.native->connectExpired = true;
@@ -2434,6 +2542,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
+    if (kernel_socket(s)) return kernel_result(recv_nid_postfix(s, buf, len, flags));
     if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
     const int64_t result = ReceiveStream(s, buf, len, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
@@ -2520,6 +2629,7 @@ static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, u
 }
 
 int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+    if (kernel_socket(s)) return kernel_result(recvfrom_nid_postfix(s, buf, len, flags, from, fromlen));
     const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, from, fromlen) : ReceiveFrom(s, buf, len, flags, from, fromlen);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
@@ -2540,6 +2650,7 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
     if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
+    if (kernel_socket(s)) return kernel_result(send_nid_postfix(s, buf, len, flags | NET_MSG_NOSIGNAL));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2630,6 +2741,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
     if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
+    if (kernel_socket(s)) return kernel_result(sendto_nid_postfix(s, buf, len, flags | NET_MSG_NOSIGNAL, to, tolen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2829,7 +2941,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
             header.flags = 0;
             if (header.name) header.name_length = 0;
             header.control_length = 0;
-            *msg = header;
+            if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
             return 0;
         }
         if (datagram && WSAGetLastError() == WSAECONNRESET) return fail(NET_ECONNREFUSED);
@@ -2871,12 +2983,21 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecvmsg(int s, NetMsghdr* msg, int flags) {
+    if (kernel_socket(s)) {
+        const auto received = kernel_result(recvmsg_nid_postfix(s, reinterpret_cast<GuestMsghdr*>(msg), flags));
+        if (received < 0 || flags == 0) return received;
+        int reported = 0;
+        if (!GuestCopyIn_nid_no_patch(&reported, &msg->flags, sizeof(reported))) return fail(NET_EFAULT);
+        reported &= ~flags;
+        return GuestCopyOut_nid_no_patch(&msg->flags, &reported, sizeof(reported)) ? received : fail(NET_EFAULT);
+    }
     const int64_t result = ReceiveMessage(s, msg, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 
 int APS5_VABI sceNetShutdown(int s, int how) {
+    if (kernel_socket(s)) return kernel_result(shutdown_nid_postfix(s, how));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3123,6 +3244,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             return fail(native_error());
     } else if (optname == NET_SO_SCE_CONNECTTIMEO) {
         if (value < 0) return fail(NET_EINVAL);
+        value = value > 2147483647 - 999 ? 2147483647 : (value + 999) / 1000 * 1000;
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
@@ -3370,6 +3492,7 @@ static int CopyGuestSocketAddress(const sockaddr_storage& native, void* address,
 }
 
 int APS5_VABI sceNetGetsockname(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(getsockname_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3393,6 +3516,7 @@ int APS5_VABI sceNetGetsockname(int s, void* addr, uint32_t* addrlen) {
 }
 
 int APS5_VABI sceNetGetpeername(int s, void* addr, uint32_t* addrlen) {
+    if (kernel_socket(s)) return kernel_result(getpeername_nid_postfix(s, addr, addrlen));
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -3846,6 +3970,12 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
     return 0;
 }
 
+static const Resolver* UnreportedLookup(int eid, const EpollRegistrations::Entry& registration) {
+    const auto resolver = g_resolvers.find(registration.first);
+    if (resolver == g_resolvers.end() || (registration.second->events & NET_EPOLLIN) == 0) return nullptr;
+    return g_epoll_resolvers_reported[eid][registration.first] == resolver->second.completions ? nullptr : &resolver->second;
+}
+
 int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int timeout) {
     if (!events || maxevents <= 0) return fail(NET_EINVAL);
     const auto output = reinterpret_cast<std::uintptr_t>(events);
@@ -3862,6 +3992,10 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         Sock socket;
         std::shared_ptr<void> kernelOwner;
         NativeSocket native = INVALID_NATIVE_SOCKET;
+
+        const KernelSocketPoll::NativeOwner* Owner() const {
+            return kernelOwner ? static_cast<const KernelSocketPoll::NativeOwner*>(kernelOwner.get()) : socket.native.get();
+        }
     };
     const auto deadline = timeout > 0
         ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
@@ -3869,26 +4003,18 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
     for (;;) {
         std::vector<Watch> watches;
         std::vector<Watch> kernelWatches;
+        bool lookupCompleted = false;
         {
             std::lock_guard lk(g_mutex);
             if (g_epolls.count(eid) == 0) return fail(NET_EBADF);
             if (g_epoll_aborted.erase(eid) != 0) return fail(NET_ECONNABORTED);
             const auto registration = g_epoll_socks.find(eid);
             if (registration != g_epoll_socks.end()) {
-                int count = 0;
-                auto& reported = g_epoll_resolvers_reported[eid];
                 for (const auto& entry : registration->second) {
-                    const auto resolver = g_resolvers.find(entry.first);
-                    if (resolver == g_resolvers.end() || count >= maxevents) continue;
-                    if ((entry.second->events & NET_EPOLLIN) == 0 || reported[entry.first] == resolver->second.completions) continue;
-                    const auto flags = NET_EPOLLIN | NET_EPOLLDESCID | (resolver->second.hangup ? NET_EPOLLHUP : 0u);
-                    if (!copyReady(count, *entry.second, entry.first, flags)) return count != 0 ? count : fail(NET_EFAULT);
-                    reported[entry.first] = resolver->second.completions;
-                    ++count;
-                }
-                if (count > 0) return count;
-                for (const auto& entry : registration->second) {
-                    if (g_resolvers.count(entry.first) != 0) continue;
+                    if (g_resolvers.count(entry.first) != 0) {
+                        if (UnreportedLookup(eid, entry) != nullptr) lookupCompleted = true;
+                        continue;
+                    }
                     const auto socket = g_socks.find(entry.first);
                     if (socket == g_socks.end()) kernelWatches.push_back({entry.first, entry.second, Sock{}, nullptr, INVALID_NATIVE_SOCKET});
                     else watches.push_back({entry.first, entry.second, socket->second, nullptr, socket->second.native->value});
@@ -3900,6 +4026,8 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             std::uintptr_t native = 0;
             if (KernelLookupSocketNative_nid_no_patch(watch.descriptor, &watch.kernelOwner, &native)) {
                 watch.native = static_cast<NativeSocket>(native);
+                KernelSocketPoll::Description description{};
+                if (KernelDescribeSocket_nid_no_patch(watch.descriptor, &description)) watch.socket.type = description.type;
                 watches.push_back(std::move(watch));
             } else {
                 closedWatches.push_back(std::move(watch));
@@ -3916,7 +4044,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
                 }
             }
         }
-        if (watches.empty()) {
+        if (watches.empty() && !lookupCompleted) {
             if (timeout == 0) return 0;
             std::unique_lock lk(g_mutex);
             const auto now = std::chrono::steady_clock::now();
@@ -3950,24 +4078,24 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
-        if (timeout > 0 && now >= deadline) return 0;
+        const bool expired = timeout == 0 || (timeout > 0 && now >= deadline);
         int wait_ms = 10;
-        if (timeout == 0) wait_ms = 0;
+        if (expired || lookupCompleted) wait_ms = 0;
         else if (timeout > 0) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
             wait_ms = static_cast<int>(std::min<std::int64_t>(10, (remaining + 999) / 1000));
         }
 #ifdef _WIN32
-        const int ready_count = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
+        const int ready_count = descriptors.empty() ? 0 : WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
         for (std::size_t index = 0; index < descriptors.size(); ++index)
-            if (!watches[index].kernelOwner)
-                descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
 #else
-        const int ready_count = ::poll(descriptors.data(), descriptors.size(), wait_ms);
+        const int ready_count = descriptors.empty() ? 0 : ::poll(descriptors.data(), descriptors.size(), wait_ms);
 #ifdef __APPLE__
         for (std::size_t index = 0; index < descriptors.size(); ++index)
-            if (!watches[index].kernelOwner)
-                descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
 #endif
 #endif
         if (ready_count < 0) return fail(native_error());
@@ -3975,42 +4103,51 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             std::lock_guard lk(g_mutex);
             if (g_epolls.count(eid) == 0) return fail(NET_EBADF);
             if (g_epoll_aborted.erase(eid) != 0) return fail(NET_ECONNABORTED);
-            if (ready_count > 0) {
-                int count = 0;
-                const auto& registrations = g_epoll_socks.at(eid);
-                auto& lastReported = g_epoll_last_reported[eid];
-                std::vector<std::size_t> order;
-                for (std::size_t index = 0; index < descriptors.size(); ++index)
-                    if (descriptors[index].revents) order.push_back(index);
-                std::sort(order.begin(), order.end(), [&, last = lastReported](std::size_t left, std::size_t right) {
-                    const int first = watches[left].descriptor;
-                    const int second = watches[right].descriptor;
-                    return std::pair(first <= last, first) < std::pair(second <= last, second);
-                });
-                for (const std::size_t index : order) {
-                    if (count >= maxevents) break;
-                    const auto registration = registrations.find(watches[index].descriptor);
-                    if (registration == registrations.end() || registration->second != watches[index].registration) continue;
-                    const auto native_events = descriptors[index].revents;
-                    std::uint32_t guest_events = 0;
+            struct Ready {
+                int descriptor;
+                std::shared_ptr<const NetEpollEvent> registration;
+                std::uint32_t events;
+            };
+            std::vector<Ready> ready;
+            const auto& registrations = g_epoll_socks.at(eid);
+            for (std::size_t index = 0; index < descriptors.size(); ++index) {
+                const auto native_events = descriptors[index].revents;
+                if (!native_events) continue;
+                const auto registration = registrations.find(watches[index].descriptor);
+                if (registration == registrations.end() || registration->second != watches[index].registration) continue;
+                std::uint32_t guest_events = 0;
 #ifdef _WIN32
-                    if (native_events & (POLLRDNORM | POLLPRI)) guest_events |= 1;
-                    if (native_events & POLLWRNORM) guest_events |= 2;
+                if (native_events & (POLLRDNORM | POLLPRI)) guest_events |= 1;
+                if (native_events & POLLWRNORM) guest_events |= 2;
 #else
-                    if (native_events & (POLLIN | POLLPRI)) guest_events |= 1;
-                    if (native_events & POLLOUT) guest_events |= 2;
+                if (native_events & (POLLIN | POLLPRI)) guest_events |= 1;
+                if (native_events & POLLOUT) guest_events |= 2;
 #endif
-                    if (native_events & POLLERR) guest_events |= 8;
-                    if (native_events & POLLHUP) guest_events |= 16;
-                    if (!copyReady(count, *watches[index].registration, watches[index].descriptor, guest_events))
-                        return count != 0 ? count : fail(NET_EFAULT);
-                    lastReported = watches[index].descriptor;
-                    ++count;
-                }
-                if (count > 0) return count;
+                if (native_events & POLLERR) guest_events |= 8;
+                if (native_events & POLLHUP) guest_events |= 16;
+                ready.push_back({registration->first, registration->second, guest_events});
             }
+            for (const auto& entry : registrations) {
+                const Resolver* const resolver = UnreportedLookup(eid, entry);
+                if (resolver == nullptr) continue;
+                ready.push_back({entry.first, entry.second, NET_EPOLLIN | NET_EPOLLDESCID | (resolver->hangup ? NET_EPOLLHUP : 0u)});
+            }
+            auto& lastReported = g_epoll_last_reported[eid];
+            std::sort(ready.begin(), ready.end(), [last = lastReported](const Ready& left, const Ready& right) {
+                return std::pair(left.descriptor <= last, left.descriptor) < std::pair(right.descriptor <= last, right.descriptor);
+            });
+            int count = 0;
+            for (const Ready& event : ready) {
+                if (count >= maxevents) break;
+                if (!copyReady(count, *event.registration, event.descriptor, event.events)) return count != 0 ? count : fail(NET_EFAULT);
+                const auto resolver = g_resolvers.find(event.descriptor);
+                if (resolver != g_resolvers.end()) g_epoll_resolvers_reported[eid][event.descriptor] = resolver->second.completions;
+                lastReported = event.descriptor;
+                ++count;
+            }
+            if (count > 0) return count;
         }
-        if (timeout == 0) return 0;
+        if (expired) return 0;
 #ifdef _WIN32
         KernelReapRaisedDeliveries_nid_no_patch();
 #endif
@@ -4213,23 +4350,6 @@ HostLookup resolve_host(const std::string& hostname, int family) {
     return found;
 }
 
-HostLookup resolve_host_delivering(std::string hostname, int family) {
-#ifdef _WIN32
-    constexpr auto slice = std::chrono::milliseconds(10);
-    const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
-    auto found = task->get_future();
-    try {
-        Libc::StartDetachedHostThread([task] { (*task)(); });
-    } catch (const std::system_error&) {
-        (*task)();
-    }
-    while (found.wait_for(slice) == std::future_status::timeout) KernelReapRaisedDeliveries_nid_no_patch();
-    return found.get();
-#else
-    return resolve_host(hostname, family);
-#endif
-}
-
 int lookup_host(int rid, const char* hostname, const char* func, int family, LookupGeneration& generation,
     std::vector<std::array<std::uint8_t, 16>>& addresses) {
     if (!initialize_sockets()) return fail(5);
@@ -4250,13 +4370,14 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, Loo
         }
         return end_lookup(rid, generation, 0);
     }
-    HostLookup found = resolve_host_delivering(std::move(guestHostname), family);
-    if (found.result != 0) {
-        set_errno(found.result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
+    auto found = run_abortable_lookup(generation, [name = std::move(guestHostname), family] { return resolve_host(name, family); });
+    if (!found) return end_lookup(rid, generation, fail(NET_EINTR));
+    if (found->result != 0) {
+        set_errno(found->result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
         log_soft(func, "host DNS lookup failed");
         return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
     }
-    addresses = std::move(found.addresses);
+    addresses = std::move(found->addresses);
     if (addresses.empty()) {
         set_errno(NET_ENOENT);
         return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
@@ -4275,10 +4396,18 @@ int lookup_ipv4(int rid, const char* hostname, const char* func, LookupGeneratio
     return 0;
 }
 
-int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
+static bool valid_lookup_arguments(int timeout, int retry, int flags) {
     constexpr int minimumTimeout = 1000000;
-    if (timeout < 0 || (timeout != 0 && timeout < minimumTimeout) || retry < 0 || (static_cast<unsigned>(flags) & 0xfffefffeu) != 0)
-        return fail(NET_EINVAL);
+    return timeout >= 0 && (timeout == 0 || timeout >= minimumTimeout) && retry >= 0 && (static_cast<unsigned>(flags) & 0xfffefffeu) == 0;
+}
+
+static bool resolver_exists(int rid) {
+    std::lock_guard lk(g_mutex);
+    return g_resolvers.find(rid) != g_resolvers.end();
+}
+
+int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
+    if (!valid_lookup_arguments(timeout, retry, flags)) return fail(NET_EINVAL);
     if (!hostname || !addr) return fail(NET_EINVAL);
     std::vector<std::uint32_t> addresses;
     LookupGeneration generation;
@@ -4288,8 +4417,8 @@ int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr,
 }
 
 int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
-    (void)timeout;
-    (void)retry;
+    if (!valid_lookup_arguments(timeout, retry, flags)) return fail(NET_EINVAL);
+    if (!resolver_exists(rid)) return fail(NET_EBADF);
     if (flags != 0) throw std::runtime_error("sceNetResolverStartNtoa6: flags " + std::to_string(flags) + " are not supported");
     if (!hostname || !addr) return fail(NET_EINVAL);
     std::vector<std::array<std::uint8_t, 16>> addresses;
@@ -4348,11 +4477,20 @@ int reverse_lookup(int rid, const sockaddr* address, NativeLength addressLength,
     if (!initialize_sockets()) return fail(5);
     LookupGeneration generation;
     if (const int error = begin_lookup(rid, &Resolver::abort_aton, generation)) return error;
-    std::array<char, NI_MAXHOST> name{};
-    const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(len), name.size());
-    const auto reverseLookup = g_resolverReverseLookupForTests.load();
-    const int result = reverseLookup ? reverseLookup(address, static_cast<std::size_t>(addressLength), name.data(), capacity)
-                                     : ::getnameinfo(address, addressLength, name.data(), static_cast<NativeLength>(capacity), nullptr, 0, NI_NAMEREQD);
+    sockaddr_storage target{};
+    std::memcpy(&target, address, static_cast<std::size_t>(addressLength));
+    const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(len), NI_MAXHOST);
+    const auto found = run_abortable_lookup(generation, [target, addressLength, capacity] {
+        std::pair<int, std::array<char, NI_MAXHOST>> output{};
+        auto& [status, text] = output;
+        const auto* const source = reinterpret_cast<const sockaddr*>(&target);
+        const auto reverseLookup = g_resolverReverseLookupForTests.load();
+        status = reverseLookup ? reverseLookup(source, static_cast<std::size_t>(addressLength), text.data(), capacity)
+                               : ::getnameinfo(source, addressLength, text.data(), static_cast<NativeLength>(capacity), nullptr, 0, NI_NAMEREQD);
+        return output;
+    });
+    if (!found) return end_lookup(rid, generation, fail(NET_EINTR));
+    const auto& [result, name] = *found;
     if (result != 0) {
         set_errno(result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
         log_soft(func, "host reverse DNS lookup failed");
@@ -4408,7 +4546,7 @@ int APS5_VABI sceNetResolverAbort(int rid, int flags) {
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
     if ((flags & ~preservation) != 0) throw std::runtime_error("sceNetResolverAbort: flags " + std::to_string(flags) + " are not supported");
     if (resolver->second.running != 0) {
-        ++resolver->second.aborts;
+        ++*resolver->second.aborts;
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;
         return 0;
     }
@@ -5076,7 +5214,11 @@ int APS5_VABI sceNetInetPtonEx(int af, const char* src, void* dst, int) {
         return fail(NET_EINVAL);
     }
     std::uint32_t address = 0;
-    if (!parse_ipv4_parts(src, address)) {
+    const ParseIpv4Result parsed = parse_ipv4_parts(src, address);
+    if (parsed == ParseIpv4Result::Fault) {
+        return fail(NET_EFAULT);
+    }
+    if (parsed == ParseIpv4Result::Invalid) {
         return 0;
     }
     if (dst == nullptr) {
@@ -5230,11 +5372,17 @@ int APS5_VABI sceNetSyncSignal(NetSyncObject* sync, std::uint32_t signals) {
     const bool writable = syncWrite.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
     errno = savedErrno;
     if (!writable) return fail(NET_EFAULT);
-    int result = scePthreadMutexLock(&sync->mutex);
+    auto* mutex = SyncField<PthreadMutex>(sync, offsetof(NetSyncObject, mutex));
+    auto* condition = SyncField<PthreadCond>(sync, offsetof(NetSyncObject, condition));
+    int result = scePthreadMutexLock(mutex);
     if (result >= 0) {
-        sync->signals |= signals;
-        result = scePthreadCondSignal(&sync->condition);
-        if (result >= 0) result = scePthreadMutexUnlock(&sync->mutex);
+        std::uint32_t current = 0;
+        if (!ReadSyncSignals(sync, current) || !WriteSyncSignals(sync, current | signals)) {
+            scePthreadMutexUnlock(mutex);
+            return fail(NET_EFAULT);
+        }
+        result = scePthreadCondSignal(condition);
+        if (result >= 0) result = scePthreadMutexUnlock(mutex);
     }
     return result < 0 ? fail_with_status(result) : result;
 }
@@ -5251,10 +5399,18 @@ int APS5_VABI sceNetSyncWait(NetSyncObject* sync, std::uint32_t* timeout) {
                                                      GuestWritable_nid_no_patch(timeout, sizeof(*timeout)));
     errno = savedErrno;
     if (!syncWritable || !timeoutValid) return fail(NET_EFAULT);
-    if (scePthreadMutexLock(&sync->mutex) < 0) return 0;
-    while (sync->signals == 0) {
-        const int waited = timeout == nullptr ? scePthreadCondWait(&sync->condition, &sync->mutex)
-                                              : scePthreadCondTimedwait(&sync->condition, &sync->mutex, localTimeout);
+    auto* mutex = SyncField<PthreadMutex>(sync, offsetof(NetSyncObject, mutex));
+    auto* condition = SyncField<PthreadCond>(sync, offsetof(NetSyncObject, condition));
+    if (scePthreadMutexLock(mutex) < 0) return 0;
+    std::uint32_t current = 0;
+    for (;;) {
+        if (!ReadSyncSignals(sync, current)) {
+            scePthreadMutexUnlock(mutex);
+            return fail(NET_EFAULT);
+        }
+        if (current != 0) break;
+        const int waited = timeout == nullptr ? scePthreadCondWait(condition, mutex)
+                                              : scePthreadCondTimedwait(condition, mutex, localTimeout);
         if (waited == 0) continue;
         if (waited == NET_KERNEL_ERROR_TIMEDOUT) {
             const std::uint32_t expired = 0xFFFFFFFFu;
@@ -5262,12 +5418,13 @@ int APS5_VABI sceNetSyncWait(NetSyncObject* sync, std::uint32_t* timeout) {
             GuestCopyOut_nid_no_patch(timeout, &expired, sizeof(expired));
             errno = savedExpiredErrno;
         }
-        scePthreadMutexUnlock(&sync->mutex);
+        scePthreadMutexUnlock(mutex);
         return 0;
     }
-    const auto signals = static_cast<int>(std::exchange(sync->signals, 0u));
-    scePthreadMutexUnlock(&sync->mutex);
-    return signals;
+    const bool cleared = WriteSyncSignals(sync, 0u);
+    scePthreadMutexUnlock(mutex);
+    if (!cleared) return fail(NET_EFAULT);
+    return static_cast<int>(current);
 }
 
 int APS5_VABI sceNetSysctl(const int* name, std::uint32_t nameLength, void* oldValue, std::size_t* oldSize, const void* newValue, std::size_t newSize) {

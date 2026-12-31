@@ -55,15 +55,19 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginAccessControlExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
+#include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/LongReferrer.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -76,7 +80,6 @@ using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtableStorage;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
 using NKWebKit::WtfAbi::ExpectedVoidString;
@@ -147,16 +150,10 @@ String Concatenate(std::initializer_list<StringView> parts) {
     return result;
 }
 
-constexpr unsigned kMaxReferrerLength = 4096;
-
 bool CheckEnabled(const CrossOriginAccessControlCheckDisabler& disabler) {
     if (!disabler.vptr || !disabler.vptr->crossOriginAccessControlCheckEnabled)
         throw std::invalid_argument("WebCore::CrossOriginAccessControlCheckDisabler without a virtual table");
     return disabler.vptr->crossOriginAccessControlCheckEnabled(&disabler);
-}
-
-int StatusCode(const ResourceResponseBase& response) {
-    return reinterpret_cast<const ResourceResponseStatusLayout&>(response).httpStatusCode;
 }
 
 ExpectedVoidString AccessControlCheck(const ResourceResponseBase& response, StoredCredentialsPolicy storedCredentialsPolicy, const SecurityOrigin& securityOrigin,
@@ -175,7 +172,7 @@ ExpectedVoidString AccessControlCheck(const ResourceResponseBase& response, Stor
             return ExpectedVoidString(Concatenate({Literal("Access-Control-Allow-Origin cannot contain more than one origin.")}));
         if (!reportStatusCode)
             return ExpectedVoidString(Concatenate({Literal("Origin "), NKWebKit::WtfAbi::ViewOf(origin.impl), Literal(" is not allowed by Access-Control-Allow-Origin.")}));
-        const std::string statusCode = std::to_string(StatusCode(response));
+        const std::string statusCode = std::to_string(_ZNK7WebCore20ResourceResponseBase14httpStatusCodeEv(&response));
         return ExpectedVoidString(Concatenate({Literal("Origin "), NKWebKit::WtfAbi::ViewOf(origin.impl),
                                                Literal(" is not allowed by Access-Control-Allow-Origin."), Literal(" Status code: "), Literal(statusCode)}));
     }
@@ -250,7 +247,7 @@ ExpectedVoidString APS5_VABI _ZN7WebCore24passesAccessControlCheckERKNS_16Resour
     const CrossOriginAccessControlCheckDisabler* checkDisabler) {
     if (!response) throw std::invalid_argument("null WebCore::ResourceResponse");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, true);
+    return AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610);
 }
 
 ExpectedVoidString APS5_VABI _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
@@ -259,13 +256,13 @@ ExpectedVoidString APS5_VABI _ZN7WebCore25validatePreflightResponseERKNS_15Resou
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (!response) throw std::invalid_argument("null WebCore::ResourceResponse");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    const int statusCode = StatusCode(*response);
+    const int statusCode = _ZNK7WebCore20ResourceResponseBase14httpStatusCodeEv(response);
     if (statusCode < 200 || statusCode >= 300) return ExpectedVoidString(Concatenate({Literal("Preflight response is not successful")}));
     ExpectedVoidString accessControlCheckResult = AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, false);
     if (!accessControlCheckResult.hasValue) return accessControlCheckResult;
     auto result = NKWebKit::PreflightCache::Create(storedCredentialsPolicy, *response);
     if (!result.item) return ExpectedVoidString(std::move(result.error));
-    request->resourceRequestUpdated = true;
+    if (!request->resourceRequestUpdated) request->resourceRequestUpdated = true;
     auto errorDescription = NKWebKit::PreflightCache::ValidateMethodAndHeaders(
         *result.item, request->httpMethod, reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin);
@@ -279,9 +276,9 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
     if (!referrer) throw std::invalid_argument("null WTF::String");
-    if (referrer->impl && referrer->impl->length > kMaxReferrerLength)
-        throw std::logic_error("WebCore::createAccessControlPreflightRequest: the origin of a referrer longer than 4096 is not implemented");
-    request->resourceRequestUpdated = true;
+    const bool isLongReferrer = referrer->impl && referrer->impl->length > NKWebKit::kMaxReferrerLength;
+    const std::optional<String> referrerHeader = isLongReferrer ? NKWebKit::OriginOfLongReferrer_nid_no_patch(*referrer) : *referrer;
+    if (!request->resourceRequestUpdated) request->resourceRequestUpdated = true;
     const String unsafeHeaders =
         NKWebKit::PreflightCache::UnsafeRequestHeaderNames(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin);
@@ -293,12 +290,17 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     preflightRequest.httpMethod = Concatenate({Literal("OPTIONS")});
     preflightRequest.cachePartition = String(NKWebKit::WtfAbi::EmptyStringImpl());
     preflightRequest.priority = request->priority;
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) {
+        preflightRequest.firstPartyForCookies = request->firstPartyForCookies;
+        if (preflightRequest.firstPartyForCookies.impl) preflightRequest.firstPartyForCookies.impl->refCount += 2;
+        preflightRequest.isAppInitiated = request->isAppInitiated;
+    }
     preflightRequest.resourceRequestUpdated = true;
     preflightRequest.resourceRequestBodyUpdated = true;
     auto& headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap&>(preflightRequest.httpHeaderFields);
     NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Origin, origin, false);
     NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestMethod, request->httpMethod, false);
-    if (referrer->impl) NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Referer, *referrer, false);
+    if (referrer->impl && referrerHeader) NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Referer, *referrerHeader, false);
     if (unsafeHeaders.impl && unsafeHeaders.impl->length)
         NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestHeaders, unsafeHeaders, false);
     return preflightRequest;

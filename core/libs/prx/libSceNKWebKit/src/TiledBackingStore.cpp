@@ -19,9 +19,8 @@
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
-#include "prx/libSceNKWebKit/include/EnclosingRectExports.hpp"
 #include "prx/libSceNKWebKit/include/TiledBackingStoreExports.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/FloatGeometry.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -62,7 +61,7 @@ WebCore::IntRect APS5_VABI _ZNK7WebCore17TiledBackingStore13mapToContentsERKNS_7
     WebCore::IntRect bounds{};
     if (!ReadBytes(&bounds, rect, sizeof(bounds)))
         throw std::invalid_argument("WebCore::TiledBackingStore::mapToContents: unreadable rect");
-    return _ZN7WebCore16enclosingIntRectERKNS_9FloatRectE(WebCore::FloatRect{
+    return WebCore::EnclosingIntRect(WebCore::FloatRect613{
         {bounds.m_location.m_x / contentsScale, bounds.m_location.m_y / contentsScale},
         {bounds.m_size.m_width / contentsScale, bounds.m_size.m_height / contentsScale}});
 }

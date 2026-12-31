@@ -81,6 +81,22 @@ class CheckTestRegistrationTests(unittest.TestCase):
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
 
+    def test_workflow_run_lines_joins_bash_line_continuations_within_a_step(self):
+        content = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - name: x\n        run: |\n          python3 \\\n            tools/test_one.py \\\n            Main\n"
+            "          echo a\\\\\n"
+            "      - name: y\n        run: |\n          python3 \\\n            tools/test_two.py\n"
+            "          echo b\n"
+        )
+        lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
+        self.assertEqual(lines, [
+            "python3 tools/test_one.py Main",
+            "echo a\\\\",
+            "python3 tools/test_two.py",
+            "echo b",
+        ])
+
     def test_workflow_run_lines_ignores_disabled_jobs_and_steps(self):
         content = (
             "jobs:\n  always_off:\n    steps:\n"

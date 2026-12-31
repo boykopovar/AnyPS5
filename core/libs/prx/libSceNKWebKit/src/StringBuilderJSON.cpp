@@ -102,14 +102,8 @@ unsigned RoundUpToPowerOfTwo(unsigned value) {
 
 }  // namespace
 
-extern "C" {
-
-void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& argument) {
-    if (!self) throw std::invalid_argument("null WTF::StringBuilder");
-    NKWebKit::WtfAbi::StringBuilderScope scope(*self);
-    auto& builder = scope.builder;
+void NKWebKit::WtfAbi::AppendQuotedJSONString(StringBuilder& builder, const String& string) {
     if (NKWebKit::WtfAbi::HasOverflowed(builder)) return;
-    const String& string = &argument == &self->string ? builder.string : argument;
     const auto* impl = string.impl;
     unsigned stringLength = impl ? impl->length : 0;
     bool stringIs8Bit = !impl || (impl->hashAndFlags & 4);
@@ -146,4 +140,8 @@ void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(Stri
     }
 }
 
+void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& argument) {
+    if (!self) throw std::invalid_argument("null WTF::StringBuilder");
+    NKWebKit::WtfAbi::StringBuilderScope scope(*self);
+    NKWebKit::WtfAbi::AppendQuotedJSONString(scope.builder, &argument == &self->string ? scope.builder.string : argument);
 }

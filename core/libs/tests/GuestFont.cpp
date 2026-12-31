@@ -6,6 +6,7 @@
 #ifndef _WIN32
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #endif
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/FontFixture.hpp"
 #include <array>
 #include <cerrno>
@@ -496,6 +497,9 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t arabicNumericPrefixLatin[]{0x0667, ' ', 'A', 0x05D0};
     const std::uint32_t hebrewLatinCodes[]{0x05D0, 'A'};
     const std::uint32_t latinHebrewCodes[]{'A', 0x05D0};
+    const std::uint32_t punctuationLatin[]{0x060C, 'A'};
+    const std::uint32_t combiningHebrew[]{0x0301, 0x05D0};
+    const std::uint32_t romanHebrew[]{0x2160, 0x05D0};
     const std::uint32_t rlmLatinCodes[]{0x200F, 'A'};
     const std::uint32_t lrmHebrewCodes[]{0x200E, 0x05D0};
     const std::uint32_t embeddingCodes[]{0x202B, 'A'};
@@ -522,6 +526,9 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         {arabicNumericPrefixLatin, 4, 0x10, 0x12},
         {hebrewLatinCodes, 2, 0x10, 0x11},
         {latinHebrewCodes, 2, 0x10, 0x12},
+        {punctuationLatin, 2, 0x10, 0x12},
+        {combiningHebrew, 2, 0x10, 0x11},
+        {romanHebrew, 2, 0x10, 0x12},
         {rlmLatinCodes, 2, 0x10, 0x11},
         {lrmHebrewCodes, 2, 0x10, 0x12},
         {embeddingCodes, 2, 0x10, 0x12},
@@ -545,8 +552,8 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
     }
 
-    const auto checkArabic = [&](const std::uint32_t* input, const std::uint32_t* expected,
-                                 const unsigned* logical, std::uint32_t length, int form) {
+    const auto checkVisual = [&](const std::uint32_t* input, const std::uint32_t* expected,
+                                 const unsigned* logical, std::uint32_t length, int form, bool firstRtl = true) {
         ParsedCodes codesIn{input, length, 0, font};
         FontTextSource src{};
         FontString str = nullptr;
@@ -568,7 +575,8 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
             Require(text[i].characterCode == input[i] && text[i].textOrder == input + i);
         }
         int level = 0;
-        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && (level & 1));
+        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && ((level & 1) != 0) == firstRtl);
+        if (input == latinCodes) Require(render == text);
         Require(!sceFontWritingRefersRenderStep(&writing));
         Require(sceFontWritingInit(&writing, str, text) == SCE_FONT_OK);
         Require(sceFontWritingRefersRenderStep(&writing));
@@ -595,27 +603,71 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         }
         Require(sceFontDestroyString(&str) == SCE_FONT_OK);
     };
+    const unsigned forwardThree[]{0, 1, 2};
+    checkVisual(latinCodes, latinCodes, forwardThree, 3, 0x10, false);
+    const std::uint32_t hebrewVisual[]{0x05DC, 0x05E9};
+    const unsigned reverseTwo[]{1, 0};
+    checkVisual(hebrewCodes, hebrewVisual, reverseTwo, 2, 0x10);
+    const std::uint32_t hebrewLines[]{0x05E9, 0x05DC, '\n', 0x05D0, 0x05D1};
+    const std::uint32_t hebrewLinesVisual[]{0x05DC, 0x05E9, '\n', 0x05D1, 0x05D0};
+    const unsigned lineOrder[]{1, 0, 2, 4, 3};
+    checkVisual(hebrewLines, hebrewLinesVisual, lineOrder, 5, 0x10);
+    const std::uint32_t marked[]{0x05E9, 0x05B0, 0x05DC};
+    const std::uint32_t markedVisual[]{0x05DC, 0x05E9, 0x05B0};
+    const unsigned markedOrder[]{2, 0, 1};
+    checkVisual(marked, markedVisual, markedOrder, 3, 0x10);
+    const std::uint32_t marks[]{0x05E9, 0x05B0, 0x05C1, 0x05DC, 0x05B7};
+    const std::uint32_t marksVisual[]{0x05DC, 0x05B7, 0x05E9, 0x05B0, 0x05C1};
+    const unsigned marksOrder[]{3, 4, 0, 1, 2};
+    checkVisual(marks, marksVisual, marksOrder, 5, 0x10);
+    const std::uint32_t latinMark[]{'A', 0x0301, 0x05E9, 0x05DC};
+    const std::uint32_t latinMarkVisual[]{'A', 0x0301, 0x05DC, 0x05E9};
+    const unsigned latinMarkOrder[]{0, 1, 3, 2};
+    checkVisual(latinMark, latinMarkVisual, latinMarkOrder, 4, 0x10, false);
+    const std::uint32_t lrmRun[]{'A', 0x200E, 0x05E9, 0x05B0, 0x05DC};
+    const std::uint32_t lrmRunVisual[]{'A', 0x200E, 0x05DC, 0x05E9, 0x05B0};
+    const unsigned lrmOrder[]{0, 1, 4, 2, 3};
+    checkVisual(lrmRun, lrmRunVisual, lrmOrder, 5, 0x10, false);
+    const std::uint32_t hebrewDigits[]{0x05E9, 0x05DC, ' ', '1', '2'};
+    const std::uint32_t hebrewDigitsVisual[]{'1', '2', ' ', 0x05DC, 0x05E9};
+    const unsigned hebrewDigitsOrder[]{3, 4, 2, 1, 0};
+    checkVisual(hebrewDigits, hebrewDigitsVisual, hebrewDigitsOrder, 5, 0x10);
+    const std::uint32_t mixed[]{'A', 0x05E9, 0x05DC};
+    const std::uint32_t mixedVisual[]{'A', 0x05DC, 0x05E9};
+    const unsigned mixedOrder[]{0, 2, 1};
+    checkVisual(mixed, mixedVisual, mixedOrder, 3, 0x10, false);
+    const std::uint32_t hebrewBrackets[]{0x05E9, '(', 0x05DC, ')'};
+    const std::uint32_t hebrewBracketsVisual[]{'(', 0x05DC, ')', 0x05E9};
+    const unsigned reverseFour[]{3, 2, 1, 0};
+    checkVisual(hebrewBrackets, hebrewBracketsVisual, reverseFour, 4, 0x10);
+    const std::uint32_t adlam[]{0x1E900, 0x1E901, 0x1F680};
+    const std::uint32_t adlamVisual[]{0x1F680, 0x1E901, 0x1E900};
+    const unsigned reverseThree[]{2, 1, 0};
+    checkVisual(adlam, adlamVisual, reverseThree, 3, 0x10);
     const std::uint32_t boost[]{0x62A, 0x639, 0x632, 0x64A, 0x632};
     const std::uint32_t boostVisual[]{0xFEB0, 0xFEF3, 0xFEB0, 0xFECC, 0xFE97};
     const unsigned reverseFive[]{4, 3, 2, 1, 0};
-    checkArabic(boost, boostVisual, reverseFive, 5, 0x12);
+    checkVisual(boost, boostVisual, reverseFive, 5, 0x12);
     const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
     const std::uint32_t scanVisual[]{'1', '2', ' ', 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned scanOrder[]{4, 5, 3, 2, 1, 0};
-    checkArabic(scan, scanVisual, scanOrder, 6, 0x11);
+    checkVisual(scan, scanVisual, scanOrder, 6, 0x11);
     const std::uint32_t icon[]{0x641, 0x62D, 0x635, 0x1F680};
     const std::uint32_t iconVisual[]{0x1F680, 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned iconOrder[]{3, 2, 1, 0};
-    checkArabic(icon, iconVisual, iconOrder, 4, 0x11);
+    checkVisual(icon, iconVisual, iconOrder, 4, 0x11);
+    const std::uint32_t leadingIcon[]{0x1F680, 0x641, 0x62D, 0x635};
+    const std::uint32_t leadingIconVisual[]{0xFEBA, 0xFEA4, 0xFED3, 0x1F680};
+    checkVisual(leadingIcon, leadingIconVisual, iconOrder, 4, 0x10);
     const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
     const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
-    checkArabic(enter, enterVisual, iconOrder, 4, 0x11);
+    checkVisual(enter, enterVisual, iconOrder, 4, 0x11);
     const std::uint32_t finalLigature[]{0x62F, ' ', 0x644, 0x627};
     const std::uint32_t finalVisual[]{0, 0xFEFB, ' ', 0x62F};
-    checkArabic(finalLigature, finalVisual, iconOrder, 4, 0x11);
+    checkVisual(finalLigature, finalVisual, iconOrder, 4, 0x11);
     const std::uint32_t brackets[]{0x62F, '(', 0x62F, ')'};
     const std::uint32_t bracketVisual[]{'(', 0x62F, ')', 0x62F};
-    checkArabic(brackets, bracketVisual, iconOrder, 4, 0x11);
+    checkVisual(brackets, bracketVisual, iconOrder, 4, 0x11);
 
     const std::vector<std::uint32_t> longRtl(3000, 0x62F);
     for (bool warm : {false, true}) {
@@ -947,7 +999,20 @@ static void CheckOutlineBuffer() {
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool archive = argc == 2 && std::strcmp(argv[1], "--archive") == 0;
+    if (archive) {
+        const auto font = KerningFont();
+        AppArchiveFixture::WriteArchive("app0.zar", {
+            {"fonts/packed.ttf", {font.begin(), font.end()}},
+            {"fonts/loose.ttf", {'x'}},
+            {"fonts/empty.ttf", {}},
+        });
+        std::filesystem::create_directories("app0/fonts");
+        std::ofstream file("app0/fonts/loose.ttf", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
+        Require(static_cast<bool>(file));
+    }
     constexpr std::uint32_t SystemFontSet = 0x18070043u;
     const std::filesystem::path fontRoot = std::filesystem::temp_directory_path() / ("anyps5_guest_font-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(fontRoot);
@@ -1195,6 +1260,24 @@ int main() {
     FontHandle fileHandle = nullptr;
     Require(sceFontOpenFontFile(library, reinterpret_cast<const char*>(fileFontText.c_str()), 1, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle != nullptr);
     Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+    if (archive) {
+        FontHandleOpaque supplied{};
+        for (const auto mode : {1u, 2u, 3u}) {
+            fileHandle = mode == 2 ? &supplied : nullptr;
+            Require(sceFontOpenFontFile(library, "/app0/fonts/packed.ttf", mode, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle);
+            if (mode == 2) Require(fileHandle == &supplied);
+            std::uint32_t count = 0;
+            std::uint32_t code = 0;
+            Require(sceFontGetFontGlyphsCount(fileHandle, &count) == SCE_FONT_OK && count == 3);
+            Require(sceFontGetCharGlyphCode(fileHandle, 'A', &code) == SCE_FONT_OK && code == 0x80000001u);
+            Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+        }
+        fileHandle = nullptr;
+        Require(sceFontOpenFontFile(library, "/app0/fonts/loose.ttf", 1, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle);
+        Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+        fileHandle = &supplied;
+        Require(sceFontOpenFontFile(library, "/app0/fonts/empty.ttf", 1, nullptr, &fileHandle) == SCE_FONT_ERROR_FS_OPEN_FAILED && !fileHandle);
+    }
     RemovePathAlias_nid_no_patch("/font-test");
     Require(sceFontOpenFontMemory(library, fontData.data(), static_cast<std::uint32_t>(fontData.size()), nullptr, &font) == SCE_FONT_OK && font != nullptr);
     Require(sceFontGetLibrary(font, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);

@@ -1,4 +1,5 @@
 #define SDL_MAIN_HANDLED
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <atomic>
@@ -99,6 +100,94 @@ void CheckFlipQueueWakeup(ReleaseAction action) {
     }
 }
 
+std::shared_ptr<FlipRequest> ReserveFlip(const std::shared_ptr<VideoOutConfig>& cfg, const std::shared_ptr<FlipQueue>& queue) {
+    auto request = std::make_shared<FlipRequest>();
+    request->cfg = cfg;
+    request->queue = queue;
+    ++queue->reservations;
+    ++cfg->flipStatus.flipPendingNum;
+    ++cfg->bufferPending[0];
+    request->generation = cfg->generation;
+    request->index = 0;
+    request->reserved = true;
+    request->reuseTicket = cfg->bufferReuse[0].Reserve();
+    return request;
+}
+
+void CheckReadyFlipIsReached() {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    const auto queue = std::make_shared<FlipQueue>();
+    const auto& reuse = cfg->bufferReuse[0];
+    const auto request = ReserveFlip(cfg, queue);
+    Require(reuse.Reached().empty(), "a reserved flip counts as reached before the GPU got to it");
+    request->GpuReached();
+    Require(reuse.Reached().size() == 1, "a flip the GPU got to does not count as reached");
+    request->Cancel();
+    Require(reuse.Reached().empty(), "a cancelled flip still counts as reached");
+    request->GpuReached();
+    Require(reuse.Reached().empty(), "a cancelled flip counts as reached again");
+    const auto immediate = ReserveFlip(cfg, queue);
+    immediate->GpuReady(std::make_shared<AgcDriver::FrameTiming>(1));
+    Require(reuse.Reached().size() == 1, "a flip that was ready at once does not count as reached");
+    immediate->Cancel();
+    queue->requests.clear();
+}
+
+bool WaitEndsBeforeALaterFlip(std::chrono::milliseconds head) {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    const auto queue = std::make_shared<FlipQueue>();
+    cfg->buffersEverRegistered.set(0);
+    cfg->buffers[0].groupIndex = 0;
+    const auto reached = ReserveFlip(cfg, queue);
+    const auto later = ReserveFlip(cfg, queue);
+    reached->GpuReached();
+    std::atomic<bool> entered{false};
+    std::atomic<bool> ended{false};
+    std::jthread waiter([&, wait = ReachedFlipsWait_nid_no_patch(cfg, 0)] {
+        entered.store(true);
+        entered.notify_one();
+        wait->Wait();
+        ended.store(true);
+    });
+    entered.wait(false);
+    std::this_thread::sleep_for(head);
+    const bool early = ended.load();
+    later->GpuReached();
+    reached->Cancel();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!ended.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool inTime = ended.load();
+    later->Cancel();
+    waiter.join();
+    Require(!early, "a wait did not wait for the flip that the GPU got to before");
+    return inTime;
+}
+
+void CheckWaitNeedsAKnownBuffer() {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    cfg->buffersEverRegistered.set(0);
+    ReachedFlipsWait_nid_no_patch(cfg, 0)->Wait();
+    for (const std::uint32_t index : {1u, static_cast<std::uint32_t>(VIDEO_OUT_BUFFER_NUM_MAX)}) {
+        bool refused = false;
+        try {
+            static_cast<void>(ReachedFlipsWait_nid_no_patch(cfg, index));
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused, "a wait for the reached flips of a buffer that was never registered was accepted");
+    }
+}
+
+void CheckWaitCoversReachedFlips() {
+    for (const int head : {50, 200, 800, 3200}) {
+        if (WaitEndsBeforeALaterFlip(std::chrono::milliseconds(head))) return;
+    }
+    Require(false, "a wait also waited for a flip that the GPU got to after it");
+}
+
 void CheckVblankTimesIgnoreALateThread() {
     VideoOutConfig cfg;
     const auto first = KernelGuestClockNanos_nid_no_patch();
@@ -141,6 +230,9 @@ int main() {
     CheckFlipQueueWakeup(ReleaseAction::Cancel);
     CheckFlipQueueWakeup(ReleaseAction::Fail);
     CheckRegisteredSetRefusesMoreBuffers();
+    CheckReadyFlipIsReached();
+    CheckWaitNeedsAKnownBuffer();
+    CheckWaitCoversReachedFlips();
     std::puts("video_out_buffer_and_flip_wakeup: ok");
     return 0;
 }

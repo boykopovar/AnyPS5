@@ -2,10 +2,14 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_MEMORYPOLICY_HPP
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <optional>
+#include <system_error>
 #include <vulkan/vulkan.h>
 
 namespace AgcDriver::Graphics {
@@ -34,6 +38,7 @@ struct MemoryPolicy {
     bool readTrapsOverHostPointerImports = false;
     std::uint64_t writtenShadowMax = std::uint64_t{2} << 20u;
     std::uint64_t sweptShadowMax = std::uint64_t{16} << 20u;
+    std::uint64_t residentBudget = std::uint64_t{256} << 20u;
     bool stridedWritesSwept = false;
     bool residentOnlyStaging = false;
     bool stagingPoolInSystemMemory = false;
@@ -91,6 +96,15 @@ inline bool ReadTrapsOverHostPointerImportsUsable(const MemoryDevice& device) {
     return device.windows && device.driver == VK_DRIVER_ID_AMD_PROPRIETARY;
 }
 
+inline std::optional<std::uint64_t> ResidentBudgetSetting(const char* text) {
+    if (text == nullptr) return std::nullopt;
+    const auto* end = text + std::strlen(text);
+    std::uint64_t mebibytes = 0;
+    const auto [last, error] = std::from_chars(text, end, mebibytes);
+    if (error != std::errc{} || last != end || mebibytes == 0 || mebibytes > (std::numeric_limits<std::uint64_t>::max() >> 20u)) return std::nullopt;
+    return mebibytes << 20u;
+}
+
 inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLookup getenv = ProcessEnvironment) {
     MemoryPolicy policy;
     policy.deviceClass = ClassifyMemoryDevice(device);
@@ -108,6 +122,7 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
     const std::uint64_t writtenSetting = writtenKib != nullptr ? std::strtoull(writtenKib, nullptr, 10) << 10u : 0;
     policy.writtenShadowMax = writtenSetting != 0 ? writtenSetting : discrete ? std::uint64_t{8} << 20u : std::uint64_t{2} << 20u;
     policy.sweptShadowMax = std::max(policy.writtenShadowMax, discrete ? std::uint64_t{256} << 20u : std::uint64_t{16} << 20u);
+    policy.residentBudget = ResidentBudgetSetting(getenv("APS5_RESIDENT_BUDGET_MIB")).value_or(policy.residentBudget);
     policy.stridedWritesSwept = discrete;
     policy.residentOnlyStaging = discrete;
     policy.stagingPoolInSystemMemory = integrated;

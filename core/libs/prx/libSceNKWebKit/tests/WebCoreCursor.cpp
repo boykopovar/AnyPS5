@@ -1,6 +1,8 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -11,11 +13,12 @@
 using NKWebKit::WebCoreAbi::Cursor;
 using NKWebKit::WebCoreAbi::CursorType;
 using NKWebKit::WebCoreAbi::ImageOrientation;
-using NKWebKit::WebCoreAbi::OptionalIntPoint;
+
+static std::uint32_t sdkVersion;
 
 static void Check(bool value, int line) {
     if (!value) {
-        std::fprintf(stderr, "WebCore cursor check failed at line %d\n", line);
+        std::fprintf(stderr, "WebCore cursor check failed at line %d with SDK version %08x\n", line, sdkVersion);
         std::abort();
     }
 }
@@ -73,9 +76,33 @@ static void TestOutOfRange() {
 struct FakeImage {
     const void* vtable;
     std::atomic<std::uint32_t> refCount;
+    unsigned char rest[36];
+
+    FakeImage() { std::ranges::fill(rest, 0xAA); }
+    bool RestIsIntact() const { return std::ranges::all_of(rest, [](unsigned char byte) { return byte == 0xAA; }); }
+};
+
+struct Size8 {
+    float width, height;
+};
+
+struct Size12 {
+    bool hasIntrinsicWidth, hasIntrinsicHeight;
+    float width, height;
+};
+
+struct HotSpot610 {
+    bool hasValue;
+    int x, y;
+};
+
+struct HotSpot {
+    int x, y;
+    bool hasValue;
 };
 
 struct FakeImageState {
+    const void* image{nullptr};
     WebCore::FloatSize size{10.0f, 20.0f};
     bool hotSpotHasValue{false};
     WebCore::IntPoint hotSpotValue{2, 3};
@@ -86,30 +113,63 @@ struct FakeImageState {
 
 static FakeImageState* CurrentImageState = nullptr;
 
-static WebCore::FloatSize APS5_VABI FakeSize(const void*, ImageOrientation orientation) {
+static void CountSize(const void* image, ImageOrientation orientation) {
+    Require(image == CurrentImageState->image);
     CurrentImageState->sizeCalls += 1;
     CurrentImageState->lastOrientation = orientation.orientation;
-    return CurrentImageState->size;
 }
 
-static OptionalIntPoint APS5_VABI FakeHotSpot(const void*) {
+static Size8 APS5_VABI FakeSize8(const void* image, ImageOrientation orientation) {
+    CountSize(image, orientation);
+    return {CurrentImageState->size.m_width, CurrentImageState->size.m_height};
+}
+
+static Size12 APS5_VABI FakeSize12(const void* image, ImageOrientation orientation) {
+    CountSize(image, orientation);
+    return {true, true, CurrentImageState->size.m_width, CurrentImageState->size.m_height};
+}
+
+static void CountHotSpot(const void* image) {
+    Require(image == CurrentImageState->image);
     CurrentImageState->hotSpotCalls += 1;
-    OptionalIntPoint result;
-    result.hasValue = CurrentImageState->hotSpotHasValue;
-    result.value = CurrentImageState->hotSpotValue;
+}
+
+static HotSpot610* APS5_VABI FakeHotSpot610(HotSpot610* result, const void* image) {
+    CountHotSpot(image);
+    *result = {CurrentImageState->hotSpotHasValue, CurrentImageState->hotSpotValue.m_x, CurrentImageState->hotSpotValue.m_y};
     return result;
 }
 
+static HotSpot APS5_VABI FakeHotSpot(const void* image) {
+    CountHotSpot(image);
+    return {CurrentImageState->hotSpotValue.m_x, CurrentImageState->hotSpotValue.m_y, CurrentImageState->hotSpotHasValue};
+}
+
+static void APS5_VABI OtherSlot() {
+    Require(false);
+}
+
+static const void* SizeEntry() {
+    return sdkVersion >= 0x06000000 && sdkVersion < 0x09000000 ? reinterpret_cast<const void*>(&FakeSize12) : reinterpret_cast<const void*>(&FakeSize8);
+}
+
+static const void* HotSpotEntry() {
+    return sdkVersion < 0x06000000 ? reinterpret_cast<const void*>(&FakeHotSpot610) : reinterpret_cast<const void*>(&FakeHotSpot);
+}
+
 static const void* const* BuildVtable(const void* sizeEntry, const void* hotSpotEntry) {
-    static const void* slots[23] = {};
-    slots[19] = sizeEntry;
-    slots[22] = hotSpotEntry;
+    static const void* slots[40];
+    std::ranges::fill(slots, reinterpret_cast<const void*>(&OtherSlot));
+    const bool isBefore6 = sdkVersion < 0x06000000;
+    slots[isBefore6 ? 18 : 19] = sizeEntry;
+    slots[isBefore6 ? 19 : 22] = hotSpotEntry;
     return slots;
 }
 
 static void MakeImage(FakeImage& image, const void* sizeEntry, const void* hotSpotEntry) {
     image.vtable = BuildVtable(sizeEntry, hotSpotEntry);
     image.refCount = 1;
+    CurrentImageState->image = &image;
 }
 
 static void MakeImageWithoutVtable(FakeImage& image) {
@@ -133,7 +193,7 @@ static void TestConstructorWithInsideHotSpot() {
     FakeImageState state;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{3, 4};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
@@ -151,7 +211,7 @@ static void TestSecondConstructorSameBehaviour() {
     FakeImageState state;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{9, 19};
     _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
@@ -168,12 +228,16 @@ static void TestIntrinsicHotSpotUsedWhenSpecifiedOutside() {
     state.hotSpotValue = {2, 3};
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{50, 50};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
     Require(cursor.hotSpot.m_x == 2 && cursor.hotSpot.m_y == 3);
     Require(state.hotSpotCalls == 1);
+    Require(image.vtable == BuildVtable(SizeEntry(), HotSpotEntry()) && image.refCount == 2 && image.RestIsIntact());
+    state.hotSpotValue = {0, 19};
+    _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
+    Require(cursor.hotSpot.m_x == 0 && cursor.hotSpot.m_y == 19 && image.refCount == 3 && image.RestIsIntact());
 }
 
 static void TestDefaultHotSpotWhenNothingContained() {
@@ -182,12 +246,13 @@ static void TestDefaultHotSpotWhenNothingContained() {
     state.hotSpotValue = {20, 20};
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{50, 50};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
     Require(cursor.hotSpot.m_x == 0 && cursor.hotSpot.m_y == 0);
     state.hotSpotHasValue = false;
+    state.hotSpotValue = {2, 3};
     Cursor second{};
     _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE(&second, &image, &specified);
     Require(second.hotSpot.m_x == 0 && second.hotSpot.m_y == 0);
@@ -199,7 +264,7 @@ static void TestZeroSizeHasDefaultHotSpotAndSkipsIntrinsic() {
     state.hotSpotHasValue = true;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{3, 4};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
@@ -221,7 +286,7 @@ static void TestHotSpotRectangleBoundary() {
     state.hotSpotValue = {10, 5};
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint onEdge{10, 5};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &onEdge);
@@ -231,12 +296,33 @@ static void TestHotSpotRectangleBoundary() {
     Require(cursor.hotSpot.m_x == 9 && cursor.hotSpot.m_y == 5);
 }
 
+static void TestSizeWithFraction() {
+    FakeImageState state;
+    state.size = {31.99f, 19.99f};
+    state.hotSpotHasValue = true;
+    state.hotSpotValue = {30, 18};
+    CurrentImageState = &state;
+    FakeImage image;
+    MakeImage(image, SizeEntry(), HotSpotEntry());
+    Cursor cursor{};
+    for (const WebCore::IntPoint& specified : {WebCore::IntPoint{31, 5}, WebCore::IntPoint{5, 19}}) {
+        _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
+        Require(cursor.hotSpot.m_x == 30 && cursor.hotSpot.m_y == 18);
+    }
+    state.size = {0.5f, 0.5f};
+    state.sizeCalls = state.hotSpotCalls = 0;
+    const WebCore::IntPoint origin{0, 0};
+    _ZN7WebCore6CursorC2EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &origin);
+    Require(cursor.hotSpot.m_x == 0 && cursor.hotSpot.m_y == 0);
+    Require(state.sizeCalls == 2 && state.hotSpotCalls == 1);
+}
+
 static void TestLargeSizeClampedToIntMax() {
     FakeImageState state;
     state.size = {5.0e9f, 1.0f};
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{2000000000, 0};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
@@ -247,7 +333,7 @@ static void TestNullSizeSlotThrows() {
     FakeImageState state;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, nullptr, reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, nullptr, HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{3, 4};
     Require(Throws([&] { _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified); }));
@@ -259,7 +345,7 @@ static void TestNullHotSpotSlotThrows() {
     state.hotSpotHasValue = true;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), nullptr);
+    MakeImage(image, SizeEntry(), nullptr);
     Cursor cursor{};
     WebCore::IntPoint specified{50, 50};
     Require(Throws([&] { _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified); }));
@@ -270,7 +356,7 @@ static void TestInvalidArguments() {
     FakeImageState state;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     FakeImage badVtable;
     MakeImageWithoutVtable(badVtable);
     Cursor cursor{};
@@ -289,7 +375,7 @@ static void TestSetAsPlatformCursorDoesNothing() {
     FakeImageState state;
     CurrentImageState = &state;
     FakeImage image;
-    MakeImage(image, reinterpret_cast<const void*>(&FakeSize), reinterpret_cast<const void*>(&FakeHotSpot));
+    MakeImage(image, SizeEntry(), HotSpotEntry());
     Cursor cursor{};
     WebCore::IntPoint specified{3, 4};
     _ZN7WebCore6CursorC1EPNS_5ImageERKNS_8IntPointE(&cursor, &image, &specified);
@@ -300,21 +386,29 @@ static void TestSetAsPlatformCursorDoesNothing() {
     Require(image.refCount == 2);
 }
 
-int main() {
-    TestNamedSingletons();
-    TestFromType();
-    TestOutOfRange();
+static void TestImageCursors(std::uint32_t version) {
+    sdkVersion = version;
+    ProgramSdkVersion::Set(version);
     TestConstructorWithInsideHotSpot();
     TestSecondConstructorSameBehaviour();
     TestIntrinsicHotSpotUsedWhenSpecifiedOutside();
     TestDefaultHotSpotWhenNothingContained();
     TestZeroSizeHasDefaultHotSpotAndSkipsIntrinsic();
     TestHotSpotRectangleBoundary();
+    TestSizeWithFraction();
     TestLargeSizeClampedToIntMax();
     TestNullSizeSlotThrows();
     TestNullHotSpotSlotThrows();
     TestInvalidArguments();
     TestSetAsPlatformCursorDoesNothing();
+}
+
+int main() {
+    ProgramSdkVersion::Set(0x09000000);
+    TestNamedSingletons();
+    TestFromType();
+    TestOutOfRange();
+    for (const std::uint32_t version : {0x02000000u, 0x05000000u, 0x06000000u, 0x08000000u, 0x09000000u}) TestImageCursors(version);
     std::puts("WebCore cursor tests passed");
     return 0;
 }

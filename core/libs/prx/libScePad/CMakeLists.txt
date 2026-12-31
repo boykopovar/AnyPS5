@@ -5,6 +5,7 @@ add_library(libScePad SHARED EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/src/HostVolumeState.cpp
 )
 target_include_directories(libScePad PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libScePad PRIVATE libkernel_sys libSceAgcDriver)
 set_target_properties(libScePad PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(libScePad)
 
@@ -237,6 +238,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pad_controller_info_capabilities_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
+    add_test_executable(guest_pad_light_bar_rgb_user_color_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadLightBarRgbUserColorBounds.cpp)
+    target_include_directories(guest_pad_light_bar_rgb_user_color_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_light_bar_rgb_user_color_bounds_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_light_bar_rgb_user_color_bounds_tests)
+    add_test(NAME guest_pad_light_bar_rgb_user_color_bounds COMMAND guest_pad_light_bar_rgb_user_color_bounds_tests)
+    set_tests_properties(guest_pad_light_bar_rgb_user_color_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_pad_light_bar_rgb_user_color_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -319,6 +330,11 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 
+    add_test_executable(pad_vr_controller_state_tests ${LIBS_INCLUDE_DIR}/tests/PadVrControllerState.cpp)
+    target_include_directories(pad_vr_controller_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_windows_unwind(pad_vr_controller_state_tests)
+    add_test(NAME pad_vr_controller_state COMMAND pad_vr_controller_state_tests)
+
     add_test_executable(guest_pad_vr_controller_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadVrController.cpp)
     target_include_directories(guest_pad_vr_controller_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_vr_controller_tests PRIVATE libScePad libc)
@@ -326,6 +342,28 @@ if(BUILD_TESTING)
     add_test(NAME guest_pad_vr_controller COMMAND guest_pad_vr_controller_tests)
     if(WIN32)
         set_tests_properties(guest_pad_vr_controller PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
+    add_test_executable(guest_pad_close_and_reconnect_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadCloseAndReconnect.cpp)
+    target_include_directories(guest_pad_close_and_reconnect_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_close_and_reconnect_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_close_and_reconnect_tests)
+    add_test(NAME guest_pad_close_and_reconnect COMMAND guest_pad_close_and_reconnect_tests)
+    set_tests_properties(guest_pad_close_and_reconnect PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_pad_close_and_reconnect PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
+    add_test_executable(guest_pad_ps4_process_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadPs4Process.cpp)
+    target_include_directories(guest_pad_ps4_process_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_ps4_process_tests PRIVATE libScePad libkernel_sys libc)
+    configure_windows_unwind(guest_pad_ps4_process_tests)
+    add_test(NAME guest_pad_ps4_process COMMAND guest_pad_ps4_process_tests)
+    set_tests_properties(guest_pad_ps4_process PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_pad_ps4_process PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 
@@ -341,6 +379,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_pad_open_ext_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadOpenExt.cpp)
+    target_include_directories(guest_pad_open_ext_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_open_ext_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_open_ext_tests)
+    add_test(NAME guest_pad_open_ext COMMAND guest_pad_open_ext_tests)
+    set_tests_properties(guest_pad_open_ext PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_pad_open_ext PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
     add_test_executable(guest_pad_initial_user_handle_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadInitialUserHandle.cpp)
     target_include_directories(guest_pad_initial_user_handle_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_initial_user_handle_tests PRIVATE libScePad libc)
@@ -386,6 +435,14 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pad_haptics_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(pad_gyro_bias_tests tests/PadGyroBias.cpp)
+    target_include_directories(pad_gyro_bias_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(pad_gyro_bias_tests)
+    add_test(NAME pad_gyro_bias COMMAND pad_gyro_bias_tests)
+    set_tests_properties(pad_gyro_bias PROPERTIES TIMEOUT 20)
 endif()
 
 if(BUILD_TESTING)

@@ -32,6 +32,7 @@
  */
 
 // Derived from Source/WTF/wtf/HashTable.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/HashTable.h
 /*
  * Copyright (C) 2005-2022 Apple Inc. All rights reserved.
  * Copyright (C) 2008 David Levin <levin@chromium.org>
@@ -56,6 +57,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <cstddef>
@@ -77,8 +79,9 @@ using NKWebKit::JsonAbi::StringValueMap;
 using NKWebKit::JsonAbi::StringValuePair;
 using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
-using NKWebKit::JsonAbi::ValueVtableStorage;
+using NKWebKit::JsonAbi::ValueVtables;
 using NKWebKit::JsonAbi::Vector;
+using NKWebKit::WtfAbi::ProgramProbe;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
@@ -134,14 +137,14 @@ StringValuePair* Find(const StringValueMap& map, const String& name) {
     if (!table) return nullptr;
     if (!name.impl) throw std::invalid_argument("null WTF JSON object key");
     unsigned sizeMask = Metadata(table)[TableSizeMaskOffset];
-    unsigned i = KeyHash(name.impl) & sizeMask;
-    unsigned probeCount = 0;
+    unsigned hash = KeyHash(name.impl);
+    unsigned i = hash & sizeMask;
+    ProgramProbe probe(hash);
     while (true) {
         StringValuePair* entry = table + i;
         if (IsEmptyBucket(*entry)) return nullptr;
         if (!IsDeletedBucket(*entry) && _ZN3WTF5equalEPKNS_10StringImplES2_(entry->key.impl, name.impl)) return entry;
-        ++probeCount;
-        i = (i + probeCount) & sizeMask;
+        i = (i + probe.Next()) & sizeMask;
     }
 }
 
@@ -159,12 +162,10 @@ void Rehash(StringValueMap& map, unsigned newTableSize) {
     for (unsigned j = 0U; j < oldTableSize; ++j) {
         StringValuePair& oldEntry = oldTable[j];
         if (IsEmptyBucket(oldEntry) || IsDeletedBucket(oldEntry)) continue;
-        unsigned i = KeyHash(oldEntry.key.impl) & sizeMask;
-        unsigned probeCount = 0;
-        while (!IsEmptyBucket(table[i])) {
-            ++probeCount;
-            i = (i + probeCount) & sizeMask;
-        }
+        unsigned hash = KeyHash(oldEntry.key.impl);
+        unsigned i = hash & sizeMask;
+        ProgramProbe probe(hash);
+        while (!IsEmptyBucket(table[i])) i = (i + probe.Next()) & sizeMask;
         table[i].key.impl = oldEntry.key.impl;
         table[i].value.ptr = oldEntry.value.ptr;
         oldEntry.key.impl = nullptr;
@@ -224,11 +225,11 @@ void DestroyMap(StringValueMap& map) {
     map.table = nullptr;
 }
 
-extern const ValueVtableStorage ObjectVtableInstance;
+extern const ValueVtables ObjectVtableInstance;
 
 void APS5_VABI ObjectVtableD1(Value* self) {
     auto& object = static_cast<ObjectBase&>(Checked(self));
-    object.vptr = &ObjectVtableInstance.dispatch;
+    object.vptr = ObjectVtableInstance.ForProgram();
     DestroyOrder(object.order);
     DestroyMap(object.map);
     _ZN3WTF8JSONImpl5ValueD2Ev(&object);
@@ -252,6 +253,16 @@ RefPtr<Array> APS5_VABI ObjectAsArray(Value* self) {
     return RefPtr<Array>(nullptr);
 }
 
+bool APS5_VABI ObjectAsObject610(Value* self, RefPtr<Object>& output) {
+    output = ObjectAsObject(self);
+    return true;
+}
+
+bool APS5_VABI ObjectAsArray610(Value* self, RefPtr<Array>&) {
+    Checked(self);
+    return false;
+}
+
 void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
     const auto& object = static_cast<const ObjectBase&>(Checked(self));
     if (object.order.size > object.order.capacity || (object.order.size && !object.order.buffer))
@@ -262,7 +273,7 @@ void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
         const StringValuePair* entry = Find(object.map, object.order.buffer[i]);
         if (!entry) throw std::invalid_argument("WTF JSON object key order names a missing key");
         const Value* value = entry->value.Get();
-        if (!value || !value->vptr || !value->vptr->writeJSON)
+        if (!value || !value->vptr.HasWriteJSON())
             throw std::invalid_argument("invalid WTF JSON object value");
         {
             StringBuilderScope scope(output);
@@ -279,18 +290,9 @@ std::size_t APS5_VABI ObjectVtableMemoryCost(const Value* self) {
     return _ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(static_cast<const ObjectBase*>(self));
 }
 
-const ValueVtableStorage ObjectVtableInstance = {
-    0,
-    nullptr,
-    {
-        &ObjectVtableD1,
-        &ObjectVtableD0,
-        &ObjectAsObject,
-        &ObjectAsObjectConst,
-        &ObjectAsArray,
-        &ObjectWriteJSON,
-        &ObjectVtableMemoryCost,
-    },
+const ValueVtables ObjectVtableInstance = {
+    {0, nullptr, {&ObjectVtableD1, &ObjectVtableD0, &ObjectAsObject610, &ObjectAsArray610, &ObjectWriteJSON, &ObjectVtableMemoryCost}},
+    {0, nullptr, {&ObjectVtableD1, &ObjectVtableD0, &ObjectAsObject, &ObjectAsObjectConst, &ObjectAsArray, &ObjectWriteJSON, &ObjectVtableMemoryCost}},
 };
 
 }  // namespace
@@ -298,7 +300,7 @@ const ValueVtableStorage ObjectVtableInstance = {
 Ref<Object> APS5_VABI _ZN3WTF8JSONImpl6Object6createEv() {
     auto* self = static_cast<Object*>(_ZN3WTF10fastMallocEm(sizeof(Object)));
     _ZN3WTF8JSONImpl5ValueC2ENS1_4TypeE(self, ValueType::Object);
-    self->vptr = &ObjectVtableInstance.dispatch;
+    self->vptr = ObjectVtableInstance.ForProgram();
     self->map.table = nullptr;
     self->order.buffer = nullptr;
     self->order.capacity = 0U;

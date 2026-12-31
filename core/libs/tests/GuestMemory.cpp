@@ -259,7 +259,8 @@ static void CheckNamedAndHintedMappings() {
     Require(std::strcmp(NameAt(first), "first mapping") == 0);
     Require(std::strcmp(NameAt(middle), "middle") == 0);
     Require(sceKernelClearVirtualRangeName(first, length) == 0);
-    Require(NameAt(middle)[0] == '\0');
+    Require(std::strcmp(NameAt(first), "anon") == 0);
+    Require(std::strcmp(NameAt(middle), "anon") == 0);
     Require(sceKernelSetVirtualRangeName(nullptr, length, "x") != 0);
     void* hinted = first;
     Require(sceKernelMapFlexibleMemory(&hinted, length, 3, 0) == 0);
@@ -330,15 +331,15 @@ static void CheckVirtualRangeNames() {
     Require(std::strcmp(NameAt(mapping), "edge") == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(edge), length * 2) == 0);
     void* unnamed = nullptr;
-    Require(sceKernelMapNamedFlexibleMemory(&unnamed, length, 3, 0, unreadable) == 0);
-    Require(NameAt(unnamed)[0] == '\0');
+    Require(sceKernelMapNamedFlexibleMemory(&unnamed, length, 3, 0, unreadable) == SCE_KERNEL_ERROR_EFAULT && unnamed != nullptr);
+    Require(NamesItsCaller(unnamed));
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(unnamed), length) == 0);
-    void* truncated = nullptr;
-    Require(sceKernelMapNamedFlexibleMemory(&truncated, length, 3, 0, "0123456789012345678901234567890123456789") == 0);
-    Require(std::strcmp(NameAt(truncated), longest) == 0);
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(truncated), length) == 0);
+    void* refused = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&refused, length, 3, 0, "0123456789012345678901234567890123456789") == SCE_KERNEL_ERROR_ENAMETOOLONG && refused != nullptr);
+    Require(NamesItsCaller(refused));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(refused), length) == 0);
     Require(sceKernelClearVirtualRangeName(mapping, length) == 0);
-    Require(NameAt(mapping)[0] == '\0');
+    Require(std::strcmp(NameAt(mapping), "anon") == 0);
     Require(sceKernelSetVirtualRangeName(mapping, length, "before munmap") == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
     void* again = mapping;
@@ -350,13 +351,15 @@ static void CheckVirtualRangeNames() {
 static void CheckMapNamedDirectMemoryNames() {
     constexpr std::size_t length = 0x10000;
     std::int64_t physical = 0;
-    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length * 3, 0x10000, 0, &physical) == 0);
     const char* const longest = "0123456789012345678901234567890";
     const struct { const char* name; int result; const char* mapped; } cases[] = {
         {longest, 0, longest},
         {"01234567890123456789012345678901", static_cast<int>(0x8002003fu), nullptr},
         {nullptr, static_cast<int>(0x8002000eu), nullptr},
+        {reinterpret_cast<const char*>(0x10), static_cast<int>(0x8002000eu), nullptr},
+        {"", 0, "anon"},
     };
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length * std::size(cases), 0x10000, 0, &physical) == 0);
     void* mappings[std::size(cases)] = {};
     std::int64_t offset = 0;
     std::size_t index = 0;
@@ -368,15 +371,12 @@ static void CheckMapNamedDirectMemoryNames() {
         offset += length;
     }
     for (void* mapping : mappings) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
-    Require(sceKernelReleaseDirectMemory(physical, length * 3) == 0);
-    const struct { const char* name; const char* mapped; } flexibleCases[] = {
-        {"01234567890123456789012345678901", longest},
-        {nullptr, ""},
-    };
-    for (const auto& item : flexibleCases) {
+    Require(sceKernelReleaseDirectMemory(physical, length * std::size(cases)) == 0);
+    for (const auto& item : cases) {
         void* mapping = nullptr;
-        Require(sceKernelMapNamedFlexibleMemory(&mapping, length, 3, 0, item.name) == 0);
-        Require(std::strcmp(NameAt(mapping), item.mapped) == 0);
+        Require(sceKernelMapNamedFlexibleMemory(&mapping, length, 3, 0, item.name) == item.result);
+        Require(mapping != nullptr);
+        Require(item.mapped != nullptr ? std::strcmp(NameAt(mapping), item.mapped) == 0 : NamesItsCaller(mapping));
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
     }
 }
@@ -397,7 +397,9 @@ static bool InTestProgram(std::uintptr_t address) {
     switch (method) {
     case 0: Require(sceKernelMapFlexibleMemory(&mapped, length, 3, 0) == 0); break;
     case 1: Require(sceKernelMapDirectMemory(&mapped, length, 3, 0, physical, 0) == 0); break;
-    default: Require(sceKernelMapNamedDirectMemory(&mapped, length, 3, 0, physical, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
+    case 2: Require(sceKernelMapNamedDirectMemory(&mapped, length, 3, 0, physical, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
+    case 3: Require(sceKernelMapNamedFlexibleMemory(&mapped, length, 3, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
+    default: Require(sceKernelMapNamedFlexibleMemoryInternal(&mapped, length, 3, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT); break;
     }
     return static_cast<unsigned char*>(mapped);
 }
@@ -407,8 +409,8 @@ static void CheckUnnamedMappingsNameTheirCaller() {
     constexpr std::size_t length = page * 4;
     std::int64_t physical = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length, page, 0, &physical) == 0);
-    std::uintptr_t callers[3] = {};
-    for (int method = 0; method < 3; ++method) {
+    std::uintptr_t callers[5] = {};
+    for (int method = 0; method < static_cast<int>(std::size(callers)); ++method) {
         auto* const first = MapUnnamed(method, length, physical);
         auto* const second = MapUnnamed(method, length, physical);
         callers[method] = CallerIn(NameAt(first));
@@ -420,7 +422,8 @@ static void CheckUnnamedMappingsNameTheirCaller() {
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), length) == 0);
         Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), length) == 0);
     }
-    Require(callers[0] != callers[1] && callers[1] != callers[2] && callers[0] != callers[2]);
+    std::sort(std::begin(callers), std::end(callers));
+    Require(std::adjacent_find(std::begin(callers), std::end(callers)) == std::end(callers));
     Require(sceKernelReleaseDirectMemory(physical, length) == 0);
 }
 
@@ -1052,6 +1055,29 @@ static void CheckVirtualQueryKeepsRangesApartAfterPoolCalls() {
     requireDirect(3, 3, 4, 3);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page * (pages + 2)) == 0);
+}
+
+static void CheckPoolCommitAcrossDirectPage() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 5;
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * pages, 0, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(reserved);
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    MapFixedPages(base, 2, 1, 3, phys);
+    Require(sceKernelSetVirtualRangeName(base, page * pages, "") == 0);
+    Require(sceKernelMemoryPoolCommit(base, page * pages, 0, 3, 0) == 0);
+    RequireRange(base, 0, 0, 2, 3);
+    RequireRange(base, 1, 0, 2, 3);
+    RequireRange(base, 2, 2, 3, 3);
+    RequireRange(base, 3, 3, 5, 3);
+    RequireRange(base, 4, 3, 5, 3);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(base + page * 2, 0, &info, sizeof(info)) == 0);
+    Require(info.is_direct == 1 && info.offset == static_cast<std::uint64_t>(phys));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
 static void CheckVirtualQueryReadsOneState() {
@@ -6678,11 +6704,14 @@ static void CheckSceKernelMmap() {
     void* probe = nullptr;
     Require(sceKernelMmap(nullptr, page, 3, 0x1002, -1, 0, &probe) == 0 && probe != nullptr);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(probe), page) == 0);
-    Require(sceKernelMmap(probe, page, 3, 0x1012, -1, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    VirtualQueryInfo gone{};
-    Require(sceKernelVirtualQuery(probe, 0, &gone, sizeof(gone)) == SCE_KERNEL_ERROR_EACCES);
-    Require(sceKernelMmap(probe, page, 3, 0x1012, -1, 0, reinterpret_cast<void**>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelVirtualQuery(probe, 0, &gone, sizeof(gone)) == SCE_KERNEL_ERROR_EACCES);
+    VirtualQueryInfo kept{};
+    for (void** res : {static_cast<void**>(nullptr), reinterpret_cast<void**>(0x10)}) {
+        errno = 71;
+        Require(Faults([&] { sceKernelMmap(probe, page, 3, 0x1012, -1, 0, res); }));
+        Require(errno == 71);
+        Require(sceKernelVirtualQuery(probe, 0, &kept, sizeof(kept)) == 0 && kept.start == reinterpret_cast<std::uintptr_t>(probe));
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(probe), page) == 0);
+    }
 }
 
 static void CheckPosixMappingFlags() {
@@ -7233,6 +7262,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryKeepsSeparateMapsApart();
     CheckVirtualQueryReportsOneRangePerPoolCommit();
     CheckVirtualQueryKeepsRangesApartAfterPoolCalls();
+    CheckPoolCommitAcrossDirectPage();
     CheckVirtualQueryReadsOneState();
     CheckVirtualQueryReadsItsNeighboursOnce();
     CheckVirtualQueryOfADirectMapAcrossAllocations();

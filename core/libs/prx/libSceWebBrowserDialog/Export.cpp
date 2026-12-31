@@ -247,13 +247,17 @@ int APS5_VABI sceWebBrowserDialogGetEvent(WebBrowserDialogEvent* event) {
     if (event == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
     std::lock_guard lock(g_mutex);
     if (!DialogOpen()) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    auto* bytes = reinterpret_cast<std::uint8_t*>(event);
     std::uint64_t size = 0;
-    std::uint8_t reserved[sizeof(event->reserved)]{};
-    if (!CopyIn(&size, &event->size, sizeof(size)) || !CopyIn(reserved, event->reserved, sizeof(reserved))) return COMMON_DIALOG_ERROR_ARG_NULL;
+    std::uint8_t reserved[sizeof(WebBrowserDialogEvent::reserved)]{};
+    if (!CopyIn(&size, bytes + offsetof(WebBrowserDialogEvent, size), sizeof(size)) ||
+        !CopyIn(reserved, bytes + offsetof(WebBrowserDialogEvent, reserved), sizeof(reserved)))
+        return COMMON_DIALOG_ERROR_ARG_NULL;
     if (size != sizeof(WebBrowserDialogEvent) || !ReservedClear(reserved)) return COMMON_DIALOG_ERROR_PARAMETER;
-    static constexpr char empty[sizeof(event->firstString)]{};
-    if (!CopyOut(event->data, empty, sizeof(event->data)) || !CopyOut(event->firstString, empty, sizeof(event->firstString)) ||
-        !CopyOut(event->secondString, empty, sizeof(event->secondString)))
+    static constexpr char empty[sizeof(WebBrowserDialogEvent::firstString)]{};
+    if (!CopyOut(bytes + offsetof(WebBrowserDialogEvent, data), empty, sizeof(WebBrowserDialogEvent::data)) ||
+        !CopyOut(bytes + offsetof(WebBrowserDialogEvent, firstString), empty, sizeof(WebBrowserDialogEvent::firstString)) ||
+        !CopyOut(bytes + offsetof(WebBrowserDialogEvent, secondString), empty, sizeof(WebBrowserDialogEvent::secondString)))
         return COMMON_DIALOG_ERROR_ARG_NULL;
     return 0;
 }

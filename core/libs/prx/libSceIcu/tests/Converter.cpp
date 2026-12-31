@@ -703,6 +703,95 @@ void TestConvert() {
     ucnv_close_nid_postfix(utf8);
 }
 
+void TestInaccessible() {
+    auto* const bad = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    auto* const badName = reinterpret_cast<const char*>(bad);
+    auto* const badUnits = reinterpret_cast<char16_t*>(bad);
+    auto* const badLength = reinterpret_cast<std::int8_t*>(bad);
+    auto* converter = Open("ISO-8859-1");
+    std::int32_t error = Success;
+    char bytes[8] = {};
+    char16_t units[8] = {};
+    std::int8_t length = 8;
+    const auto faults = [](auto call, const char* what) { ExpectThrow<std::runtime_error>(call, what); };
+
+    faults([&] { ucnv_open_nid_postfix("UTF-8", bad); }, "ucnv_open status");
+    faults([&] { ucnv_open_nid_postfix(badName, &error); }, "ucnv_open name");
+    faults([&] { ucnv_openU_nid_postfix(u"UTF-8", bad); }, "ucnv_openU status");
+    faults([&] { ucnv_openU_nid_postfix(badUnits, &error); }, "ucnv_openU name");
+    faults([&] { ucnv_getName_nid_postfix(converter, bad); }, "ucnv_getName status");
+    faults([&] { ucnv_isFixedWidth_nid_postfix(converter, bad); }, "ucnv_isFixedWidth status");
+    faults([&] { ucnv_getCCSID_nid_postfix(converter, bad); }, "ucnv_getCCSID status");
+    faults([&] { ucnv_getPlatform_nid_postfix(converter, bad); }, "ucnv_getPlatform status");
+    faults([&] { ucnv_getSubstChars_nid_postfix(converter, bytes, badLength, &error); }, "ucnv_getSubstChars length");
+    faults([&] { ucnv_getSubstChars_nid_postfix(converter, reinterpret_cast<char*>(bad), &length, &error); }, "ucnv_getSubstChars bytes");
+    faults([&] { ucnv_setSubstChars_nid_postfix(converter, badName, 1, &error); }, "ucnv_setSubstChars bytes");
+    faults([&] { ucnv_setSubstString_nid_postfix(converter, u"?", 1, bad); }, "ucnv_setSubstString status");
+    faults([&] { ucnv_getInvalidChars_nid_postfix(converter, bytes, badLength, &error); }, "ucnv_getInvalidChars length");
+    faults([&] { ucnv_getInvalidUChars_nid_postfix(converter, units, badLength, &error); }, "ucnv_getInvalidUChars length");
+    faults([&] { ucnv_fromUCountPending_nid_postfix(converter, bad); }, "ucnv_fromUCountPending status");
+    faults([&] { ucnv_toUCountPending_nid_postfix(converter, bad); }, "ucnv_toUCountPending status");
+    faults([&] { ucnv_fromUChars_nid_postfix(converter, bytes, 8, u"a", 1, bad); }, "ucnv_fromUChars status");
+    faults([&] { ucnv_toUChars_nid_postfix(converter, units, 8, "a", 1, bad); }, "ucnv_toUChars status");
+    faults([&] { ucnv_convert_nid_postfix("UTF-8", badName, bytes, 8, "a", 1, &error); }, "ucnv_convert source name");
+    faults([&] { ucnv_convert_nid_postfix(badName, "UTF-8", bytes, 8, "a", 1, &error); }, "ucnv_convert target name");
+    faults([&] { ucnv_convert_nid_postfix("UTF-8", "UTF-8", bytes, 8, badName, -1, &error); }, "ucnv_convert terminated source");
+    faults([&] { ucnv_toAlgorithmic_nid_postfix(Utf8Type, converter, bytes, 8, "a", 1, bad); }, "ucnv_toAlgorithmic status");
+    faults([&] { ucnv_fromAlgorithmic_nid_postfix(converter, Utf8Type, bytes, 8, "a", 1, bad); }, "ucnv_fromAlgorithmic status");
+    ExpectInt(error, Success, "faults leave the status");
+    ExpectInt(length, 8, "a faulting ucnv_getSubstChars leaves the length");
+    ExpectInt(ucnv_convert_nid_postfix(badName, badName, bytes, 8, "", 0, &error), 0, "an empty source reads no name");
+    ExpectInt(error, Success, "an empty source status");
+
+    GuardedBuffer text;
+    auto* const name = text.At(6);
+    std::memcpy(name, "UTF-8", 6);
+    auto* opened = ucnv_open_nid_postfix(reinterpret_cast<const char*>(name), &error);
+    Expect(opened != nullptr && error == Success, "a name before a guard page");
+    ucnv_close_nid_postfix(opened);
+    auto* const wide = text.At<char16_t>(6);
+    std::memcpy(wide, u"UTF-8", 12);
+    opened = ucnv_openU_nid_postfix(wide, &error);
+    Expect(opened != nullptr && error == Success, "a wide name before a guard page");
+    ucnv_close_nid_postfix(opened);
+    const std::u16string longName(60, u'a');
+    std::memcpy(text.At<char16_t>(60), longName.data(), 120);
+    Expect(ucnv_openU_nid_postfix(text.At<char16_t>(60), &error) == nullptr, "a long wide name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long wide name status");
+    auto* const narrow = text.At<char>(60);
+    std::memset(narrow, 'a', 60);
+    error = Success;
+    Expect(ucnv_open_nid_postfix(narrow, &error) == nullptr, "a long name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long name status");
+    error = Success;
+    Expect(ucnv_createConverter_nid_postfix(nullptr, narrow, &error) == nullptr, "a long created name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long created name status");
+    error = Success;
+    ExpectInt(ucnv_convert_nid_postfix("UTF-8", narrow, bytes, 8, "a", 1, &error), 0, "a long source name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long source name status");
+    error = Success;
+    faults([&] { ucnv_open_nid_postfix(narrow + 1, &error); }, "ucnv_open name reaching a guard page");
+    std::memcpy(text.At<char>(16), "UTF-7,version=1", 16);
+    opened = ucnv_open_nid_postfix(text.At<char>(16), &error);
+    Expect(opened != nullptr && error == Success, "a name with options before a guard page");
+    ucnv_close_nid_postfix(opened);
+
+    ucnv_getInvalidChars_nid_postfix(converter, nullptr, badLength, &error);
+    ExpectInt(error, IllegalArgument, "a null buffer is rejected before the length is read");
+    error = Success;
+    ucnv_getInvalidUChars_nid_postfix(nullptr, units, badLength, &error);
+    ExpectInt(error, IllegalArgument, "a null converter is rejected before the length is read");
+    error = Success;
+
+    GuardedBuffer control;
+    auto* const status = control.At<std::int32_t>(1);
+    *status = Success;
+    control.ReadOnly();
+    Expect(std::strcmp(ucnv_getName_nid_postfix(converter, status), "ISO-8859-1") == 0, "an unchanged status is not written");
+    faults([&] { ucnv_fromUChars_nid_postfix(converter, bytes, 1, u"abc", 3, status); }, "a changed read-only status");
+    ucnv_close_nid_postfix(converter);
+}
+
 }
 
 int main() {
@@ -719,5 +808,6 @@ int main() {
     TestSubstitution();
     TestStreaming();
     TestConvert();
+    TestInaccessible();
     return 0;
 }

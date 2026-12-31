@@ -294,6 +294,20 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
 
+    def test_unsupported_throws_ignore_throws_quoted_inside_literals(self):
+        source = ('const char* example = R"probe(\n'
+                  '    throw UnsupportedInstructionError(op);\n'
+                  ')probe";\n'
+                  'const char* plain = "throw UnsupportedInstructionError(op);";\n'
+                  'void b() { throw UnsupportedInstructionError(1'"'"'024); }\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Examples.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text(source, encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"], s["message"]) for s in sites],
+                         [("Ir/Examples.cpp", 5, "throw UnsupportedInstructionError(1'024);")])
+
     def test_unsupported_throws_match_digit_separators(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"

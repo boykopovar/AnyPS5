@@ -421,6 +421,7 @@ public:
                 changed = reuseValues();
             }
         }
+        removeUncalledFunctions();
         removeDeadComputations();
         removeUnreachableBlocks();
         removeUnusedConstants();
@@ -909,6 +910,54 @@ private:
             }
         }
         return referenced;
+    }
+
+    void removeUncalledFunctions() {
+        std::map<std::uint32_t, std::pair<std::size_t, std::size_t>> functions;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> calls;
+        std::vector<std::uint32_t> pending;
+        IdSet globals;
+        globals.Reset(bound);
+        bool entryPoint = false;
+        std::uint32_t current = 0;
+        for (std::size_t index = 0; index < instructions.size(); ++index) {
+            const auto& instruction = instructions[index];
+            if (instruction.empty()) continue;
+            const auto op = Opcode(instruction);
+            if (op == spv::OpEntryPoint) {
+                pending.push_back(instruction.at(2));
+                entryPoint = true;
+            }
+            if (op == spv::OpVariable && current == 0u) globals.insert(instruction.at(2));
+            if (op == spv::OpFunction) {
+                current = instruction.at(2);
+                functions[current].first = index;
+            }
+            if (op == spv::OpFunctionCall) calls[current].push_back(instruction.at(3));
+            if (op == spv::OpFunctionEnd) functions.at(current).second = index;
+            if (current == 0u) continue;
+            bool usesGlobal = false;
+            if (!visitIds(instruction, [&](std::size_t operand) { usesGlobal |= globals.contains(instruction[operand]); }) || usesGlobal) pending.push_back(current);
+        }
+        if (!entryPoint) return;
+        std::set<std::uint32_t> called;
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            if (called.insert(id).second) pending.insert(pending.end(), calls[id].begin(), calls[id].end());
+        }
+        for (const auto& [id, range] : functions) {
+            if (called.contains(id)) continue;
+            for (auto index = range.first; index <= range.second; ++index) {
+                auto& instruction = instructions[index];
+                if (instruction.empty()) continue;
+                bool hasResult = false;
+                bool hasType = false;
+                spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+                if (hasResult) removed.insert(instruction.at(hasType ? 2u : 1u));
+                instruction.clear();
+            }
+        }
     }
 
     void removeUnreachableBlocks() {

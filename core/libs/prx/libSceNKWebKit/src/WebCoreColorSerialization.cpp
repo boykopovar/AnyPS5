@@ -25,8 +25,10 @@
  */
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceNKWebKit/include/ColorSpaceExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
 
 #include <array>
 #include <cstdint>
@@ -37,9 +39,6 @@
 namespace {
 
 static_assert(std::is_trivially_copyable_v<WebCore::Color>);
-
-constexpr std::uint64_t kOutOfLine = 1ULL << 51;
-constexpr std::uint64_t kUseColorFunctionSerialization = 1ULL << 49;
 
 WebCore::Color ReadGuestColor(const WebCore::Color* color, const char* function) {
     WebCore::Color value{};
@@ -72,16 +71,16 @@ NKWebKit::WtfAbi::String MakeString(const char* text, std::size_t length) {
 extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore20serializationForHTMLERKNS_5ColorE(const WebCore::Color* color) {
     if (!color) throw std::invalid_argument("Color::serializationForHTML: null color");
 
-    const std::uint64_t bits = ReadGuestColor(color, __func__).m_colorAndFlags;
-    if (bits & kOutOfLine)
-        NotImplemented_nid_no_patch("Color::serializationForHTML: out-of-line color");
-    if (bits & kUseColorFunctionSerialization)
+    const WebCore::Color value = ReadGuestColor(color, __func__);
+    if (WebCore::IsOutOfLine(value)) {
+        if (!WebCore::IsColorOf610()) NotImplemented_nid_no_patch("Color::serializationForHTML: out-of-line color");
+        const WebCore::StoredColor610 stored = WebCore::ReadStored(value, __func__);
+        return WebCore::CallOnColor610(stored.colorSpace, std::to_array(stored.components), _ZN7WebCore20serializationForHTMLERKNS_5SRGBAIfEE, _ZN7WebCore20serializationForHTMLERKNS_11LinearSRGBAIfEE, _ZN7WebCore20serializationForHTMLERKNS_9DisplayP3IfEE);
+    }
+    if (WebCore::UsesColorFunction(value))
         NotImplemented_nid_no_patch("Color::serializationForHTML: color function serialization");
 
-    const unsigned red = (bits >> 24) & 0xFF;
-    const unsigned green = (bits >> 16) & 0xFF;
-    const unsigned blue = (bits >> 8) & 0xFF;
-    const auto alpha = static_cast<std::uint8_t>(bits & 0xFF);
+    const auto [red, green, blue, alpha] = WebCore::InlineComponents(value);
     std::array<char, 64> output{};
     int length;
     if (alpha == 0xFF) {

@@ -195,6 +195,15 @@ test('controller-only files keep guide, paddles, touchpad and shared destination
     assert.equal(serialize(imported.entries, imported.settings, imported.controllerRemaps), source);
 });
 
+test('touchpad halves are destinations for controller buttons and triggers only', () => {
+    const parsed = parseIni('SDLButton:back = touchleft\nSDLAxis:P2:righttrigger = TOUCHRIGHT\n');
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:back = TouchLeft\nSDLAxis:P2:righttrigger = TouchRight\n');
+    const invalid = parseIni('SDLAxis:leftx = TouchLeft\nScreenshot = PAD:TouchRight\nToggleActions = TouchLeft\n');
+    assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
+});
+
 test('unknown, malformed and duplicate controller remaps report their line', () => {
     const source = 'SDLButton:a = Cross\nSDLButton:A = Circle\nSDLButton:leftx = Cross\nSDLButton:b = Cross+Circle\nSDLButton:x = ToggleFullscreen\nSDLButton:y =\nSDLButton: = None\n';
     const imported = parseIni(source);

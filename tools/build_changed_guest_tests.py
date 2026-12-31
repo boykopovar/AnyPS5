@@ -154,11 +154,13 @@ def registered_test_commands(build_dir):
     return commands
 
 
-def scheduled_test_owners(build_dir, selection, targets_by_name):
+def scheduled_test_owners(build_dir, selection, targets_by_name, required_inputs=None):
     tests = ctest_tests(build_dir, "-I", selection)
     registered = registered_test_commands(build_dir)
     owners = set()
     for test in tests:
+        if required_inputs:
+            owners.update(required_inputs.get(test["name"], ()))
         for command in (test.get("command", []), registered.get(test["name"], [])):
             references = {
                 target for part in paths(command[1:])
@@ -213,7 +215,7 @@ def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
     broad = changed_paths is None or broad_guest_change(changed)
     changed_sources = {path for path in changed if path.startswith("core/libs/")}
     if not broad and not changed_sources:
-        return set(), set()
+        return {}
     libraries = set()
     for target in targets.values():
         if target.get("type") not in {"SHARED_LIBRARY", "MODULE_LIBRARY"}:
@@ -230,7 +232,7 @@ def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
             ):
                 libraries.add(target["name"])
                 break
-    cases, required = set(), set()
+    required = {}
     if libraries:
         root = build_dir.resolve()
         artifacts = {Path(real_path(str(root / artifact["path"]))): target["name"]
@@ -239,9 +241,8 @@ def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
             inputs = {artifacts.get(Path(real_path(part))) for part in paths(command)}
             inputs.discard(None)
             if libraries & inputs:
-                cases.add(name)
-                required.update(inputs)
-    return cases, required
+                required[name] = inputs
+    return required
 
 
 def guest_test_targets(source_root, targets, changed_paths=None):
@@ -345,7 +346,7 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
         command = [str(part) for part in test.get("command", [])]
         owner = test_owner(command, targets_by_name)
         references = {
-            targets_by_name.get(Path(part).stem.casefold()) for part in command
+            target_from_argument(part, targets_by_name) for part in command
             if not part.startswith("-") and ("/" in part or "\\" in part or Path(part).suffix.casefold() == ".exe")
         }
         if owner is not None and (selected is None or owner in selected or references & selected):
@@ -356,7 +357,7 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
     return resolutions
 
 
-def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=(), library_build=None):
+def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=None, library_build=None):
     total = time.perf_counter()
     build_libs, changed_libraries = library_build if library_build is not None else (True, set())
     if build_libs:
@@ -408,8 +409,8 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
         return
     with ctest_index_file("0,0,0," + ",".join(map(str, sorted(indices)))) as selection:
         started = phase_start("scheduled test owner discovery")
-        owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name)
-        additional = (owners | set(required_inputs)) - selected_names
+        owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name, required_inputs)
+        additional = owners - selected_names
         phase_report("scheduled test owner discovery", started,
                      f"owner_targets={len(owners)}, additional_owner_targets={len(additional)}")
         if additional:
@@ -448,7 +449,8 @@ def main(argv=None):
         source_root, targets = host_only.read_reply(Path(os.path.realpath(args.build_dir)))
         verdict_tests = changed_verdict_test_names(args.build_dir, source_root, changed_paths)
         selected = [] if verdict_tests else core_lib_test_targets(source_root, targets, changed_paths)
-        library_tests, required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
+        required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
+        library_tests = () if verdict_tests else required_inputs.keys()
         changed_wrappers = changed_python_wrappers(source_root, changed_paths or [])
         if not selected and not library_tests and not changed_wrappers and not verdict_tests:
             print("No core/libs test sources changed")

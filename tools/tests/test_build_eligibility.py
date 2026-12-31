@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+LINUX = WORKFLOW.with_name("build-linux.yml")
 CLOSED_WORKFLOW = WORKFLOW.with_name("build-closed-pr.yml")
 
 HARNESS = r"""
@@ -215,7 +216,7 @@ class RelinkerEligibilityTests(unittest.TestCase):
                      "core/libs/prx/libScePad/tests/InputCommandFile.cpp", "core/libs/prx/libScePad/include/InputCommandFile.hpp",
                      "core/shader/recompiler/IntermediateRepresentation/src/IrValue.cpp",
                      "core/shader/recompiler/ShaderCacheVersion.cmake", ".github/pull_request_template.md",
-                     ".github/workflows/pr-overlap.yml"):
+                     ".github/workflows/pr-overlap.yml", ".github/workflows/build-linux.yml", ".github/workflows/build-manual.yml"):
             with self.subTest(path=path):
                 self.assertIs(self.run_gate([{"sha": "a"}], None, files=(path,))["outputs"]["relinker"], True)
 
@@ -268,6 +269,62 @@ class EligibilityJobConditionTests(unittest.TestCase):
         self.assertFalse(self.eligibility_runs("push", "refs/heads/fix/some-branch"))
 
 
+class LinuxRoutingTests(unittest.TestCase):
+    def test_main_and_manual_runner_pools(self):
+        text = LINUX.read_text(encoding="utf-8")
+        self.assertIn("  push:\n    branches: [main]\n", text)
+        self.assertIn("!github.event.repository.fork", text)
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", text)
+        self.assertNotIn("needs: eligibility", text)
+        route = next(line for line in text.splitlines() if line.startswith("    runs-on:"))
+        pools = [json.loads(value.split("'")[0]) for value in route.split("fromJSON('")[1:]]
+        self.assertIn("github.event_name == 'push' &&", route)
+        shared = ["self-hosted", "linux", "x64", "anyps5"]
+        self.assertEqual(pools, [shared + ["anyps5-main"], shared])
+        self.assertEqual(text.count("ref: ${{ github.event_name == 'push' && github.sha || inputs.sha }}"), 2)
+
+    def test_manual_build_requires_eligibility(self):
+        job = WORKFLOW.read_text(encoding="utf-8").split("\n  linux:\n")[1].split("\n  windows:")[0]
+        self.assertIn("needs: eligibility", job)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.linux && needs.eligibility.outputs.full == 'true'", job)
+        self.assertIn("uses: ./.github/workflows/build-linux.yml", job)
+        for key in ("sha", "pr", "head"):
+            self.assertIn(key + ": ${{ needs.eligibility.outputs." + key + " }}", job)
+
+    def test_push_revision_before_checkout(self):
+        if not shutil.which("node"):
+            self.skipTest("the revision check runs in node")
+        steps = LINUX.read_text(encoding="utf-8").split("      - ")[1:]
+        script = steps[0].split("script: |")[1]
+        harness = """
+const assert = require('node:assert/strict');
+const context = { sha: 'new', repo: { owner: 'o', repo: 'r' } };
+const core = { summary: { addRaw: () => ({ write: async () => {} }) } };
+async function check(sha, attempt = 1) {
+    process.env.GITHUB_RUN_ATTEMPT = String(attempt);
+    const github = { rest: { git: { getRef: async ({ref}) => {
+        assert.equal(ref, 'heads/main');
+        if (!sha) throw Error('API error');
+        return { data: { object: { sha } } };
+    } } } };
+""" + script + """
+}
+(async () => {
+    assert.equal(await check('new'), true);
+    assert.equal(await check('newer'), false);
+    await assert.rejects(check(null), /API error/);
+    assert.equal(await check('newer', 2), true);
+    assert.equal(await check(null, 3), true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-"], input=harness, text=True, check=True)
+        self.assertIn("steps.revision.outputs.result == 'true'", steps[1])
+        for step in steps[2:]:
+            self.assertIn("if:", step, step.splitlines()[0])
+            if step.startswith(("id: checkout", "id: build", "id: libs", "name: Run the tests")):
+                self.assertIn("if: *build-current", step)
+
+
 class ConcurrencyGroupTests(unittest.TestCase):
     def workflow_line(self, prefix):
         lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
@@ -291,7 +348,7 @@ class ConcurrencyGroupTests(unittest.TestCase):
 
 class TestGraphCacheTests(unittest.TestCase):
     def test_both_selectors_diff_from_the_matched_cache_key(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
+        workflow = LINUX.read_text(encoding="utf-8") + WORKFLOW.read_text(encoding="utf-8")
         sections = workflow.split("      - name: Select the tests the change reaches\n")
         self.assertEqual(len(sections), 3)
         for preceding, following in zip(sections, sections[1:]):

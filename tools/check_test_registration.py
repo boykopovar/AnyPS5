@@ -582,9 +582,35 @@ def workflow_run_lines(content):
         parents.append((key_indent, key))
     if folded is not None:
         run_lines.extend((run_scope, command) for command in folded_run_lines(folded, content_indent))
-    for scope, command in run_lines:
+    for scope, command in _join_run_continuations(run_lines):
         if scope[0] not in disabled_jobs and scope not in disabled_steps:
             yield command
+
+
+def _ends_with_continuation(command):
+    if not command.endswith("\\"):
+        return False
+    trailing = len(command) - len(command.rstrip("\\"))
+    if trailing % 2 == 0 or command.count('"') % 2 or command.count("'") % 2:
+        return False
+    return re.search(r"(^|\s)#", command) is None
+
+
+def _join_run_continuations(run_lines):
+    pending = None
+    for scope, command in run_lines:
+        if pending is not None and pending[0] != scope:
+            yield pending
+            pending = None
+        if pending is not None:
+            command = pending[1].rstrip() + " " + command.strip()
+        if _ends_with_continuation(command):
+            pending = (scope, command[:-1])
+        else:
+            yield scope, command
+            pending = None
+    if pending is not None:
+        yield pending
 
 
 def disabled_properties(command, arguments):

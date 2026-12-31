@@ -58,6 +58,8 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
@@ -67,6 +69,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace {
 
@@ -76,6 +79,7 @@ using NKWebKit::WtfAbi::String;
 constexpr std::size_t PathMax = 1024;
 constexpr int GuestEintr = 4;
 constexpr int CopyBufferSize = 1 << 16;
+constexpr int AppendBufferSize = 1 << 19;
 
 CString FileSystemRepresentation(const String& path) {
     return _ZNK3WTF6String4utf8ENS_14ConversionModeE(&path, 0);
@@ -122,6 +126,14 @@ struct FileCloser {
     int handle;
     ~FileCloser() { _ZN3WTF14FileSystemImpl9closeFileERi(handle); }
 };
+
+int WriteOnce(int handle, const char* data, int length) {
+    for (;;) {
+        const auto bytesWritten = write_nid_postfix(handle, data, length);
+        if (bytesWritten >= 0) return static_cast<int>(bytesWritten);
+        if (*__error_nid_postfix() != GuestEintr) return -1;
+    }
+}
 
 bool CopyFileContents(const String& targetPath, const String& linkPath) {
     FileStat status{};
@@ -198,4 +210,21 @@ bool APS5_VABI _ZN3WTF14FileSystemImpl18hardLinkOrCopyFileERKNS_6StringES3_(cons
     return CopyFileContents(targetPath, linkPath);
 }
 
+bool APS5_VABI _ZN3WTF14FileSystemImpl8hardLinkERKNS_6StringES3_(const String& targetPath, const String& linkPath) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return false;
+    const auto target = FileSystemRepresentation(targetPath);
+    const auto link = FileSystemRepresentation(linkPath);
+    return Data(target) && Data(link) && link_nid_postfix(Data(target), Data(link)) == 0;
+}
+
+bool APS5_VABI _ZN3WTF14FileSystemImpl30appendFileContentsToFileHandleERKNS_6StringERi(const String& path, int& target) {
+    FileCloser source{_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(path, 0, true, false)};
+    if (source.handle == -1) return false;
+    std::vector<char> buffer(AppendBufferSize);
+    for (;;) {
+        const int bytesRead = ReadFromFile(source.handle, buffer.data(), AppendBufferSize);
+        if (bytesRead < 0 || WriteOnce(target, buffer.data(), bytesRead) != bytesRead) return false;
+        if (bytesRead < AppendBufferSize) return true;
+    }
+}
 }

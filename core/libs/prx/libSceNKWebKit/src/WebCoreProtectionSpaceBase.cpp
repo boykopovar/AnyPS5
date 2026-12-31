@@ -51,11 +51,15 @@
  */
 
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/LegacyProtectionSpaceBaseAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstdint>
 #include <stdexcept>
 
 namespace {
+
+using NKWebKit::WebCoreAbi::LegacyProtectionSpaceBase;
 
 enum ServerType : std::uint8_t {
     HTTP = 1,
@@ -81,25 +85,40 @@ enum AuthenticationScheme : std::uint8_t {
     Unknown = 100
 };
 
-const WebCore::ProtectionSpaceBase& Checked(const WebCore::ProtectionSpaceBase* self) {
+struct Kind {
+    std::uint32_t serverType;
+    std::uint32_t authenticationScheme;
+};
+
+Kind KindOf(const LegacyProtectionSpaceBase& space) {
+    return {space.serverType, space.authenticationScheme};
+}
+
+Kind KindOf(const WebCore::ProtectionSpaceBase& space) {
+    return {space.m_serverType, space.m_authenticationScheme};
+}
+
+Kind KindOf(const void* self) {
     if (!self) throw std::invalid_argument("ProtectionSpaceBase: null self");
-    return *self;
+    return NKWebKit::WithProgramLayout<LegacyProtectionSpaceBase, WebCore::ProtectionSpaceBase, WebCore::ProtectionSpaceBase>([&]<typename Space>(std::type_identity<Space>) {
+        return KindOf(*static_cast<const Space*>(self));
+    });
 }
 
 }
 
 extern "C" bool APS5_VABI _ZNK7WebCore19ProtectionSpaceBase7isProxyEv(const WebCore::ProtectionSpaceBase* self) {
-    const auto type = Checked(self).m_serverType;
+    const auto type = KindOf(self).serverType;
     return type == ProxyHTTP || type == ProxyHTTPS || type == ProxyFTP || type == ProxySOCKS;
 }
 
 extern "C" bool APS5_VABI _ZNK7WebCore19ProtectionSpaceBase26receivesCredentialSecurelyEv(const WebCore::ProtectionSpaceBase* self) {
-    const auto& space = Checked(self);
-    return space.m_serverType == HTTPS || space.m_serverType == FTPS || space.m_serverType == ProxyHTTPS || space.m_authenticationScheme == HTTPDigest;
+    const auto kind = KindOf(self);
+    return kind.serverType == HTTPS || kind.serverType == FTPS || kind.serverType == ProxyHTTPS || kind.authenticationScheme == HTTPDigest;
 }
 
 extern "C" bool APS5_VABI _ZNK7WebCore19ProtectionSpaceBase15isPasswordBasedEv(const WebCore::ProtectionSpaceBase* self) {
-    switch (Checked(self).m_authenticationScheme) {
+    switch (KindOf(self).authenticationScheme) {
     case Default:
     case HTTPBasic:
     case HTTPDigest:

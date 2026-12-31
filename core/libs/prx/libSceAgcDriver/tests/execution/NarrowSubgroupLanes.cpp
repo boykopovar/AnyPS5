@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <span>
+#include <spirv/unified1/spirv.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,16 @@ alignas(256) constexpr std::array<std::uint32_t, 40> Wave64Code{
     0xbe8b03ffu, 0x0000ff0fu, 0x87ea0a6au, 0xd5010006u, 0x01a90280u, 0xe0701010u, 0x80010601u, 0xbf810000u
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> MaskedStoreCode{
+    0x34020085u, 0x7e040280u, 0xe0701000u, 0x80010201u, 0xbefe03ffu, 0x80010003u, 0x7e040281u, 0xe0701000u,
+    0x80010201u, 0xbf810000u
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> MaskedStoreWave64Code{
+    0x34020085u, 0x7e040280u, 0xe0701000u, 0x80010201u, 0xbefe03ffu, 0x80010003u, 0xbeff03ffu, 0x00000101u,
+    0x7e040281u, 0xe0701000u, 0x80010201u, 0xbf810000u
+};
+
 constexpr std::array<const char*, 5> Names{"store under s_mov_b32 exec", "v_mbcnt of all lanes", "v_writelane_b32", "v_mov_b32_dpp with row and bank masks", "v_cndmask_b32 of v_cmp vcc and a literal"};
 
 std::array<std::uint32_t, 5> Expected(std::uint32_t lane, std::uint32_t waveSize) {
@@ -52,7 +63,22 @@ std::array<std::uint32_t, 5> Expected(std::uint32_t lane, std::uint32_t waveSize
     return {stored ? 1u : 0u, lane, lane == (wide ? 45u : 13u) ? 7u : 0u, dppWritten ? lane ^ 1u : 0u, vcc ? 1u : 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code, bool sampled = false) {
+bool ReadsSubgroupLane(std::span<const std::uint32_t> spirv) {
+    for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+        if ((spirv[cursor] & 0xffffu) == spv::OpDecorate && spirv[cursor + 2u] == spv::DecorationBuiltIn && spirv[cursor + 3u] == spv::BuiltInSubgroupLocalInvocationId) return true;
+    }
+    return false;
+}
+
+bool HasSubgroupOperation(std::span<const std::uint32_t> spirv) {
+    for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+        const auto op = spirv[cursor] & 0xffffu;
+        if (op >= spv::OpGroupNonUniformElect && op <= spv::OpGroupNonUniformQuadSwap) return true;
+    }
+    return false;
+}
+
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<const std::uint32_t> code, bool sampled = false, std::size_t slots = Names.size()) {
     constexpr std::uint32_t SampleSlot = 5;
     const std::uint32_t threads = waveSize * Waves;
     Output.fill(0xdeadbeefu);
@@ -74,6 +100,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<cons
     };
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
+    Require(!ReadsSubgroupLane(result.spirv.Copy()) || HasSubgroupOperation(result.spirv.Copy()), "narrow subgroup lanes wave" + std::to_string(waveSize) + " reads its lane from a subgroup that no subgroup operation keeps whole");
     const char* singleLane = std::getenv("APS5_SINGLE_LANE");
     const bool oneLane = waveSize == 64u && singleLane != nullptr && std::string_view(singleLane) == "all";
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -81,7 +108,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, std::span<cons
     for (std::uint32_t tid = 0; tid < threads; ++tid) {
         const auto lane = tid % waveSize;
         const auto expected = Expected(lane, waveSize);
-        for (std::size_t slot = 0; slot < expected.size(); ++slot) {
+        for (std::size_t slot = 0; slot < slots; ++slot) {
             const auto actual = Output[tid * Slots + slot];
             Require(actual == expected[slot], name + " thread " + std::to_string(tid) + " (lane " + std::to_string(lane) + ") " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
         }
@@ -104,6 +131,8 @@ int main() {
         Run(*device, 64u, Wave64Code);
         Run(*device, 32u, Wave32Code, true);
         Run(*device, 64u, Wave64Code, true);
+        Run(*device, 32u, MaskedStoreCode, false, 1u);
+        Run(*device, 64u, MaskedStoreWave64Code, false, 1u);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
 namespace ShaderRecompiler {
 
@@ -23,7 +24,8 @@ static_assert(PipelineSpecialization::ImageBase + ShaderInfo::MaxImages * Pipeli
 static_assert(PipelineSpecialization::MipCountBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
 static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::DescriptorQueryBase);
 static_assert(PipelineSpecialization::DescriptorQueryBase + 4u * ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
-static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::DescriptorIndexBase);
+static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::StoreChannelsBase);
+static_assert(PipelineSpecialization::StoreChannelsBase + ShaderInfo::MaxImages <= PipelineSpecialization::DescriptorIndexBase);
 static_assert(std::max({RuntimeAbi::SampledHeapCapacity, RuntimeAbi::StorageHeapCapacity, RuntimeAbi::SamplerHeapCapacity}) <= PipelineSpecialization::DescriptorIndexStride);
 static_assert(PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(RuntimeAbi::Binding::Samplers) + 1u, 0u) <= PipelineSpecialization::CompareBase);
 static_assert(PipelineSpecialization::CompareBase + ShaderInfo::MaxImages * PipelineSpecialization::CompareWords <= PipelineSpecialization::UnnormalizedBaseLevelBase);
@@ -47,6 +49,8 @@ static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::M
 static_assert(PipelineSpecialization::UnnormalizedScaledBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::PackedGatherClampBase);
 static_assert(PipelineSpecialization::PackedGatherClampBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
+static_assert((PipelineSpecialization::ImageAtomicsIgnored << RuntimeAbi::SampledImageComponentShift) < (1u << RuntimeAbi::SampledImageFormatShift));
+static_assert(RuntimeAbi::SampledImageFormatShift + 9u <= 32u);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::CompareReferenceFormatBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
 static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImages <= PipelineSpecialization::PackedStoreSwizzleModeBase);
@@ -77,7 +81,7 @@ std::uint32_t bufferReadExtent(const BufferResource& buffer, std::uint32_t word3
     std::uint32_t sources = 0u;
     for (std::uint32_t output = 0; output < 4u; ++output) {
         if ((buffer.formattedReadMask & (1u << output)) == 0u) continue;
-        const auto selector = (word3 >> (output * 3u)) & 7u;
+        const auto selector = FormattedSelector(info.format, output, (word3 >> (output * 3u)) & 7u);
         if (selector <= 1u) continue;
         if (selector < 4u) return 0u;
         sources |= 1u << ResolveFormattedSource(info, selector).component;
@@ -127,6 +131,17 @@ bool NormalizedImageFormat(IrBufferFormat format) {
         default:
             return false;
     }
+}
+
+std::uint32_t UnsetFormatImageOnes(const ImageResource& image, const DescriptorValue& descriptor) {
+    const auto format = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    const auto type = (descriptor.dwords[3] >> 28u) & 0xfu;
+    if (image.depthCompare || (format != 0u && format != 0x1ffu) || type < 8u || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return 0u;
+    std::uint32_t components = 0u;
+    for (std::uint32_t component = 0u; component < 4u; ++component) {
+        if (((descriptor.dwords[3] >> (component * 3u)) & 7u) == 1u) components |= static_cast<std::uint32_t>(PipelineSpecialization::ImageComponentConstant::IntegerOne) << (component * PipelineSpecialization::ImageComponentBits);
+    }
+    return components;
 }
 
 std::uint32_t SampledImageFlags(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::size_t index, const ImageResource& mode) {
@@ -331,7 +346,7 @@ struct UnnormalizedProof {
     std::vector<bool> imagesScaled;
     std::vector<bool> samplersIgnoreCoordinates;
     std::vector<bool> anisotropicSamplers;
-    std::vector<std::uint32_t> mirroredAxes;
+    std::vector<std::uint32_t> coordinateControl;
     std::vector<std::uint32_t> halfBorderAxes;
 };
 
@@ -342,6 +357,15 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
         if (snapshot.samplers.at(r).dwordCount != 4u) fail("sampler descriptor must contain four dwords");
         const auto& sampler = info.samplers[r];
         if (sampler.table != NoTable) continue;
+        const auto paired = [&](const auto& pair) { return pair.sampler == r; };
+        const auto comparesColor = [&](const auto& pair) {
+            const auto& image = info.images.at(pair.image);
+            return !paired(pair) || (image.table == NoTable && image.depthCompare && EmulatedCompare::IsConstantColorCompare(image.dimension, info.runtimeImageModes.at(pair.image).at(imageModes[pair.image]).emulatedCompare));
+        };
+        if (std::ranges::any_of(info.sampledPairs, paired) && std::ranges::all_of(info.sampledPairs, comparesColor)) {
+            proof.samplersIgnoreCoordinates[r] = true;
+            continue;
+        }
         for (const auto& pair : info.sampledPairs) {
             if (pair.sampler != r) continue;
             const auto& image = info.images.at(pair.image);
@@ -379,7 +403,7 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
             const bool offsetAfterMirror = mirroredAxes != 0u && (sampler.uses & SamplerUseImplicitLod) != 0u && (sampler.uses & SamplerUseOffset) != 0u && !FoldsTexelOffsets(sampler);
             if (planar && !offsetAfterMirror) {
                 proof.anisotropicSamplers[r] = true;
-                proof.mirroredAxes[r] = mirroredAxes;
+                proof.coordinateControl[r] = mirroredAxes;
                 continue;
             }
         }
@@ -410,6 +434,13 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
                 failUnnormalized(reason);
             }
             if (image.constantSwizzle) continue;
+            const auto& samplerWords = snapshot.samplers[r].dwords;
+            if ((samplerWords[0] & (1u << 19u)) != 0u) {
+                if ((sampler.uses & SamplerUseOffset) != 0u) failUnnormalized("uses MC_COORD_TRUNC with texel offsets");
+                const auto supportedClamp = [](std::uint32_t clamp) { return clamp <= 3u || clamp == 6u; };
+                if (!supportedClamp(samplerWords[0] & 7u) || (image.dimension == RdnaImageDimension::Dim2D && !supportedClamp((samplerWords[0] >> 3u) & 7u))) failUnnormalized("uses MC_COORD_TRUNC with an unimplemented clamp mode");
+                if (sampler.forcePointFiltering || IsConvertedUnormTextureFormat(image.conversionFormat)) failUnnormalized("uses MC_COORD_TRUNC with shader-emulated texture filtering");
+            }
             sampled = true;
             proof.images[pair.image] = true;
         }
@@ -424,10 +455,13 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, IrShaderStage stage,
         const auto clampX = snapshot.samplers[r].dwords[0] & 7u;
         const auto clampY = (snapshot.samplers[r].dwords[0] >> 3u) & 7u;
         const auto mirrors = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 5u || clamp == 7u; };
+        proof.coordinateControl[r] = (mirrors(clampX) ? 1u : 0u) | (mirrors(clampY) ? 2u : 0u);
         const auto halfBorder = [](std::uint32_t clamp) { return clamp == 4u || clamp == 5u; };
-        proof.mirroredAxes[r] = (mirrors(clampX) ? 1u : 0u) | (mirrors(clampY) ? 2u : 0u);
-        proof.scaledSamplers[r] = proof.mirroredAxes[r] == 0u && SamplesScaledIfUnnormalized(sampler, stage == IrShaderStage::Compute) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
         proof.halfBorderAxes[r] = (halfBorder(clampX) ? 1u : 0u) | (halfBorder(clampY) ? 2u : 0u);
+        const auto& words = snapshot.samplers[r].dwords;
+        const auto usedFilter = (words[2] >> (SamplerMinLod(words[1]) != 0u ? 22u : 20u)) & 3u;
+        if ((words[0] & (1u << 19u)) != 0u) proof.coordinateControl[r] |= (1u | (((words[0] >> 27u) & 1u) << 1u) | ((usedFilter == 1u ? 1u : 0u) << 2u)) << 2u;
+        proof.scaledSamplers[r] = proof.coordinateControl[r] == 0u && SamplesScaledIfUnnormalized(sampler, stage == IrShaderStage::Compute) && (filterWords[2] & 0x3fffu) == 0u && ((filterWords[2] >> 26u) & 3u) == 1u && spatialFilter == ((filterWords[2] >> 22u) & 3u) && spatialFilter <= 1u && ((filterWords[0] >> 29u) & 3u) == 0u;
     }
     for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
         bool exact = proof.images[resource];
@@ -485,6 +519,7 @@ bool StorageReadAtomicFormat(const DescriptorValue& descriptor) {
 }
 
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
+    if (!GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) == 2u) return nullptr;
     const auto format = (fields.word3 >> 12u) & 0x7fu;
     if (buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return "buffer specialization has an unsupported format";
     auto alignment = static_cast<std::uint32_t>(buffer.typedAlignment);
@@ -492,7 +527,7 @@ const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFiel
     if (alignment == 0u || fields.misalignment % alignment != 0u) return "is a formatted buffer access through a V# whose base is not aligned to its element";
     for (std::uint32_t component = 0; component < 4u; ++component) {
         if ((buffer.formattedReadMask & (1u << component)) == 0u) continue;
-        const auto selector = (fields.word3 >> (component * 3u)) & 7u;
+        const auto selector = FormattedSelector(static_cast<IrBufferFormat>(format), component, (fields.word3 >> (component * 3u)) & 7u);
         if (selector == 2u || selector == 3u) return "buffer specialization has a reserved component selector";
     }
     return nullptr;
@@ -607,6 +642,26 @@ bool PointRoundFixedLevel(const ShaderInfo& info, const ResourceSnapshot& snapsh
         if (levels > 1u) return false;
     }
     return used;
+}
+
+namespace {
+
+std::uint32_t LineSamplerWord(std::uint32_t word0) {
+    constexpr std::uint32_t ClampToEdge = 2u;
+    return (word0 & ~0x1f8u) | (ClampToEdge << 3u) | (ClampToEdge << 6u);
+}
+
+bool SamplesOnlyLines(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t sampler) {
+    bool paired = false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler != sampler) continue;
+        const auto& descriptor = snapshot.images.at(pair.image);
+        if (info.images.at(pair.image).table != NoTable || descriptor.dwordCount != 8u || (descriptor.dwords[3] >> 28u) != static_cast<std::uint32_t>(ImageType::Color1D)) return false;
+        paired = true;
+    }
+    return paired;
+}
+
 }
 
 std::uint32_t PointFilteredSamplerWord(std::uint32_t word0, std::uint32_t filter) {
@@ -728,7 +783,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({PipelineSpecialization::UnnormalizedScaledBase + index, mode == 0u ? 0u : mode | ((words[1] & 0xfffu) << 2u) | (((words[1] >> 12u) & 0xfffu) << 14u)});
         }
         if (MirrorsIfUnnormalized(info.samplers[index])) {
-            plan.specialization.push_back({PipelineSpecialization::MirrorUnnormalizedBase + index, unnormalized.mirroredAxes[index]});
+            plan.specialization.push_back({PipelineSpecialization::MirrorUnnormalizedBase + index, unnormalized.coordinateControl[index]});
             plan.specialization.push_back({PipelineSpecialization::HalfBorderUnnormalizedBase + index, unnormalized.halfBorderAxes[index]});
         }
         if (ScalesIfUnnormalized(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::ScaleUnnormalizedBase + index, unnormalized.anisotropicSamplers[index] ? 1u : 0u});
@@ -745,21 +800,22 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             if (border && (words[3] >> 30u) == 3u) fail("a packed horizontal gather through a border color table is not implemented");
             plan.specialization.push_back({PipelineSpecialization::PackedGatherClampBase + index, words[0] & 0x1ffu});
         }
-        const auto bias = unnormalized.samplers[index] ? 0.0f : static_cast<float>(static_cast<std::int32_t>((snapshot.samplers.at(index).dwords[2] & 0x3fffu) ^ 0x2000u) - 0x2000) / 256.0f;
+        const auto bias = unnormalized.samplers[index] || unnormalized.samplersIgnoreCoordinates[index] ? 0.0f : static_cast<float>(static_cast<std::int32_t>((snapshot.samplers.at(index).dwords[2] & 0x3fffu) ^ 0x2000u) - 0x2000) / 256.0f;
         const bool beyondThreshold = bias < -PipelineSpecialization::SamplerLodBiasShaderThreshold || bias > PipelineSpecialization::SamplerLodBiasShaderThreshold;
         if (beyondThreshold && (!AppliesLodBiasInShader(info.samplers[index]) || (info.samplers[index].uses & (SamplerUseQueryLod | SamplerUseAdjust)) != 0u)) fail("a guest sampler LOD bias beyond the sampler limit reaches a shader use that cannot apply it, which is not implemented");
         for (const auto& pair : info.sampledPairs) {
             if (beyondThreshold && pair.sampler == index && info.images.at(pair.image).cube) fail("a guest sampler LOD bias beyond the sampler limit on a cube image is not implemented");
         }
         if (AppliesLodBiasInShader(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::SamplerLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
-        if ((info.samplers[index].uses & SamplerUseGatherLod) != 0u && info.samplers[index].table == NoTable) {
+        if ((info.samplers[index].uses & (SamplerUseGatherLod | SamplerUseOffset)) != 0u && info.samplers[index].table == NoTable) {
             const auto& words = snapshot.samplers.at(index).dwords;
             const auto mipNone = ((words[2] >> 26u) & 3u) == 0u;
             const auto state = SamplerMinLod(words[1]) | (SamplerMaxLod(words[1]) << 12u) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
             const auto bias = static_cast<float>(static_cast<std::int32_t>(((words[2] & 0x3fffu) ^ 0x2000u) - 0x2000u)) / 256.0f;
             plan.specialization.push_back({PipelineSpecialization::GatherLodBase + index, state});
             plan.specialization.push_back({PipelineSpecialization::GatherLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});
-            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, words[3] >> 30u});
+            const bool compared = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return pair.sampler == index && info.images.at(pair.image).depthCompare; });
+            plan.specialization.push_back({PipelineSpecialization::GatherBorderBase + index, (words[3] >> 30u) | (compared ? ((words[0] >> 12u) & 7u) << PipelineSpecialization::GatherCompareFunctionShift : 0u)});
         }
     }
     for (const auto& pair : info.sampledPairs) {
@@ -790,11 +846,23 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             if (!registrationModules) plan.specialization.push_back({PipelineSpecialization::VolumeGatherBase + index, compareStates[index]});
             continue;
         }
+        if (info.images[index].depthCompare && info.images[index].dimension == RdnaImageDimension::Dim3D) {
+            compareStates[index] = ResourceMaterializer::VolumeCompareState(info, snapshot, index);
+            if (!registrationModules) {
+                plan.specialization.push_back({PipelineSpecialization::VolumeGatherBase + index, compareStates[index]});
+                plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu});
+            }
+            continue;
+        }
         if (!info.images[index].depthCompare && !convertedSample) continue;
         const auto compare = compareStates[index] = ResourceMaterializer::EmulatedCompareState(info, snapshot, index);
-        if (!registrationModules) plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu});
+        if (!registrationModules) {
+            const auto format = (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu;
+            if (!plan.sampledImageState.empty() && info.images[index].table == NoTable) plan.sampledImageState.at(index) = format << RuntimeAbi::SampledImageFormatShift;
+            else plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, format});
+        }
         const auto first = PipelineSpecialization::CompareBase + index * PipelineSpecialization::CompareWords;
-        const std::array<std::uint32_t, 6> values{EmulatedCompare::Function(compare), (compare & EmulatedCompare::Linear) != 0u, EmulatedCompare::AddressX(compare), EmulatedCompare::AddressY(compare), EmulatedCompare::Reference(compare), (compare & EmulatedCompare::BorderWhite) != 0u};
+        const std::array<std::uint32_t, 3> values{(compare & EmulatedCompare::Linear) != 0u, EmulatedCompare::AddressX(compare), EmulatedCompare::AddressY(compare)};
         for (std::uint32_t word = 0; word < values.size() && !registrationModules; ++word) plan.specialization.push_back({first + word, values[word]});
     }
     for (std::size_t index = 0; index < info.images.size(); ++index) {
@@ -828,7 +896,9 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     for (std::uint32_t index = 0; index < info.images.size() && shaderImageMinLod; ++index) {
         if (info.images[index].table != NoTable) continue;
         const auto clamp = RelativeMinLod(snapshot.images.at(index).dwords)[0];
-        if (clamp != 0u) RequireShaderMinLod(info, snapshot, index, info.runtimeImageModes.at(index).at(imageModes[index]), clamp);
+        const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
+        const bool comparesColor = info.images[index].depthCompare && EmulatedCompare::IsConstantColorCompare(mode.dimension, mode.emulatedCompare);
+        if (clamp != 0u && !comparesColor) RequireShaderMinLod(info, snapshot, index, mode, clamp);
     }
     for (std::uint32_t index = 0; index < info.images.size() && !registrationModules; ++index) {
         if (info.images[index].table != NoTable) continue;
@@ -872,8 +942,10 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({PipelineSpecialization::StorageReadBase + index, enabled ? imageModes[storage] + 1u : 0u});
         }
         const auto& image = info.images[index];
-        if (image.resourceClass != ImageResourceClass::Storage || !image.written || image.atomic) continue;
+        if (image.resourceClass != ImageResourceClass::Storage || !image.written) continue;
         const auto code = (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu;
+        plan.specialization.push_back({PipelineSpecialization::StoreChannelsBase + index, StoreChannelClass(code)});
+        if (image.atomic) continue;
         const auto values = StoreQuantizeValues(code);
         const auto quantize = PipelineSpecialization::StoreQuantizeBase + index * PipelineSpecialization::StoreQuantizeWords;
         for (std::uint32_t word = 0; word < values.size(); ++word) plan.specialization.push_back({quantize + word, values[word]});
@@ -904,13 +976,14 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
     for (std::uint32_t index = 0; index < info.images.size(); ++index) {
         if (info.images[index].table == NoTable) {
             const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
-            const auto flags = SampledImageFlags(info, snapshot, index, mode);
+            const auto unset = UnsetFormatImageOnes(info.images[index], snapshot.images.at(index));
+            const auto flags = unset != 0u ? unset : SampledImageFlags(info, snapshot, index, mode);
             auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
-            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
+            if (ResourceMaterializer::IgnoresImageAtomics(info.images[index], snapshot.images.at(index)) || ResourceMaterializer::IgnoresImageReads(info.images[index], snapshot.images.at(index))) overrides |= PipelineSpecialization::ImageAtomicsIgnored;
             if (index >= plan.sampledImageState.size()) {
                 plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
             } else {
-                plan.sampledImageState.at(index) = (snapshot.images.at(index).dwords[3] & 0xfffu) | (overrides << RuntimeAbi::SampledImageComponentShift);
+                plan.sampledImageState.at(index) |= (snapshot.images.at(index).dwords[3] & 0xfffu) | (overrides << RuntimeAbi::SampledImageComponentShift);
             }
             plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
         }
@@ -941,7 +1014,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 previous = resource;
                 {
                     const auto word = snapshot.images.at(resource).dwords[3];
-                    active = DescriptorBindingForImage(mode) == logical.kind && !mode.constantSwizzle && !ResourceMaterializer::DescriptorOnlyQuery(mode) && (image.mipMode != ImageMipMode::DynamicStorage || mip <= ((word >> 16u) & 0xfu) - ((word >> 12u) & 0xfu));
+                    active = DescriptorBindingForImage(mode) == logical.kind && !mode.constantSwizzle && !EmulatedCompare::IsConstantColorCompare(mode.dimension, mode.emulatedCompare) && !ResourceMaterializer::DescriptorOnlyQuery(mode) && (image.mipMode != ImageMipMode::DynamicStorage || mip <= ((word >> 16u) & 0xfu) - ((word >> 12u) & 0xfu));
                 }
             } else if (samplerHeap) {
                 active = (samplerModes.at(resource) & (1u << (element & 1u))) != 0u;
@@ -965,6 +1038,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (physical.role == DescriptorRole::GuestBuffers) {
             for (const auto resource : compact.resources) {
                 const auto& buffer = info.buffers.at(resource);
+                const auto& descriptor = snapshot.buffers.at(resource);
+                if (buffer.ignoresPrevious && !GcnGuestShaders() && ((descriptor.dwords[3] >> 30u) & 3u) == 2u) fail("buffer descriptor uses an unsupported type for a load that does not keep its destination");
                 physical.bufferAtomic.push_back(buffer.atomic);
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
@@ -1009,6 +1084,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 const auto mode = 1u << (originals[element] & 1u);
                 physical.samplerIntegerBorder.push_back(live && (samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
                 if (live && (info.samplers.at(resource).uses & SamplerUseGather) != 0u) entry.samplerGatherElements.push_back(element);
+                if (live && info.samplers.at(resource).table == NoTable && SamplesOnlyLines(info, snapshot, resource)) entry.samplerLineElements.push_back(element);
                 const auto& words = snapshot.samplers.at(resource).dwords;
                 const bool tablePointOnly = (directSamplerModes.at(resource) & 2u) == 0u;
                 if ((originals[element] & 1u) != 0u && !inactive[element] && !(tablePointOnly && ReducesBetweenTexels(words[0], words[2]))) entry.samplerFilterElements.push_back(element);
@@ -1125,6 +1201,10 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             physical.guestDescriptor = GuestSamplersDescriptor(entry.resources, snapshot);
             for (std::size_t element = 0; element < entry.inactive.size(); ++element) {
                 if (entry.inactive[element]) std::fill_n(physical.guestDescriptor.begin() + static_cast<std::ptrdiff_t>(element * 4u), 4u, 0u);
+            }
+            for (const auto element : entry.samplerLineElements) {
+                auto& addressing = physical.guestDescriptor.at(element * 4u);
+                addressing = LineSamplerWord(addressing);
             }
             for (const auto element : entry.samplerFilterElements) {
                 auto& filter = physical.guestDescriptor.at(element * 4u + 2u);

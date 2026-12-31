@@ -596,7 +596,8 @@ int APS5_VABI getpid_nid_postfix(void) {
     return static_cast<int>(pid);
 }
 
-int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+namespace {
+std::optional<int> GuestProcessAbiType(int pid) {
     if (pid == -1 || pid == getpid_nid_postfix()) return 1;
     if (pid == 0) return 0;
     if (pid > 0 && pid == getppid_nid_postfix()) return 1;
@@ -611,9 +612,18 @@ int APS5_VABI sceKernelGetProcessAbiType(int pid) {
         case 10:
             return 0;
         default:
-            *__error_nid_postfix() = errnoNoSuchProcess;
-            return SCE_KERNEL_ERROR_ESRCH;
+            return std::nullopt;
     }
+}
+}
+
+int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+    const auto type = GuestProcessAbiType(pid);
+    if (!type) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    return *type;
 }
 
 int APS5_VABI getsid_nid_postfix(int pid) {
@@ -668,16 +678,24 @@ int APS5_VABI getppid_nid_postfix(void) {
 }
 
 int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
-    const bool own = pid == getpid_nid_postfix();
-    if (!own && pid != 0) NotImplemented_nid_no_patch("sceKernelGetAppInfo: a pid other than the caller's and 0");
-    if (info == nullptr) return 0;
+    const int savedErrno = errno;
+    const int self = getpid_nid_postfix();
+    const bool own = pid == self;
+    if (pid < 0 || !GuestProcessAbiType(pid)) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    if (info == nullptr) {
+        errno = savedErrno;
+        return 0;
+    }
     constexpr std::size_t StructureBytes = 0x58;
     constexpr std::size_t TitleIdOffset = 0x10;
     constexpr std::size_t TitleIdBytes = 10;
     constexpr std::size_t Attribute3Offset = 0x4c;
     constexpr std::size_t MarkerOffset = 0x50;
     std::uint8_t record[StructureBytes]{};
-    if (own) {
+    if (own && HasAppMetadata_nid_no_patch()) {
         const auto titleId = GetAppTitleId_nid_postfix();
         char field[TitleIdBytes] = {};
         std::strncpy(field, titleId.value, sizeof(field) - 1);
@@ -689,7 +707,6 @@ int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
     }
     const std::uint32_t marker = 0xffffffffu;
     std::memcpy(record + MarkerOffset, &marker, sizeof(marker));
-    const int savedErrno = errno;
     const bool written = WriteGuest(info, record, sizeof(record));
     errno = savedErrno;
     if (!written) return SCE_KERNEL_ERROR_EFAULT;
@@ -1216,7 +1233,10 @@ int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     value[6] = static_cast<std::uint8_t>(time >> 48);
     value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
     std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) {
+        *__error_nid_postfix() = guestFault;
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return 0;
 }
 

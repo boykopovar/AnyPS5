@@ -256,12 +256,14 @@ static void closeHostDevice(SDL_AudioDeviceID device) {
     }
 }
 
-static bool defaultOutputChanged(Port& port) {
+static bool defaultOutputChanged(Port& port, std::unique_lock<std::mutex>& lock) {
     if (port.defaultOutput.empty()) return false;
     const auto now = sceKernelGetProcessTime();
     if (now < port.nextDefaultOutputCheck) return false;
     port.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK_US;
+    lock.unlock();
     const auto current = SdlDefaultOutputDeviceName();
+    lock.lock();
     return !current.empty() && current != port.defaultOutput;
 }
 
@@ -309,7 +311,7 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
     if (port.device == 0) {
         if (port.nextDeviceRetry == 0 || sceKernelGetProcessTime() < port.nextDeviceRetry) return;
     } else {
-        if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED && !defaultOutputChanged(port)) return;
+        if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED && !defaultOutputChanged(port, lock)) return;
         stopped = port.device;
         port.device = 0;
         port.spec = {};
@@ -488,13 +490,19 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         port.hasVirtualHaptics = false;
     }
     if (data == nullptr) {
-        const std::uint64_t waitStart = sceKernelGetProcessTime();
-        while (SDL_GetQueuedAudioSize(port.device) > 0) {
-            if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
+        auto lastProgress = sceKernelGetProcessTime();
+        auto leastQueued = SDL_GetQueuedAudioSize(port.device);
+        while (leastQueued > 0) {
+            sleepUs(lock, DRAIN_SLEEP_US);
+            const auto queued = SDL_GetQueuedAudioSize(port.device);
+            const auto now = sceKernelGetProcessTime();
+            if (queued < leastQueued) {
+                leastQueued = queued;
+                lastProgress = now;
+            } else if (now - lastProgress > DRAIN_TIMEOUT_US) {
                 clearStalledQueue(port);
                 break;
             }
-            sleepUs(lock, DRAIN_SLEEP_US);
         }
         return;
     }
@@ -621,8 +629,12 @@ static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
     SDL_AudioDeviceID device = 0;
     try {
         if (vibration) {
-            if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
-            device = openVibrationDevice(deviceSettings(request), request.spec, request.padLayout);
+            try {
+                if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
+                device = openVibrationDevice(deviceSettings(request), request.spec, request.padLayout);
+            } catch (const std::runtime_error& error) {
+                std::fprintf(stderr, "[audioout] port %d: %s; vibration uses virtual output until the retry in %llu ms\n", index + 1, error.what(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000));
+            }
         } else {
             device = openOutputDevice(deviceSettings(request), request.spec, request.defaultOutput);
         }

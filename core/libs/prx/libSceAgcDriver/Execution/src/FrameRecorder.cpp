@@ -76,6 +76,16 @@ std::string jsonString(std::string_view text) {
     return result + "\"";
 }
 
+std::string warningLine(std::string_view text) {
+    constexpr std::size_t MaximumBytes = 4096;
+    auto length = std::min(text.find_first_of("\r\n"), text.size());
+    if (length > MaximumBytes) {
+        length = MaximumBytes;
+        while (length > 0 && (static_cast<unsigned char>(text[length]) & 0xc0u) == 0x80u) --length;
+    }
+    return std::string(text.substr(0, length));
+}
+
 std::vector<std::pair<std::string, std::string>> captureEnvironment() {
 #ifdef _WIN32
     char** entries = _environ;
@@ -383,7 +393,7 @@ void FrameRecorder::writeReferenceFrames() {
             const auto pixels = ReadDisplayBuffer(buffer);
             writer->WriteReference(index, address, pixels);
         } catch (const std::exception& failure) {
-            warnings.push_back(std::string("no reference frame for a display buffer: ") + failure.what());
+            warnings.push_back(warningLine(std::string("no reference frame for a display buffer: ") + failure.what()));
             continue;
         }
         auto call = make(FrameCallKind::DisplayBuffer);
@@ -1185,8 +1195,9 @@ bool FrameRecorder::abandonIfDiskLow() {
 void FrameRecorder::stop(const char* reason) {
     GuestMemory::SetOwnStoreCompare(false);
     GuestMemory::SetLeftWatchCompare(false);
-    warnings.push_back(reason);
-    std::fprintf(stderr, "[frame-capture] %s\n", reason);
+    const auto line = warningLine(reason);
+    warnings.push_back(line);
+    std::fprintf(stderr, "[frame-capture] %s\n", line.c_str());
     try {
         const GuestClockHold clock;
         writer->Finish(header());

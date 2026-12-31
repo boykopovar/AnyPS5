@@ -1,0 +1,8 @@
+if(BUILD_TESTING AND WIN32)
+    add_test_executable(guest_fault_with_heap_locked_tests ${LIBS_INCLUDE_DIR}/tests/GuestFaultWithHeapLocked.cpp)
+    target_include_directories(guest_fault_with_heap_locked_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fault_with_heap_locked_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_fault_with_heap_locked_tests)
+    add_test(NAME guest_fault_with_heap_locked COMMAND guest_fault_with_heap_locked_tests)
+    set_tests_properties(guest_fault_with_heap_locked PROPERTIES TIMEOUT 30)
+endif()

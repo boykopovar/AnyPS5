@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -43,9 +44,7 @@ bool MayBeGCThread() {
     return _ZN3WTF6Thread13mayBeGCThreadEv();
 }
 
-}  // namespace
-
-int main() {
+void TestFlags() {
     const auto before = NotImplementedCalls_nid_no_patch();
 
     Require(!IsCompilationThread());
@@ -105,5 +104,15 @@ int main() {
     Require(!MayBeGCThread());
 
     Require(NotImplementedCalls_nid_no_patch() == before);
+}
+
+}  // namespace
+
+int main() {
+    ProgramSdk::Install();
+    for (const std::uint32_t sdkVersion : {ProgramSdk::Sdk300, ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(sdkVersion);
+        std::thread(TestFlags).join();
+    }
     return 0;
 }

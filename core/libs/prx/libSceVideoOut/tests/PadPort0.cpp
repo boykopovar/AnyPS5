@@ -4,6 +4,7 @@
 #include "SDL_gamecontroller.h"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -76,6 +77,50 @@ std::chrono::milliseconds PumpUntil(PadInput& pad, DisplayWindow& window, std::c
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
 }
 
+void CheckSecondPlayerCapture(DisplayWindow& window, const SDL_VirtualJoystickDesc& desc) {
+    SetPort0State(nullptr);
+    PadInput pad;
+    constexpr std::uint32_t intercepted = 0x80000000u;
+    const auto attach = [&] {
+        const int index = SDL_JoystickAttachVirtualEx(&desc);
+        Require(index >= 0, "the second virtual controller attaches");
+        Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
+        Require(pad.SlotOccupied(1) && Pad::IsConnected(1), "the second controller has its own port");
+        return index;
+    };
+    const auto detach = [&](int index) {
+        const auto id = SDL_JoystickGetDeviceInstanceID(index);
+        Require(SDL_JoystickDetachVirtual(index) == 0, "the second virtual controller detaches");
+        Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
+        Require(!Pad::IsConnected(1) && Pad::IsConnected(0), "only the second player disconnects");
+    };
+    int index = attach();
+    for (bool keepOpen : {false, true}) {
+        ModalDialogSetPresenter_nid_postfix(true);
+        ModalDialogRequest request;
+        request.message = u"Continue?";
+        request.buttons = {u"OK"};
+        Require(ModalDialogOpen_nid_postfix(request), "the dialog opens");
+        if (keepOpen) pad.Update(window);
+        detach(index);
+        Require(Pad::ReadState(1).buttons == intercepted, "the dialog captures the disconnected port");
+        if (!keepOpen) ModalDialogReset_nid_postfix();
+        pad.Update(window);
+        const auto expected = keepOpen ? intercepted : 0u;
+        Require(Pad::ReadState(1).buttons == expected, "the empty port follows dialog capture between updates");
+        index = attach();
+        Require(Pad::ReadState(1).buttons == expected, "the returning player sees the current dialog state at login");
+        PadData samples[4]{};
+        Require(Pad::Read(samples, 4, 1) == 1 && samples[0].connected && samples[0].buttons == expected,
+            "the returning player gets no buffered samples from the disconnected port");
+        if (keepOpen) ModalDialogReset_nid_postfix();
+        pad.Update(window);
+        Require(Pad::ReadState(0).buttons == 0 && Pad::ReadState(1).buttons == 0, "both players return to the game");
+    }
+    detach(index);
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 void CheckDefaultKeepsPort0(DisplayWindow& window, int index, SDL_JoystickID id) {
     SetPort0State(nullptr);
     PadInput pad;
@@ -105,10 +150,26 @@ void CheckControllerModeFollowsTheController(DisplayWindow& window, int index, S
     const PadData gone = Pad::ReadState(0);
     Require(!gone.connected && gone.buttons == 0 && gone.left_stick_x == 0 && gone.left_stick_y == 0, "a withdrawn port 0 reads zeroed");
 
+    ModalDialogSetPresenter_nid_postfix(true);
+    ModalDialogRequest request;
+    request.message = u"Continue?";
+    request.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(request), "the dialog opens while player one is logged out");
+    pad.Update(window);
+    ModalDialogReset_nid_postfix();
+    pad.Update(window);
+    ModalDialogSetPresenter_nid_postfix(false);
+
     Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
     Require(pad.SlotOccupied(0), "the controller is bound to slot 0 again");
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return Pad::IsConnected(0); });
     Require(User0LoggedIn(), "user 0 logs in with its controller");
+    PadData samples[16]{};
+    const int count = Pad::Read(samples, 16, 0);
+    Require(count > 0 && count <= 16, "the returning controller supplies input");
+    for (int i = 0; i < count; ++i) {
+        Require(samples[i].connected && (samples[i].buttons & 0x80000000u) == 0, "player one never receives input intercepted during logout");
+    }
 
     Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
     Pump(pad, window, std::chrono::milliseconds{100});
@@ -122,9 +183,33 @@ void CheckControllerModeFollowsTheController(DisplayWindow& window, int index, S
     Require(User0LoggedIn(), "user 0 stays logged in across a brief removal");
 }
 
+void SetInputConfig(const std::filesystem::path& path) {
+#ifdef _WIN32
+    Require(_wputenv_s(L"ANYPS5_INPUT_CONFIG", path.c_str()) == 0, "set input mapping path");
+#else
+    if (path.empty()) unsetenv("ANYPS5_INPUT_CONFIG");
+    else Require(setenv("ANYPS5_INPUT_CONFIG", path.c_str(), 1) == 0, "set input mapping path");
+#endif
+}
+
 void CheckKeyboardStaysOutOfWithdrawnPort0(DisplayWindow& window, int index, SDL_JoystickID id) {
     SetPort0State("controller");
+    const auto config = std::filesystem::temp_directory_path() /
+        ("anyps5-pad-toggle-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".ini");
+    {
+        std::ofstream file(config);
+        file << "ToggleActions = Circle\n";
+        Require(file.good(), "write temporary toggle mapping");
+    }
+    SetInputConfig(config);
     PadInput pad;
+    SetInputConfig({});
+    std::filesystem::remove(config);
+    const auto tapCircle = [&] {
+        SendKey(pad, window, SDL_KEYDOWN, SDL_SCANCODE_C);
+        SendKey(pad, window, SDL_KEYUP, SDL_SCANCODE_C);
+    };
+    const auto circlePressed = [] { return (Pad::ReadState(0).buttons & static_cast<std::uint32_t>(Pad::PadButton::Circle)) != 0; };
     Require(Pad::IsConnected(0), "controller mode starts with the controller present");
     SendKey(pad, window, SDL_KEYDOWN, SDL_SCANCODE_SPACE);
     Require(CrossPressed(), "a bound key reaches port 0 while the controller is present");
@@ -133,12 +218,18 @@ void CheckKeyboardStaysOutOfWithdrawnPort0(DisplayWindow& window, int index, SDL
 
     Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return !Pad::IsConnected(0); });
+    tapCircle();
     Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
     Pump(pad, window, std::chrono::milliseconds{460});
     SendKey(pad, window, SDL_KEYDOWN, SDL_SCANCODE_SPACE);
     SendKey(pad, window, SDL_KEYUP, SDL_SCANCODE_SPACE);
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return Pad::IsConnected(0); });
     Require(!CrossPressed(), "a key pressed while port 0 was withdrawn is not given to it when the controller returns");
+    Require(!circlePressed(), "a toggle pressed while port 0 was withdrawn is not latched on reconnect");
+    tapCircle();
+    Require(circlePressed(), "a toggle pressed after reconnect stays latched");
+    tapCircle();
+    Require(!circlePressed(), "a second tap releases the toggle");
 }
 
 void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
@@ -150,11 +241,10 @@ void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
         Require(file.good(), "write temporary input mapping");
     };
     write("ToggleActions = Cross\n");
+    SetInputConfig(config);
 #ifdef _WIN32
-    Require(_wputenv_s(L"ANYPS5_INPUT_CONFIG", config.c_str()) == 0, "set input mapping path");
     Require(_putenv_s("ANYPS5_INPUT_WATCH", "1") == 0, "enable input mapping watch");
 #else
-    Require(setenv("ANYPS5_INPUT_CONFIG", config.c_str(), 1) == 0, "set input mapping path");
     Require(setenv("ANYPS5_INPUT_WATCH", "1", 1) == 0, "enable input mapping watch");
 #endif
     SetPort0State(nullptr);
@@ -174,11 +264,10 @@ void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
         SendKey(pad, window, SDL_KEYUP, SDL_SCANCODE_RETURN);
         Require(!CrossPressed(), "the new non-toggle mapping releases Cross");
     }
+    SetInputConfig({});
 #ifdef _WIN32
-    _wputenv_s(L"ANYPS5_INPUT_CONFIG", L"");
     _putenv_s("ANYPS5_INPUT_WATCH", "");
 #else
-    unsetenv("ANYPS5_INPUT_CONFIG");
     unsetenv("ANYPS5_INPUT_WATCH");
 #endif
     std::filesystem::remove(config);
@@ -201,6 +290,13 @@ int main() {
         return 77;
     }
 
+    for (const char* key : {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL"}) {
+#ifdef _WIN32
+        Require(_putenv_s(key, "") == 0, "clear the serial reservation");
+#else
+        Require(unsetenv(key) == 0, "clear the serial reservation");
+#endif
+    }
     Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     Pad::Initialize();
     DisplayWindow window;
@@ -216,6 +312,7 @@ int main() {
     Require(device >= 0 && SDL_IsGameController(device), "virtual controller attach failed");
     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
 
+    CheckSecondPlayerCapture(window, desc);
     CheckDefaultKeepsPort0(window, device, id);
     CheckControllerModeFollowsTheController(window, device, id);
     CheckKeyboardStaysOutOfWithdrawnPort0(window, device, id);

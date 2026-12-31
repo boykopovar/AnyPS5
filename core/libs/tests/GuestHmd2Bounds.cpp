@@ -257,6 +257,72 @@ void TestReprojectionBounds(GuardedPair& pair) {
     Require(pair.CheckRange(pair.page - 1, 1, Sentinel), "ReprojectionGetStatus after terminate untouched");
 }
 
+void TestReprojectionWorkMemoryBounds(GuardedPair& pair) {
+    ScopedHostHooks hooks(ClobberErrno);
+    std::array<std::uint8_t, 64> display{};
+    Hmd2::ReprojectionInitializeParameter param{};
+    param.displayMemory = display.data();
+
+    param.workMemory = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = ENOENT;
+    Require(sceHmd2ReprojectionInitialize(&param, nullptr) == Hmd2::ParameterNull,
+            "ReprojectionInitialize unmapped work memory");
+    Require(errno == ENOENT, "ReprojectionInitialize unmapped work memory errno");
+    std::array<std::uint8_t, ReprojectionStatusSize> probe{};
+    Require(sceHmd2ReprojectionGetStatus(reinterpret_cast<Hmd2::ReprojectionStatus*>(probe.data())) == Hmd2::ReprojectionNotInitialized,
+            "ReprojectionInitialize unmapped work memory left uninitialized");
+
+    pair.FillWritable(Sentinel);
+    pair.SetWritable(false);
+    param.workMemory = pair.base;
+    errno = ENOENT;
+    Require(sceHmd2ReprojectionInitialize(&param, nullptr) == Hmd2::ParameterNull,
+            "ReprojectionInitialize read-only work memory");
+    Require(errno == ENOENT, "ReprojectionInitialize read-only work memory errno");
+    Require(pair.CheckRange(0, sizeof(Hmd2::ReprojectionState), Sentinel),
+            "ReprojectionInitialize read-only work memory untouched");
+    Require(sceHmd2ReprojectionGetStatus(reinterpret_cast<Hmd2::ReprojectionStatus*>(probe.data())) == Hmd2::ReprojectionNotInitialized,
+            "ReprojectionInitialize read-only work memory left uninitialized");
+
+    pair.SetWritable(true);
+    pair.FillWritable(Sentinel);
+    param.workMemory = pair.base;
+    param.timingInterval = 2500;
+    errno = ENOENT;
+    Require(sceHmd2ReprojectionInitialize(&param, nullptr) == 0, "ReprojectionInitialize guarded work memory");
+    Require(errno == ENOENT, "ReprojectionInitialize guarded work memory errno");
+    Hmd2::ReprojectionState state{};
+    std::memcpy(&state, pair.base, sizeof(state));
+    Require(state.outputMode == 0 && state.timingUs == 2500, "ReprojectionInitialize guarded work memory state");
+    Require(pair.CheckRange(sizeof(Hmd2::ReprojectionState), sizeof(Hmd2::ReprojectionState), Sentinel),
+            "ReprojectionInitialize guarded work memory leaves following bytes untouched");
+
+    pair.SetWritable(false);
+    errno = ERANGE;
+    Require(sceHmd2ReprojectionSetTiming(3000) == Hmd2::ParameterNull, "ReprojectionSetTiming read-only work memory");
+    Require(errno == ERANGE, "ReprojectionSetTiming read-only work memory errno");
+    std::memcpy(&state, pair.base, sizeof(state));
+    Require(state.timingUs == 2500, "ReprojectionSetTiming read-only work memory left timing untouched");
+
+    std::array<std::uint8_t, ReprojectionStatusSize> statusBytes{};
+    statusBytes.fill(Sentinel);
+    errno = ERANGE;
+    Require(sceHmd2ReprojectionGetStatus(reinterpret_cast<Hmd2::ReprojectionStatus*>(statusBytes.data())) == 0,
+            "ReprojectionGetStatus read-only work memory");
+    Require(errno == ERANGE, "ReprojectionGetStatus read-only work memory errno");
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+    std::memcpy(&first, statusBytes.data() + 0x28, sizeof(first));
+    std::memcpy(&second, statusBytes.data() + 0x30, sizeof(second));
+    Require(second - first == 2500, "ReprojectionGetStatus read-only work memory timing");
+
+    pair.SetWritable(true);
+    Require(sceHmd2ReprojectionSetTiming(3000) == 0, "ReprojectionSetTiming guarded work memory");
+    std::memcpy(&state, pair.base, sizeof(state));
+    Require(state.timingUs == 3000, "ReprojectionSetTiming guarded work memory updates timing");
+    Require(sceHmd2ReprojectionTerminate() == 0, "ReprojectionTerminate guarded work memory");
+}
+
 template <typename Fn>
 void CheckOutExport(GuardedPair& pair, std::size_t byteSize, const std::array<std::size_t, 2>& offsets,
                     std::int32_t expectedValidRet, const std::uint8_t* expectedBytes, const char* label, Fn fn) {
@@ -372,6 +438,7 @@ int main() {
     GuardedPair pair;
     TestDeviceInformationBounds(pair);
     TestReprojectionBounds(pair);
+    TestReprojectionWorkMemoryBounds(pair);
     TestCopyGuestOutExports(pair);
     return 0;
 }

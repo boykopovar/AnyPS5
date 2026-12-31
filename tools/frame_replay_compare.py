@@ -380,6 +380,25 @@ def _comparison_input_paths(recipe):
     return {"capture": Path(recipe["capture"]), **{arm: Path(recipe["arms"][arm]["runtime"]) for arm in ARMS}}
 
 
+def _check_required_input_files(recipe, name, manifest):
+    sizes = {os.path.normcase(entry["path"]): entry["bytes"] for entry in manifest}
+    required = ("capture.json", "calls.bin", "memory.bin") if name == "capture" else (
+        Path(recipe["arms"][name][tool]).as_posix() for tool in ("replay", "inspect"))
+    for filename in required:
+        if not sizes.get(os.path.normcase(filename)):
+            raise ValueError(f"{name}: missing or empty {filename}")
+    return sizes
+
+
+def _check_capture_metadata(path):
+    capture_report = {"issues": []}
+    try:
+        _capture_metadata(path, capture_report)
+    except (ValueError, OSError) as error:
+        details = ", ".join(capture_report["issues"])
+        raise ValueError(f"capture: {details or error}") from error
+
+
 def preflight_replay_inputs(recipe):
     summaries = {}
     for name, path in _comparison_input_paths(recipe).items():
@@ -387,19 +406,9 @@ def preflight_replay_inputs(recipe):
             manifest = evidence.replay_tree_manifest(path)
         except (ValueError, OSError) as error:
             raise ValueError(f"{name}: {error}") from error
-        sizes = {os.path.normcase(entry["path"]): entry["bytes"] for entry in manifest}
-        required = ("capture.json", "calls.bin", "memory.bin") if name == "capture" else (
-            Path(recipe["arms"][name][tool]).as_posix() for tool in ("replay", "inspect"))
-        for filename in required:
-            if not sizes.get(os.path.normcase(filename)):
-                raise ValueError(f"{name}: missing or empty {filename}")
+        sizes = _check_required_input_files(recipe, name, manifest)
         if name == "capture":
-            capture_report = {"issues": []}
-            try:
-                _capture_metadata(path, capture_report)
-            except (ValueError, OSError) as error:
-                details = ", ".join(capture_report["issues"])
-                raise ValueError(f"capture: {details or error}") from error
+            _check_capture_metadata(path)
         summaries[name] = (len(manifest), sum(sizes.values()))
     return summaries
 
@@ -424,6 +433,8 @@ def run_replay_comparison(recipe, output):
         if resolved_input == resolved_output or resolved_input in resolved_output.parents or resolved_output in resolved_input.parents:
             raise ValueError("output must not overlap any capture or runtime input")
     manifests = {name: evidence.replay_tree_manifest(path) for name, path in paths.items()}
+    for name in paths:
+        _check_required_input_files(recipe, name, manifests[name])
     _check_input_disk_space(resolved_output, manifests)
     output.mkdir(parents=True, exist_ok=False)
     report = {"format": "aps5-frame-replay-comparison/1", "recipe": recipe, "input_paths": {name: str(path) for name, path in paths.items()},

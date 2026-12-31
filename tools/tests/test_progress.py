@@ -1155,7 +1155,7 @@ class ProgressTests(unittest.TestCase):
                 missing = Path(directory) / "missing"
                 missing.mkdir()
                 completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(missing)],
-                                           capture_output=True, text=True)
+                                           capture_output=True, encoding="oem", errors="replace")
                 if completed.returncode != 0:
                     self.skipTest(f"symlinks and junctions are unavailable: {error}")
                 missing.rmdir()
