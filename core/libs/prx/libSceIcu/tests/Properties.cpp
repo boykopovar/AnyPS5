@@ -1,5 +1,8 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include "unicode/ucpmap.h"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -193,6 +196,23 @@ void TestIntPropertyMap() {
     status = 1;
     Expect(u_getIntPropertyMap_nid_postfix(0x1005, &status) == nullptr, "u_getIntPropertyMap skips failed status");
     ExpectInt(status, 1, "u_getIntPropertyMap preserves failed status");
+
+    const auto faults = [](std::int32_t property, std::int32_t* error) {
+        errno = 71;
+        try {
+            u_getIntPropertyMap_nid_postfix(property, error);
+        } catch (const GuestFaultError&) {
+            return errno == 71;
+        }
+        return false;
+    };
+    Expect(faults(0x1005, reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10})), "u_getIntPropertyMap faults on an unmapped status");
+    GuardedBuffer pages;
+    auto* const fixedStatus = pages.At<std::int32_t>(1);
+    *fixedStatus = 0;
+    pages.ReadOnly();
+    Expect(u_getIntPropertyMap_nid_postfix(0x1005, fixedStatus) == map, "u_getIntPropertyMap does not write an unchanged status");
+    Expect(faults(-1, fixedStatus) && *fixedStatus == 0, "u_getIntPropertyMap faults on a changed status in a read-only page");
 }
 
 void TestDataFileProperties() {
