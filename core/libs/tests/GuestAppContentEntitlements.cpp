@@ -516,6 +516,17 @@ int main(int argc, char** argv) {
     Require(sceAppContentAddcontUnmount(&mountPoint1) == ErrorNotFound);
 
     Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-PPSA00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
+
+    AppContentAddcontInfo byId{};
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002", &byId) == 0);
+    Require(std::strcmp(byId.entitlement_label.data, "ADDON00000000002") == 0);
+    Require(byId.status == 4);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("UNLISTED00000001", &byId) == ErrorDrmNoEntitlement);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002X", &byId) == ErrorDrmNoEntitlement);
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoByEntitlementId(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &byId) == ErrorParameter);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002", reinterpret_cast<AppContentAddcontInfo*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
     uint32_t iroHits = 0x5a5a5a5a;
     Require(sceAppContentGetAddcontInfoListByIroTag(1, nullptr, 0, &iroHits) == 0);
     Require(iroHits == 0);

@@ -161,6 +161,22 @@ std::vector<AddonEntry>& AddonEntries() {
     return entries;
 }
 
+static const AddonEntry* FindAddon(const char* label) {
+    for (const auto& addon : AddonEntries()) {
+        if (std::strncmp(addon.info.entitlement_label.data, label, sizeof(addon.info.entitlement_label.data)) == 0) return &addon;
+    }
+    return nullptr;
+}
+
+static std::optional<std::string> CopyEntitlementId(const char* entitlementId) {
+    std::string copy;
+    const int savedErrno = errno;
+    const int status = CopyGuestString_nid_no_patch(entitlementId, sizeof(NpUnifiedEntitlementLabel::data), copy);
+    errno = savedErrno;
+    if (status == EFAULT) return std::nullopt;
+    return copy;
+}
+
 static void ClearDirectory(const std::filesystem::path& directory) {
     for (const auto& entry : std::filesystem::directory_iterator(directory)) RemoveTree(entry.path());
     RecordWrittenPath_nid_no_patch(directory);
@@ -620,7 +636,15 @@ int APS5_VABI sceAppContentUnknown_SWVxsi_ZBlw(const void* mdid, bool* matches) 
 int APS5_VABI sceAppContentGetAddcontInfoByEntitlementId(const char* entitlementId, AppContentAddcontInfo* info) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (!entitlementId || !info) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
+    const auto id = CopyEntitlementId(entitlementId);
+    if (!id) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    std::lock_guard lock(addcontMutex);
+    const auto* addon = FindAddon(id->c_str());
+    if (!addon) return SCE_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(info, &addon->info, sizeof(addon->info));
+    errno = savedErrno;
+    return copied ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 
 int APS5_VABI sceAppContentGetAddcontInfoListByIroTag(uint32_t iroTag, AppContentAddcontInfo* list, uint32_t listNum, uint32_t* hitNum) {
