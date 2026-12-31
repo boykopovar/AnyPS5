@@ -4261,12 +4261,12 @@ std::uint64_t collectUploadWrites(std::uint64_t begin, bool sparse, const Upload
     return generation;
 }
 
-bool uploadUnchanged(std::uint64_t begin, bool sparse, const UploadCopies::Pieces& backed, std::size_t bytes, std::uint64_t generation) {
+bool uploadUnchanged(std::uint64_t begin, bool sparse, const UploadCopies::Pieces& backed, std::size_t bytes, std::uint64_t generation, std::uint64_t (*collect)(std::uint64_t, std::size_t) = &GuestMemory::CollectWrites) {
     if (generation == 0) return false;
-    if (!sparse) return GuestMemory::CollectWritesUncached(begin, bytes) != 0 && GuestMemory::UnchangedSince(begin, bytes, generation);
+    if (!sparse) return collect(begin, bytes) != 0 && GuestMemory::UnchangedSince(begin, bytes, generation);
     for (const auto& [first, last] : backed) {
         const auto size = static_cast<std::size_t>(last - first);
-        if (GuestMemory::CollectWritesUncached(first, size) == 0 || !GuestMemory::UnchangedSince(first, size, generation)) return false;
+        if (collect(first, size) == 0 || !GuestMemory::UnchangedSince(first, size, generation)) return false;
     }
     return true;
 }
@@ -9956,7 +9956,7 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
     if (sparseSpans) insertUploaded(context, region.begin, region.backed, allocated, usage, region.buffer, 0, std::move(sparseSpans));
     AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::BufferUpload, readBytes);
     region.snapshot.clear();
-    if (uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration)) insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
+    if (uploadGeneration != 0 && uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration, &GuestMemory::CollectWritesUncached)) insertUploaded(context, region.begin, region.backed, static_cast<std::size_t>(allocated), usage, region.buffer, uploadGeneration);
     if (profile) readUs.fetch_add(microsecondsSince(readStart), std::memory_order_relaxed);
     if (profile) {
         static AgcDriver::Mutex reasonsMutex;

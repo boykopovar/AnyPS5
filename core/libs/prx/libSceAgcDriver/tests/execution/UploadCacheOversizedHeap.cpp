@@ -27,6 +27,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -280,6 +281,55 @@ void WithoutAddresses(const Context& source) {
     Expect(context, second, heap);
 }
 
+thread_local bool walksCounted = false;
+std::size_t walks = 0;
+
+void CountWalk(int point) {
+    if (point == 1 && walksCounted) ++walks;
+}
+
+void WithinCollectEpoch(const Context& context) {
+    Heap heap;
+    std::vector<std::unique_ptr<GuestBufferMemory>> memories;
+    const auto upload = [&] {
+        memories.push_back(std::make_unique<GuestBufferMemory>(context));
+        return Upload(*memories.back(), heap);
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto old = upload();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(upload() == old, "an unchanged heap was copied again in the next collect epoch");
+    walks = 0;
+    walksCounted = true;
+    AgcDriver::GuestMemory::SetObservationHookForTest(CountWalk);
+    const bool kept = upload() == old && upload() == old;
+    AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+    walksCounted = false;
+    Require(kept, "an unchanged heap was copied again within a collect epoch");
+    Require(walks == 0, "an unchanged heap was walked again within a collect epoch");
+    const std::array<std::uint32_t, 1> restored{Stored};
+    AgcDriver::GuestMemory::StoreOwnBytes(heap.Address() + LastPage + 20, std::as_bytes(std::span(restored)));
+    const auto stored = upload();
+    Require(stored != old, "a heap with a driver store within a collect epoch kept its old upload");
+    Expect(context, *memories.back(), heap, LastPage + 20);
+    heap.Words(LastPage)[5] = Last;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(upload() != stored, "a heap with a CPU store kept its old upload in the next collect epoch");
+    Expect(context, *memories.back(), heap);
+}
+
+void OnOwnThread(const Context& context, void (*run)(const Context&)) {
+    std::exception_ptr failure;
+    std::thread([&] {
+        try {
+            run(context);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }).join();
+    if (failure) std::rethrow_exception(failure);
+}
+
 void BesideUnwatched(const Context& context) {
     Heap heap, unwatched;
     GuestBufferMemory first(context), second(context), third(context);
@@ -394,6 +444,7 @@ int main(int argc, char** argv) {
             {"two heaps", OneKept},
             {"heap read through addresses", Addressed},
             {"heap on a device without buffer addresses", WithoutAddresses},
+            {"heap used again within a collect epoch", [](const Context& context) { OnOwnThread(context, WithinCollectEpoch); }},
             {"heap beside an unwatched one", BesideUnwatched},
             {"heap beside small uploads", BesideSmall},
             {"heap beside as many small uploads as are kept", AtEntryLimit},
