@@ -20,6 +20,7 @@ constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_POINTER = static_cast<int>(0x8026800C
 constexpr std::uint32_t AUDIO_OUT2_MASTERING_INIT_EX_MODE = 0x80000000u;
 constexpr std::uint32_t AUDIO_OUT2_MASTERING_SET_PARAM_FLAGS_MAX = 1;
 
+constexpr int SCE_AUDIO_OUT_ERROR_NOT_INITIALIZED = static_cast<int>(0x8026000f);
 constexpr int SCE_AUDIO_OUT_ERROR_MASTERING_INVALID_FLAGS = static_cast<int>(0x80260201);
 constexpr int SCE_AUDIO_OUT_ERROR_MASTERING_NOT_INITIALIZED = static_cast<int>(0x80260203);
 constexpr int SCE_AUDIO_OUT_ERROR_MASTERING_INVALID_STATES_ID = static_cast<int>(0x80260204);
@@ -81,6 +82,7 @@ extern "C" {
 int APS5_VABI sceAudioOutMasteringInit(uint32_t flags) {
     if (flags == 1) return SCE_AUDIO_OUT_ERROR_MASTERING_INVALID_FLAGS;
     if (flags != 0) NotImplemented_nid_no_patch(__func__);
+    if (!AudioOut2IsInitialized_nid_no_patch()) return SCE_AUDIO_OUT_ERROR_NOT_INITIALIZED;
     g_legacyMasteringInitialized.store(true);
     return 0;
 }

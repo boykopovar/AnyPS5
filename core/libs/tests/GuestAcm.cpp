@@ -1435,28 +1435,34 @@ int main() {
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
 #ifdef _WIN32
-    auto* const reverbHeaderGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 3 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    Require(reverbHeaderGuardMem != nullptr);
+    auto* const reverbJobGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 3 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(reverbJobGuardMem != nullptr);
 #else
-    auto* const reverbHeaderGuardMem = static_cast<std::byte*>(mmap(nullptr, 3 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    Require(reverbHeaderGuardMem != MAP_FAILED);
+    auto* const reverbJobGuardMem = static_cast<std::byte*>(mmap(nullptr, 3 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(reverbJobGuardMem != MAP_FAILED);
 #endif
-    std::memset(reverbHeaderGuardMem, 0xCC, 3 * acmPageSize);
+    std::memset(reverbJobGuardMem, 0xCC, 3 * acmPageSize);
 #ifdef _WIN32
-    DWORD headerOldProtect = 0;
-    Require(VirtualProtect(reverbHeaderGuardMem + acmPageSize, acmPageSize, PAGE_READONLY, &headerOldProtect) != 0);
+    DWORD jobOldProtect = 0;
+    Require(VirtualProtect(reverbJobGuardMem + acmPageSize, acmPageSize, PAGE_READONLY, &jobOldProtect) != 0);
 #else
-    Require(mprotect(reverbHeaderGuardMem + acmPageSize, acmPageSize, PROT_READ) == 0);
+    Require(mprotect(reverbJobGuardMem + acmPageSize, acmPageSize, PROT_READ) == 0);
 #endif
-    AcmBatchInfo reverbHeaderGuardBatch{reverbHeaderGuardMem + 2 * acmPageSize - 8, 0, acmPageSize + 8};
-    AcmReverbInput headerGuardInput = probeReverbInput;
-    headerGuardInput.currentBlock = 0;
-    headerGuardInput.availableBlocks = 0;
+    AcmBatchInfo reverbJobGuardBatch{reverbJobGuardMem + acmPageSize - 80, 0, acmPageSize + 80 + 0x280};
+    AcmReverbInput jobGuardInput = probeReverbInput;
+    jobGuardInput.currentBlock = 0;
+    jobGuardInput.availableBlocks = 0;
     errno = 71;
-    Require(Faults("sceAcm_ConvReverb_SharedInput", [&] { sceAcm_ConvReverb_SharedInput(&reverbHeaderGuardBatch, 1, &headerGuardInput, 1, roFilters, nullptr, roOutputs); }));
-    Require(errno == 71 && reverbHeaderGuardBatch.offset == 0 && reverbHeaderGuardBatch.buffer_size == acmPageSize + 8);
-    Require(headerGuardInput.currentBlock == 3 && headerGuardInput.availableBlocks == 1);
-    for (std::size_t index = acmPageSize; index < 3 * acmPageSize; ++index) Require(reverbHeaderGuardMem[index] == std::byte{0xCC});
+    Require(Faults("sceAcm_ConvReverb_SharedInput", [&] { sceAcm_ConvReverb_SharedInput(&reverbJobGuardBatch, 1, &jobGuardInput, 1, roFilters, nullptr, roOutputs); }));
+    Require(errno == 71 && reverbJobGuardBatch.offset == 0 && reverbJobGuardBatch.buffer_size == acmPageSize + 80 + 0x280);
+    Require(jobGuardInput.currentBlock == 3 && jobGuardInput.availableBlocks == 1);
+    Require(reverbJobGuardMem[acmPageSize - 80] != std::byte{0xCC});
+    for (std::size_t index = 0; index < acmPageSize - 80; ++index) Require(reverbJobGuardMem[index] == std::byte{0xCC});
+    for (std::size_t index = acmPageSize - 8; index < 2 * acmPageSize; ++index) Require(reverbJobGuardMem[index] == std::byte{0xCC});
+    std::uint64_t descriptorFirst = 0;
+    std::memcpy(&descriptorFirst, reverbJobGuardMem + 2 * acmPageSize, sizeof(descriptorFirst));
+    Require(descriptorFirst == reinterpret_cast<std::uintptr_t>(memory + 0xE000));
+    for (std::size_t index = 2 * acmPageSize + 0x280; index < 3 * acmPageSize; ++index) Require(reverbJobGuardMem[index] == std::byte{0xCC});
 #ifdef _WIN32
     auto* const reverbGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(reverbGuardMem != nullptr);
@@ -1488,13 +1494,13 @@ int main() {
     VirtualFree(reverbGuardMem, 0, MEM_RELEASE);
     VirtualFree(entryArrayMem, 0, MEM_RELEASE);
     VirtualFree(commitGuardMem, 0, MEM_RELEASE);
-    VirtualFree(reverbHeaderGuardMem, 0, MEM_RELEASE);
+    VirtualFree(reverbJobGuardMem, 0, MEM_RELEASE);
 #else
     munmap(fftReadOnlyMem, acmPageSize);
     munmap(reverbGuardMem, 2 * acmPageSize);
     munmap(entryArrayMem, 2 * acmPageSize);
     munmap(commitGuardMem, acmPageSize);
-    munmap(reverbHeaderGuardMem, 3 * acmPageSize);
+    munmap(reverbJobGuardMem, 3 * acmPageSize);
 #endif
 
     AcmBatchInfo initInfo{};

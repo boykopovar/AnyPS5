@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -85,11 +86,17 @@ int CheckConcurrentAccess(const std::filesystem::path& root) {
     return 0;
 }
 
-void RunCase(const std::filesystem::path& self, const char* mode, std::initializer_list<std::pair<const char*, std::string>> files) {
+void RunCase(const std::filesystem::path& self, const char* mode, std::initializer_list<std::pair<const char*, std::string>> files, const std::string* packed = nullptr) {
     auto root = std::filesystem::temp_directory_path() / ("guest_app_icon_" + std::to_string(std::random_device{}()));
     root += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root / "app0" / "sce_sys");
+    if (packed) {
+        AppArchiveFixture::WriteArchive(root / "app0.zar", {
+            {"data.bin", {'x'}},
+            {"sce_sys/icon0.png", std::vector<char>(packed->begin(), packed->end())},
+        });
+    }
     for (const auto& [name, content] : files) {
         std::ofstream stream(root / "app0" / "sce_sys" / name, std::ios::binary);
         stream.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -122,6 +129,11 @@ int main(int argc, char** argv) {
     const std::string shortPng("\x89PNG\r\n\x1a", 7);
     const std::string emptyPng("");
 
+    RunCase(ArgumentPath(argv, 0), "--valid-icon", {}, &validPng);
+    RunCase(ArgumentPath(argv, 0), "--empty-icon", {}, &emptyPng);
+    RunCase(ArgumentPath(argv, 0), "--corrupt-png", {}, &corruptPng);
+    RunCase(ArgumentPath(argv, 0), "--concurrent", {}, &validPng);
+    RunCase(ArgumentPath(argv, 0), "--valid-icon", {{"icon0.png", validPng}}, &corruptPng);
     RunCase(ArgumentPath(argv, 0), "--no-icon", {});
     RunCase(ArgumentPath(argv, 0), "--valid-icon", {{"icon0.png", validPng}});
     RunCase(ArgumentPath(argv, 0), "--empty-icon", {{"icon0.png", emptyPng}});

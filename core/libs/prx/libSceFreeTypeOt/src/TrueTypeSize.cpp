@@ -5,14 +5,11 @@
 // or distribute this file you indicate that you have read the license and understand and accept it fully.
 
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libSceFreeType/include/ClassicTrueType.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
 
-#include FT_FONT_FORMATS_H
-#include FT_TRUETYPE_TABLES_H
-
 #include <cstdint>
-#include <cstring>
 
 using namespace FreeType;
 
@@ -21,11 +18,6 @@ namespace {
 FT_Long MulFix(std::int64_t a, std::int64_t b) {
     const std::int64_t product = ((a < 0 ? -a : a) * (b < 0 ? -b : b) + 0x8000) >> 16;
     return static_cast<FT_Long>((a < 0) != (b < 0) ? -product : product);
-}
-
-FT_Long DivFix(std::int64_t a, std::int64_t b) {
-    const auto quotient = static_cast<std::uint32_t>((((a < 0 ? -a : a) << 16) + ((b < 0 ? -b : b) >> 1)) / (b < 0 ? -b : b));
-    return (a < 0) != (b < 0) ? -static_cast<FT_Long>(quotient) : static_cast<FT_Long>(quotient);
 }
 
 FT_Pos PixelRound(FT_Pos value) {
@@ -50,13 +42,8 @@ int RoundTrueTypeSize(GuestFaceRec* face, const FT_Size_RequestRec& request, int
     void* internal = nullptr;
     if (!GuestCopyIn_nid_no_patch(&internal, &face->internal, sizeof(internal))) GuestFault_nid_no_patch(caller);
     const FT_Face host = static_cast<GuestFace*>(internal)->host;
-    const char* format = FT_Get_Font_Format(host);
-    if (!FT_IS_SCALABLE(host) || !format || std::strcmp(format, "TrueType") != 0 || SelectsStrike(host, request)) return 0;
-    const auto* head = static_cast<const TT_Header*>(FT_Get_Sfnt_Table(host, FT_SFNT_HEAD));
-    if (!head || !(head->Flags & 8)) return 0;
+    if (SelectsStrike(host, request) || !RoundTrueTypeScale(host)) return 0;
     FT_Size_Metrics& metrics = host->size->metrics;
-    metrics.x_scale = DivFix(metrics.x_ppem << 6, host->units_per_EM);
-    metrics.y_scale = DivFix(metrics.y_ppem << 6, host->units_per_EM);
     metrics.ascender = PixelRound(MulFix(host->ascender, metrics.y_scale));
     metrics.descender = PixelRound(MulFix(host->descender, metrics.y_scale));
     metrics.height = PixelRound(MulFix(host->height, metrics.y_scale));

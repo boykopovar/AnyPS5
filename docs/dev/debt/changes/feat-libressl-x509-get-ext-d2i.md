@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## add Functional
+
+- [X509_get_ext_d2i](../../../core/libs/prx/libSceLibreSsl/src/X509.cpp) (libSceLibreSsl) - unverified on PS5. The search, `crit` and `idx` results follow LibreSSL 2.5.4 [v3_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/x509v3/v3_lib.c#L199-L274) and each value is decoded with the template of its method in [ext_dat.h](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/x509v3/ext_dat.h#L72-L122). `certificatePolicies` throws, because its qualifiers need ANY DEFINED BY decoding. Methods added at run time with `X509V3_EXT_add`, which is not exported, are not searched. The decoded values are allocated from the guest heap. Only `GENERAL_NAMES` has a free function here, `GENERAL_NAMES_free`; no export frees the other types yet. `guest_libressl_oracle` compares `crit`, `idx`, error codes and the re-encoded values with LibreSSL 2.5.4. Closes when: compared with the console.

@@ -330,6 +330,11 @@ void require(bool condition, const char* reason) {
 // A mutation holds the registry lock and remembers the ranges it changed, which are reported to the
 // invalidator once the generation has moved on, so a cache that observed the old state meanwhile
 // notices either way.
+struct AnnouncedRetiring {
+    std::pair<std::uint64_t, std::uint64_t> span;
+    std::pair<std::uint64_t, std::uint64_t> logged;
+};
+
 struct MutationState {
     std::unique_lock<std::mutex> lock;
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
@@ -338,19 +343,55 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retired;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> waiting;
     int syncedRounds = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiring;
+    std::vector<AnnouncedRetiring> retiring;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
     bool untracked = false;
     bool mapChanged = false;
+    std::size_t changedLogged = 0;
+    std::size_t replacedLogged = 0;
 };
+
+void logUnfinished(MutationState& state) noexcept {
+    if (state.changedLogged == state.changed.size() && state.replacedLogged == state.replaced.size()) return;
+    auto& log = changeLog();
+    std::lock_guard lock(log.mutex);
+    const auto ending = generation.load(std::memory_order_acquire) + 1;
+    try {
+        for (; state.changedLogged < state.changed.size(); ++state.changedLogged) {
+            const auto [address, bytes] = state.changed[state.changedLogged];
+            log.entries.push_back({ending, address, address + bytes});
+        }
+        for (; state.replacedLogged < state.replaced.size(); ++state.replacedLogged) {
+            const auto [begin, end] = state.replaced[state.replacedLogged];
+            log.entries.push_back({ending, begin, end});
+        }
+    } catch (...) {
+        log.incompleteThrough = ending;
+    }
+}
+
+std::pair<std::uint64_t, std::uint64_t> rangesOver(std::uint64_t address, std::uint64_t end) {
+    const auto& ranges = registry().ranges;
+    std::pair extent{address, end};
+    auto it = ranges.upper_bound(address);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end() && it->first < end; ++it) {
+        const auto finish = it->first + it->second->bytes;
+        if (finish <= address) continue;
+        extent.first = std::min(extent.first, it->first);
+        extent.second = std::max(extent.second, finish);
+    }
+    return extent;
+}
 
 void announceRetired(MutationState* state) {
     for (const auto& [begin, end] : state->retired) {
         const std::pair<std::uint64_t, std::uint64_t> span{begin, end};
-        if (std::find(state->retiring.begin(), state->retiring.end(), span) != state->retiring.end()) continue;
-        state->retiring.push_back(span);
-        logRetiring(begin, end);
+        if (std::any_of(state->retiring.begin(), state->retiring.end(), [&](const AnnouncedRetiring& announced) { return announced.span == span; })) continue;
+        const auto logged = rangesOver(begin, end);
+        state->retiring.push_back({span, logged});
+        logRetiring(logged.first, logged.second);
     }
 }
 
@@ -373,6 +414,7 @@ bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
     bool released = false;
     if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
         announceRetired(state);
+        logUnfinished(*state);
         released = true;
         state->lock.unlock();
         try {
@@ -422,10 +464,12 @@ void releaseWaiting(MutationState* state, std::span<const std::pair<std::uintptr
     if (released == state->waiting.end()) return;
     for (auto it = released; it != state->waiting.end(); ++it) {
         unretire(*it);
-        const auto announced = std::find(state->retiring.begin(), state->retiring.end(), std::pair<std::uint64_t, std::uint64_t>{it->first, it->second});
+        const std::pair<std::uint64_t, std::uint64_t> span{it->first, it->second};
+        const auto announced = std::find_if(state->retiring.begin(), state->retiring.end(), [&](const AnnouncedRetiring& item) { return item.span == span; });
         if (announced != state->retiring.end()) {
+            const auto logged = announced->logged;
             state->retiring.erase(announced);
-            logRetired(it->first, it->second);
+            logRetired(logged.first, logged.second);
         }
         state->retired.erase(std::find(state->retired.begin(), state->retired.end(), *it));
     }
@@ -525,7 +569,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
         complete = false;
     }
     if (state->mapChanged) mapGeneration.fetch_add(1, std::memory_order_release);
-    for (const auto& [begin, end] : state->retiring) logRetired(begin, end);
+    for (const auto& announced : state->retiring) logRetired(announced.logged.first, announced.logged.second);
     const auto ended = logChanges(spans, complete);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
@@ -912,6 +956,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     retire(state, spans, true);
     releaseWaiting(state, spans);
     announceRetired(state);
+    logUnfinished(*state);
     const auto waiter = pinWaiter.load(std::memory_order_acquire);
     bool progressed = false;
     state->lock.unlock();
@@ -1182,6 +1227,20 @@ bool allocationRemains(const Range& range, const RangePatch& patch) {
     return false;
 }
 
+}
+
+bool GuestAllocationsKeepsRights_nid_no_patch(void*, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    require(address != 0 && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address, "invalid guest allocation range");
+    const auto end = address + bytes;
+    auto cursor = address;
+    for (auto it = firstRangeTouching(address); it != registry().ranges.end() && cursor < end; ++it) {
+        const auto& range = *it->second;
+        if (range.address > cursor || range.readable != readable || range.writable != writable || range.gpu != gpu) return false;
+        if ((gpuWritable && !range.gpuWritable) || range.HostWritable() != (writable || gpuWritable)) return false;
+        cursor = range.address + range.bytes;
+    }
+    return cursor >= end;
 }
 
 void GuestAllocationsProtectGpu_nid_no_patch(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, bool gpuWritable, const std::function<void()>& apply) {
