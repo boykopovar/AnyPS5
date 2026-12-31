@@ -164,7 +164,7 @@ static bool ReadChunkDefinitions(ChunkTable& table) {
         if (AppArchiveRead_nid_no_patch(node.Handle, 0, text.data(), node.Size) != node.Size)
             throw std::runtime_error("scePlayGo: cannot read playgo-chunkdefs.xml in app0.zar");
     } else {
-        std::ifstream file(path);
+        std::ifstream file(path, std::ios::binary);
         if (!file) return false;
         text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     }

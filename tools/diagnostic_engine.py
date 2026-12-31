@@ -823,10 +823,7 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
-                                                            for t, duration, *_ in rows), default=0))
-    end = max(end, max((ts for _, ts, _ in trace.losses), default=0),
-              max((ts for rows in trace.folded.values() for ts, _ in rows), default=0))
+    end = trace_timeline.trace_end(trace)
     if end <= 0:
         raise ValueError("no timeline window")
     if options.thread:
