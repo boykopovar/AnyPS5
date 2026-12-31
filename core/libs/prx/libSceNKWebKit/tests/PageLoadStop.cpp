@@ -196,15 +196,22 @@ void TestLateRefusal() {
     Require(scene.Take().find("Load request cancelled") != std::string::npos);
 }
 
+template <typename TDone, typename TStep>
+void SendRestUntil(TDone&& isDone, TStep&& step) {
+    const auto end = std::chrono::steady_clock::now() + kLongestWait;
+    while (!isDone() && std::chrono::steady_clock::now() < end) {
+        server->SendRest(0ms);
+        step();
+        WaitShortly();
+    }
+}
+
 void TestLateTitle() {
     server->Serve("half", {{PartOf("<title>Ha", false).text, false, "lf</title>x"}});
     NetworkScene scene;
     scene.LoadURL("half");
     scene.RunUntil({"\ncommit"});
-    for (int tries = 0; tries < 100 && scene.events.find("\nbroken") == std::string::npos; ++tries) {
-        server->SendRest();
-        RunUntilIdle();
-    }
+    SendRestUntil([&scene] { return scene.events.find("\nbroken") != std::string::npos; }, &RunUntilIdle);
     scene.RunUntil({"\nbroken"});
     RequireText(TitleOf(scene), "Half");
 }
@@ -244,10 +251,7 @@ void TestTitleInParts() {
         RequireText(TitleOf(scenes[index]), cases[index].isToldAtOnce ? "Half" : "");
     }
     const auto isLoading = [](const NetworkScene& scene) { return scene.events.find("\nfinish") == std::string::npos; };
-    for (int tries = 0; tries < 100 && std::ranges::any_of(scenes, isLoading); ++tries) {
-        server->SendRest();
-        RunUntilIdle();
-    }
+    SendRestUntil([&] { return std::ranges::none_of(scenes, isLoading); }, &RunUntilIdle);
     for (auto& scene : scenes) {
         scene.RunUntil({"\nfinish"});
         const auto events = scene.Take();
@@ -306,10 +310,7 @@ void TestNeedsInParts() {
         for (auto reason = Stopped(&RunUntilIdle); reason != "no error"; reason = Stopped(&RunUntilIdle)) stops.push_back(reason);
     };
     const auto isFinished = [](const NetworkScene& scene) { return scene.events.find("\nfinish") != std::string::npos; };
-    for (int tries = 0; tries < 100 && stops.size() + std::ranges::count_if(scenes, isFinished) < cases.size(); ++tries) {
-        server->SendRest();
-        takeStops();
-    }
+    SendRestUntil([&] { return stops.size() + std::ranges::count_if(scenes, isFinished) >= cases.size(); }, takeStops);
     std::ranges::sort(expected);
     std::ranges::sort(stops);
     Require(stops == expected);
