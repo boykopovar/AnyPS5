@@ -453,7 +453,7 @@ void TestNeedInHeldText() {
 }
 
 void TestStopAfterANeed() {
-    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\n\r\n";
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 200000\r\n\r\n";
     const auto requireNoOpenAnswer = [] {
         for (int tries = 0; tries < 1000 && server->waitingAnswers; ++tries) {
             RunUntilIdle();
@@ -462,7 +462,7 @@ void TestStopAfterANeed() {
         Require(!server->waitingAnswers);
     };
     requireNoOpenAnswer();
-    server->Serve("need", {{head + "<title>T</title><p>x", true, "<img src=x>"}});
+    server->Serve("need", {{head + "<title>T</title><p>x", true, "<img src=x>" + std::string(100000, 'x')}});
     NetworkScene scene;
     scene.LoadURL("need");
     scene.RunUntil({"\ncommit"});
@@ -470,7 +470,12 @@ void TestStopAfterANeed() {
     scene.Take();
     server->SendRest();
     RequireText(NetworkScene::NextStop(), "NKWebKit page load: a document with the element img not implemented");
+    for (int tries = 0; tries < 1000 && !server->waitingAnswers; ++tries) std::this_thread::sleep_for(1ms);
     Require(server->waitingAnswers == 1 && scene.Take().find("\nbroken") == std::string::npos);
+    for (int tries = 0; tries < 20; ++tries) {
+        RequireText(Stopped(&RunUntilIdle), "no error");
+        std::this_thread::sleep_for(5ms);
+    }
     WKPageStopLoading(scene.page);
     scene.RunUntil({"\nbroken"});
     RequirePart(scene.Take(), "\nbroken WebKitErrorDomain 302 'Load request cancelled' need");

@@ -213,14 +213,19 @@ void TestEncodingOverPieces() {
     Require(title({"<?xml version='1.0' enc", "oding='utf-8'", "?><title>\xc3\xa9</title>"}) == asUtf8);
     Require(title({"<?xml version='1.0' encoding='windows-1252'", "?><meta charset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
     Require(title({"<?xml ", "version='1.0' encoding='utf-8'?><title>\xc3\xa9</title>"}) == asUtf8);
+    Require(title({"<p><meta charset=utf-8><title>\xc3\xa9</title>" + std::string(1100, 'x')}) == asUtf8);
+    Require(title({std::string("<p>") + std::string(1100, 'x') + "<b><meta charset=utf-8><title>\xc3\xa9</title>"}) == asWindows1252);
+    Require(title({"<?xml>", "<meta ch", "arset=utf-8><title>\xc3\xa9</title>"}) == asUtf8);
     Require(title({"a", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
     Require(title({"a", "b", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
+    Require(title({"a", "b", "c", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asUtf8);
     Require(title({"abc", "\xef\xbb\xbf<title>\xc3\xa9</title>"}, "windows-1252") == asWindows1252);
     Require(title({"\xef", "\xbb", "\xbf<title>\xc3\xa9</title>"}) == asUtf8);
 
     Page marked("windows-1252");
     marked.Add("\xe9").Add("\xef\xbb\xbfx").End("\xef\xbb\xbf\xc3\xa9");
     Require(marked.Tree() == "quirks html(head body('\\u00e9x\\ufeff\\u00e9'))");
+    Require(EncodeUtf8(Dom::UnitsOf(Dom::LoadedPageOf(marked.reader.Document())->encoding.impl)) == "UTF-8");
     Require(EncodeUtf8(marked.reader.KnownEncoding().name) == "UTF-8" && !marked.reader.KnownEncoding().isDefault);
 }
 
