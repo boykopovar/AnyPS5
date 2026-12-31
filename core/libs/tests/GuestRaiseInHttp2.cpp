@@ -64,8 +64,10 @@ public:
     }
 
     ~Server() {
+        const bool unasked = abandoned.load() && !asked.load();
+        if (unasked) closesocket(listener);
         worker.join();
-        closesocket(listener);
+        if (!unasked) closesocket(listener);
     }
 
     std::string Url() const { return "http://127.0.0.1:" + std::to_string(port) + "/"; }
@@ -82,6 +84,7 @@ private:
 
     void Serve() const {
         const SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET && abandoned.load()) return;
         Require(client != INVALID_SOCKET, "server accept failed");
         std::string request;
         std::array<char, 1024> chunk{};
@@ -117,6 +120,13 @@ static void APS5_VABI Pause(int, void*) {
     while (!resumed.load()) std::this_thread::yield();
 }
 
+static int ownRequest = 0;
+static std::atomic<int> ownResult{-1};
+
+static void APS5_VABI DeleteOwn(int, void*) {
+    ownResult.store(sceHttp2DeleteRequest(ownRequest));
+}
+
 static void* APS5_VABI Execute(void* call) {
     (*static_cast<std::function<void()>*>(call))();
     return nullptr;
@@ -146,6 +156,37 @@ static Pthread PauseInside(std::function<void()>& call, void (*entered)()) {
         std::this_thread::yield();
     }
     return thread;
+}
+
+static void DeleteInOwnHandler(std::string_view mode, int request) {
+    Require(sceKernelInstallExceptionHandler(RaiseWhileBlocked::SigUsr1, reinterpret_cast<void*>(&DeleteOwn)) == 0, "sceKernelInstallExceptionHandler failed");
+    ownRequest = request;
+    const bool reads = mode == "own-body";
+    if (reads) Require(sceHttp2SendRequest(request, nullptr, 0) == 0, "sceHttp2SendRequest failed");
+    int result = 0;
+    std::atomic<bool> returned{false};
+    std::function<void()> call = [&] {
+        std::array<char, BodySize> chunk{};
+        result = reads ? sceHttp2ReadData(request, chunk.data(), chunk.size()) : sceHttp2SendRequest(request, nullptr, 0);
+        returned.store(true);
+    };
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, Execute, &call, "deletes its own request") == 0, "scePthreadCreate failed");
+    if (mode == "own-reply") AwaitRequest();
+    AwaitEntry();
+    Require(!returned.load(), "the call returned before the raise");
+    Require(sceKernelRaiseException(thread, RaiseWhileBlocked::SigUsr1) == 0, "sceKernelRaiseException failed");
+    const auto deadline = std::chrono::steady_clock::now() + RaiseWhileBlocked::DeliveryLimit;
+    while (!returned.load()) {
+        Require(std::chrono::steady_clock::now() < deadline, "a handler that deletes the request of its own thread never returns");
+        std::this_thread::yield();
+    }
+    Require(scePthreadJoin(thread, nullptr) == 0, "scePthreadJoin failed");
+    Require(ownResult.load() == 0 && result == static_cast<int>(0x817B1080), "the call of a deleted request did not end as aborted");
+    Require(sceHttp2DeleteRequest(request) != 0, "the request was deleted twice");
+    abandoned.store(true);
+    Answer();
+    Require(sceKernelRemoveExceptionHandler(RaiseWhileBlocked::SigUsr1) == 0, "sceKernelRemoveExceptionHandler failed");
 }
 
 static void EndPausedRequest(bool term, int context, int request) {
@@ -206,10 +247,11 @@ static void BlockCall(std::string_view mode, int request) {
 }
 
 int main(int argc, char** argv) {
-    Require(argc == 2, "usage: lookup | reply | body | async | async-timeout | delete | term");
+    Require(argc == 2, "usage: lookup | reply | body | async | async-timeout | delete | term | own-lookup | own-reply | own-body");
     const std::string_view mode = argv[1];
     const bool ends = mode == "delete" || mode == "term";
-    Require(ends || mode == "lookup" || mode == "reply" || mode == "body" || mode == "async" || mode == "async-timeout", "unknown mode");
+    const bool own = mode == "own-lookup" || mode == "own-reply" || mode == "own-body";
+    Require(ends || own || mode == "lookup" || mode == "reply" || mode == "body" || mode == "async" || mode == "async-timeout", "unknown mode");
     const std::uint32_t sdk = 0x13590001;
     std::memcpy(process.data() + 16, &sdk, sizeof(sdk));
     Require(ProcessParametersFixture::Install(process.data(), process.size()), "process parameters failed");
@@ -223,13 +265,14 @@ int main(int argc, char** argv) {
     const int context = sceHttp2Init(1, ssl, 1024 * 1024, 1);
     const int model = sceHttp2CreateTemplate(context, "raise", 3, 0);
     Require(context > 0 && model > 0, "HTTP2 client failed");
-    if (mode == "lookup") Http2SetLookupHook_nid_no_patch(SlowLookup);
+    if (mode == "lookup" || mode == "own-lookup") Http2SetLookupHook_nid_no_patch(SlowLookup);
     {
-        const Server server(mode == "body");
+        const Server server(mode == "body" || mode == "own-body");
         const std::string url = server.Url();
         const int request = sceHttp2CreateRequestWithURL(model, "GET", url.c_str(), 0);
         Require(request > 0, "sceHttp2CreateRequestWithURL failed");
         if (ends) EndPausedRequest(mode == "term", context, request);
+        else if (own) DeleteInOwnHandler(mode, request);
         else BlockCall(mode, request);
     }
     if (mode != "term") Require(sceHttp2Term(context) == 0, "sceHttp2Term failed");

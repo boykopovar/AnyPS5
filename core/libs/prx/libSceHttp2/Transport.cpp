@@ -397,6 +397,31 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
     return 0;
 }
 
+class OwnedMutex {
+public:
+    void lock() {
+        mutex.lock();
+        owner.store(std::this_thread::get_id());
+    }
+
+    bool try_lock() {
+        if (!mutex.try_lock()) return false;
+        owner.store(std::this_thread::get_id());
+        return true;
+    }
+
+    void unlock() {
+        owner.store({});
+        mutex.unlock();
+    }
+
+    bool HeldByThisThread() const { return owner.load() == std::this_thread::get_id(); }
+
+private:
+    std::mutex mutex;
+    std::atomic<std::thread::id> owner{};
+};
+
 struct Request::State {
     const int id;
     const bool supportedScheme;
@@ -408,7 +433,7 @@ struct Request::State {
     bool acquired = false;
     Settings settings;
     std::string method;
-    std::mutex mutex;
+    OwnedMutex mutex;
     std::atomic<bool> cancelled{false};
     std::atomic<bool> stopped{false};
     std::atomic<bool> deleted{false};
@@ -418,7 +443,7 @@ struct Request::State {
     bool callbackActive = false;
     bool inParser = false;
     bool closeSession = false;
-    std::unique_lock<std::mutex>* callbackLock = nullptr;
+    std::unique_lock<OwnedMutex>* callbackLock = nullptr;
     bool ready = false;
     bool ended = false;
     int status = 0;
@@ -507,7 +532,7 @@ struct Request::State {
     }
 
     template<class TCallback>
-    int InvokeCallback(std::unique_lock<std::mutex>& lock, TCallback callback) {
+    int InvokeCallback(std::unique_lock<OwnedMutex>& lock, TCallback callback) {
         callbackActive = true;
         lock.unlock();
         try {
@@ -560,7 +585,7 @@ struct Request::State {
         return headers;
     }
 
-    void AskCredentials(std::unique_lock<std::mutex>& lock, const Challenge& challenge) {
+    void AskCredentials(std::unique_lock<OwnedMutex>& lock, const Challenge& challenge) {
         std::array<char, 1024> username{}, password{};
         std::uint8_t* entity = nullptr;
         std::size_t entitySize = 0;
@@ -574,7 +599,7 @@ struct Request::State {
         if (save != 0 && settings.authCache) settings.authCache->Store(Origin(), challenge.realm, *credentials);
     }
 
-    bool Authenticate(std::unique_lock<std::mutex>& lock, std::size_t payloadSize) {
+    bool Authenticate(std::unique_lock<OwnedMutex>& lock, std::size_t payloadSize) {
         if (status != 401 || !settings.auth || !settings.authInfoCallback) return false;
         const auto challenge = SelectChallenge(challenges);
         if (credentials && (!challenge || !challenge->stale || challenge->realm != credentialsRealm)) {
@@ -1327,7 +1352,7 @@ struct Request::State {
         }
     }
 
-    std::unique_lock<std::mutex> Lock() {
+    std::unique_lock<OwnedMutex> Lock() {
         std::unique_lock lock(mutex, std::try_to_lock);
         Require(lock.owns_lock(), "sceHttp2: concurrent operation on one request is not implemented");
         Require(!callbackActive, "sceHttp2: operation during request callback is not implemented");
@@ -1409,8 +1434,8 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
             state->acquired = true;
             Require(active < state->capacity->maximum, "sceHttp2: connection slot waiting is not implemented");
             struct CallbackLockGuard {
-                std::unique_lock<std::mutex>*& slot;
-                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
+                std::unique_lock<OwnedMutex>*& slot;
+                CallbackLockGuard(std::unique_lock<OwnedMutex>*& slot, std::unique_lock<OwnedMutex>& lock) : slot(slot) { slot = &lock; }
                 ~CallbackLockGuard() { slot = nullptr; }
             } callbackGuard(state->callbackLock, lock);
             state->networkResult = state->Connect();
@@ -1506,8 +1531,8 @@ int Request::Read(void* data, std::size_t size) {
         if (!state->useHttp2) state->FinishHttp1Gzip(deadline);
         else {
             struct CallbackLockGuard {
-                std::unique_lock<std::mutex>*& slot;
-                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
+                std::unique_lock<OwnedMutex>*& slot;
+                CallbackLockGuard(std::unique_lock<OwnedMutex>*& slot, std::unique_lock<OwnedMutex>& lock) : slot(slot) { slot = &lock; }
                 ~CallbackLockGuard() { slot = nullptr; }
             } callbackGuard(state->callbackLock, lock);
             while (!state->ended && !state->streamFailure && (state->bodyOffset == state->body.size() || state->Inflating())) state->Pump(deadline);
@@ -1589,6 +1614,7 @@ void Request::Stop(bool terminated) {
     state->stopped.store(terminated);
     state->deleted.store(true);
     Cancel();
+    if (state->mutex.HeldByThisThread()) return;
     std::unique_lock lock(state->mutex, std::defer_lock);
     while (!lock.try_lock()) TimedWait::SleepNanos(1000000);
     state->Close();
