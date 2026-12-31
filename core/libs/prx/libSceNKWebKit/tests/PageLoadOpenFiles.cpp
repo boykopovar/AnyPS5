@@ -286,5 +286,5 @@ void TestImagesOff() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalFiles, &TestImagesOff});
+    RunFileTests({&TestDomains, &TestHeadersOfFiles, &TestProgramsBefore500, &TestOpenFiles, &TestFilesOfHeldText, &TestStop, &TestLocalFiles, &TestImagesOff});
 }

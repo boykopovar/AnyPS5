@@ -30,5 +30,5 @@ void TestManySlowFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestManySlowFiles});
+    RunFileTests({&TestManySlowFiles});
 }

@@ -68,6 +68,13 @@ inline std::string FilesOf(std::string_view body, std::string_view headers = "Co
     return Sorted(requests);
 }
 
+inline void RunFileTests(std::initializer_list<void (*)()> tests) {
+    std::string addresses;
+    for (const std::string name : {"one", "two", "three", "sub.one"}) addresses += (addresses.empty() ? "" : ",") + name + ".localhost=127.0.0.1";
+    const Environment names("ANYPS5_DNS_OVERRIDE", addresses);
+    RunNetworkTests(tests);
+}
+
 inline void ServeFiles() {
     for (const char* name : {"a.png", "b.png", "c.png", "d.png", "e.png", "f.png", "g.png", "dir/a.png"}) server->Serve(name, {ImageOf()});
     for (const char* name : {"b.css", "c.css", "dir/c.css"}) server->Serve(name, {SheetOf("p{}")});

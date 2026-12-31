@@ -230,5 +230,5 @@ void TestProgressOfEndedFiles() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles});
+    RunFileTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles});
 }
