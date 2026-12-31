@@ -557,6 +557,12 @@ std::optional<RegisterMove> quadRegisterMove(const std::uint8_t* code, const Ins
     return info.Opcode == 0x89 ? RegisterMove{rm, reg} : RegisterMove{reg, rm};
 }
 
+bool isPadding(const Insn& insn) {
+    const auto& info = insn.Info;
+    if (info.IsTwoByteOpcode) return info.Opcode == 0x1f || info.Opcode == 0x0b;
+    return info.Opcode == 0xcc || (info.Opcode == 0x90 && (info.RexPrefix & 1) == 0);
+}
+
 bool switchDispatch(const std::vector<std::uint8_t>& seg, const std::vector<Insn>& body, const std::size_t k) {
     const auto& jump = body[k].Info;
     if (jump.IsTwoByteOpcode || jump.Opcode != 0xff || !jump.HasModRm || ((jump.ModRmByte >> 3) & 7) != 4) return false;
@@ -769,6 +775,11 @@ std::optional<TrampolineSite> relocateLeaf(
                 return std::nullopt;
             }
             indirectExits.insert(k);
+        }
+        for (std::size_t k = 0; !indirectExits.empty() && k < body.size(); ++k) {
+            if (depthAt[k] || isPadding(body[k])) continue;
+            refusal = "switch dispatch, whose cases would run in the original code unframed";
+            return std::nullopt;
         }
         if (rspFromRegister && !poppedSlots.empty()) {
             refusal = "rsp set from a register below a pushed register";
