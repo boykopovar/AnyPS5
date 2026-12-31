@@ -109,13 +109,17 @@ inline const TextureSwizzleEquation* FindTextureSwizzleEquation(std::uint32_t sw
     return nullptr;
 }
 
-inline std::uint32_t SwizzleSliceXor(const TextureSwizzleEquation& equation, std::uint32_t slice) {
-    const auto coordinates = slice << 24u;
-    std::uint32_t xorBits = 0;
+inline std::uint32_t SwizzleElementOffset(const TextureSwizzleEquation& equation, std::uint32_t x, std::uint32_t y, std::uint32_t slice) {
+    const auto coordinates = (x & 0xfffu) | ((y & 0xfffu) << 12u) | (slice << 24u);
+    std::uint32_t offset = 0;
     for (std::uint32_t bit = 0; bit < equation.bits.size(); ++bit) {
-        xorBits ^= (std::popcount(equation.bits[bit] & coordinates) & 1u) << bit;
+        offset ^= (std::popcount(equation.bits[bit] & coordinates) & 1u) << bit;
     }
-    return xorBits;
+    return offset;
+}
+
+inline std::uint32_t SwizzleSliceXor(const TextureSwizzleEquation& equation, std::uint32_t slice) {
+    return SwizzleElementOffset(equation, 0u, 0u, slice);
 }
 
 }
