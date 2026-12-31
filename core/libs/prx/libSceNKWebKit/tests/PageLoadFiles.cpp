@@ -102,7 +102,9 @@ void TestFilesOfElements() {
     RequireText(FilesOf("<link rel=preload as=image href=a.png><link rel=preload as=style href=a.css><link rel=preload as=image media=print href=no.png>"), "a.css a.png");
     RequireText(FilesOf("<p>x", "Content-Type: text/html\r\nLink: <a.png>; rel=preload; as=image, <b.css>; rel=preload; as=style; media=print, <c.css>; rel=stylesheet\r\n"), "a.png");
     const std::string preload = "Content-Type: text/html\r\nLink: <a.png>; rel=preload; as=image\r\n", noImages = "img-src 'none'";
-    RequireText(FilesOf("<meta http-equiv=Content-Security-Policy content=\"" + noImages + "\"><img src=b.png>", preload), "a.png");
+    const std::string policy = "<meta http-equiv=Content-Security-Policy content=\"" + noImages + "\"><img src=b.png>";
+    RequireText(FilesOf(policy, preload), "a.png");
+    RequireText(FilesOf("<meta charset=utf-8>" + policy + std::string(5000, 'x'), preload), "a.png");
     RequireText(FilesOf("<p>x", preload + "Content-Security-Policy: " + noImages + "\r\n"), "");
     RequireText(FilesOf("<img src=http://127.0.0.1:25/a.png><img src=nothing:x><img src=about:blank><img src=blob:x><img src=data:image/png,x><img src='http://'>"), "");
     RequireText(FilesOf("<link rel=stylesheet href='data:text/css,@import%20\"" + server->root + "b.css\";@import%20\"no.css\"'>"), "b.css");
@@ -136,7 +138,12 @@ void TestAnswers() {
     server->Serve("dir/moved.css", {SheetOf("@import 'c.css'; @import '/moved.css';")});
     RequireText(FilesOf("<link rel=stylesheet href=moved.css>"), "dir/c.css dir/moved.css moved.css");
     server->Serve("parts.png", {{"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=next\r\n\r\n--next\r\nContent-Type: image/png\r\n\r\nx\r\n--next\r\n", true}});
-    RequireText(FilesOf("<img src=parts.png>"), "parts.png");
+    server->Serve("parts.html", {PageOf("<img src=parts.png>")});
+    {
+        NetworkScene scene;
+        RequirePart(scene.RunURL("parts.html"), "\nfinish");
+        RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "1");
+    }
     server->Serve("loop.png", {RedirectTo("/loop.png")});
     std::string loop = "loop.png";
     for (int count = 0; count < 20; ++count) loop += " loop.png";
