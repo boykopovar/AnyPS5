@@ -115,10 +115,13 @@ void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint6
     any.store(true, std::memory_order_release);
 }
 
-void SkippedWrites::Forget(std::uint64_t program) {
+void SkippedWrites::Forget(std::uint64_t program, const Ranges& written) {
     if (Empty()) return;
     std::lock_guard lock(mutex);
-    writes.erase(program);
+    const auto found = writes.find(program);
+    if (found == writes.end()) return;
+    for (const auto& range : written) found->second.erase(range);
+    if (found->second.empty()) writes.erase(found);
     any.store(!writes.empty(), std::memory_order_release);
 }
 

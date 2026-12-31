@@ -298,7 +298,9 @@ int main() {
         Require(!skipped.Writer(writer, {{0x100, 0x200}}, 5), "a dispatch is held by its own skipped output");
         Require(!skipped.Writer(reader, {{0x100, 0x200}}, 6) && skipped.Empty(), "a reader that comes before the skipped dispatch in the next frame is held");
         skipped.Note(writer, {{0x100, 0x200}}, 5);
-        skipped.Forget(writer);
+        skipped.Note(writer, {{0x400, 0x500}}, 5);
+        skipped.Forget(writer, {{0x100, 0x200}});
+        Require(skipped.Writer(reader, {{0x400, 0x500}}, 5) == writer, "running a dispatch releases an output it did not write");
         Require(!skipped.Writer(reader, {{0x100, 0x200}}, 5), "a reader stays held once the skipped dispatch ran");
         missingWords.bindings[0].imageWritten = {true, false, true};
         auto missingReadOnly = missingWords;

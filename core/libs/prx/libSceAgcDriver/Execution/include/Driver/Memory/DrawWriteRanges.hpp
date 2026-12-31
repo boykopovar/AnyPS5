@@ -26,7 +26,7 @@ public:
     using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
     void Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame);
-    void Forget(std::uint64_t program);
+    void Forget(std::uint64_t program, const Ranges& written);
     bool Empty() const { return !any.load(std::memory_order_acquire); }
     std::optional<std::uint64_t> Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame);
 
