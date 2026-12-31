@@ -1690,21 +1690,17 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
             starts[axis] = Binary(state, spv::OpIAdd, i32, starts[axis], offset);
         }
     }
-    const auto border = field(VolumeGather::BorderShift, 3u);
     const auto columns = ResolveVolumeTexels(state, {starts[0], Binary(state, spv::OpIAdd, i32, starts[0], ConstantI32(state, 1))}, extents[0], modes[0]);
     const auto rows = ResolveVolumeTexels(state, {starts[1], Binary(state, spv::OpIAdd, i32, starts[1], ConstantI32(state, 1))}, extents[1], modes[1]);
     const auto slice = ResolveVolumeTexels(state, {starts[2]}, extents[2], modes[2])[0];
     const auto vectorType = ImageVectorType(state, numericClass, 4);
     const auto scalarType = ImageScalarType(state, numericClass);
     const auto component = GatheredViewComponent(access);
-    std::uint32_t borderValue = 0u;
-    if (numericClass == IrTextureNumericClass::Float) {
-        const auto white = equal(border, VolumeGather::BorderOpaqueWhite);
-        const auto opaque = component == 3u ? Binary(state, spv::OpLogicalOr, boolean, white, equal(border, VolumeGather::BorderOpaqueBlack)) : white;
-        borderValue = Select(state, f32, opaque, ConstantF32(state, 0x3f800000u), ConstantF32(state, 0u));
-    } else {
-        borderValue = numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, 0) : ConstantU32(state, 0u);
-    }
+    const auto borderConstant = [&](std::uint32_t value) {
+        if (numericClass == IrTextureNumericClass::Float) return ConstantF32Value(state, static_cast<float>(value));
+        return numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, static_cast<std::int32_t>(value)) : ConstantU32(state, value);
+    };
+    const auto borderValue = Select(state, scalarType, equal(field(VolumeGather::BorderOnesShift + component, 1u), 1u), borderConstant(1u), borderConstant(0u));
     constexpr std::uint32_t footprint[4][2] = {{0u, 1u}, {1u, 1u}, {1u, 0u}, {0u, 0u}};
     std::uint32_t values[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
