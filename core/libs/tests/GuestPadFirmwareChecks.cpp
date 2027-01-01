@@ -103,15 +103,25 @@ static void TestIdleCount() {
     PadAdvanceClockForTests_nid_postfix(second);
     Require(idle() >= second && idle() < 60 * second);
     input.sticks[0] = 128 + 13;
-    input.gyro[0] = 0.1f;
+    input.hasMotion = true;
+    input.gyro[0] = 0.017f;
     PadPublishInput_nid_postfix(input);
     Require(idle() >= second);
     Require(scePadGetIdleCount(-1) >= second);
     input.sticks[0] = 128 - 14;
     PadPublishInput_nid_postfix(input);
     Require(idle() == 0);
+    input.sticks[0] = 128;
+    PadPublishInput_nid_postfix(input);
+    PadAdvanceClockForTests_nid_postfix(second);
+    Require(idle() >= second);
+    input.gyro[2] = -0.018f;
+    PadPublishInput_nid_postfix(input);
+    PadAdvanceClockForTests_nid_postfix(second);
+    Require(idle() == 0);
     PadPublishInput_nid_postfix(PadInputState{});
-    Require(idle() < 60 * second);
+    PadAdvanceClockForTests_nid_postfix(second);
+    Require(idle() >= second);
 }
 
 int main() {

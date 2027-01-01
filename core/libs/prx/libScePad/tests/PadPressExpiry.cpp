@@ -325,6 +325,15 @@ void CheckScriptIdleTime() {
     PadSetPortConnected_nid_postfix(1, false);
     nowUs += 200000;
     ExpectIdle("held button at a disconnection", 200000);
+    PadInputState moving;
+    moving.hasMotion = true;
+    moving.gyro[0] = 1.0f;
+    Pad::SetMotionEnabled(1, false);
+    PadPublishInputForPort_nid_postfix(1, moving);
+    nowUs += 300000;
+    ExpectIdle("movement with the motion sensors off", 500000);
+    Pad::SetMotionEnabled(1, true);
+    ExpectIdle("movement with the motion sensors on", 0);
 }
 
 void CheckCommandTimestamps() {
