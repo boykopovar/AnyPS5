@@ -231,6 +231,20 @@ void TestProgressAfterAnEndedFile() {
     WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
 }
 
+void TestAlternatePagesThatStop() {
+    server->Serve("unreadable.css", {SheetOf(kUnreadableSheet)});
+    server->Serve("importing.css", {SheetOf("@import 'unreadable.css';")});
+    for (const std::string page : kPagesThatStop) {
+        NetworkScene scene;
+        LoadAlternateOfFailedLoad(scene, "<title>1</title>" + page, server->root);
+        if (NetworkScene::NextStop() == "no stop") RequireText(page + scene.Take(), "a page that stops");
+        scene.Take();
+        LoadAlternate(scene, "<title>2</title>", server->root);
+        scene.RunUntil({"\nfinish"});
+        RequireText(TitleOf(scene), "2");
+    }
+}
+
 void TestProgressOfEndedFiles() {
     constexpr NKWebKit::LoadProgress::Item kEnded = 1, kOpen = 2;
     const auto progressAfter = [](std::int64_t endedLength) {
@@ -247,5 +261,5 @@ void TestProgressOfEndedFiles() {
 }  // namespace
 
 int main() {
-    RunFileTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles});
+    RunFileTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles, &TestAlternatePagesThatStop});
 }

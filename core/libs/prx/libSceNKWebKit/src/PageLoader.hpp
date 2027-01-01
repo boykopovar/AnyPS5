@@ -368,6 +368,7 @@ private:
     void runInOrder(std::function<void()> task);
     void updateCanGoBackAndForward();
     std::function<void()> deliveryOf(Message message) const;
+    static Message stepOf(const Load& load, Message step);
     void post(Message message);
     void dispatchToWebPage(std::function<void()> message);
     void postToWebPage(Message message);
@@ -507,6 +508,7 @@ private:
     std::uint64_t lastQuestion = 0;
     bool isHandlingFailedLoad = false;
     bool isLoadingAlternateHTMLForFailedLoad = false;
+    std::weak_ptr<DocumentLoad> alternateLoadForFailedLoad;
 
     std::shared_ptr<LaunchSettings> settings;
     bool supportsAsyncScrolling = false;

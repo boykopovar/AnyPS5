@@ -787,9 +787,12 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
 
     const MessageHold hold({link});
     isLoadingAlternateHTMLForFailedLoad = isHandlingFailedLoad;
-    if (!hasRunningProcess()) launchProcess(function);
-    assumeReadAccess(baseURL);
-    if (unreachable) assumeReadAccess(*unreachable);
+    if (isHandlingFailedLoad) alternateLoadForFailedLoad = load;
+    stepOf(load, [&](PageLoader&) {
+        if (!hasRunningProcess()) launchProcess(function);
+        assumeReadAccess(baseURL);
+        if (unreachable) assumeReadAccess(*unreachable);
+    })(*this);
     load->pageSettings = settings;
 
     const PageLoadState::Transaction transaction(pageLoadState);
@@ -798,7 +801,7 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
     EnsureOnMainRunLoop([link = link, unreachable] {
         if (link->page && link->page->mainFrame) SetUnreachableURL(*link->page->mainFrame, unreachable ? Make<URL>(*unreachable) : nullptr);
     });
-    postToWebPageByWayOfNetworkProcess([load](PageLoader& loader) { loader.webPageLoad(load); });
+    postToWebPageByWayOfNetworkProcess(stepOf(load, [load](PageLoader& loader) { loader.webPageLoad(load); }));
 }
 
 void PageLoader::LoadURL(const std::string& address, ExternalAddresses externalAddresses, const char* function) {
@@ -1218,6 +1221,17 @@ std::function<void()> PageLoader::deliveryOf(Message message) const {
         if (!link->page || link->page->isClosed || !sending || !sending->running) return;
         const auto protectedPage = Retained<Page>::Share(link->page);
         message(*protectedPage->loader);
+    };
+}
+
+PageLoader::Message PageLoader::stepOf(const Load& load, Message step) {
+    return [load, step = std::move(step)](PageLoader& loader) {
+        try {
+            step(loader);
+        } catch (...) {
+            if (loader.alternateLoadForFailedLoad.lock() == load) loader.isLoadingAlternateHTMLForFailedLoad = false;
+            throw;
+        }
     };
 }
 
@@ -1919,7 +1933,7 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
     if (isReplacingOpenLoad && link->document->files->isDocumentRead && !link->document->files->hasShownLayout) webPageShowFirstLayout(link->document);
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(true); });
-    if (!load->readsAddress) return postToWebPage([load](PageLoader& loader) { loader.webPageShowDocument(load); });
+    if (!load->readsAddress) return postToWebPage(stepOf(load, [load](PageLoader& loader) { loader.webPageShowDocument(load); }));
     if (!ParseURL(load->requestURL).isValid) return webPageEndProvisionalLoad(CannotShowURLError());
     if (load->usesNetwork) {
         if (!_ZN3WTF11portAllowedERKNS_3URLE(&load->source.url)) NotImplemented_nid_no_patch("NKWebKit page load: an address with a blocked port");
@@ -2033,14 +2047,7 @@ void PageLoader::webPageSaveScaleOfItem() {
 
 void PageLoader::webPageShowDocument(const Load& load) {
     if (provisionalLoad != load) return;
-    const auto [found, foundAtEnd] = [&] {
-        try {
-            return webPageCommitDocument(load, true);
-        } catch (...) {
-            isLoadingAlternateHTMLForFailedLoad = false;
-            throw;
-        }
-    }();
+    const auto [found, foundAtEnd] = webPageCommitDocument(load, true);
     webPageTellWhatParsingFinds(load, found);
     if (load->usesNetwork && !load->source.bytes.empty()) webPageTellNetworkRequests();
     webPageTellWhatParsingFinds(load, foundAtEnd);

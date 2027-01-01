@@ -436,21 +436,21 @@ void PageLoader::webPageStartFile(const Load& load, const File& file) {
         webPageQueueFile(load, file);
         return;
     }
-    askNetworkProcess([load, file, isData = address.scheme == "data"](PageLoader& network) {
+    askNetworkProcess(stepOf(load, [load, file, isData = address.scheme == "data"](PageLoader& network) {
         std::optional<DataFile> content;
         if (isData) {
             content = ReadDataAddress(TextOf(file->request.url));
         } else if (auto local = ReadLocalFile(file->request.url, kPageLoad); !local.error) {
             content = DataFile{{200, static_cast<std::int64_t>(local.bytes.size()), {"Content-Type: " + MimeTypeOfLocalFile(file->request.url)}}, std::move(local.bytes)};
         }
-        network.postToWebPage([load, file, content = std::move(content)](PageLoader& loader) {
+        network.postToWebPage(stepOf(load, [load, file, content = std::move(content)](PageLoader& loader) {
             if (file->isDone) return;
             if (!content) return loader.webPageEndFile(load, file, true);
             loader.webPageReceiveFileResponse(load, file, content->response);
             if (!file->isDone && !content->bytes.empty()) loader.webPageReceiveFileData(load, file, content->bytes);
             if (!file->isDone) loader.webPageEndFile(load, file, false);
-        });
-    });
+        }));
+    }));
 }
 
 void PageLoader::webPageQueueFile(const Load& load, const File& file) {
@@ -461,7 +461,7 @@ void PageLoader::webPageQueueFile(const Load& load, const File& file) {
         const auto currentLoad = waitingLoad.lock();
         const auto currentFile = waitingFile.lock();
         if (!target || !currentLoad || !currentFile || !target->page || currentFile->isDone) return;
-        target->page->loader->networkStartFile(currentLoad, currentFile);
+        stepOf(currentLoad, [&](PageLoader& loader) { loader.networkStartFile(currentLoad, currentFile); })(*target->page->loader);
     };
     auto& queue = FileQueue::Shared();
     if (file->ticket) {
@@ -479,7 +479,7 @@ void PageLoader::networkStartFile(const Load& load, const File& file) {
         const auto currentFile = waitingFile.lock();
         if (!target || !currentLoad || !currentFile || !target->page || currentFile->isDone) return;
         const auto protectedPage = Retained<Page>::Share(target->page);
-        receive(*protectedPage->loader, currentLoad, currentFile);
+        stepOf(currentLoad, [&](PageLoader& loader) { receive(loader, currentLoad, currentFile); })(*protectedPage->loader);
     };
     NetworkTransfer::Client client;
     client.didReceiveResponse = [forward](HttpResponse response) {
@@ -487,16 +487,16 @@ void PageLoader::networkStartFile(const Load& load, const File& file) {
     };
     client.didReceiveData = [forward](std::vector<std::uint8_t> bytes) {
         forward([&bytes](PageLoader& loader, const Load& currentLoad, const File& currentFile) {
-            loader.postToWebPage([currentLoad, currentFile, received = std::move(bytes)](PageLoader& webPage) {
+            loader.postToWebPage(stepOf(currentLoad, [currentLoad, currentFile, received = std::move(bytes)](PageLoader& webPage) {
                 if (!currentFile->isDone) webPage.webPageReceiveFileData(currentLoad, currentFile, received);
-            });
+            }));
         });
     };
     client.didFinish = [forward](std::optional<LoadError> error) {
         forward([&error](PageLoader& loader, const Load& currentLoad, const File& currentFile) {
-            loader.postToWebPage([currentLoad, currentFile, hasFailed = error.has_value()](PageLoader& webPage) {
+            loader.postToWebPage(stepOf(currentLoad, [currentLoad, currentFile, hasFailed = error.has_value()](PageLoader& webPage) {
                 if (!currentFile->isDone) webPage.webPageEndFile(currentLoad, currentFile, hasFailed);
-            });
+            }));
         });
     };
     const auto& document = load->content->Document();
@@ -512,9 +512,9 @@ void PageLoader::networkReceiveFileResponse(const Load& load, const File& file, 
         if (WithoutSignIn(address) != address) Stop("a file that asks for a sign-in with the name in its address");
         if (UsesSignIns(*file)) networkRequireNoChallenge("a file that asks for a sign-in");
     }
-    postToWebPage([load, file, received = std::move(response)](PageLoader& loader) {
+    postToWebPage(stepOf(load, [load, file, received = std::move(response)](PageLoader& loader) {
         if (!file->isDone) loader.webPageReceiveFileResponse(load, file, received);
-    });
+    }));
 }
 
 void PageLoader::webPageReceiveFileResponse(const Load& load, const File& file, HttpResponse response) {
