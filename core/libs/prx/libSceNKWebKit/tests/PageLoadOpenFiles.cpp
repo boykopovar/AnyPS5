@@ -220,8 +220,11 @@ void TestStop() {
     WaitUntil([] { return server->waitingAnswers == 6; }, __LINE__);
     server->TakeRequests();
     scene.LoadURL("silent.html");
+    std::vector<std::string> requests;
+    WaitUntil([&] { return !(requests = server->TakeRequests()).empty(); }, __LINE__);
+    RequireText(Sorted(requests), "silent.html");
     WaitUntil([] { return server->waitingAnswers == 1; }, __LINE__);
-    RequireText(Sorted(server->TakeRequests()), "silent.html");
+    Require(server->TakeRequests().empty());
     WKPageStopLoading(scene.page);
     WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
     scene.Take();

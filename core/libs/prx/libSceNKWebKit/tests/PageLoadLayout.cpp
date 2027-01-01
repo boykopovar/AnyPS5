@@ -99,6 +99,20 @@ std::vector<Row> Rows() {
         {print + "<p>" + Letters(kLittleText - 5) + "</p><input type=reset>", false, true, false},
         {print + little + "<svg><desc><p>" + Letters(50) + "</p></desc></svg>", false, true, false},
         {"<body>" + active + "<frameset></frameset>", false, false, false},
+        {print + "<body style='color: red; Opacity : 0.0 !important'>" + much, false, false, false},
+        {print + "<body style=opacity:0%>" + much, false, false, false},
+        {print + "<body style='fill-opacity: 0; opacity: 0; opacity: .5'>" + much, true, true, true},
+        {print + "<body style=visibility:hidden>" + little, false, false, false},
+        {print + "<body style=visibility:collapse>" + much, false, false, false},
+        {print + "<body style=display:none>" + much, false, false, false},
+        {print + "<body hidden>" + much, false, false, false},
+        {print + "<body style=display:contents>" + much, false, false, false},
+        {print + "<body hidden style=display:block>" + much, true, true, true},
+        {"<html style=opacity:0>" + print + much, false, false, false},
+        {print + "<body style='opacity: 0; opacity: bogus'>" + much, false, false, false},
+        {print + little + "<p hidden style='display: bogus'>" + Letters(50), false, true, false},
+        {print + little + "<p hidden style='display: block'>" + Letters(50), true, true, true},
+        {print + little + "<p style='visibility: hidden; visibility: visible'>" + Letters(50), true, true, true},
         {"<style media=print>@import 'one.css'; @import 'two.css';</style>" + much, false, false, false},
     };
 }
@@ -119,9 +133,11 @@ void TestWaitingImages() {
 
 void TestProgressBesideOpenSheets() {
     const bool is616 = ProgramWebKitVersion() == WebKitVersion::V616;
-    const std::string print = "<link rel=stylesheet media=print href=never.css>", active = "<link rel=stylesheet href=never.css>", other = "<link rel='alternate stylesheet' title=x href=never.css>";
+    const std::string print = "<link rel=stylesheet media=print href=never.css>", active = "<link rel=stylesheet href=never.css>", other = "<link rel='alternate stylesheet' title=x href=never.css>", preload = "<link rel=preload as=style href=never.css>";
     const auto little = "<p>" + Letters(kLittleText), much = "<p>" + Letters(kLittleText + 1);
-    const Row rows[] = {{print + little, false, true, false}, {print + much, true, true, true}, {other + little, false, true, false}, {"<body>" + much + active, true, true, true}, {"<body>" + active + much, false, false, false}, {print + active + little, false, false, false}, {print + little + "<dialog>" + Letters(1) + "</dialog>", ProgramWebKitVersion() == WebKitVersion::V610, true, false}};
+    const Row rows[] = {{print + little, false, true, false}, {print + much, true, true, true}, {other + little, false, true, false}, {"<body>" + much + active, true, true, true}, {"<body>" + active + much, false, false, false}, {print + active + little, false, false, false},
+        {preload + print + little, false, true, false}, {preload + other + little, false, true, false}, {print + "<body>" + little + active, false, false, false}, {print + "<body style=opacity:0>" + much, false, false, false},
+        {print + little + "<dialog>" + Letters(1) + "</dialog>", ProgramWebKitVersion() == WebKitVersion::V610, true, false}};
     server->Serve("never.css", {Never()});
     for (const auto& row : rows) {
         for (const auto start : {kUndeclared, kDeclared}) {
@@ -144,7 +160,7 @@ void TestProgressBesideOpenSheets() {
 void TestLayoutAfterASheet() {
     if (ProgramWebKitVersion() == WebKitVersion::V610) return;
     for (const auto& [sheet, isShown] : {std::pair{"<link rel=stylesheet media=print href=first.css>", true}, {"<link rel=stylesheet href=first.css>", true}, {"<link rel='alternate stylesheet' title=x href=first.css>", false}}) {
-        server->Serve("first.css", {Later(SheetOf("p{}"))});
+        server->Serve("first.css", {Later(SheetOf("p{color:red}"))});
         for (const char* name : {"never.png", "never.png?2", "never.png?3"}) server->Serve(name, {Never()});
         server->Serve("after.html", {PageOf(std::string(kDeclared) + sheet + "<p>x<img src=never.png><img src=never.png?2><img src=never.png?3>")});
         NetworkScene scene;
@@ -160,6 +176,102 @@ void TestLayoutAfterASheet() {
         WKPageStopLoading(scene.page);
         WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
     }
+}
+
+void TestLayoutAfterEmptySheets() {
+    struct Answer {
+        Reply reply;
+        bool mayChangeStyle{};
+        std::string attributes{};
+        std::size_t imports{};
+    };
+    const bool isBefore600 = ProgramWebKitVersion() == WebKitVersion::V610;
+    const std::string style = "p{color:red}";
+    const Answer answers[] = {
+        {SheetOf(style), true}, {SheetOf("@page{}"), true}, {SheetOf(style + "@import 'gone.css';"), true}, {SheetOf("@import 'gone.css';" + style), true, "", 1}, {SheetOf("@import 'style.css';"), true, "", 1},
+        {SheetOf("@import 'gone.css';"), false, "", 1}, {SheetOf(""), false}, {SheetOf("p{}"), false}, {SheetOf("@media print{" + style + "}"), false},
+        {{"HTTP/1.1 404 Not Found\r\nContent-Type: text/css\r\nContent-Length: 12\r\n\r\n" + style}, false}, {PageOf(style, "Content-Type: text/plain\r\n"), false},
+        {{"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 99\r\n\r\n" + style}, false}, {SheetOf(style), false, " integrity=sha256-AAAA"},
+    };
+    server->Serve("style.css", {SheetOf(style)});
+    server->Serve("gone.css", {PageOf("", "Content-Type: text/plain\r\n")});
+    server->Serve("never.png", {Never()});
+    server->Serve("second.png", {Later(ImageOf())});
+    for (const auto& answer : answers) {
+        for (const bool isActive : {true, false}) {
+            server->Serve("first.css", {Later(answer.reply)});
+            server->Serve("picture.png", {Later(RedirectTo("/second.png"))});
+            const auto body = std::string(kDeclared) + "<link rel=stylesheet " + (isActive ? "" : "media=print") + answer.attributes + " href=first.css><p>x<img src=picture.png><img src=never.png>";
+            server->Serve("empty.html", {PageOf(body)});
+            NetworkScene scene;
+            server->TakeRequests();
+            scene.LoadURL("empty.html");
+            scene.RunUntil({"\nparsed"});
+            WaitForRequests(isBefore600 ? 4 : 3);
+            server->Release();
+            WaitForRequests((isBefore600 ? 1 : 2) + answer.imports);
+            WaitUntil([] { return OpenConnections() == 2; }, __LINE__);
+            const auto afterNotice = std::chrono::steady_clock::now() + 210ms;
+            WaitUntil([&] { return std::chrono::steady_clock::now() > afterNotice; }, __LINE__);
+            server->Release();
+            WaitUntil([] { return OpenConnections() == 1; }, __LINE__);
+            RunUntilIdle();
+            ExpectText((WKPageGetEstimatedProgress(scene.page) > 0.5 ? "shown " : "held ") + answer.reply.text + body, (isActive || answer.mayChangeStyle ? "shown " : "held ") + answer.reply.text + body, __LINE__);
+            WKPageStopLoading(scene.page);
+            WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+        }
+    }
+}
+
+void TestDisabledSheets() {
+    server->Serve("picture.png", {Later(ImageOf())});
+    server->Serve("never.png", {Never()});
+    server->Serve("disabled.html", {PageOf(std::string(kUndeclared) + "<link rel=stylesheet disabled href=first.css><p>x<img src=picture.png><img src=never.png>")});
+    NetworkScene scene;
+    server->TakeRequests();
+    scene.LoadURL("disabled.html");
+    scene.RunUntil({"\nparsed"});
+    const auto afterNotice = std::chrono::steady_clock::now() + 210ms;
+    WaitUntil([&] { return std::chrono::steady_clock::now() > afterNotice && server->waitingAnswers == 1; }, __LINE__);
+    Require(OpenConnections() == 2);
+    server->Release();
+    WaitUntil([] { return OpenConnections() == 1; }, __LINE__);
+    RunUntilIdle();
+    Require(WKPageGetEstimatedProgress(scene.page) > 0.5);
+    WKPageStopLoading(scene.page);
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+}
+
+void TestEndOfAHeldLayout() {
+    server->Serve("never.css", {Never()});
+    for (const char* name : {"never.png", "never.png?2", "never.png?3"}) server->Serve(name, {Never()});
+    server->Serve("held.html", {PageOf(std::string(kDeclared) + "<link rel=stylesheet href=never.css><p>x<img src=never.png><img src=never.png?2><img src=never.png?3>")});
+    server->Serve("next.html", {PageOf("<title>Next</title>" + Letters(300))});
+    const std::size_t open = ProgramWebKitVersion() == WebKitVersion::V610 ? 4 : 2;
+    const auto load = [&](NetworkScene& scene) {
+        scene.LoadURL("held.html");
+        scene.RunUntil({"\nparsed"});
+        WaitUntil([&] { return server->waitingAnswers == open; }, __LINE__);
+        Require(WKPageGetEstimatedProgress(scene.page) == 0.5);
+        scene.Take();
+    };
+    const auto requireNothingOpen = [] {
+        WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+        Require(OpenConnections() == 0);
+    };
+    NetworkScene scene;
+    load(scene);
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+    Require(WKPageGetEstimatedProgress(scene.page) == 1 && scene.events.find("\nfinish") == std::string::npos);
+    requireNothingOpen();
+    load(scene);
+    RequirePart(scene.RunURL("next.html"), "\nfinish");
+    Require(WKPageGetEstimatedProgress(scene.page) == 1);
+    requireNothingOpen();
+    load(scene);
+    WKPageClose(scene.page);
+    requireNothingOpen();
 }
 
 void TestPreloadsAfterTheLoad() {
@@ -208,12 +320,12 @@ void TestDataInPieces() {
     server->Serve("pieces.html", {PageOf("<!doctype html><body><p>" + Letters(300) + "<link rel=stylesheet href=pieces.css><img src=pieces.png>")});
     NetworkScene scene;
     server->TakeRequests();
+    const auto start = std::chrono::steady_clock::now();
     scene.LoadURL("pieces.html");
     scene.RunUntil({"\nparsed"});
     WaitForRequests(3);
-    const auto start = std::chrono::steady_clock::now();
     WaitUntil([&] { return WKPageGetEstimatedProgress(scene.page) > 0.5; }, __LINE__);
-    Require(std::chrono::steady_clock::now() - start > 300ms);
+    Require(std::chrono::steady_clock::now() - start >= 500ms);
     const auto expected = 0.5 + 0.4 * half / (4 * half + 2 * defaultLength);
     const auto afterNotice = std::chrono::steady_clock::now() + 250ms;
     WaitUntil([&] { return std::chrono::steady_clock::now() > afterNotice; }, __LINE__);
@@ -237,5 +349,5 @@ void TestDataInPieces() {
 }  // namespace
 
 int main() {
-    RunFileTests({&TestWaitingImages, &TestProgressBesideOpenSheets, &TestLayoutAfterASheet, &TestPreloadsAfterTheLoad, &TestLayoutNoticeBesideParsing, &TestDataInPieces});
+    RunFileTests({&TestWaitingImages, &TestProgressBesideOpenSheets, &TestLayoutAfterASheet, &TestLayoutAfterEmptySheets, &TestDisabledSheets, &TestEndOfAHeldLayout, &TestPreloadsAfterTheLoad, &TestLayoutNoticeBesideParsing, &TestDataInPieces});
 }

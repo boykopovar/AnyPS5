@@ -1,6 +1,8 @@
 #include "prx/libSceNKWebKit/src/DataAddress.hpp"
+#include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/FileQueue.hpp"
 #include "prx/libSceNKWebKit/src/LinkHeader.hpp"
+#include "prx/libSceNKWebKit/src/PageFiles.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/SheetImports.hpp"
 #include "prx/libSceNKWebKit/src/SourceSet.hpp"
@@ -8,6 +10,7 @@
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -184,6 +187,33 @@ void TestSheets() {
     Expect(Joined(FilesOfSheet(WtfAbi::MakeString(u"@layer a, b.c; @import 'a'; @layer d; @import 'b';")).imports), hasLayers ? "a" : "a b", "a layer statement");
 }
 
+void TestSheetsThatChangeStyle() {
+    struct Row {
+        std::u16string_view text;
+        bool in610{};
+        bool in613{};
+        bool in616{};
+    };
+    const Row rows[] = {
+        {u"p{color:red}", true, true, true}, {u"p{color:red", true, true, true}, {u"p{}p{color:red}", true, true, true}, {u"/* x */ p { ; color : red }", true, true, true}, {u"@charset 'x';p{color:red}", true, true, true},
+        {u"p{color:red}@import 'a';", true, true, true}, {u"@import 'a';p{color:red}", true, true, true}, {u"@media{p{color:red}}", true, true, true}, {u"@media SCREEN{p{color:red}}", true, true, true},
+        {u"@media print, screen{p{color:red}}", true, true, true}, {u"@media print{@media screen{@font-face{}}}", true, true, true},
+        {u"@font-face{}", true, true, true}, {u"@PAGE{}", true, true, true}, {u"@keyframes a{}", true, true, true}, {u"@-webkit-keyframes a{}", true, true, true}, {u"@supports (x:y){}", true, true, true},
+        {u"@layer a{}", false, true, true}, {u"@font-palette-values --a{}", false, true, true}, {u"@container (width>1px){}", false, false, true}, {u"p{&{color:red}}", false, false, true}, {u"p{&{}color:red}", false, false, true}, {u"p{&{};color:red}", true, true, true}, {u"@property --a{}", false, false, true},
+        {u"", false, false, false}, {u" /* p{color:red} */ ", false, false, false}, {u"p", false, false, false}, {u"p{", false, false, false}, {u"p{}", false, false, false}, {u"p{color}", false, false, false}, {u"p{color:}", false, false, false}, {u"p{color: ;}", false, false, false}, {u":x(y){color:red}", false, false, false},
+        {u"@import 'a';", false, false, false}, {u"@charset 'x';", false, false, false}, {u"@namespace 'a';", false, false, false}, {u"@layer a;", false, false, false}, {u"@font-face x{}", false, false, false}, {u"@foo{}", false, false, false}, {u"@media print{}", false, false, false},
+        {u"@media print{p{color:red}}", false, false, false}, {u"@media TV , print{p{color:red}}", false, false, false}, {u"@media print{@media screen{p{color:red}}}", false, false, false},
+    };
+    for (const auto& row : rows) {
+        const auto version = ProgramWebKitVersion();
+        const bool expected = version == WebKitVersion::V610 ? row.in610 : version == WebKitVersion::V613 ? row.in613 : row.in616;
+        Expect(MayChangeStyle(WtfAbi::MakeString(row.text)) ? "yes" : "no", expected ? "yes" : "no", EncodeUtf8(row.text));
+    }
+    std::u16string deep;
+    for (int index = 0; index < 20000; ++index) deep += u"@media{";
+    MayChangeStyle(WtfAbi::MakeString(deep));
+}
+
 void TestDataAddresses() {
     enum { Below6 = 1, Below9 = 2, From9 = 4, FromSdk6 = Below9 | From9, All = 7 };
     struct Row {
@@ -355,6 +385,25 @@ void TestStepsOfQueue() {
     }
 }
 
+void TestStepsOfShownText() {
+    constexpr std::size_t kElements = 20000, kStepsPerElement = 3;
+    const auto many = [] {
+        std::string text;
+        for (std::size_t index = 0; index < kElements; ++index) text += "<p></p>";
+        return text;
+    }();
+    for (const std::string& body : {many, "<details>" + many + "</details>", "<details>" + many + "<summary>a</summary></details>"}) {
+        const std::string page = "<!doctype html><body>" + body;
+        const std::vector<std::uint8_t> bytes(page.begin(), page.end());
+        DocumentReader reader({{}, {}, {}, true, u"text/html"}, {}, nullptr, "Page file tests");
+        reader.Read(bytes, true);
+        PageFiles files("Page file tests", 1);
+        for (int index = 0; index < 100; ++index) Expect(files.HoldsLayout(reader.Document(), false) ? "held" : "free", "free", "a page with many elements");
+        const auto steps = files.shownText->Steps();
+        Expect(steps <= kStepsPerElement * kElements ? "few" : std::to_string(steps), "few", "the steps for many elements");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -364,10 +413,12 @@ int main() {
         TestSourceSets();
         TestLinkHeaders();
         TestSheets();
+        TestSheetsThatChangeStyle();
         TestDataAddresses();
     }
     TestQueue();
     TestMovedFiles();
     TestStepsOfQueue();
+    TestStepsOfShownText();
     return 0;
 }
