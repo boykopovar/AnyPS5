@@ -18782,6 +18782,7 @@ void verifyCubeViewShaderBias(bool explicitLod) {
 void verifyCubeViews() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Format8888UNorm = 56;
+    constexpr std::uint32_t Format32Float = 22;
     constexpr std::uint32_t TypeCube = 11;
     constexpr std::uint32_t Type2DArray = 13;
     constexpr std::uint32_t SampleLzCube = 0xf09c0f18u;
@@ -18799,12 +18800,12 @@ void verifyCubeViews() {
         std::vector<bool> cubeViews;
     };
     std::uint64_t address = 0x5000000u;
-    const auto compile = [&](std::initializer_list<std::uint32_t> accesses, std::uint32_t type, bool cubeArrays) {
+    const auto compile = [&](std::initializer_list<std::uint32_t> accesses, std::uint32_t type, std::uint32_t format, bool cubeArrays) {
         std::vector<std::uint32_t> code{0x7e020280u, 0x7e040280u, 0x7e060280u, 0x7e080280u};
         for (const auto access : accesses) code.insert(code.end(), {access, 0x00400801u, 0xe0780000u, 0x80030800u});
         code.push_back(0xbf810000u);
         const std::array<std::uint32_t, 16> data{
-            static_cast<std::uint32_t>(textureBase >> 8u), static_cast<std::uint32_t>((textureBase >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (type << 28u), 5u, 0u, 0u, 0u,
+            static_cast<std::uint32_t>(textureBase >> 8u), static_cast<std::uint32_t>((textureBase >> 40u) & 0xffu) | (format << 20u) | (3u << 30u), 3u << 14u, 0xfacu | (type << 28u), 5u, 0u, 0u, 0u,
             0x00000092u, 0x00fff000u, 0x05500000u, 0u,
             static_cast<std::uint32_t>(outputBase), static_cast<std::uint32_t>((outputBase >> 32u) & 0xffffu), 64u, 0xfacu};
         std::vector<std::uint32_t> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityMinLod};
@@ -18840,17 +18841,17 @@ void verifyCubeViews() {
         }
         return result;
     };
-    const auto expect = [&](std::initializer_list<std::uint32_t> accesses, std::uint32_t type, bool cubeArrays, bool sampled, bool bound, const char* what) {
-        const auto result = compile(accesses, type, cubeArrays);
+    const auto expect = [&](std::initializer_list<std::uint32_t> accesses, std::uint32_t type, std::uint32_t format, bool cubeArrays, bool sampled, bool bound, const char* what) {
+        const auto result = compile(accesses, type, format, cubeArrays);
         require(result.cubeSampled == sampled && result.cubeViews == std::vector<bool>{bound}, what);
     };
-    expect({SampleLzCube}, TypeCube, true, true, true, "cube views: a cube T# that is only sampled is not sampled through a cube view");
-    expect({SampleLzCube, GatherLzCube}, TypeCube, true, true, true, "cube views: a cube T# that is sampled and gathered is not sampled through a cube view");
-    expect({SampleLzCube}, Type2DArray, true, true, false, "cube views: a 2D-array T# read by a cube sample was bound through a cube view");
-    expect({SampleLzCube}, TypeCube, false, false, false, "cube views: a device without cube arrays was given a cube view");
-    expect({SampleLzCube, LoadCube}, TypeCube, true, false, false, "cube views: a cube T# that is also loaded was sampled through a cube view");
-    expect({SampleLzPlane}, TypeCube, true, false, false, "cube views: a cube T# read by a 2D sample was bound through a cube view");
-    expect({SampleLzCompareCube}, TypeCube, true, false, false, "cube views: a depth-compare sample of a cube T# was bound through a cube view");
+    expect({SampleLzCube}, TypeCube, Format8888UNorm, true, true, true, "cube views: a cube T# that is only sampled is not sampled through a cube view");
+    expect({SampleLzCube, GatherLzCube}, TypeCube, Format8888UNorm, true, true, true, "cube views: a cube T# that is sampled and gathered is not sampled through a cube view");
+    expect({SampleLzCube}, Type2DArray, Format8888UNorm, true, true, false, "cube views: a 2D-array T# read by a cube sample was bound through a cube view");
+    expect({SampleLzCube}, TypeCube, Format8888UNorm, false, false, false, "cube views: a device without cube arrays was given a cube view");
+    expect({SampleLzCube, LoadCube}, TypeCube, Format8888UNorm, true, false, false, "cube views: a cube T# that is also loaded was sampled through a cube view");
+    expect({SampleLzPlane}, TypeCube, Format8888UNorm, true, false, false, "cube views: a cube T# read by a 2D sample was bound through a cube view");
+    expect({SampleLzCompareCube}, TypeCube, Format32Float, true, false, false, "cube views: a depth-compare sample of a cube T# was not bound as an array of faces");
 }
 
 void verifyShortCubeQueryMode() {
