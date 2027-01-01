@@ -110,10 +110,32 @@ void TestProxy() {
     server->ServeTarget("http://far.invalid/k/a.html", {refusal, refusal, shown});
     const auto withLogin = "http://far.invalid/k/a.html Basic " + Base64Of("other:word");
     RequireText(scene.Visit("http://far.invalid/k/a.html", {Use("n@me", "w/r?#d%2540")}), "sign http://far.invalid/k/a.html 127.0.0.1 'gate' 5 2 proxy after 0\n" + withLogin + "\n" + withLogin + "\n" + withLogin + " Basic " + Base64Of("n@me:w/r?#d@") + "\nFar");
+    server->ServeTarget("far.invalid:443", {refusal});
+    scene.answers = {&Cancel};
+    RequirePart(scene.RunURL("https://far.invalid/s.html"), "\nsign https://far.invalid/s.html 127.0.0.1 'gate' 5 2 proxy after 0");
+}
+
+void TestProxyLoginAfterItsStore() {
+    if (Program() < ProgramSdk::Sdk800) return;
+    const std::string remote = "http://far.invalid/a.html";
+    const Store remaining;
+    SignInScene last(remaining.Get());
+    last.Visit("a.html");
+    {
+        const Store store;
+        const Owned address(WKURLCreateWithUTF8CString(server->root.c_str()));
+        WKWebsiteDataStoreEnableCustomNetworkProxySettings(store.Get(), address.Get(), nullptr);
+        SignInScene first(store.Get());
+        const auto refusal = PageOf("", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"gate\"\r\n", "407 Proxy Authentication Required");
+        server->ServeTarget(remote, {refusal, refusal, PageOf("<title>Far</title>")});
+        first.Visit(remote, {Use("name", "word")});
+    }
+    RunUntilIdle();
+    RequireText(last.Visit(remote), remote + Known() + "\nFar");
 }
 
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestRedirects, &TestProxy});
+    RunNetworkTests({&TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestRedirects, &TestProxy, &TestProxyLoginAfterItsStore});
 }
