@@ -1138,11 +1138,11 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 unplaced = false;
                 try {
                     installing = std::span<const BindlessPrepared>(prepared).subspan(index);
+                    if (retryProducer) heldKeys.insert(item.key);
                     install(item.key, resolution, recorder, lock);
                     if (missed) missPendingKeys.erase(item.key);
                     if (retryProducer) {
                         auto& queued = entries.at(item.key);
-                        heldKeys.insert(item.key);
                         queued.retryProducer = true;
                         queued.producerPending = true;
                     }
