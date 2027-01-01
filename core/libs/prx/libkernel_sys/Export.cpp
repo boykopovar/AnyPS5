@@ -345,7 +345,7 @@ int LeavesGuestFolders(int resolveError) {
     return resolveError == GuestEacces ? resolveError : 0;
 }
 
-std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer, std::size_t size, int refusal) {
+std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer, std::size_t size, bool checkContainment) {
     if (AppArchiveOnly_nid_no_patch(requested)) return Fail(GuestEinval);
     auto resolved = requested;
     if (const int error = SymbolicLinkLimitError(requested, false, &resolved)) return Fail(error);
@@ -357,7 +357,10 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
         std::string target;
         if (!File::WindowsSymbolicLink::Read(resolved, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(resolved, target, "readlink"))
             return Fail(GuestEinval);
-        if (refusal) return Fail(refusal);
+        if (checkContainment) {
+            const auto targetPath = std::filesystem::path(reinterpret_cast<const char8_t*>(target.c_str())).make_preferred();
+            if (const int refusal = LeavesGuestFolders(ReadLinkTargetError_nid_no_patch(requested, targetPath))) return Fail(refusal);
+        }
         return CopyLinkTarget(GuestFileName::FromHost(target), buffer, size);
     }
 #endif
@@ -369,9 +372,11 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
     if (status.type() == std::filesystem::file_type::not_found)
         return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     if (!std::filesystem::is_symlink(status)) return Fail(GuestEinval);
-    if (refusal) return Fail(refusal);
     const auto target = std::filesystem::read_symlink(resolved, error);
     if (error) return Fail(GuestError(error));
+    if (checkContainment) {
+        if (const int refusal = LeavesGuestFolders(ReadLinkTargetError_nid_no_patch(requested, target))) return Fail(refusal);
+    }
 #ifdef _WIN32
     return CopyLinkTarget(target.generic_string(), buffer, size);
 #else
@@ -716,8 +721,7 @@ std::int64_t APS5_VABI readlink_nid_postfix(const char* path, char* buffer, std:
     if (const int error = CopyPath(path, copy)) return Fail(error);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native, false, true, false)) return Fail(error);
-    std::filesystem::path followed;
-    return ReadNativeLink(native, buffer, size, LeavesGuestFolders(ResolvePathError_nid_no_patch(copy.c_str(), followed, false, true)));
+    return ReadNativeLink(native, buffer, size, !std::filesystem::path(copy).has_root_name());
 }
 
 static int ResolveDirectoryPath(int fd, const char* path, std::filesystem::path& native, bool followFinal = true) {
@@ -734,8 +738,7 @@ std::int64_t APS5_VABI readlinkat_nid_postfix(int fd, const char* path, char* bu
     if (fd == GuestAtFdcwd || copy[0] == '/') return readlink_nid_postfix(copy.c_str(), buffer, size);
     std::filesystem::path native;
     if (const int error = ResolveDirectoryPath(fd, copy.c_str(), native, false)) return Fail(error);
-    std::filesystem::path followed;
-    return ReadNativeLink(native, buffer, size, LeavesGuestFolders(ResolveDirectoryPath(fd, copy.c_str(), followed)));
+    return ReadNativeLink(native, buffer, size, !std::filesystem::path(copy).has_root_name());
 }
 
 std::int64_t APS5_VABI pathconf_nid_postfix(const char* path, int name) {
@@ -864,6 +867,7 @@ static int LinkSymbolicLinkItself(const std::filesystem::path& source, const std
         return static_cast<int>(Fail(GuestError({errno, std::generic_category()})));
     }
 #endif
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(destination);
     return 0;
 }
@@ -872,19 +876,19 @@ int APS5_VABI link_nid_postfix(const char* existing, const char* created) {
     std::string existingCopy, createdCopy;
     if (const int error = CopyPath(existing, existingCopy)) return static_cast<int>(Fail(error));
     std::filesystem::path source, destination;
-    if (const int error = ResolvePathError_nid_no_patch(existing, source)) return static_cast<int>(Fail(error));
+    if (const int error = ResolvePathError_nid_no_patch(existingCopy.c_str(), source)) return static_cast<int>(Fail(error));
     if (const int error = SymbolicLinkLimitError(source, true, &source)) return static_cast<int>(Fail(error));
     if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(created, createdCopy)) return static_cast<int>(Fail(error));
-    if (const int error = ResolvePathError_nid_no_patch(created, destination)) return static_cast<int>(Fail(error));
+    if (const int error = ResolvePathError_nid_no_patch(createdCopy.c_str(), destination, false, false, false)) return static_cast<int>(Fail(error));
     if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
     return LinkNative(source, destination);
 }
 
-static int ResolveAtPath(int fd, const char* path, std::filesystem::path& native) {
-    if (fd == GuestAtFdcwd || *path == '/') return ResolvePathError_nid_no_patch(path, native);
+static int ResolveAtPath(int fd, const char* path, std::filesystem::path& native, bool followFinal = true) {
+    if (fd == GuestAtFdcwd || *path == '/') return ResolvePathError_nid_no_patch(path, native, false, false, followFinal);
     if (std::strlen(path) >= GuestPathMax || HasLongComponent(path)) return GuestEnametoolong;
-    return ResolveDirectoryPath(fd, path, native);
+    return ResolveDirectoryPath(fd, path, native, followFinal);
 }
 
 int APS5_VABI linkat_nid_postfix(int fd1, const char* path1, int fd2, const char* path2, int flag) {
@@ -892,15 +896,20 @@ int APS5_VABI linkat_nid_postfix(int fd1, const char* path1, int fd2, const char
     std::string copy1, copy2;
     if (const int error = CopyPath(path1, copy1)) return static_cast<int>(Fail(error));
     std::filesystem::path source, destination;
-    if (const int error = ResolveAtPath(fd1, copy1.c_str(), source)) return static_cast<int>(Fail(error));
+    if (const int error = ResolveAtPath(fd1, copy1.c_str(), source, flag != 0)) return static_cast<int>(Fail(error));
     if (const int error = SymbolicLinkLimitError(source, flag != 0, &source)) return static_cast<int>(Fail(error));
     const bool linkItself = flag == 0 && IsSymbolicLink(source);
     if (!linkItself)
         if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(path2, copy2)) return static_cast<int>(Fail(error));
-    if (const int error = ResolveAtPath(fd2, copy2.c_str(), destination)) return static_cast<int>(Fail(error));
+    if (const int error = ResolveAtPath(fd2, copy2.c_str(), destination, false)) return static_cast<int>(Fail(error));
+    const auto destinationTraversed = destination;
     if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
-    if (linkItself) return LinkSymbolicLinkItself(source, destination);
+    if (linkItself) {
+        if (!std::filesystem::path(copy2).has_root_name())
+            if (const int linkError = MovedLinksError_nid_no_patch(source, destinationTraversed)) return static_cast<int>(Fail(linkError));
+        return LinkSymbolicLinkItself(source, destination);
+    }
     return LinkNative(source, destination);
 }
 
@@ -1038,9 +1047,9 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
     std::filesystem::path native;
     if (createdCopy.size() >= GuestPathMax || HasLongComponent(createdCopy.c_str())) return static_cast<int>(Fail(GuestEnametoolong));
     if (dirfd == GuestAtFdcwd || createdCopy.c_str()[0] == '/') {
-        if (const int error = ResolvePathError_nid_no_patch(createdCopy.c_str(), native)) return static_cast<int>(Fail(error));
+        if (const int error = ResolvePathError_nid_no_patch(createdCopy.c_str(), native, false, false, false)) return static_cast<int>(Fail(error));
     } else {
-        if (const int error = ResolveDirectoryPath(dirfd, createdCopy.c_str(), native)) return static_cast<int>(Fail(error));
+        if (const int error = ResolveDirectoryPath(dirfd, createdCopy.c_str(), native, false)) return static_cast<int>(Fail(error));
     }
     std::error_code error;
 #ifdef _WIN32
@@ -1074,6 +1083,7 @@ static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
         std::filesystem::create_symlink(contents, native, error);
     if (error) return static_cast<int>(Fail(GuestError(error)));
 #endif
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }
@@ -1317,6 +1327,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
             std::string junctionTarget;
             if (File::WindowsSymbolicLink::ReadJunction(native, junctionTarget, "unlinkat")) {
                 if (RemoveDirectoryW(native.c_str()) == 0) return static_cast<int>(Fail(GuestEperm));
+                InvalidateLinkCache_nid_no_patch();
                 RecordWrittenPath_nid_no_patch(recorded);
                 return 0;
             }
@@ -1342,6 +1353,7 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
         }
 #endif
     }
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(recorded);
     return 0;
 }
@@ -1405,6 +1417,7 @@ int APS5_VABI renameat_nid_postfix(int oldfd, const char* from, int newfd, const
 
     const int error = RenamePath(hostSource, HostLongPath(destination), !std::filesystem::path(toCopy).has_root_name());
     if (error) return static_cast<int>(Fail(error));
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(source);
     RecordWrittenPath_nid_no_patch(destination);
     return 0;

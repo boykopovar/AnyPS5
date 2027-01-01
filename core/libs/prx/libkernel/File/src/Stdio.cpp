@@ -2537,6 +2537,7 @@ static int KernelRmdir(const char* path) {
 #else
     if (NativeRmdir(targetNative) != 0) return SceErrorFromErrno(errno);
 #endif
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }

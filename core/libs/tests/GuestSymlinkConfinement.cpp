@@ -3,6 +3,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel_sys/libkernel_sys.hpp"
 #include "SceTypes.hpp"
 #include <chrono>
@@ -143,6 +145,24 @@ static void CheckJunctions(const std::filesystem::path& work, const std::filesys
     Require(unlink_nid_postfix("/junction") == 0);
     Require(!HostEntryExists(sandbox / "junction") && std::filesystem::exists(outside / "secret.txt"));
     Require(RemoveDirectoryW((sandbox / "junction_inside").c_str()));
+
+    const auto outsideApp0 = work / "junction_app0_outside";
+    std::filesystem::create_directories(outsideApp0 / "sce_sys");
+    {
+        std::ofstream file(outsideApp0 / "sce_sys" / "param.json");
+        file << "{}";
+    }
+    Require(CreateHostJunction(outsideApp0, sandbox / "app0"));
+    const int app0JunctionFd = open_nid_postfix("/app0/sce_sys/param.json", SCE_KERNEL_O_RDONLY, 0);
+    Require(app0JunctionFd >= 0 && sceKernelClose(app0JunctionFd) == 0);
+    Require(RemoveDirectoryW((sandbox / "app0").c_str()));
+
+    std::filesystem::create_directories(sandbox / "app0");
+    Require(CreateHostJunction(outsideApp0 / "sce_sys", sandbox / "app0" / "sce_sys"));
+    const int app0SubJunctionFd = open_nid_postfix("/app0/sce_sys/param.json", SCE_KERNEL_O_RDONLY, 0);
+    Require(app0SubJunctionFd >= 0 && sceKernelClose(app0SubJunctionFd) == 0);
+    Require(RemoveDirectoryW((sandbox / "app0" / "sce_sys").c_str()));
+    std::filesystem::remove(sandbox / "app0");
 }
 #endif
 
@@ -375,10 +395,36 @@ int main() {
     Require(linkBackBuf[0] == '#');
     Require(readlinkat_nid_postfix(alias2Fd, "to_sandbox_ok/link_back", linkBackBuf, sizeof(linkBackBuf)) == -1 && Error() == 13);
     Require(linkBackBuf[0] == '#');
+    Require(symlink_nid_postfix("link_back", "/savedata0/to_sandbox_ok/created_via_alias") == 0);
+    Require(ResolvePathError_nid_no_patch("/savedata0/to_sandbox_ok/created_via_alias", resolved, false, true) == 0);
+    Require(rename_nid_postfix("/savedata0/to_sandbox_ok/created_via_alias", "/savedata0/to_sandbox_ok/moved_via_alias") == 0);
+    Require(ResolvePathError_nid_no_patch("/savedata0/to_sandbox_ok/moved_via_alias", resolved, false, true) == 0);
+    RemoveSymlink(sandbox / "ok" / "moved_via_alias");
+    Require(symlink_nid_postfix("link_back", "/savedata1/to_sandbox_ok/bad_via_other_alias") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "ok" / "bad_via_other_alias"));
+    Require(symlink_nid_postfix("link_back", "/ok/bad_via_sandbox") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "ok" / "bad_via_sandbox"));
     RemoveSymlink(sandbox / "ok" / "link_back");
     RemoveSymlink(aliasRoot2 / "to_sandbox_ok");
     RemoveSymlink(aliasRoot / "to_sandbox_ok");
     Require(sceKernelClose(alias0Fd) == 0);
+
+    Require(CreateHostFileSymlink("../level1/sandbox/ok/dir/file.txt", aliasRoot / "rel_to_sandbox"));
+    Require(ResolvePathError_nid_no_patch("/savedata0/rel_to_sandbox", resolved, false, true) == 0);
+    const int relSandboxFd = open_nid_postfix("/savedata0/rel_to_sandbox", SCE_KERNEL_O_RDONLY, 0);
+    Require(relSandboxFd >= 0);
+    char relSandboxByte = 0;
+    Require(sceKernelRead(relSandboxFd, &relSandboxByte, 1) == 1 && relSandboxByte == 'o');
+    Require(sceKernelClose(relSandboxFd) == 0);
+    Require(rename_nid_postfix("/savedata0/rel_to_sandbox", "/savedata0/rel_to_sandbox_moved") == 0);
+    RemoveSymlink(aliasRoot / "rel_to_sandbox_moved");
+
+    Require(CreateHostFileSymlink("../alias_root/inside.txt", aliasRoot2 / "rel_to_savedata0"));
+    Require(ResolvePathError_nid_no_patch("/savedata1/rel_to_savedata0", resolved, false, true) == 13);
+    const bool previousWalk = SetTreeWalk_nid_no_patch(true);
+    Require(ResolvePathError_nid_no_patch("/savedata1/rel_to_savedata0", resolved, false, true) == 0);
+    SetTreeWalk_nid_no_patch(previousWalk);
+    RemoveSymlink(aliasRoot2 / "rel_to_savedata0");
 
     Require(open_nid_postfix("/savedata1/to_savedata0/inside.txt", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
     Require(open_nid_postfix("/savedata1/to_savedata0/canary_ordinary_cross_alias.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
@@ -474,6 +520,91 @@ int main() {
     }
     Require(ResolvePathError_nid_no_patch("/chain/link0/file.txt", resolved, false, true) == 62);
     for (int index = 0; index < ChainLinks; ++index) RemoveSymlink(sandbox / "chain" / ("link" + std::to_string(index)));
+
+    const auto outsideApp0Dir = work / "outside_app0";
+    std::filesystem::create_directories(outsideApp0Dir / "sce_sys");
+    {
+        std::ofstream file(outsideApp0Dir / "eboot.bin");
+        file << "elf";
+    }
+    {
+        std::ofstream file(outsideApp0Dir / "sce_sys" / "param.json");
+        file << "{}";
+    }
+    Require(CreateHostDirectorySymlink(std::filesystem::canonical(outsideApp0Dir), sandbox / "app0"));
+    Require(ResolvePathError_nid_no_patch("/app0/eboot.bin", resolved, false, true) == 0);
+    Require(ResolveDiskPath_nid_no_patch("/app0") == (std::filesystem::canonical(sandbox) / "app0").make_preferred());
+    const int linkedApp0Fd = sceKernelOpen("/app0/eboot.bin", SCE_KERNEL_O_RDONLY, 0);
+    Require(linkedApp0Fd >= 0);
+    char app0Byte = 0;
+    Require(sceKernelRead(linkedApp0Fd, &app0Byte, 1) == 1 && app0Byte == 'e');
+    Require(sceKernelClose(linkedApp0Fd) == 0);
+    FileStat app0Stat{};
+    Require(stat_nid_postfix("/app0/sce_sys/param.json", &app0Stat) == 0);
+    AddPathAlias_nid_no_patch("/savedata0", aliasRoot.string().c_str());
+    const int savedataWithLinkedApp0 = sceKernelOpen("/savedata0/inside.txt", SCE_KERNEL_O_RDONLY, 0);
+    Require(savedataWithLinkedApp0 >= 0 && sceKernelClose(savedataWithLinkedApp0) == 0);
+    RemovePathAlias_nid_no_patch("/savedata0");
+    Require(symlink_nid_postfix("eboot.bin", "/app0/guest_escape") == -1 && Error() == 13);
+    Require(!HostEntryExists(outsideApp0Dir / "guest_escape"));
+    Require(rename_nid_postfix("/a/b/escape", "/app0/escape") == -1 && Error() == 13);
+    Require(IsHostSymlink(sandbox / "a" / "b" / "escape") && !HostEntryExists(outsideApp0Dir / "escape"));
+    RemoveSymlink(sandbox / "app0");
+
+    std::filesystem::create_directories(sandbox / "app0");
+    Require(CreateHostDirectorySymlink(std::filesystem::canonical(outsideApp0Dir / "sce_sys"), sandbox / "app0" / "sce_sys"));
+    Require(ResolvePathError_nid_no_patch("/app0/sce_sys/param.json", resolved, false, true) == 0);
+    const int linkedApp0SubFd = sceKernelOpen("/app0/sce_sys/param.json", SCE_KERNEL_O_RDONLY, 0);
+    Require(linkedApp0SubFd >= 0);
+    char paramByte = 0;
+    Require(sceKernelRead(linkedApp0SubFd, &paramByte, 1) == 1 && paramByte == '{');
+    Require(sceKernelClose(linkedApp0SubFd) == 0);
+    Require(stat_nid_postfix("/app0/sce_sys/param.json", &app0Stat) == 0);
+    char app0SubLinkBuf[512]{};
+    Require(readlink_nid_postfix("/app0/sce_sys", app0SubLinkBuf, sizeof(app0SubLinkBuf)) > 0);
+    Require(symlink_nid_postfix("sce_sys/param.json", "/app0/guest_escape") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "app0" / "guest_escape"));
+    Require(symlink_nid_postfix("param.json", "/app0/sce_sys/guest_escape") == -1 && Error() == 13);
+    Require(!HostEntryExists(outsideApp0Dir / "sce_sys" / "guest_escape"));
+    Require(rename_nid_postfix("/a/b/escape", "/app0/escape") == -1 && Error() == 13);
+    Require(IsHostSymlink(sandbox / "a" / "b" / "escape") && !HostEntryExists(sandbox / "app0" / "escape"));
+    RemoveSymlink(sandbox / "app0" / "sce_sys");
+    std::filesystem::remove(sandbox / "app0");
+
+    Require(CreateHostDirectorySymlink(canonicalSandbox / "ok", work / "outside_bounce"));
+    Require(CreateHostFileSymlink(std::filesystem::canonical(work) / "outside_bounce" / "dir" / "file.txt", sandbox / "via_outside_bounce"));
+    Require(ResolvePathError_nid_no_patch("/via_outside_bounce", resolved, false, true) == 13);
+    Require(open_nid_postfix("/via_outside_bounce", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
+    RemoveSymlink(sandbox / "via_outside_bounce");
+    RemoveSymlink(work / "outside_bounce");
+
+    Require(CreateHostFileSymlink("../../sandbox/ok/dir/file.txt", sandbox / "a" / "reenter_same_root"));
+    Require(ResolvePathError_nid_no_patch("/a/reenter_same_root", resolved, false, true) == 13);
+    RemoveSymlink(sandbox / "a" / "reenter_same_root");
+
+    Require(CreateHostFileSymlink("../ok/dir/file.txt", sandbox / "rel_escape_at_root"));
+    Require(open_nid_postfix("/rel_escape_at_root", SCE_KERNEL_O_RDONLY, 0) == -1 && Error() == 13);
+    Require(linkat_nid_postfix(rootFd, "rel_escape_at_root", rootFd, "a/rel_safe_in_a", 0) == 0);
+    const int linkedSafeFd = open_nid_postfix("/a/rel_safe_in_a", SCE_KERNEL_O_RDONLY, 0);
+    Require(linkedSafeFd >= 0);
+    char linkedSafeByte = 0;
+    Require(sceKernelRead(linkedSafeFd, &linkedSafeByte, 1) == 1 && linkedSafeByte == 'o');
+    Require(sceKernelClose(linkedSafeFd) == 0);
+    Require(linkat_nid_postfix(rootFd, "a/b/escape", rootFd, "linkat_escape", 0) == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "linkat_escape"));
+    RemoveSymlink(sandbox / "a" / "rel_safe_in_a");
+    RemoveSymlink(sandbox / "rel_escape_at_root");
+
+    Require(sceKernelMkdir("/cached_dir", 0755) == 0);
+    const int cachedFile = open_nid_postfix("/cached_dir/file.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600);
+    Require(cachedFile >= 0 && sceKernelClose(cachedFile) == 0);
+    Require(stat_nid_postfix("/cached_dir/file.txt", &app0Stat) == 0);
+    Require(unlink_nid_postfix("/cached_dir/file.txt") == 0);
+    Require(rmdir_nid_postfix("/cached_dir") == 0);
+    Require(CreateHostDirectorySymlink("../..", sandbox / "cached_dir"));
+    Require(open_nid_postfix("/cached_dir/canary_cached.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);
+    Require(!std::filesystem::exists(work / "canary_cached.txt"));
+    RemoveSymlink(sandbox / "cached_dir");
 
     Require(sceKernelClose(dirDFd) == 0);
     Require(sceKernelClose(dirAFd) == 0);

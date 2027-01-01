@@ -19,6 +19,10 @@ LinkKind ReadLink(const std::filesystem::path& path, std::filesystem::path& targ
 
 std::filesystem::path PhysicalRoot(const std::filesystem::path& directory);
 
+std::filesystem::path StripVerbatimPrefix(const std::filesystem::path& path);
+
+void InvalidateDirectoryCache() noexcept;
+
 bool Within(const std::filesystem::path& physical, const std::filesystem::path& root);
 
 std::error_code CheckBelow(const std::filesystem::path& root, const std::filesystem::path& resolved,

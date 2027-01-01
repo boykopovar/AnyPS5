@@ -963,6 +963,7 @@ static int KernelUnlink(const char* path) {
             constexpr DWORD DirectoryLink = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
             if ((found.dwFileAttributes & DirectoryLink) == DirectoryLink && found.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
                 if (!RemoveDirectoryW(unlinkNative.c_str())) return SceErrorFromErrno(GetLastError() == ERROR_ACCESS_DENIED ? 13 : 5);
+                InvalidateLinkCache_nid_no_patch();
                 RecordWrittenPath_nid_no_patch(native);
                 return 0;
             }
@@ -976,6 +977,7 @@ static int KernelUnlink(const char* path) {
             std::string junctionTarget;
             if (File::WindowsSymbolicLink::ReadJunction(unlinkNative, junctionTarget, "unlink")) {
                 if (RemoveDirectoryW(unlinkNative.c_str()) == 0) return SceErrorFromErrno(GuestEperm);
+                InvalidateLinkCache_nid_no_patch();
                 RecordWrittenPath_nid_no_patch(native);
                 return 0;
             }
@@ -989,6 +991,7 @@ static int KernelUnlink(const char* path) {
 #endif
         return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     }
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }

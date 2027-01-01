@@ -1,6 +1,9 @@
 #include "prx/libc/include/LinkContainment.hpp"
 #include <algorithm>
 #include <deque>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_set>
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <windows.h>
@@ -21,6 +24,32 @@ namespace {
 using Path = std::filesystem::path;
 
 constexpr unsigned MaxHostLinks = 64;
+constexpr std::size_t MaxCachedDirectories = 4096;
+
+struct DirectoryCache {
+    std::shared_mutex mutex;
+    std::unordered_set<Path::string_type> directories;
+};
+
+DirectoryCache& Cache() {
+    static auto* cache = new DirectoryCache;
+    return *cache;
+}
+
+bool IsCachedPlainDirectory(const Path& path) {
+    if (!path.is_absolute()) return false;
+    auto& cache = Cache();
+    std::shared_lock lock(cache.mutex);
+    return cache.directories.contains(path.native());
+}
+
+void CachePlainDirectory(const Path& path) {
+    if (!path.is_absolute()) return;
+    auto& cache = Cache();
+    std::unique_lock lock(cache.mutex);
+    if (cache.directories.size() >= MaxCachedDirectories) cache.directories.clear();
+    cache.directories.insert(path.native());
+}
 
 std::vector<Path> Components(const Path& path) {
     std::vector<Path> parts;
@@ -56,6 +85,22 @@ Path Queryable(const Path& path) {
     return error ? path : verbatim;
 }
 
+bool SameDirectoryIdentity(const Path& left, const Path& right) {
+    const auto identity = [](const Path& path, BY_HANDLE_FILE_INFORMATION& information) {
+        const HANDLE handle = CreateFileW(Queryable(path).c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
+        return GetFileInformationByHandle(handle, &information) != 0;
+    };
+    BY_HANDLE_FILE_INFORMATION leftInformation{};
+    BY_HANDLE_FILE_INFORMATION rightInformation{};
+    if (!identity(left, leftInformation) || !identity(right, rightInformation)) return false;
+    return leftInformation.dwVolumeSerialNumber == rightInformation.dwVolumeSerialNumber &&
+        leftInformation.nFileIndexHigh == rightInformation.nFileIndexHigh &&
+        leftInformation.nFileIndexLow == rightInformation.nFileIndexLow;
+}
+
 std::optional<Path> FinalPath(const Path& path) {
     const HANDLE handle = CreateFileW(Queryable(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -81,16 +126,22 @@ Path LongName(const Path& parent, const Path& name) {
     return Path(entry.cFileName);
 }
 
-bool IsVolumeDevice(const std::wstring& text) {
-    constexpr std::wstring_view pattern = LR"(\Device\Volume{hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh}\)";
-    constexpr std::size_t guid = std::wstring_view(LR"(\Device\Volume{)").size();
-    if (text.size() != pattern.size() || !SameText(text.substr(0, guid), std::wstring(pattern.substr(0, guid)))) return false;
-    for (std::size_t index = guid; index < text.size(); ++index) {
-        const wchar_t letter = text[index];
+bool MatchesVolumePattern(const std::wstring& text, std::wstring_view prefix) {
+    constexpr std::wstring_view suffix = LR"(hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh}\)";
+    if (text.size() != prefix.size() + suffix.size()) return false;
+    if (!SameText(text.substr(0, prefix.size()), std::wstring(prefix))) return false;
+    for (std::size_t index = 0; index < suffix.size(); ++index) {
+        const wchar_t letter = text[prefix.size() + index];
         const bool hex = (letter >= L'0' && letter <= L'9') || (letter >= L'a' && letter <= L'f') || (letter >= L'A' && letter <= L'F');
-        if (pattern[index] == L'h' ? !hex : letter != pattern[index]) return false;
+        if (suffix[index] == L'h' ? !hex : letter != suffix[index]) return false;
     }
     return true;
+}
+
+bool IsVolumeDevice(const std::wstring& text) {
+    return MatchesVolumePattern(text, LR"(\Device\Volume{)") ||
+        MatchesVolumePattern(text, LR"(\??\Volume{)") ||
+        MatchesVolumePattern(text, LR"(\\?\Volume{)");
 }
 
 struct LinkNames {
@@ -150,14 +201,80 @@ Path LongName(const Path&, const Path& name) {
 }
 #endif
 
+LinkKind InspectEntry(const Path& path, Path& target, bool& plainDirectory) {
+    plainDirectory = false;
+#ifdef _WIN32
+    const auto query = Queryable(path);
+    const DWORD attributes = GetFileAttributesW(query.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return LinkKind::None;
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        plainDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        return LinkKind::None;
+    }
+    const HANDLE handle = CreateFileW(query.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return LinkKind::Unreadable;
+    const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
+    FILE_ATTRIBUTE_TAG_INFO information{};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &information, sizeof(information))) return LinkKind::Unreadable;
+    if ((information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || !IsReparseTagNameSurrogate(information.ReparseTag)) {
+        plainDirectory = (information.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        return LinkKind::None;
+    }
+    std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> data{};
+    DWORD size = 0;
+    if (!DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data.data(), static_cast<DWORD>(data.size()), &size, nullptr)) return LinkKind::Unreadable;
+    return ParseLink(data.data(), size, target);
+#else
+    std::error_code error;
+    const auto query = Queryable(path);
+    const auto status = std::filesystem::symlink_status(query, error);
+    if (!error && std::filesystem::is_directory(status)) {
+        plainDirectory = true;
+        return LinkKind::None;
+    }
+    if (!std::filesystem::is_symlink(status)) return LinkKind::None;
+    target = std::filesystem::read_symlink(query, error);
+    return error ? LinkKind::Unreadable : LinkKind::Link;
+#endif
+}
+
 bool IsAppMount(LinkKind kind, const Path& path, const Path& root) {
     return kind == LinkKind::VolumeMount && Within(path, root / "app0") && Within(root / "app0", path);
+}
+
+std::optional<Path> CommonAncestor(std::span<const Path> roots) {
+    if (roots.empty()) return std::nullopt;
+    Path prefix = roots.front();
+    for (std::size_t index = 1; index < roots.size(); ++index) {
+        Path shared;
+        auto left = prefix.begin();
+        auto right = roots[index].begin();
+        while (left != prefix.end() && right != roots[index].end()) {
+            if (left->empty()) { ++left; continue; }
+            if (right->empty()) { ++right; continue; }
+#ifdef _WIN32
+            if (left->native() != right->native()) {
+                if (!SameText(left->native(), right->native())) break;
+                if (shared.has_root_directory() && !SameDirectoryIdentity(shared / *left, shared / *right)) break;
+            }
+#else
+            if (*left != *right) break;
+#endif
+            shared /= *left;
+            ++left;
+            ++right;
+        }
+        if (shared.empty()) return std::nullopt;
+        prefix = std::move(shared);
+    }
+    return prefix;
 }
 
 class Walk {
 public:
     Walk(Path start, std::span<const Path> allowed, const std::optional<Moved>& relocation)
-        : current(std::move(start)), roots(allowed), moved(relocation), entered(Inside()) {}
+        : current(std::move(start)), roots(allowed), moved(relocation), common(CommonAncestor(allowed)) {}
 
     void Append(const std::vector<Path>& parts) {
         pending.insert(pending.end(), parts.begin(), parts.end());
@@ -166,7 +283,6 @@ public:
     void Enter(const Path& target) {
         if (target.has_root_directory()) {
             current = target.has_root_name() ? target.root_path() : current.root_path();
-            entered = Inside();
         }
         const auto parts = Components(target);
         pending.insert(pending.begin(), parts.begin(), parts.end());
@@ -178,17 +294,17 @@ public:
             pending.pop_front();
             if (part == "..") {
                 if (current.has_relative_path()) current = current.parent_path();
-                if (!Advance()) return Outside();
+                if (!Inside() && (!common || !Within(current, *common) || !AncestorOfRoot())) return Outside();
                 continue;
             }
             const Path parent = current;
             current /= LongName(parent, part);
-            if (!Advance()) return Outside();
+            if (!Inside() && !AncestorOfRoot()) return Outside();
             if (pending.empty() && final == FinalLink::Keep) break;
             Path target;
             const auto kind = ReadLink(Existing(), target);
             if (kind == LinkKind::None || std::any_of(roots.begin(), roots.end(), [&](const Path& root) { return IsAppMount(kind, current, root); })) continue;
-            if (kind != LinkKind::Link) return Outside();
+            if (kind != LinkKind::Link || !Inside()) return Outside();
             if (++links >= MaxHostLinks) return pending.empty() ? std::error_code{} : std::make_error_code(std::errc::too_many_symbolic_link_levels);
             current = parent;
             Enter(target);
@@ -205,9 +321,8 @@ private:
         return std::any_of(roots.begin(), roots.end(), [this](const Path& root) { return Within(current, root); });
     }
 
-    bool Advance() {
-        if (Inside()) return entered = true;
-        return !entered;
+    bool AncestorOfRoot() const {
+        return std::any_of(roots.begin(), roots.end(), [this](const Path& root) { return Within(root, current); });
     }
 
     Path Existing() const {
@@ -219,35 +334,29 @@ private:
     Path current;
     std::span<const Path> roots;
     const std::optional<Moved>& moved;
+    std::optional<Path> common;
     std::deque<Path> pending;
-    bool entered;
 };
 
 }
 
 LinkKind ReadLink(const Path& path, Path& target) {
+    bool plainDirectory = false;
+    return InspectEntry(path, target, plainDirectory);
+}
+
+Path StripVerbatimPrefix(const Path& path) {
 #ifdef _WIN32
-    const auto query = Queryable(path);
-    const DWORD attributes = GetFileAttributesW(query.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return LinkKind::None;
-    const HANDLE handle = CreateFileW(query.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return LinkKind::Unreadable;
-    const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
-    FILE_ATTRIBUTE_TAG_INFO information{};
-    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &information, sizeof(information))) return LinkKind::Unreadable;
-    if ((information.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 || !IsReparseTagNameSurrogate(information.ReparseTag)) return LinkKind::None;
-    std::array<std::byte, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> data{};
-    DWORD size = 0;
-    if (!DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, data.data(), static_cast<DWORD>(data.size()), &size, nullptr)) return LinkKind::Unreadable;
-    return ParseLink(data.data(), size, target);
+    return WithoutVerbatimPrefix(path.native());
 #else
-    std::error_code error;
-    const auto query = Queryable(path);
-    if (!std::filesystem::is_symlink(std::filesystem::symlink_status(query, error))) return LinkKind::None;
-    target = std::filesystem::read_symlink(query, error);
-    return error ? LinkKind::Unreadable : LinkKind::Link;
+    return Path(path).make_preferred();
 #endif
+}
+
+void InvalidateDirectoryCache() noexcept {
+    auto& cache = Cache();
+    std::unique_lock lock(cache.mutex);
+    cache.directories.clear();
 }
 
 Path PhysicalRoot(const Path& directory) {
@@ -276,16 +385,27 @@ Path PhysicalRoot(const Path& directory) {
 
 bool Within(const Path& physical, const Path& root) {
     auto part = physical.begin();
+#ifdef _WIN32
+    bool folded = false;
+    Path prefix;
+#endif
     for (const auto& expected : root) {
         if (expected.empty()) continue;
         if (part == physical.end()) return false;
 #ifdef _WIN32
-        if (!SameText(part->native(), expected.native())) return false;
+        if (part->native() != expected.native()) {
+            if (!SameText(part->native(), expected.native())) return false;
+            folded = true;
+        }
+        prefix /= *part;
 #else
         if (*part != expected) return false;
 #endif
         ++part;
     }
+#ifdef _WIN32
+    if (folded && !SameDirectoryIdentity(prefix, root)) return false;
+#endif
     return true;
 }
 
@@ -300,9 +420,15 @@ std::error_code CheckBelow(const Path& rootPath, const Path& resolvedPath, std::
     for (; part != parts.end(); ++part) {
         if (final == FinalLink::Keep && std::next(part) == parts.end()) return {};
         const auto next = current / *part;
+        if (IsCachedPlainDirectory(next)) {
+            current = next;
+            continue;
+        }
         Path target;
-        const auto kind = ReadLink(next, target);
+        bool plainDirectory = false;
+        const auto kind = InspectEntry(next, target, plainDirectory);
         if (kind != LinkKind::None && !IsAppMount(kind, next, root)) break;
+        if (plainDirectory) CachePlainDirectory(next);
         current = next;
     }
     if (part == parts.end()) return {};

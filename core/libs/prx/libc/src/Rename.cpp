@@ -301,6 +301,7 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to) {
         }
 #endif
         if (error) { errno = error; return -1; }
+        InvalidateLinkCache_nid_no_patch();
         RecordWrittenPath_nid_no_patch(source);
         RecordWrittenPath_nid_no_patch(destination);
         return 0;
