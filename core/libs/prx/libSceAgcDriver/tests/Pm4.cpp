@@ -1,9 +1,11 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgc/Acb/include/Memory.hpp"
 #include "prx/libSceAgc/Cb/include/Registers.hpp"
+#include "prx/libSceAgc/Cb/include/Sync.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
 #include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
+#include "prx/libSceAgc/DcbFlow/include/Sync.hpp"
 #include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
 #include "prx/libSceAgc/Predication/include/Predication.hpp"
@@ -260,9 +262,23 @@ void testNopPad() {
         CommandBuffer buffer{};
         buffer.bottom = buffer.cursor_up = words.data();
         buffer.top = buffer.cursor_down = words.data() + words.size();
-        sceAgcSetPacketPredication(sceAgcSetNop(&buffer, count), 1);
+        sceAgcSetPacketPredication(sceAgcCbNop_nid_postfix(&buffer, count), 1);
         const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
         check((packet[0] & 1u) != 0 && AgcDriver::Pm4::PacketWords(packet[0]) == count, "a predicated NOP has another size than its builder wrote");
+        for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
+        AgcDriver::QueueState state;
+        execute(state, packet);
+    }
+    {
+        alignas(4) std::uint32_t condition = 0;
+        std::array<std::uint32_t, 8> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        auto* condExec = sceAgcDcbCondExec(&buffer, &condition, 0);
+        check(sceAgcSetNop(condExec) == 0 && condExec[0] == 0xc0031000u && buffer.cursor_up == words.data() + 5,
+            "an empty COND_EXEC was not turned into a five-dword NOP in place");
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
         for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
         AgcDriver::QueueState state;
         execute(state, packet);
