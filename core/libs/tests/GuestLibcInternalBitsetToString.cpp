@@ -1,6 +1,9 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libSceLibcInternal/libSceLibcInternal.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <bitset>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -73,6 +76,32 @@ void CheckInvalid(TElement zero, TElement one) {
     throws(destination, nullptr);
 }
 
+template <typename TElement>
+void CheckInaccessible(TElement zero, TElement one) {
+    const auto faults = [&](TElement* target, const void* bits, std::size_t size) {
+        errno = 71;
+        try { Call(target, bits, size, zero, one); }
+        catch (const GuestFaultError&) { return errno == 71; }
+        return false;
+    };
+    std::uint8_t source[2] = {0x5a, 0x01};
+    TElement destination[16]{};
+    Require(faults(destination, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 9) && destination[0] == TElement{}, "an unmapped bitset must fault");
+    Require(faults(reinterpret_cast<TElement*>(std::uintptr_t{0x10}), source, 9), "an unmapped destination must fault");
+    Require(faults(destination, source, SIZE_MAX), "a size past the address space must fault");
+
+    GuardedBuffer bits;
+    auto* const last = bits.At<std::uint8_t>(2);
+    last[0] = source[0];
+    last[1] = source[1];
+    GuardedBuffer text;
+    auto* const edge = text.At<TElement>(9);
+    Call(edge, last, 9, zero, one);
+    for (std::size_t pos = 0; pos < 9; ++pos) Require(edge[8 - pos] == (((source[pos / 8] >> (pos % 8)) & 1u) != 0 ? one : zero), "a string and bitset that end at a guard page");
+    Require(faults(destination, last + 1, 9), "a bitset that runs into a guard page must fault");
+    Require(faults(edge + 1, last, 9), "a string that runs into a guard page must fault");
+}
+
 }
 
 int main() {
@@ -84,7 +113,7 @@ int main() {
             CheckPattern<std::uint16_t>(bits, seed, 0xffff, 0x4e00, 0);
         }
     }
-    for (const std::size_t bits : {255u, 256u, 257u, 1000u, 4096u}) {
+    for (const std::size_t bits : {255u, 256u, 257u, 1000u, 4095u, 4096u, 4097u, 8192u, 12345u}) {
         CheckPattern<char>(bits, 0x3c, '0', '1', '#');
         CheckPattern<std::uint16_t>(bits, 0x3c, 0x30, 0x31, 0xfffe);
     }
@@ -95,6 +124,8 @@ int main() {
     CheckAgainstHostBitset<257>(0xf0f0f0f00f0f0f0full);
     CheckInvalid<char>('0', '1');
     CheckInvalid<std::uint16_t>(0x30, 0x31);
+    CheckInaccessible<char>('0', '1');
+    CheckInaccessible<std::uint16_t>(0x30, 0x31);
     std::puts("bitset to_string helpers write the standard's characters");
     return 0;
 }

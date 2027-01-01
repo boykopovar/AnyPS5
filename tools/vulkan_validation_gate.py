@@ -268,7 +268,12 @@ def run(command, log, environment, timeout):
 
 def cache_values(build):
     result = {}
-    for line in (build / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+    cache = build / "CMakeCache.txt"
+    try:
+        lines = cache.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{cache}: {error}") from error
+    for line in lines:
         match = re.match(r"([^#/:][^:]*):[A-Z]+=(.*)", line)
         if match:
             result[match[1]] = match[2]

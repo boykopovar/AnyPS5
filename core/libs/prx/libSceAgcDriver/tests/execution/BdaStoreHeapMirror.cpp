@@ -803,13 +803,20 @@ void ResolveUnderTheGpuMutex(std::uintptr_t, std::uintptr_t) {
     trapResolves.fetch_add(1, std::memory_order_acq_rel);
 }
 
+std::atomic<unsigned> holderPauseMilliseconds{0};
+
 bool CountHelperReads() {
-    if (AgcDriver::Graphics::CompareHelperServesGpuHolder()) trappedHelperReads.fetch_add(1, std::memory_order_acq_rel);
+    if (AgcDriver::Graphics::CompareHelperServesGpuHolder()) {
+        trappedHelperReads.fetch_add(1, std::memory_order_acq_rel);
+    } else if (AgcDriver::GuestMemory::GpuMutex().HeldByThisThread()) {
+        if (const auto pause = holderPauseMilliseconds.exchange(0, std::memory_order_acq_rel); pause != 0) std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+    }
     return AgcDriver::Graphics::LabelTrapBypassed();
 }
 
 bool HelpersReadTrapTest(AgcDriver::VulkanDevice& device) {
     constexpr int Attempts = 5;
+    constexpr unsigned FirstPauseMilliseconds = 50;
     static_cast<void>(AgcDriver::Graphics::LabelReadTrapsReady());
     if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveUnderTheGpuMutex)) {
         std::puts("skipped, the host write watch cannot set the read traps this test needs");
@@ -831,6 +838,7 @@ bool HelpersReadTrapTest(AgcDriver::VulkanDevice& device) {
             heap.Store((block + 1) * Block - Page, static_cast<std::uint32_t>(block + 1) << 8u | attempt);
             Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped(block), Page), "BDA store heap mirror: a page of the heap was not read-trapped");
         }
+        holderPauseMilliseconds.store(FirstPauseMilliseconds << attempt, std::memory_order_release);
         std::atomic<bool> finished{false};
         std::string failure;
         std::thread holder([&] {
@@ -862,10 +870,7 @@ bool HelpersReadTrapTest(AgcDriver::VulkanDevice& device) {
         }
     }
     Require(trapResolves.load(std::memory_order_acquire) == 0, "BDA store heap mirror: a page that the mirror refresh of a GPU mutex holder read was resolved instead of read through the bypass");
-    if (trappedHelperReads.load(std::memory_order_acquire) == 0) {
-        std::printf("skipped, no refresh helper read a trapped page in %d attempts\n", Attempts);
-        return false;
-    }
+    Require(trappedHelperReads.load(std::memory_order_acquire) != 0, "BDA store heap mirror: no refresh helper read a trapped page in " + std::to_string(Attempts) + " attempts");
     std::printf("%u trapped pages read by refresh helpers\n", trappedHelperReads.load(std::memory_order_acquire));
     return true;
 }

@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/general/ThreadName.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -144,6 +145,25 @@ bool SelectCpuSets(HANDLE thread, const CpuTopology::CpuSet& set, const std::vec
     const std::vector<ULONG> ids = allowed.empty() ? std::vector<ULONG>(1, set.id) : std::vector<ULONG>(allowed.begin(), allowed.end());
     return setSelected(thread, ids.data(), static_cast<ULONG>(ids.size())) != 0;
 }
+
+std::vector<ULONG> KeptSelected(HANDLE thread, const std::vector<ULONG>& cpus) {
+    using GetSelected = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static const auto getSelected = ThreadName::Resolve<GetSelected>("GetThreadSelectedCpuSets");
+    if (getSelected == nullptr) return cpus;
+    ULONG count = 0;
+    const BOOL sized = getSelected(thread, nullptr, 0, &count);
+    if (!sized && GetLastError() != ERROR_INSUFFICIENT_BUFFER) return cpus;
+    if (count == 0) return cpus;
+    std::vector<ULONG> current(count);
+    ULONG filled = 0;
+    if (getSelected(thread, current.data(), static_cast<ULONG>(current.size()), &filled) == 0) return cpus;
+    current.resize(std::min<std::size_t>(filled, current.size()));
+    std::vector<ULONG> kept;
+    for (const auto cpu : cpus) {
+        if (std::find(current.begin(), current.end(), cpu) != current.end()) kept.push_back(cpu);
+    }
+    return kept.empty() ? cpus : kept;
+}
 #else
 std::vector<CpuTopology::CpuSet> SystemCpuSets() {
     const auto& layout = CpuTopology::Get();
@@ -164,6 +184,17 @@ bool PinTo(pid_t thread, const std::vector<std::uint32_t>& cpus) {
     return sched_setaffinity(thread, sizeof(set), &set) == 0;
 }
 
+std::vector<std::uint32_t> KeptWithin(pid_t thread, const std::vector<std::uint32_t>& cpus) {
+    cpu_set_t current;
+    CPU_ZERO(&current);
+    if (sched_getaffinity(thread, sizeof(current), &current) != 0) return cpus;
+    std::vector<std::uint32_t> kept;
+    for (const auto cpu : cpus) {
+        if (CPU_ISSET(cpu, &current)) kept.push_back(cpu);
+    }
+    return kept.empty() ? cpus : kept;
+}
+
 bool OwnThread(unsigned long tid) {
     return access(("/proc/self/task/" + std::to_string(tid)).c_str(), F_OK) == 0;
 }
@@ -171,7 +202,7 @@ bool OwnThread(unsigned long tid) {
 void NoteWorkerThread() {
     std::lock_guard lock(reservationMutex);
     workerThreads.push_back(CurrentThread());
-    if (!pipelineCpus.empty()) static_cast<void>(PinTo(0, pipelineCpus));
+    if (!pipelineCpus.empty()) static_cast<void>(PinTo(0, KeptWithin(0, pipelineCpus)));
 }
 #endif
 
@@ -242,9 +273,10 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
         const DWORD processId = GetCurrentProcessId();
         for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
             if (entry.th32OwnerProcessID != processId || HoldsReservation(entry.th32ThreadID)) continue;
-            const HANDLE other = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+            const HANDLE other = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
             if (other == nullptr) continue;
-            if (setSelected(other, others.data(), static_cast<ULONG>(others.size())) != 0) ++moved;
+            const auto kept = KeptSelected(other, others);
+            if (setSelected(other, kept.data(), static_cast<ULONG>(kept.size())) != 0) ++moved;
             CloseHandle(other);
         }
         CloseHandle(snapshot);
@@ -269,7 +301,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
             char* end = nullptr;
             const unsigned long tid = std::strtoul(entry->d_name, &end, 10);
             if (end == entry->d_name || *end != '\0' || HoldsReservation(tid)) continue;
-            if (PinTo(static_cast<pid_t>(tid), reservation->others)) ++moved;
+            if (PinTo(static_cast<pid_t>(tid), KeptWithin(static_cast<pid_t>(tid), reservation->others))) ++moved;
         }
         closedir(tasks);
     }
@@ -286,7 +318,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
         std::size_t kept = 0;
         for (const auto worker : workerThreads) {
             if (!OwnThread(worker)) continue;
-            kept += PinTo(static_cast<pid_t>(worker), pipelineCpus) ? 1u : 0u;
+            kept += PinTo(static_cast<pid_t>(worker), KeptWithin(static_cast<pid_t>(worker), pipelineCpus)) ? 1u : 0u;
         }
         std::fprintf(stderr, "[affinity] %zu queue workers kept on the %zu other CPUs of the reserved cores' last-level cache\n", kept, pipelineCpus.size());
     }

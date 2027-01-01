@@ -761,7 +761,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     load->navigation = Make<Navigation>(++lastNavigationID);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({lastNavigationID, std::move(baseURL)});
+    pageLoadState.SetPendingAPIRequest({load->navigation->navigationID, std::move(baseURL)});
     postToWebPage(start);
 }
 
@@ -1365,7 +1365,7 @@ void PageLoader::receivedPolicyDecision(const Load& load, const FramePolicyListe
     if (use && isOnMainRunLoop) requireNoProcessSwap(*load);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    if (!use && load->navigation->navigationID == pageLoadState.PendingAPIRequestID()) pageLoadState.ClearPendingAPIRequest();
+    if (!use) pageLoadState.ClearPendingAPIRequestOf(load->navigation->navigationID);
     const auto answer = [load, use, isOnMainRunLoop](PageLoader& loader) {
         if (use && !isOnMainRunLoop) loader.requireNoProcessSwap(*load);
         loader.webPageReceivedPolicyDecision(load, use);
@@ -1416,7 +1416,7 @@ void PageLoader::didCreateMainFrame(bool isFocused, const std::u16string& defaul
 
 void PageLoader::decidePolicyForNavigationAction(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
-    if (load->navigation && load->url != pageLoadState.PendingAPIRequestURL()) pageLoadState.ClearPendingAPIRequest();
+    if (load->navigation) pageLoadState.ClearPendingAPIRequestUnlessFor(load->url);
     if (!load->navigation) load->navigation = Make<Navigation>(++lastNavigationID);
 
     const auto action = Make<NavigationAction>();

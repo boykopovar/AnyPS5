@@ -1135,6 +1135,11 @@ bool IsPipe(int descriptor, short events) {
     if ((events & GuestPollWritable) && (flags & O_ACCMODE) == O_RDONLY) ThrowReadEndWritable(descriptor);
     return true;
 }
+bool PollPipeNow(pollfd& entry) {
+    int ready;
+    do ready = ::poll(&entry, 1, 0); while (ready < 0 && errno == EINTR);
+    return ready >= 0;
+}
 #endif
 }
 
@@ -2093,6 +2098,10 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
         bool writable = false;
         return PipeWriteState(descriptor, data, eof, &writable) && (writable || *eof);
     }
+    const bool sendShut = write && [&] {
+        std::lock_guard lock(socket->modeMutex);
+        return socket->sendShut;
+    }();
     if (!write && ReceiveEnded(*socket) && !Listening(*socket)) {
         *data = 0;
         *eof = true;
@@ -2100,20 +2109,21 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
-    if (WSAPoll(&entry, 1, 0) <= 0) return false;
+    if (WSAPoll(&entry, 1, 0) <= 0 && !sendShut) return false;
+    if (write && socket->type == 1 && socket->family != GuestUnix && (entry.revents & POLLERR) == 0) entry.revents = static_cast<SHORT>(entry.revents & ~POLLHUP);
 #elif defined(__APPLE__)
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : POLLIN), 0};
-    if (::poll(&entry, 1, 0) <= 0) return false;
+    if (::poll(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (!write && socket->type == 1 && (entry.revents & POLLIN)) {
         char byte;
         if (::recv(socket->value, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0) entry.revents |= POLLHUP;
     }
 #else
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : (POLLIN | POLLRDHUP)), 0};
-    if (::poll(&entry, 1, 0) <= 0) return false;
+    if (::poll(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (!write && (entry.revents & POLLRDHUP)) entry.revents |= POLLHUP;
 #endif
-    *eof = (entry.revents & (POLLHUP | POLLERR)) != 0;
+    *eof = sendShut || (entry.revents & (POLLHUP | POLLERR)) != 0;
     *data = 0;
     if (write) {
         int size = 0;
@@ -2186,7 +2196,7 @@ bool GuestSockets::PipeReadState(int descriptor, std::int64_t* data, bool* eof) 
     if (!IsPipe(descriptor, 0) || (::fcntl(descriptor, F_GETFL) & O_ACCMODE) == O_WRONLY) return false;
     pollfd entry{descriptor, POLLIN, 0};
     int available = 0;
-    if (::poll(&entry, 1, 0) < 0 || ::ioctl(descriptor, FIONREAD, &available) != 0)
+    if (!PollPipeNow(entry) || ::ioctl(descriptor, FIONREAD, &available) != 0)
         throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed");
     *data = available;
     *eof = (entry.revents & POLLHUP) != 0;
@@ -2218,7 +2228,7 @@ bool GuestSockets::PipeWriteState(int descriptor, std::int64_t* data, bool* eof,
     pollfd entry{descriptor, POLLOUT, 0};
     int queued = 0;
     const int capacity = ::fcntl(descriptor, F_GETPIPE_SZ);
-    if (::poll(&entry, 1, 0) < 0 || ::ioctl(descriptor, FIONREAD, &queued) != 0 || capacity < 0)
+    if (!PollPipeNow(entry) || ::ioctl(descriptor, FIONREAD, &queued) != 0 || capacity < 0)
         throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed");
     *eof = (entry.revents & POLLERR) != 0;
     *writable = (entry.revents & POLLOUT) != 0;

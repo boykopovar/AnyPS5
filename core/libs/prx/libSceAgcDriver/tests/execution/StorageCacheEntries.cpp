@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -399,6 +400,7 @@ int main(int argc, char** argv) {
                 StorageTexture::AgeTrafficReportForTest(std::chrono::seconds(10));
                 StorageTexture::FlushPending(base + (Surfaces - 1u) * stride, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
                 device->WaitIdle();
+                AgcDriver::ProfileOutput_nid_no_patch().Flush();
             }
         } catch (...) {
             release();

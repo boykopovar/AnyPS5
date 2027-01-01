@@ -422,6 +422,8 @@ private:
     std::atomic<std::thread::id> owner{};
 };
 
+enum class Outcome { Pending, Failed, Answered, Threw };
+
 struct Request::State {
     const int id;
     const bool supportedScheme;
@@ -440,7 +442,7 @@ struct Request::State {
     int streamFailure = 0;
     bool started = false;
     std::vector<std::uint8_t> partialBody;
-    bool callbackActive = false;
+    std::atomic<bool> callbackActive{false};
     bool inParser = false;
     bool closeSession = false;
     std::unique_lock<OwnedMutex>* callbackLock = nullptr;
@@ -463,6 +465,7 @@ struct Request::State {
     std::string location;
     bool hasLocation = false;
     int networkResult = 0;
+    std::atomic<Outcome> outcome{Outcome::Pending};
     int readResult = 0;
     int socket = -1;
     int ssl = -1;
@@ -478,6 +481,7 @@ struct Request::State {
     std::vector<std::uint8_t> pending;
     std::size_t pendingOffset = 0;
     std::string rawHeaders;
+    std::mutex strippedMutex;
     std::string strippedSource;
     std::string strippedHeaders;
     unsigned http1HeaderBlocks = 0;
@@ -506,6 +510,13 @@ struct Request::State {
 
     std::string Address() const { return std::string(url.secure ? "https://" : "http://") + url.authority + url.path; }
 
+    void Acquire() {
+        Require(capacity->maximum > 0, "sceHttp2: a context with a negative request maximum is not implemented");
+        const auto deadline = Deadline(settings.connectionWaitTimeout, 0);
+        while (!capacity->Acquire(std::min(deadline.at, Clock::now() + std::chrono::milliseconds(5)))) Check(deadline);
+        acquired = true;
+    }
+
     void Close() {
         callbackLock = nullptr;
         if (session) {
@@ -515,7 +526,7 @@ struct Request::State {
         if (ssl >= 0) sceSslDeleteConnection(std::exchange(ssl, -1));
         if (socket >= 0) sceNetSocketClose(std::exchange(socket, -1));
         socketOwner.reset();
-        if (std::exchange(acquired, false)) capacity->active.fetch_sub(1);
+        if (std::exchange(acquired, false)) capacity->Release();
     }
 
     Limit Deadline(std::uint32_t duration, int code) const {
@@ -1360,8 +1371,24 @@ struct Request::State {
         return lock;
     }
 
+    Outcome Inspect() const {
+        Require(!callbackActive, "sceHttp2: operation during request callback is not implemented");
+        const auto current = outcome.load(std::memory_order_acquire);
+        if (current == Outcome::Threw) std::rethrow_exception(failure);
+        return current;
+    }
+
+    int Finish(int result) {
+        networkResult = result;
+        outcome.store(Outcome::Failed, std::memory_order_release);
+        upload = nullptr;
+        Close();
+        return result;
+    }
+
     void Fail() {
         failure = std::current_exception();
+        outcome.store(Outcome::Threw, std::memory_order_release);
         upload = nullptr;
         Close();
     }
@@ -1430,16 +1457,13 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
         std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;;) {
             if (state->cancelled.load()) state->Check(state->Total());
-            const int active = state->capacity->active.fetch_add(1);
-            state->acquired = true;
-            Require(active < state->capacity->maximum, "sceHttp2: connection slot waiting is not implemented");
+            state->Acquire();
             struct CallbackLockGuard {
                 std::unique_lock<OwnedMutex>*& slot;
                 CallbackLockGuard(std::unique_lock<OwnedMutex>*& slot, std::unique_lock<OwnedMutex>& lock) : slot(slot) { slot = &lock; }
                 ~CallbackLockGuard() { slot = nullptr; }
             } callbackGuard(state->callbackLock, lock);
-            state->networkResult = state->Connect();
-            if (state->networkResult < 0) { state->Close(); return state->networkResult; }
+            if (const int result = state->Connect(); result < 0) return state->Finish(result);
             if (!state->useHttp2) state->SendHttp1(payload, payloadSize);
             else {
                 state->Setup(payload, payloadSize);
@@ -1498,12 +1522,10 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
         }
         state->upload = nullptr;
         if (state->ended && state->body.empty()) state->Close();
+        state->outcome.store(Outcome::Answered, std::memory_order_release);
         return 0;
     } catch (const RequestFailure& failure) {
-        state->networkResult = failure.code;
-        state->upload = nullptr;
-        state->Close();
-        return failure.code;
+        return state->Finish(failure.code);
     } catch (...) { state->Fail(); throw; }
 }
 
@@ -1511,7 +1533,7 @@ int Request::Read(void* data, std::size_t size) {
     auto lock = state->Lock();
     if (state->networkResult) return ResponseUnavailable;
     if (state->readResult) return state->readResult;
-    Require(state->ready, "sceHttp2ReadData: response unavailable");
+    if (!state->ready) return ResponseUnavailable;
     Require(data || size == 0, "sceHttp2ReadData: null buffer");
     if (!size) return 0;
     if (state->ended && state->body.empty()) return 0;
@@ -1554,22 +1576,22 @@ int Request::Read(void* data, std::size_t size) {
 }
 
 int Request::Status(int* status) {
-    auto lock = state->Lock();
-    if (state->networkResult) {
+    const auto outcome = state->Inspect();
+    if (outcome == Outcome::Failed) {
         Require(status, "sceHttp2GetStatusCode: null output");
         *status = 0;
         return 0;
     }
-    Require(status && state->ready, "sceHttp2GetStatusCode: null output or response unavailable");
+    Require(status && outcome == Outcome::Answered, "sceHttp2GetStatusCode: null output or response unavailable");
     *status = state->status;
     return 0;
 }
 
 int Request::ContentLength(int* kind, std::uint64_t* length) {
-    auto lock = state->Lock();
-    if (state->networkResult) return ResponseUnavailable;
+    const auto outcome = state->Inspect();
+    if (outcome == Outcome::Failed) return ResponseUnavailable;
     Require(kind && length, "sceHttp2GetResponseContentLength: null output");
-    if (!state->ready) return ResponseUnavailable;
+    if (outcome == Outcome::Pending) return ResponseUnavailable;
     if (!GuestWritable_nid_no_patch(kind, sizeof(*kind)) || !GuestWritable_nid_no_patch(length, sizeof(*length))) return NullPointer;
     const bool known = state->hasLength && (!state->GzipResponse() || (!state->settings.inflateGzip && ApplicationCompiledSdkVersion() >= 0x12500000));
     const int outputKind = known ? 0 : state->chunked ? 2 : 1;
@@ -1578,14 +1600,16 @@ int Request::ContentLength(int* kind, std::uint64_t* length) {
 }
 
 int Request::Headers(char** header, std::size_t* size) {
-    auto lock = state->Lock();
-    if (state->networkResult) return state->networkResult;
-    Require(header && size && state->ready, "sceHttp2GetAllResponseHeaders: null output or response unavailable");
+    const auto outcome = state->Inspect();
+    if (outcome == Outcome::Failed) return state->networkResult;
+    if (outcome == Outcome::Pending) return ResponseUnavailable;
+    Require(header && size, "sceHttp2GetAllResponseHeaders: null output");
     if (!GuestWritable_nid_no_patch(header, sizeof(*header)) || !GuestWritable_nid_no_patch(size, sizeof(*size))) return NullPointer;
     auto& block = state->useHttp2 ? state->allHeaders : state->rawHeaders;
     char* outputHeader = block.data();
     std::size_t outputSize = block.size();
     if (state->settings.inflateGzip && state->settings.stripGzipHeaders && GzipEncoded(block)) {
+        const std::lock_guard stripping(state->strippedMutex);
         if (state->strippedSource != block) {
             state->strippedHeaders = WithoutGzipFields(block);
             state->strippedSource = block;
