@@ -55,16 +55,20 @@
  * See also https://en.wikipedia.org/wiki/Xorshift.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfAutomaticThreadExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParallelHelperExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfThreadSafeRefCounted.hpp"
-#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 using namespace NKWebKit::WtfAbi;
@@ -81,15 +85,62 @@ struct Helper : AutomaticThread {
 
 static_assert(sizeof(Helper) == 72);
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 template<typename TObject>
 TObject& Checked(TObject* object, const char* function) {
     if (!object) GuestFault_nid_no_patch(function);
+    if constexpr (std::is_const_v<TObject>)
+        RequireReadable(object, sizeof(*object), function);
+    else
+        RequireWritable(object, sizeof(*object), function);
     return *object;
 }
 
-void ReleaseTask(SharedTask*& task) {
-    SharedTask* const released = std::exchange(task, nullptr);
-    if (released && DropReference(*released)) released->vtable->deletingDestructor(released);
+void ReleaseTask(SharedTask*& task, const char* caller) {
+    SharedTask* const released = ReadGuest(&task, caller);
+    SharedTask* const nullTask = nullptr;
+    WriteGuest(&task, nullTask, caller);
+    if (released && DropReference(*released)) {
+        const auto* const vtable = ReadGuest(&released->vtable, caller);
+        if (!vtable) GuestFault_nid_no_patch(caller);
+        const auto deletingDestructor = ReadGuest(&vtable->deletingDestructor, caller);
+        if (!deletingDestructor) GuestFault_nid_no_patch(caller);
+        deletingDestructor(released);
+    }
 }
 
 std::uint64_t Advance(WeakRandom& random) {
@@ -119,69 +170,95 @@ void Seed(WeakRandom& random) {
     Advance(random);
 }
 
-ParallelHelperClient* ClientWithTask(ParallelHelperPool& pool) {
-    const unsigned startIndex = RandomBelow(pool.random, pool.clients.size);
-    for (unsigned offset = 0; offset < pool.clients.size; ++offset) {
-        ParallelHelperClient* client = pool.clients[(startIndex + offset) % pool.clients.size];
-        if (client->task) return client;
+ParallelHelperClient* ClientWithTask(ParallelHelperPool& pool, const char* caller) {
+    const unsigned size = ReadGuest(&pool.clients.size, caller);
+    if (!size) return nullptr;
+    WeakRandom random = ReadGuest(&pool.random, caller);
+    const unsigned startIndex = RandomBelow(random, size);
+    WriteGuest(&pool.random, random, caller);
+    ParallelHelperClient* const* const buffer = ReadGuest(&pool.clients.buffer, caller);
+    for (unsigned offset = 0; offset < size; ++offset) {
+        ParallelHelperClient* client = ReadGuest(&buffer[(startIndex + offset) % size], caller);
+        if (ReadGuest(&Checked(client, caller).task, caller)) return client;
     }
     return nullptr;
 }
 
-SharedTask* ClaimTask(ParallelHelperClient& client) {
-    if (!client.task) return nullptr;
-    ++client.activeCount;
-    AddReference(*client.task);
-    return client.task;
+SharedTask* ClaimTask(ParallelHelperClient& client, const char* caller) {
+    SharedTask* const task = ReadGuest(&client.task, caller);
+    if (!task) return nullptr;
+    const auto activeCount = ReadGuest(&client.activeCount, caller);
+    WriteGuest(&client.activeCount, static_cast<decltype(activeCount)>(activeCount + 1), caller);
+    AddReference(*task);
+    return task;
 }
 
-void RunTask(ParallelHelperClient& client, SharedTask* task) {
-    if (!task) GuestFault_nid_no_patch("WTF::ParallelHelperClient::runTask");
-    task->vtable->run(task);
-    const LockHolder locker(client.pool->lock->lock);
-    if (!client.activeCount || (client.task && client.task != task)) GuestFault_nid_no_patch("WTF::ParallelHelperClient::runTask");
-    ReleaseTask(client.task);
-    if (!--client.activeCount) ConditionNotifyAll(client.pool->workComplete);
+void RunTask(ParallelHelperClient& client, SharedTask* task, const char* caller) {
+    if (!task) GuestFault_nid_no_patch(caller);
+    const auto* const vtable = ReadGuest(&task->vtable, caller);
+    if (!vtable) GuestFault_nid_no_patch(caller);
+    const auto run = ReadGuest(&vtable->run, caller);
+    if (!run) GuestFault_nid_no_patch(caller);
+    run(task);
+    auto* const pool = ReadGuest(&client.pool, caller);
+    auto* const lockBox = ReadGuest(&Checked(pool, caller).lock, caller);
+    const LockHolder locker(Checked(lockBox, caller).lock);
+    const auto activeCount = ReadGuest(&client.activeCount, caller);
+    SharedTask* const currentTask = ReadGuest(&client.task, caller);
+    if (!activeCount || (currentTask && currentTask != task)) GuestFault_nid_no_patch(caller);
+    ReleaseTask(client.task, caller);
+    const auto remaining = static_cast<decltype(activeCount)>(activeCount - 1);
+    WriteGuest(&client.activeCount, remaining, caller);
+    if (!remaining) ConditionNotifyAll(pool->workComplete);
 }
 
-void FinishWithLock(ParallelHelperClient& client) {
-    ReleaseTask(client.task);
-    while (client.activeCount) ConditionWait(client.pool->workComplete, client.pool->lock->lock);
+void FinishWithLock(ParallelHelperClient& client, const char* caller) {
+    ReleaseTask(client.task, caller);
+    auto* const pool = ReadGuest(&client.pool, caller);
+    auto* const lockBox = ReadGuest(&Checked(pool, caller).lock, caller);
+    while (ReadGuest(&client.activeCount, caller)) ConditionWait(pool->workComplete, Checked(lockBox, caller).lock);
 }
 
-void DestroyHelper(AutomaticThread* self) {
-    ReleaseTask(static_cast<Helper*>(self)->task);
+void DestroyHelper(AutomaticThread* self, const char* caller) {
+    ReleaseTask(Checked(static_cast<Helper*>(self), caller).task, caller);
     _ZN3WTF15AutomaticThreadD2Ev(self);
 }
 
 void APS5_VABI CompleteHelperDestructor_nid_no_patch(AutomaticThread* self) {
-    DestroyHelper(self);
+    DestroyHelper(self, __func__);
 }
 
 void APS5_VABI DeletingHelperDestructor_nid_no_patch(AutomaticThread* self) {
-    DestroyHelper(self);
+    DestroyHelper(self, __func__);
     _ZN3WTF8fastFreeEPv(self);
 }
 
 const char* APS5_VABI HelperName_nid_no_patch(const AutomaticThread* self) {
-    const CStringBuffer* buffer = static_cast<const Helper*>(self)->pool->threadName.buffer;
+    const char* const caller = __func__;
+    const auto* const pool = ReadGuest(&Checked(static_cast<const Helper*>(self), caller).pool, caller);
+    const CStringBuffer* buffer = ReadGuest(&Checked(pool, caller).threadName.buffer, caller);
     return buffer ? reinterpret_cast<const char*>(buffer + 1) : nullptr;
 }
 
 PollResult APS5_VABI PollHelper_nid_no_patch(AutomaticThread* self, const LockHolder*) {
-    auto& helper = *static_cast<Helper*>(self);
-    if (helper.pool->isDying) return PollResult::Stop;
-    helper.client = ClientWithTask(*helper.pool);
-    if (!helper.client) return PollResult::Wait;
-    helper.task = ClaimTask(*helper.client);
+    const char* const caller = __func__;
+    auto& helper = Checked(static_cast<Helper*>(self), caller);
+    auto* const pool = ReadGuest(&helper.pool, caller);
+    if (ReadGuest(&Checked(pool, caller).isDying, caller)) return PollResult::Stop;
+    ParallelHelperClient* const client = ClientWithTask(*pool, caller);
+    WriteGuest(&helper.client, client, caller);
+    if (!client) return PollResult::Wait;
+    WriteGuest(&helper.task, ClaimTask(*client, caller), caller);
     return PollResult::Work;
 }
 
 WorkResult APS5_VABI WorkHelper_nid_no_patch(AutomaticThread* self) {
-    auto& helper = *static_cast<Helper*>(self);
-    RunTask(*helper.client, helper.task);
-    helper.client = nullptr;
-    ReleaseTask(helper.task);
+    const char* const caller = __func__;
+    auto& helper = Checked(static_cast<Helper*>(self), caller);
+    RunTask(Checked(ReadGuest(&helper.client, caller), caller), ReadGuest(&helper.task, caller), caller);
+    ParallelHelperClient* const nullClient = nullptr;
+    WriteGuest(&helper.client, nullClient, caller);
+    ReleaseTask(helper.task, caller);
     return WorkResult::Continue;
 }
 
@@ -200,17 +277,17 @@ const AutomaticThreadVtableStorage helperVtable = {
     },
 };
 
-AutomaticThread* CreateHelper(ParallelHelperPool& pool) {
+AutomaticThread* CreateHelper(ParallelHelperPool& pool, const char* caller) {
     auto* helper = new (_ZN3WTF10fastMallocEm(sizeof(Helper))) Helper{};
-    InitializeAutomaticThread(*helper, *pool.lock, *pool.workAvailable, ThreadType::Unknown, HelperTimeoutSeconds);
+    InitializeAutomaticThread(*helper, *ReadGuest(&pool.lock, caller), *ReadGuest(&pool.workAvailable, caller), ThreadType::Unknown, HelperTimeoutSeconds);
     helper->vtable = &helperVtable.dispatch;
     helper->pool = &pool;
     return helper;
 }
 
-void DidMakeWorkAvailable(ParallelHelperPool& pool, const LockHolder& locker) {
-    while (pool.numThreads > pool.threads.size) pool.threads.append(CreateHelper(pool));
-    _ZN3WTF24AutomaticThreadCondition9notifyAllERKNS_14AbstractLockerE(pool.workAvailable, &locker);
+void DidMakeWorkAvailable(ParallelHelperPool& pool, const LockHolder& locker, const char* caller) {
+    while (ReadGuest(&pool.numThreads, caller) > ReadGuest(&pool.threads.size, caller)) pool.threads.append(CreateHelper(pool, caller));
+    _ZN3WTF24AutomaticThreadCondition9notifyAllERKNS_14AbstractLockerE(ReadGuest(&pool.workAvailable, caller), &locker);
 }
 
 void ConstructPool(ParallelHelperPool* self, CString* threadName, const char* function) {
@@ -220,34 +297,49 @@ void ConstructPool(ParallelHelperPool* self, CString* threadName, const char* fu
     pool->lock = &CreateLockBox();
     pool->workAvailable = &CreateAutomaticThreadCondition();
     Seed(pool->random);
-    std::swap(pool->threadName.buffer, name.buffer);
+    CStringBuffer* const buffer = ReadGuest(&name.buffer, function);
+    WriteGuest(&pool->threadName.buffer, buffer, function);
+    CStringBuffer* const nullBuffer = nullptr;
+    WriteGuest(&name.buffer, nullBuffer, function);
 }
 
 void DestroyPool(ParallelHelperPool* self, const char* function) {
     ParallelHelperPool& pool = Checked(self, function);
-    if (pool.clients.size) GuestFault_nid_no_patch(function);
+    if (ReadGuest(&pool.clients.size, function)) GuestFault_nid_no_patch(function);
     {
-        const LockHolder locker(pool.lock->lock);
-        pool.isDying = true;
-        _ZN3WTF24AutomaticThreadCondition9notifyAllERKNS_14AbstractLockerE(pool.workAvailable, &locker);
+        auto* const lockBox = ReadGuest(&pool.lock, function);
+        const LockHolder locker(Checked(lockBox, function).lock);
+        WriteGuest(&pool.isDying, true, function);
+        _ZN3WTF24AutomaticThreadCondition9notifyAllERKNS_14AbstractLockerE(ReadGuest(&pool.workAvailable, function), &locker);
     }
-    for (AutomaticThread* thread : pool.threads) _ZN3WTF15AutomaticThread4joinEv(thread);
-    for (AutomaticThread* thread : pool.threads) ReleaseAutomaticThread(*thread);
-    ReleaseAutomaticThreadCondition(pool.workAvailable);
-    ReleaseLockBox(pool.lock);
+    const unsigned threadCount = ReadGuest(&pool.threads.size, function);
+    AutomaticThread* const* const threads = ReadGuest(&pool.threads.buffer, function);
+    for (unsigned i = 0; i < threadCount; ++i) _ZN3WTF15AutomaticThread4joinEv(ReadGuest(&threads[i], function));
+    for (unsigned i = 0; i < threadCount; ++i) ReleaseAutomaticThread(*ReadGuest(&threads[i], function));
+    ReleaseAutomaticThreadCondition(ReadGuest(&pool.workAvailable, function));
+    ReleaseLockBox(ReadGuest(&pool.lock, function));
     pool.~ParallelHelperPool();
 }
 
 void DestroyClient(ParallelHelperClient* self, const char* function) {
     ParallelHelperClient& client = Checked(self, function);
-    ParallelHelperPool& pool = Checked(client.pool, function);
+    ParallelHelperPool& pool = Checked(ReadGuest(&client.pool, function), function);
     {
-        const LockHolder locker(pool.lock->lock);
-        FinishWithLock(client);
-        ParallelHelperClient** const found = std::find(pool.clients.begin(), pool.clients.end(), self);
-        if (found != pool.clients.end()) *found = pool.clients[--pool.clients.size];
+        auto* const lockBox = ReadGuest(&pool.lock, function);
+        const LockHolder locker(Checked(lockBox, function).lock);
+        FinishWithLock(client, function);
+        const unsigned size = ReadGuest(&pool.clients.size, function);
+        ParallelHelperClient** const buffer = ReadGuest(&pool.clients.buffer, function);
+        for (unsigned i = 0; i < size; ++i) {
+            if (ReadGuest(&buffer[i], function) != self) continue;
+            const unsigned newSize = size - 1;
+            WriteGuest(&buffer[i], ReadGuest(&buffer[newSize], function), function);
+            WriteGuest(&pool.clients.size, newSize, function);
+            break;
+        }
     }
-    client.pool = nullptr;
+    ParallelHelperPool* const nullPool = nullptr;
+    WriteGuest(&client.pool, nullPool, function);
     if (!DropReference(pool)) return;
     DestroyPool(&pool, function);
     _ZN3WTF8fastFreeEPv(&pool);
@@ -274,25 +366,29 @@ void APS5_VABI _ZN3WTF18ParallelHelperPoolD2Ev(ParallelHelperPool* self) {
 }
 
 void APS5_VABI _ZN3WTF18ParallelHelperPool13ensureThreadsEj(ParallelHelperPool* self, unsigned numThreads) {
-    ParallelHelperPool& pool = Checked(self, __func__);
-    const LockHolder locker(pool.lock->lock);
-    if (numThreads < pool.numThreads) return;
-    pool.numThreads = numThreads;
-    if (ClientWithTask(pool)) DidMakeWorkAvailable(pool, locker);
+    const char* const caller = __func__;
+    ParallelHelperPool& pool = Checked(self, caller);
+    auto* const lockBox = ReadGuest(&pool.lock, caller);
+    const LockHolder locker(Checked(lockBox, caller).lock);
+    if (numThreads < ReadGuest(&pool.numThreads, caller)) return;
+    WriteGuest(&pool.numThreads, numThreads, caller);
+    if (ClientWithTask(pool, caller)) DidMakeWorkAvailable(pool, locker, caller);
 }
 
 void APS5_VABI _ZN3WTF18ParallelHelperPool13doSomeHelpingEv(ParallelHelperPool* self) {
-    ParallelHelperPool& pool = Checked(self, __func__);
+    const char* const caller = __func__;
+    ParallelHelperPool& pool = Checked(self, caller);
     ParallelHelperClient* client = nullptr;
     SharedTask* task = nullptr;
     {
-        const LockHolder locker(pool.lock->lock);
-        client = ClientWithTask(pool);
+        auto* const lockBox = ReadGuest(&pool.lock, caller);
+        const LockHolder locker(Checked(lockBox, caller).lock);
+        client = ClientWithTask(pool, caller);
         if (!client) return;
-        task = ClaimTask(*client);
+        task = ClaimTask(*client, caller);
     }
-    RunTask(*client, task);
-    ReleaseTask(task);
+    RunTask(*client, task, caller);
+    ReleaseTask(task, caller);
 }
 
 void APS5_VABI _ZN3WTF20ParallelHelperClientD1Ev(ParallelHelperClient* self) {
@@ -304,21 +400,27 @@ void APS5_VABI _ZN3WTF20ParallelHelperClientD2Ev(ParallelHelperClient* self) {
 }
 
 void APS5_VABI _ZN3WTF20ParallelHelperClient6finishEv(ParallelHelperClient* self) {
-    ParallelHelperClient& client = Checked(self, __func__);
-    const LockHolder locker(Checked(client.pool, __func__).lock->lock);
-    FinishWithLock(client);
+    const char* const caller = __func__;
+    ParallelHelperClient& client = Checked(self, caller);
+    auto* const pool = ReadGuest(&client.pool, caller);
+    auto* const lockBox = ReadGuest(&Checked(pool, caller).lock, caller);
+    const LockHolder locker(Checked(lockBox, caller).lock);
+    FinishWithLock(client, caller);
 }
 
 void APS5_VABI _ZN3WTF20ParallelHelperClient13doSomeHelpingEv(ParallelHelperClient* self) {
-    ParallelHelperClient& client = Checked(self, __func__);
+    const char* const caller = __func__;
+    ParallelHelperClient& client = Checked(self, caller);
     SharedTask* task = nullptr;
     {
-        const LockHolder locker(Checked(client.pool, __func__).lock->lock);
-        task = ClaimTask(client);
+        auto* const pool = ReadGuest(&client.pool, caller);
+        auto* const lockBox = ReadGuest(&Checked(pool, caller).lock, caller);
+        const LockHolder locker(Checked(lockBox, caller).lock);
+        task = ClaimTask(client, caller);
         if (!task) return;
     }
-    RunTask(client, task);
-    ReleaseTask(task);
+    RunTask(client, task, caller);
+    ReleaseTask(task, caller);
 }
 
 }
