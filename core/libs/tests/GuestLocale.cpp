@@ -386,6 +386,7 @@ static void CheckGuestCalls() {
     for (auto& thread : threads) thread.join();
     Require(locale->base.references == initial);
     Require(locale->facetCount == 1 && locale->facets[0] == nullptr);
+    Require(locale->category == 0x3f);
     Require(std::strcmp(locale->name, "C") == 0 && !locale->transparent);
 }
 

@@ -1,11 +1,14 @@
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
+#include "prx/libc/include/General.hpp"
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -18,6 +21,15 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Require(bool value, const char* reason) {
     if (!value) {
@@ -59,6 +71,57 @@ struct CustomLogFailure : std::runtime_error {
     int code;
     CustomLogFailure(const char* message, int value) : std::runtime_error(message), code(value) {}
 };
+
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+void* AllocateHostPage() {
+    const std::size_t bytes = HostPageSize();
+#ifdef _WIN32
+    void* const page = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(page != nullptr, "allocating a guarded options page failed");
+#else
+    void* const page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "mapping a guarded options page failed");
+#endif
+    return page;
+}
+
+void ProtectHostPage(void* page, bool readable) {
+    const std::size_t bytes = HostPageSize();
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, bytes, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0, "protecting a guarded options page failed");
+#else
+    Require(mprotect(page, bytes, readable ? PROT_READ : PROT_NONE) == 0, "protecting a guarded options page failed");
+#endif
+}
+
+void ReleaseHostPage(void* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "releasing a guarded options page failed");
+#else
+    Require(munmap(page, HostPageSize()) == 0, "unmapping a guarded options page failed");
+#endif
+}
+
+template <typename TAction>
+bool GuestFaults(TAction&& action, const char* function) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        const std::string message = error.what();
+        return message.find(function) != std::string::npos && message.find("faults on") != std::string::npos;
+    }
+    return false;
+}
 
 void TestFrameTimingLog() {
     ScopedTempDir tempDir;
@@ -202,5 +265,40 @@ int main() {
     changed.internalData[3] = 0xffffffff;
     Require(ValidateVideoOutOutputMode_nid_no_patch(15, &changed, 120) == 0, "mode 15 rejected the free options word");
     Require(ValidateVideoOutOutputMode_nid_no_patch(18, &options, 120) == unknownMode, "mode 18 was not answered with the unknown-mode code");
+    const VideoOutOutputOptions savedOptions = options;
+    for (const std::uint64_t mode : {1ull, 15ull}) {
+        errno = 71;
+        Require(GuestFaults([&] { ValidateVideoOutOutputMode_nid_no_patch(mode, reinterpret_cast<const VideoOutOutputOptions*>(0x10), 120); }, "ValidateVideoOutOutputMode_nid_no_patch"), "unreadable output options did not take the guest fault path");
+        Require(errno == 71, "unreadable output options changed errno");
+        Require(std::memcmp(&options, &savedOptions, sizeof(options)) == 0, "unreadable output options modified the valid options record");
+    }
+    void* const noAccessPage = AllocateHostPage();
+    ProtectHostPage(noAccessPage, false);
+    errno = 71;
+    Require(GuestFaults([&] { ValidateVideoOutOutputMode_nid_no_patch(15, static_cast<const VideoOutOutputOptions*>(noAccessPage), 120); }, "ValidateVideoOutOutputMode_nid_no_patch"), "protected output options did not take the guest fault path");
+    Require(errno == 71, "protected output options changed errno");
+    ReleaseHostPage(noAccessPage);
+    void* const readOnlyPage = AllocateHostPage();
+    std::memcpy(readOnlyPage, &options, sizeof(options));
+    ProtectHostPage(readOnlyPage, true);
+    const auto* const readOnlyOptions = static_cast<const VideoOutOutputOptions*>(readOnlyPage);
+    errno = 71;
+    Require(ValidateVideoOutOutputMode_nid_no_patch(15, readOnlyOptions, 120) == 0, "mode 15 rejected valid read-only output options");
+    Require(ValidateVideoOutOutputMode_nid_no_patch(15, readOnlyOptions, 60) == unsupported, "mode 15 with read-only options did not follow the display refresh threshold");
+    Require(ValidateVideoOutOutputMode_nid_no_patch(1, readOnlyOptions, 60) == 0, "default mode rejected valid read-only output options");
+    Require(errno == 71, "valid read-only output options changed errno");
+    Require(std::memcmp(readOnlyOptions, &options, sizeof(options)) == 0, "output mode validation modified read-only options");
+    ReleaseHostPage(readOnlyPage);
+    VideoOutOutputOptions invalidOptions = options;
+    invalidOptions.internalData[0] = 0;
+    void* const invalidPage = AllocateHostPage();
+    std::memcpy(invalidPage, &invalidOptions, sizeof(invalidOptions));
+    ProtectHostPage(invalidPage, true);
+    const auto* const readOnlyInvalid = static_cast<const VideoOutOutputOptions*>(invalidPage);
+    errno = 71;
+    Require(ValidateVideoOutOutputMode_nid_no_patch(15, readOnlyInvalid, 120) == invalidValue, "mode 15 accepted read-only options with an invalid first word");
+    Require(errno == 71, "invalid read-only output options changed errno");
+    Require(std::memcmp(readOnlyInvalid, &invalidOptions, sizeof(invalidOptions)) == 0, "output mode validation modified invalid read-only options");
+    ReleaseHostPage(invalidPage);
     TestFrameTimingLog();
 }
