@@ -39,8 +39,7 @@ namespace NKWebKit {
 
 namespace {
 
-constexpr std::u16string_view kKnownNames[] = {u"rel", u"anchor", u"crossorigin", u"title", u"media", u"type", u"rev", u"hreflang", u"as", u"imagesrcset", u"imagesizes"};
-constexpr std::u16string_view kNamesFrom616[] = {u"nonce", u"referrerpolicy", u"fetchpriority"};
+constexpr std::u16string_view kNamesThatNeedValues[] = {u"rel", u"anchor", u"title", u"media", u"type", u"rev", u"hreflang"};
 
 bool IsBlank(char16_t unit) {
     return unit == u' ' || unit == u'\t';
@@ -54,9 +53,8 @@ bool IsNameUnit(char16_t unit) {
     return (unit >= u'^' && unit <= u'z') || (unit >= u'A' && unit <= u'Z') || (unit >= u'0' && unit <= u'9') || (unit >= u'!' && unit <= u'$') || unit == u'&' || unit == u'+' || unit == u'-' || unit == u'.';
 }
 
-bool IsKnown(std::u16string_view name) {
-    if (std::ranges::find(kKnownNames, name) != std::end(kKnownNames)) return true;
-    return ProgramWebKitVersion() == WebKitVersion::V616 && std::ranges::find(kNamesFrom616, name) != std::end(kNamesFrom616);
+bool NeedsValue(std::u16string_view name) {
+    return std::ranges::find(kNamesThatNeedValues, name) != std::end(kNamesThatNeedValues);
 }
 
 class HeaderReader {
@@ -104,9 +102,9 @@ private:
             takeWhile(IsBlank);
             const bool hasValue = skip(u'=');
             takeWhile(IsBlank);
-            if (!hasValue && (IsKnown(name) || !(AtEnd() || IsValueEnd(text[position])))) return false;
+            if (!hasValue && !(AtEnd() || IsValueEnd(text[position]))) return false;
             std::u16string_view value;
-            if (!readValue(value) && IsKnown(name)) return false;
+            if (!readValue(value) && NeedsValue(name)) return false;
             if (!set(link, name, value)) return false;
         }
         return true;
@@ -148,9 +146,9 @@ private:
             link.mimeType = value;
         } else if (name == u"media") {
             link.media = value;
-        } else if (name == u"nonce" && IsKnown(name)) {
+        } else if (name == u"nonce" && ProgramWebKitVersion() == WebKitVersion::V616) {
             link.nonce = value;
-        } else if (name == u"referrerpolicy" && IsKnown(name)) {
+        } else if (name == u"referrerpolicy" && ProgramWebKitVersion() == WebKitVersion::V616) {
             link.referrerPolicy = value;
         }
         return true;
