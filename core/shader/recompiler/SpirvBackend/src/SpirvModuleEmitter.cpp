@@ -1194,30 +1194,32 @@ void EmitAuxPositionExport(SpirvValueEmitContext& ctx, std::uint32_t data, const
     }
 }
 
-void StoreZeroPositionClipDistance(SpirvEmitterState& state, std::uint32_t position) {
+std::uint32_t MoveZeroWOutOfView(SpirvEmitterState& state, std::uint32_t position) {
     const auto bits = state.module.AllocateId();
     state.module.AddFunction(spv::OpBitcast, TypeU32Vector(state, 4u), bits, position);
-    std::uint32_t combined = 0u;
-    for (std::uint32_t component = 0; component < 4u; component++) {
+    const auto magnitude = [&](std::uint32_t component) {
         const auto raw = state.module.AllocateId();
-        const auto magnitude = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), raw, bits, component);
-        state.module.AddFunction(spv::OpBitwiseAnd, TypeU32(state), magnitude, raw, ConstantU32(state, 0x7fffffffu));
-        if (component == 0u) {
-            combined = magnitude;
-            continue;
-        }
-        const auto merged = state.module.AllocateId();
-        state.module.AddFunction(spv::OpBitwiseOr, TypeU32(state), merged, combined, magnitude);
-        combined = merged;
+        return EmitAndConstant(state, raw, 0x7fffffffu);
+    };
+    const auto x = magnitude(0u);
+    const auto y = magnitude(1u);
+    const auto zeroW = EmitCompareU32Constant(state, spv::OpIEqual, magnitude(3u), 0u);
+    const auto direction = Binary(state, spv::OpBitwiseOr, TypeU32(state), x, y);
+    if (state.zeroPositionClipIndex) {
+        const auto removed = Binary(state, spv::OpLogicalAnd, TypeBool(state), zeroW, EmitCompareU32Constant(state, spv::OpIEqual, direction, 0u));
+        const auto distance = Select(state, TypeF32(state), removed, ConstantF32Value(state, -1.0f), ConstantF32Value(state, 0.0f));
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeF32(state)), pointer, state.clipDistanceVariable, ConstantU32(state, *state.zeroPositionClipIndex));
+        state.module.AddFunction(spv::OpStore, pointer, distance);
     }
-    const auto allZero = state.module.AllocateId();
-    const auto distance = state.module.AllocateId();
-    const auto pointer = state.module.AllocateId();
-    state.module.AddFunction(spv::OpIEqual, TypeBool(state), allZero, combined, ConstantU32(state, 0u));
-    state.module.AddFunction(spv::OpSelect, TypeF32(state), distance, allZero, ConstantF32Value(state, -1.0f), ConstantF32Value(state, 0.0f));
-    state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeF32(state)), pointer, state.clipDistanceVariable, ConstantU32(state, *state.zeroPositionClipIndex));
-    state.module.AddFunction(spv::OpStore, pointer, distance);
+    const auto behind = Binary(state, spv::OpLogicalAnd, TypeBool(state), zeroW, EmitCompareU32Constant(state, spv::OpINotEqual, direction, 0u));
+    const auto w = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), w, position, 3u);
+    const auto moved = Select(state, TypeF32(state), behind, ConstantF32Value(state, -std::numeric_limits<float>::min()), w);
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeInsert, TypeF32Vector(state, 4u), result, moved, position, 3u);
+    return result;
 }
 
 std::uint32_t ConvertClipCoordinate(SpirvEmitterState& state, std::uint32_t coordinate, float scale, float offset, float halfExtent) {
@@ -2880,9 +2882,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             if (state.depthRangeRemap && (state.program.Resources().stage == IrShaderStage::Vertex || state.program.Resources().stage == IrShaderStage::TessellationEvaluation)) {
                 value = RemapPositionDepth(state, value);
             }
-        }
-        if (exp.kind == ExportTargetKind::Position && state.zeroPositionClipIndex) {
-            StoreZeroPositionClipDistance(state, value);
+            value = MoveZeroWOutOfView(state, value);
         }
         if (state.program.Resources().stage == IrShaderStage::Mesh) {
             const auto kind = exp.kind == ExportTargetKind::Position ? StageOutputKind::Position : StageOutputKind::Parameter;

@@ -14,6 +14,7 @@
 
 namespace {
 
+using AgcDriver::Graphics::RasterDepthClamp;
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
@@ -31,7 +32,7 @@ struct Counts {
     std::array<std::array<unsigned, 16>, 16> map{};
 };
 
-Counts RunCase(AgcDriver::VulkanDevice& device, const char* name, std::uint32_t records, const std::vector<Position>& positions, std::size_t stored, VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
+Counts RunCase(AgcDriver::VulkanDevice& device, const char* name, std::uint32_t records, const std::vector<Position>& positions, std::size_t stored, VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, RasterDepthClamp depthClamp = RasterDepthClamp::Disabled) {
     vertices.fill(std::byte{0});
     constexpr std::uint32_t stride = 16u;
     for (std::size_t index = 0; index < stored; ++index) std::memcpy(vertices.data() + index * stride, positions[index].data(), 16u);
@@ -68,6 +69,7 @@ Counts RunCase(AgcDriver::VulkanDevice& device, const char* name, std::uint32_t 
     state.viewport = {0.0f, static_cast<float>(Extent), static_cast<float>(Extent), -static_cast<float>(Extent), 0.0f, 1.0f};
     state.scissor = {{0, 0}, {Extent, Extent}};
     state.cullMode = VK_CULL_MODE_NONE;
+    state.depthClamp = depthClamp;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.blend.colorWriteMask = 15u;
     state.blends = {state.blend};
@@ -97,6 +99,51 @@ Counts RunCase(AgcDriver::VulkanDevice& device, const char* name, std::uint32_t 
     return counts;
 }
 
+struct Block {
+    std::uint32_t left = 0;
+    std::uint32_t top = 0;
+    std::uint32_t right = 0;
+    std::uint32_t bottom = 0;
+};
+
+struct ZeroWCase {
+    const char* name;
+    std::vector<Position> positions;
+    Block covered;
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    RasterDepthClamp depthClamp = RasterDepthClamp::Disabled;
+};
+
+std::string RunZeroW(AgcDriver::VulkanDevice& device) {
+    const Position left{-0.5f, -0.5f, 0.0f, 1.0f};
+    const Position right{0.5f, -0.5f, 0.0f, 1.0f};
+    const std::vector<ZeroWCase> cases{
+        {"three vertices with w 0 around the centre", {{-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}}, {}},
+        {"three vertices with w 0 close to the centre", {{-1e-4f, -1e-4f, 0.0f, 0.0f}, {1e-4f, -1e-4f, 0.0f, 0.0f}, {0.0f, 1e-4f, 0.0f, 0.0f}}, {}},
+        {"three vertices with w -0 around the centre", {{-1.0f, -1.0f, 0.0f, -0.0f}, {1.0f, -1.0f, 0.0f, -0.0f}, {0.0f, 1.0f, 0.0f, -0.0f}}, {}},
+        {"a strip of four vertices with w 0", {{-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 0.0f, 0.0f}, {-1.0f, 1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 0.0f}}, {}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP},
+        {"three vertices with w 0 and z 0.5 without depth clipping", {{-1.0f, -1.0f, 0.5f, 0.0f}, {1.0f, -1.0f, 0.5f, 0.0f}, {0.0f, 1.0f, 0.5f, 0.0f}}, {}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, RasterDepthClamp::WithoutClip},
+        {"a vertex at (0,0,0.5,0) without depth clipping", {left, right, {0.0f, 0.0f, 0.5f, 0.0f}}, {}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, RasterDepthClamp::WithoutClip},
+        {"one vertex with w 0", {left, right, {0.0f, 1.0f, 0.0f, 0.0f}}, {4u, 0u, 12u, 12u}},
+        {"two vertices with w 0", {{0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}}, {8u, 0u, 16u, 8u}},
+        {"two vertices with w -0", {{0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, -0.0f}, {0.0f, 1.0f, 0.0f, -0.0f}}, {8u, 0u, 16u, 8u}},
+    };
+    std::string failed;
+    for (const auto& test : cases) {
+        const auto count = static_cast<std::uint32_t>(test.positions.size());
+        const auto counts = RunCase(device, test.name, count, test.positions, count, test.topology, test.depthClamp);
+        bool matches = true;
+        for (std::uint32_t y = 0; y < counts.map.size(); ++y) {
+            for (std::uint32_t x = 0; x < counts.map[y].size(); ++x) {
+                const bool covered = x >= test.covered.left && x < test.covered.right && y >= test.covered.top && y < test.covered.bottom;
+                matches = matches && counts.map[y][x] == (covered ? 16u : 0u);
+            }
+        }
+        if (!matches) failed += std::string(failed.empty() ? "" : "; ") + test.name + " cover " + std::to_string(counts.total) + " pixels";
+    }
+    return failed;
+}
+
 void Run(AgcDriver::VulkanDevice& device) {
     std::cout << "device: " << device.DeviceName() << "\n";
     const Position v0{-1.0f, -1.0f, 0.0f, 1.0f};
@@ -122,6 +169,8 @@ void Run(AgcDriver::VulkanDevice& device) {
     Require(h.upper == 0u && h.total == c.total, "a strip with two (0,0,0,0) vertices must keep only the first triangle");
     Require(d.upper == 496u, "a (0,0,0,1) vertex must not be clipped away");
     Require(p.total == 1u, "a point at (0,0,0,0) must not be drawn");
+    const auto failed = RunZeroW(device);
+    Require(failed.empty(), "wrong coverage: " + failed);
 }
 
 }
