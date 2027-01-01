@@ -35,9 +35,9 @@ std::mutex& ChangeSleepersMutex() {
     return mutex;
 }
 
-std::atomic<std::uint64_t>& ChangeSleeperCount() {
-    static std::atomic<std::uint64_t> count{0};
-    return count;
+std::atomic<bool>& ChangeAwaited() {
+    static std::atomic<bool> awaited{false};
+    return awaited;
 }
 
 #ifdef _WIN32
@@ -46,8 +46,8 @@ std::vector<HANDLE>& ChangeSleepers() {
     return sleepers;
 }
 #else
-std::condition_variable& ChangeCondition() {
-    static std::condition_variable condition;
+Condition& ChangeCondition() {
+    static Condition condition;
     return condition;
 }
 #endif
@@ -267,9 +267,30 @@ struct Waiter {
     bool queued = false;
     bool broadcast = false;
     bool busy = false;
+    bool awaitsChange = false;
+
+    bool AwaitChange() {
+        const bool registers = !awaitsChange;
+        if (registers) {
+            std::lock_guard lock(ChangeSleepersMutex());
+            ChangeSleepers().push_back(wake);
+            awaitsChange = true;
+        }
+        ChangeAwaited().store(true, std::memory_order_seq_cst);
+        return registers;
+    }
+
+    void LeaveChange() {
+        if (!awaitsChange) return;
+        std::lock_guard lock(ChangeSleepersMutex());
+        auto& sleepers = ChangeSleepers();
+        sleepers.erase(std::find(sleepers.begin(), sleepers.end(), wake));
+        awaitsChange = false;
+    }
 
     ~Waiter() {
         delete nested;
+        LeaveChange();
         if (event) CloseHandle(event);
         if (wake) CloseHandle(wake);
         if (timer) CloseHandle(timer);
@@ -667,6 +688,7 @@ struct ThreadWaiterRoot {
     ~ThreadWaiterRoot() {
         for (Waiter* waiter = root; waiter;) {
             Waiter* const next = waiter->nested;
+            if (waiter->queued.load(std::memory_order_acquire) && waiter->condition == &ChangeCondition()) ChangeCondition().NotifyAll();
             if (!waiter->queued.load(std::memory_order_acquire)) delete waiter;
             waiter = next;
         }
@@ -1134,9 +1156,36 @@ extern "C" void TimedWait_SleepUntil_nid_no_patch(std::uint64_t deadlineNanos) {
 #endif
 }
 
+namespace {
+
+#ifndef _WIN32
+class ChangeLock {
+public:
+    void lock() {
+        deferral.emplace();
+        ChangeSleepersMutex().lock();
+    }
+    void unlock() {
+        ChangeSleepersMutex().unlock();
+        deferral.reset();
+        DeliverDeferred();
+    }
+
+private:
+    std::optional<DeliveryDeferral> deferral;
+};
+#endif
+
+}
+
 extern "C" bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nanos, const std::atomic<std::uint64_t>* counterPtr, std::uint64_t observed, [[maybe_unused]] std::uint64_t requestedNanos) {
     const auto& counter = *counterPtr;
-    const std::uint64_t deadlineNanos = NowNanos() + nanos;
+#ifdef __APPLE__
+    constexpr std::uint64_t CLOCK_STEP_NANOS = 1000;
+#else
+    constexpr std::uint64_t CLOCK_STEP_NANOS = 0;
+#endif
+    const std::uint64_t deadlineNanos = NowNanos() + nanos + CLOCK_STEP_NANOS;
 #ifdef _WIN32
     if (Coarse() || requestedNanos < SHORT_SLEEP_NANOS) {
         SleepNanos(nanos);
@@ -1145,20 +1194,13 @@ extern "C" bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nan
     Waiter* waiter = ThisThreadWaiter();
     if (!waiter->wake) waiter->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!waiter->wake) throw std::runtime_error("TimedWait: CreateEventW failed for a wakeable sleep");
-    {
-        std::lock_guard lock(ChangeSleepersMutex());
-        ChangeSleepers().push_back(waiter->wake);
-    }
-    ChangeSleeperCount().fetch_add(1, std::memory_order_seq_cst);
-    struct Unregister {
-        HANDLE wake;
-        ~Unregister() {
-            ChangeSleeperCount().fetch_sub(1, std::memory_order_seq_cst);
-            std::lock_guard lock(ChangeSleepersMutex());
-            auto& sleepers = ChangeSleepers();
-            sleepers.erase(std::find(sleepers.begin(), sleepers.end(), wake));
+    struct ChangeSleeper {
+        Waiter* waiter;
+        bool registered;
+        ~ChangeSleeper() {
+            if (registered) waiter->LeaveChange();
         }
-    } unregister{waiter->wake};
+    } sleeper{waiter, waiter->AwaitChange()};
     ResetEvent(waiter->wake);
     std::uint64_t now = NowNanos();
     if (counter.load(std::memory_order_seq_cst) != observed) return true;
@@ -1192,22 +1234,26 @@ extern "C" bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nan
     DrainApcs();
     return changed;
 #else
-    std::unique_lock lock(ChangeSleepersMutex());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
-    ChangeSleeperCount().fetch_add(1, std::memory_order_seq_cst);
-    const bool changed = ChangeCondition().wait_until(lock, deadline, [&] { return counter.load(std::memory_order_seq_cst) != observed; });
-    ChangeSleeperCount().fetch_sub(1, std::memory_order_seq_cst);
-    return changed;
+    ChangeLock changes;
+    std::unique_lock lock(changes);
+    return ChangeCondition().WaitUntil(lock, deadlineNanos, [&] {
+        ChangeAwaited().store(true, std::memory_order_seq_cst);
+        return counter.load(std::memory_order_seq_cst) != observed;
+    });
 #endif
 }
 
 extern "C" void TimedWait_WakeChangeSleepers_nid_no_patch() {
-    if (ChangeSleeperCount().load(std::memory_order_seq_cst) == 0) return;
-    std::lock_guard lock(ChangeSleepersMutex());
+    if (!ChangeAwaited().load(std::memory_order_seq_cst)) return;
 #ifdef _WIN32
+    std::lock_guard lock(ChangeSleepersMutex());
+    ChangeAwaited().store(false, std::memory_order_seq_cst);
     for (const HANDLE sleeper : ChangeSleepers()) SetEvent(sleeper);
 #else
-    ChangeCondition().notify_all();
+    ChangeLock changes;
+    std::lock_guard lock(changes);
+    ChangeAwaited().store(false, std::memory_order_seq_cst);
+    ChangeCondition().NotifyAll();
 #endif
 }
 

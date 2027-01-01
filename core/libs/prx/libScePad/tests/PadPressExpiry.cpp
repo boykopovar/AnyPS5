@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <numbers>
+#include <string_view>
 
 namespace {
 constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
@@ -185,6 +186,179 @@ void CheckBoundaries() {
     }
 }
 
+void CheckScriptDialog() {
+    const auto origin = nowUs;
+    Expect("script start", 0);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    if (dialog.buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "dialog expected Cross, got %x\n", dialog.buttons);
+    }
+    Publish(0, 0, 0, true);
+    Publish(0);
+    nowUs = origin + 370000;
+    PadData samples[2]{};
+    if (Pad::Read(samples, 2) != 2 || samples[1].buttons != Circle) {
+        ++failures;
+        std::fprintf(stderr, "buffered read after dialog expected only Circle, got %x\n", samples[1].buttons);
+    }
+    Expect("overlapping scripted hold after dialog", Circle);
+    nowUs = origin + 460000;
+    Expect("new scripted press after an unsampled release", Cross);
+}
+
+void CheckPhysicalTimeline() {
+    const auto origin = nowUs;
+    Expect("script start", 0);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    nowUs = origin + 150000;
+    Publish(static_cast<std::uint32_t>(Pad::PadButton::Triangle));
+    nowUs = origin + 160000;
+    Publish(0);
+    nowUs = origin + 455000;
+    Pad::ReadState();
+    nowUs = origin + 460000;
+    PadData samples[8]{};
+    const int count = Pad::Read(samples, 8);
+    for (int i = 0; i < count; ++i)
+        std::fprintf(stderr, "sample %d at %llu buttons %x\n", i, static_cast<unsigned long long>(samples[i].timestamp - origin), samples[i].buttons);
+    const auto triangle = static_cast<std::uint32_t>(Pad::PadButton::Triangle);
+    if (count != 3 || samples[0].timestamp != origin + 150000 || samples[0].buttons != triangle ||
+        samples[1].timestamp != origin + 160000 || samples[1].buttons != 0 ||
+        samples[2].timestamp != origin + 460000 || samples[2].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "physical timeline was not preserved with room for current script state\n");
+    }
+}
+
+void CheckPhysicalCapacity(int capacity) {
+    const auto origin = nowUs;
+    Expect("script start", 0);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    nowUs = origin + 150000;
+    Publish(static_cast<std::uint32_t>(Pad::PadButton::Triangle));
+    nowUs = origin + 160000;
+    Publish(0);
+    nowUs = origin + 455000;
+    Pad::ReadState();
+    nowUs = origin + 460000;
+    PadData samples[2]{};
+    const int count = Pad::Read(samples, capacity);
+    const auto triangle = static_cast<std::uint32_t>(Pad::PadButton::Triangle);
+    if (count != capacity) {
+        ++failures;
+        std::fprintf(stderr, "capacity %d: expected %d samples, got %d\n", capacity, capacity, count);
+        return;
+    }
+    for (int i = 1; i < count; ++i) {
+        if (samples[i].timestamp < samples[i - 1].timestamp) {
+            ++failures;
+            std::fprintf(stderr, "capacity %d: timestamps went backwards at %d\n", capacity, i);
+        }
+    }
+    const auto expectedButtons = capacity == 1 ? (triangle | Cross) : Cross;
+    if (samples[count - 1].timestamp != origin + 460000 || samples[count - 1].buttons != expectedButtons) {
+        ++failures;
+        std::fprintf(stderr, "capacity %d: final sample mismatch\n", capacity);
+    }
+    if (capacity == 2 && (samples[0].timestamp != origin + 150000 || samples[0].buttons != triangle)) {
+        ++failures;
+        std::fprintf(stderr, "capacity 2: first sample mismatch\n");
+    }
+}
+
+void CheckCommandTimestamps() {
+    constexpr auto path = "pad-cmd-times.commands";
+    auto* file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fclose(file);
+    const auto origin = nowUs;
+    Expect("command start", 0);
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 1 1\n210 50 %u\n", Cross);
+    std::fclose(file);
+    const auto started = origin + 100000;
+    nowUs = started;
+    Expect("command armed", 0);
+    nowUs = started + 300000;
+    Pad::ReadState();
+    nowUs = started + 310000;
+    PadData samples[8]{};
+    const int count = Pad::Read(samples, 8);
+    if (count != 3 || samples[0].timestamp != started + 210000 || samples[0].buttons != Cross ||
+        samples[1].timestamp != started + 260000 || samples[1].buttons != 0 ||
+        samples[2].timestamp != started + 310000 || samples[2].buttons != 0) {
+        ++failures;
+        std::fprintf(stderr, "command timestamps shifted after ReadState: count %d", count);
+        for (int i = 0; i < count; ++i) {
+            std::fprintf(stderr, " [%d: t=%llu b=%x]", i, static_cast<unsigned long long>(samples[i].timestamp - started), samples[i].buttons);
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+void CheckMixedDialog() {
+    constexpr auto path = "pad-mixed.commands";
+    auto* file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fclose(file);
+    const auto origin = nowUs;
+    Expect("mixed start", 0);
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 1 2\n80 51 %u\n131 180 %u\n", Cross, Cross | Circle);
+    std::fclose(file);
+    nowUs = origin + 120000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    if (dialog.buttons != (Cross | Circle)) {
+        ++failures;
+        std::fprintf(stderr, "mixed dialog expected both buttons, got %x\n", dialog.buttons);
+    }
+    nowUs = origin + 350000;
+    Expect("only Circle had a gap between script and command", Circle);
+    nowUs = origin + 450000;
+    Expect("Cross returned to the script without a gap", 0);
+    nowUs = origin + 550000;
+    PadData samples[8]{};
+    const int count = Pad::Read(samples, 8);
+    if (count != 4 || samples[count - 1].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "expected three command edges followed by a fresh scripted Cross\n");
+    }
+    bool circle = false;
+    for (int index = 0; index + 1 < count; ++index) {
+        circle |= (samples[index].buttons & Circle) != 0;
+        if (samples[index].buttons & Cross) {
+            ++failures;
+            std::fprintf(stderr, "buffered command replayed a captured Cross\n");
+        }
+    }
+    if (!circle) {
+        ++failures;
+        std::fprintf(stderr, "buffered command lost the new Circle press\n");
+    }
+}
+
 void CheckInteractions() {
     Tap(R2, 189);
     nowUs += 100001;
@@ -272,6 +446,57 @@ PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, uns
     std::fprintf(stderr, "%s: expected buttons %x and %u contacts at %u,%u; got %x, %u at %u,%u\n", name, buttons, count, x, y,
         data.buttons, data.touch_data_touch_num, data.touch_data_touch0_x, data.touch_data_touch0_y);
     return data;
+}
+
+void CheckCachedGyroBias() {
+    constexpr float degree = 0.017453292f;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+    }
+    const auto start = nowUs;
+    PadInputState sample;
+    sample.hasMotion = true;
+    PadInputState controller;
+    for (int tick = 0; tick <= 100; ++tick) {
+        const auto at = start + tick * 10000;
+        if (tick >= 91 && tick <= 98) {
+            nowUs = at - 1000;
+            PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+        }
+        nowUs = at;
+        sample.gyro[0] = (tick < 50 ? 4.0f : 5.995f) * degree;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(2, sample);
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const float control = Pad::ReadState(2).angular_velocity_x / degree;
+    const float replay = Pad::ReadState(3).angular_velocity_x / degree;
+    if (!(control > 0.98f && control < 1.0f && replay == control)) {
+        ++failures;
+        std::fprintf(stderr, "expected matching corrected gyro near 0.988 deg/s, got %f and %f with cached input\n", control, replay);
+    }
+
+    nowUs += 1000;
+    auto pressed = controller.TakeForPublication();
+    pressed.buttons = Cross;
+    PadPublishInputForPort_nid_postfix(3, pressed);
+    const auto cached = Pad::ReadState(3);
+    if (cached.buttons != Cross || cached.angular_velocity_x / degree != control) {
+        ++failures;
+        std::fprintf(stderr, "cached gyro should preserve the correction and deliver Cross\n");
+    }
+
+    for (int tick = 101; tick <= 201; ++tick) {
+        nowUs = start + tick * 10000;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const auto settled = Pad::ReadState(3);
+    if (settled.buttons != 0 || settled.angular_velocity_x != 0.0f) {
+        ++failures;
+        std::fprintf(stderr, "identical fresh samples should learn the full offset and release Cross\n");
+    }
 }
 
 void CheckContactIds() {
@@ -395,8 +620,22 @@ extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
 extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept { return false; }
 extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long long) noexcept {}
 
-int main() {
+int main(int argc, char** argv) {
     Pad::Initialize();
+    if (argc == 2 && std::string_view(argv[1]) == "commands") {
+        CheckCommandTimestamps();
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc == 4) { CheckPhysicalTimeline(); return failures == 0 ? 0 : 1; }
+    if (argc == 5) {
+        CheckPhysicalCapacity(std::string_view(argv[4]) == "cap1" ? 1 : 2);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc == 2 || argc == 3) {
+        if (argc == 3) CheckMixedDialog();
+        else CheckScriptDialog();
+        return failures == 0 ? 0 : 1;
+    }
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
     CheckTiltCorrection();
@@ -404,5 +643,6 @@ int main() {
     CheckBoundaries();
     CheckTouchpad();
     CheckContactIds();
+    CheckCachedGyroBias();
     return failures == 0 ? 0 : 1;
 }

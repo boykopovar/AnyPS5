@@ -336,6 +336,66 @@ static void CheckStreamTransfer(bool net) {
     Require(Close(net, stream.accepted) == 0 && Close(net, stream.client) == 0 && Close(net, stream.listener) == 0);
 }
 
+static void CheckFileAndMessageCalls(bool net) {
+    const auto stream = OpenStream(net, 16, 2);
+    char received[8]{};
+    Require(write_nid_postfix(stream.client, "ab", 2) == 2 && read_nid_postfix(stream.accepted, received, 2) == 2);
+    Require(std::memcmp(received, "ab", 2) == 0);
+    Require(sceKernelWrite(stream.client, "cd", 2) == 2 && sceKernelRead(stream.accepted, received, 2) == 2);
+    Require(std::memcmp(received, "cd", 2) == 0);
+    char head[] = "ef";
+    char tail[] = "g";
+    const KernelIovec output[] = {{head, 2}, {tail, 1}};
+    const KernelIovec input[] = {{received, 1}, {received + 4, 4}};
+    Require(writev_nid_postfix(stream.client, output, 2) == 3 && readv_nid_postfix(stream.accepted, input, 2) == 3);
+    Require(received[0] == 'e' && std::memcmp(received + 4, "fg", 2) == 0);
+    Require(sceKernelWritev(stream.client, output, 2) == 3 && sceKernelReadv(stream.accepted, input, 2) == 3);
+    GuestMsghdr sent{nullptr, 0, const_cast<KernelIovec*>(output), 2, nullptr, 0, 0};
+    GuestMsghdr message{nullptr, 0, const_cast<KernelIovec*>(input), 2, nullptr, 0, 0};
+    std::memset(received, 0, sizeof(received));
+    Require(sendmsg_nid_postfix(stream.client, &sent, 0) == 3 && recvmsg_nid_postfix(stream.accepted, &message, 0) == 3);
+    Require(received[0] == 'e' && std::memcmp(received + 4, "fg", 2) == 0 && message.flags == 0);
+    Require(read_nid_postfix(stream.accepted, received, 0) == 0);
+    const KernelIovec unwritable{UnreadablePage(), 3};
+    GuestMsghdr refused{nullptr, 0, const_cast<KernelIovec*>(&unwritable), 1, nullptr, 0, 0};
+    Require(write_nid_postfix(stream.client, "hij", 3) == 3 && Failed(recvmsg_nid_postfix(stream.accepted, &refused, 0), 14));
+    Require(read_nid_postfix(stream.accepted, received, 3) == 3 && std::memcmp(received, "hij", 3) == 0);
+    FileStat status{};
+    Require(_fstat_nid_postfix(stream.accepted, &status) == 0 && status.st_mode == 0140666 && status.st_size == 0 && status.st_blksize != 0);
+    Require(Failed(lseek_nid_postfix(stream.accepted, 0, 1), 29) && Failed(ftruncate_nid_postfix(stream.accepted, 0), 22));
+    Require(Failed(fsync_nid_postfix(stream.accepted), 22) && Failed(fdatasync_nid_postfix(stream.accepted), 22));
+    Require(Failed(fchmod_nid_postfix(stream.accepted, 0600), 22) && Failed(futimes_nid_postfix(stream.accepted, nullptr), 22));
+    Require(Failed(flock_nid_postfix(stream.accepted, 1), 45));
+    Require(Failed(recvmsg_nid_postfix(stream.accepted, &message, 0x80), 35));
+    Require(shutdown_nid_postfix(stream.client, 1) == 0 && read_nid_postfix(stream.accepted, received, 1) == 0);
+    Require(_fstat_nid_postfix(stream.accepted, &status) == 0 && status.st_mode == 0140222);
+    Require(_fstat_nid_postfix(stream.client, &status) == 0 && status.st_mode == 0140444);
+    Require(Close(net, stream.accepted) == 0 && Close(net, stream.client) == 0 && Close(net, stream.listener) == 0);
+    Require(Failed(read_nid_postfix(stream.client, received, 1), 9) && Failed(write_nid_postfix(stream.client, "x", 1), 9));
+
+    const int receiver = Open(net, 2);
+    const int sender = Open(net, 2);
+    std::array<unsigned char, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::array<unsigned char, 16> source{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(bind_nid_postfix(receiver, address.data(), address.size()) == 0 && bind_nid_postfix(sender, source.data(), source.size()) == 0);
+    Require(getsockname_nid_postfix(receiver, address.data(), &size) == 0 && getsockname_nid_postfix(sender, source.data(), &size) == 0);
+    sent.name = address.data();
+    sent.nameLength = address.size();
+    std::array<unsigned char, 28> from{};
+    message = {from.data(), from.size(), nullptr, 0, nullptr, 0, 0};
+    Require(recvmsg_nid_postfix(receiver, &message, 0x80) == 0 && message.nameLength == 0);
+    for (const bool truncated : {false, true}) {
+        const KernelIovec target{received, truncated ? 2u : 4u};
+        message = {from.data(), from.size(), const_cast<KernelIovec*>(&target), 1, nullptr, 0, 0};
+        Require(sendmsg_nid_postfix(sender, &sent, 0) == 3);
+        Require(recvmsg_nid_postfix(receiver, &message, 0) == (truncated ? 2 : 3) && std::memcmp(received, "ef", 2) == 0);
+        Require(message.flags == (truncated ? 0x10 : 0) && message.nameLength == source.size());
+        Require(std::memcmp(from.data(), source.data(), source.size()) == 0);
+    }
+    Require(Close(net, sender) == 0 && Close(net, receiver) == 0);
+}
+
 int main() {
     for (const bool net : {false, true}) {
         CheckDatagram(net);
@@ -346,6 +406,7 @@ int main() {
         CheckPollIgnoringEof(net);
         CheckConnectedDatagramTransfer(net);
         CheckStreamTransfer(net);
+        CheckFileAndMessageCalls(net);
     }
     CheckFailedShutdown();
     for (const bool net : {false, true}) {

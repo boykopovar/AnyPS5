@@ -425,8 +425,11 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         const bool restartable = mesh.inputPrimitive == kLineStripPrimitiveType || strip || fan;
         IrValue& stripPosition = entryIr.IAdd(entryIr.IAdd(firstPrimitive, local), firstIndex);
         IrValue& restartTable = entryIr.INotEqual(entryIr.BitwiseAnd(indexWord, u32(MeshIndexRestartTable)), u32(0u));
+        const auto restartWord = [&](IrValue& position, std::uint32_t column) -> IrValue& {
+            return entryIr.Emit(IrOpcode::MeshRestartWord, IrOpcodeType(IrOpcode::MeshRestartWord), {&position, &restartTable, &u32(column)});
+        };
         const auto restartStart = [&](IrValue& position) -> IrValue& {
-            return entryIr.Emit(IrOpcode::MeshRestartStart, IrOpcodeType(IrOpcode::MeshRestartStart), {&position, &restartTable});
+            return restartWord(position, MeshRestartPositionColumn);
         };
         const auto atLeastFirstIndex = [&](IrValue& position) -> IrValue& {
             return entryIr.Emit(IrOpcode::UMax32, IrOpcodeType(IrOpcode::UMax32), {&position, &firstIndex});
@@ -451,7 +454,8 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& third = fan ? (last ? fanThird : fanCenterSlot) : size == 3u ? unlessRestarted(entryIr.IMul(last ? entryIr.IAdd(vertex, u32(2u)) : entryIr.ISub(entryIr.IAdd(vertex, u32(2u)), parity), item)) : u32(0u);
         setVector(static_cast<VectorReg>(0), entryIr.BitwiseOr(entryIr.BitwiseAnd(first, u32(0xffffu)), entryIr.ShiftLeftLogical(second, u32(16u))));
         setVector(static_cast<VectorReg>(1), entryIr.BitwiseAnd(third, u32(0xffffu)));
-        setVector(static_cast<VectorReg>(2), entryIr.IAdd(firstPrimitive, local));
+        IrValue& primitivePosition = entryIr.IAdd(firstPrimitive, local);
+        setVector(static_cast<VectorReg>(2), restartable ? entryIr.Select(restartTable, entryIr.ISub(restartWord(stripPosition, MeshRestartPrimitiveColumn), restartWord(firstIndex, MeshRestartPrimitiveColumn)), primitivePosition) : primitivePosition);
         setVector(static_cast<VectorReg>(3), u32(0u));
         setVector(static_cast<VectorReg>(4), u32(0u));
         if (options.userDataBaseRegister != 0u || options.userDataCount < 8u) {
@@ -477,7 +481,8 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             setVector(static_cast<VectorReg>(8), builtin(StageInputKind::WorkgroupId, 1u));
             return;
         }
-        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), entryIr.IAdd(firstVertex, local)) : entryIr.IAdd(firstVertex, local);
+        IrValue& groupVertex = entryIr.IAdd(firstVertex, local);
+        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), groupVertex) : restartable ? groupVertex : entryIr.Select(restartTable, restartWord(groupVertex, MeshRestartPositionColumn), groupVertex);
         IrValue& indexBytes = entryIr.BitwiseAnd(indexWord, u32(0xffu));
         IrValue& indexed = entryIr.INotEqual(indexBytes, u32(0u));
         IrValue& startByte = entryIr.BitwiseAnd(entryIr.ShiftRightLogical(indexWord, u32(MeshIndexStartByteShift)), u32(3u));

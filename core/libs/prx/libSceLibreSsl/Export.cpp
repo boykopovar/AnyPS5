@@ -306,25 +306,35 @@ int APS5_VABI OCSP_basic_verify_nid_postfix(LibreSslOcspBasicResponse* response,
     constexpr std::uint64_t noIntern = 0x2;
     static_cast<void>(store);
     if (!response) NotImplemented_nid_no_patch(__func__);
-    const auto* const responseData = response->tbsResponseData;
-    if (!responseData) NotImplemented_nid_no_patch(__func__);
-    const auto* const responderId = responseData->responderId;
-    if (!responderId) NotImplemented_nid_no_patch(__func__);
+    LibreSslOcspBasicResponse localResponse{};
+    CopyGuestIn(&localResponse, response, sizeof(localResponse), __func__);
+    if (!localResponse.tbsResponseData) NotImplemented_nid_no_patch(__func__);
+    LibreSslOcspResponseData localResponseData{};
+    CopyGuestIn(&localResponseData, localResponse.tbsResponseData, sizeof(localResponseData), __func__);
+    if (!localResponseData.responderId) NotImplemented_nid_no_patch(__func__);
+    LibreSslOcspResponderId localResponderId{};
+    CopyGuestIn(&localResponderId, localResponseData.responderId, sizeof(localResponderId), __func__);
 
-    const auto findKnownMissing = [responderId](const LibreSslStack* stack) {
-        if (responderId->type == responderIdName) {
-            static_cast<void>(responderId->value.byName);
+    const char* const function = __func__;
+    const auto findKnownMissing = [&localResponderId, function](const LibreSslStack* stack) {
+        if (localResponderId.type == responderIdName) {
+            static_cast<void>(localResponderId.value.byName);
         } else {
-            const auto* const keyHash = responderId->value.byKey;
-            if (!keyHash) return false;
-            if (keyHash->length != sha1DigestLength) return true;
-            static_cast<void>(keyHash->data);
+            const auto* const keyHashPtr = localResponderId.value.byKey;
+            if (!keyHashPtr) return false;
+            Asn1String keyHash{};
+            CopyGuestIn(&keyHash, keyHashPtr, sizeof(keyHash), function);
+            if (keyHash.length != sha1DigestLength) return true;
+            static_cast<void>(keyHash.data);
         }
-        return !stack || stack->num <= 0;
+        if (!stack) return true;
+        LibreSslStack localStack{};
+        CopyGuestIn(&localStack, stack, sizeof(localStack), function);
+        return localStack.num <= 0;
     };
 
     if (!findKnownMissing(certificates)) NotImplemented_nid_no_patch(__func__);
-    if ((flags & noIntern) == 0 && !findKnownMissing(response->certs)) NotImplemented_nid_no_patch(__func__);
+    if ((flags & noIntern) == 0 && !findKnownMissing(localResponse.certs)) NotImplemented_nid_no_patch(__func__);
     LibreSslPutError_nid_no_patch(39, 0xfff, 118);
     return 0;
 }
@@ -534,11 +544,6 @@ void* APS5_VABI X509_EXTENSION_get_data_nid_postfix(const void* extension) {
 void* APS5_VABI X509_EXTENSION_get_object_nid_postfix(const void* extension) {
     if (!extension) return nullptr;
     return ReadExtensionField<void*>(extension, offsetof(X509Extension, object), __func__);
-}
-
-int APS5_VABI X509_get_ext_d2i_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI X509_load_crl_file_nid_postfix(void) {

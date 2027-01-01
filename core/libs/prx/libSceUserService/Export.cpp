@@ -385,7 +385,6 @@ int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
  return USER_SERVICE_OK;
 }
 
-// The initial user is reported as logging in once per initialization; afterwards there are no user events.
 int APS5_VABI sceUserServiceGetEvent(SceUserServiceEvent* event) {
  std::lock_guard lock(userMutex);
  if (!initialized.load()) {
@@ -402,9 +401,7 @@ int APS5_VABI sceUserServiceGetEvent(SceUserServiceEvent* event) {
  const int savedError = errno;
  const bool copied = GuestCopyOut_nid_no_patch(event, &output, sizeof(output));
  errno = savedError;
- if (!copied) {
-  NotImplemented_nid_no_patch(__func__);
- }
+ if (!copied) GuestFault_nid_no_patch(__func__);
  eventQueue.pop_front();
  return USER_SERVICE_OK;
 }

@@ -225,6 +225,27 @@ int main() {
     RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(descriptor, payload, oversized, 0); }, EINVAL);
     RequirePosixFailure([&] { return read_nid_postfix(-1, buffer, oversized); }, EINVAL);
     RequirePosixFailure([&] { return write_nid_postfix(-1, payload, -1); }, EINVAL);
+    {
+        constexpr auto kernelEinval = static_cast<std::int32_t>(0x80020016u);
+        int ends[2]{};
+        const int null = sceKernelOpen("/dev/null", SCE_KERNEL_O_RDWR, 0);
+        Require(pipe_nid_postfix(ends) == 0 && null >= 0);
+        for (const auto count : {oversized, std::numeric_limits<std::size_t>::max()}) {
+            for (const int source : {descriptor, ends[0], null, 0, -1}) {
+                *guestErrno = EACCES;
+                Require(sceKernelRead(source, buffer, count) == kernelEinval && *guestErrno == EINVAL);
+                *guestErrno = EACCES;
+                Require(sceKernelPread(source, buffer, count, 0) == kernelEinval && *guestErrno == EINVAL);
+            }
+            for (const int target : {descriptor, ends[1], null, 1, -1}) {
+                *guestErrno = EACCES;
+                Require(sceKernelWrite(target, payload, count) == kernelEinval && *guestErrno == EINVAL);
+                *guestErrno = EACCES;
+                Require(sceKernelPwrite(target, payload, count, 0) == kernelEinval && *guestErrno == EINVAL);
+            }
+        }
+        Require(close_nid_postfix(ends[0]) == 0 && close_nid_postfix(ends[1]) == 0 && close_nid_postfix(null) == 0);
+    }
     RequirePosixFailure([&] { return pread_nid_postfix(-1, buffer, 1, 0); }, EBADF);
     RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(-1, payload, 1, 0); }, EBADF);
     RequirePosixFailure([&] { return pread_nid_postfix(descriptor, buffer, 1, -1); }, EINVAL);

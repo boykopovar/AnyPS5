@@ -396,7 +396,7 @@ std::optional<std::string> PendingImageKeys(GuestBlock& block, bool pipeAligned)
     ++ownKeyChecks;
     const auto& descriptor = image->Descriptor();
     if (descriptor.dccAddress != AddressOf(block.Keys()) || descriptor.dccPipeAligned != pipeAligned) return std::string(": its pending image was made for ") + (descriptor.dccPipeAligned ? "pipe-aligned" : "unaligned") + " keys";
-    if (!AgcDriver::Graphics::StorageImageServesKeys(*image, descriptor.dccAddress)) return std::string(": its pending image does not serve its own keys");
+    if (!AgcDriver::Graphics::StorageImageServesKeys(*image, {descriptor.dccAddress, descriptor.dccAlphaOnMsb})) return std::string(": its pending image does not serve its own keys");
     return std::nullopt;
 }
 
