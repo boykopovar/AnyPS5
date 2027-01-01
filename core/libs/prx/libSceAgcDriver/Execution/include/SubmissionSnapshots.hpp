@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -164,39 +165,59 @@ struct StalledProgress {
     std::uint64_t submitted = 0;
     std::uint64_t attempted = 0;
     bool sampled = false;
+    std::uint64_t stalled = 0;
+    std::uint64_t stalledMs = 0;
 };
 
 class StalledBatches {
 public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds StallTime{1000};
+
     StalledBatches() = default;
     StalledBatches(const StalledBatches&) = delete;
     StalledBatches& operator=(const StalledBatches&) = delete;
-    void NoteTimeout(std::uint64_t waited, std::uint64_t firstUnfinished) noexcept {
+    void NoteTimeout(std::uint64_t waited, std::uint64_t firstUnfinished, std::optional<Clock::time_point> at = std::nullopt) noexcept {
         if (waited == 0) return;
         std::lock_guard lock(mutex);
-        Advance(firstUnfinished);
+        Advance(firstUnfinished, at, false);
         if (firstUnfinished != 0 && firstUnfinished == firstUnfinishedSerial.load(std::memory_order_relaxed)) sampledSerial = firstUnfinished;
         if (waited >= firstUnfinishedSerial.load(std::memory_order_relaxed) && (waitedSerial == 0 || waited < waitedSerial)) waitedSerial = waited;
     }
-    void NoteReached(std::uint64_t completed) noexcept {
+    void NoteReached(std::uint64_t completed, std::optional<Clock::time_point> at = std::nullopt) noexcept {
         if (completed + 1 <= firstUnfinishedSerial.load(std::memory_order_relaxed)) return;
         std::lock_guard lock(mutex);
-        Advance(completed + 1);
+        Advance(completed + 1, at, true);
     }
     void NoteAttempted(std::uint64_t serial) noexcept {
         attemptedSerial.store(serial, std::memory_order_release);
     }
-    void NoteSubmitted(std::uint64_t serial) noexcept {
+    void NoteSubmitted(std::uint64_t serial, std::optional<Clock::time_point> at = std::nullopt) noexcept {
+        std::lock_guard lock(mutex);
         submittedSerial.store(serial, std::memory_order_release);
+        if (!outstandingSince && serial >= firstUnfinishedSerial.load(std::memory_order_relaxed)) outstandingSince = at ? *at : Clock::now();
     }
     StalledProgress Progress() const noexcept {
         std::lock_guard lock(mutex);
         const std::uint64_t firstUnfinished = firstUnfinishedSerial.load(std::memory_order_relaxed);
-        return {waitedSerial, firstUnfinished, submittedSerial.load(std::memory_order_acquire), attemptedSerial.load(std::memory_order_acquire), sampledSerial != 0 && sampledSerial == firstUnfinished};
+        return {waitedSerial, firstUnfinished, submittedSerial.load(std::memory_order_acquire), attemptedSerial.load(std::memory_order_acquire), sampledSerial != 0 && sampledSerial == firstUnfinished, stalledSerial, stalledMs};
     }
 private:
-    void Advance(std::uint64_t serial) noexcept {
-        if (serial <= firstUnfinishedSerial.load(std::memory_order_relaxed)) return;
+    void Advance(std::uint64_t serial, std::optional<Clock::time_point> at, bool keepStalled) noexcept {
+        const std::uint64_t unfinished = firstUnfinishedSerial.load(std::memory_order_relaxed);
+        if (serial <= unfinished) return;
+        const auto now = at ? *at : Clock::now();
+        const std::uint64_t submitted = submittedSerial.load(std::memory_order_relaxed);
+        if (keepStalled && unfinished != 0 && outstandingSince && now - *outstandingSince >= StallTime) {
+            stalledSerial = unfinished;
+            stalledMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - *outstandingSince).count());
+            submittedAtStall = submitted;
+        } else if (!keepStalled || serial > submittedAtStall + 1) {
+            stalledSerial = 0;
+            stalledMs = 0;
+        }
+        if (submitted >= serial) outstandingSince = now;
+        else outstandingSince.reset();
         firstUnfinishedSerial.store(serial, std::memory_order_relaxed);
         if (waitedSerial < serial) waitedSerial = 0;
         if (sampledSerial < serial) sampledSerial = 0;
@@ -204,6 +225,10 @@ private:
     mutable std::mutex mutex;
     std::uint64_t waitedSerial = 0;
     std::uint64_t sampledSerial = 0;
+    std::uint64_t stalledSerial = 0;
+    std::uint64_t stalledMs = 0;
+    std::uint64_t submittedAtStall = 0;
+    std::optional<Clock::time_point> outstandingSince;
     std::atomic<std::uint64_t> firstUnfinishedSerial{0};
     std::atomic<std::uint64_t> submittedSerial{0};
     std::atomic<std::uint64_t> attemptedSerial{0};

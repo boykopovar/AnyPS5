@@ -614,6 +614,7 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
         const std::uint64_t submitted = progress.submitted;
         std::uint64_t serial = 0;
         const char* why = "";
+        char stalledWhy[128];
         if (waited != 0 && firstUnfinished != 0 && firstUnfinished <= waited) {
             serial = firstUnfinished;
             why = progress.sampled ? "the first batch the GPU had not finished" : "the first batch not seen finished before a timed-out wait, inferred without a completion sample";
@@ -623,6 +624,10 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
         } else if (firstUnfinished != 0 && (submitted == 0 || firstUnfinished <= submitted)) {
             serial = firstUnfinished;
             why = "the first batch not yet seen finished";
+        } else if (progress.stalled != 0) {
+            serial = progress.stalled;
+            std::snprintf(stalledWhy, sizeof(stalledWhy), "not seen to advance for %llu ms, then reported finished with every later batch", static_cast<unsigned long long>(progress.stalledMs));
+            why = stalledWhy;
         }
         if (serial != 0 && holds(serial)) {
             DeviceFaultAppendBatchWork(lines, work, serial, why, progress);

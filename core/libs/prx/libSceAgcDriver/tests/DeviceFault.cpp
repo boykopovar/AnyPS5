@@ -1251,6 +1251,61 @@ void LastWorkLossBeforeTimeout() {
     Require(lines[1] == WorkLine(0x30, 6, token, 0x6000, "compute", "dispatch indirect"), "the batch not seen finished line changed");
 }
 
+void LastWorkStalledThenAllFinished() {
+    using namespace std::chrono_literals;
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::StalledBatches::Clock::time_point start{};
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 6, 0x40, 0x6000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 7, 0, 0x7000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 8, 0, 0x8000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(5, start);
+    stalled.NoteSubmitted(6, start);
+    stalled.NoteReached(5, start + 10ms);
+    stalled.NoteSubmitted(7, start + 20ms);
+    stalled.NoteReached(7, start + 5010ms);
+    stalled.NoteAttempted(8);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "a batch that stalled before every batch was reported finished is not reported");
+    Require(lines[0] == "[device-fault] last recorded work in batch 6 (not seen to advance for 5000 ms, then reported finished with every later batch; waited on 0, first unfinished 8, last submitted 7): 1 tokens on 1 queues, 2 tokens in later batches", "the stalled batch header changed");
+    Require(lines[1] == WorkLine(0x40, 6, token, 0x6000, "compute", "dispatch 1x1x1"), "the stalled batch line changed");
+}
+
+void StalledBatchForgotten() {
+    using namespace std::chrono_literals;
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::StalledBatches::Clock::time_point start{};
+    stalled.NoteSubmitted(1, start);
+    stalled.NoteReached(1, start + 5s);
+    Require(stalled.Progress().stalled == 0, "a batch of unknown order was taken for a stall");
+    stalled.NoteSubmitted(2, start + 60s);
+    stalled.NoteReached(2, start + 60s + 999ms);
+    Require(stalled.Progress().stalled == 0, "the idle time before a submit counted as a stall");
+    stalled.NoteSubmitted(3, start + 70s);
+    stalled.NoteSubmitted(4, start + 70s);
+    stalled.NoteReached(3, start + 71s);
+    Require(stalled.Progress().stalled == 3 && stalled.Progress().stalledMs == 1000, "a batch without progress for the stall time was not kept");
+    stalled.NoteReached(4, start + 71s + 1ms);
+    Require(stalled.Progress().stalled == 3, "a batch submitted before the stall ended cleared it");
+    stalled.NoteSubmitted(5, start + 71s + 2ms);
+    Require(stalled.Progress().stalled == 3, "a submit cleared the stall before it finished");
+    stalled.NoteReached(5, start + 71s + 3ms);
+    Require(stalled.Progress().stalled == 0 && stalled.Progress().stalledMs == 0, "a batch submitted after the stall finished and did not clear it");
+    stalled.NoteSubmitted(6, start + 80s);
+    stalled.NoteSubmitted(7, start + 80s);
+    stalled.NoteTimeout(7, 6, start + 85s);
+    Require(stalled.Progress().stalled == 0 && stalled.Progress().sampled, "a timed-out wait without progress ended the stall");
+    stalled.NoteReached(7, start + 86s);
+    Require(stalled.Progress().stalled == 6 && stalled.Progress().stalledMs == 6000 && stalled.Progress().waited == 0, "a timed-out wait that ends with every batch finished lost the stalled batch");
+    stalled.NoteSubmitted(8, start + 90s);
+    stalled.NoteSubmitted(9, start + 90s);
+    stalled.NoteSubmitted(10, start + 90s);
+    stalled.NoteTimeout(10, 10, start + 95s);
+    Require(stalled.Progress().stalled == 0 && stalled.Progress().sampled, "a batch that finished before a later one was seen unfinished counted as stalled");
+    stalled.NoteReached(10, start + 97s);
+    Require(stalled.Progress().stalled == 10 && stalled.Progress().stalledMs == 2000, "the batch a timed-out wait saw unfinished was not kept");
+}
+
 void LastWorkInferredFirstUnfinished() {
     const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
     AgcDriver::StalledBatches stalled;
@@ -1372,6 +1427,8 @@ int main() {
         LastWorkLossBeforeTimeout();
         LastWorkFullBatchBound();
         LastWorkInferredFirstUnfinished();
+        LastWorkStalledThenAllFinished();
+        StalledBatchForgotten();
         LastWorkSubmitAttempt();
         EffectiveBracketFromCheckpoint();
     } catch (const std::exception& error) {
