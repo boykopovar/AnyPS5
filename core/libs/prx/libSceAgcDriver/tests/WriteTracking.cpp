@@ -2942,6 +2942,17 @@ void CheckImportWindowOverAlias() {
         const auto synced = CollectWritesUncached(low, 2 * Block);
         Require(synced != 0, "the aliased import window is not collected");
         Require(ImportWatched(high, Block, [&] {
+            bytes[0x100] = 0x11;
+            return true;
+        }, true, false), "the aliased import window touch import failed");
+        Require(!WrittenSince(high, Block, synced) && !WrittenSince(low, Block, synced), "a page an import window resolved without changing its bytes reads as stored at one of its views");
+        Require(ImportWatched(high, Block, [&] {
+            reinterpret_cast<volatile std::uint8_t*>(high)[0x100] = 0x11;
+            return mprotect(reinterpret_cast<void*>(low), Block, PROT_NONE) == 0;
+        }, true, false), "the import window touch import beside an unreadable view failed");
+        Require(mprotect(reinterpret_cast<void*>(low), Block, PROT_READ | PROT_WRITE) == 0, "cannot make the import window alias readable again");
+        Require(!WrittenSince(high, Block, synced) && !WrittenSince(low, Block, synced), "a page an import window resolved reads as stored while its other view is unreadable");
+        Require(ImportWatched(high, Block, [&] {
             bytes[0x100] = 0x22;
             return true;
         }, true, false), "the aliased import window import failed");

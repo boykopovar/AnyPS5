@@ -126,7 +126,7 @@ int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, u
                 block[4] ^= static_cast<unsigned char>((step >> 24) & 0xff);
             }
             std::memcpy(block + 8, chunk, 8);
-            AES_decrypt_nid_postfix(block, block, &schedule);
+            AesDecryptBlock_nid_no_patch(block, block, &schedule);
             std::memcpy(chunk, block + 8, 8);
         }
     }
