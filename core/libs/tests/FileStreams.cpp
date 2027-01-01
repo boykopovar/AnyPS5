@@ -3029,6 +3029,56 @@ static void CheckClosedAliasesKeepPositionedWriteAcrossReopen(const std::string&
 #endif
 }
 
+static void CheckSharedGatePositionedStateRace(const std::string& base) {
+#ifdef __GLIBC__
+    const std::string first = base + ".positioned-race.first";
+    const std::string second = base + ".positioned-race.second";
+    auto seed = [](const std::string& path) {
+        FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
+        Require(stream != nullptr && fputs_nid_postfix("0123456789abcdef", stream) >= 0 && fclose_nid_postfix(stream) == 0,
+            "Seeding a positioned-state race file");
+    };
+    seed(first);
+    seed(second);
+    std::FILE* const native = std::tmpfile();
+    Require(native != nullptr, "Creating a shared native stream for the positioned-state race");
+    FileStream a(native);
+    FileStream b(native);
+    Require(fclose_nid_postfix(&a) == 0 && !a.IsOpen() && !b.IsOpen(), "Closing the shared stream before the positioned-state race");
+    Require(freopen_nid_postfix(first.c_str(), "r+b", &a) == &a, "Reopening the first alias for the positioned-state race");
+    Require(freopen_nid_postfix(second.c_str(), "r+b", &b) == &b, "Reopening the second alias for the positioned-state race");
+    std::barrier start(2);
+    std::array<std::exception_ptr, 2> failures{};
+    const auto run = [&](FileStream* stream, std::exception_ptr& failure) {
+        start.arrive_and_wait();
+        try {
+            for (int i = 0; i < 30000; ++i) {
+                Require(fseek_nid_postfix(stream, i & 7, SEEK_SET) == 0, "Seeking during the positioned-state race");
+                Require(putc_unlocked_nid_postfix('a' + (i & 15), stream) == 'a' + (i & 15),
+                    "First unlocked write during the positioned-state race");
+                Require(putc_unlocked_nid_postfix('A' + (i & 15), stream) == 'A' + (i & 15),
+                    "Second unlocked write during the positioned-state race");
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    };
+    std::thread firstThread([&] { run(&a, failures[0]); });
+    std::thread secondThread([&] { run(&b, failures[1]); });
+    firstThread.join();
+    secondThread.join();
+    for (const auto& failure : failures) {
+        if (failure) std::rethrow_exception(failure);
+    }
+    Require(fclose_nid_postfix(&a) == 0 && fclose_nid_postfix(&b) == 0,
+        "Closing the reopened aliases after the positioned-state race");
+    Require(std::remove(first.c_str()) == 0 && std::remove(second.c_str()) == 0,
+        "Removing the positioned-state race files");
+#else
+    static_cast<void>(base);
+#endif
+}
+
 static void CheckAliasSynchronizationSkipsLaterRegistrations() {
     FileStream stream(std::tmpfile());
     FileStream alias(stream.GetHandle());
@@ -3319,6 +3369,7 @@ int main(int argc, char** argv) {
     CheckPushbackStateAfterAliasReopen();
     CheckAliasPositionedWriteAfterRead(argv[1]);
     CheckClosedAliasesKeepPositionedWriteAcrossReopen(argv[1]);
+    CheckSharedGatePositionedStateRace(argv[1]);
     CheckAliasSynchronizationSkipsLaterRegistrations();
     CheckUpdateStreamReadsAfterWrites(argv[1]);
     CheckUnbufferedStreamReadsAfterWrites(argv[1]);

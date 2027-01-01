@@ -149,6 +149,7 @@ struct FileStreamGate {
         const char* pointer = nullptr;
         const char* end = nullptr;
     };
+    std::mutex positionedReadsMutex;
     std::map<std::FILE*, PositionedRead> positionedReads;
 #endif
 };
@@ -280,20 +281,25 @@ public:
 #ifdef __GLIBC__
     void ClearPositionedFor(std::FILE* native) {
         if (!_gate_nid_no_patch || !native) return;
+        std::lock_guard<std::mutex> lock(_gate_nid_no_patch->positionedReadsMutex);
         _gate_nid_no_patch->positionedReads.erase(native);
     }
     void ClearPositioned() { ClearPositionedFor(LoadHandleAtomic_nid_no_patch()); }
     void NotePositioned() {
         auto* native = LoadHandleAtomic_nid_no_patch();
         if (!native || !_gate_nid_no_patch) return;
-        if (!::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr) {
-            _gate_nid_no_patch->positionedReads[native] = {native->_IO_read_base, native->_IO_read_ptr, native->_IO_read_end};
+        const bool positioned = !::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr;
+        const FileStreamGate::PositionedRead record{native->_IO_read_base, native->_IO_read_ptr, native->_IO_read_end};
+        std::lock_guard<std::mutex> lock(_gate_nid_no_patch->positionedReadsMutex);
+        if (positioned) {
+            _gate_nid_no_patch->positionedReads[native] = record;
         } else {
-            ClearPositionedFor(native);
+            _gate_nid_no_patch->positionedReads.erase(native);
         }
     }
     bool PositionedSinceReadUnlocked(std::FILE* native) const {
         if (!native || !_gate_nid_no_patch) return false;
+        std::lock_guard<std::mutex> lock(_gate_nid_no_patch->positionedReadsMutex);
         const auto& positionedReads = _gate_nid_no_patch->positionedReads;
         const auto entry = positionedReads.find(native);
         if (entry == positionedReads.end()) return false;
