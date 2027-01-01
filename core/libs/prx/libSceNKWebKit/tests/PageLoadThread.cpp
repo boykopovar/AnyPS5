@@ -284,6 +284,19 @@ bool IsArriving(const Scene& scene) {
     return shown && shown->transfer;
 }
 
+void TestAlternatePageOfAnotherThread() {
+    server->Serve("unreadable.css", {PageOf(kUnreadableSheet, "Content-Type: text/css\r\n")});
+    NetworkScene scene;
+    scene.onStart = [](Scene& started) { WKPageStopLoading(started.page); };
+    scene.onFail = [](Scene& failed) { std::thread([&] { LoadAlternate(failed, "<title>1</title><link rel=stylesheet href=unreadable.css>", server->root); }).join(); };
+    scene.Load("file:///page/missing.html");
+    Require(NetworkScene::NextStop() != "no stop");
+    scene.Take();
+    std::thread([&] { LoadAlternate(scene, "<title>2</title>", server->root); }).join();
+    scene.RunUntil({"\nfinish"});
+    RequireText(TitleOf(scene), "2");
+}
+
 void TestEndsOnAnotherThread() {
     server->Serve("silent", {Reply{"", true}});
     for (const std::string address : {"slow", "asked"}) server->Serve(address, {PartOf("<title>Slow</title>", true)});
@@ -334,5 +347,5 @@ void TestEndsOnAnotherThread() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCallsOfAnotherThread, &TestLoadsThatInterruptEachOther, &TestStateClientOfAnotherThread, &TestSchemesOfOtherThreads, &TestAnswersOfAnotherThread, &TestProcessSwapOfAnotherThread, &TestEndsOnAnotherThread});
+    RunNetworkTests({&TestCallsOfAnotherThread, &TestLoadsThatInterruptEachOther, &TestStateClientOfAnotherThread, &TestSchemesOfOtherThreads, &TestAnswersOfAnotherThread, &TestProcessSwapOfAnotherThread, &TestAlternatePageOfAnotherThread, &TestEndsOnAnotherThread});
 }

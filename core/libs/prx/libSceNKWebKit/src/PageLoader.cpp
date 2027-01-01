@@ -778,7 +778,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
 }
 
 void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function) {
-    if (page.isClosed || isLoadingAlternateHTMLForFailedLoad) return;
+    if (page.isClosed || Locked(page.loadStateMutex, [this] { return isLoadingAlternateHTMLForFailedLoad; })) return;
     const auto protectedPage = Retained<Page>::Share(&page);
     if (baseURL.empty()) baseURL = "about:blank";
     const auto load = loadOfData(data, "text/html", encoding, baseURL, function);
@@ -786,8 +786,10 @@ void PageLoader::LoadAlternateHTML(const std::vector<std::uint8_t>& data, const 
     if (unreachable && !unreachable->empty()) load->unreachableURL = unreachable;
 
     const MessageHold hold({link});
-    isLoadingAlternateHTMLForFailedLoad = isHandlingFailedLoad;
-    if (isHandlingFailedLoad) alternateLoadForFailedLoad = load;
+    Locked(page.loadStateMutex, [&] {
+        isLoadingAlternateHTMLForFailedLoad = isHandlingFailedLoad;
+        if (isHandlingFailedLoad) alternateLoadForFailedLoad = load;
+    });
     stepOf(load, [&](PageLoader&) {
         if (!hasRunningProcess()) launchProcess(function);
         assumeReadAccess(baseURL);
@@ -1229,7 +1231,10 @@ PageLoader::Message PageLoader::stepOf(const Load& load, Message step) {
         try {
             step(loader);
         } catch (...) {
-            if (loader.alternateLoadForFailedLoad.lock() == load) loader.isLoadingAlternateHTMLForFailedLoad = false;
+            Locked(loader.page.loadStateMutex, [&] {
+                const auto& alternate = loader.alternateLoadForFailedLoad;
+                if (!alternate.owner_before(load) && !load.owner_before(alternate)) loader.isLoadingAlternateHTMLForFailedLoad = false;
+            });
             throw;
         }
     };
@@ -1639,7 +1644,7 @@ void PageLoader::didFailProvisionalLoad(const Load& load, const LoadError& reaso
     frame->unreachableURL = frame->lastUnreachableURL;
 
     pageLoadState.CommitChanges();
-    isHandlingFailedLoad = true;
+    Locked(page.loadStateMutex, [this] { isHandlingFailedLoad = true; });
     const auto failure = Make<Error>(reason.domain, reason.code, reason.description, reason.address.value_or(load->requestURL));
     FirstError error;
     error.Keep([&] {
@@ -1650,7 +1655,7 @@ void PageLoader::didFailProvisionalLoad(const Load& load, const LoadError& reaso
             navigationClient.didFailProvisionalNavigation(&page, load->navigation.Get(), failure.Get(), nullptr, navigationClient.base.clientInfo);
         }
     });
-    isHandlingFailedLoad = false;
+    Locked(page.loadStateMutex, [this] { isHandlingFailedLoad = false; });
     error.Throw();
 }
 
@@ -1699,7 +1704,7 @@ void PageLoader::didFinishLoad(const Load& load) {
             else callNavigationClient(&WKPageNavigationClientV0::didFinishNavigation, load);
         });
         error.Keep([this] { reportPageLoadResult(LoadResult::Succeeded); });
-        isLoadingAlternateHTMLForFailedLoad = false;
+        Locked(page.loadStateMutex, [this] { isLoadingAlternateHTMLForFailedLoad = false; });
         error.Throw();
     };
     const bool tellsClientInTransaction = ProgramWebKitVersion() == WebKitVersion::V610;
