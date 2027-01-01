@@ -448,6 +448,29 @@ void LdsRuntimeType2Faults(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void RuntimeStoreAfterDiscardedLoadFaults(AgcDriver::VulkanDevice& device) {
+    auto code = Code;
+    code[5] = 0x80000201u;
+    std::array<std::uint32_t, 8> userData{};
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.target.runtimeBufferDescriptors = true;
+    request.useCache = false;
+    request.shader.code = code;
+    request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+    for (const std::uint32_t type : {2u, 3u}) {
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = (type << 30u) | (0x16u << 12u) | 0x02acu;
+        std::copy(input.begin(), input.end(), userData.begin());
+        const auto result = ShaderRecompiler::Recompile(request);
+        StderrCapture log;
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        const auto text = log.Finish();
+        const auto reason = std::string("reason=") + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor));
+        Require(text.find("BDA access failed") != std::string::npos && text.find(reason) != std::string::npos, "a store through a runtime type-" + std::to_string(type) + " V# did not fault as an invalid descriptor after a load through the same V#");
+    }
+}
+
 void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
     constexpr std::array<std::uint32_t, 8> formattedCode{0x7e0202ffu, 0x12345678u, 0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
     constexpr std::size_t BlockBytes = 65536;
@@ -788,6 +811,7 @@ int main(int argc, char** argv) {
         ScalarReads(*device);
         DiscardedFormattedLoad(*device);
         LdsRuntimeType2Faults(*device);
+        RuntimeStoreAfterDiscardedLoadFaults(*device);
         RuntimeDiscardedLoads(*device);
         DisabledDescriptors(*device);
         DisabledMultiwordLoads(*device);

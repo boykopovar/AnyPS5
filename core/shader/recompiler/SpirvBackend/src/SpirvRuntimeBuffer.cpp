@@ -261,7 +261,7 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
             invalid = Binary(state, spv::OpLogicalOr, TypeBool(state), invalid, addTid);
         }
     }
-    const bool covered = memory.gpuDescriptor && memory.kind != ResourceKind::ScalarBuffer && faultCheckCovered(state, faultCheckKey(context, instruction, 8u), guard);
+    const bool covered = memory.gpuDescriptor && memory.kind != ResourceKind::ScalarBuffer && faultCheckCovered(state, faultCheckKey(context, instruction, preserveDisabledType ? 7u : 8u), guard);
     const auto faultInvalid = preserveDisabledType ? both(state, Unary(state, spv::OpLogicalNot, TypeBool(state), discardedType), invalid) : invalid;
     if (memory.gpuDescriptor && !covered) faultIf(context, instruction, faultInvalid, base, 0u, BdaAbi::FaultReason::InvalidDescriptor);
     auto baseHigh = runtime ? word1 : context.Arg(*handle, 1u);
