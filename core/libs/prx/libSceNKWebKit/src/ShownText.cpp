@@ -51,8 +51,17 @@ std::size_t LengthOf(std::u16string_view text) {
     return static_cast<std::size_t>(std::ranges::count_if(text, [](char16_t unit) { return !IsSpaceUnit(unit); }));
 }
 
+std::u16string WithoutComments(std::u16string text) {
+    for (auto start = text.find(u"/*"); start != std::u16string::npos; start = text.find(u"/*", start)) {
+        const auto end = text.find(u"*/", start + 2);
+        text.replace(start, end == std::u16string::npos ? end : end + 2 - start, u" ");
+    }
+    return text;
+}
+
 std::optional<std::u16string> ValueInStyle(const Element& element, std::u16string_view property, bool (*isValid)(std::u16string_view)) {
-    const auto style = Lowered(ValueOf(element, NodeName::styleAttr));
+    const auto style = WithoutComments(Lowered(ValueOf(element, NodeName::styleAttr)));
+    bool isImportant = false;
     std::optional<std::u16string> value;
     for (std::u16string_view rest = style; !rest.empty();) {
         const auto declaration = rest.substr(0, rest.find(u';'));
@@ -60,8 +69,12 @@ std::optional<std::u16string> ValueInStyle(const Element& element, std::u16strin
         const auto colon = declaration.find(u':');
         if (colon == std::u16string_view::npos || Trimmed(declaration.substr(0, colon)) != property) continue;
         const auto text = declaration.substr(colon + 1);
-        const auto found = Trimmed(text.substr(0, text.find(u'!')));
-        if (isValid(found)) value = found;
+        const auto mark = text.find(u'!');
+        const bool isMarked = mark != std::u16string_view::npos;
+        const auto found = Trimmed(text.substr(0, mark));
+        if (!isValid(found) || (isMarked ? Trimmed(text.substr(mark + 1)) != u"important" : isImportant)) continue;
+        value = found;
+        isImportant = isMarked;
     }
     return value;
 }
@@ -98,7 +111,7 @@ bool HasHiddenAttribute(const Element& element) {
 }
 
 bool IsHiddenRoot(const Element* element) {
-    return element && (IsNotDisplayed(*element, HasHiddenAttribute(*element)) || DisplayOf(*element) == u"contents" || IsInvisible(*element) || IsTransparent(*element));
+    return element && (IsNotDisplayed(*element, HasHiddenAttribute(*element)) || IsInvisible(*element) || IsTransparent(*element));
 }
 
 bool HidesItsChildren(const Element& element) {
@@ -166,7 +179,7 @@ bool ShownText::hidesItself(const Element& element) {
 
 ShownText::ShownText(const Dom::Document& document, std::size_t moreThan) {
     const auto* body = Dom::BodyOf(document);
-    isPageHidden = IsHiddenRoot(body ? Dom::ParentElement(*body) : nullptr) || IsHiddenRoot(body);
+    isPageHidden = IsHiddenRoot(body ? Dom::ParentElement(*body) : nullptr) || IsHiddenRoot(body) || (body && DisplayOf(*body) == u"contents");
     std::size_t length = 0;
     const auto* node = Dom::FirstChild(document);
     for (; node && length <= moreThan; ++steps) {
