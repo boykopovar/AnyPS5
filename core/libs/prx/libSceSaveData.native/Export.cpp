@@ -1238,9 +1238,9 @@ static bool backup_file_readable(const std::filesystem::path& path) {
     if (!file) {
         return false;
     }
-    char chunk[BACKUP_READ_CHUNK];
+    const auto chunk = std::make_unique_for_overwrite<char[]>(BACKUP_READ_CHUNK);
     while (file) {
-        file.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
+        file.read(chunk.get(), static_cast<std::streamsize>(BACKUP_READ_CHUNK));
         if (file.bad()) {
             return false;
         }
@@ -1324,13 +1324,13 @@ static bool same_file_bytes(const std::filesystem::path& left, const std::filesy
     if (!leftFile || !rightFile) {
         return false;
     }
-    char leftChunk[BACKUP_READ_CHUNK];
-    char rightChunk[BACKUP_READ_CHUNK];
+    const auto leftChunk = std::make_unique_for_overwrite<char[]>(BACKUP_READ_CHUNK);
+    const auto rightChunk = std::make_unique_for_overwrite<char[]>(BACKUP_READ_CHUNK);
     while (leftFile && rightFile) {
-        leftFile.read(leftChunk, static_cast<std::streamsize>(sizeof(leftChunk)));
-        rightFile.read(rightChunk, static_cast<std::streamsize>(sizeof(rightChunk)));
+        leftFile.read(leftChunk.get(), static_cast<std::streamsize>(BACKUP_READ_CHUNK));
+        rightFile.read(rightChunk.get(), static_cast<std::streamsize>(BACKUP_READ_CHUNK));
         if (leftFile.bad() || rightFile.bad() || leftFile.gcount() != rightFile.gcount() ||
-            std::memcmp(leftChunk, rightChunk, static_cast<std::size_t>(leftFile.gcount())) != 0) {
+            std::memcmp(leftChunk.get(), rightChunk.get(), static_cast<std::size_t>(leftFile.gcount())) != 0) {
             return false;
         }
     }
