@@ -429,10 +429,10 @@ void ReleaseMarkedNumber(int number) {
     if (number >= 0 && number < GuestSocketDescriptorLimit) releasingNumbers.reset(static_cast<std::size_t>(number));
 }
 int Install(std::shared_ptr<Socket> socket) {
+    std::lock_guard lock(socketsMutex);
     const int number = ReserveNumber(socket->value);
     if (number < 0) return -1;
     try {
-        std::lock_guard lock(socketsMutex);
         sockets.insert_or_assign(number, std::move(socket));
     } catch (const std::bad_alloc&) {
         ReleaseNumber(number);
@@ -1095,6 +1095,7 @@ constexpr int FileAccessInformationClass = 8;
 constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
+constexpr int PipeQueryAttempts = 8;
 bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -1104,10 +1105,11 @@ bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, P
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) >= 0;
 }
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
-    if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
-    if (QueryPipeHandle(handle, function, access, pipe)) return true;
-    if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    for (int attempt = 0; attempt < PipeQueryAttempts; ++attempt) {
+        const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+        if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        if (QueryPipeHandle(handle, function, access, pipe)) return true;
+    }
     throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
 }
 bool PipeReadiness(int descriptor, short events, short& revents) {
@@ -4242,7 +4244,7 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 #endif
 
 #ifdef _WIN32
-static bool HostNullDevice(HANDLE handle) {
+static bool HostNullOrClosedDevice(HANDLE handle) {
     struct DeviceInformation {
         ULONG type;
         ULONG characteristics;
@@ -4250,12 +4252,14 @@ static bool HostNullDevice(HANDLE handle) {
     using QueryVolumeInformation = LONG(NTAPI*)(HANDLE, PipeIoStatus*, void*, ULONG, int);
     constexpr int DeviceInformationClass = 4;
     constexpr ULONG NullDeviceType = 0x15;
+    constexpr LONG InvalidHandleStatus = static_cast<LONG>(0xC0000008);
     static const auto query = reinterpret_cast<QueryVolumeInformation>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile")));
     if (!query) throw std::runtime_error("poll: NtQueryVolumeInformationFile is unavailable");
     PipeIoStatus status{};
     DeviceInformation device{};
-    return query(handle, &status, &device, sizeof(device), DeviceInformationClass) >= 0 && device.type == NullDeviceType;
+    const LONG result = query(handle, &status, &device, sizeof(device), DeviceInformationClass);
+    return result == InvalidHandleStatus || (result >= 0 && device.type == NullDeviceType);
 }
 
 static bool PollUnsupported(int descriptor) {
@@ -4263,7 +4267,8 @@ static bool PollUnsupported(int descriptor) {
     const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE) return false;
     const DWORD type = GetFileType(handle);
-    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
+    if (type == FILE_TYPE_UNKNOWN && GetLastError() == ERROR_INVALID_HANDLE) return false;
+    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullOrClosedDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
 }
 
 static bool PollKindRecorded(int descriptor) {
@@ -4666,6 +4671,12 @@ extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descrip
 extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
     g_waitEnteredForTests.store(hook);
 }
+
+#ifdef _WIN32
+bool GuestSockets::PollUnsupported(int descriptor) {
+    return ::PollUnsupported(descriptor);
+}
+#endif
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
     if (length == 0) return IsOpen(descriptor) ? 0 : Fail(9);

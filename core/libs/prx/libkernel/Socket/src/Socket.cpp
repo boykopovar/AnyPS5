@@ -42,6 +42,9 @@ constexpr int SelectWaitMilliseconds = SelectPollSliceMilliseconds;
 #else
 constexpr int SelectWaitMilliseconds = 100;
 #endif
+#ifdef _WIN32
+constexpr unsigned long long SelectRetryMicroseconds = 100;
+#endif
 constexpr std::size_t SelectScanBytes = 4096;
 
 struct GuestTimeval {
@@ -313,6 +316,12 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
                     *__error_nid_postfix() = GuestEbadf;
                     return -1;
                 }
+#ifdef _WIN32
+                if (!GuestSockets::PollUnsupported(entry.descriptor)) {
+                    PreciseSleepUs(SelectRetryMicroseconds);
+                    return SelectDescriptors(nfds, readfds, writefds, exceptfds, timeout);
+                }
+#endif
                 throw std::runtime_error("select: descriptor " + std::to_string(entry.descriptor) + " is neither a socket, a pipe, a file, a directory nor a kqueue");
             }
             groups.push_back(std::move(hosts));
