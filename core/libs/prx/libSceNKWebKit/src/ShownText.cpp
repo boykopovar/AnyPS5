@@ -51,12 +51,14 @@ std::size_t LengthOf(std::u16string_view text) {
     return static_cast<std::size_t>(std::ranges::count_if(text, [](char16_t unit) { return !IsSpaceUnit(unit); }));
 }
 
-std::u16string WithoutComments(std::u16string text) {
-    for (auto start = text.find(u"/*"); start != std::u16string::npos; start = text.find(u"/*", start)) {
+std::u16string WithoutComments(std::u16string_view text) {
+    std::u16string kept;
+    for (auto start = text.find(u"/*"); start != std::u16string_view::npos; start = text.find(u"/*")) {
+        kept.append(text.substr(0, start)) += u' ';
         const auto end = text.find(u"*/", start + 2);
-        text.replace(start, end == std::u16string::npos ? end : end + 2 - start, u" ");
+        text.remove_prefix(end == std::u16string_view::npos ? text.size() : end + 2);
     }
-    return text;
+    return kept.append(text);
 }
 
 std::optional<std::u16string> ValueInStyle(const Element& element, std::u16string_view property, bool (*isValid)(std::u16string_view)) {

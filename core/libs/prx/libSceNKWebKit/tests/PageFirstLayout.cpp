@@ -113,6 +113,18 @@ void AddSheets(PageFiles& files, std::vector<DocumentFile> found) {
     }
 }
 
+void TestManyComments() {
+    std::string page = "<!doctype html>" + Sheets(kPrint) + "<body style='";
+    for (int count = 0; count < 2000000; ++count) page += "/**/";
+    page += "opacity:0'><p>" + Letters(kLittleText + 1);
+    DocumentReader reader({{}, {}, Dom::ParseUrl({}, WtfAbi::MakeString(u"http://a.test/")), true, u"text/html"}, {{}, false, true}, nullptr, "First layout tests");
+    reader.Read(std::vector<std::uint8_t>(page.begin(), page.end()), true);
+    PageFiles files("First layout tests", 1);
+    AddSheets(files, files.finder.FindNew(reader.TakePlacedElements()));
+    std::fputs("libSceNKWebKit first layout: nothing after this line means that comments in a style attribute take too long\n", stderr);
+    if (!files.HoldsLayout(reader.Document(), false)) std::abort();
+}
+
 void TestFirstLayout() {
     for (const auto& row : Rows()) {
         const std::string page = "<!doctype html>" + row.body;
@@ -139,5 +151,6 @@ int main() {
         ProgramSdk::Use(program);
         TestFirstLayout();
     }
+    TestManyComments();
     return 0;
 }
