@@ -10645,13 +10645,11 @@ void verifyBindlessHeapLowering() {
     auto runtimeSamplerRequest = TableRequest(runtimeSamplerCode, nestedUserData);
     runtimeSamplerRequest.context.compute = nestedRequest.context.compute;
     runtimeSamplerRequest.target.bindlessImages = true;
-    std::string refusal;
-    try {
-        static_cast<void>(CompileTable(runtimeSamplerRequest));
-    } catch (const std::exception& error) {
-        refusal = error.what();
-    }
-    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime S# address on a nested table was not refused by the resource analysis: " + refusal).c_str());
+    const auto runtimePair = [&](const RecompileRequest& request, const char* message) {
+        const auto compiled = CompileTable(request);
+        require(compiled.result && compiled.result->bindlessHeap && compiled.result->bindlessTables.empty() && TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr && TableBinding(*compiled.result, DescriptorRole::SamplerTable) == nullptr, message);
+    };
+    runtimePair(runtimeSamplerRequest, "bindless heap lowering: a nested image table paired with a runtime S# address is not read from the bindless heap");
 
     for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[entry & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
     const std::array<std::uint32_t, 4> paletteSampler{0x92u, (4u * 256u) << 12u, 0u, 0u};
@@ -10683,13 +10681,7 @@ void verifyBindlessHeapLowering() {
     auto runtimeImageNestedSamplerRequest = TableRequest(runtimeImageNestedSamplerCode, nestedUserData);
     runtimeImageNestedSamplerRequest.context.compute = nestedRequest.context.compute;
     runtimeImageNestedSamplerRequest.target.bindlessImages = true;
-    refusal.clear();
-    try {
-        static_cast<void>(CompileTable(runtimeImageNestedSamplerRequest));
-    } catch (const std::exception& error) {
-        refusal = error.what();
-    }
-    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+    runtimePair(runtimeImageNestedSamplerRequest, "bindless heap lowering: a runtime T# address paired with a nested sampler table is not read from the bindless heap");
 }
 
 void* lowGcnMemory(std::size_t bytes) {

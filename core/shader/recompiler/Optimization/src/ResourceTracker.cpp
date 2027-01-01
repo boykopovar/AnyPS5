@@ -1015,7 +1015,7 @@ private:
         return true;
     }
 
-    bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, bool dynamic, TableColumnPlan& plan, bool buffer = false) {
+    bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, bool dynamic, TableColumnPlan& plan, bool buffer = false, bool runtimeOnly = false) {
         const auto expected = buffer ? IrOpcode::GetBufferResource : sampler ? IrOpcode::GetSamplerResource : IrOpcode::GetImageResource;
         const std::uint32_t width = sampler || buffer ? 4u : 8u;
         if (handle.Opcode() != expected || handle.ArgumentCount() != width) {
@@ -1167,6 +1167,7 @@ private:
             std::uint32_t badDword = 0;
             return !ValidateSource(direct, badDword) && MakeDynamicColumn(handle, *heapHandle, sampler, words, first, address, offset, folded ? baseAddend : 0u, folded ? carry : 0u, plan);
         };
+        if (runtimeOnly) return runtimeAddress();
         if (address && immediateU32(offset, descriptorOffset)) {
             if (TryMakeIndirectColumn(handle, *heapHandle, sampler, words, descriptorOffset, first, plan)) return true;
             plan.hopReads.clear();
@@ -2132,6 +2133,11 @@ private:
             return true;
         }
         TableColumnPlan plan;
+        if (dynamic && std::ranges::find(m_runtimeHandles, &handle) != m_runtimeHandles.end() && TryMakeTableColumn(handle, sampler, r128, dynamic, plan, false, true)) {
+            m_tableColumns.push_back(std::move(plan));
+            return true;
+        }
+        plan = {};
         if (!TryMakeTableColumn(handle, sampler, r128, dynamic, plan)) {
             return false;
         }
@@ -3309,6 +3315,13 @@ private:
         const auto reads = m_tablePlanningReads;
         const auto memory = m_tablePlanningMemory;
         PlanTableColumnPass();
+        while (MarkRuntimePairs()) {
+            m_sources = sources;
+            m_tableColumns = columns;
+            m_tablePlanningReads = reads;
+            m_tablePlanningMemory = memory;
+            PlanTableColumnPass();
+        }
         while (!PlannedWithinLimits()) {
             const auto group = LargestSelectedGroup();
             if (group.empty()) {
@@ -3321,6 +3334,26 @@ private:
             m_tablePlanningMemory = memory;
             PlanTableColumnPass();
         }
+    }
+
+    bool MarkRuntimePairs() {
+        const auto nested = [&](const TableColumnPlan& plan) {
+            const auto& column = *m_sources[plan.source].tableColumn;
+            return !plan.dynamic && (TableSource(column.heapSource) || column.pointerKeyed);
+        };
+        const auto count = m_runtimeHandles.size();
+        for (auto& block : m_program.Blocks()) {
+            for (IrValue* inst : block->Instructions()) {
+                const auto info = ImageOpcodeInfoOf(inst->Opcode());
+                if (!info.needsSampler || info.access == ImageAccess::None || inst->ArgumentCount() < 2u) continue;
+                const auto* image = FindTableColumn(*inst->Argument(0)->Resolve());
+                const auto* sampler = FindTableColumn(*inst->Argument(1)->Resolve());
+                if (image == nullptr || sampler == nullptr) continue;
+                const auto* mixed = image->dynamic && nested(*sampler) ? sampler : sampler->dynamic && nested(*image) ? image : nullptr;
+                if (mixed != nullptr && std::ranges::find(m_runtimeHandles, mixed->handle) == m_runtimeHandles.end()) m_runtimeHandles.push_back(mixed->handle);
+            }
+        }
+        return m_runtimeHandles.size() != count;
     }
 
     bool PlannedWithinLimits() {
@@ -4304,6 +4337,7 @@ private:
     std::vector<const IrValue*> m_tablePlanningReads;
     std::vector<std::uint32_t> m_tablePlanningMemory;
     std::vector<const IrValue*> m_unselectedHandles;
+    std::vector<const IrValue*> m_runtimeHandles;
     std::vector<const IrValue*> m_foldedHandles;
     struct EdgeSelectorEntry {
         IrBlock* block = nullptr;
