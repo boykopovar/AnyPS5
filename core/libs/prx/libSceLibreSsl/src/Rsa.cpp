@@ -1805,9 +1805,11 @@ int APS5_VABI RSA_sign_nid_postfix(int type, const unsigned char* digest, unsign
 
 int LibreSslRsaVerify_nid_no_patch(int type, const unsigned char* digest, unsigned int digestLength, const unsigned char* signature, unsigned int signatureLength, LibreSslRsa* rsa) {
     if (!rsa) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
-    if (rsa->flags & RsaFlagSignVerify) {
-        if (!rsa->meth) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
-        if (rsa->meth->verify) return reinterpret_cast<RsaVerify>(rsa->meth->verify)(type, digest, digestLength, signature, signatureLength, rsa);
+    const LibreSslRsa localRsa = CopyGuestRecord(rsa, "RSA_verify_nid_postfix", "RSA");
+    if (localRsa.flags & RsaFlagSignVerify) {
+        if (!localRsa.meth) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
+        const LibreSslRsaMethod method = CopyGuestRecord(localRsa.meth, "RSA_verify_nid_postfix", "RSA method");
+        if (method.verify) return reinterpret_cast<RsaVerify>(method.verify)(type, digest, digestLength, signature, signatureLength, rsa);
     }
     if (signatureLength != static_cast<unsigned int>(RSA_size_nid_postfix(rsa))) {
         LibreSslPutError_nid_no_patch(4, 0xfff, 119, __FILE__, __LINE__);

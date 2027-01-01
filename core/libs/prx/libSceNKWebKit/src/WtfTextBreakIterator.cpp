@@ -71,6 +71,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfTextBreakIteratorExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -79,6 +81,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <unicode/ubrk.h>
 
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <new>
 #include <stdexcept>
@@ -90,6 +94,42 @@ namespace {
 using namespace NKWebKit::WtfAbi;
 
 constexpr int MessagesLocaleCategory = 6;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
 
 std::atomic<UBreakIterator*> cachedCharacterBreakIterator{nullptr};
 
@@ -103,7 +143,8 @@ UBreakIterator* OpenIterator(UBreakIteratorType type) {
     return ubrk_open(type, CurrentTextBreakLocale(), nullptr, 0, &status);
 }
 
-bool SetLatin1Text(UBreakIterator* iterator, const StringView& string) {
+bool SetLatin1Text(UBreakIterator* iterator, const StringView& string, const char* caller) {
+    if (string.length) RequireReadable(string.data, string.length, caller);
     UText storage = UTEXT_INITIALIZER;
     UErrorCode status = U_ZERO_ERROR;
     UText* text = OpenLatin1Text(&storage, static_cast<const unsigned char*>(string.data), string.length, &status);
@@ -113,8 +154,9 @@ bool SetLatin1Text(UBreakIterator* iterator, const StringView& string) {
     return U_SUCCESS(status);
 }
 
-UBreakIterator* SetText(UBreakIterator* iterator, const StringView& string) {
-    if (string.is8Bit) return SetLatin1Text(iterator, string) ? iterator : nullptr;
+UBreakIterator* SetText(UBreakIterator* iterator, const StringView& string, const char* caller) {
+    if (string.is8Bit) return SetLatin1Text(iterator, string, caller) ? iterator : nullptr;
+    if (string.length) RequireReadable(string.data, static_cast<std::size_t>(string.length) * sizeof(char16_t), caller);
     UErrorCode status = U_ZERO_ERROR;
     ubrk_setText(iterator, static_cast<const char16_t*>(string.data), static_cast<std::int32_t>(string.length), &status);
     return U_FAILURE(status) ? nullptr : iterator;
@@ -124,54 +166,69 @@ void KeepForReuse(UBreakIterator* iterator) {
     if (UBreakIterator* old = cachedCharacterBreakIterator.exchange(iterator, std::memory_order_acq_rel)) ubrk_close(old);
 }
 
-void Construct(NonSharedCharacterBreakIterator& self, const StringView& string) {
+void Construct(NonSharedCharacterBreakIterator& self, const StringView& string, const char* caller) {
     UBreakIterator* iterator = cachedCharacterBreakIterator.exchange(nullptr, std::memory_order_acquire);
     if (!iterator) iterator = OpenIterator(UBRK_CHARACTER);
-    self.iterator = iterator ? SetText(iterator, string) : nullptr;
-    if (iterator && !self.iterator) KeepForReuse(iterator);
+    UBreakIterator* const set = iterator ? SetText(iterator, string, caller) : nullptr;
+    WriteGuest(&self.iterator, set, caller);
+    if (iterator && !set) KeepForReuse(iterator);
 }
 
-void Destroy(NonSharedCharacterBreakIterator& self) {
-    if (self.iterator) KeepForReuse(self.iterator);
+void Destroy(NonSharedCharacterBreakIterator& self, const char* caller) {
+    if (UBreakIterator* const iterator = ReadGuest(&self.iterator, caller)) KeepForReuse(iterator);
 }
 
 template<typename T>
-T& Checked(T* value) {
+T& Checked(T* value, const char* caller) {
     if (!value) throw std::invalid_argument("null WTF break iterator");
+    if constexpr (std::is_const_v<T>)
+        RequireReadable(value, sizeof(*value), caller);
+    else
+        RequireWritable(value, sizeof(*value), caller);
     return *value;
 }
 
 template<typename Operation>
-decltype(auto) WithImpl(const GraphemeClusterIterator* iterator, Operation operation) {
-    void* impl = Checked(iterator).impl;
+decltype(auto) WithImpl(const GraphemeClusterIterator* iterator, const char* caller, Operation operation) {
+    void* impl = ReadGuest(&Checked(iterator, caller).impl, caller);
     if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610)
-        return operation(Checked(static_cast<GraphemeClusterIteratorImpl610*>(impl)));
-    return operation(Checked(static_cast<GraphemeClusterIteratorImpl*>(impl)));
+        return operation(Checked(static_cast<GraphemeClusterIteratorImpl610*>(impl), caller));
+    return operation(Checked(static_cast<GraphemeClusterIteratorImpl*>(impl), caller));
 }
 
-const StringView& ViewOf(const GraphemeClusterIteratorImpl610& impl) {
-    return Checked(impl.string);
+const StringView& ViewOf(const GraphemeClusterIteratorImpl610& impl, const char* caller) {
+    return Checked(ReadGuest(&impl.string, caller), caller);
 }
 
-const StringView& ViewOf(const GraphemeClusterIteratorImpl& impl) {
+const StringView& ViewOf(const GraphemeClusterIteratorImpl& impl, const char*) {
     return impl.string;
 }
 
-unsigned IndexEnd(const auto& impl) {
-    if (!impl.iterator.hasValue) return 0;
-    if (impl.index == ViewOf(impl).length) return impl.index;
-    return static_cast<unsigned>(ubrk_following(impl.iterator.value.iterator, static_cast<std::int32_t>(impl.index)));
+unsigned IndexEnd(const auto& impl, const char* caller) {
+    if (!ReadGuest(&impl.iterator.hasValue, caller)) return 0;
+    const unsigned index = ReadGuest(&impl.index, caller);
+    const StringView view = ReadGuest(&ViewOf(impl, caller), caller);
+    if (index == view.length) return index;
+    return static_cast<unsigned>(ubrk_following(ReadGuest(&impl.iterator.value.iterator, caller), static_cast<std::int32_t>(index)));
 }
 
-void Move(GraphemeClusterIterator* self, GraphemeClusterIterator* other) {
-    Checked(self).impl = std::exchange(Checked(other).impl, nullptr);
+void Move(GraphemeClusterIterator* self, GraphemeClusterIterator* other, const char* caller) {
+    auto& target = Checked(self, caller);
+    auto& source = Checked(other, caller);
+    void* const impl = ReadGuest(&source.impl, caller);
+    WriteGuest(&target.impl, impl, caller);
+    void* const nullImpl = nullptr;
+    WriteGuest(&source.impl, nullImpl, caller);
 }
 
-void Destroy(GraphemeClusterIterator* self) {
-    GraphemeClusterIterator owned{std::exchange(Checked(self).impl, nullptr)};
+void Destroy(GraphemeClusterIterator* self, const char* caller) {
+    auto& target = Checked(self, caller);
+    GraphemeClusterIterator owned{ReadGuest(&target.impl, caller)};
+    void* const nullImpl = nullptr;
+    WriteGuest(&target.impl, nullImpl, caller);
     if (!owned.impl) return;
-    WithImpl(&owned, [](auto& impl) {
-        if (impl.iterator.hasValue) Destroy(impl.iterator.value);
+    WithImpl(&owned, caller, [caller](auto& impl) {
+        if (ReadGuest(&impl.iterator.hasValue, caller)) Destroy(impl.iterator.value, caller);
     });
     _ZN3WTF8fastFreeEPv(owned.impl);
 }
@@ -181,41 +238,47 @@ void Destroy(GraphemeClusterIterator* self) {
 extern "C" {
 
 void APS5_VABI _ZN3WTF10StringView16GraphemeClusters8IteratorC1EOS2_(GraphemeClusterIterator* self, GraphemeClusterIterator* other) {
-    Move(self, other);
+    Move(self, other, __func__);
 }
 
 void APS5_VABI _ZN3WTF10StringView16GraphemeClusters8IteratorC2EOS2_(GraphemeClusterIterator* self, GraphemeClusterIterator* other) {
-    Move(self, other);
+    Move(self, other, __func__);
 }
 
 void APS5_VABI _ZN3WTF10StringView16GraphemeClusters8IteratorD1Ev(GraphemeClusterIterator* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN3WTF10StringView16GraphemeClusters8IteratorD2Ev(GraphemeClusterIterator* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 GraphemeClusterIterator* APS5_VABI _ZN3WTF10StringView16GraphemeClusters8IteratorppEv(GraphemeClusterIterator* self) {
-    WithImpl(self, [](auto& impl) {
-        impl.index = impl.indexEnd;
-        impl.indexEnd = IndexEnd(impl);
+    const char* const caller = __func__;
+    WithImpl(self, caller, [caller](auto& impl) {
+        WriteGuest(&impl.index, ReadGuest(&impl.indexEnd, caller), caller);
+        WriteGuest(&impl.indexEnd, IndexEnd(impl, caller), caller);
     });
     return self;
 }
 
 StringView APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratordeEv(const GraphemeClusterIterator* self) {
-    return WithImpl(self, [](const auto& impl) {
-        const StringView& string = ViewOf(impl);
+    const char* const caller = __func__;
+    return WithImpl(self, caller, [caller](const auto& impl) {
+        const StringView string = ReadGuest(&ViewOf(impl, caller), caller);
+        const unsigned index = ReadGuest(&impl.index, caller);
+        const unsigned indexEnd = ReadGuest(&impl.indexEnd, caller);
         const std::size_t characterSize = string.is8Bit ? 1 : sizeof(char16_t);
-        return StringView{static_cast<const unsigned char*>(string.data) + impl.index * characterSize, impl.indexEnd - impl.index, string.is8Bit};
+        return StringView{static_cast<const unsigned char*>(string.data) + index * characterSize, indexEnd - index, string.is8Bit};
     });
 }
 
 bool APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratoreqERKS2_(const GraphemeClusterIterator* self, const GraphemeClusterIterator* other) {
-    return WithImpl(self, [other](const auto& impl) {
+    const char* const caller = __func__;
+    return WithImpl(self, caller, [other, caller](const auto& impl) {
         using Layout = std::remove_cvref_t<decltype(impl)>;
-        return impl.index == Checked(static_cast<const Layout*>(Checked(other).impl)).index;
+        const void* const otherImpl = ReadGuest(&Checked(other, caller).impl, caller);
+        return ReadGuest(&impl.index, caller) == ReadGuest(&Checked(static_cast<const Layout*>(otherImpl), caller).index, caller);
     });
 }
 
@@ -225,12 +288,12 @@ bool APS5_VABI _ZN3WTF15isWordTextBreakEP14UBreakIterator(UBreakIterator* iterat
 
 UBreakIterator* APS5_VABI _ZN3WTF17wordBreakIteratorENS_10StringViewE(StringView string) {
     static UBreakIterator* iterator = OpenIterator(UBRK_WORD);
-    return iterator ? SetText(iterator, string) : nullptr;
+    return iterator ? SetText(iterator, string, __func__) : nullptr;
 }
 
 UBreakIterator* APS5_VABI _ZN3WTF21sentenceBreakIteratorENS_10StringViewE(StringView string) {
     static UBreakIterator* iterator = OpenIterator(UBRK_SENTENCE);
-    return iterator ? SetText(iterator, string) : nullptr;
+    return iterator ? SetText(iterator, string, __func__) : nullptr;
 }
 
 TextBreakIteratorCache* APS5_VABI _ZN3WTF22TextBreakIteratorCache9singletonEv() {
@@ -239,19 +302,23 @@ TextBreakIteratorCache* APS5_VABI _ZN3WTF22TextBreakIteratorCache9singletonEv() 
 }
 
 void APS5_VABI _ZN3WTF31NonSharedCharacterBreakIteratorC1ENS_10StringViewE(NonSharedCharacterBreakIterator* self, StringView string) {
-    Construct(Checked(self), string);
+    const char* const caller = __func__;
+    Construct(Checked(self, caller), string, caller);
 }
 
 void APS5_VABI _ZN3WTF31NonSharedCharacterBreakIteratorC2ENS_10StringViewE(NonSharedCharacterBreakIterator* self, StringView string) {
-    Construct(Checked(self), string);
+    const char* const caller = __func__;
+    Construct(Checked(self, caller), string, caller);
 }
 
 void APS5_VABI _ZN3WTF31NonSharedCharacterBreakIteratorD1Ev(NonSharedCharacterBreakIterator* self) {
-    Destroy(Checked(self));
+    const char* const caller = __func__;
+    Destroy(Checked(self, caller), caller);
 }
 
 void APS5_VABI _ZN3WTF31NonSharedCharacterBreakIteratorD2Ev(NonSharedCharacterBreakIterator* self) {
-    Destroy(Checked(self));
+    const char* const caller = __func__;
+    Destroy(Checked(self, caller), caller);
 }
 
 }

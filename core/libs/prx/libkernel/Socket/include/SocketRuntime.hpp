@@ -28,6 +28,7 @@ int Family(int descriptor);
 int Type(int descriptor);
 bool Listening(int descriptor);
 bool Sendable(int descriptor);
+bool IsSocket(int descriptor);
 std::intptr_t NativeDescriptor(int descriptor);
 std::int64_t Read(int descriptor, void* buffer, std::size_t length);
 std::int64_t Write(int descriptor, const void* buffer, std::size_t length);
@@ -66,3 +67,6 @@ extern "C" bool GuestSocketReadGuest_nid_no_patch(void* destination, const void*
 extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int descriptor));
 extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
 extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)());

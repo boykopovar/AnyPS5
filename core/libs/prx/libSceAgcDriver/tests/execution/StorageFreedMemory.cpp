@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <span>
@@ -158,6 +159,7 @@ std::size_t Case(const std::string& name, Free free, bool ownAllocations, bool u
     Dispatch(texels, StoreTwoBlocksCode, Type2D, TileLinear);
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{AddressOf(base), AddressOf(base) + SurfaceBytes}}};
     const bool before = StorageTexture::AnyPendingOverlaps(range);
+    Require(before, "storage freed memory: " + name + ": no results are pending after the dispatch");
     if (cpuWrites) std::fill_n(texels + (uncommitted ? 0 : 0x1000 / 4u), uncommitted ? GuestPage / 4u : 1u, 0x0badf00du);
     if (free == Free::Munmap) Require(sceKernelMunmap(AddressOf(base + Block), SecondBytes) == 0, "storage freed memory: munmap failed");
     if (free == Free::Munmap || free == Free::Release) Require(sceKernelReleaseDirectMemory(second, SecondBytes) == 0, "storage freed memory: release failed");
@@ -187,6 +189,11 @@ std::size_t Case(const std::string& name, Free free, bool ownAllocations, bool u
 
 int main() {
     try {
+#ifdef _WIN32
+        _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+        setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
