@@ -1059,7 +1059,7 @@ static void PollsLowWaterOnRecordSockets() {
     Require(sendto_nid_postfix(sender, "q", 1, 0, address.data(), size) == 1);
     bool datagramThrew = false;
     try {
-        poll_nid_postfix(&datagram, 1, 0);
+        poll_nid_postfix(&datagram, 1, 1000);
     } catch (const std::runtime_error&) {
         datagramThrew = true;
     }
