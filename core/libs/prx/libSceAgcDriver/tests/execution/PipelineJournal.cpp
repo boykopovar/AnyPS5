@@ -1182,7 +1182,7 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
-constexpr std::uint32_t JournalFormat = 24u;
+constexpr std::uint32_t JournalFormat = AgcDriver::Graphics::PipelineJournalFileFormat;
 
 std::uint64_t ReplayedRecords(const Totals& before, const Totals& after) {
     return (after.journal.replayedCompute - before.journal.replayedCompute) + (after.journal.replayedGraphics - before.journal.replayedGraphics) + (after.journal.replayPresent - before.journal.replayPresent) + (after.journal.replayRejected - before.journal.replayRejected);
@@ -1212,7 +1212,7 @@ void FormatNumberTests() {
     std::uint32_t written = 0;
     std::memcpy(&written, original.data() + 4, sizeof(written));
     Require(written == JournalFormat, "the journal is written as format " + std::to_string(written) + ", expected " + std::to_string(JournalFormat));
-    for (const std::uint32_t format : {19u, 20u, 21u, 22u, 23u, 25u, JournalFormat}) {
+    for (const std::uint32_t format : {19u, 20u, 21u, 22u, 23u, 24u, JournalFormat}) {
         auto patched = original;
         std::memcpy(patched.data() + 4, &format, sizeof(format));
         {
