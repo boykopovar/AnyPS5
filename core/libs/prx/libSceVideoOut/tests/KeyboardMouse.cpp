@@ -597,6 +597,34 @@ void testToggleActions() {
     check((buttons() & cross) != 0, "a toggle after focus loss starts from released");
     keyboardMouse.Replace(toggled);
     check((buttons() & cross) == 0, "replacing the configuration releases the toggled buttons");
+
+    auto shared = defaults();
+    shared.toggleButtons = square | cross;
+    shared.bindings.push_back({SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Square});
+    keyboardMouse.Replace(shared);
+    const auto click = [&] {
+        keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
+        keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, false), now);
+    };
+    const auto key = [&](SDL_Scancode code) {
+        keyboardMouse.HandleEvent(KeyEvent(code, true), now);
+        keyboardMouse.HandleEvent(KeyEvent(code, false), now);
+    };
+    key(SDL_SCANCODE_SPACE);
+    click();
+    check(buttons() == (square | cross), "mouse and key latches start active");
+    check(keyboardMouse.SetTitleReadsMouse(true) && buttons() == cross, "mouse handoff releases only the mouse-set latch");
+    keyboardMouse.SetTitleReadsMouse(false);
+    click();
+    key(SDL_SCANCODE_J);
+    check(buttons() == cross, "the keyboard can unlatch the mouse action");
+    key(SDL_SCANCODE_J);
+    check(!keyboardMouse.SetTitleReadsMouse(true) && buttons() == (square | cross), "a shared action latched by the keyboard survives mouse handoff");
+    keyboardMouse.SetMouseMode(true);
+    click();
+    click();
+    keyboardMouse.SetMouseMode(false);
+    check(buttons() == cross, "leaving mouse mode releases a mouse-set toggle");
 }
 
 void testShake() {

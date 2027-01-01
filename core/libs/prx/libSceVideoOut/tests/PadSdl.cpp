@@ -1184,7 +1184,6 @@ int main(int argc, char** argv) {
         Require(controllerSubsystemLive());
     }).join();
     Require(!controllerSubsystemLive());
-    MouseOpenReleasesBindings();
 
     Require(SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) == 0);
 
@@ -1199,6 +1198,8 @@ int main(int argc, char** argv) {
         SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
         return 77;
     }
+
+    MouseOpenReleasesBindings();
 
     SDL_VirtualJoystickDesc desc{};
     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
