@@ -115,8 +115,30 @@ void TestProxy() {
     RequirePart(scene.RunURL("https://far.invalid/s.html"), "\nsign https://far.invalid/s.html 127.0.0.1 'gate' 5 2 proxy after 0");
 }
 
+void TestProxyOfSecurePage() {
+    const Store store;
+    const Owned proxy(WKURLCreateWithUTF8CString(server->root.c_str()));
+    WKWebsiteDataStoreEnableCustomNetworkProxySettings(store.Get(), proxy.Get(), nullptr);
+    SignInScene scene(store.Get());
+    scene.ListenToChallenges(true, true);
+    const std::string remote = "https://far.invalid/s.html", target = "far.invalid:443";
+    const std::string gate = "sign " + remote + " 127.0.0.1 'gate' 5 2 proxy after 0";
+    const auto refusal = PageOf("<title>Refused</title><p>proxy", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"gate\"\r\nConnection: close\r\n", "407 Proxy Authentication Required");
+
+    server->ServeTarget(target, {refusal});
+    scene.answers = {&Reject};
+    const auto events = scene.RunURL(remote);
+    RequirePart(events, "\n" + gate);
+    RequirePart(events, "\nresponse shown");
+    const auto failure = events.find("\nfail CurlErrorDomain 56 "), commit = events.find("\ncommit");
+    Require(failure != std::string::npos && commit != std::string::npos && failure < commit && events.find("\ncommit", commit + 1) == std::string::npos);
+    RequireText(TitleOf(scene), "Network Error");
+
+    server->ServeTarget(target, {refusal, refusal, {"HTTP/1.1 200 Connection established\r\n\r\n"}});
+    RequireText(scene.Visit(remote, {Use("name", "word")}), gate + "\nfail CurlErrorDomain 35 'SSL connect error' " + remote + "\n" + target + "\n" + target + "\n" + target + Known() + "\nNetwork Error");
+}
+
 void TestProxyLoginAfterItsStore() {
-    if (Program() < ProgramSdk::Sdk800) return;
     const std::string remote = "http://far.invalid/a.html";
     const Store remaining;
     SignInScene last(remaining.Get());
@@ -125,7 +147,7 @@ void TestProxyLoginAfterItsStore() {
         const Store store;
         const Owned address(WKURLCreateWithUTF8CString(server->root.c_str()));
         WKWebsiteDataStoreEnableCustomNetworkProxySettings(store.Get(), address.Get(), nullptr);
-        SignInScene first(store.Get());
+        SignInScene first(store.Get(), last);
         const auto refusal = PageOf("", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"gate\"\r\n", "407 Proxy Authentication Required");
         server->ServeTarget(remote, {refusal, refusal, PageOf("<title>Far</title>")});
         first.Visit(remote, {Use("name", "word")});
@@ -137,5 +159,5 @@ void TestProxyLoginAfterItsStore() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestRedirects, &TestProxy, &TestProxyLoginAfterItsStore});
+    RunNetworkTests({&TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestRedirects, &TestProxy, &TestProxyOfSecurePage, &TestProxyLoginAfterItsStore});
 }

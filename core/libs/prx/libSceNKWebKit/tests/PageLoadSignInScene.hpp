@@ -28,6 +28,7 @@ struct SignInScene : NetworkScene {
     explicit SignInScene(const void* dataStore, bool asks = true) : NetworkScene(WKContextCreate(), nullptr, dataStore) {
         if (asks) ListenToChallenges();
     }
+    SignInScene(const void* dataStore, const SignInScene& other) : NetworkScene(WKRetain(other.context.Get()), nullptr, dataStore) { ListenToChallenges(); }
     SignInScene(const SignInScene& related, bool asks) : NetworkScene(&related) {
         if (asks) ListenToChallenges();
     }
@@ -35,12 +36,13 @@ struct SignInScene : NetworkScene {
 
     static SignInScene& Of(const void* clientInfo) { return static_cast<SignInScene&>(SceneOf(clientInfo)); }
 
-    void ListenToChallenges(bool canAsk = true) {
+    void ListenToChallenges(bool canAsk = true, bool tellsCommit = false) {
         WKPageNavigationClientV3 client{};
         client.base = {3, static_cast<Scene*>(this)};
         client.didStartProvisionalNavigation = &Started;
         client.didReceiveServerRedirectForProvisionalNavigation = &Redirected;
         client.decidePolicyForNavigationResponse = &DecideResponse;
+        if (tellsCommit) client.didCommitNavigation = &Committed;
         client.didFinishNavigation = &Finished;
         client.didFailProvisionalNavigation = &Failed;
         client.didFailNavigation = &Broken;
@@ -91,7 +93,8 @@ struct SignInScene : NetworkScene {
     static std::string Requests() {
         std::string text;
         for (const auto& request : server->TakeRequests()) {
-            text += request.substr(4, request.find(" HTTP/") - 4);
+            const auto target = request.find(' ') + 1;
+            text += request.substr(target, request.find(" HTTP/") - target);
             for (const auto* const name : {"Authorization", "Proxy-Authorization"}) {
                 const auto login = LineOf(request, name);
                 if (login == "-") continue;

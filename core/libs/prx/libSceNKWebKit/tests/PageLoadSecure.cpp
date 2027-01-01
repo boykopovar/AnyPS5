@@ -337,9 +337,25 @@ void TestProxy() {
     Require(requests.size() == 1 && requests.front().starts_with("GET /a.html HTTP/1.1\r\n"));
 }
 
+void TestCookiesOfProxy() {
+    const CertificateList trusted(RootPem);
+    SecureServer secure;
+    const auto address = secure.AddressAt("127.0.0.1");
+    const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore()), proxy(WKURLCreateWithUTF8CString(server->root.c_str()));
+    WKWebsiteDataStoreEnableCustomNetworkProxySettings(dataStore.Get(), proxy.Get(), nullptr);
+    NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+    server->ServeTarget(address.substr(8, address.size() - 9), {PageOf("", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"x\"\r\nSet-Cookie: asked=1\r\nSet-Cookie: hidden=1; Secure\r\n", "407 Proxy Authentication Required")});
+    RequirePart(scene.RunURL(address), "\nfail CurlErrorDomain 56 ");
+    WKWebsiteDataStoreDisableNetworkProxySettings(dataStore.Get());
+    RequirePart(scene.RunURL(address), "\nfinish");
+    Require(TitleOf(scene) == "Secure");
+    const auto requests = secure.Close();
+    Require(requests.size() == 1 && LineOf(requests.front(), "Cookie") == "asked=1; hidden=1");
+}
+
 }  // namespace
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestCookiesOfProxy, &TestProxy});
 }
