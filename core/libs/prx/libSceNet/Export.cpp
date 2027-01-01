@@ -1917,6 +1917,17 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
     return fd;
 }
 
+static bool ClosesWithReset(const NativeSocketHandle& native) {
+    if (!native.stream) return false;
+    linger value{};
+#ifdef _WIN32
+    int length = sizeof(value);
+#else
+    socklen_t length = sizeof(value);
+#endif
+    return ::getsockopt(native.value, SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&value), &length) == 0 && value.l_onoff != 0 && value.l_linger == 0;
+}
+
 int APS5_VABI sceNetSocketClose(int s) {
     std::shared_ptr<NativeSocketHandle> native;
     bool found = false;
@@ -1935,7 +1946,7 @@ int APS5_VABI sceNetSocketClose(int s) {
         return close_nid_postfix(s) == 0 ? 0 : fail(*__error_nid_postfix());
     }
     KernelReleaseSocketNumber_nid_no_patch(s);
-    if (native) {
+    if (native && (native.use_count() != 1 || !ClosesWithReset(*native))) {
 #ifdef _WIN32
         ::shutdown(native->value, SD_BOTH);
 #else

@@ -190,6 +190,23 @@ static Stream OpenStream(bool net, std::uint32_t peerCapacity = 16, int family =
     return stream;
 }
 
+static void CheckLingerClose(bool net) {
+    for (const bool reset : {true, false}) {
+        for (const bool kernelClose : {true, false}) {
+            const auto stream = OpenStream(net);
+            const std::array<int, 2> linger{reset ? 1 : 0, 0};
+            Require(setsockopt_nid_postfix(stream.client, 0xffff, 0x80, linger.data(), sizeof(linger)) == 0);
+            Require((kernelClose ? close_nid_postfix(stream.client) : Close(net, stream.client)) == 0);
+            GuestPollDescriptor entry{stream.accepted, 0x0001, 0};
+            Require(poll_nid_postfix(&entry, 1, 2000) == 1);
+            char byte = 0;
+            if (reset) Require(Failed(recv_nid_postfix(stream.accepted, &byte, 1, 0), 54));
+            else Require(recv_nid_postfix(stream.accepted, &byte, 1, 0) == 0);
+            Require(Close(net, stream.accepted) == 0 && Close(net, stream.listener) == 0);
+        }
+    }
+}
+
 static void CheckStreamWaitAll(bool net) {
     const int unconnected = Open(net, 1);
     char unused = 0;
@@ -453,6 +470,7 @@ int main() {
         CheckDatagram(net);
         CheckArguments(net);
         CheckStreamWaitAll(net);
+        CheckLingerClose(net);
         CheckShutdownPoll(net, 1);
         CheckShutdownPoll(net, 0);
         CheckPollIgnoringEof(net);
