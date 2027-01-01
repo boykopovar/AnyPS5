@@ -531,6 +531,19 @@ static void AllocationFailures() {
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
         Require(liveAllocations == baseline);
     }
+    {
+        Value parent {};
+        Value child {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parent);
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&child);
+        _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(&child, &parent);
+        _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(&child, nullptr);
+        Require(child.root != nullptr && child.root->nullValue != nullptr);
+        Require(_ZNK3sce4Json5Value7getRootEv_nid_no_patch(child.root->nullValue) == &child);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&child);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parent);
+        Require(liveAllocations == baseline);
+    }
     for (int failAt = 1; failAt <= 8; ++failAt) {
         Value value {};
         _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);

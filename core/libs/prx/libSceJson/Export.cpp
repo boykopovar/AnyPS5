@@ -1805,19 +1805,21 @@ Value* APS5_VABI _ZN3sce4Json5ValueaSERKS1__nid_no_patch(Value* self, const Valu
 APS5_EXPORT("4zrm6VrgIAw", _ZN3sce4Json5ValueaSERKS1__nid_no_patch);
 
 bool APS5_VABI _ZNK3sce4Json5ValuecvbEv_nid_no_patch(const Value* self) {
-    switch (self->type) {
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    switch (local.type) {
     case TypeNull:
         return false;
     case TypeBoolean:
-        return self->payload.boolean;
+        return local.payload.boolean;
     case TypeInteger:
-        return self->payload.integer != 0;
+        return local.payload.integer != 0;
     case TypeUInteger:
-        return self->payload.uinteger != 0;
+        return local.payload.uinteger != 0;
     case TypeReal:
-        return self->payload.real != 0.0;
+        return local.payload.real != 0.0;
     case TypeString:
-        return Required(self->payload.string)->size != 0;
+        return Required(local.payload.string)->size != 0;
     default:
         return true;
     }
@@ -1849,31 +1851,44 @@ void APS5_VABI _ZN3sce4Json5Value5clearEv_nid_no_patch(Value* self) {
 APS5_EXPORT("FIjXN2TkuTs", _ZN3sce4Json5Value5clearEv_nid_no_patch);
 
 int APS5_VABI _ZNK3sce4Json5Value5countEv_nid_no_patch(const Value* self) {
-    if (self->type == TypeArray) return static_cast<int>(Required(self->payload.array)->size);
-    if (self->type == TypeObject) return static_cast<int>(Required(self->payload.object)->size);
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.type == TypeArray) return static_cast<int>(Required(local.payload.array)->size);
+    if (local.type == TypeObject) return static_cast<int>(Required(local.payload.object)->size);
     return 0;
 }
 APS5_EXPORT("RBw+4NukeGQ", _ZNK3sce4Json5Value5countEv_nid_no_patch);
 
 ValueType APS5_VABI _ZNK3sce4Json5Value7getTypeEv_nid_no_patch(const Value* self) {
-    return self->type;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return local.type;
 }
 APS5_EXPORT("SHtAad20YYM", _ZNK3sce4Json5Value7getTypeEv_nid_no_patch);
 
 const Value* APS5_VABI _ZNK3sce4Json5Value7getRootEv_nid_no_patch(const Value* self) {
-    return RootOf(*self);
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    const Value* root = RootOf(local);
+    return root == &local ? self : root;
 }
 APS5_EXPORT("47s0O9-6E-0", _ZNK3sce4Json5Value7getRootEv_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(Value* self, const Value* parent) {
+    RequireGuestObject(self, __func__);
     SetParent(*self, parent);
 }
 APS5_EXPORT("M-tWavI4cgg", _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json5Value21setNullAccessCallBackEPFRKS1_NS0_9ValueTypeEPS2_PvES6__nid_no_patch(Value* self, NullAccessCallback callback, void* context) {
-    if (self->parent != nullptr || self->root == nullptr) return ErrorNotRoot;
-    self->root->callback = callback;
-    self->root->context = context;
+    Value local{};
+    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (local.parent != nullptr || local.root == nullptr) return ErrorNotRoot;
+    RootParam root{};
+    if (!GuestCopyIn_nid_no_patch(&root, local.root, sizeof(root))) GuestFault_nid_no_patch(__func__);
+    root.callback = callback;
+    root.context = context;
+    if (!GuestCopyOut_nid_no_patch(local.root, &root, sizeof(root))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 APS5_EXPORT("Xbl-LYVFNEE", _ZN3sce4Json5Value21setNullAccessCallBackEPFRKS1_NS0_9ValueTypeEPS2_PvES6__nid_no_patch);
