@@ -539,10 +539,12 @@ std::string PacketStoreLoss(DrawnPlane kind, const char* packet, PacketPlace pla
     const auto texelBytes = kind == DrawnPlane::Depth32 ? 4u : kind == DrawnPlane::Depth16 ? 2u : 1u;
     const auto covered = std::min<std::size_t>(Block, static_cast<std::size_t>(Width) * Height * texelBytes) / sizeof(std::uint32_t);
     const auto drawn = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), drawnWord));
-    const auto kept = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), StoredWord));
-    if (kept == stored && drawn <= covered && drawn + stored >= covered) return {};
+    const auto destination = std::span(plane).subspan(4096u / sizeof(std::uint32_t), stored);
+    const auto kept = static_cast<std::size_t>(std::count(destination.begin(), destination.end(), StoredWord));
+    const auto written = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), StoredWord));
+    if (kept == stored && written == stored && drawn <= covered && drawn + stored >= covered) return {};
     const char* const name = kind == DrawnPlane::Depth32 ? "32-bit depth" : kind == DrawnPlane::Depth16 ? "16-bit depth" : "stencil";
-    return std::string("\n  ") + packet + (place == PacketPlace::NextSubmission ? " in the next submission, " : place == PacketPlace::DrawSubmission ? " in the draw's submission, " : " behind a queued draw, ") + name + ": " + std::to_string(kept) + " of " + std::to_string(stored) + " stored words, " + std::to_string(drawn) + " of " + std::to_string(covered) + " drawn words";
+    return std::string("\n  ") + packet + (place == PacketPlace::NextSubmission ? " in the next submission, " : place == PacketPlace::DrawSubmission ? " in the draw's submission, " : " behind a queued draw, ") + name + ": " + std::to_string(kept) + " of " + std::to_string(stored) + " stored words in their place, " + std::to_string(drawn) + " of " + std::to_string(covered) + " drawn words";
 }
 
 void StorePacketsIntoDrawnPlanes() {
