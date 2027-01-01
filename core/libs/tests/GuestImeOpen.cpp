@@ -904,6 +904,39 @@ void CheckMultilineHostNavigation() {
     check(SDL_SCANCODE_END, KMOD_NONE, u"a\r\nbcX\nd", "End moves to the end of the current line");
     check(SDL_SCANCODE_HOME, KMOD_LCTRL, u"Xa\r\nbc\nd", "Ctrl+Home moves to the start of the buffer");
     check(SDL_SCANCODE_END, KMOD_RCTRL, u"a\r\nbc\ndX", "Ctrl+End moves to the end of the buffer");
+
+    const auto edit = [&](uint32_t index, SDL_Scancode scancode, const char16_t* initial = u"a\r\nb") {
+        Require(sceImeSetText(initial, static_cast<uint32_t>(std::char_traits<char16_t>::length(initial))) == 0, "set line break text");
+        Caret caret{};
+        caret.index = index;
+        Require(sceImeSetCaret(&caret) == 0, "set caret beside CRLF");
+        key.key.keysym.scancode = scancode;
+        key.key.keysym.mod = KMOD_NONE;
+        input.HandleEvent(key, 7);
+        return Drain();
+    };
+    RequireCaretSteps(edit(3, SDL_SCANCODE_LEFT), 1, 2);
+    input.HandleEvent(text, 7);
+    Drain();
+    Require(std::u16string(buffers.text) == u"aX\r\nb", "Left crosses the entire CRLF");
+    RequireCaretSteps(edit(1, SDL_SCANCODE_RIGHT), 2, 2);
+    input.HandleEvent(text, 7);
+    Drain();
+    Require(std::u16string(buffers.text) == u"a\r\nXb", "Right crosses the entire CRLF");
+    for (const auto scancode : {SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_DELETE}) {
+        const auto events = edit(scancode == SDL_SCANCODE_BACKSPACE ? 3 : 1, scancode);
+        Require(events.size() == 1, "deleting CRLF sends one edit");
+        RequireText(events[0], EventUpdateText, u"ab", 1, 1, -2);
+    }
+    const auto secondBreak = edit(5, SDL_SCANCODE_BACKSPACE, u"a\r\n\r\nb");
+    Require(secondBreak.size() == 1, "deleting one of two line breaks sends one edit");
+    RequireText(secondBreak[0], EventUpdateText, u"a\r\nb", 3, 3, -2);
+    const auto loneCr = edit(0, SDL_SCANCODE_DELETE, u"\rA");
+    Require(loneCr.size() == 1, "deleting a lone CR sends one edit");
+    RequireText(loneCr[0], EventUpdateText, u"A", 0, 0, -1);
+    const auto loneLf = edit(2, SDL_SCANCODE_BACKSPACE, u"A\n");
+    Require(loneLf.size() == 1, "deleting a lone LF sends one edit");
+    RequireText(loneLf[0], EventUpdateText, u"A", 1, 1, -1);
     Require(sceImeClose_nid_postfix() == 0, "host navigation close");
 }
 

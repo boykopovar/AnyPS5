@@ -403,9 +403,13 @@ EditOutcome Insert(Session& session, std::u16string units) {
     return CommitEdit(session, oldText, oldCaret, oldCaret, static_cast<int32_t>(accepted.size()));
 }
 
+bool IsEditPair(char16_t first, char16_t second) {
+    return (IsHighSurrogate(first) && IsLowSurrogate(second)) || (first == u'\r' && second == u'\n');
+}
+
 std::size_t UnitsBefore(const std::u16string& text, uint32_t caret) {
     if (caret == 0) return 0;
-    return caret >= 2 && IsLowSurrogate(text[caret - 1]) && IsHighSurrogate(text[caret - 2]) ? 2 : 1;
+    return caret >= 2 && IsEditPair(text[caret - 2], text[caret - 1]) ? 2 : 1;
 }
 
 std::size_t UnitsBefore(const Session& session) {
@@ -414,7 +418,7 @@ std::size_t UnitsBefore(const Session& session) {
 
 std::size_t UnitsAfter(const std::u16string& text, uint32_t caret) {
     if (caret >= text.size()) return 0;
-    return caret + 1 < text.size() && IsHighSurrogate(text[caret]) && IsLowSurrogate(text[caret + 1]) ? 2 : 1;
+    return caret + 1 < text.size() && IsEditPair(text[caret], text[caret + 1]) ? 2 : 1;
 }
 
 std::size_t UnitsAfter(const Session& session) {
