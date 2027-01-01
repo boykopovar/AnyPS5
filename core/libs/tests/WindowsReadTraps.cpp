@@ -672,14 +672,12 @@ void CheckSharedPin() {
     std::memset(base, 0x22, Block);
     const auto addr = reinterpret_cast<std::uintptr_t>(base);
 
-    // Case 1: pin before read trap -> TrapReads must refuse and the page must stay writable.
     GuestArena::GuestArenaPinWritable_nid_postfix(base, Page);
     Require(!GuestWriteWatchTrapReads_nid_postfix(addr, Page), "TrapReads accepted a pinned shared page");
     Require(Protection(base) == PAGE_READWRITE, "pinned shared page is not PAGE_READWRITE");
     static_cast<volatile std::uint8_t*>(base)[0] = 0x33;
     GuestArena::GuestArenaUnpinWritable_nid_postfix(base, Page);
 
-    // Case 2: trap before pin -> Pin must resolve the existing trap and leave the page writable.
     resolved.store(0);
     Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap unpinned shared page");
     Require(Protection(base) == PAGE_NOACCESS, "trapped shared page is not PAGE_NOACCESS");
@@ -690,7 +688,6 @@ void CheckSharedPin() {
     Require(!GuestWriteWatchTrapReads_nid_postfix(addr, Page), "TrapReads re-armed a pinned shared page");
     GuestArena::GuestArenaUnpinWritable_nid_postfix(base, Page);
 
-    // After unpin, trapping works again.
     Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap shared page after unpin");
     GuestWriteWatchReleaseReads_nid_postfix(addr, Page);
     GuestArena::GuestArenaReset_nid_postfix(base, Block);
