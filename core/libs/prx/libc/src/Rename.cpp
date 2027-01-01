@@ -217,9 +217,9 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
     }
     if (sourceIsDirectory && !sameFile) {
         error.clear();
-        const auto canonicalSource = fs::weakly_canonical(actualSource, error);
+        const auto canonicalSource = PhysicalPath_nid_no_patch(actualSource, error);
         if (error) return FilesystemError(error);
-        const auto canonicalDestination = fs::weakly_canonical(checkedDest, error);
+        const auto canonicalDestination = PhysicalPath_nid_no_patch(checkedDest, error);
         if (error) return FilesystemError(error);
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
@@ -228,7 +228,7 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
     if (destinationExists && IsOtherHardLink_nid_no_patch(actualSource, checkedDest)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
-        if (!fs::is_empty(checkedDest, error)) {
+        if (!DirectoryIsEmpty_nid_no_patch(checkedDest, error)) {
             return error ? FilesystemError(error) : GuestEnotempty;
         }
     }

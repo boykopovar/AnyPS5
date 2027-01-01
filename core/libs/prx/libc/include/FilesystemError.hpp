@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_FILESYSTEMERROR_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_FILESYSTEMERROR_HPP
 
+#include <string_view>
 #include <system_error>
 #ifdef _WIN32
 #include <windows.h>
@@ -32,6 +33,26 @@ enum class LinkPrefix_nid_no_patch { Resolves, Missing, BlockedByFile, TooManyLi
 inline int PrefixError_nid_no_patch(const std::filesystem::path& native);
 inline bool HasNonDirectoryPrefix_nid_no_patch(const std::filesystem::path& native);
 
+inline bool DirectoryIsEmpty_nid_no_patch(const std::filesystem::path& directory, std::error_code& error) {
+#ifdef _WIN32
+    WIN32_FIND_DATAW entry{};
+    const HANDLE find = ::FindFirstFileW((directory.wstring() + L"\\*").c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) {
+        error.assign(static_cast<int>(::GetLastError()), std::system_category());
+        return false;
+    }
+    bool empty = true;
+    do {
+        const std::wstring_view name(entry.cFileName);
+        if (name != L"." && name != L"..") empty = false;
+    } while (empty && ::FindNextFileW(find, &entry));
+    ::FindClose(find);
+    return empty;
+#else
+    return std::filesystem::is_empty(directory, error);
+#endif
+}
+
 #ifdef _WIN32
 inline std::filesystem::path FinalDirectory_nid_no_patch(const std::filesystem::path& directory) {
     const HANDLE handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
@@ -49,6 +70,12 @@ inline std::filesystem::path FinalDirectory_nid_no_patch(const std::filesystem::
     if (name.rfind(L"\\\\?\\UNC\\", 0) == 0) name.replace(0, 7, L"\\");
     else if (name.rfind(L"\\\\?\\", 0) == 0) name.erase(0, 4);
     return name;
+}
+
+inline std::filesystem::path PhysicalPath_nid_no_patch(std::filesystem::path path, std::error_code&) {
+    while (!path.has_filename() && path != path.parent_path()) path = path.parent_path();
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return FinalDirectory_nid_no_patch(path);
+    return FinalDirectory_nid_no_patch(path.parent_path()) / path.filename();
 }
 
 inline bool IsOtherHardLink_nid_no_patch(const std::filesystem::path& left, const std::filesystem::path& right) {
@@ -70,6 +97,10 @@ inline bool IsOtherHardLink_nid_no_patch(const std::filesystem::path& left, cons
         leftInformation.dwVolumeSerialNumber == rightInformation.dwVolumeSerialNumber &&
         leftInformation.nFileIndexHigh == rightInformation.nFileIndexHigh &&
         leftInformation.nFileIndexLow == rightInformation.nFileIndexLow && leftName != rightName;
+}
+#else
+inline std::filesystem::path PhysicalPath_nid_no_patch(const std::filesystem::path& path, std::error_code& error) {
+    return std::filesystem::weakly_canonical(path, error);
 }
 #endif
 
