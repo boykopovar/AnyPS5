@@ -271,6 +271,7 @@ void Directories() {
     Check(sceKernelFsync(fd) == SCE_KERNEL_ERROR_EISDIR && sceKernelFdatasync(fd) == SCE_KERNEL_ERROR_EISDIR);
     Check(ftruncate_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 22);
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
+    Check(fchflags_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 21);
     Check(sceKernelFchmod(fd, 0600) == SCE_KERNEL_ERROR_EISDIR);
     Check(sceKernelFutimes(fd, nullptr) == SCE_KERNEL_ERROR_EISDIR);
     Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
@@ -630,6 +631,12 @@ void Refusals() {
     Check(getdirentries_nid_postfix(fd, entries, sizeof(entries), &base) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelGetdirentries(fd, nullptr, sizeof(entries), &base) == SCE_KERNEL_ERROR_EINVAL && base == -1);
     Check(sceKernelGetdirentries(fd, entries, 0, &base) == SCE_KERNEL_ERROR_EINVAL && base == -1);
+    Check(fchflags_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 30);
+    auto* materialized = fopen_nid_postfix("/app0/Data/Small.txt", "rb");
+    Check(materialized != nullptr);
+    Check(fchflags_nid_postfix(fileno_nid_postfix(materialized), 1) == -1 && *__error_nid_postfix() == 30);
+    Check(fgetc_nid_postfix(materialized) == 'z');
+    Check(fclose_nid_postfix(materialized) == 0);
     Check(NotImplemented([fd] { (void)sceKernelFchmod(fd, 0444); }));
     Check(NotImplemented([fd] { (void)sceKernelFutimes(fd, nullptr); }));
     FileStat status{};
