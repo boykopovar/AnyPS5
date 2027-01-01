@@ -51,11 +51,15 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
 
 #include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -72,40 +76,77 @@ using NKWebKit::NetworkAbi::AuthenticationChallengeSdk400;
 using NKWebKit::NetworkAbi::LegacyAuthenticationChallenge;
 using NKWebKit::NetworkAbi::LegacyAuthenticationChallengeBase;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 template<typename Challenge>
-Challenge& Checked(Challenge* challenge) {
+Challenge& Checked(Challenge* challenge, const char* caller) {
     if (!challenge) throw std::invalid_argument("null WebCore::AuthenticationChallenge");
+    if constexpr (std::is_const_v<Challenge>)
+        RequireReadable(challenge, sizeof(*challenge), caller);
+    else
+        RequireWritable(challenge, sizeof(*challenge), caller);
     return *challenge;
 }
 
 template<typename Operation>
-decltype(auto) WithProgramBase(const void* self, Operation operation) {
+decltype(auto) WithProgramBase(const void* self, const char* caller, Operation operation) {
     return NKWebKit::NetworkAbi::WithNetworkLayout<LegacyAuthenticationChallengeBase, AuthenticationChallengeBaseSdk400, AuthenticationChallengeBase, AuthenticationChallengeBase616>([&]<typename Challenge>(std::type_identity<Challenge>) {
-        return operation(Checked(static_cast<Challenge*>(const_cast<void*>(self))));
+        return operation(Checked(static_cast<const Challenge*>(self), caller));
     });
 }
 
-void ConstructBase(void* self) {
-    WithProgramBase(self, [](auto& challenge) { std::construct_at(&challenge); });
+void ConstructBase(void* self, const char* caller) {
+    NKWebKit::NetworkAbi::WithNetworkLayout<LegacyAuthenticationChallengeBase, AuthenticationChallengeBaseSdk400, AuthenticationChallengeBase, AuthenticationChallengeBase616>([&]<typename Challenge>(std::type_identity<Challenge>) {
+        std::construct_at(&Checked(static_cast<Challenge*>(self), caller));
+    });
 }
 
 template<typename Operation>
-void WithProgramChallenge(void* self, Operation operation) {
+void WithProgramChallenge(void* self, const char* caller, Operation operation) {
     NKWebKit::NetworkAbi::WithNetworkLayout<LegacyAuthenticationChallenge, AuthenticationChallengeSdk400, AuthenticationChallenge, AuthenticationChallenge616>([&]<typename Challenge>(std::type_identity<Challenge>) {
-        operation(Checked(static_cast<Challenge*>(self)));
+        operation(Checked(static_cast<Challenge*>(self), caller));
     });
 }
 
-void Construct(void* self) {
-    WithProgramChallenge(self, [](auto& challenge) { std::construct_at(&challenge); });
+void Construct(void* self, const char* caller) {
+    WithProgramChallenge(self, caller, [](auto& challenge) { std::construct_at(&challenge); });
 }
 
-void Copy(void* self, const void* other) {
-    WithProgramChallenge(self, [=]<typename Challenge>(Challenge& challenge) { std::construct_at(&challenge, Checked(static_cast<const Challenge*>(other))); });
+void Copy(void* self, const void* other, const char* caller) {
+    WithProgramChallenge(self, caller, [other, caller]<typename Challenge>(Challenge& challenge) {
+        std::construct_at(&challenge, Checked(static_cast<const Challenge*>(other), caller));
+    });
 }
 
-void Destroy(void* self) {
-    WithProgramChallenge(self, [](auto& challenge) { std::destroy_at(&challenge); });
+void Destroy(void* self, const char* caller) {
+    WithProgramChallenge(self, caller, [](auto& challenge) { std::destroy_at(&challenge); });
 }
 
 }  // namespace
@@ -113,60 +154,64 @@ void Destroy(void* self) {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore27AuthenticationChallengeBaseC1Ev(void* self) {
-    ConstructBase(self);
+    ConstructBase(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore27AuthenticationChallengeBaseC2Ev(void* self) {
-    ConstructBase(self);
+    ConstructBase(self, __func__);
 }
 
 void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase15protectionSpaceEv(const void* self) {
-    return WithProgramBase(self, [](auto& challenge) -> void* { return &challenge.protectionSpace; });
+    return WithProgramBase(self, __func__, [](const auto& challenge) -> void* { return const_cast<void*>(static_cast<const void*>(&challenge.protectionSpace)); });
 }
 
 void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase18proposedCredentialEv(const void* self) {
-    return WithProgramBase(self, [](auto& challenge) -> void* { return &challenge.proposedCredential; });
+    return WithProgramBase(self, __func__, [](const auto& challenge) -> void* { return const_cast<void*>(static_cast<const void*>(&challenge.proposedCredential)); });
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase20previousFailureCountEv(const void* self) {
-    return WithProgramBase(self, [](auto& challenge) { return challenge.previousFailureCount; });
+    const char* const caller = __func__;
+    return WithProgramBase(self, caller, [caller](const auto& challenge) { return ReadGuest(&challenge.previousFailureCount, caller); });
 }
 
 void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase15failureResponseEv(const void* self) {
-    return WithProgramBase(self, [](auto& challenge) -> void* { return &challenge.failureResponse; });
+    return WithProgramBase(self, __func__, [](const auto& challenge) -> void* { return const_cast<void*>(static_cast<const void*>(&challenge.failureResponse)); });
 }
 
 void* APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase5errorEv(const void* self) {
-    return WithProgramBase(self, [](auto& challenge) -> void* { return &challenge.error; });
+    return WithProgramBase(self, __func__, [](const auto& challenge) -> void* { return const_cast<void*>(static_cast<const void*>(&challenge.error)); });
 }
 
 void APS5_VABI _ZN7WebCore23AuthenticationChallengeC1Ev(void* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore23AuthenticationChallengeC2Ev(void* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore23AuthenticationChallengeC1ERKS0_(void* self, const void* other) {
-    Copy(self, other);
+    Copy(self, other, __func__);
 }
 
 void APS5_VABI _ZN7WebCore23AuthenticationChallengeC2ERKS0_(void* self, const void* other) {
-    Copy(self, other);
+    Copy(self, other, __func__);
 }
 
 void* APS5_VABI _ZN7WebCore23AuthenticationChallengeaSERKS0_(void* self, const void* other) {
-    WithProgramChallenge(self, [=]<typename Challenge>(Challenge& challenge) { challenge = Checked(static_cast<const Challenge*>(other)); });
+    const char* const caller = __func__;
+    WithProgramChallenge(self, caller, [other, caller]<typename Challenge>(Challenge& challenge) {
+        challenge = Checked(static_cast<const Challenge*>(other), caller);
+    });
     return self;
 }
 
 void APS5_VABI _ZN7WebCore23AuthenticationChallengeD1Ev(void* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore23AuthenticationChallengeD2Ev(void* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 }
