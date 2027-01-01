@@ -80,6 +80,10 @@ alignas(256) constexpr std::array<std::uint32_t, 7> AgainStoreCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, WrittenAgain, 0xf0200108, 0x00020102, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> LoadAndStoreCode{
+    0x7e040300, 0x7e060280, 0xf0000108, 0x00000102, 0xbf8c3f70, 0x380202ff, Written, 0xf0200108, 0x00020102, 0xbf810000,
+};
+
 class GuestBlock {
 public:
     GuestBlock() {
@@ -316,6 +320,12 @@ void StoreAfterHeldRead(std::uint8_t* block) {
     Require(refused == stored && StorageTexture::OccasionalLabelStores() == stored + 1u, "held readback label: a refused store was counted as a store");
 }
 
+bool Until(const auto& ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return ready();
+}
+
 void StoreBesideHeldImage(std::uint8_t* block) {
     using AgcDriver::DriverDetail::DrawPipeline;
     using AgcDriver::Graphics::StorageTexture;
@@ -347,11 +357,6 @@ void StoreBesideHeldImage(std::uint8_t* block) {
             try { DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush); } catch (...) {}
         }
     } release{{&firstRead, &secondRead}};
-    const auto until = [](const auto& ready) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return ready();
-    };
     const auto submit = [&](std::uint32_t id, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::size_t labelOffset) {
         auto* label = reinterpret_cast<std::uint32_t*>(block + labelOffset);
         *label = 0;
@@ -362,21 +367,52 @@ void StoreBesideHeldImage(std::uint8_t* block) {
     };
     queue.Enqueue([&] { firstRead.acquire(); }, {}, 0, {}, {{address, address + bytes}});
     static_cast<void>(submit(ComputeQueue, TiledStoreCode, older, LargeLabelOffset));
-    Require(until([&] { return StorageTexture::AnyPendingOverlaps(image); }), "held image: the compute queue did not write the older image behind the queued read");
+    Require(Until([&] { return StorageTexture::AnyPendingOverlaps(image); }), "held image: the compute queue did not write the older image behind the queued read");
     const auto stored = submit(ComputeQueue, secondRow, newer, LargeLabelOffset + 0x100);
-    Require(until([&] { return queue.RetirementAwaited(); }), "held image: a dispatch that writes another image over a held one did not wait for the queued read");
+    Require(Until([&] { return queue.RetirementAwaited(); }), "held image: a dispatch that writes another image over a held one did not wait for the queued read");
     queue.Enqueue([&] { secondRead.acquire(); }, {}, 0, {}, {{address, address + bytes}});
-    Require(until(submit(otherQueue, thirdRow, older, LargeLabelOffset + 0x200)), "held image: another queue did not write the older image again during the wait");
+    Require(Until(submit(otherQueue, thirdRow, older, LargeLabelOffset + 0x200)), "held image: another queue did not write the older image again during the wait");
     const auto retired = queue.Retired();
     release.Next(0);
-    Require(until([&] { return queue.Retired() > retired; }), "held image: the first queued read did not end");
-    Require(until([&] { return queue.RetirementAwaited(); }), "held image: the dispatch did not look again after its wait and passed a second queued read");
+    Require(Until([&] { return queue.Retired() > retired; }), "held image: the first queued read did not end");
+    Require(Until([&] { return queue.RetirementAwaited(); }), "held image: the dispatch did not look again after its wait and passed a second queued read");
     release.Next(1);
-    Require(until(stored), "held image: the waiting dispatch did not run after the queued reads");
+    Require(Until(stored), "held image: the waiting dispatch did not run after the queued reads");
     queue.Drain(DrawPipeline::DrainReason::Flush);
     AgcDriverWaitIdle_nid_postfix();
     static_cast<void>(StorageTexture::FlushPending(address, bytes));
     Require(CountHolding(texels, bytes, Written) == 3u * TiledThreads, "held image: " + std::to_string(CountHolding(texels, bytes, Written)) + " of " + std::to_string(3u * TiledThreads) + " texels from two images over the same memory are stored");
+}
+
+void StoreBesideEmptySlot() {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr std::uint32_t formatMask = 0x1ffu << 20u;
+    std::array<GuestBlock, 2> blocks;
+    for (const std::uint32_t format : {0u, formatMask}) {
+        auto* const block = blocks[format == 0u ? 0 : 1].Data();
+        auto* texels = reinterpret_cast<std::uint32_t*>(block + LargeOffset);
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+        const auto bytes = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TiledDescriptor(texels, LargeSide))).guestBytes;
+        std::fill(texels, texels + bytes / 4u, Untouched);
+        auto userData = TiledUserData(texels, LargeSide);
+        const auto slot = TiledDescriptor(block);
+        std::copy(slot.begin(), slot.end(), userData.begin());
+        userData[1] = (userData[1] & ~formatMask) | format;
+        auto* label = reinterpret_cast<std::uint32_t*>(block + LargeLabelOffset);
+        *label = 0;
+        auto words = Commands(LoadAndStoreCode, TiledThreads, userData, label);
+        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+        std::binary_semaphore busy{0};
+        DrawPipeline::Queue0().Enqueue([&busy] { busy.acquire(); }, {});
+        AgcDriver::Submit(&packet, ComputeQueue);
+        const bool stored = Until([&] { return std::atomic_ref<std::uint32_t>(*label).load(std::memory_order_acquire) == LabelValue; });
+        busy.release();
+        DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush);
+        Require(stored, "empty slot: a dispatch with a sampled slot of format " + std::to_string(format >> 20u) + " did not run while draws were queued");
+        AgcDriverWaitIdle_nid_postfix();
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, bytes));
+        Require(CountHolding(texels, bytes, Written) == TiledThreads, "empty slot: the dispatch beside a sampled slot of format " + std::to_string(format >> 20u) + " stored " + std::to_string(CountHolding(texels, bytes, Written)) + " of " + std::to_string(TiledThreads) + " texels");
+    }
 }
 
 }
@@ -395,6 +431,7 @@ int main() {
         GuestBlock heldBlock;
         StoreAfterHeldRead(heldBlock.Data());
         StoreBesideHeldImage(heldBlock.Data());
+        StoreBesideEmptySlot();
         AgcDriverWaitIdle_nid_postfix();
         AgcDriverShutdown_nid_postfix();
         std::puts("linear readback label tests passed");
