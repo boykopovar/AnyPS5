@@ -989,12 +989,21 @@ void Driver::commitThinDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint
 }
 
 void Driver::registerThinShape(std::uint64_t key, std::span<const DrawProgram> programs, std::span<const StageCapture> captures, std::span<const std::optional<ShaderRecompiler::ShaderVertexStageInfo>> vertexInfos) {
-    static std::array<std::atomic<std::uint64_t>, 8> reasons{};
+    static std::array<std::atomic<std::uint64_t>, 9> reasons{};
     const auto refuse = [](std::size_t reason) {
         const auto count = reasons[reason].fetch_add(1, std::memory_order_relaxed) + 1u;
-        if ((count & 0x3fffu) == 1u) std::fprintf(stderr, "[thin-shape] calls %llu, refused: sizes %llu, no capture %llu, no plan %llu, merged %llu, tail %llu, hidden %llu, vertex info %llu\n", static_cast<unsigned long long>(reasons[7].load()), static_cast<unsigned long long>(reasons[0].load()), static_cast<unsigned long long>(reasons[1].load()), static_cast<unsigned long long>(reasons[2].load()), static_cast<unsigned long long>(reasons[3].load()), static_cast<unsigned long long>(reasons[4].load()), static_cast<unsigned long long>(reasons[5].load()), static_cast<unsigned long long>(reasons[6].load()));
+        if ((count & 0x3fffu) == 1u) std::fprintf(stderr, "[thin-shape] calls %llu, refused: sizes %llu, no capture %llu, no plan %llu, merged %llu, tail %llu, hidden %llu, vertex info %llu, table %llu\n", static_cast<unsigned long long>(reasons[8].load()), static_cast<unsigned long long>(reasons[0].load()), static_cast<unsigned long long>(reasons[1].load()), static_cast<unsigned long long>(reasons[2].load()), static_cast<unsigned long long>(reasons[3].load()), static_cast<unsigned long long>(reasons[4].load()), static_cast<unsigned long long>(reasons[5].load()), static_cast<unsigned long long>(reasons[6].load()), static_cast<unsigned long long>(reasons[7].load()));
     };
-    reasons[7].fetch_add(1, std::memory_order_relaxed);
+    const auto hasTable = [](const ShaderRecompiler::IrResourcePlan& p) {
+        for (const auto& image : p.info.images) {
+            if (image.table != ShaderRecompiler::NoTable) return true;
+        }
+        for (const auto& sampler : p.info.samplers) {
+            if (sampler.table != ShaderRecompiler::NoTable) return true;
+        }
+        return false;
+    };
+    reasons[8].fetch_add(1, std::memory_order_relaxed);
     if (key == 0 || ThinShapeFor(key) != nullptr) return;
     if (programs.size() != captures.size()) return refuse(0);
     auto shape = std::make_shared<ThinShape>();
@@ -1003,6 +1012,7 @@ void Driver::registerThinShape(std::uint64_t key, std::span<const DrawProgram> p
         const auto& capture = captures[index].capture;
         const auto plan = capture != nullptr && capture->plan != nullptr ? capture->plan : ThinPlanFor(program);
         if (plan == nullptr) return refuse(capture == nullptr ? 1 : 2);
+        if (hasTable(*plan)) return refuse(7);
         if (program.merged) return refuse(3);
         if (program.tailContinuation != nullptr) return refuse(4);
         if (program.hiddenUserWords != 0) return refuse(5);

@@ -636,6 +636,59 @@ void SkippedImageDoesNotShareTheTakenTemplate() {
     std::printf("a draw that takes the branch to an image never reuses the template of a draw that skipped it\n");
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 20> HeapImageVertexCode{
+    0x7e000280u, 0x7e020280u, 0x7e040280u,
+    0x7e280508u,
+    0x8f148514u,
+    0xf42c0604u, 0x28000000u,
+    0xbf8cc07fu,
+    0xf0000108u, 0x00060200u,
+    0xbf8c3f70u,
+    0xe0701000u, 0x80030200u,
+    0x7e200280u, 0x7e2202f2u,
+    0xf80008cfu, 0x11101010u,
+    0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
+alignas(256) std::array<std::uint32_t, 64> HeapImageVertexCopy{};
+PlainHeader HeapImageVertexHeader{};
+
+void TwoTablesKeepTheirOwnImages() {
+    GuestBlock tables, first, second, target, fetched, stored;
+    constexpr std::uint32_t TwoBits = 0x40000000u;
+    for (std::size_t offset = 0; offset < BlockBytes; offset += 4) {
+        std::memcpy(first.Bytes(offset), &OneBits, 4);
+        std::memcpy(second.Bytes(offset), &TwoBits, 4);
+    }
+    const auto one = OneTextureDescriptor(first.At(0));
+    const auto two = OneTextureDescriptor(second.At(0));
+    constexpr std::size_t heaps[2]{0x1000, 0x2000};
+    for (std::size_t record = 0; record < 2; ++record) {
+        std::memcpy(tables.Bytes(heaps[0] + record * 32u), one.data(), sizeof(one));
+        std::memcpy(tables.Bytes(heaps[1] + record * 32u), two.data(), sizeof(two));
+    }
+    const auto write = OutputDescriptor(stored.At(0));
+    const auto draw = [&](std::uint32_t which) {
+        const std::uint32_t unwritten = Unwritten;
+        std::memcpy(stored.Bytes(0), &unwritten, sizeof(unwritten));
+        const auto heap = tables.At(heaps[which]);
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, 0, tables, fetched, target, 0, HeapImageVertexCopy.data(), {static_cast<std::uint32_t>(heap), static_cast<std::uint32_t>((heap >> 32u) & 0xffffu), 64u, 0x31016facu, write[0], write[1], write[2], write[3]});
+        Submit(commands);
+        return ReadStoredWord(stored);
+    };
+    int wrong = 0;
+    for (std::uint32_t pass = 0; pass < 12; ++pass) {
+        const std::uint32_t which = pass < 4u ? 0u : (pass < 6u ? 1u : (pass & 1u));
+        const auto hits = AgcDriver::DriverDetail::ThinHits();
+        const auto recorded = AgcDriver::DriverDetail::ThinRecorded();
+        const auto value = draw(which);
+        const auto expected = which != 0u ? TwoBits : OneBits;
+        if (value != expected) ++wrong;
+        std::printf("pass %2u table %u: %08x expected %08x %s, thin hits +%llu recorded +%llu\n", pass, which, value, expected, value == expected ? "ok" : "WRONG", static_cast<unsigned long long>(AgcDriver::DriverDetail::ThinHits() - hits), static_cast<unsigned long long>(AgcDriver::DriverDetail::ThinRecorded() - recorded));
+    }
+    Expect(wrong == 0, std::to_string(wrong) + " of 12 draws loaded the image of the other table");
+}
+
 void FullTableKeepsLiveTemplates() {
     using AgcDriver::DriverDetail::RegisterThinEntry;
     using AgcDriver::DriverDetail::ThinDrawEntry;
@@ -672,6 +725,7 @@ int main() {
         RegisterTableReadVertex();
         RegisterVertexCopy(LoadedPointerVertexCode, LoadedPointerVertexCopy, LoadedPointerVertexHeader);
         RegisterVertexCopy(BranchImageVertexCode, BranchImageVertexCopy, BranchImageVertexHeader);
+        RegisterVertexCopy(HeapImageVertexCode, HeapImageVertexCopy, HeapImageVertexHeader);
         for (std::size_t copy = 0; copy < ReadVertexCopies.size(); ++copy) RegisterReadVertex(copy);
         RepeatedDrawsKeepTheirOwnOffsets();
         RepeatedDrawsFollowBufferWord3();
@@ -679,6 +733,7 @@ int main() {
         QueuedCpuStoreOverThinReadTakesNormalPath();
         RepeatedDrawsThroughALoadedPointerRecord();
         SkippedImageDoesNotShareTheTakenTemplate();
+        TwoTablesKeepTheirOwnImages();
         FullTableKeepsLiveTemplates();
         AgcDriverShutdown_nid_postfix();
         std::printf("thin draw offset tests passed\n");
