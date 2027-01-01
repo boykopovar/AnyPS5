@@ -815,6 +815,7 @@ private:
     std::vector<std::uint32_t> prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer);
     void commitStoredSave(const std::vector<std::uint32_t>& units, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& stored);
     void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<Buffer>& bytes);
+    void materializeOriginal() const;
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
@@ -1032,7 +1033,9 @@ private:
     std::uint64_t guestBytes = 0;
     std::uint64_t sliceLinearBytes = 0;
     SurfaceGeometry geometry;
-    std::vector<std::byte> original;
+    mutable std::vector<std::byte> original;
+    mutable std::shared_ptr<Buffer> deferredOriginal;
+    mutable std::vector<std::uint32_t> deferredOriginalUnits;
     struct ComparedRange {
         std::uint64_t address = 0;
         std::size_t bytes = 0;
