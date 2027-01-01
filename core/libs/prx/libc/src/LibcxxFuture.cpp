@@ -227,7 +227,7 @@ void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcEx
 
 void APS5_VABI _ZNSt3__16futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept {
     LibcxxAssocSubState* state = nullptr;
-    if (!CopyIn(state, self ? &self->state : nullptr)) return;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
     if (state) ReleaseShared(state);
 }
 
@@ -247,7 +247,7 @@ void APS5_VABI _ZNSt3__16futureIvE3getEv_nid_postfix(LibcException::LibcxxFuture
 
 void APS5_VABI _ZNSt3__113shared_futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept {
     LibcxxAssocSubState* state = nullptr;
-    if (!CopyIn(state, self ? &self->state : nullptr)) return;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
     if (state) ReleaseShared(state);
 }
 
@@ -262,7 +262,8 @@ void APS5_VABI _ZNSt3__17promiseIvEC1Ev_nid_postfix(LibcException::LibcxxPromise
 
 void APS5_VABI _ZNSt3__17promiseIvED1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self) noexcept {
     LibcxxAssocSubState* state = nullptr;
-    if (!CopyIn(state, self ? &self->state : nullptr) || !state) return;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (!state) return;
     if (!HasValue(state) && UseCount(state) > 1) {
         GuestLibcxxExceptionPointer broken = FutureErrorPointer(BrokenPromise);
         _ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr_nid_postfix(state, &broken);
