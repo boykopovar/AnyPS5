@@ -302,26 +302,6 @@ void CheckWaitAll(int way) {
     Require(TCalls::Close(client) == 0);
 }
 
-#ifdef __linux__
-void CheckAbort(bool abortFirst, int way) {
-    const char* const name = abortFirst ? "abort, then the peer closes" : "peer closes, then abort";
-    const auto [client, server] = Connected<NetCalls>();
-    char bytes[4]{};
-    int pending = -1;
-    if (!abortFirst) {
-        Require(KernelCalls::Close(server) == 0);
-        Expect(NetCalls::Name, name, way, "receive at the end", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), 0));
-    }
-    Require(Net(sceNetSocketAbort(client, 0)) == 0);
-    if (abortFirst) Require(KernelCalls::Close(server) == 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    Expect(NetCalls::Name, name, way, "peek behind them", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), Peek));
-    Expect(NetCalls::Name, name, way, "receive behind them", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), 0));
-    Expect(NetCalls::Name, name, way, "SO_ERROR call behind them", 0, NetCalls::Option(client, pending));
-    Expect(NetCalls::Name, name, way, "SO_ERROR behind them", 0, pending);
-    Require(NetCalls::Close(client) == 0);
-}
-
 void CheckUnwritableMessage(bool afterWaitAll) {
     const char* const name = afterWaitAll ? "recvmsg without a writable buffer behind MSG_WAITALL" : "recvmsg without a writable buffer";
     char bytes[4]{};
@@ -342,6 +322,77 @@ void CheckUnwritableMessage(bool afterWaitAll) {
     Expect(KernelCalls::Name, name, 2, "first receive", ConnectionReset, KernelCalls::Receive(2, client, reinterpret_cast<void*>(16), sizeof(bytes), 0));
     Expect(KernelCalls::Name, name, 2, "second receive", 0, KernelCalls::Receive(2, client, bytes, sizeof(bytes), 0));
     Require(KernelCalls::Close(client) == 0);
+}
+
+#ifdef __linux__
+int PassedOn(int socket, bool closes = false) {
+    int pair[2]{};
+    char byte = 1;
+    std::array<std::uint32_t, 6> control{20, SocketLevel, 1, 0, static_cast<std::uint32_t>(socket), 0};
+    KernelIovec part{&byte, 1};
+    GuestMsghdr message{nullptr, 0, &part, 1, control.data(), sizeof(control), 0};
+    Require(socketpair_nid_postfix(1, Stream, 0, pair) == 0 && Kernel(sendmsg_nid_postfix(pair[0], &message, 0)) == 1);
+    if (closes) Require(KernelCalls::Close(socket) == 0);
+    control = {};
+    message.controlLength = sizeof(control);
+    Require(Kernel(recvmsg_nid_postfix(pair[1], &message, 0)) == 1 && control[0] == 20 && KernelCalls::Close(pair[0]) == 0 && KernelCalls::Close(pair[1]) == 0);
+    return static_cast<int>(control[4]);
+}
+
+void CheckPassedOn(bool resets, bool receivedFirst) {
+    const char* const name = resets ? "peer resets, socket passed on before" : "both ends shut, socket passed on before";
+    const auto [client, server] = Connected<KernelCalls>();
+    constexpr int NoSigpipe = 0x800;
+    int option = 1;
+    std::uint32_t size = sizeof(option);
+    Require(setsockopt_nid_postfix(client, SocketLevel, NoSigpipe, &option, sizeof(option)) == 0);
+    const int received = PassedOn(client);
+    option = 0;
+    Require(getsockopt_nid_postfix(received, SocketLevel, NoSigpipe, &option, &size) == 0);
+    Expect(KernelCalls::Name, name, receivedFirst, "SO_NOSIGPIPE of the received descriptor", NoSigpipe, option);
+    const int first = receivedFirst ? received : client;
+    const int second = receivedFirst ? client : received;
+    const int expected = resets ? ConnectionReset : 0;
+    char bytes[4]{};
+    if (resets) Reset(server);
+    else Require(KernelCalls::EndSending(first) == 0 && KernelCalls::Close(server) == 0);
+    Expect(KernelCalls::Name, name, receivedFirst, "peek of the first descriptor", expected, KernelCalls::Receive(0, first, bytes, sizeof(bytes), Peek));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Expect(KernelCalls::Name, name, receivedFirst, "peek of the other descriptor", expected, KernelCalls::Receive(0, second, bytes, sizeof(bytes), Peek));
+    Expect(KernelCalls::Name, name, receivedFirst, "receive of the first descriptor", expected, KernelCalls::Receive(0, first, bytes, sizeof(bytes), 0));
+    Expect(KernelCalls::Name, name, receivedFirst, "receive of the other descriptor", 0, KernelCalls::Receive(0, second, bytes, sizeof(bytes), 0));
+    Require(KernelCalls::Close(client) == 0 && KernelCalls::Close(received) == 0);
+}
+
+void CheckClosedWhilePassed() {
+    const char* const name = "both ends shut, first descriptor closed before the other arrives";
+    const auto [client, server] = Connected<KernelCalls>();
+    Require(KernelCalls::EndSending(client) == 0);
+    const int received = PassedOn(client, true);
+    char bytes[4]{};
+    Require(KernelCalls::Close(server) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Expect(KernelCalls::Name, name, 0, "receive", 0, KernelCalls::Receive(0, received, bytes, sizeof(bytes), 0));
+    Require(KernelCalls::Close(received) == 0);
+}
+
+void CheckAbort(bool abortFirst, int way) {
+    const char* const name = abortFirst ? "abort, then the peer closes" : "peer closes, then abort";
+    const auto [client, server] = Connected<NetCalls>();
+    char bytes[4]{};
+    int pending = -1;
+    if (!abortFirst) {
+        Require(KernelCalls::Close(server) == 0);
+        Expect(NetCalls::Name, name, way, "receive at the end", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), 0));
+    }
+    Require(Net(sceNetSocketAbort(client, 0)) == 0);
+    if (abortFirst) Require(KernelCalls::Close(server) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Expect(NetCalls::Name, name, way, "peek behind them", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), Peek));
+    Expect(NetCalls::Name, name, way, "receive behind them", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), 0));
+    Expect(NetCalls::Name, name, way, "SO_ERROR call behind them", 0, NetCalls::Option(client, pending));
+    Expect(NetCalls::Name, name, way, "SO_ERROR behind them", 0, pending);
+    Require(NetCalls::Close(client) == 0);
 }
 #endif
 
@@ -369,11 +420,13 @@ int main() {
 #endif
         }
     }
+    for (const bool afterWaitAll : {false, true}) CheckUnwritableMessage(afterWaitAll);
 #ifdef __linux__
-    for (const bool first : {false, true}) {
+    for (const bool first : {false, true})
         for (int way = 0; way < 3; ++way) CheckAbort(first, way);
-        CheckUnwritableMessage(first);
-    }
+    for (const bool resets : {false, true})
+        for (const bool receivedFirst : {false, true}) CheckPassedOn(resets, receivedFirst);
+    CheckClosedWhilePassed();
 #endif
     CheckPendingErrorFirst<NetCalls>();
     CheckPendingErrorFirst<KernelCalls>();
