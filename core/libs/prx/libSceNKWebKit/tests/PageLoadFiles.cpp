@@ -65,6 +65,20 @@ void TestAnswers() {
         RequirePart(scene.RunURL("parts.html"), "\nfinish");
         RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "1");
     }
+    {
+        const std::string image = "<img src=parts.png>";
+        server->Serve("parts.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + std::to_string(2 * image.size()) + "\r\n\r\n" + image, false, image}});
+        server->TakeRequests();
+        NetworkScene scene;
+        scene.LoadURL("parts.html");
+        WaitForRequests(2);
+        const auto end = std::chrono::steady_clock::now() + 200ms;
+        WaitUntil([end] { return std::chrono::steady_clock::now() > end; }, __LINE__);
+        server->Release();
+        scene.RunUntil({"\nfinish"});
+        RequireText(std::to_string(NKWebKit::FileQueue::Shared().OpenConnections()), "1");
+    }
+    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
     server->Serve("loop.png", {RedirectTo("/loop.png")});
     std::string loop = "loop.png";
     for (int count = 0; count < 20; ++count) loop += " loop.png";

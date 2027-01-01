@@ -52,6 +52,8 @@ struct PageFile {
     bool isTracked{};
     bool isDone{};
     bool hasFailed{};
+
+    bool HasFirstPart() const { return multipartEnds > 1; }
 };
 
 class PageFiles {

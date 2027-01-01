@@ -422,7 +422,7 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
 }
 
 void PageLoader::webPageUseFile(const Load& load, const File& file, SheetUse use) {
-    file->holdsLoad = !file->isDone;
+    file->holdsLoad = !file->isDone && !file->HasFirstPart();
     if (file->request.kind != FileKind::Sheet) return;
     if (file->isDone) webPageReadSheet(load, *file, std::move(use));
     else file->uses.push_back(std::move(use));
@@ -594,7 +594,6 @@ void PageLoader::webPageTellFileData(const Load& load, const File& file) {
 }
 
 void PageLoader::webPageReceiveMultipartData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes) {
-    constexpr std::size_t endOfFirstPart = 2;
     const auto& end = file->multipartEnd;
     auto& tail = file->multipartTail;
     tail.append(bytes.begin(), bytes.end());
@@ -603,7 +602,7 @@ void PageLoader::webPageReceiveMultipartData(const Load& load, const File& file,
         ++file->multipartEnds;
     }
     tail.erase(0, tail.size() - std::min(tail.size(), end.size() - 1));
-    if (file->multipartEnds < endOfFirstPart || !std::exchange(file->holdsLoad, false)) return;
+    if (!file->HasFirstPart() || !std::exchange(file->holdsLoad, false)) return;
     webPageCheckFiles(load);
 }
 
