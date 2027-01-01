@@ -979,7 +979,7 @@ constexpr std::array OverlappingStoreOrders{
     OverlappingStores{{128, 256}, 300},
 };
 
-void StoreTwoImagesBehindQueuedRead(AgcDriver::VulkanDevice& device, const OverlappingStores& stores) {
+void StoreTwoImagesBehindQueuedRead(AgcDriver::VulkanDevice& device, const OverlappingStores& stores, bool awaitsQueuedReads) {
     constexpr std::uint32_t swizzle = 27;
     constexpr std::uint32_t width = 256;
     constexpr std::size_t bytes = 4u * Block;
@@ -989,6 +989,11 @@ void StoreTwoImagesBehindQueuedRead(AgcDriver::VulkanDevice& device, const Overl
         std::fill_n(memory, bytes / sizeof(float), 0.0f);
         AgcDriver::GuestMemory::BumpCollectEpoch();
         const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
+        const auto store = [&](std::span<const std::uint32_t> code, std::uint32_t height) {
+            std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+            if (!awaitsQueuedReads) gpuLock.lock();
+            static_cast<void>(RunRow(device, code, address, width, height, swizzle, 22u, 0u, 0u, awaitsQueuedReads));
+        };
         const auto flush = [&] {
             static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, bytes));
             device.WaitIdle();
@@ -1000,11 +1005,11 @@ void StoreTwoImagesBehindQueuedRead(AgcDriver::VulkanDevice& device, const Overl
         {
             std::optional<QueuedRead> read;
             if (together) read.emplace(address, bytes);
-            static_cast<void>(RunRow(device, StoreDepthCode, address, width, stores.heights[0], swizzle, 22u, 0u));
+            store(StoreDepthCode, stores.heights[0]);
             if (!together) flush();
             if (stores.cpuOffset != 0 && stores.cpuBetween) writeFromCpu();
             const std::span<const std::uint32_t> second = stores.row == 0u ? StoreSecondDepthCode : stores.row == 64u ? StoreHalfInRow64Code : StoreHalfInRow300Code;
-            static_cast<void>(RunRow(device, second, address, width, stores.heights[1], swizzle, 22u, 0u));
+            store(second, stores.heights[1]);
             if (!together) flush();
             if (stores.cpuOffset != 0 && !stores.cpuBetween) writeFromCpu();
         }
@@ -1013,7 +1018,7 @@ void StoreTwoImagesBehindQueuedRead(AgcDriver::VulkanDevice& device, const Overl
     };
     const auto apart = run(false);
     const auto together = run(true);
-    const auto name = " of images of " + std::to_string(stores.heights[0]) + " and " + std::to_string(stores.heights[1]) + " rows, the second store in row " + std::to_string(stores.row) + (stores.cpuOffset == 0 ? "" : std::string(", a CPU write at ") + std::to_string(stores.cpuOffset) + (stores.cpuBetween ? " between them" : " after them"));
+    const auto name = " of images of " + std::to_string(stores.heights[0]) + " and " + std::to_string(stores.heights[1]) + " rows, the second store in row " + std::to_string(stores.row) + (stores.cpuOffset == 0 ? "" : std::string(", a CPU write at ") + std::to_string(stores.cpuOffset) + (stores.cpuBetween ? " between them" : " after them")) + (awaitsQueuedReads ? ", the second dispatch waits" : ", both held");
     const auto count = [](const std::vector<float>& texels, float value) { return static_cast<std::uint32_t>(std::ranges::count(texels, value)); };
     const bool writes = stores.row < stores.heights[1];
     Require(count(apart, 0.5f) == (writes ? LoadThreads : 0u) && count(apart, 1.0f) == (writes && stores.row == 0u ? 0u : LoadThreads), "two stores that each went to memory on their own do not hold the expected texels" + name);
@@ -1407,7 +1412,9 @@ int main(int argc, char** argv) {
             for (const std::uint32_t slice : {0u, 1u}) {
                 for (const std::uint32_t reads : {0u, 1u, 2u}) Require(StencilStoreBehindQueuedRead(*device, shaders, depth, slice, reads), "no CPU store came before read " + std::to_string(reads) + " of the stencil plane of slice " + std::to_string(slice));
             }
-            for (const auto& stores : OverlappingStoreOrders) StoreTwoImagesBehindQueuedRead(*device, stores);
+            for (const auto& stores : OverlappingStoreOrders) {
+                for (const bool awaitsQueuedReads : {false, true}) StoreTwoImagesBehindQueuedRead(*device, stores, awaitsQueuedReads);
+            }
             for (const auto& extents : StoresOverDraw) {
                 for (const auto load : {LoadBehindDraw::None, LoadBehindDraw::Drawn, LoadBehindDraw::StoredAfterQueuedFlush}) StoreOverHeldDraw(*device, shaders, depth, extents, load);
             }
