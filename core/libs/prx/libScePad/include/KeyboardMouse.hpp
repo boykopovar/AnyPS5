@@ -82,7 +82,7 @@ public:
     bool HasPendingMouseTouch() const { return mouseTouchChanged && mouseTouch.has_value(); }
     void SetMouseGyro(bool enabled);
     void SetViewport(int width, int height);
-    void SetTitleReadsMouse(bool reads);
+    bool SetTitleReadsMouse(bool reads);
     void Release();
     bool MouseMode() const;
     const char* MouseModeShortcut(bool guestReadsMouse) const;
@@ -98,6 +98,7 @@ private:
     StickInput stickInput() const;
     std::array<double, 2> triggerTargets() const;
     bool advanceAxes(Clock::time_point now);
+    bool releaseMouseBindings();
     void clearMouseGyroMotion();
     bool isToggleBinding(const InputBinding& binding) const;
     bool bindingHeld(std::size_t index) const;

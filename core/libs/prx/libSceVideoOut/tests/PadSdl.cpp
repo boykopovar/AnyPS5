@@ -6,6 +6,7 @@
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libScePad/include/HostAudioInControl.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libSceMouse/include/Api.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "tests/VideoOutTestEnvironment.hpp"
@@ -1050,6 +1051,36 @@ void MuteButtonMutesTheMicrophone(PadInput& padInput, DisplayWindow& window, con
     disconnect(device);
 }
 
+void MouseOpenReleasesBindings() {
+    Pad::Initialize();
+    Require(sceMouseInit() == 0);
+    DisplayWindow window;
+    PadInput padInput;
+    padInput.Update(window);
+    constexpr auto square = static_cast<std::uint32_t>(Pad::PadButton::Square);
+    for (bool windowEvent : {false, true}) {
+        SDL_Event button{};
+        button.type = SDL_MOUSEBUTTONDOWN;
+        button.button.button = SDL_BUTTON_LEFT;
+        padInput.HandleEvent(button, window);
+        Require((Pad::ReadState(0).buttons & square) != 0);
+        const int handle = sceMouseOpen(255, 0, 0, nullptr);
+        Require(handle >= 0);
+        if (windowEvent) {
+            SDL_Event resize{};
+            resize.type = SDL_WINDOWEVENT;
+            resize.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+            padInput.HandleEvent(resize, window);
+        } else {
+            padInput.Update(window);
+        }
+        Require((Pad::ReadState(0).buttons & square) == 0);
+        button.type = SDL_MOUSEBUTTONUP;
+        padInput.HandleEvent(button, window);
+        Require(sceMouseClose(handle) == 0);
+    }
+}
+
 int MouseTouchRelease() {
     VideoOutTestEnvironment environment;
     const bool displayRequired = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
@@ -1153,6 +1184,7 @@ int main(int argc, char** argv) {
         Require(controllerSubsystemLive());
     }).join();
     Require(!controllerSubsystemLive());
+    MouseOpenReleasesBindings();
 
     Require(SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) == 0);
 

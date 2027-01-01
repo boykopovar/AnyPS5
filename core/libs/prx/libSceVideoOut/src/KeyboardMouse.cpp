@@ -295,20 +295,28 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
 void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
     if (enabled) setMouseTouch(std::nullopt);
     if (mouseMode && !enabled) clearMouseGyroMotion();
-    if (mouseMode && !enabled && titleReadsMouse) {
-        for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
-            const auto& binding = configuration.bindings[index];
-            if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
-            pressed[index] = false;
-            wheelReleaseTimes[index] = {};
-        }
-    }
+    if (mouseMode && !enabled && titleReadsMouse) releaseMouseBindings();
     mouseMode = enabled;
     mouse.Reset();
 }
 
-void Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
+bool Pad::KeyboardMouse::releaseMouseBindings() {
+    bool changed = mouseTouch.has_value();
+    setMouseTouch(std::nullopt);
+    for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+        const auto& binding = configuration.bindings[index];
+        if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
+        if (pressed[index]) changed = true;
+        pressed[index] = false;
+        wheelReleaseTimes[index] = {};
+    }
+    return changed;
+}
+
+bool Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
+    if (titleReadsMouse == reads) return false;
     titleReadsMouse = reads;
+    return reads && !mouseMode && releaseMouseBindings();
 }
 
 void Pad::KeyboardMouse::Release() {

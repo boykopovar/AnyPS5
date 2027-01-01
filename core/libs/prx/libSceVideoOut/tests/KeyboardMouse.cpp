@@ -790,6 +790,26 @@ void testTitleReadsMouse() {
     const auto down = static_cast<std::uint32_t>(Pad::PadButton::Down);
     const auto wheelDirections = up | down;
     auto now = Pad::KeyboardMouse::Clock::now();
+    {
+        auto config = defaults();
+        config.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Left, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo});
+        const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+        Pad::KeyboardMouse held(config);
+        held.SetViewport(960, 540);
+        held.SetMouseTouchpad(true);
+        held.HandleEvent(KeyEvent(SDL_SCANCODE_W, true), now);
+        held.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
+        held.HandleEvent(PadSimulation::WheelEvent(1), now);
+        const auto before = held.Compose(PadInputState{});
+        check((before.buttons & (square | cross | up)) == (square | cross | up) && before.touch[0].active, "mouse bindings were not active before the title opened the mouse");
+        check(held.SetTitleReadsMouse(true), "the mouse release was not reported to the pad");
+        check(!held.SetTitleReadsMouse(true), "a repeated open poll reported another mouse release");
+        const auto opened = held.Compose(PadInputState{});
+        check((opened.buttons & (square | cross | up)) == 0 && !opened.touch[0].active, "opening the mouse left the pad holding mouse bindings");
+        check(opened.sticks[1] == 0, "opening the mouse released a held keyboard binding");
+        held.Advance(now + std::chrono::seconds(1));
+        check((held.Compose(PadInputState{}).buttons & cross) == 0, "a mouse Turbo binding resumed after the title opened the mouse");
+    }
     Pad::KeyboardMouse keyboardMouse(defaults());
     keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
     check((keyboardMouse.Compose(PadInputState{}).buttons & square) != 0, "a left click presses Square while the title does not read the mouse");
