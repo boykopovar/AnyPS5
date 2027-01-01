@@ -67,21 +67,25 @@ public:
     void Reset();
 
     std::optional<std::string> CommittedURL() const;
+    std::optional<std::string> ResourceDirectory() const;
 
-    void SetPendingAPIRequest(PendingAPIRequest request);
+    void SetPendingAPIRequest(PendingAPIRequest request, std::optional<std::string> resourceDirectory = std::nullopt);
     void ClearPendingAPIRequest();
     void ClearPendingAPIRequestOf(std::uint64_t navigationID);
     void ClearPendingAPIRequestUnlessFor(const std::string& url);
     void SetUnreachableURL(std::optional<std::string> unreachableURL);
     void DidStartProvisionalLoad(const std::string& url, std::optional<std::string> unreachableURL);
+    void DidReceiveServerRedirectForProvisionalLoad(const std::string& url);
     void DidFailProvisionalLoad();
     void DidCommitLoad(Retained<CertificateInfo> certificateInfo);
     void DidFinishLoad();
     void DidDisplayInsecureContent();
+    void DidFailLoad();
     void SetTitle(std::optional<std::u16string> title);
     void SetCanGoBack(bool canGoBack);
     void SetCanGoForward(bool canGoForward);
     void DidStartProgress();
+    void DidChangeProgress(double value);
     void DidFinishProgress();
     void SetNetworkRequestsInProgress(bool networkRequestsInProgress);
     void DidSwapWebProcesses();
@@ -90,6 +94,7 @@ private:
     struct Data {
         State state = State::Finished;
         PendingAPIRequest pendingAPIRequest;
+        std::optional<std::string> resourceDirectory;
         std::optional<std::string> provisionalURL;
         std::optional<std::string> url;
         bool hasInsecureContent = false;

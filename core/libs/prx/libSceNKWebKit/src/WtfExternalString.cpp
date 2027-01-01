@@ -49,9 +49,11 @@
  *
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
 
+#include <cerrno>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -60,22 +62,56 @@ namespace {
 
 using namespace NKWebKit::WtfAbi;
 
-String CreateExternal(const void* characters, unsigned length, unsigned encoding, ExternalStringFreeFunction* free) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+String CreateExternal(const void* characters, unsigned length, unsigned encoding, ExternalStringFreeFunction* free, const char* caller) {
     if (!free) throw std::invalid_argument("WTF::ExternalStringImpl::create: null free function");
-    auto* string = new (_ZN3WTF10fastMallocEm(sizeof(ExternalStringImpl))) ExternalStringImpl{};
-    string->refCount = 2;
-    string->length = length;
-    string->data = characters;
-    string->hashAndFlags = encoding | BufferExternal;
-    string->free.callable = std::exchange(free->callable, nullptr);
+    auto* const callable = ReadGuest(&free->callable, caller);
+    auto* const string = static_cast<ExternalStringImpl*>(_ZN3WTF10fastMallocEm(sizeof(ExternalStringImpl)));
+    if (!string) GuestFault_nid_no_patch(caller);
+    ExternalStringImpl value{};
+    value.refCount = 2;
+    value.length = length;
+    value.data = characters;
+    value.hashAndFlags = encoding | BufferExternal;
+    value.free.callable = callable;
+    WriteGuest(string, value, caller);
+    decltype(free->callable) nullCallable = nullptr;
+    WriteGuest(&free->callable, nullCallable, caller);
     return String(string);
 }
 
-String Adopt(StringBuffer* buffer, unsigned encoding) {
+String Adopt(StringBuffer* buffer, unsigned encoding, const char* caller) {
     if (!buffer) throw std::invalid_argument("WTF::StringImpl::adopt: null buffer");
-    if (!buffer->length) return String(EmptyStringImpl());
-    void* storage = _ZN3WTF10fastMallocEm(sizeof(StringImpl));
-    return String(new (storage) StringImpl{2, buffer->length, std::exchange(buffer->data, nullptr), encoding | BufferOwned});
+    const unsigned length = ReadGuest(&buffer->length, caller);
+    if (!length) return String(EmptyStringImpl());
+    const void* const data = ReadGuest(&buffer->data, caller);
+    auto* const storage = static_cast<StringImpl*>(_ZN3WTF10fastMallocEm(sizeof(StringImpl)));
+    if (!storage) GuestFault_nid_no_patch(caller);
+    const StringImpl value{2, length, data, encoding | BufferOwned};
+    WriteGuest(storage, value, caller);
+    void* const nullData = nullptr;
+    WriteGuest(&buffer->data, nullData, caller);
+    return String(storage);
 }
 
 }
@@ -83,19 +119,19 @@ String Adopt(StringBuffer* buffer, unsigned encoding) {
 extern "C" {
 
 String APS5_VABI _ZN3WTF10StringImpl5adoptEONS_12StringBufferIDsEE(StringBuffer* buffer) {
-    return Adopt(buffer, 0);
+    return Adopt(buffer, 0, __func__);
 }
 
 String APS5_VABI _ZN3WTF10StringImpl5adoptEONS_12StringBufferIhEE(StringBuffer* buffer) {
-    return Adopt(buffer, StringImplIs8Bit);
+    return Adopt(buffer, StringImplIs8Bit, __func__);
 }
 
 String APS5_VABI _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE(const char16_t* characters, unsigned length, ExternalStringFreeFunction* free) {
-    return CreateExternal(characters, length, 0, free);
+    return CreateExternal(characters, length, 0, free, __func__);
 }
 
 String APS5_VABI _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE(const unsigned char* characters, unsigned length, ExternalStringFreeFunction* free) {
-    return CreateExternal(characters, length, StringImplIs8Bit, free);
+    return CreateExternal(characters, length, StringImplIs8Bit, free, __func__);
 }
 
 }

@@ -19,6 +19,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
 #include "src/PemReadBio.hpp"
+#include "src/StoreLoad.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "mbedtls/des.h"
@@ -341,9 +342,11 @@ int APS5_VABI OCSP_basic_verify_nid_postfix(LibreSslOcspBasicResponse* response,
 
 void APS5_VABI OPENSSL_add_all_algorithms_noconf_nid_postfix(void) {}
 
-int APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, LibreSslStack* list,
+                                                              LibreSslPemPasswordCallback callback, void* userData) {
+    (void)callback;
+    (void)userData;
+    return LibreSsl::ReadInfoBio_nid_no_patch(bio, list);
 }
 
 extern "C" LibreSslX509* PEM_read_X509_impl_nid_no_patch(void* stream, LibreSslX509** certificate,
@@ -375,9 +378,9 @@ int APS5_VABI PKCS12_parse_nid_postfix(void* p12, const char*, void**, void**, v
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(LibreSslCtx* ctx, void* buffer, int length) {
+    auto* const store = static_cast<LibreSslX509Store*>(SSL_CTX_get_cert_store_nid_postfix(ctx));
+    return LibreSsl::StoreLoadMem_nid_no_patch(store, buffer, length);
 }
 
 

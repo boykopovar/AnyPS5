@@ -2917,6 +2917,18 @@ bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::u
     return false;
 }
 
+extern "C" bool KernelDirectReadWriteView_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, std::uint64_t* offset) {
+    std::uintptr_t first = 0;
+    if (!QueryNextDirectMapping(address, std::numeric_limits<std::uintptr_t>::max(), &first, end, offset) || first != address) return false;
+    for (auto cursor = address; cursor < *end;) {
+        std::uintptr_t start = 0, stop = 0;
+        int prot = 0;
+        if (!GuestMapRange(cursor, &start, &stop, &prot) || prot != 0x33) return false;
+        cursor = stop;
+    }
+    return true;
+}
+
 bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end) {
     if (start >= end || g_sharedMappingCount.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard lock(g_protectionLock);

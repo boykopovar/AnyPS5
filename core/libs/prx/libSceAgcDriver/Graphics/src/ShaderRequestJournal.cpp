@@ -98,7 +98,7 @@ static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 13, "Shad
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BindingLayout>() == 4, "BindingLayout changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 11, "MeshConfiguration changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::TessellationConfiguration>() == 11, "TessellationConfiguration changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::TessellationConfiguration>() == 12, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::FragmentParameter>() == 8, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::MeshBarycentricLayout>() == 2, "MeshBarycentricLayout changed: update ShaderRequestJournal codec");
@@ -760,6 +760,7 @@ void encodeTessellation(Writer& writer, const ShaderRecompiler::TessellationConf
     writer.U32(tessellation.instancePatches);
     writer.Bool(tessellation.drawParameters);
     writer.Bool(tessellation.mergedHull);
+    writer.Bool(tessellation.onChip);
 }
 
 void decodeTessellation(Reader& reader, ShaderRecompiler::TessellationConfiguration& tessellation) {
@@ -775,6 +776,7 @@ void decodeTessellation(Reader& reader, ShaderRecompiler::TessellationConfigurat
     tessellation.instancePatches = reader.U32();
     tessellation.drawParameters = reader.Bool();
     tessellation.mergedHull = reader.Bool();
+    tessellation.onChip = reader.Bool();
 }
 
 void encodeMeshBarycentrics(Writer& writer, const ShaderRecompiler::MeshBarycentricLayout& layout) {
