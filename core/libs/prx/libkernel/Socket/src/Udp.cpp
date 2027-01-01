@@ -1856,13 +1856,6 @@ void KeepReceiveError(Socket& socket) {
     std::lock_guard lock(socket.modeMutex);
     socket.options.keptError = errno;
 }
-bool FailsWithKeptError(Socket& socket, int flags) {
-    std::lock_guard lock(socket.modeMutex);
-    if (socket.options.keptError == 0) return false;
-    errno = socket.options.keptError;
-    if ((flags & GuestPeek) == 0) socket.options.reportedError = std::exchange(socket.options.keptError, 0);
-    return true;
-}
 #endif
 #ifdef _WIN32
 bool ResetAlreadyReported(Socket& socket, int flags) {
@@ -1877,6 +1870,22 @@ bool ResetAlreadyReported(Socket& socket, int flags) {
 bool MayLoseReset(const Socket& socket) {
     return socket.type == 1 && socket.family != GuestUnix && !socket.sendShut;
 }
+#ifndef _WIN32
+bool FailsWithKeptError(Socket& socket, int flags) {
+    std::lock_guard lock(socket.modeMutex);
+    const int kept = socket.options.keptError;
+    if (kept == 0) return false;
+    if ((flags & GuestPeek) == 0) socket.options.keptError = 0;
+#ifdef __linux__
+    if (GuestSockets::EndsStream(kept) && MayLoseReset(socket)) {
+        if (socket.options.reportedError != 0) return false;
+        if ((flags & GuestPeek) == 0) socket.options.reportedError = kept;
+    }
+#endif
+    errno = kept;
+    return true;
+}
+#endif
 #ifdef __linux__
 std::int64_t ReportReset(Socket& socket, int flags, std::int64_t received) {
     const int error = received < 0 ? errno : ECONNRESET;
@@ -3967,7 +3976,10 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
         shut = ReceiveEnded(*socket);
         if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
             char next = 0;
-            const auto pending = ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type));
+            std::int64_t pending = ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type));
+#ifdef __linux__
+            pending = ReportReset(*socket, flags, pending);
+#endif
             if (pending < 0) return Fail(NativeError());
             if (pending > 0) return Fail(14);
         }
