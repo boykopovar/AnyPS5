@@ -1280,6 +1280,81 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
     }
 }
 
+void DccQueuedWriteTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
+    std::vector<std::unique_ptr<Block>> blocks;
+    struct ClearTargets {
+        AgcDriver::VulkanDevice& device;
+        ~ClearTargets() {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            device.SubmitRecorded(true);
+            device.WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
+            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        }
+    } clearTargets{device};
+    const auto allocate = [&](std::size_t bytes, int value) -> const Block& {
+        blocks.push_back(std::make_unique<Block>(bytes));
+        std::memset(blocks.back()->data, value, bytes);
+        return *blocks.back();
+    };
+    const auto queueFill = [&](const Block& plane, std::uint32_t value) {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{value, value, value, value};
+        Require(device.FillBuffer(plane.Address(), plane.bytes, pattern), "the fill of a multisampled DCC target's memory was not recorded on the GPU");
+        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(plane.Address(), plane.bytes), "the fill of a multisampled DCC target's memory landed before the target was used");
+    };
+    const Color written{0.25f, 0.25f, 0.25f, 0.25f};
+    for (const auto samples : {2u, 4u, 8u}) {
+        if (selectedSamples != 0 && samples != selectedSamples) continue;
+        for (const bool fmasked : {false, true}) {
+            if (fmasked && samples == 4u) continue;
+            const auto* queued = &allocate(layout.Bytes() * samples, 0);
+            auto target = DecodeTarget(*queued, samples);
+            target.dccAddress = allocate(BlockBytes, 0xc0).Address();
+            target.dccPipeAligned = true;
+            target.dccAlphaOnMsb = true;
+            if (fmasked) {
+                target.cmaskAddress = allocate(BlockBytes, 0xcc).Address();
+                target.cmaskBytes = AgcDriver::Graphics::CmaskBytes(Width, Height);
+                target.cmaskFastClear = true;
+                queued = &allocate(samples == 8u ? 2u * BlockBytes : BlockBytes, 0);
+                target.fmaskAddress = queued->Address();
+            }
+            constexpr std::uint32_t value = 0x11111111u;
+            queueFill(*queued, value);
+            if (fmasked) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            const auto& resolved = allocate(layout.Bytes(), 0);
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+            pass.source = target;
+            pass.targets = {DecodeTarget(resolved)};
+            device.ColorMetadataPass(pass);
+            const auto stored = ReadBack(device, resolved);
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    for (std::uint32_t channel = 0; channel < 4; ++channel) {
+                        const auto expected = x < ScissorWidth ? 1.0f + (written[channel] - 1.0f) / static_cast<float>(samples) : 1.0f;
+                        Require(FromHalf(stored[layout.Offset(x, y) / 2u + channel]) == expected, "a multisampled DCC target over memory with a queued GPU write did not start from its clear color");
+                    }
+                }
+            }
+            for (std::size_t offset = 0; offset < queued->bytes; offset += sizeof(value)) Require(std::memcmp(queued->data + offset, &value, sizeof(value)) == 0, "a GPU write queued before a multisampled DCC target took its memory was lost");
+            queueFill(*queued, 0x22222222u);
+            bool refused = false;
+            try {
+                Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            } catch (const std::runtime_error& error) {
+                refused = std::string_view(error.what()).find("writes to a resident") != std::string_view::npos;
+            }
+            Require(refused, "a GPU write queued over the memory of a resident multisampled DCC target was not refused");
+            programCount = 0;
+        }
+    }
+}
+
 void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
 #ifdef _WIN32
     static_cast<void>(device);
@@ -1950,6 +2025,7 @@ int main(int argc, char** argv) {
                 Dcc565ClearTests(*device, samples);
                 DccFastClearTests(*device, samples);
                 DccRefillTests(*device, samples);
+                DccQueuedWriteTests(*device, samples);
                 DccReplacementTests(*device, samples);
                 DccImportWindowTests(*device, samples);
             } catch (const std::runtime_error& error) {

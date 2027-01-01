@@ -904,6 +904,7 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/spawn-optional-pid)
     add_asan_test_options(guest_posix_spawn_optional_pid handle_sigbus=0)
     if(WIN32)
+        target_link_libraries(guest_posix_spawn_optional_pid_tests PRIVATE zarchive)
         set_tests_properties(guest_posix_spawn_optional_pid PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
     endif()

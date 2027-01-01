@@ -1,11 +1,13 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -276,6 +278,13 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
     return {entries};
 }
 
+struct Reader {
+    std::string name;
+    std::uint64_t code;
+    std::vector<std::uint32_t> userData;
+    const std::uint32_t* output;
+};
+
 void WriteGuest(std::uint64_t address, std::span<const std::byte> bytes) {
     AgcDriver::GuestMemory::Write(address, bytes);
 }
@@ -396,6 +405,14 @@ struct BuildHold {
     }
 };
 
+std::array<std::uint32_t, 4> MovedDescriptor{};
+std::uint64_t MovedDescriptorAddress = 0;
+
+void MoveDescriptorOnce() {
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
+    WriteGuest(MovedDescriptorAddress, std::as_bytes(std::span(MovedDescriptor)));
+}
+
 void RunTwoQueues() {
     constexpr std::uint32_t heldQueue = 0x20;
     constexpr std::uint32_t otherQueue = 0x21;
@@ -515,12 +532,14 @@ int main(int argc, char** argv) {
         bool sampledQueues = false;
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
+        bool shortParts = false;
         bool holdBackground = false;
         bool twoQueues = false;
         bool typedLoads = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
+            else if (argument == "--short-parts") shortParts = true;
             else if (argument == "--held-background") holdBackground = true;
             else if (argument == "--two-queues") twoQueues = true;
             else if (argument == "--typed-loads") typedLoads = true;
@@ -537,11 +556,12 @@ int main(int argc, char** argv) {
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
             else if (argument == "--async") mode = Mode::Async;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
+        setenv("APS5_SPLIT_IDLE_SUBMIT_US", shortParts ? "60000000" : "0", 1);
         const bool asynchronous = mode == Mode::Async;
         if (asynchronous) {
             setenv("APS5_ASYNC_DRAW_COMPILE", "1", 1);
@@ -641,6 +661,7 @@ int main(int argc, char** argv) {
             std::uint32_t skipped = 0;
             std::optional<BackgroundBuildHold> heldParts;
             if (asynchronous && stage == 0u) heldParts.emplace();
+            const auto batches = AgcDriver::Graphics::Recorder::SubmittedBatches();
             for (std::uint32_t attempt = 0;; ++attempt) {
                 const auto prepared = AgcDriver::DriverDetail::SplitTableCallPartsPrepared();
                 AppendDispatch(packet, Address(callerBlock), userData);
@@ -656,6 +677,11 @@ int main(int argc, char** argv) {
                 }
                 Require(attempt < 600u, "split table call driver: the dispatch was still skipped after 600 attempts");
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (cpuRounds && mode == Mode::Loop) {
+                const auto submitted = AgcDriver::Graphics::Recorder::SubmittedBatches() - batches;
+                if (shortParts) Require(submitted <= MaxCalls + 1u, "split table call driver: " + std::to_string(submitted) + " batches were submitted over " + std::to_string(MaxCalls) + " rounds, so parts recorded within the idle submit time had submits of their own");
+                else Require(submitted >= 2u * MaxCalls, "split table call driver: " + std::to_string(submitted) + " batches were submitted over " + std::to_string(MaxCalls) + " rounds, so the GPU idled while the parts were recorded");
             }
             if (asynchronous) {
                 if (stage == 0u) Require(skipped != 0u, "split table call driver: the first dispatch ran before its part pipelines were built");
@@ -681,6 +707,166 @@ int main(int argc, char** argv) {
                     throw std::runtime_error(text);
                 }
             }
+        }
+        if (asynchronous) {
+            auto* writerOutput = reinterpret_cast<std::uint32_t*>(block + WriterOutputOffset);
+            const std::vector<std::uint32_t> cleared(Lanes * Groups, 0xdeadbeefu);
+            std::memcpy(block + WriterOffset, Writer().data(), Writer().size() * sizeof(std::uint32_t));
+            WriteGuest(Address(writerOutput), std::as_bytes(std::span(cleared)));
+            WriteGuest(Address(output), std::as_bytes(std::span(cleared)));
+            const auto writerDescriptor = BufferDescriptor(Address(writerOutput), Lanes * Groups * 4u);
+            auto writerData = userData;
+            std::copy(writerDescriptor.begin(), writerDescriptor.end(), writerData.begin() + 4);
+            auto readerData = userData;
+            std::copy(writerDescriptor.begin(), writerDescriptor.end(), readerData.begin());
+            const auto result = [&](const std::uint32_t* words) {
+                std::vector<std::uint32_t> values(Lanes * Groups);
+                AgcDriver::GuestMemory::Read(Address(words), std::as_writable_bytes(std::span(values)));
+                return values;
+            };
+            const auto warm = [&](const Reader& reader) {
+                for (std::uint32_t attempt = 0; result(reader.output) == cleared; ++attempt) {
+                    Require(attempt < 600u, "split table call driver: " + reader.name + " was still skipped after 600 attempts");
+                    if (attempt != 0u) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    std::vector<std::uint32_t> packet;
+                    AppendDispatch(packet, reader.code, reader.userData);
+                    Submit(packet);
+                }
+                WriteGuest(Address(reader.output), std::as_bytes(std::span(cleared)));
+            };
+            const auto follow = [&](std::uint64_t writerCode, const std::vector<Reader>& readers) {
+                std::uint32_t skipped = 0;
+                for (bool written = false; !written; ++skipped) {
+                    Require(skipped < 600u, "split table call driver: the writer was still skipped after 600 attempts");
+                    if (skipped != 0u) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    std::vector<std::uint32_t> packet;
+                    AppendDispatch(packet, writerCode, writerData);
+                    for (const auto& reader : readers) AppendDispatch(packet, reader.code, reader.userData);
+                    Submit(packet);
+                    written = result(writerOutput) != cleared;
+                    for (const auto& reader : readers) {
+                        const bool read = result(reader.output) != cleared;
+                        Require(written || !read, "split table call driver: " + reader.name + " read the output of a dispatch skipped while its pipeline builds");
+                        Require(!written || read, "split table call driver: " + reader.name + " stayed skipped after the dispatch it reads ran");
+                    }
+                }
+                Require(skipped > 1u, "split table call driver: the writer ran before its pipeline was built");
+            };
+            auto* chainedBlock = NewBlock();
+            std::memcpy(chainedBlock, caller.data(), callerBytes);
+            auto* chainedOutput = reinterpret_cast<std::uint32_t*>(NewBlock());
+            WriteGuest(Address(chainedOutput), std::as_bytes(std::span(cleared)));
+            const auto chainedDescriptor = BufferDescriptor(Address(chainedOutput), Lanes * Groups * 4u);
+            Reader chained{"a split dispatch that reads a held split dispatch", Address(chainedBlock), userData, chainedOutput};
+            std::copy(chainedDescriptor.begin(), chainedDescriptor.end(), chained.userData.begin() + 4);
+            warm(chained);
+            std::copy(outputDescriptor.begin(), outputDescriptor.end(), chained.userData.begin());
+            follow(Address(block + WriterOffset), {{"a split dispatch", Address(callerBlock), readerData, output}, chained});
+            const auto values = result(output);
+            const auto chainedValues = result(chainedOutput);
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+                Require(values[index] == Expected(input[index] + 5u, index, loops), "split table call driver: a split dispatch released by its writer holds a wrong value");
+                Require(chainedValues[index] == Expected(values[index], index, loops), "split table call driver: a split dispatch released by a held split dispatch holds a wrong value");
+            }
+
+            std::vector<std::uint32_t> loadingCallee;
+            for (std::uint32_t word = 0; word < 4u; ++word) loadingCallee.insert(loadingCallee.end(), {0xbe9803ffu + (word << 16u), writerDescriptor[word]});
+            loadingCallee.insert(loadingCallee.end(), {0xe0301000u, 0x80060102u, 0xbf8c3f70u});
+            loadingCallee.insert(loadingCallee.end(), Callees()[0].code.begin(), Callees()[0].code.end());
+            const auto loadingTarget = Address(block + ShiftedCalleeOffset + 0x300u);
+            WriteGuest(loadingTarget, std::as_bytes(std::span(loadingCallee)));
+            std::vector<std::uint64_t> words(Lanes * 2u, 0u);
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) words[entry * 2u] = entry % 3u == 0u ? loadingTarget : targets[entry % 3u];
+            WriteGuest(Address(table), std::as_bytes(std::span(words)));
+            auto secondWriter = Writer();
+            std::replace(secondWriter.begin(), secondWriter.end(), 0x4a020285u, 0x4a020286u);
+            WriteGuest(Address(block + WriterOffset + 0x100u), std::as_bytes(std::span(secondWriter)));
+            WriteGuest(Address(output), std::as_bytes(std::span(cleared)));
+            const Reader calleeReader{"a split dispatch whose callee alone reads it", Address(callerBlock), userData, output};
+            warm(calleeReader);
+            WriteGuest(Address(writerOutput), std::as_bytes(std::span(cleared)));
+            follow(Address(block + WriterOffset + 0x100u), {calleeReader});
+            const auto calleeValues = result(output);
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+                auto wanted = input[index];
+                for (std::uint32_t call = 0; call <= (index % Lanes & (MaxCalls - 1u)); ++call) wanted = Served(call % 3u == 0u ? input[index] + 6u : wanted, call);
+                Require(calleeValues[index] == wanted, "split table call driver: a callee released by the writer it reads holds a wrong value");
+            }
+
+            auto slowCallees = Callees();
+            slowCallees[0].code[1] = 0x4a020287u;
+            const auto first = PlaceQueuedCall(slowCallees);
+            auto second = PlaceQueuedCall(Callees());
+            const auto firstCode = Address(first.block + CallerOffset);
+            const auto secondCode = Address(second.block + CallerOffset);
+            warm({"a split dispatch that shares a buffer with its writer", secondCode, second.userData, second.output->data()});
+            const auto sharedDescriptor = BufferDescriptor(Address(first.output), sizeof(*first.output));
+            std::copy(sharedDescriptor.begin(), sharedDescriptor.end(), second.userData.begin());
+            std::copy(sharedDescriptor.begin(), sharedDescriptor.end(), second.userData.begin() + 4);
+            std::uint32_t sharedSkips = 0;
+            for (;; ++sharedSkips) {
+                Require(sharedSkips < 600u, "split table call driver: a split dispatch was still held after 600 attempts by one that waits for it");
+                if (sharedSkips != 0u) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::vector<std::uint32_t> packet;
+                AppendDispatch(packet, firstCode, first.userData);
+                AppendDispatch(packet, secondCode, second.userData);
+                Submit(packet);
+                if (result(first.output->data()) != cleared) break;
+            }
+            Require(sharedSkips != 0u, "split table call driver: a split dispatch ran before the pipeline of its new callee part was built");
+            const auto sharedValues = result(first.output->data());
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+                auto wanted = (*first.input)[index];
+                for (std::uint32_t call = 0; call <= (index % Lanes & (MaxCalls - 1u)); ++call) wanted = call % 3u == 0u ? wanted + 7u : Served(wanted, call);
+                Require(sharedValues[index] == Expected(wanted, index, loops), "split table call driver: two split dispatches that share a buffer did not run in order");
+            }
+
+            auto* movedBlock = NewBlock();
+            auto movedWriter = Writer();
+            std::replace(movedWriter.begin(), movedWriter.end(), 0x4a020285u, 0x4a020288u);
+            movedWriter.insert(movedWriter.begin(), {0xf4080106u, 0xfa000000u, 0xbf8cc07fu});
+            std::memcpy(movedBlock + WriterOffset, movedWriter.data(), movedWriter.size() * sizeof(std::uint32_t));
+            auto* missedOutput = reinterpret_cast<std::uint32_t*>(movedBlock + OutputOffset);
+            auto* movedOutput = reinterpret_cast<std::uint32_t*>(movedBlock + WriterOutputOffset);
+            WriteGuest(Address(missedOutput), std::as_bytes(std::span(cleared)));
+            WriteGuest(Address(movedOutput), std::as_bytes(std::span(cleared)));
+            const auto missedDescriptor = BufferDescriptor(Address(missedOutput), Lanes * Groups * 4u);
+            MovedDescriptor = BufferDescriptor(Address(movedOutput), Lanes * Groups * 4u);
+            MovedDescriptorAddress = Address(movedBlock + UserBlockOffset);
+            const auto place = [&](const std::array<std::uint32_t, 4>& descriptor) { WriteGuest(MovedDescriptorAddress, std::as_bytes(std::span(descriptor))); };
+            auto movedData = userData;
+            movedData[12] = static_cast<std::uint32_t>(MovedDescriptorAddress);
+            movedData[13] = static_cast<std::uint32_t>(MovedDescriptorAddress >> 32u);
+            auto missedReader = PlaceQueuedCall(Callees());
+            const auto missedReaderCode = Address(missedReader.block + CallerOffset);
+            warm({"a split dispatch that reads a moved dispatch", missedReaderCode, missedReader.userData, missedReader.output->data()});
+            std::copy(missedDescriptor.begin(), missedDescriptor.end(), missedReader.userData.begin());
+            const auto submitMoved = [&](bool read) {
+                std::vector<std::uint32_t> packet;
+                AppendDispatch(packet, Address(movedBlock + WriterOffset), movedData);
+                if (read) AppendDispatch(packet, missedReaderCode, missedReader.userData);
+                Submit(packet);
+            };
+            place(missedDescriptor);
+            submitMoved(false);
+            Require(result(missedOutput) == cleared, "split table call driver: a new dispatch ran before its pipeline was built");
+            place(MovedDescriptor);
+            for (std::uint32_t attempt = 0; result(movedOutput) == cleared; ++attempt) {
+                Require(attempt < 600u, "split table call driver: a dispatch with a moved output was still skipped after 600 attempts");
+                if (attempt != 0u) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                submitMoved(false);
+            }
+            WriteGuest(Address(movedOutput), std::as_bytes(std::span(cleared)));
+            place(missedDescriptor);
+            AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&MoveDescriptorOnce);
+            submitMoved(true);
+            AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
+            Require(result(missedOutput) == cleared && result(movedOutput) != cleared, "split table call driver: a dispatch did not follow its output when it moved before the dispatch was recorded");
+            Require(result(missedReader.output->data()) == cleared, "split table call driver: a split dispatch read an output its writer no longer stored when it was recorded again");
+            place(missedDescriptor);
+            submitMoved(true);
+            const auto missedValues = result(missedReader.output->data());
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) Require(missedValues[index] == Expected(input[index] + 8u, index, loops), "split table call driver: a split dispatch released by a dispatch that wrote its missing output holds a wrong value");
         }
         AgcDriverShutdown_nid_postfix();
         std::puts(typedLoads ? "split table call driver typed-load test passed" : "split table call driver test passed");

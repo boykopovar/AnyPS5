@@ -93,16 +93,22 @@
  */
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include "prx/libSceNKWebKit/include/FormDataExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/FormData.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -266,6 +272,15 @@ WebCore::Ref<FormData> Adopt(FormData* formData) {
     return WebCore::Ref<FormData>(*formData);
 }
 
+std::uint64_t FileSize(StringImpl* filename) {
+    const Borrowed path(filename);
+    FileStat status{};
+    if (!NKWebKit::WtfAbi::Status(path.value, status, true)) return 0;
+    const bool isRegular = GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeRegular;
+    if (!isRegular && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return 0;
+    return static_cast<std::uint64_t>(status.st_size);
+}
+
 void CopyElement(FormDataElement& destination, const FormDataElement& source) {
     switch (Kind(source)) {
     case kBytes:
@@ -283,6 +298,24 @@ void CopyElement(FormDataElement& destination, const FormDataElement& source) {
     }
     }
     destination.index = source.index & 0xFF;
+}
+
+}
+
+namespace NKWebKit {
+
+void AppendFileRange(WebCoreAbi::FormData& formData, WtfAbi::StringImpl* filename, std::int64_t start, std::int64_t length, std::optional<double> expectedModificationTime) {
+    const double time = expectedModificationTime.value_or(0);
+    const std::uint8_t hasTime = expectedModificationTime.has_value();
+    auto& slot = NextSlot(formData);
+    Retain(filename);
+    if (ProgramWebKitVersion() == WebKitVersion::V610)
+        slot.storage.legacyFile = {filename, start, length, hasTime, time};
+    else
+        slot.storage.file = {filename, start, length, time, hasTime};
+    slot.index = kFile;
+    ++formData.elements.size;
+    formData.hasLengthInBytes = false;
 }
 
 }
@@ -334,6 +367,17 @@ void APS5_VABI _ZN7WebCore8FormData10appendBlobERKN3WTF3URLE(FormData* self, con
     slot.index = kBlob;
     ++formData.elements.size;
     formData.hasLengthInBytes = false;
+}
+
+void APS5_VABI _ZN7WebCore8FormData15appendFileRangeERKN3WTF6StringExxNS1_8OptionalINS1_8WallTimeEEE(
+    FormData* self, const NKWebKit::WtfAbi::String* filename, long long start, long long length, const NKWebKit::WebCoreAbi::OptionalWallTime* expectedModificationTime) {
+    NKWebKit::RequireWebKit610(__func__);
+    auto& formData = Checked(self);
+    StringImpl* const name = NKWebKit::CheckedGuest(filename, __func__).impl;
+    const auto& expected = NKWebKit::CheckedGuest(expectedModificationTime, __func__);
+    std::uint8_t hasTime;
+    std::memcpy(&hasTime, &expected.hasValue, sizeof(hasTime));
+    NKWebKit::AppendFileRange(formData, name, start, length, hasTime ? std::optional(expected.value) : std::nullopt);
 }
 
 void APS5_VABI _ZN7WebCore8FormDataD1Ev(FormData* self) {
@@ -408,8 +452,7 @@ std::uint64_t APS5_VABI _ZNK7WebCore8FormData13lengthInBytesEv(const FormData* s
             length += element.storage.bytes.size;
             break;
         case kFile:
-            if (element.storage.file.fileLength == kToEndOfFile) throw std::logic_error("WebCore::FormData file range to the end of the file needs FileSystem::fileSize");
-            length += static_cast<std::uint64_t>(element.storage.file.fileLength);
+            length += element.storage.file.fileLength == kToEndOfFile ? FileSize(element.storage.file.filename) : static_cast<std::uint64_t>(element.storage.file.fileLength);
             break;
         case kBlob:
             throw std::logic_error("WebCore::FormData blob length needs ThreadableBlobRegistry::blobSize");
