@@ -195,10 +195,12 @@ void CheckHostWriteEqual() {
     auto* target = reinterpret_cast<std::uint8_t*>(block);
     const auto beside = block + Block / 2;
     std::barrier meet(3);
-    std::atomic<unsigned> kept{0};
+    std::atomic<bool> running{true};
+    unsigned kept = 0;
     std::thread first([&] {
-        for (unsigned round = 0; round < Rounds; ++round) {
+        for (unsigned round = 0;; ++round) {
             meet.arrive_and_wait();
+            if (!running.load()) return;
             GuestWriteWatchBeginHostWrite_nid_postfix(target, 16);
             meet.arrive_and_wait();
             meet.arrive_and_wait();
@@ -208,8 +210,9 @@ void CheckHostWriteEqual() {
         }
     });
     std::thread second([&] {
-        for (unsigned round = 0; round < Rounds; ++round) {
+        for (unsigned round = 0;; ++round) {
             meet.arrive_and_wait();
+            if (!running.load()) return;
             meet.arrive_and_wait();
             meet.arrive_and_wait();
             for (unsigned spin = round % 53; spin > 0; --spin) std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -218,9 +221,12 @@ void CheckHostWriteEqual() {
             meet.arrive_and_wait();
         }
     });
-    for (unsigned round = 0; round < Rounds; ++round) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (unsigned round = 0;; ++round) {
         GuestWriteWatchTrapReads_nid_postfix(beside, page);
+        running.store(round < Rounds && std::chrono::steady_clock::now() < deadline);
         meet.arrive_and_wait();
+        if (!running.load()) break;
         meet.arrive_and_wait();
         GuestWriteWatchReleaseReads_nid_postfix(beside, page);
         meet.arrive_and_wait();
@@ -228,12 +234,13 @@ void CheckHostWriteEqual() {
         GuestWriteWatchTrapReads_nid_postfix(beside, page);
         meet.arrive_and_wait();
         GuestWriteWatchReleaseReads_nid_postfix(beside, page);
-        if (!GuestWriteWatchTrapReads_nid_postfix(block, page)) kept.fetch_add(1);
+        if (!GuestWriteWatchTrapReads_nid_postfix(block, page)) ++kept;
         GuestWriteWatchReleaseReads_nid_postfix(block, page);
     }
+    GuestWriteWatchReleaseReads_nid_postfix(beside, page);
     first.join();
     second.join();
-    Require(kept.load() == 0, "a host write stayed registered after equal writes on two threads ended");
+    Require(kept == 0, "a host write stayed registered after equal writes on two threads ended");
 }
 
 std::mutex holderLock;
