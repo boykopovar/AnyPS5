@@ -2,11 +2,13 @@
 
 #include "Authentication.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -84,10 +86,27 @@ struct Settings {
     std::shared_ptr<AuthCache> authCache;
 };
 
-struct Capacity {
+class Capacity {
+public:
     explicit Capacity(int maximum) : maximum(maximum) {}
+    bool Acquire(std::uint64_t deadlineNanos) {
+        std::unique_lock lock(mutex);
+        if (active >= maximum && (!changed.WaitUntil(lock, deadlineNanos, [&] { return active < maximum; }) || TimedWait::NowNanos() >= deadlineNanos)) return false;
+        ++active;
+        return true;
+    }
+    void Release() {
+        {
+            std::lock_guard lock(mutex);
+            --active;
+        }
+        changed.NotifyOne();
+    }
     const int maximum;
-    std::atomic<int> active{0};
+private:
+    std::mutex mutex;
+    TimedWait::Condition changed;
+    int active = 0;
 };
 
 class Request {

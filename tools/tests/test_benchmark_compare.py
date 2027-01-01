@@ -613,6 +613,24 @@ class BenchmarkCompareTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
                     benchmark_compare.compare_benchmark_runs(manifest)
 
+    def test_changing_full_git_hash_case_cannot_count_as_an_independent_run(self):
+        runs = self.abba()[:2]
+        manifest = self.write_series(runs)
+        for length in (40, 64):
+            with self.subTest(length=length):
+                sha = "a" * length
+                self.write_capture(runs[0]["capture"], benchmark_capture(commit=sha))
+                self.write_capture(runs[1]["capture"], benchmark_capture(commit=sha.upper()))
+                with self.assertRaisesRegex(ValueError, "duplicate capture evidence"):
+                    benchmark_compare.compare_benchmark_runs(manifest)
+
+    def test_non_hash_build_labels_remain_case_sensitive(self):
+        runs = self.abba()[:2]
+        self.write_capture(runs[0]["capture"], benchmark_capture(commit="Release"))
+        self.write_capture(runs[1]["capture"], benchmark_capture(commit="release"))
+        report = benchmark_compare.compare_benchmark_runs(self.write_series(runs))
+        self.assertEqual(report["aggregate"]["complete_pairs"], 1)
+
     def test_distinct_benchmark_numbers_remain_distinct(self):
         runs = self.abba()[:2]
         first, second = (self.root / attempt["capture"] for attempt in runs)

@@ -17,7 +17,6 @@
 #include <initializer_list>
 #include <set>
 #include <barrier>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <thread>
@@ -35,6 +34,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 namespace {
@@ -1543,9 +1544,12 @@ struct TrackerGuard {
     TrackerGuard& operator=(const TrackerGuard&) = delete;
 };
 #else
-std::mutex trackerMutex;
+pthread_mutex_t trackerMutex = PTHREAD_MUTEX_INITIALIZER;
 struct TrackerGuard {
-    std::lock_guard<std::mutex> lock{trackerMutex};
+    TrackerGuard() noexcept { pthread_mutex_lock(&trackerMutex); }
+    ~TrackerGuard() noexcept { pthread_mutex_unlock(&trackerMutex); }
+    TrackerGuard(const TrackerGuard&) = delete;
+    TrackerGuard& operator=(const TrackerGuard&) = delete;
 };
 #endif
 int failAt = 0;
@@ -2062,6 +2066,230 @@ void StoreInfoReconciliation() {
     }
 }
 
+void APS5_VABI ReleaseInfoItem(void* item) {
+    X509_INFO_free_nid_postfix(static_cast<LibreSslX509Info*>(item));
+}
+
+LibreSslX509Info* InfoElement(const LibreSslStack* stack, int index) {
+    return static_cast<LibreSslX509Info*>(sk_value_nid_postfix(stack, index));
+}
+
+void PemInfoAndLoadVerifyMem() {
+    constexpr int BioNullParameter = 115;
+    constexpr int CertAlreadyInHashTable = 101;
+    const std::string bundle = std::string(RsaCertificatePem) + EcCertificatePem;
+    const std::string broken = Record("CERTIFICATE", Bytes{0x04, 0x00});
+    const std::string privateKey = Record("RSA PRIVATE KEY", Bytes{0x30, 0x00});
+    const std::string duplicateBundle = std::string(RsaCertificatePem) + RsaCertificatePem;
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* bio = BIO_new_mem_buf_nid_postfix(RsaCertificatePem, static_cast<int>(std::strlen(RsaCertificatePem)));
+        auto* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
+        BIO_free_nid_postfix(bio);
+        Require(infos && sk_num_nid_postfix(infos) == 1, "PEM_X509_INFO_read_bio reads one certificate");
+        RequireNoCodes("PEM_X509_INFO_read_bio clears EOF error");
+        auto* item = InfoElement(infos, 0);
+        Require(item && item->certificate && !item->crl && !item->privateKey && item->certificate->references == 1,
+            "the single info holds one certificate");
+        Require(Holds(item->certificate->certificateInfo->key->algorithm->algorithm, RsaEncryption),
+            "the single info certificate is RSA");
+        sk_pop_free_nid_postfix(infos, ReleaseInfoItem);
+        Require(OutstandingSince(baseline) == 0, "single info stack releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* bio = BIO_new_mem_buf_nid_postfix(bundle.data(), static_cast<int>(bundle.size()));
+        auto* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
+        BIO_free_nid_postfix(bio);
+        Require(infos && sk_num_nid_postfix(infos) == 2, "PEM_X509_INFO_read_bio reads two certificates");
+        RequireNoCodes("reading two certificates queues nothing");
+        Require(Holds(InfoElement(infos, 0)->certificate->certificateInfo->key->algorithm->algorithm, RsaEncryption) &&
+            Holds(InfoElement(infos, 1)->certificate->certificateInfo->key->algorithm->algorithm, EcPublicKey),
+            "multiple info records preserve order");
+        sk_pop_free_nid_postfix(infos, ReleaseInfoItem);
+        Require(OutstandingSince(baseline) == 0, "multiple info stack releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* firstBio = BIO_new_mem_buf_nid_postfix(RsaCertificatePem, static_cast<int>(std::strlen(RsaCertificatePem)));
+        auto* existing = PEM_X509_INFO_read_bio_nid_postfix(firstBio, nullptr, nullptr, nullptr);
+        BIO_free_nid_postfix(firstBio);
+        Require(existing && sk_num_nid_postfix(existing) == 1, "initial info stack holds one certificate");
+        auto* secondBio = BIO_new_mem_buf_nid_postfix(EcCertificatePem, static_cast<int>(std::strlen(EcCertificatePem)));
+        auto* appended = PEM_X509_INFO_read_bio_nid_postfix(secondBio, existing, nullptr, nullptr);
+        BIO_free_nid_postfix(secondBio);
+        Require(appended == existing && sk_num_nid_postfix(existing) == 2, "PEM_X509_INFO_read_bio appends to existing stack");
+        RequireNoCodes("appending to an existing info stack queues nothing");
+        Require(Holds(InfoElement(existing, 0)->certificate->certificateInfo->key->algorithm->algorithm, RsaEncryption) &&
+            Holds(InfoElement(existing, 1)->certificate->certificateInfo->key->algorithm->algorithm, EcPublicKey),
+            "appended info stack preserves order");
+        sk_pop_free_nid_postfix(existing, ReleaseInfoItem);
+        Require(OutstandingSince(baseline) == 0, "appended info stack releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* emptyBio = BIO_new_mem_buf_nid_postfix("", 0);
+        auto* infos = PEM_X509_INFO_read_bio_nid_postfix(emptyBio, nullptr, nullptr, nullptr);
+        BIO_free_nid_postfix(emptyBio);
+        Require(infos && sk_num_nid_postfix(infos) == 0, "empty BIO returns an empty info stack");
+        RequireNoCodes("empty BIO clears EOF error");
+        sk_pop_free_nid_postfix(infos, ReleaseInfoItem);
+        Require(OutstandingSince(baseline) == 0, "empty info stack releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* infos = PEM_X509_INFO_read_bio_nid_postfix(nullptr, nullptr, nullptr, nullptr);
+        Require(infos && sk_num_nid_postfix(infos) == 0, "null BIO returns an empty info stack");
+        RequireNoCodes("null BIO clears error queue");
+        sk_pop_free_nid_postfix(infos, ReleaseInfoItem);
+        Require(OutstandingSince(baseline) == 0, "null BIO info stack releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* bio = BIO_new_mem_buf_nid_postfix(broken.data(), static_cast<int>(broken.size()));
+        auto* infos = PEM_X509_INFO_read_bio_nid_postfix(bio, nullptr, nullptr, nullptr);
+        BIO_free_nid_postfix(bio);
+        Require(!infos, "invalid PEM returns null info stack");
+        RequireCodes({Code(Asn1Library, WrongTag), Code(Asn1Library, NestedAsn1Error), Code(PemLibrary, Asn1LibraryError)},
+            "invalid PEM queues ASN1 and PEM errors");
+        Require(OutstandingSince(baseline) == 0, "invalid PEM frees its temporary info stack");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* firstBio = BIO_new_mem_buf_nid_postfix(RsaCertificatePem, static_cast<int>(std::strlen(RsaCertificatePem)));
+        auto* existing = PEM_X509_INFO_read_bio_nid_postfix(firstBio, nullptr, nullptr, nullptr);
+        BIO_free_nid_postfix(firstBio);
+        Require(existing && sk_num_nid_postfix(existing) == 1, "caller-supplied stack starts with one certificate");
+        auto* badBio = BIO_new_mem_buf_nid_postfix(broken.data(), static_cast<int>(broken.size()));
+        auto* infos = PEM_X509_INFO_read_bio_nid_postfix(badBio, existing, nullptr, nullptr);
+        BIO_free_nid_postfix(badBio);
+        Require(!infos, "invalid PEM with caller stack returns null");
+        RequireCodes({Code(Asn1Library, WrongTag), Code(Asn1Library, NestedAsn1Error), Code(PemLibrary, Asn1LibraryError)},
+            "invalid PEM with caller stack queues ASN1 and PEM errors");
+        Require(sk_num_nid_postfix(existing) == 0, "invalid PEM clears items in caller-supplied stack");
+        sk_pop_free_nid_postfix(existing, ReleaseInfoItem);
+        Require(OutstandingSince(baseline) == 0, "caller-supplied stack cleanup releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* crlBio = BIO_new_mem_buf_nid_postfix(CertificateListPem, static_cast<int>(std::strlen(CertificateListPem)));
+        RequireThrows([&] { PEM_X509_INFO_read_bio_nid_postfix(crlBio, nullptr, nullptr, nullptr); },
+            "PEM_X509_INFO_read_bio throws on X509 CRL");
+        BIO_free_nid_postfix(crlBio);
+        ERR_clear_error_nid_postfix();
+        Require(OutstandingSince(baseline) == 0, "CRL failure releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        auto* keyBio = BIO_new_mem_buf_nid_postfix(privateKey.data(), static_cast<int>(privateKey.size()));
+        RequireThrows([&] { PEM_X509_INFO_read_bio_nid_postfix(keyBio, nullptr, nullptr, nullptr); },
+            "PEM_X509_INFO_read_bio throws on private key");
+        BIO_free_nid_postfix(keyBio);
+        ERR_clear_error_nid_postfix();
+        Require(OutstandingSince(baseline) == 0, "private key failure releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        StoreFixture store("store for single cert in memory");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(RsaCertificatePem),
+            static_cast<int>(std::strlen(RsaCertificatePem))) == 1, "single cert loads from memory");
+        RequireNoCodes("loading one cert from memory queues nothing");
+        Require(StackCount(store.Objects()) == 1, "store holds the certificate loaded from memory");
+        auto* loaded = StoredCertificate(store.Objects(), 0);
+        Require(loaded && loaded->references == 1 &&
+            Holds(loaded->certificateInfo->key->algorithm->algorithm, RsaEncryption),
+            "memory-loaded certificate is owned RSA cert");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(RsaCertificatePem),
+            static_cast<int>(std::strlen(RsaCertificatePem))) == 0, "duplicate first cert in memory returns 0");
+        RequireCodes({Code(X509Library, CertAlreadyInHashTable), Code(X509Library, PemLibraryFailure)},
+            "duplicate first cert queues duplicate and PEM library failure");
+        Require(StackCount(store.Objects()) == 1, "duplicate first cert leaves store count unchanged");
+        store.Close();
+        Require(OutstandingSince(baseline) == 0, "single memory load releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        StoreFixture store("store for multiple certs in memory");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(bundle.data()),
+            static_cast<int>(bundle.size())) == 1, "multiple certs load from memory");
+        RequireNoCodes("loading multiple certs from memory queues nothing");
+        Require(StackCount(store.Objects()) == 2, "both certs loaded from memory enter store");
+        Require(Holds(StoredCertificate(store.Objects(), 0)->certificateInfo->key->algorithm->algorithm, RsaEncryption) &&
+            Holds(StoredCertificate(store.Objects(), 1)->certificateInfo->key->algorithm->algorithm, EcPublicKey),
+            "memory bundle preserves certificate order");
+        store.Close();
+        Require(OutstandingSince(baseline) == 0, "multiple memory load releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        StoreFixture store("store for duplicate second cert in memory");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(duplicateBundle.data()),
+            static_cast<int>(duplicateBundle.size())) == 0, "duplicate second cert in memory returns 0");
+        RequireCodes({Code(X509Library, CertAlreadyInHashTable)},
+            "duplicate second cert does not queue PemLibraryFailure");
+        Require(StackCount(store.Objects()) == 1, "first cert remains in store after duplicate second cert");
+        store.Close();
+        Require(OutstandingSince(baseline) == 0, "partial duplicate memory load releases every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        StoreFixture store("store for negative length and errors");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(RsaCertificatePem), -1) == 1,
+            "negative length loads NUL-terminated cert from memory");
+        RequireNoCodes("negative length load queues nothing");
+        Require(StackCount(store.Objects()) == 1, "negative length cert enters store");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(""), 0) == 0,
+            "empty buffer returns 0");
+        RequireCodes({Code(X509Library, PemLibraryFailure)}, "empty buffer queues PemLibraryFailure");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(broken.data()),
+            static_cast<int>(broken.size())) == 0, "invalid buffer returns 0");
+        RequireCodes({Code(Asn1Library, WrongTag), Code(Asn1Library, NestedAsn1Error), Code(PemLibrary, Asn1LibraryError), Code(X509Library, PemLibraryFailure)},
+            "invalid buffer queues ASN1, PEM and X509 PEM failure");
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&store.context, nullptr, 16) == 0, "null buffer returns 0");
+        RequireCodes({Code(BioLibrary, BioNullParameter), Code(X509Library, PemLibraryFailure)},
+            "null buffer queues BIO null parameter and X509 PEM failure");
+        RequireThrows([&] {
+            SSL_CTX_load_verify_mem_nid_postfix(nullptr, const_cast<char*>(RsaCertificatePem),
+                static_cast<int>(std::strlen(RsaCertificatePem)));
+        }, "null context throws");
+        LibreSslCtxInternal internal{};
+        LibreSslCtx withoutStore{};
+        withoutStore.internal = &internal;
+        withoutStore.certStore = nullptr;
+        Require(SSL_CTX_load_verify_mem_nid_postfix(&withoutStore, const_cast<char*>(RsaCertificatePem),
+            static_cast<int>(std::strlen(RsaCertificatePem))) == 0, "context without store returns 0");
+        RequireNoCodes("context without store queues nothing");
+        store.Close();
+        Require(OutstandingSince(baseline) == 0, "error path memory loads release every allocation");
+    }
+
+    {
+        const std::uint64_t baseline = CurrentGeneration();
+        StoreFixture store("store for CRL in memory");
+        RequireThrows([&] {
+            SSL_CTX_load_verify_mem_nid_postfix(&store.context, const_cast<char*>(CertificateListPem),
+                static_cast<int>(std::strlen(CertificateListPem)));
+        }, "CRL in memory throws");
+        ERR_clear_error_nid_postfix();
+        Require(StackCount(store.Objects()) == 0, "CRL in memory leaves store empty");
+        store.Close();
+        Require(OutstandingSince(baseline) == 0, "CRL in memory releases every allocation");
+    }
+}
+
 }  // namespace
 
 #ifndef _WIN32
@@ -2078,10 +2306,18 @@ void* operator new(std::size_t size) {
     return Track(pointer, size, "new");
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
 void operator delete(void* pointer) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete[](void* pointer) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete[](void* pointer, std::size_t) noexcept { Untrack(pointer); std::free(pointer); }
+void operator delete(void* pointer, const std::nothrow_t&) noexcept { Untrack(pointer); std::free(pointer); }
 #endif
 
 int main(int argc, char**) {
@@ -2104,5 +2340,6 @@ int main(int argc, char**) {
     TrustedErrors();
     StoreLocations();
     StoreInfoReconciliation();
+    PemInfoAndLoadVerifyMem();
     return 0;
 }

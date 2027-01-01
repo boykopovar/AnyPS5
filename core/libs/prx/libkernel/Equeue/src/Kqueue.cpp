@@ -175,7 +175,7 @@ bool MeasuredProcdescDescriptor(int descriptor) {
 }
 
 std::int64_t DescriptorLowWater(const KernelEvent& change) {
-    if ((change.fflags & NOTE_LOWAT) == 0 || !GuestSockets::IsOpen(static_cast<int>(change.ident))) {
+    if ((change.fflags & NOTE_LOWAT) == 0 || !GuestSockets::IsSocket(static_cast<int>(change.ident))) {
         return 0;
     }
     if (change.data > 1 && GuestSockets::Type(static_cast<int>(change.ident)) != 1) {
@@ -195,7 +195,7 @@ void RejectEdgeWriteMark(const KernelEvent& change, std::int64_t lowWater) {
 }
 
 bool LowWaterAlwaysMet(const KernelEvent& change) {
-    return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
+    return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsSocket(static_cast<int>(change.ident));
 }
 
 int AddKnote(const KernelEqueueRef& queue, KernelEqueueEvent& event, const KernelEvent& change) {
@@ -385,7 +385,7 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     if (descriptor == 0 && change.filter == EVFILT_READ && File::IsHostStream(descriptor)) {
         return AddStandardInputKnote(queue, change, flags);
     }
-    const bool socket = GuestSockets::IsOpen(descriptor);
+    const bool socket = GuestSockets::IsSocket(descriptor);
     std::int64_t data = 0;
     bool eof = false;
     bool writable = false;
@@ -401,6 +401,11 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     }
     const auto lowWater = DescriptorLowWater(change);
     if ((flags & EV_CLEAR) != 0) {
+#ifdef _WIN32
+        if (socket && !GuestSockets::IsOpen(descriptor)) {
+            NotImplemented_nid_no_patch("kevent: EV_CLEAR on a libSceNet socket on Windows");
+        }
+#endif
         RejectEdgeWriteMark(change, lowWater);
     }
     auto event = EqueueDescriptorEvent(descriptor, change.filter, flags, change.udata);
