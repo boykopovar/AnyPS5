@@ -118,7 +118,7 @@ void RecordingTurn::Await() {
         if (blocked) {
             ++counts.waits;
             counts.waitedNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
-            stretchEnd = now + limits.longest;
+            stretchEnd = now + limits.stretch;
         }
         ++counts.commits;
         return;

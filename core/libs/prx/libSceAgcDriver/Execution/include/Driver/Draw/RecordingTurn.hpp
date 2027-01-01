@@ -16,6 +16,7 @@ public:
         unsigned jobs = 64;
         std::chrono::nanoseconds idle = std::chrono::microseconds(500);
         std::chrono::nanoseconds longest = std::chrono::milliseconds(20);
+        std::chrono::nanoseconds stretch = std::chrono::microseconds(500);
     };
     struct Counts {
         std::uint64_t turns = 0;

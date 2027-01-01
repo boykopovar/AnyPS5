@@ -142,7 +142,7 @@ void WholeWait() {
 }
 
 void Stretch() {
-    RecordingTurn turn({64, 5ms, 30s});
+    RecordingTurn turn({64, 5ms, 30s, 30s});
     Job(turn);
     turn.Await();
     check(turn.Awaiting(), "the committer did not keep the others off after its wait");
@@ -166,13 +166,31 @@ void Stretch() {
 }
 
 void StretchEnds() {
-    RecordingTurn turn({64, 5ms, 40ms});
+    RecordingTurn turn({64, 5ms, 30s, 40ms});
     Job(turn);
     turn.Await();
     check(turn.Awaiting(), "the committer did not keep the others off after its wait");
     std::this_thread::sleep_for(60ms);
     turn.Await();
     check(!turn.Awaiting() && turn.Totals().stretches == 1, "a stretch went on after its time limit");
+}
+
+void StretchLimit() {
+    RecordingTurn turn({64, 5ms, 30s, 20ms});
+    Job(turn);
+    turn.Await();
+    check(turn.Awaiting(), "the committer did not keep the others off after its wait");
+    std::atomic<bool> recorded{false};
+    std::thread side([&] {
+        Job(turn);
+        recorded = true;
+        turn.Leave();
+    });
+    for (int wait = 0; wait < 10000 && !recorded.load(); ++wait) std::this_thread::sleep_for(1ms);
+    const bool passed = recorded.load();
+    turn.Finish();
+    side.join();
+    check(passed, "a side queue was held off longer than the stretch limit");
 }
 
 void FullTurnToOtherQueue() {
@@ -256,6 +274,7 @@ int main() {
         WholeWait();
         Stretch();
         StretchEnds();
+        StretchLimit();
         NestedJob();
         ManyThreads();
         std::puts("recording turn tests passed");
