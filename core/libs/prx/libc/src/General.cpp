@@ -1759,8 +1759,10 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 #ifdef __APPLE__
     if (CopyGuestBytes(destination, source, bytes)) return true;
     OpenReadTraps(start, bytes);
-#endif
+    return GuestReadable_nid_no_patch(source, bytes) && CopyGuestBytes(destination, source, bytes, false);
+#else
     return CopyGuestBytes(destination, source, bytes);
+#endif
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
