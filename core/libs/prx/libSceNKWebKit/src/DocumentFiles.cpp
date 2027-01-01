@@ -141,12 +141,13 @@ bool Has(const Element& element, NodeName attribute) {
 }
 
 MediaAnswer AnswerForMedium(std::u16string_view medium) {
-    if (medium.empty() || medium == u"all" || medium == u"screen") return MediaAnswer::Yes;
-    return IsOtherMedium(medium) ? MediaAnswer::No : MediaAnswer::Unknown;
+    if (medium == u"all" || medium == u"screen") return MediaAnswer::Yes;
+    return medium.empty() || IsOtherMedium(medium) ? MediaAnswer::No : MediaAnswer::Unknown;
 }
 
 MediaAnswer AnswerForMedia(std::u16string_view media) {
     const auto lowered = Lowered(media);
+    if (Trimmed(std::u16string_view(lowered)).empty()) return MediaAnswer::Yes;
     auto result = MediaAnswer::No;
     for (std::size_t start = 0; start <= lowered.size();) {
         const auto end = std::min(lowered.find(u',', start), lowered.size());

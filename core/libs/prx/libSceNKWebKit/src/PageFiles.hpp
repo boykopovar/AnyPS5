@@ -30,6 +30,7 @@ struct SheetUse {
 struct PageFile {
     std::uint64_t identifier{};
     DocumentFile request;
+    FileKind requestedKind{};
     std::string requestedAddress;
     std::vector<SheetUse> uses;
     FileQueue::Ticket ticket{};
@@ -50,6 +51,7 @@ struct PageFile {
     bool isUpToOtherOrigins{};
     bool holdsLoad{};
     bool isTracked{};
+    bool isPreloaded{};
     bool isDone{};
     bool hasFailed{};
 
@@ -66,7 +68,7 @@ public:
     ~PageFiles() { Close(); }
 
     File Find(const std::string& address) const;
-    File Add(DocumentFile request, std::string address);
+    File Add(DocumentFile request, std::string address, const PageFile* first);
     void End(const File& file);
     void Close();
     std::size_t HeldBy() const;

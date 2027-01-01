@@ -225,8 +225,10 @@ std::string OriginOf(const Dom::Document& document, const PageFile& file) {
     return file.hasOpaqueOrigin ? "null" : Latin1Of(_ZNK7WebCore14SecurityOrigin8toStringEv(&Dom::SecurityOriginOf(document)));
 }
 
+bool SendsSignIns(CrossOriginMode mode) { return mode != CrossOriginMode::Anonymous; }
+
 bool UsesSignIns(const PageFile& file) {
-    return file.request.crossOrigin != CrossOriginMode::Anonymous || !file.isCrossOrigin;
+    return SendsSignIns(file.request.crossOrigin) || !file.isCrossOrigin;
 }
 
 bool PassesAccessCheck(const Dom::Document& document, const PageFile& file, const HttpResponse& response) {
@@ -274,10 +276,10 @@ std::vector<std::string> HeadersFor(const Page& page, const Dom::Document& docum
     const auto& url = file.request.url;
     std::vector<std::string> headers;
     if (file.request.crossOrigin != CrossOriginMode::None) headers.push_back("Origin: " + OriginOf(document, file));
-    headers.push_back("Accept: " + AcceptedTypesOf(file.request.kind));
+    headers.push_back("Accept: " + AcceptedTypesOf(file.requestedKind));
     if (const auto referrer = Latin1Of(file.referrer); !referrer.empty()) headers.push_back("Referer: " + referrer);
     if (version == WebKitVersion::V616 && !file.hasLostMetadata && WebCoreAbi::IsPotentiallyTrustworthy(url)) {
-        headers.push_back(std::string("Sec-Fetch-Dest: ") + DestinationOf(file.request.kind));
+        headers.push_back(std::string("Sec-Fetch-Dest: ") + DestinationOf(file.requestedKind));
         headers.push_back(std::string("Sec-Fetch-Mode: ") + (file.request.crossOrigin == CrossOriginMode::None ? "no-cors" : "cors"));
         headers.push_back(std::string("Sec-Fetch-Site: ") + (file.isUpToOtherSites ? "cross-site" : file.isUpToOtherOrigins ? "same-site" : "same-origin"));
     }
@@ -426,17 +428,23 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
     webPageAddDomain(load, request.url);
     if (request.isRefused) return;
     const auto known = files.Find(WithoutFragment(address.text));
-    if (known && known->request.isPreload && request.isPreload) return;
-    if (known && known->request.kind == request.kind && known->request.crossOrigin == request.crossOrigin) {
-        if (request.isPreload) return;
+    const bool mayShare = known && (known->request.kind == request.kind || (known->isPreloaded && request.isPreload));
+    const bool isShared = mayShare && (known->isPreloaded || SendsSignIns(known->request.crossOrigin) == SendsSignIns(request.crossOrigin));
+    const bool hasOtherMode = isShared && known->request.kind != FileKind::Font && (known->request.crossOrigin == CrossOriginMode::None) != (request.crossOrigin == CrossOriginMode::None);
+    if (isShared && !hasOtherMode) {
+        if (request.isPreload) {
+            known->isPreloaded = true;
+            return;
+        }
         if (ProgramWebKitVersion() == WebKitVersion::V616) known->request.isInactive = request.isInactive;
         webPageUseFile(load, known, std::move(use));
         return;
     }
+    if (hasOtherMode && request.isPreload && known->isDone && known->request.kind != FileKind::Raw) return;
     if (request.kind == FileKind::Image && !static_cast<const Preferences&>(*page.preferences).GetBool(u"LoadsImagesAutomatically")) return;
     const bool isData = address.scheme == "data";
     if (!isData && !IsOfNetwork(address) && !IsLocalFile(request.url)) return;
-    const auto file = files.Add(std::move(request), WithoutFragment(address.text));
+    const auto file = files.Add(std::move(request), WithoutFragment(address.text), hasOtherMode ? known.get() : nullptr);
     file->isCrossOrigin = !isData && !IsOwn(document, address.url);
     file->isUpToOtherOrigins = file->isCrossOrigin;
     file->isUpToOtherSites = file->isCrossOrigin && !IsOfSameSite(document, address);

@@ -38,14 +38,17 @@ PageFiles::File PageFiles::Find(const std::string& address) const {
     return found == filesByAddress.end() ? nullptr : found->second;
 }
 
-PageFiles::File PageFiles::Add(DocumentFile request, std::string address) {
+PageFiles::File PageFiles::Add(DocumentFile request, std::string address, const PageFile* first) {
     const auto file = std::make_shared<PageFile>();
     file->identifier = ++lastIdentifier;
     file->holdsLoad = !request.isPreload;
+    file->isPreloaded = request.isPreload;
+    file->requestedKind = request.kind;
     file->request = std::move(request);
+    if (first) file->request.kind = first->request.kind;
     file->requestedAddress = std::move(address);
     files.push_back(file);
-    filesByAddress[file->requestedAddress] = file;
+    if (!first) filesByAddress[file->requestedAddress] = file;
     return file;
 }
 
