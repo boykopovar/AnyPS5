@@ -50,12 +50,15 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/InspectorCallStackExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -67,119 +70,173 @@ using NKWebKit::InspectorAbi::AsyncStackTrace;
 using NKWebKit::InspectorAbi::AsyncStackTraceState;
 using NKWebKit::InspectorAbi::ScriptCallStack;
 
-AsyncStackTrace& Checked(AsyncStackTrace* trace) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+AsyncStackTrace& Checked(AsyncStackTrace* trace, const char* caller) {
     if (!trace) throw std::invalid_argument("null Inspector::AsyncStackTrace");
+    RequireWritable(trace, sizeof(*trace), caller);
     return *trace;
 }
 
-const AsyncStackTrace& Checked(const AsyncStackTrace* trace) {
+const AsyncStackTrace& Checked(const AsyncStackTrace* trace, const char* caller) {
     if (!trace) throw std::invalid_argument("null Inspector::AsyncStackTrace");
+    RequireReadable(trace, sizeof(*trace), caller);
     return *trace;
 }
 
-ScriptCallStack* Stack(AsyncStackTrace& trace) {
-    if (!trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
-    return trace.callStack;
+ScriptCallStack* Stack(const AsyncStackTrace& trace, const char* caller) {
+    auto* callStack = ReadGuest(&trace.callStack, caller);
+    if (!callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
+    return callStack;
 }
 
-std::size_t Size(AsyncStackTrace& trace) {
-    return Stack(trace)->frames.size;
+std::size_t Size(const AsyncStackTrace& trace, const char* caller) {
+    auto* callStack = Stack(trace, caller);
+    return ReadGuest(&callStack->frames.size, caller);
 }
 
 bool StackKeepsParentTrace() {
     return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
 }
 
-bool IsLocked(const AsyncStackTrace& trace) {
-    return trace.state == AsyncStackTraceState::Pending
-        || trace.state == AsyncStackTraceState::Active
-        || trace.childCount > 1;
+bool IsLocked(const AsyncStackTrace& trace, const char* caller) {
+    const auto state = ReadGuest(&trace.state, caller);
+    return state == AsyncStackTraceState::Pending
+        || state == AsyncStackTraceState::Active
+        || ReadGuest(&trace.childCount, caller) > 1;
 }
 
-AsyncStackTrace* Create(ScriptCallStack* callStack, bool singleShot, AsyncStackTrace* parent) {
+AsyncStackTrace* Create(ScriptCallStack* callStack, bool singleShot, AsyncStackTrace* parent, const char* caller) {
     auto* trace = static_cast<AsyncStackTrace*>(_ZN3WTF10fastMallocEm(sizeof(AsyncStackTrace)));
-    trace->refCount = 1;
-    trace->callStack = callStack;
-    trace->parent = parent;
-    trace->childCount = 0;
-    trace->state = AsyncStackTraceState::Pending;
-    trace->truncated = false;
-    trace->singleShot = singleShot;
-    if (parent) ++parent->childCount;
+    WriteGuest(&trace->refCount, 1u, caller);
+    WriteGuest(&trace->callStack, callStack, caller);
+    WriteGuest(&trace->parent, parent, caller);
+    WriteGuest(&trace->childCount, decltype(trace->childCount){0}, caller);
+    WriteGuest(&trace->state, AsyncStackTraceState::Pending, caller);
+    WriteGuest(&trace->truncated, false, caller);
+    WriteGuest(&trace->singleShot, singleShot, caller);
+    if (parent) {
+        const auto count = ReadGuest(&parent->childCount, caller);
+        WriteGuest(&parent->childCount, static_cast<decltype(parent->childCount)>(count + 1), caller);
+    }
     return trace;
 }
 
-void RequireRemovable(const AsyncStackTrace& trace) {
-    AsyncStackTrace* parent = trace.parent;
+void RequireRemovable(const AsyncStackTrace& trace, const char* caller) {
+    AsyncStackTrace* parent = ReadGuest(&trace.parent, caller);
     if (!parent) return;
-    if (StackKeepsParentTrace() && !trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
-    if (!parent->childCount) throw std::logic_error("Inspector::AsyncStackTrace: parent has no children");
+    if (StackKeepsParentTrace() && !ReadGuest(&trace.callStack, caller)) throw std::invalid_argument("null Inspector::ScriptCallStack");
+    if (!ReadGuest(&parent->childCount, caller)) throw std::logic_error("Inspector::AsyncStackTrace: parent has no children");
 }
 
-void Remove(AsyncStackTrace& trace) {
-    RequireRemovable(trace);
-    AsyncStackTrace* parent = trace.parent;
+void Remove(AsyncStackTrace& trace, const char* caller) {
+    RequireRemovable(trace, caller);
+    AsyncStackTrace* parent = ReadGuest(&trace.parent, caller);
     if (!parent) return;
-    ScriptCallStack* callStack = trace.callStack;
-    --parent->childCount;
-    trace.parent = nullptr;
+    ScriptCallStack* callStack = ReadGuest(&trace.callStack, caller);
+    const auto parentChildren = ReadGuest(&parent->childCount, caller);
+    WriteGuest(&parent->childCount, static_cast<decltype(parent->childCount)>(parentChildren - 1), caller);
+    AsyncStackTrace* const nullParent = nullptr;
+    WriteGuest(&trace.parent, nullParent, caller);
     NKWebKit::InspectorAbi::Release(parent);
-    if (StackKeepsParentTrace()) NKWebKit::InspectorAbi::Release(std::exchange(callStack->parentStackTrace, nullptr));
+    if (StackKeepsParentTrace()) {
+        AsyncStackTrace* const oldParentTrace = ReadGuest(&callStack->parentStackTrace, caller);
+        WriteGuest(&callStack->parentStackTrace, nullParent, caller);
+        NKWebKit::InspectorAbi::Release(oldParentTrace);
+    }
 }
 
-void Destroy(AsyncStackTrace& trace) {
-    if (trace.parent) Remove(trace);
-    Stack(trace);
-    NKWebKit::InspectorAbi::Release(std::exchange(trace.callStack, nullptr));
+void Destroy(AsyncStackTrace& trace, const char* caller) {
+    if (ReadGuest(&trace.parent, caller)) Remove(trace, caller);
+    Stack(trace, caller);
+    ScriptCallStack* const oldStack = ReadGuest(&trace.callStack, caller);
+    ScriptCallStack* const nullStack = nullptr;
+    WriteGuest(&trace.callStack, nullStack, caller);
+    NKWebKit::InspectorAbi::Release(oldStack);
 }
 
-void Truncate(AsyncStackTrace& trace, std::size_t maxDepth) {
+void Truncate(AsyncStackTrace& trace, std::size_t maxDepth, const char* caller) {
     AsyncStackTrace* lastUnlockedAncestor = nullptr;
     std::size_t depth = 0;
 
     AsyncStackTrace* newStackTraceRoot = &trace;
     while (newStackTraceRoot) {
-        depth += Size(*newStackTraceRoot);
+        depth += Size(*newStackTraceRoot, caller);
         if (depth >= maxDepth) break;
 
-        AsyncStackTrace* parent = newStackTraceRoot->parent;
-        if (!lastUnlockedAncestor && parent && IsLocked(*parent)) lastUnlockedAncestor = newStackTraceRoot;
+        AsyncStackTrace* parent = ReadGuest(&newStackTraceRoot->parent, caller);
+        if (!lastUnlockedAncestor && parent && IsLocked(*parent, caller)) lastUnlockedAncestor = newStackTraceRoot;
 
         newStackTraceRoot = parent;
     }
 
-    if (!newStackTraceRoot || !newStackTraceRoot->parent) return;
+    if (!newStackTraceRoot || !ReadGuest(&newStackTraceRoot->parent, caller)) return;
 
     if (!lastUnlockedAncestor) {
-        newStackTraceRoot->truncated = true;
-        Remove(*newStackTraceRoot);
+        WriteGuest(&newStackTraceRoot->truncated, true, caller);
+        Remove(*newStackTraceRoot, caller);
         return;
     }
 
     AsyncStackTrace* previousNode = lastUnlockedAncestor;
 
-    AsyncStackTrace* sourceNode = lastUnlockedAncestor->parent;
-    RequireRemovable(*lastUnlockedAncestor);
+    AsyncStackTrace* sourceNode = ReadGuest(&lastUnlockedAncestor->parent, caller);
+    RequireRemovable(*lastUnlockedAncestor, caller);
     NKWebKit::InspectorAbi::Retain(sourceNode);
-    Remove(*lastUnlockedAncestor);
+    Remove(*lastUnlockedAncestor, caller);
 
     while (sourceNode) {
-        ScriptCallStack* callStack = Stack(*sourceNode);
+        ScriptCallStack* callStack = Stack(*sourceNode, caller);
         NKWebKit::InspectorAbi::Retain(callStack);
-        AsyncStackTrace* clone = Create(callStack, true, nullptr);
-        NKWebKit::InspectorAbi::Release(std::exchange(previousNode->parent, clone));
-        clone->childCount = 1;
+        AsyncStackTrace* clone = Create(callStack, true, nullptr, caller);
+        AsyncStackTrace* const oldParent = ReadGuest(&previousNode->parent, caller);
+        WriteGuest(&previousNode->parent, clone, caller);
+        NKWebKit::InspectorAbi::Release(oldParent);
+        WriteGuest(&clone->childCount, decltype(clone->childCount){1}, caller);
         previousNode = clone;
 
         if (sourceNode == newStackTraceRoot) break;
 
-        AsyncStackTrace* next = sourceNode->parent;
+        AsyncStackTrace* next = ReadGuest(&sourceNode->parent, caller);
         NKWebKit::InspectorAbi::Retain(next);
         NKWebKit::InspectorAbi::Release(sourceNode);
         sourceNode = next;
     }
 
-    previousNode->truncated = true;
+    WriteGuest(&previousNode->truncated, true, caller);
     NKWebKit::InspectorAbi::Release(sourceNode);
 }
 
@@ -189,31 +246,45 @@ namespace NKWebKit::InspectorAbi {
 
 void Retain(AsyncStackTrace* trace) {
     if (!trace) return;
-    std::atomic_ref<unsigned> refCount(trace->refCount);
-    unsigned count = refCount.load(std::memory_order_relaxed);
-    for (;;) {
-        if (count == std::numeric_limits<unsigned>::max())
-            throw std::logic_error("Inspector::AsyncStackTrace reference count overflow");
-        if (refCount.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
-            return;
+    const char* const caller = __func__;
+    {
+        const ErrnoGuard saved;
+        const GuestArena::HostWrite guard(&trace->refCount, sizeof(trace->refCount));
+        if (!guard.Open() || !GuestWritable_nid_no_patch(&trace->refCount, sizeof(trace->refCount)))
+            GuestFault_nid_no_patch(caller);
+        std::atomic_ref<unsigned> refCount(trace->refCount);
+        unsigned count = refCount.load(std::memory_order_relaxed);
+        for (;;) {
+            if (count == std::numeric_limits<unsigned>::max())
+                throw std::logic_error("Inspector::AsyncStackTrace reference count overflow");
+            if (refCount.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+                return;
+        }
     }
 }
 
 void Release(AsyncStackTrace* trace) {
     if (!trace) return;
-    std::atomic_ref<unsigned> refCount(trace->refCount);
-    unsigned count = refCount.load(std::memory_order_relaxed);
-    for (;;) {
-        if (!count) throw std::logic_error("Inspector::AsyncStackTrace released at reference count 0");
-        if (count != 1) {
-            if (refCount.compare_exchange_weak(count, count - 1, std::memory_order_acq_rel, std::memory_order_relaxed))
-                return;
-            continue;
+    const char* const caller = __func__;
+    {
+        const ErrnoGuard saved;
+        const GuestArena::HostWrite guard(&trace->refCount, sizeof(trace->refCount));
+        if (!guard.Open() || !GuestWritable_nid_no_patch(&trace->refCount, sizeof(trace->refCount)))
+            GuestFault_nid_no_patch(caller);
+        std::atomic_ref<unsigned> refCount(trace->refCount);
+        unsigned count = refCount.load(std::memory_order_relaxed);
+        for (;;) {
+            if (!count) throw std::logic_error("Inspector::AsyncStackTrace released at reference count 0");
+            if (count != 1) {
+                if (refCount.compare_exchange_weak(count, count - 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+                    return;
+                continue;
+            }
+            if (refCount.compare_exchange_weak(count, 0, std::memory_order_acq_rel, std::memory_order_relaxed))
+                break;
         }
-        if (refCount.compare_exchange_weak(count, 0, std::memory_order_acq_rel, std::memory_order_relaxed))
-            break;
     }
-    Destroy(*trace);
+    Destroy(*trace, caller);
     _ZN3WTF8fastFreeEPv(trace);
 }
 
@@ -222,57 +293,67 @@ void Release(AsyncStackTrace* trace) {
 extern "C" {
 
 void APS5_VABI _ZN9Inspector15AsyncStackTrace18didCancelAsyncCallEv(AsyncStackTrace* self) {
-    auto& trace = Checked(self);
-    if (trace.state == AsyncStackTraceState::Canceled) return;
-    if (trace.state == AsyncStackTraceState::Pending && !trace.childCount) Remove(trace);
-    trace.state = AsyncStackTraceState::Canceled;
+    const char* const caller = __func__;
+    auto& trace = Checked(self, caller);
+    const auto state = ReadGuest(&trace.state, caller);
+    if (state == AsyncStackTraceState::Canceled) return;
+    if (state == AsyncStackTraceState::Pending && !ReadGuest(&trace.childCount, caller)) Remove(trace, caller);
+    WriteGuest(&trace.state, AsyncStackTraceState::Canceled, caller);
 }
 
 void APS5_VABI _ZN9Inspector15AsyncStackTrace20didDispatchAsyncCallEv(AsyncStackTrace* self) {
-    auto& trace = Checked(self);
-    if (trace.state == AsyncStackTraceState::Active && !trace.singleShot) {
-        trace.state = AsyncStackTraceState::Pending;
+    const char* const caller = __func__;
+    auto& trace = Checked(self, caller);
+    if (ReadGuest(&trace.state, caller) == AsyncStackTraceState::Active && !ReadGuest(&trace.singleShot, caller)) {
+        WriteGuest(&trace.state, AsyncStackTraceState::Pending, caller);
         return;
     }
-    trace.state = AsyncStackTraceState::Dispatched;
-    if (!trace.childCount) Remove(trace);
+    WriteGuest(&trace.state, AsyncStackTraceState::Dispatched, caller);
+    if (!ReadGuest(&trace.childCount, caller)) Remove(trace, caller);
 }
 
 void APS5_VABI _ZN9Inspector15AsyncStackTrace21willDispatchAsyncCallEm(AsyncStackTrace* self, std::size_t maxDepth) {
-    auto& trace = Checked(self);
-    trace.state = AsyncStackTraceState::Active;
-    Truncate(trace, maxDepth);
+    const char* const caller = __func__;
+    auto& trace = Checked(self, caller);
+    WriteGuest(&trace.state, AsyncStackTraceState::Active, caller);
+    Truncate(trace, maxDepth, caller);
 }
 
 void APS5_VABI _ZN9Inspector15AsyncStackTrace6removeEv(AsyncStackTrace* self) {
-    Remove(Checked(self));
+    const char* const caller = __func__;
+    Remove(Checked(self, caller), caller);
 }
 
 void APS5_VABI _ZN9Inspector15AsyncStackTrace8truncateEm(AsyncStackTrace* self, std::size_t maxDepth) {
-    Truncate(Checked(self), maxDepth);
+    const char* const caller = __func__;
+    Truncate(Checked(self, caller), maxDepth, caller);
 }
 
 void APS5_VABI _ZN9Inspector15AsyncStackTraceD1Ev(AsyncStackTrace* self) {
-    Destroy(Checked(self));
+    const char* const caller = __func__;
+    Destroy(Checked(self, caller), caller);
 }
 
 void APS5_VABI _ZN9Inspector15AsyncStackTraceD2Ev(AsyncStackTrace* self) {
-    Destroy(Checked(self));
+    const char* const caller = __func__;
+    Destroy(Checked(self, caller), caller);
 }
 
 NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK9Inspector15AsyncStackTrace20buildInspectorObjectEv(const AsyncStackTrace* self) {
-    const auto& trace = Checked(self);
-    if (!trace.callStack) throw std::invalid_argument("null Inspector::ScriptCallStack");
+    const char* const caller = __func__;
+    const auto& trace = Checked(self, caller);
+    if (!ReadGuest(&trace.callStack, caller)) throw std::invalid_argument("null Inspector::ScriptCallStack");
     auto top = _ZN3WTF8JSONImpl6Object6createEv();
     auto object = top;
     for (const AsyncStackTrace* current = &trace;;) {
         using NKWebKit::JsonAbi::MakeString;
         using NKWebKit::JsonAbi::SetValue;
-        SetValue(*object, MakeString({"callFrames"}), _ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(current->callStack));
-        if (current->truncated) SetValue(*object, MakeString({"truncated"}), _ZN3WTF8JSONImpl5Value6createEb(true));
-        if (NKWebKit::InspectorAbi::IsNative(_ZNK9Inspector15ScriptCallStack2atEm(current->callStack, 0).scriptName))
+        ScriptCallStack* const callStack = ReadGuest(&current->callStack, caller);
+        SetValue(*object, MakeString({"callFrames"}), _ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(callStack));
+        if (ReadGuest(&current->truncated, caller)) SetValue(*object, MakeString({"truncated"}), _ZN3WTF8JSONImpl5Value6createEb(true));
+        if (NKWebKit::InspectorAbi::IsNative(_ZNK9Inspector15ScriptCallStack2atEm(callStack, 0).scriptName))
             SetValue(*object, MakeString({"topCallFrameIsBoundary"}), _ZN3WTF8JSONImpl5Value6createEb(true));
-        current = current->parent;
+        current = ReadGuest(&current->parent, caller);
         if (!current) return top;
         auto parent = _ZN3WTF8JSONImpl6Object6createEv();
         SetValue(*object, MakeString({"parentStackTrace"}), NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value>(parent));
@@ -281,11 +362,13 @@ NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK9Inspector15Asyn
 }
 
 bool APS5_VABI _ZNK9Inspector15AsyncStackTrace8isLockedEv(const AsyncStackTrace* self) {
-    return IsLocked(Checked(self));
+    const char* const caller = __func__;
+    return IsLocked(Checked(self, caller), caller);
 }
 
 bool APS5_VABI _ZNK9Inspector15AsyncStackTrace9isPendingEv(const AsyncStackTrace* self) {
-    return Checked(self).state == AsyncStackTraceState::Pending;
+    const char* const caller = __func__;
+    return ReadGuest(&Checked(self, caller).state, caller) == AsyncStackTraceState::Pending;
 }
 
 }
