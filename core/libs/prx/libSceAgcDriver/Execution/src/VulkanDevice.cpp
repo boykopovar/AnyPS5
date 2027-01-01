@@ -6574,6 +6574,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.bindlessFragmentSubgroups = (state->subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0;
     target.depthRangeRemap = !state->depthRangeUnrestricted;
     target.fixedPushSlots = state->graphicsPipelineLibrary;
+    target.tessellationPrimitiveIdPerInstance = state->driverId != VK_DRIVER_ID_MOLTENVK;
     target.registrationModules = state->graphicsPipelineLibrary;
     target.robustBufferAccess2 = state->robustBufferAccess2;
     target.exactRobustLoads = state->exactRobustLoads;

@@ -2347,6 +2347,31 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyPrimitiveIdPerInstanceField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool perInstance : {false, true}) {
+        for (const bool gcn : {false, true}) {
+            for (const bool heap : {false, true}) {
+                RecompileRequest request{};
+                request.target.tessellationPrimitiveIdPerInstance = perInstance;
+                request.target.bindlessImages = heap;
+                if (gcn) request.gcnGuestShaders = true;
+                request.graphics = GraphicsCompileContext{0u, {}, std::nullopt, TessellationConfiguration{3u, 3u, 1u, 2u, 2u}, {}};
+                request.graphics->draw.indexCount = 12u;
+                request.graphics->draw.instanceCount = 2u;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == !perInstance);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.tessellationPrimitiveIdPerInstance == perInstance && replay.request.target.bindlessImages == heap);
+                Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
+                Require(TessellationPrimitiveIdInstancePatches(replay.request) == (perInstance ? 0u : 4u));
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 void VerifyTargetOptionsField() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -2382,6 +2407,7 @@ void VerifyTargetOptionsField() {
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
+    VerifyPrimitiveIdPerInstanceField();
     VerifyTargetOptionsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
