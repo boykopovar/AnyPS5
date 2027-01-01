@@ -105,6 +105,7 @@ std::optional<File::PositionedTransferLock> File::LockAppendingTransfer(int desc
 #include "prx/libc/include/CreationMask.hpp"
 #include "prx/libc/include/PipeSize.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
+#include "prx/libc/include/WindowsHeldFile.hpp"
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 static void IgnoreDescriptorParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
 template <typename TCall> static auto WithoutParameterHandler(TCall call) {
@@ -137,17 +138,22 @@ static bool IsDirectoryEmpty(const std::filesystem::path& path) {
     ::FindClose(handle);
     return empty;
 }
-static bool RemoveEmptyDirectory(const std::filesystem::path& path) {
+static DWORD RemoveEmptyDirectory(const std::filesystem::path& path) {
     std::error_code pathError;
     const auto verbatim = NativeVerbatimPath_nid_no_patch(path, pathError, WindowsMaxDirectoryPathLength);
     const auto& target = pathError ? path : verbatim;
     const DWORD attributes = ::GetFileAttributesW(target.c_str());
     const bool unlocked = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
         ::SetFileAttributesW(target.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
-    std::error_code error;
-    const bool removed = ::RemoveDirectoryW(target.c_str()) != 0 || std::filesystem::remove(target, error);
-    if (!removed && unlocked) ::SetFileAttributesW(target.c_str(), attributes);
-    return removed;
+    const auto remove = [&]() -> DWORD { return ::RemoveDirectoryW(target.c_str()) != 0 ? ERROR_SUCCESS : ::GetLastError(); };
+    const DWORD error = File::RetryWhileHeld(remove, [&](DWORD result) {
+        return result == ERROR_SHARING_VIOLATION || result == ERROR_ACCESS_DENIED || (result == ERROR_DIR_NOT_EMPTY && IsDirectoryEmpty(target));
+    });
+    if (error == ERROR_SUCCESS || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return error;
+    std::error_code ignored;
+    if (error != ERROR_DIR_NOT_EMPTY && std::filesystem::remove(target, ignored)) return ERROR_SUCCESS;
+    if (unlocked) ::SetFileAttributesW(target.c_str(), attributes);
+    return error;
 }
 static int StoreCreatedDirectoryMode(const std::filesystem::path& target, std::uint16_t mode) {
     const auto permissions = static_cast<std::uint16_t>((mode & 0777) & ~File::GetCreationMask_nid_no_patch());
@@ -302,7 +308,8 @@ static int NativeTruncate(const std::filesystem::path& path, std::int64_t length
     std::error_code error;
     const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
     const auto& target = error ? path : verbatim;
-    const int descriptor = ::_wopen(target.c_str(), _O_WRONLY | _O_BINARY);
+    const int descriptor = File::RetryWhileHeld([&] { return ::_wopen(target.c_str(), _O_WRONLY | _O_BINARY); },
+        [](int opened) { return opened < 0 && ::GetLastError() == ERROR_SHARING_VIOLATION; });
     if (descriptor < 0) return errno;
     const int err = NativeFtruncate(descriptor, length);
     ::_close(descriptor);
@@ -2510,12 +2517,16 @@ static int KernelRmdir(const char* path) {
 #ifdef _WIN32
         if (File::WindowsSymbolicLinkLoop(WithoutTrailingSeparator(targetNative).parent_path())) return SceKernelError(GUEST_ELOOP);
 #endif
-        const bool blockedByFile = HasNonDirectoryPrefix(targetNative) || std::filesystem::exists(WithoutTrailingSeparator(targetNative), error);
+        const auto current = std::filesystem::status(WithoutTrailingSeparator(targetNative), error);
+        const bool blockedByFile = HasNonDirectoryPrefix(targetNative) || (std::filesystem::exists(current) && !std::filesystem::is_directory(current));
         return SceErrorFromErrno(blockedByFile ? GUEST_ENOTDIR : GUEST_ENOENT);
     }
 #ifdef _WIN32
     if (!IsDirectoryEmpty(targetNative)) return SceErrorFromErrno(GUEST_ENOTEMPTY);
-    if (!RemoveEmptyDirectory(targetNative)) return SceErrorFromErrno(GUEST_EIO);
+    if (const DWORD failure = RemoveEmptyDirectory(targetNative)) {
+        if (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND) return SceErrorFromErrno(GUEST_ENOENT);
+        return SceErrorFromErrno(failure == ERROR_DIR_NOT_EMPTY && !IsDirectoryEmpty(targetNative) ? GUEST_ENOTEMPTY : GUEST_EIO);
+    }
 #else
     if (NativeRmdir(targetNative) != 0) return SceErrorFromErrno(errno);
 #endif
