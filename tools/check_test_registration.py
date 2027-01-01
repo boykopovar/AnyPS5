@@ -797,6 +797,8 @@ def loop_binding(arguments):
 
 
 def expanded(arguments, bindings, assigned):
+    if any(items == [] for _, items in bindings):
+        return
     literal = {variable: items for variable, items in dict(bindings).items() if items is not None and variable not in assigned}
     for values in itertools.product(*literal.values()):
         result = arguments
@@ -814,7 +816,9 @@ def run_scripts(root, files, invocations=None):
             tests = []
             scopes = []
             loops = {}
+            assigned = set(ASSIGNED_VARIABLE.findall(content))
             for index, (command, arguments) in enumerate(commands(content)):
+                bindings = [loops[start] for start, _, _ in scopes if start in loops]
                 if command in SCOPE_START:
                     scopes.append((index, index, command))
                     if command == "foreach" and arguments:
@@ -837,9 +841,11 @@ def run_scripts(root, files, invocations=None):
                     else:
                         test_name = arguments[0]
                         arguments = arguments[1:]
-                    tests.append([test_name, arguments, ("", False), scopes[:]])
+                    tests.extend([name, command_line, ("", False), scopes[:]]
+                                 for name, *command_line in expanded([test_name, *arguments], bindings, assigned))
                 elif command in {"set_tests_properties", "set_property"}:
-                    for names, mode, value in disabled_properties(command, arguments):
+                    for names, mode, value in itertools.chain.from_iterable(
+                            disabled_properties(command, line) for line in expanded(arguments, bindings, assigned)):
                         for test in tests:
                             if test[0] in names:
                                 exclusive = False
@@ -858,15 +864,12 @@ def run_scripts(root, files, invocations=None):
                                     test[2] = None, test[2][1] and updated[1]
             if tests:
                 variables = dict(SET_VARIABLE.findall(content)) if invocations is not None else None
-                assigned = set(ASSIGNED_VARIABLE.findall(content))
-                for _, arguments, value, enclosing in tests:
-                    if value[1]:
-                        continue
-                    for command_line in expanded(arguments, [loops[start] for start, _, _ in enclosing if start in loops], assigned):
-                        run.update(argument.rpartition("}")[2].lstrip("/") for argument in command_line)
+                for _, arguments, value, _ in tests:
+                    if not value[1]:
+                        run.update(argument.rpartition("}")[2].lstrip("/") for argument in arguments)
                         if invocations is not None:
                             invocations.append([VARIABLE.sub(lambda match: variables.get(match.group(1), match.group()), argument)
-                                                .rpartition("}")[2].lstrip("/") for argument in command_line])
+                                                .rpartition("}")[2].lstrip("/") for argument in arguments])
         elif name.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
             for line in workflow_run_lines(source_path(root_path, name).read_text(encoding="utf-8", errors="replace")):
                 for invocation in workflow_script_invocations(line):
