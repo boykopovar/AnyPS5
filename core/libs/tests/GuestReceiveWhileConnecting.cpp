@@ -124,26 +124,61 @@ static void CheckRefused() {
     Close(socket);
 }
 
-static void CheckPending() {
-    const int listener = Open();
-    const auto address = Bind(listener);
-    Require(listen_nid_postfix(listener, 1) == 0);
-    std::vector<int> queued;
+struct HeldConnection {
+    int listener;
     int pending = -1;
-    for (int count = 0; count < 16 && pending < 0; ++count) {
+    std::vector<int> queued;
+};
+
+static HeldConnection HoldConnection() {
+    HeldConnection held{Open()};
+    const auto address = Bind(held.listener);
+    Require(listen_nid_postfix(held.listener, 1) == 0);
+    for (int count = 0; count < 16 && held.pending < 0; ++count) {
         const int socket = StartConnect(address);
-        if (ConnectEnds(socket, 100)) queued.push_back(socket);
-        else pending = socket;
+        if (ConnectEnds(socket, 100)) held.queued.push_back(socket);
+        else held.pending = socket;
     }
-    Require(pending >= 0);
+    Require(held.pending >= 0);
+    return held;
+}
+
+static int Accept(int listener) {
+    const int accepted = g_net ? sceNetAccept(listener, nullptr, nullptr) : accept_nid_postfix(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    return accepted;
+}
+
+static void CheckOneTimeout() {
+    const auto held = HoldConnection();
+    SetNonBlocking(held.pending, 0);
+    const std::array<std::int64_t, 2> limit{1, 500000};
+    Require(setsockopt_nid_postfix(held.pending, SocketLevel, ReceiveTimeoutOption, limit.data(), sizeof(limit)) == 0);
+    std::vector<int> accepted;
+    std::thread server([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        for (std::size_t index = 0; index <= held.queued.size(); ++index) accepted.push_back(Accept(held.listener));
+    });
+    const auto start = std::chrono::steady_clock::now();
+    Require(ReceiveFails(held.pending, 0, WouldBlock));
+    const auto waited = std::chrono::steady_clock::now() - start;
+    server.join();
+    Require(waited >= std::chrono::milliseconds(1400) && waited < std::chrono::milliseconds(1750));
+    for (const int socket : accepted) Close(socket);
+    for (const int socket : held.queued) Close(socket);
+    Close(held.pending);
+    Close(held.listener);
+}
+
+static void CheckPending() {
+    const auto [listener, pending, queued] = HoldConnection();
     Require(ReceiveFails(pending, 0, WouldBlock));
     Require(ReceiveFails(pending, DontWait, WouldBlock));
     SetNonBlocking(pending, 0);
     Require(ReceiveFails(pending, DontWait, WouldBlock));
-    std::thread server([&] {
+    std::thread server([listener = listener, &queued = queued] {
         for (std::size_t index = 0; index <= queued.size(); ++index) {
-            const int accepted = g_net ? sceNetAccept(listener, nullptr, nullptr) : accept_nid_postfix(listener, nullptr, nullptr);
-            Require(accepted >= 0);
+            const int accepted = Accept(listener);
             Require((g_net ? sceNetSend(accepted, "x", 1, 0) : send_nid_postfix(accepted, "x", 1, 0)) == 1);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             Close(accepted);
@@ -175,6 +210,7 @@ int main() {
         CheckTimeout();
         CheckRefused();
         CheckPending();
+        CheckOneTimeout();
     }
     return 0;
 }

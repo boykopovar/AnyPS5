@@ -1452,7 +1452,7 @@ bool NeverWaits(Socket& socket, int flags) {
     return socket.options.nonblocking || (flags & GuestDontWait) != 0;
 }
 #ifdef _WIN32
-int AwaitConnection(Socket& socket, int flags) {
+int AwaitConnection(Socket& socket, int flags, std::chrono::steady_clock::time_point started) {
     if (socket.type != 1) return 0;
     std::int64_t timeout;
     {
@@ -1461,7 +1461,7 @@ int AwaitConnection(Socket& socket, int flags) {
         if (!socket.connecting && !socket.connectFailure) return 0;
         timeout = socket.options.receiveTimeout;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout >> 32) +
+    const auto deadline = started + std::chrono::seconds(timeout >> 32) +
         std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
     for (;;) {
         const bool waits = !NeverWaits(socket, flags);
@@ -1488,9 +1488,10 @@ int AwaitConnection(Socket& socket, int flags) {
 #endif
 int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, bool remainder = false) {
     if (send && LocalDatagram(socket)) return 0;
+    const auto started = std::chrono::steady_clock::now();
 #ifdef _WIN32
     if (!send && !remainder) {
-        if (const int unconnected = AwaitConnection(socket, flags)) return unconnected;
+        if (const int unconnected = AwaitConnection(socket, flags, started)) return unconnected;
         if (ReceiveEnded(socket)) return 0;
     }
 #endif
@@ -1521,7 +1522,7 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
 #endif
     if (timeout == 0 && !watched && !remainder) return 0;
     const ReadWatch watch(watched ? std::vector<int>{receiver} : std::vector<int>{});
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout >> 32) +
+    const auto deadline = started + std::chrono::seconds(timeout >> 32) +
         std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
     for (;;) {
         if (watched && ReceiveEnded(socket)) return 0;
