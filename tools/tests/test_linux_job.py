@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -205,6 +206,22 @@ class ContainerTests(unittest.TestCase):
             with mock.patch.object(run, "device", return_value=[]), mock.patch.object(run, "stage"), mock.patch.object(run, "output", return_value="c" * 40), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(run.main(["--engine", str(engine), "--output", str(results)]), run.FAILED)
             self.assertTrue((results / "summary.json").exists())
+
+    def test_a_stopped_run_removes_its_container(self):
+        with tempfile.TemporaryDirectory() as folder:
+            engine, started, removed = (Path(folder) / name for name in ("engine", "started", "removed"))
+            engine.write_text(f'#!/bin/sh\ncase $1 in run) touch "{started}"; exec sleep 20;; rm) touch "{removed}";; esac\n', encoding="utf-8")
+            engine.chmod(0o755)
+            script = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import run; run.device = lambda *_: []; run.stage = lambda *_: None; "
+                      "run.output = lambda *_, **__: 'c' * 40; sys.exit(run.main(['--engine', sys.argv[2], '--output', sys.argv[3]]))")
+            process = subprocess.Popen([sys.executable, "-c", script, ROOT / "tools" / "linux-job", engine, Path(folder) / "results"], stderr=subprocess.PIPE)
+            end = time.monotonic() + 15
+            while not started.exists() and process.poll() is None and time.monotonic() < end:
+                time.sleep(0.01)
+            process.terminate()
+            message = process.communicate(timeout=15)[1]
+            self.assertTrue(removed.exists())
+            self.assertEqual((process.returncode, message), (run.NOT_TESTED, b"not tested: stopped by SIGTERM\n"))
 
     def test_keeps_the_bytes_of_a_path(self):
         self.assertEqual(run.output("printf", r"caf\351").encode("utf-8", "surrogateescape"), b"caf\xe9")

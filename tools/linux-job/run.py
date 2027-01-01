@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,10 @@ def test(options):
     return status if status in (PASSED, FAILED) else NOT_TESTED
 
 
+def stop(*_):
+    raise NotTested("stopped by SIGTERM")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build and test a commit in the setup of the linux job. Exits 0 when it passes, 1 when it fails and 2 when it could not be tested.")
     parser.add_argument("commit", nargs="?", default="HEAD", help="commit in the local repository; it does not have to be on GitHub")
@@ -124,6 +129,7 @@ def main(argv=None):
     parser.add_argument("--save-cache", action="store_true", help="also write the compiler cache; only for commits that are already on main")
     parser.add_argument("--rebuild-image", action="store_true", help="build the image again with current Ubuntu packages")
     options = parser.parse_args(argv)
+    signal.signal(signal.SIGTERM, stop)
     try:
         return test(options)
     except (NotTested, OSError) as reason:

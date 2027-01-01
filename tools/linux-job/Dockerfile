@@ -3,9 +3,10 @@ ARG WILD_VERSION
 ARG WILD_SHA256
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      binutils ca-certificates ccache cmake curl file g++ gcc git libasound2-dev libpulse-dev libudev-dev \
-      libvulkan1 libx11-dev libxext-dev libxrandr-dev locales ninja-build nodejs pkg-config python3 sudo time tzdata \
-      unzip util-linux vulkan-tools xz-utils \
+      binutils ca-certificates ccache cmake curl file g++ gcc git libasound2-dev libdecor-0-dev libegl-dev \
+      libpipewire-0.3-dev libpulse-dev libudev-dev libvulkan1 libwayland-dev libx11-dev libxext-dev \
+      libxkbcommon-dev libxrandr-dev locales ninja-build nodejs pkg-config python3 sudo time tzdata unzip \
+      util-linux vulkan-tools xz-utils \
  && localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
 COPY ci_lavapipe.sh /opt/ci_lavapipe.sh
 RUN mkdir /opt/mesa && cd /opt/mesa \
