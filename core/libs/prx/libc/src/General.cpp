@@ -1417,7 +1417,7 @@ extern "C" bool HoldsApp0_nid_no_patch(const std::filesystem::path& directory) {
 #ifdef _WIN32
         const bool equal = SameDirectoryIdentity(directory, folder, error);
 #else
-        const bool equal = std::filesystem::equivalent(directory, folder, error);
+        const bool equal = std::filesystem::exists(folder, error) && std::filesystem::equivalent(directory, folder, error);
 #endif
         if (error && error != std::errc::no_such_file_or_directory)
             throw std::filesystem::filesystem_error("Guest folder cannot be compared with the title folder", directory, folder, error);

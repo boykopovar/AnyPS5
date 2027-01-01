@@ -41,14 +41,23 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <array>
 #include <cstddef>
-#include <cstring>
 #include <stdexcept>
 
 namespace {
 
 constexpr std::size_t ColorSpaceCopySize = offsetof(WebRtcColorSpace, hasHdrMetadata) + sizeof(bool);
+
+void CopyColorSpace(WebRtcColorSpace* destination, const WebRtcColorSpace* source, const char* function) {
+    std::array<unsigned char, ColorSpaceCopySize> buffer{};
+    if (!GuestCopyIn_nid_no_patch(buffer.data(), source, buffer.size()))
+        GuestFault_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(destination, buffer.data(), buffer.size()))
+        GuestFault_nid_no_patch(function);
+}
 
 }
 
@@ -59,7 +68,7 @@ void APS5_VABI _ZN6webrtc10ColorSpaceC1ERKS0__nid_postfix(WebRtcColorSpace* colo
         throw std::invalid_argument("ColorSpace copy constructor requires a color space");
     if (!other)
         throw std::invalid_argument("ColorSpace copy constructor requires a source");
-    std::memmove(colorSpace, other, ColorSpaceCopySize);
+    CopyColorSpace(colorSpace, other, "ColorSpace copy constructor");
 }
 
 WebRtcColorSpace* APS5_VABI _ZN6webrtc10ColorSpaceaSERKS0__nid_postfix(WebRtcColorSpace* colorSpace, const WebRtcColorSpace* other) {
@@ -67,7 +76,7 @@ WebRtcColorSpace* APS5_VABI _ZN6webrtc10ColorSpaceaSERKS0__nid_postfix(WebRtcCol
         throw std::invalid_argument("ColorSpace::operator= requires a color space");
     if (!other)
         throw std::invalid_argument("ColorSpace::operator= requires a source");
-    std::memmove(colorSpace, other, ColorSpaceCopySize);
+    CopyColorSpace(colorSpace, other, "ColorSpace::operator=");
     return colorSpace;
 }
 

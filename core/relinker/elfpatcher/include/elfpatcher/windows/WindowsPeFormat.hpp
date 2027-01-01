@@ -71,6 +71,7 @@ struct PeRelocations {
     std::vector<std::uint32_t> TlsModuleRelocations;
 };
 
+void FitPeSectionLimit(std::vector<PeSection>& sections);
 std::uint32_t CheckedRva(std::uint64_t value);
 std::uint32_t AlignRva(std::uint64_t value);
 std::string ReadString(const std::vector<std::uint8_t>& bytes, std::size_t offset);

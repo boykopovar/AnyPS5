@@ -43,19 +43,30 @@ std::int64_t Asn1Error(int reason) {
     return -1;
 }
 
-std::int64_t IntegerValue(const Asn1String* integer) {
+std::int64_t IntegerValue(const Asn1String* integer, const char* function) {
     if (!integer) return 0;
-    if (integer->length < 0) return -1;
-    if (integer->type != IntegerType && integer->type != NegativeIntegerType) return Asn1Error(WrongIntegerType);
-    if (integer->length > 0 && !integer->data)
+    Asn1String local{};
+    if (!GuestCopyIn_nid_no_patch(&local, integer, sizeof(local)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (local.length < 0) return -1;
+    if (local.type != IntegerType && local.type != NegativeIntegerType) return Asn1Error(WrongIntegerType);
+    if (local.length > 0 && !local.data)
         throw std::invalid_argument("X509_get_version requires integer data");
     std::uint64_t magnitude = 0;
-    for (std::int32_t index = 0; index < integer->length; ++index) {
-        if (magnitude > std::numeric_limits<std::uint64_t>::max() >> 8) return Asn1Error(TooLarge);
-        magnitude = (magnitude << 8) | integer->data[index];
+    unsigned char chunk[64];
+    for (std::int32_t offset = 0; offset < local.length;) {
+        const std::int32_t remaining = local.length - offset;
+        const std::size_t step = remaining < static_cast<std::int32_t>(sizeof(chunk)) ? static_cast<std::size_t>(remaining) : sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, local.data + offset, step))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        for (std::size_t index = 0; index < step; ++index) {
+            if (magnitude > std::numeric_limits<std::uint64_t>::max() >> 8) return Asn1Error(TooLarge);
+            magnitude = (magnitude << 8) | chunk[index];
+        }
+        offset += static_cast<std::int32_t>(step);
     }
     const auto largest = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-    if (integer->type == NegativeIntegerType) {
+    if (local.type == NegativeIntegerType) {
         if (magnitude > largest + 1) return Asn1Error(TooSmall);
         return static_cast<std::int64_t>(0 - magnitude);
     }
@@ -122,7 +133,7 @@ std::int64_t APS5_VABI X509_get_version_nid_postfix(const LibreSsl3X509* certifi
     const auto* const info = CopyIn(certificate, __func__).certInfo;
     if (!info)
         throw std::invalid_argument("X509_get_version requires certificate info");
-    return IntegerValue(CopyIn(&info->version, __func__));
+    return IntegerValue(CopyIn(&info->version, __func__), __func__);
 }
 
 int APS5_VABI X509_set_version_nid_postfix(LibreSsl3X509* certificate, std::int64_t version) {

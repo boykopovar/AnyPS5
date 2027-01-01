@@ -41,18 +41,52 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 namespace {
 
-WebRtcAudioDeviceBuffer& RequireBuffer(WebRtcAudioDeviceBuffer* buffer, const char* function) {
+WebRtcAudioDeviceBuffer* RequireBuffer(WebRtcAudioDeviceBuffer* buffer, const char* function) {
     if (!buffer)
         throw std::invalid_argument(std::string(function) + " requires an AudioDeviceBuffer");
-    return *buffer;
+    return buffer;
+}
+
+template<typename TValue>
+TValue ReadField(const TValue* field, const char* function) {
+    TValue value{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&value, field, sizeof(value));
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(std::string(function) + " requires a readable AudioDeviceBuffer");
+    return value;
+}
+
+template<typename TValue>
+void WriteField(TValue* field, const TValue& value, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(field, &value, sizeof(value));
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(std::string(function) + " requires a writable AudioDeviceBuffer");
+}
+
+template<typename TValue>
+void StoreAtomicField(TValue* field, TValue value, const char* function) {
+    const int savedErrno = errno;
+    GuestArena::HostWrite access(field, sizeof(*field));
+    const bool ok = access.Open() && GuestWritable_nid_no_patch(field, sizeof(*field));
+    if (ok) std::atomic_ref<TValue>(*field).store(value);
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(std::string(function) + " requires a writable AudioDeviceBuffer");
 }
 
 }
@@ -60,62 +94,71 @@ WebRtcAudioDeviceBuffer& RequireBuffer(WebRtcAudioDeviceBuffer* buffer, const ch
 extern "C" {
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer22SetRecordingSampleRateEj_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint32_t sampleRateHz) {
-    std::atomic_ref<std::uint32_t>(RequireBuffer(buffer, "AudioDeviceBuffer::SetRecordingSampleRate").recordingSampleRate).store(sampleRateHz);
+    constexpr const char* function = "AudioDeviceBuffer::SetRecordingSampleRate";
+    StoreAtomicField(&RequireBuffer(buffer, function)->recordingSampleRate, sampleRateHz, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer20SetPlayoutSampleRateEj_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint32_t sampleRateHz) {
-    std::atomic_ref<std::uint32_t>(RequireBuffer(buffer, "AudioDeviceBuffer::SetPlayoutSampleRate").playoutSampleRate).store(sampleRateHz);
+    constexpr const char* function = "AudioDeviceBuffer::SetPlayoutSampleRate";
+    StoreAtomicField(&RequireBuffer(buffer, function)->playoutSampleRate, sampleRateHz, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint64_t channels) {
-    std::atomic_ref<std::uint64_t>(RequireBuffer(buffer, "AudioDeviceBuffer::SetRecordingChannels").recordingChannels).store(channels);
+    constexpr const char* function = "AudioDeviceBuffer::SetRecordingChannels";
+    StoreAtomicField(&RequireBuffer(buffer, function)->recordingChannels, channels, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer18SetPlayoutChannelsEm_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint64_t channels) {
-    std::atomic_ref<std::uint64_t>(RequireBuffer(buffer, "AudioDeviceBuffer::SetPlayoutChannels").playoutChannels).store(channels);
+    constexpr const char* function = "AudioDeviceBuffer::SetPlayoutChannels";
+    StoreAtomicField(&RequireBuffer(buffer, function)->playoutChannels, channels, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer21RegisterAudioCallbackEPNS_14AudioTransportE_nid_postfix(WebRtcAudioDeviceBuffer* buffer, WebRtcAudioTransport* callback) {
-    WebRtcAudioDeviceBuffer& device = RequireBuffer(buffer, "AudioDeviceBuffer::RegisterAudioCallback");
-    if (device.playing || device.recording)
+    constexpr const char* function = "AudioDeviceBuffer::RegisterAudioCallback";
+    WebRtcAudioDeviceBuffer* device = RequireBuffer(buffer, function);
+    if (ReadField(&device->playing, function) || ReadField(&device->recording, function))
         return -1;
-    device.audioTransportCallback = callback;
+    WriteField(&device->audioTransportCallback, callback, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer12StartPlayoutEv_nid_postfix(WebRtcAudioDeviceBuffer* buffer) {
-    WebRtcAudioDeviceBuffer& device = RequireBuffer(buffer, "AudioDeviceBuffer::StartPlayout");
-    if (device.playing)
+    constexpr const char* function = "AudioDeviceBuffer::StartPlayout";
+    WebRtcAudioDeviceBuffer* device = RequireBuffer(buffer, function);
+    if (ReadField(&device->playing, function))
         return 0;
-    device.playing = true;
+    WriteField(&device->playing, true, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer11StopPlayoutEv_nid_postfix(WebRtcAudioDeviceBuffer* buffer) {
-    WebRtcAudioDeviceBuffer& device = RequireBuffer(buffer, "AudioDeviceBuffer::StopPlayout");
-    if (!device.playing)
+    constexpr const char* function = "AudioDeviceBuffer::StopPlayout";
+    WebRtcAudioDeviceBuffer* device = RequireBuffer(buffer, function);
+    if (!ReadField(&device->playing, function))
         return 0;
-    device.playing = false;
+    WriteField(&device->playing, false, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer14StartRecordingEv_nid_postfix(WebRtcAudioDeviceBuffer* buffer) {
-    WebRtcAudioDeviceBuffer& device = RequireBuffer(buffer, "AudioDeviceBuffer::StartRecording");
-    if (device.recording)
+    constexpr const char* function = "AudioDeviceBuffer::StartRecording";
+    WebRtcAudioDeviceBuffer* device = RequireBuffer(buffer, function);
+    if (ReadField(&device->recording, function))
         return 0;
-    device.recording = true;
+    WriteField(&device->recording, true, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer13StopRecordingEv_nid_postfix(WebRtcAudioDeviceBuffer* buffer) {
-    WebRtcAudioDeviceBuffer& device = RequireBuffer(buffer, "AudioDeviceBuffer::StopRecording");
-    if (!device.recording)
+    constexpr const char* function = "AudioDeviceBuffer::StopRecording";
+    WebRtcAudioDeviceBuffer* device = RequireBuffer(buffer, function);
+    if (!ReadField(&device->recording, function))
         return 0;
-    device.recording = false;
+    WriteField(&device->recording, false, function);
     return 0;
 }
 
