@@ -24,6 +24,8 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/CookieJarExports.hpp"
 
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
@@ -31,10 +33,12 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -43,9 +47,48 @@ using NKWebKit::WebCoreAbi::LegacyCookieJar;
 using NKWebKit::WebCoreAbi::LegacyCookieJarVtable;
 using NKWebKit::WebCoreAbi::StorageSessionProvider;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
 template<typename T>
-T& Checked(T* pointer) {
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename T>
+T& Checked(T* pointer, const char* caller) {
     if (!pointer) throw std::invalid_argument("null WebCore::CookieJar argument");
+    if constexpr (std::is_const_v<T>)
+        RequireReadable(pointer, sizeof(*pointer), caller);
+    else
+        RequireWritable(pointer, sizeof(*pointer), caller);
     return *pointer;
 }
 
@@ -75,23 +118,43 @@ const LegacyCookieJarVtable* CookieJarVtable() {
     return &vtable.functions;
 }
 
-void* SessionOf(const LegacyCookieJar* self) {
-    const auto* const provider = Checked(self).storageSessionProvider;
-    return Checked(provider).vptr->storageSession(provider);
+void* SessionOf(const LegacyCookieJar* self, const char* caller) {
+    const auto* const provider = ReadGuest(&Checked(self, caller).storageSessionProvider, caller);
+    const auto& checkedProvider = Checked(provider, caller);
+    const auto* const vptr = ReadGuest(&checkedProvider.vptr, caller);
+    const auto storageSession = ReadGuest(&vptr->storageSession, caller);
+    return storageSession(provider);
 }
 
-LegacyCookieJar* Construct(LegacyCookieJar* self, StorageSessionProvider** provider) {
-    auto*& moved = Checked(provider);
-    return new (&Checked(self)) LegacyCookieJar{CookieJarVtable(), 1, std::exchange(moved, nullptr)};
+LegacyCookieJar* Construct(LegacyCookieJar* self, StorageSessionProvider** provider, const char* caller) {
+    auto*& movedSlot = Checked(provider, caller);
+    Checked(self, caller);
+    StorageSessionProvider* const moved = ReadGuest(&movedSlot, caller);
+    const LegacyCookieJar constructed{CookieJarVtable(), 1, moved};
+    WriteGuest(self, constructed, caller);
+    StorageSessionProvider* const nullProvider = nullptr;
+    WriteGuest(&movedSlot, nullProvider, caller);
+    return self;
 }
 
-void Destroy(LegacyCookieJar* self) {
-    auto* const provider = std::exchange(Checked(self).storageSessionProvider, nullptr);
+void Destroy(LegacyCookieJar* self, const char* caller) {
+    auto& object = Checked(self, caller);
+    auto* const provider = ReadGuest(&object.storageSessionProvider, caller);
+    StorageSessionProvider* const nullProvider = nullptr;
+    WriteGuest(&object.storageSessionProvider, nullProvider, caller);
     if (!provider) return;
-    const std::atomic_ref references(provider->refCount);
-    if (references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    references.store(1, std::memory_order_relaxed);
-    provider->vptr->deletingDestructor(provider);
+    {
+        const ErrnoGuard saved;
+        const GuestArena::HostWrite guard(&provider->refCount, sizeof(provider->refCount));
+        if (!guard.Open() || !GuestWritable_nid_no_patch(&provider->refCount, sizeof(provider->refCount)))
+            GuestFault_nid_no_patch(caller);
+        const std::atomic_ref references(provider->refCount);
+        if (references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        references.store(1, std::memory_order_relaxed);
+    }
+    const auto* const vptr = ReadGuest(&provider->vptr, caller);
+    const auto deletingDestructor = ReadGuest(&vptr->deletingDestructor, caller);
+    deletingDestructor(provider);
 }
 
 }  // namespace
@@ -99,51 +162,54 @@ void Destroy(LegacyCookieJar* self) {
 extern "C" {
 
 NKWebKit::WebCoreAbi::LegacyCookieJar** APS5_VABI _ZN7WebCore9CookieJar6createEON3WTF3RefINS_22StorageSessionProviderENS1_13DumbPtrTraitsIS3_EEEE(NKWebKit::WebCoreAbi::LegacyCookieJar** result, NKWebKit::WebCoreAbi::StorageSessionProvider** provider) {
-    auto& created = Checked(result);
-    Checked(Checked(provider));
-    created = Construct(static_cast<LegacyCookieJar*>(_ZN3WTF10fastMallocEm(sizeof(LegacyCookieJar))), provider);
+    const char* const caller = __func__;
+    auto& created = Checked(result, caller);
+    auto*& movedSlot = Checked(provider, caller);
+    Checked(ReadGuest(&movedSlot, caller), caller);
+    LegacyCookieJar* const jar = Construct(static_cast<LegacyCookieJar*>(_ZN3WTF10fastMallocEm(sizeof(LegacyCookieJar))), provider, caller);
+    WriteGuest(&created, jar, caller);
     return result;
 }
 
 void APS5_VABI _ZN7WebCore9CookieJarC1EON3WTF3RefINS_22StorageSessionProviderENS1_13DumbPtrTraitsIS3_EEEE(NKWebKit::WebCoreAbi::LegacyCookieJar* self, NKWebKit::WebCoreAbi::StorageSessionProvider** provider) {
-    Construct(self, provider);
+    Construct(self, provider, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9CookieJarC2EON3WTF3RefINS_22StorageSessionProviderENS1_13DumbPtrTraitsIS3_EEEE(NKWebKit::WebCoreAbi::LegacyCookieJar* self, NKWebKit::WebCoreAbi::StorageSessionProvider** provider) {
-    Construct(self, provider);
+    Construct(self, provider, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9CookieJarD1Ev(NKWebKit::WebCoreAbi::LegacyCookieJar* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9CookieJarD2Ev(NKWebKit::WebCoreAbi::LegacyCookieJar* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9CookieJarD0Ev(NKWebKit::WebCoreAbi::LegacyCookieJar* self) {
-    Destroy(self);
+    Destroy(self, __func__);
     _ZN3WTF8fastFreeEPv(self);
 }
 
 bool APS5_VABI _ZNK7WebCore9CookieJar14cookiesEnabledERKNS_8DocumentE(const NKWebKit::WebCoreAbi::LegacyCookieJar* self, const void*) {
     constexpr std::uint8_t never = 1;
-    const auto* const session = SessionOf(self);
+    const auto* const session = SessionOf(self, __func__);
     return session && _ZNK7WebCore21NetworkStorageSession18cookieAcceptPolicyEv(session) != never;
 }
 
 NKWebKit::WebCoreAbi::LegacyCookieRequestHeaderFieldValue APS5_VABI _ZNK7WebCore9CookieJar29cookieRequestHeaderFieldValueERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesE(const NKWebKit::WebCoreAbi::LegacyCookieJar* self, const NKWebKit::WtfAbi::URL* firstParty, const NKWebKit::WebCoreAbi::LegacySameSiteInfo* sameSiteInfo, const NKWebKit::WtfAbi::URL* url, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* frame, const NKWebKit::WebCoreAbi::LegacyOptionalIdentifier* page, bool includeSecureCookies) {
-    const auto* const session = SessionOf(self);
+    const auto* const session = SessionOf(self, __func__);
     if (!session) return {};
     return _ZNK7WebCore21NetworkStorageSession29cookieRequestHeaderFieldValueERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesENS_12ShouldAskITPENS_35ShouldRelaxThirdPartyCookieBlockingE(session, firstParty, sameSiteInfo, url, frame, page, includeSecureCookies, true, false);
 }
 
 void APS5_VABI _ZN7WebCore9CookieJar12setRawCookieERKNS_8DocumentERKNS_6CookieE(NKWebKit::WebCoreAbi::LegacyCookieJar* self, const void*, const NKWebKit::WebCoreAbi::Cookie* cookie) {
-    if (auto* const session = SessionOf(self)) _ZN7WebCore21NetworkStorageSession9setCookieERKNS_6CookieE(session, cookie);
+    if (auto* const session = SessionOf(self, __func__)) _ZN7WebCore21NetworkStorageSession9setCookieERKNS_6CookieE(session, cookie);
 }
 
 void APS5_VABI _ZN7WebCore9CookieJar12deleteCookieERKNS_8DocumentERKN3WTF3URLERKNS4_6StringE(NKWebKit::WebCoreAbi::LegacyCookieJar* self, const void*, const NKWebKit::WtfAbi::URL* url, const NKWebKit::WtfAbi::String* name) {
-    if (const auto* const session = SessionOf(self)) _ZNK7WebCore21NetworkStorageSession12deleteCookieERKN3WTF3URLERKNS1_6StringE(session, url, name);
+    if (const auto* const session = SessionOf(self, __func__)) _ZNK7WebCore21NetworkStorageSession12deleteCookieERKN3WTF3URLERKNS1_6StringE(session, url, name);
 }
 
 }
