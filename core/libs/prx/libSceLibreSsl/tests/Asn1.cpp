@@ -18,6 +18,7 @@
 #include <string>
 #include <utility>
 #include <stdexcept>
+#include <system_error>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -482,10 +483,12 @@ void Allocator() {
 
 void FileAndSocketBio() {
     std::filesystem::path tempRoot;
+    std::error_code error;
     do {
         tempRoot = std::filesystem::temp_directory_path() /
             ("anyps5-libressl-bio-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    } while (!std::filesystem::create_directory(tempRoot));
+    } while (!std::filesystem::create_directory(tempRoot, error) && (!error || error == std::errc::file_exists));
+    Require(!error, "create temp directory for BIO tests");
     AddPathAlias_nid_no_patch("/bio-test", tempRoot.string().c_str());
 
     const char* borrowedPath = "/bio-test/borrowed.txt";

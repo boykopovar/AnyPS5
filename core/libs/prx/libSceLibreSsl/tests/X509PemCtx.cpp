@@ -472,10 +472,12 @@ struct GuestFiles {
     std::filesystem::path directory;
 
     GuestFiles() {
+        std::error_code error;
         do {
             directory = std::filesystem::temp_directory_path() /
                 ("anyps5-x509-pem-ctx-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        } while (!std::filesystem::create_directory(directory));
+        } while (!std::filesystem::create_directory(directory, error) && (!error || error == std::errc::file_exists));
+        Require(!error, "the host directory behind the guest prefix is created");
         AddPathAlias_nid_no_patch(GuestPrefix, directory.string().c_str());
     }
 
