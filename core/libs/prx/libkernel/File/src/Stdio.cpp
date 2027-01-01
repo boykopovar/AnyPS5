@@ -1726,7 +1726,7 @@ int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t off
     if (FailPosixPositionedGuestSocket(d)) return -1;
     const GuestArena::HostWrite destination(buf, nbytes);
     if (!destination.Open()) return PosixFailure(GUEST_EFAULT);
-    if (File::ReadRandomDevice(d, buf, nbytes)) return static_cast<int64_t>(nbytes);
+    if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? PosixFailure(static_cast<int>(-*random)) : *random;
     if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, &offset)) return *archived < 0 ? PosixFailure(SceErrorFromErrno(static_cast<int>(-*archived)) & 0xffff) : *archived;
     char empty = 0;
     const auto result = NativePread(d, buf == nullptr ? &empty : buf, nbytes, offset);
@@ -2185,8 +2185,10 @@ static int CopyIovecs(const KernelIovec* iov, int iovcnt, std::vector<KernelIove
 static std::int64_t ReadRandomIovecs(int d, const KernelIovec* iov, int iovcnt) {
     std::int64_t total = 0;
     for (int i = 0; i < iovcnt; ++i) {
-        File::ReadRandomDevice(d, iov[i].base, iov[i].length);
-        total += static_cast<std::int64_t>(iov[i].length);
+        const auto random = File::ReadRandomDevice(d, iov[i].base, iov[i].length);
+        if (!random) return SceErrorFromErrno(GUEST_EBADF);
+        if (*random < 0) return SceErrorFromErrno(static_cast<int>(-*random));
+        total += *random;
     }
     return total;
 }
@@ -2215,7 +2217,7 @@ static int64_t KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     const GuestArena::HostWrite destination(buf, nbytes);
     if (!destination.Open()) return SceErrorFromErrno(GUEST_EFAULT);
-    if (File::ReadRandomDevice(d, buf, nbytes)) return static_cast<int64_t>(nbytes);
+    if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? SceErrorFromErrno(static_cast<int>(-*random)) : *random;
     if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, &offset)) return *archived < 0 ? SceErrorFromErrno(static_cast<int>(-*archived)) : *archived;
     char empty = 0;
     const auto result = NativePread(d, nbytes == 0 && buf == nullptr ? &empty : buf, nbytes, offset);
@@ -2329,7 +2331,7 @@ static int64_t KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     const GuestArena::HostWrite destination(buf, nbytes);
     if (!destination.Open()) return SceErrorFromErrno(GUEST_EFAULT);
-    if (File::ReadRandomDevice(d, buf, nbytes)) return static_cast<int64_t>(nbytes);
+    if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? SceErrorFromErrno(static_cast<int>(-*random)) : *random;
     if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, &offset)) return *archived < 0 ? SceErrorFromErrno(static_cast<int>(-*archived)) : *archived;
     const auto result = NativePread(d, buf, nbytes, offset);
     return result < 0 ? SceErrorFromErrno(errno) : result;
