@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -365,6 +367,24 @@ void HoldBuild(bool background) {
     while (releasedBuilds.load() < build && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
+std::atomic<bool> backgroundHeld{false};
+
+void HoldBackgroundBuild(bool background) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (background && backgroundHeld.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+struct BackgroundBuildHold {
+    BackgroundBuildHold() {
+        backgroundHeld.store(true);
+        AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&HoldBackgroundBuild);
+    }
+    ~BackgroundBuildHold() {
+        backgroundHeld.store(false);
+        AgcDriver::VulkanDevice::SetComputeCreateHookForTest(nullptr);
+    }
+};
+
 struct BuildHold {
     BuildHold() { AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&HoldBuild); }
     ~BuildHold() {
@@ -448,12 +468,14 @@ int main(int argc, char** argv) {
         bool sampledQueues = false;
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
+        bool shortParts = false;
         bool holdBackground = false;
         bool twoQueues = false;
         bool typedLoads = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
+            else if (argument == "--short-parts") shortParts = true;
             else if (argument == "--held-background") holdBackground = true;
             else if (argument == "--two-queues") twoQueues = true;
             else if (argument == "--typed-loads") typedLoads = true;
@@ -470,11 +492,12 @@ int main(int argc, char** argv) {
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
             else if (argument == "--async") mode = Mode::Async;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
+        setenv("APS5_SPLIT_IDLE_SUBMIT_US", shortParts ? "60000000" : "0", 1);
         const bool asynchronous = mode == Mode::Async;
         if (asynchronous) {
             setenv("APS5_ASYNC_DRAW_COMPILE", "1", 1);
@@ -570,15 +593,29 @@ int main(int argc, char** argv) {
                 return true;
             };
             std::uint32_t skipped = 0;
+            std::optional<BackgroundBuildHold> heldParts;
+            if (asynchronous && stage == 0u) heldParts.emplace();
+            const auto batches = AgcDriver::Graphics::Recorder::SubmittedBatches();
             for (std::uint32_t attempt = 0;; ++attempt) {
+                const auto prepared = AgcDriver::DriverDetail::SplitTableCallPartsPrepared();
                 AppendDispatch(packet, Address(callerBlock), userData);
                 Submit(packet);
                 Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
                 AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
                 if (!asynchronous || !untouched()) break;
                 ++skipped;
+                if (heldParts) {
+                    const auto count = AgcDriver::DriverDetail::SplitTableCallPartsPrepared() - prepared;
+                    Require(attempt == 0u ? count > 1u : count == 1u, "split table call driver: attempt " + std::to_string(attempt) + " prepared " + std::to_string(count) + " parts while the part pipelines were held");
+                    if (attempt == 2u) heldParts.reset();
+                }
                 Require(attempt < 600u, "split table call driver: the dispatch was still skipped after 600 attempts");
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (cpuRounds && mode == Mode::Loop) {
+                const auto submitted = AgcDriver::Graphics::Recorder::SubmittedBatches() - batches;
+                if (shortParts) Require(submitted <= MaxCalls + 1u, "split table call driver: " + std::to_string(submitted) + " batches were submitted over " + std::to_string(MaxCalls) + " rounds, so parts recorded within the idle submit time had submits of their own");
+                else Require(submitted >= 2u * MaxCalls, "split table call driver: " + std::to_string(submitted) + " batches were submitted over " + std::to_string(MaxCalls) + " rounds, so the GPU idled while the parts were recorded");
             }
             if (asynchronous) {
                 if (stage == 0u) Require(skipped != 0u, "split table call driver: the first dispatch ran before its part pipelines were built");
