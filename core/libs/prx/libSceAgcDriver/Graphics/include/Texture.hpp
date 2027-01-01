@@ -688,6 +688,7 @@ public:
     const char* RefreshObligation(std::uint32_t first = 0, std::uint32_t count = 0) const;
     bool OtherPendingOverlaps() const;
     bool Behind(std::uint64_t address, std::size_t bytes) const;
+    bool OlderThanPending(std::uint64_t address, std::size_t bytes) const;
     static std::uint64_t ClearHandOvers();
     static std::uint64_t CreationHandOvers();
     static std::uint64_t HandedOverSuperseded();

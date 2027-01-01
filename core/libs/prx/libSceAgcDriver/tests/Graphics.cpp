@@ -11777,6 +11777,12 @@ public:
         return *storage.back();
     }
 
+    AgcDriver::Graphics::StorageTexture& StoreBelow(const VariantExitMemory& memory) {
+        const auto keys = memory.Address(VariantExitMemory::KeyTail) - NarrowKeys;
+        images.push_back(image(texels - VariantExitMemory::Granule, keys, WideWidth, Format32Float));
+        return Store(images.size() - 1u);
+    }
+
     void Settle(bool shared = true) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
         const auto before = AgcDriver::Graphics::ImageTableReuses().variantSubstituted;
@@ -11909,6 +11915,21 @@ void imageTableVariantExitTests(std::string_view only) {
         Require(table.Prove() == std::pair{false, false}, "the variant table kept the narrow texture after the wide image was written");
     }
     Require(mock.live == 0, "the written variant table leaked Vulkan objects");
+    if (runs("write-below") && GuestMemory::WriteWatched()) {
+        const VariantExitMemory both(VariantExitMemory::TexelGranules);
+        VariantExitTable table(both);
+        auto& below = table.StoreBelow(both);
+        auto& narrow = table.Store(0);
+        table.Settle();
+        const auto stamp = variantExitStamp();
+        narrow.MarkDirty();
+        Require(below.Dirty() && variantExitStamp() == stamp, "rewriting the bound image stored the older image beside it");
+        Require(table.Prove() == std::pair{true, exits}, "an older image over the bound one broke the variant table's proof");
+        below.MarkDirty();
+        Require(variantExitStamp() == stamp, "writing the image that starts below the texels moved the proof stamp");
+        Require(!table.Prove().second && !below.Dirty(), "the epoch exit was taken over a newer image that starts below the texels");
+    }
+    Require(mock.live == 0, "the variant table under another image leaked Vulkan objects");
     if (runs("stale-plane")) {
         VariantExitTable table(narrowOnly);
         DepthTarget target{tail, 0, {128, 128}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};

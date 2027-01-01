@@ -3817,7 +3817,40 @@ bool StorageTexture::otherPendingInside(std::uint64_t address, std::size_t bytes
 }
 
 bool StorageTexture::Behind(std::uint64_t address, std::size_t bytes) const {
-    return !GuestMemory::UnchangedSince(address, bytes, GenerationFor(address, bytes)) || otherPendingInside(address, bytes);
+    return !GuestMemory::UnchangedSince(address, bytes, GenerationFor(address, bytes)) || OlderThanPending(address, bytes);
+}
+
+bool StorageTexture::OlderThanPending(std::uint64_t address, std::size_t bytes) const {
+    const auto oneUnit = [](const StorageTexture& texture) { return texture.trackedLayers <= 1 || texture.trackedLayerBytes == 0; };
+    const auto base = descriptor.baseAddress;
+    const auto held = [&](std::uint64_t begin, std::uint64_t end) {
+        const auto first = oneUnit(*this) ? 0u : static_cast<std::uint32_t>((begin - base) / trackedLayerBytes);
+        const auto last = oneUnit(*this) ? 0u : static_cast<std::uint32_t>((end - 1 - base) / trackedLayerBytes);
+        auto oldest = std::numeric_limits<std::uint64_t>::max();
+        for (auto unit = first; unit <= last && unit < trackedLayers; ++unit) {
+            const bool borrowed = unit < borrowedUnits.size() && borrowedUnits[unit];
+            oldest = std::min(oldest, std::max(layerRecorded[unit], borrowed ? borrowedOrder : 0));
+        }
+        return oldest;
+    };
+    const auto begin = std::max(address, base);
+    const auto end = std::min(address + bytes, base + guestBytes);
+    const auto newer = [&](const StorageTexture* texture) {
+        if (texture == this || !texture->overlaps(address, bytes) || !texture->pendingUnitInside(address, bytes)) return false;
+        if (texture->storesWhole()) return true;
+        for (std::uint32_t unit = 0; unit < texture->trackedLayers; ++unit) {
+            if (!texture->layerPending[unit]) continue;
+            const auto theirs = oneUnit(*texture) ? texture->descriptor.baseAddress : texture->layerBegin(unit);
+            const auto theirEnd = theirs + (oneUnit(*texture) ? texture->guestBytes : texture->layerBytes(unit));
+            if (std::max(begin, theirs) >= std::min(end, theirEnd)) continue;
+            const auto recorded = texture->layerRecorded[unit];
+            if (recorded == 0 || recorded > held(std::max(begin, theirs), std::min(end, theirEnd))) return true;
+        }
+        return false;
+    };
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return std::any_of(pending.textures.begin(), pending.textures.end(), newer) || std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != this && texture->overlaps(address, bytes); });
 }
 
 const char* StorageTexture::RefreshObligation(std::uint32_t first, std::uint32_t count) const {

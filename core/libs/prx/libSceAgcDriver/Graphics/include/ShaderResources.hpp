@@ -736,6 +736,8 @@ private:
     bool variantKeySpansHold() const;
     std::vector<VariantWrite> variantWrites;
     bool variantWritesHold() const;
+    bool sharedViews = false;
+    bool sharedViewsHold() const;
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};
     std::array<std::size_t, 2> storageTableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
