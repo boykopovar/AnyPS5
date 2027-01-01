@@ -1554,13 +1554,16 @@ class ScriptClassSelectionTests(unittest.TestCase):
                                                  ("-k=ATests", ["BTests"], ["BTests"]),
                                                  ("-k atests", ["BTests"], ["BTests"]),
                                                  ("-k ATe", ["BTests"], ["BTests"]),
+                                                 ("-k test_a", [], ["BTests"]),
+                                                 ("-k TEST_A", [], ["BTests"]),
                                                  ("-k extra", ["ATests", "BTests"], ["ATests", "BTests"]),
                                                  ("-k missing", ["ATests", "BTests"], ["ATests", "BTests"]),
                                                  ("-k ATests -k BTests", ["ATests"], ["ATests", "BTests"]),
                                                  ("-k 'ATests or BTests' -k ATests", ["BTests"], ["BTests"]),
                                                  ("-k ATests -k ''", [], ["BTests"])):
             for arguments, expected in ((f"{script} {options}", missing), (f"{options} {script}", missing),
-                                         (f"{script}::ATests {options}", scoped_missing)):
+                                         (f"{script}::ATests {options}", scoped_missing),
+                                         (f"{script}::ATests::test_a {options}", ["ATests", "BTests"])):
                 with self.subTest(arguments=arguments):
                     workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {arguments}\n"
                     self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
