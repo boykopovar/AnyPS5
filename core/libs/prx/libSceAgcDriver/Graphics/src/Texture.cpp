@@ -8307,7 +8307,9 @@ std::shared_ptr<StorageTexture> StorageTexture::StoreForQueuedReads(const GuestT
         const auto& own = image->descriptor;
         const bool same = own.baseAddress == used.baseAddress && own.width == used.width && own.height == used.height && own.depthOrLastArray == used.depthOrLastArray && own.baseArray == used.baseArray && own.mipCount == used.mipCount && own.tileMode == used.tileMode && own.dimension == used.dimension && own.format == used.format;
         const auto bytes = static_cast<std::size_t>(image->guestBytes);
-        if (!same && AgcDriver::DriverDetail::DrawPipeline::HeldReads(own.baseAddress, bytes, image->writePosition)) return image;
+        if (same || !AgcDriver::DriverDetail::DrawPipeline::HeldReads(own.baseAddress, bytes)) continue;
+        if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(own.baseAddress, bytes, image->writePosition)) return image;
+        static_cast<void>(FlushPending(own.baseAddress, bytes, nullptr, "a storage image before a queued read"));
     }
     return nullptr;
 }
