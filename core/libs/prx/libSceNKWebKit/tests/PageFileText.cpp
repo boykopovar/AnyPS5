@@ -172,9 +172,8 @@ void TestSheets() {
         {u"@import a;", "", ""},
         {u"@import url('a' b);", "", ""},
         {u"@import '';", "", ""},
-        {u"p:strange(x) { } @import 'a';", "", "", true},
         {u"p:strange(x) { }", "", ""},
-        {u"@unknown { } @import 'a';", "", "", true},
+        {u"@counter-style a { symbols: url(f) } @import 'a';", ProgramWebKitVersion() == WebKitVersion::V616 ? "" : "a", "f", ProgramWebKitVersion() == WebKitVersion::V616},
     };
     for (const auto& row : rows) {
         const auto files = FilesOfSheet(WtfAbi::MakeString(row.text));
@@ -204,7 +203,7 @@ void TestSheetsThatChangeStyle() {
         {u"p{}@layer a;", false, true, true}, {u"p{}@layer a", false, true, true}, {u".c{}@layer a, b;", false, true, true}, {u"@import 'a';@layer a;", false, true, true}, {u"@namespace 'a';@layer a;", false, true, true}, {u"@media print{}@layer a;", false, true, true}, {u"@media print{@layer a;}", false, true, true},
         {u"@charset 'x';@layer a;@layer b;", false, false, false}, {u"p!{}@layer a;", false, false, false}, {u"@import;@layer a;", false, false, false}, {u"@namespace;@layer a;", false, false, false}, {u"@font-face x{}@layer a;", false, false, false}, {u"p{}@layer 1;", false, false, false}, {u"p{}@foo a;", false, false, false},
         {u"", false, false, false}, {u" /* p{color:red} */ ", false, false, false}, {u"p", false, false, false}, {u"p{", false, false, false}, {u"p{}", false, false, false}, {u"p{color}", false, false, false}, {u"p{color:}", false, false, false}, {u"p{color: ;}", false, false, false}, {u":x(y){color:red}", false, false, false},
-        {u"@import 'a';", false, false, false}, {u"@charset 'x';", false, false, false}, {u"@namespace 'a';", false, false, false}, {u"@layer a;", false, false, false}, {u"@font-face x{}", false, false, false}, {u"@foo{}", false, false, false}, {u"@media print{}", false, false, false},
+        {u"@import 'a';", false, false, false}, {u"@charset 'x';", false, false, false}, {u"@namespace 'a';", false, false, false}, {u"@layer a;", false, false, false}, {u"@font-face x{}", false, false, false}, {u"@foo{}", false, false, false}, {u"@keyframes{}", false, false, false}, {u"@page :x{}", false, false, false}, {u"@media print{}", false, false, false},
         {u"@media print{p{color:red}}", false, false, false}, {u"@media TV , print{p{color:red}}", false, false, false}, {u"@media print{@media screen{p{color:red}}}", false, false, false},
     };
     const std::string_view page = "<!doctype html><body id=a class=b><p>x</p>";
@@ -241,6 +240,32 @@ void TestSheetsThatChangeStyle() {
     std::u16string deep;
     for (int index = 0; index < 20000; ++index) deep += u"@media{";
     MayChangeStyle(WtfAbi::MakeString(deep), document);
+}
+
+void TestRulesBeforeImports() {
+    struct Row {
+        std::string_view imports;
+        std::vector<std::u16string_view> rules;
+    };
+    const Row rows[] = {
+        {"---", {u"@supports (color: red) {}", u"@supports not (color: red) {}", u"@supports not(color: red) {}", u"@supports NOT (color: red) {}", u"@supports (color: red) and (top: 0) {}", u"@supports (color: red)and (top: 0) {}", u"@supports (color: red) or (top: 0) or (left: 0) {}", u"@supports (foo(x)) {}", u"@supports (foo) {}", u"@supports () {}", u"@supports ((color: red) and (top: 0)) {}", u"@keyframes a {}", u"@-webkit-keyframes a {}", u"@-webkit-keyframes \"a\" {}", u"@page {}", u"@page a {}", u"@page :first {}", u"@page :LEFT {}", u"@page a:right {}", u"@media nope nope {}", u"@media {}", u"@font-face {}", u"x", u"x;", u"{ } p", u"} ", u"p { ; }", u"p {}", u"p q {}", u"p>q {}", u"p + q ~ r {}", u"* {}", u"#a {}", u".a {}", u"[a] {}", u"[a=b] {}", u"[a=\"b\" i] {}", u"[a {}", u"[a~=b] {}", u"[*|a] {}", u"[|a] {}", u"*|p {}", u"|p {}", u"*|* {}", u"p:hover {}", u"p:HOVER {}", u"p:first-child {}", u"p:nth-child(2n+1) {}", u"p:nth-child(2n+1 of .a) {}", u"p:nth-last-child(even) {}", u"p:nth-of-type(n) {}", u"p:not(.a) {}", u"p:not(.a, .b) {}", u"p:is(.a, .b) {}", u"p:where(.a) {}", u"p:matches(.a) {}", u"p:-webkit-any(.a) {}", u"p:lang(\"en\", fr) {}", u"p:dir(ltr) {}", u"p:dir(x) {}", u"p:host {}", u":host {}", u":host(p) {}", u":-webkit-any-link {}", u":focus-within {}", u":placeholder-shown {}", u":-webkit-drag {}", u":window-inactive {}", u"p::before {}", u"p:before {}", u"p::after {}", u"p::first-line {}", u"p:first-line {}", u"p::first-letter {}", u"p::selection {}", u"p::marker {}", u"p::placeholder {}", u"p::-webkit-foo {}", u"p::-webkit-scrollbar-thumb:hover {}", u"p::-webkit-scrollbar-button:start:increment {}", u"p::-webkit-input-placeholder {}", u"p::-webkit-file-upload-button {}", u"p::part(a) {}", u"p::part(a b) {}", u"p::part(a):hover {}", u"p::part(a)::before {}", u"p::slotted(p) {}", u"::cue {}", u"::cue(b) {}", u"p::selection:window-inactive {}", u"p:hover::before {}", u"p, q {}", u"p::before, q {}", u"p.a#b[c]:hover {}", u"p:not(p:not(p)) {}", u"p:nth-child(2n + 1) {}", u"p:nth-child(2n+ 1) {}", u"p:nth-child(-n+3) {}", u"p:nth-child(n-3) {}", u"p :hover {}", u"::-webkit- {}", u"::-webkit-FOO {}"}},
+        {"--y", {u"@supports (color: red) and(top: 0) {}", u"@supports (color: red) and/**/(top: 0) {}", u"@supports not/**/(color: red) {}", u"@keyframes none {}", u"@keyframes initial {}", u"@keyframes default {}", u"@keyframes revert-layer {}", u"@-webkit-keyframes none {}", u"p:nth-last-of-type(odd of p) {}"}},
+        {"yyy", {u"@supports (color: red) and (top: 0) or (left: 0) {}", u"@supports (color: red) xor (top: 0) {}", u"@supports (color: red) nand (top: 0) {}", u"@supports color: red {}", u"@supports {}", u"@supports (top: 0) x {}", u"@supports [top: 0] {}", u"@supports \"x\" {}", u"@keyframes a b {}", u"@keyframes {}", u"@keyframes 1 {}", u"@-moz-keyframes a {}", u"@page a :right {}", u"@page :blank {}", u"@page : first {}", u"@page a b {}", u"@page 1 {}", u"@layer a. b {}", u"@layer a b {}", u"@layer a, b {}", u"@layer 1 {}", u"@font-palette-values a {}", u"@font-palette-values --a b {}", u"@font-palette-values {}", u"@container a {}", u"@container {}", u"@container none (width > 1px) {}", u"@container initial (width > 1px) {}", u"@container (width > 1px) and (height > 1px) or (top) {}", u"@container \"a\" (width > 1px) {}", u"@container (width > 1px) x {}", u"@container and (width > 1px) {}", u"@container not (width > 1px) and (height > 1px) {}", u"@property a {}", u"@property --a b {}", u"@property {}", u"@namespace a \"b\" {}", u"@charset \"x\" {}", u"@import 'zz' {}", u"@unknown x {}", u"@font-face x {}", u"@unknown { @media x { } }", u"@supports (top:0);", u"@page;", u"@keyframes a;", u"@layer a;", u"@layer;", u"@nope;", u"{}", u"p! {}", u"p, {}", u",p {}", u"p > {}", u"> p {}", u"p || q {}", u"#1 {}", u".1 {}", u"[a=\"b\" s] {}", u"[a=b x] {}", u"[a^=] {}", u"[a|b] {}", u"[x|a] {}", u"x|p {}", u"p:nope {}", u"p:nope(x) {}", u"p:nth-child(x) {}", u"p:nth-child() {}", u"p:not() {}", u"p:not(:nope) {}", u"p:any(.a) {}", u"p:lang() {}", u":host(p q) {}", u":host-context(p) {}", u":target-within {}", u":first {}", u"p::nope {}", u"p:-webkit-foo {}", u"p::-moz-foo {}", u"p::-moz-selection {}", u"p::-ms-clear {}", u"p:-webkit-input-placeholder {}", u"p::-internal-foo {}", u"p::-webkit-foo p {}", u"p::-webkit-foo(x) {}", u"p::part() {}", u"::slotted(p q) {}", u"::slotted() {}", u"::details-content {}", u"p::before:hover {}", u"p::before::after {}", u"p::before::marker {}", u"p::before q {}", u"p::before.a {}", u"p::first-line:hover {}", u"p::-webkit-scrollbar.a {}", u"p::after:first-child {}", u"p /deep/ q {}", u"p >>> q {}", u"p, q:nope {}", u"1p {}", u"p% {}", u"p/q {}", u"p$ {}", u"p:not(::before) {}", u"p:nth-child(2 of :nope) {}", u"p:nth-child(+ 2n) {}", u"p:hover(x) {}", u"p:lang {}", u"p:not {}", u"p:nth-child {}", u"p::part {}", u"p: hover {}", u"p:: before {}", u":-internal-animating-full-screen-transition {}", u":autofill-strong-password {}", u":full-page-media {}", u"::-khtml-foo {}", u"::scrollbar {}"}},
+        {"y--", {u"@supports selector(p) {}", u"@supports selector(p:nope) {}", u"@supports selector(p) and (top: 0) {}", u"@supports (top: 0) and selector(p) {}", u"@supports not selector(p) {}", u"@layer {}", u"@layer a {}", u"@layer a.b {}", u"@font-palette-values --a {}", u":autofill {}", u":playing {}", u":volume-locked {}", u"p::backdrop {}", u"p::file-selector-button {}"}},
+        {"yy-", {u"@supports foo(x) {}", u"@supports font-format(woff) {}", u"@supports font-tech(variations) {}", u"@supports not foo(x) {}", u"@keyframes \"a\" {}", u"@container (width > 1px) {}", u"@container not (width > 1px) {}", u"@container a not (width > 1px) {}", u"@container (width > 1px) and (height > 1px) {}", u"@container (width > 1px) or (height > 1px) {}", u"@container a style(--a) {}", u"@container () {}", u"@container size(width > 1px) {}", u"@container auto (width > 1px) {}", u"@property --a {}", u"@property --a { syntax: \"*\"; inherits: true }", u"@property --a { syntax: \"nope\"; inherits: true }"}},
+        {"yy?", {u"@counter-style a {}", u"@font-feature-values a {}", u"@counter-style a { system: cyclic; symbols: x }", u"@counter-style a { symbols: x }", u"@counter-style a { system: numeric; symbols: x }", u"@font-feature-values a { @styleset { b: 1 } }", u":fullscreen {}", u":modal {}", u":popover-open {}", u":user-invalid {}", u":user-valid {}", u"p::BEFORE {}", u"p::-WEBKIT-foo {}", u"p::-apple-foo {}", u"& {}", u"p & {}"}},
+        {"?--", {u"p:is() {}", u"p:is(:nope) {}", u"p:is(:nope, p) {}", u"p:is(::before) {}"}},
+        {"y?\?", {u"p:has(.a) {}", u"p:has(> .a) {}", u"p:has() {}", u"p:has(:nope) {}", u"p:has(:has(.a)) {}", u":focus-visible {}"}},
+    };
+    const auto version = ProgramWebKitVersion();
+    const std::size_t column = version == WebKitVersion::V610 ? 0 : version == WebKitVersion::V613 ? 1 : 2;
+    for (const auto& row : rows) {
+        for (const auto rule : row.rules) {
+            const auto files = FilesOfSheet(WtfAbi::MakeString(std::u16string(rule) + u" @import 'a';"));
+            const char found = files.mayImportMore ? '?' : files.imports.empty() ? '-' : 'y';
+            Expect(std::string(1, found), row.imports.substr(column, 1), EncodeUtf8(rule));
+        }
+    }
 }
 
 void TestDataAddresses() {
@@ -453,6 +478,7 @@ int main() {
         TestLinkHeaders();
         TestSheets();
         TestSheetsThatChangeStyle();
+        TestRulesBeforeImports();
         TestDataAddresses();
     }
     TestQueue();

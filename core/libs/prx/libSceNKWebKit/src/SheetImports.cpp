@@ -95,21 +95,194 @@ bool IsLayerList(TokenRange prelude) {
     return false;
 }
 
-Validity ValidityOfBlockRule(const Css::TextView& name, const TokenRange& prelude) {
-    if (EqualsIgnoringAsciiCase(name, "media")) return Validity::Valid;
-    if (EqualsIgnoringAsciiCase(name, "font-face")) return prelude.AtEnd() ? Validity::Valid : Validity::Invalid;
-    return Validity::Unknown;
+bool IsOneOf(const Css::TextView& text, std::initializer_list<std::string_view> names) {
+    return std::ranges::any_of(names, [&](std::string_view name) { return EqualsIgnoringAsciiCase(text, name); });
 }
 
-bool IsStyledByBlockRule(const Css::TextView& name, const TokenRange& prelude) {
-    const auto isOneOf = [&](std::initializer_list<std::string_view> names) {
-        return std::ranges::any_of(names, [&](std::string_view known) { return EqualsIgnoringAsciiCase(name, known); });
+bool IsCustomName(const Token& token) {
+    return token.Type() == TokenType::Ident && !IsOneOf(token.Value(), {"initial", "inherit", "unset", "revert", "revert-layer", "default"});
+}
+
+bool IsDashedName(TokenRange prelude) {
+    const auto& token = prelude.ConsumeIncludingWhitespace();
+    return token.Type() == TokenType::Ident && token.Value().Units().starts_with(u"--") && prelude.AtEnd();
+}
+
+bool IsLayerBlock(TokenRange prelude) {
+    return prelude.AtEnd() || (ConsumeLayerName(prelude) && prelude.AtEnd());
+}
+
+bool IsKeyframes(TokenRange prelude, bool isPrefixed) {
+    const auto& token = prelude.ConsumeIncludingWhitespace();
+    if (!prelude.AtEnd()) return false;
+    if (ProgramWebKitVersion() != WebKitVersion::V616) return token.Type() == TokenType::Ident || (isPrefixed && token.Type() == TokenType::String);
+    return token.Type() == TokenType::String || (IsCustomName(token) && !EqualsIgnoringAsciiCase(token.Value(), "none"));
+}
+
+bool IsPage(TokenRange prelude) {
+    if (prelude.Peek().Type() == TokenType::Ident) prelude.Consume();
+    if (prelude.Peek().Type() == TokenType::Colon) {
+        prelude.Consume();
+        const auto& name = prelude.Consume();
+        if (name.Type() != TokenType::Ident || !IsOneOf(name.Value(), {"first", "left", "right"})) return false;
+    }
+    prelude.ConsumeWhitespace();
+    return prelude.AtEnd();
+}
+
+class SupportsCondition {
+public:
+    explicit SupportsCondition(TokenRange range) : range(range) {}
+
+    bool IsValid() {
+        const auto& first = range.Peek();
+        const bool mayNegate = first.Type() == TokenType::Ident || (!is616 && first.Type() == TokenType::Function);
+        const bool isNegated = mayNegate && EqualsIgnoringAsciiCase(first.Value(), "not");
+        if (isNegated) return consumeWord() && consumeOperand(first.Type()) && isAtEnd();
+        if (mayNegate && ProgramWebKitVersion() == WebKitVersion::V610) return false;
+
+        std::string_view word;
+        auto type = TokenType::Ident;
+        while (consumeOperand(type)) {
+            if (isAtEnd()) return true;
+            const auto& token = range.Peek();
+            type = token.Type();
+            if (type != TokenType::Ident && (is616 || type != TokenType::Function)) return false;
+            if (word.empty()) word = token.Value().length == 3 ? "and" : "or";
+            if (!EqualsIgnoringAsciiCase(token.Value(), word) || !consumeWord()) return false;
+        }
+        return false;
+    }
+
+private:
+    bool isAtEnd() {
+        range.ConsumeWhitespace();
+        return range.AtEnd();
+    }
+
+    bool consumeWord() {
+        if (range.Peek().Type() == TokenType::Function) return true;
+        range.Consume();
+        const bool isSeparated = range.Peek().Type() == TokenType::Whitespace;
+        range.ConsumeWhitespace();
+        return isSeparated || !is616;
+    }
+
+    bool consumeOperand(TokenType wordType) {
+        const auto& token = range.Peek();
+        const bool isFunction = token.Type() == TokenType::Function;
+        const bool isKnownFunction = isFunction && (is616 || (ProgramWebKitVersion() == WebKitVersion::V613 && EqualsIgnoringAsciiCase(token.Value(), "selector")));
+        if (wordType == TokenType::Ident && token.Type() != TokenType::LeftParenthesis && !isKnownFunction) return false;
+        range.ConsumeBlock();
+        return true;
+    }
+
+    TokenRange range;
+    const bool is616 = ProgramWebKitVersion() == WebKitVersion::V616;
+};
+
+bool IsContainerQuery(TokenRange prelude) {
+    const auto consumeOperand = [&] {
+        if (prelude.Peek().Type() != TokenType::Function && prelude.Peek().Type() != TokenType::LeftParenthesis) return false;
+        prelude.ConsumeBlock();
+        prelude.ConsumeWhitespace();
+        return true;
     };
-    if (isOneOf({"font-face"})) return ValidityOfBlockRule(name, prelude) == Validity::Valid;
-    if (isOneOf({"-webkit-keyframes", "keyframes", "page", "supports"})) return true;
-    if (ProgramWebKitVersion() == WebKitVersion::V610) return false;
-    if (isOneOf({"font-palette-values", "layer"})) return true;
-    return ProgramWebKitVersion() == WebKitVersion::V616 && isOneOf({"container", "counter-style", "font-feature-values", "property"});
+    if (IsCustomName(prelude.Peek()) && !IsOneOf(prelude.Peek().Value(), {"none", "and", "or", "not"})) prelude.ConsumeIncludingWhitespace();
+    if (prelude.Peek().Type() == TokenType::Ident && EqualsIgnoringAsciiCase(prelude.Peek().Value(), "not")) {
+        prelude.ConsumeIncludingWhitespace();
+        return consumeOperand() && prelude.AtEnd();
+    }
+    std::string_view word;
+    while (consumeOperand()) {
+        if (prelude.AtEnd()) return true;
+        const auto& token = prelude.ConsumeIncludingWhitespace();
+        if (token.Type() != TokenType::Ident || !IsOneOf(token.Value(), {"and", "or"})) return false;
+        if (word.empty()) word = token.Value().length == 3 ? "and" : "or";
+        if (!EqualsIgnoringAsciiCase(token.Value(), word)) return false;
+    }
+    return false;
+}
+
+Validity ValidityOf(bool isValid) {
+    return isValid ? Validity::Valid : Validity::Invalid;
+}
+
+Validity ValidityOfBlockRule(const Css::TextView& name, const TokenRange& prelude) {
+    const auto version = ProgramWebKitVersion();
+    if (EqualsIgnoringAsciiCase(name, "media")) return Validity::Valid;
+    if (EqualsIgnoringAsciiCase(name, "font-face")) return ValidityOf(prelude.AtEnd());
+    if (EqualsIgnoringAsciiCase(name, "supports")) return ValidityOf(SupportsCondition(prelude).IsValid());
+    if (IsOneOf(name, {"keyframes", "-webkit-keyframes"})) return ValidityOf(IsKeyframes(prelude, EqualsIgnoringAsciiCase(name, "-webkit-keyframes")));
+    if (EqualsIgnoringAsciiCase(name, "page")) return ValidityOf(IsPage(prelude));
+    if (version == WebKitVersion::V610) return Validity::Invalid;
+    if (EqualsIgnoringAsciiCase(name, "layer")) return ValidityOf(IsLayerBlock(prelude));
+    if (EqualsIgnoringAsciiCase(name, "font-palette-values")) return ValidityOf(IsDashedName(prelude));
+    if (version == WebKitVersion::V613) return Validity::Invalid;
+    if (EqualsIgnoringAsciiCase(name, "container")) return ValidityOf(IsContainerQuery(prelude));
+    if (EqualsIgnoringAsciiCase(name, "property")) return ValidityOf(IsDashedName(prelude));
+    return IsOneOf(name, {"counter-style", "font-feature-values"}) ? Validity::Unknown : Validity::Invalid;
+}
+
+bool IsListReadAlikeInEveryVersion(TokenRange list) {
+    if (!Css::SelectorParser::Parse(list, {}).First()) return false;
+    while (!list.AtEnd()) {
+        if (list.Consume().Type() == TokenType::Colon) return false;
+    }
+    return true;
+}
+
+bool HasWord(TokenRange range, std::string_view word) {
+    while (!range.AtEnd()) {
+        const auto& token = range.Consume();
+        if (token.Type() == TokenType::Ident && EqualsIgnoringAsciiCase(token.Value(), word)) return true;
+    }
+    return false;
+}
+
+Validity ValidityOfReadPseudo(TokenRange rest) {
+    const auto version = ProgramWebKitVersion();
+    const auto& token = rest.Peek();
+    const auto name = token.Value();
+    const bool isFunction = token.Type() == TokenType::Function;
+    if (version == WebKitVersion::V610) {
+        if (IsOneOf(name, {"-webkit-autofill-and-obscured", "autofill", "backdrop", "buffering", "file-selector-button", "muted", "paused", "playing", "seeking", "stalled", "volume-locked"})) return Validity::Invalid;
+        if (isFunction && IsOneOf(name, {"-webkit-any", "is", "matches", "where"}) && !IsListReadAlikeInEveryVersion(rest.ConsumeBlock())) return Validity::Unknown;
+    }
+    if (version == WebKitVersion::V616 && isFunction && IsOneOf(name, {"nth-last-of-type", "nth-of-type"}) && HasWord(rest.ConsumeBlock(), "of")) return Validity::Invalid;
+    return Validity::Valid;
+}
+
+Validity ValidityOfUnreadPseudo(const Css::TextView& name, bool isElement) {
+    const auto version = ProgramWebKitVersion();
+    if (IsOneOf(name, {"-internal-html-document", "-internal-modal-dialog", "-webkit-direct-focus", "role"})) return Validity::Unknown;
+    if (version != WebKitVersion::V610 && IsOneOf(name, {"focus-visible", "has"})) return Validity::Unknown;
+    if (version != WebKitVersion::V616) return Validity::Invalid;
+    if (IsOneOf(name, {"fullscreen", "modal", "popover-open", "user-invalid", "user-valid"})) return Validity::Unknown;
+    const auto units = name.Units();
+    const bool hasCapital = std::ranges::any_of(units, [](char16_t unit) { return unit >= u'A' && unit <= u'Z'; });
+    return isElement && (hasCapital || units.starts_with(u"-apple-")) ? Validity::Unknown : Validity::Invalid;
+}
+
+Validity ValidityOfSelector(const TokenRange& prelude) {
+    const bool isRead = Css::SelectorParser::Parse(prelude, {}).First() != nullptr;
+    auto validity = isRead ? Validity::Valid : Validity::Invalid;
+    int colons = 0;
+    for (auto range = prelude; !range.AtEnd(); range.Consume()) {
+        const auto& token = range.Peek();
+        if (token.Type() == TokenType::Colon) {
+            ++colons;
+            continue;
+        }
+        if (!isRead && token.IsDelimiter(u'&') && ProgramWebKitVersion() == WebKitVersion::V616) return Validity::Unknown;
+        if (colons != 0 && (token.Type() == TokenType::Ident || token.Type() == TokenType::Function)) {
+            const auto found = isRead ? ValidityOfReadPseudo(range) : ValidityOfUnreadPseudo(token.Value(), colons == 2);
+            if (found == Validity::Invalid && isRead) return Validity::Invalid;
+            if (found == Validity::Unknown) validity = Validity::Unknown;
+        }
+        colons = 0;
+    }
+    return validity;
 }
 
 bool MayApply(TokenRange media) {
@@ -189,9 +362,9 @@ public:
                 if (IsMadeBy(block, applies && MayApply(prelude), depth + 1)) return true;
                 mayNameLayers = false;
             } else if (isAtRule) {
-                if (IsStyledByBlockRule(name, prelude)) return true;
-            } else if (const auto selectors = Css::SelectorParser::Parse(prelude, context); !selectors.IsEmpty()) {
-                if (applies && HasDeclaration(block) && mayMatchElement(selectors)) return true;
+                if (ValidityOfBlockRule(name, prelude) != Validity::Invalid) return true;
+            } else if (ValidityOfSelector(prelude) != Validity::Invalid) {
+                if (applies && HasDeclaration(block) && mayMatchElement(Css::SelectorParser::Parse(prelude, context))) return true;
                 mayNameLayers = false;
             }
         }
@@ -206,7 +379,7 @@ private:
     bool mayMatchElement(const Css::SelectorList& selectors) {
         constexpr std::size_t kMostSteps = 2000000;
         const std::size_t cost = nodes * CountOf(selectors);
-        if (!HasOnlyNames(selectors) || cost > kMostSteps - steps) return true;
+        if (selectors.IsEmpty() || !HasOnlyNames(selectors) || cost > kMostSteps - steps) return true;
         steps += cost;
         return !Css::FindElements(document, selectors, true).empty();
     }
@@ -285,7 +458,7 @@ private:
         if (range.AtEnd()) return;
         const TokenRange prelude(start, range.Begin());
         keepAddresses(range.ConsumeBlock());
-        if (allowed != Allowed::Regular) endImports(Css::SelectorParser::Parse(prelude, {}).First() ? Validity::Valid : Validity::Unknown);
+        if (allowed != Allowed::Regular) endImports(ValidityOfSelector(prelude));
     }
 
     void endImports(Validity validity) {
