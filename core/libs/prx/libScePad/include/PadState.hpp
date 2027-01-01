@@ -19,7 +19,7 @@ struct PadTouchPoint {
     bool operator==(const PadTouchPoint&) const = default;
 };
 
-enum class PadGyroSource : std::uint8_t { Controller, ControllerAndSimulated, Simulated };
+enum class PadGyroSource : std::uint8_t { Controller, ControllerAndSimulated, Simulated, CachedController };
 
 struct PadInputState {
     std::uint32_t buttons = 0;
@@ -35,6 +35,12 @@ struct PadInputState {
     std::array<PadTouchPoint, 2> touch{};
     std::uint8_t deviceKind = 0;
     bool intercepted = false;
+
+    PadInputState TakeForPublication() {
+        auto input = *this;
+        if (hasMotion && gyroSource == PadGyroSource::Controller) gyroSource = PadGyroSource::CachedController;
+        return input;
+    }
 };
 
 struct PadTriggerRequest {
@@ -107,6 +113,7 @@ extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
 extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& input);
 extern "C" void PadApplyInjectedInput_nid_postfix(PadInputState* state);
 extern "C" bool PadScriptActive_nid_postfix();
+extern "C" void PadAdvanceClockForTests_nid_postfix(std::uint64_t micros);
 extern "C" void PadReportInputFailure_nid_postfix(std::exception_ptr error);
 extern "C" bool PadFetchOutput_nid_postfix(std::uint32_t* seenSequence, PadOutputState* out);
 extern "C" bool PadFetchOutputForPort_nid_postfix(int port, std::uint32_t* seenSequence, PadOutputState* out);

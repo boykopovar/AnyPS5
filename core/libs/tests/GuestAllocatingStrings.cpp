@@ -141,20 +141,22 @@ static int APS5_VABI CallVdprintf(int descriptor, const char* format, ...) {
 }
 
 int main() {
-    const auto faultsOnNullSource = [](auto call, const char* function) {
+    const auto faultsOnSource = [](auto call, const char* function) {
         *__error_nid_postfix() = 71;
         const auto allocationsBefore = allocations;
         bool faulted = false;
         try {
             call();
         } catch (const std::runtime_error& error) {
-            faulted = std::strstr(error.what(), function) != nullptr && std::strstr(error.what(), "faults on") != nullptr;
+            const char* const message = error.what();
+            const auto length = std::strlen(function);
+            faulted = std::strncmp(message, function, length) == 0 && message[length] == ' ' && std::strstr(message, "faults on") != nullptr;
         }
         return faulted && *__error_nid_postfix() == 71 && allocations == allocationsBefore;
     };
-    Require(faultsOnNullSource([] { strndup_nid_postfix(nullptr, 32); }, "strndup_nid_postfix"));
-    Require(faultsOnNullSource([] { strndup_nid_postfix(nullptr, 1); }, "strndup_nid_postfix"));
-    Require(faultsOnNullSource([] { strdup_nid_postfix(nullptr); }, "strdup_nid_postfix"));
+    Require(faultsOnSource([] { strndup_nid_postfix(nullptr, 32); }, "strndup_nid_postfix"));
+    Require(faultsOnSource([] { strndup_nid_postfix(nullptr, 1); }, "strndup_nid_postfix"));
+    Require(faultsOnSource([] { strdup_nid_postfix(nullptr); }, "strdup_nid_postfix"));
 
     *__error_nid_postfix() = 0;
     Require(vasprintf_nid_postfix(nullptr, "format", nullptr) == -1);
@@ -234,15 +236,10 @@ int main() {
     free_nid_postfix(guarded);
     Require(*__error_nid_postfix() == 7);
 
-    *__error_nid_postfix() = 0;
-    char* unreadable = strndup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage), guardPage + 8);
-    Require(unreadable == nullptr);
-    Require(*__error_nid_postfix() == 14);
-
-    *__error_nid_postfix() = 0;
-    char* unreadableFull = strdup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage));
-    Require(unreadableFull == nullptr);
-    Require(*__error_nid_postfix() == 14);
+    Require(faultsOnSource([&] { strndup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage), guardPage + 8); }, "strndup_nid_postfix"));
+    Require(faultsOnSource([&] { strdup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage)); }, "strdup_nid_postfix"));
+    Require(faultsOnSource([&] { strndup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage * 2), guardPage); }, "strndup_nid_postfix"));
+    Require(faultsOnSource([&] { strdup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage * 2)); }, "strdup_nid_postfix"));
 
     std::memcpy(guard + guardPage * 2 - 4, "abc\0", 4);
     *__error_nid_postfix() = 7;
@@ -250,6 +247,13 @@ int main() {
     Require(pageEnd != nullptr);
     Require(std::strcmp(pageEnd, "abc") == 0);
     free_nid_postfix(pageEnd);
+    Require(*__error_nid_postfix() == 7);
+
+    *__error_nid_postfix() = 7;
+    char* zeroLimit = strndup_nid_postfix(reinterpret_cast<const char*>(guard + guardPage * 2), 0);
+    Require(zeroLimit != nullptr);
+    Require(zeroLimit[0] == '\0');
+    free_nid_postfix(zeroLimit);
     Require(*__error_nid_postfix() == 7);
 
 #ifdef _WIN32

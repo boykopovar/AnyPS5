@@ -1,11 +1,15 @@
 #pragma once
 
+#include "Authentication.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,7 +75,7 @@ struct Settings {
     std::uint32_t sendTimeout = 120000000;
     std::uint32_t recvTimeout = 120000000;
     std::uint32_t resolveTimeout = 30000000;
-    void* authInfoCallback = nullptr;
+    Http2AuthInfoCallback authInfoCallback = nullptr;
     void* authInfoArgument = nullptr;
     void* preSendCallback = nullptr;
     void* preSendArgument = nullptr;
@@ -80,12 +84,30 @@ struct Settings {
     Http2CookieSendCallback cookieSendCallback = nullptr;
     void* cookieSendArgument = nullptr;
     int cookieBox = 0;
+    std::shared_ptr<AuthCache> authCache;
 };
 
-struct Capacity {
+class Capacity {
+public:
     explicit Capacity(int maximum) : maximum(maximum) {}
+    bool Acquire(std::chrono::steady_clock::time_point until) {
+        std::unique_lock lock(mutex);
+        if (active >= maximum && (!changed.wait_until(lock, until, [&] { return active < maximum; }) || std::chrono::steady_clock::now() >= until)) return false;
+        ++active;
+        return true;
+    }
+    void Release() {
+        {
+            std::lock_guard lock(mutex);
+            --active;
+        }
+        changed.notify_one();
+    }
     const int maximum;
-    std::atomic<int> active{0};
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    int active = 0;
 };
 
 class Request {

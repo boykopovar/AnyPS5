@@ -43,6 +43,7 @@ int main() {
     constexpr int errorInvalidArg = -2137915391;
     constexpr int errorInvalidHandle = -2137915389;
     constexpr int errorDeviceNotConnected = static_cast<int>(0x80920007u);
+    constexpr int errorAlreadyOpened = static_cast<int>(0x80920004u);
     constexpr int errorNotPermitted = static_cast<int>(0x80920101u);
 
     PadControllerInformation preInfo{};
@@ -139,14 +140,18 @@ int main() {
     Require(threwLicense);
 
     errno = 71;
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, prefix.At(7)) == errorDeviceNotConnected);
+    const int readOnlyExt = scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, prefix.At(7));
+    Require(readOnlyExt >= PAD_EXT_HANDLE);
     Require(errno == 71);
+    Require(scePadClose_nid_postfix(readOnlyExt) == PAD_OK);
     const std::array<std::uint8_t, 7> acrossSignBit{0, 0, 0xff, 0x7f, 0, 0x80, 1};
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, acrossSignBit.data()) == errorDeviceNotConnected);
     const std::array<std::uint8_t, 16> singleProduct{0xff, 0xff, 0x34, 0x12, 0x34, 0x12, 3, 0xff};
     const std::array<std::uint8_t, 16> acrossByteBoundary{0, 0, 0xff, 0, 0, 1, 2};
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, singleProduct.data()) == errorDeviceNotConnected);
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, acrossByteBoundary.data()) == errorDeviceNotConnected);
+    for (const std::uint8_t* valid : {acrossSignBit.data(), singleProduct.data(), acrossByteBoundary.data()}) {
+        const int ext = scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, valid);
+        Require(ext >= PAD_EXT_HANDLE);
+        Require(scePadClose_nid_postfix(ext) == PAD_OK);
+    }
     Require(scePadOpenExt(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0, extParam.data()) == errorInvalidArg);
     Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_VR_FIRST, 0, extParam.data()) == errorInvalidArg);
     for (const int type : {PAD_PORT_TYPE_STANDARD, PAD_PORT_TYPE_SPECIAL}) {
@@ -170,14 +175,15 @@ int main() {
         Require(scePadOpenExt(0x10000000, type, 0, reinterpret_cast<const void*>(0x10)) == errorInvalidArg);
         Require(errno == 71);
     }
-    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data()) == errorDeviceNotConnected);
-    bool threwOpenExt = false;
-    try {
-        scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data());
-    } catch (const std::runtime_error&) {
-        threwOpenExt = true;
-    }
-    Require(threwOpenExt);
+    const int extSpecial = scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data());
+    Require(extSpecial >= PAD_EXT_HANDLE);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, extParam.data()) == errorAlreadyOpened);
+    Require(scePadClose_nid_postfix(extSpecial) == PAD_OK);
+    const int extStandard = scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data());
+    Require(extStandard >= PAD_EXT_HANDLE);
+    Require(extStandard != PAD_HANDLE_BASE);
+    Require(scePadOpenExt(0x10000000, PAD_PORT_TYPE_STANDARD, 0, extParam.data()) == errorAlreadyOpened);
+    Require(scePadClose_nid_postfix(extStandard) == PAD_OK);
 
     Require(scePadOpenExt2(0x10000000, 0x08, ext2Param.data()) == errorInvalidArg);
     Require(scePadOpenExt2(0x10000000, 0x10, nullptr) == errorInvalidArg);

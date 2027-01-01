@@ -333,7 +333,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
     return PrepareResourceProgram(request, nullptr);
 }
 
-IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation, bool bufferLoadsIgnorePrevious) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     frontEndBuilds.fetch_add(1, std::memory_order_relaxed);
     ShaderPreparationContext local;
@@ -373,6 +373,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && ((supports(spv::CapabilityFMAKHR) && request.target.fmaFloat16) || request.target.float16FusedFma);
     translateOptions.float16HostNans = translateOptions.nativeFloat16 && request.target.float16HostNans;
     translateOptions.nativeInteger16 = supports(spv::CapabilityInt16);
+    translateOptions.bufferLoadsIgnorePrevious = bufferLoadsIgnorePrevious;
     translateOptions.floatMode = request.context.floatMode;
     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
@@ -625,6 +626,16 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     ResourceMaterializer::MarkNarrowImageAtomics(program, !narrowImageAtomicsDisabled && supports(spv::CapabilityStorageImageReadWithoutFormat) && supports(spv::CapabilityStorageImageWriteWithoutFormat));
 
     return program;
+}
+
+IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    ShaderPreparationContext local;
+    auto& context = preparation != nullptr ? *preparation : local;
+    try {
+        return BuildResourceProgram(request, &context, false);
+    } catch (const TessellationRefusal&) {
+        return BuildResourceProgram(request, &context, true);
+    }
 }
 
 // A materialized result of one variant over one snapshot (Recompile(request, capture)): the
@@ -2044,6 +2055,10 @@ std::string SpecializationConstantName(std::uint32_t id) {
     return std::string(range->name) + "[" + std::to_string(offset) + "]";
 }
 
+std::uint64_t NextVariantId() {
+    return nextVariantId();
+}
+
 namespace {
 
 std::map<std::uint32_t, std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>> specializationValues(std::span<const std::uint64_t> key, std::span<const std::uint64_t> neighbourKey) {
@@ -3287,6 +3302,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.fault);
         mix(table.outside ? 1u : 0u);
         mix(table.nested ? 1u : 0u);
+        mix(table.sharedMode ? 1u : 0u);
         mix(table.pointerKeyed ? 1u : 0u);
         mix(table.pointers.Hash());
         mix(table.codes.Hash());

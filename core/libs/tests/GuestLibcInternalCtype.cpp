@@ -158,6 +158,14 @@ void TestGuestPointers() {
     Require(narrow == std::array<char, 4> {'1', '2', '3', '4'}, "rejected narrow calls write nothing");
     Require(_ZNKSt5ctypeIwE8do_widenEPKcS2_Pw_nid_postfix(nullptr, unmappedBytes, unmappedBytes, nullptr) == unmappedBytes, "an empty widen range reads and writes nothing");
     Require(_ZNKSt5ctypeIwE9do_narrowEPKwS2_cPc_nid_postfix(nullptr, unmappedWide, unmappedWide, '?', nullptr) == unmappedWide, "an empty narrow range reads and writes nothing");
+
+    std::array<std::uint16_t, 4> upper {u'A', u'B', u'C', u'D'};
+    auto* const writableUnmapped = const_cast<std::uint16_t*>(unmappedWide);
+    RequireRejected([&] { _ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, writableUnmapped, unmappedWide + 4); }, "wide tolower rejects an unreadable range");
+    RequireRejected([&] { _ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, upper.data() + 4, upper.data()); }, "wide tolower rejects a reversed range");
+    RequireRejected([&] { _ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, upper.data(), reinterpret_cast<const std::uint16_t*>(reinterpret_cast<const char*>(upper.data()) + 3)); }, "wide tolower rejects a range with half a character");
+    Require(upper == std::array<std::uint16_t, 4> {u'A', u'B', u'C', u'D'}, "rejected wide tolower calls write nothing");
+    Require(_ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, writableUnmapped, unmappedWide) == unmappedWide, "an empty wide tolower range reads and writes nothing");
 }
 
 void TestChunkedRanges() {
@@ -175,6 +183,10 @@ void TestChunkedRanges() {
         auto* source = page.Tail<std::uint16_t>(4);
         RequireRejected([&] { _ZNKSt5ctypeIwE8do_widenEPKcS2_Pw_nid_postfix(nullptr, bytes, bytes + huge, wide.data()); }, "widen rejects an oversized range before a guard page");
         RequireRejected([&] { _ZNKSt5ctypeIwE9do_narrowEPKwS2_cPc_nid_postfix(nullptr, source, source + huge, '?', narrow.data()); }, "narrow rejects an oversized range before a guard page");
+        auto* tail = page.Tail<std::uint16_t>(4);
+        std::copy_n(u"ABCD", 4, tail);
+        Require(_ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, tail, tail + 4) == tail + 4 && tail[0] == u'a' && tail[3] == u'd', "wide tolower converts a range that ends at a guard page");
+        RequireRejected([&] { _ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, tail, tail + huge); }, "wide tolower rejects an oversized range before a guard page");
 #endif
     });
     Require(wide == std::array<std::uint16_t, 4> {1, 2, 3, 4} && narrow == std::array<char, 4> {'1', '2', '3', '4'}, "oversized ranges write nothing");
@@ -184,6 +196,11 @@ void TestChunkedRanges() {
     Capped([&] { Require(_ZNKSt5ctypeIwE8do_widenEPKcS2_Pw_nid_postfix(nullptr, text.data(), text.data() + text.size(), widened.data()) == text.data() + text.size(), "chunked widen returns the end"); });
     for (std::size_t index = 0; index < text.size(); ++index) Require(widened[index] == _ZNKSt5ctypeIwE8do_widenEc_nid_postfix(nullptr, text[index]), "chunked widen matches the scalar widen");
     Require(widened.back() == 0xa55a, "chunked widen writes one unit per character");
+    std::vector<std::uint16_t> lowered(text.size() + 1, 0x41);
+    for (std::size_t index = 0; index < text.size(); ++index) lowered[index] = static_cast<std::uint16_t>(index);
+    Require(_ZNKSt5ctypeIwE10do_tolowerEPwPKw_nid_postfix(nullptr, lowered.data(), lowered.data() + text.size()) == lowered.data() + text.size(), "chunked wide tolower returns the end");
+    for (std::size_t index = 0; index < text.size(); ++index) Require(lowered[index] == _ZNKSt5ctypeIwE10do_tolowerEw_nid_postfix(nullptr, static_cast<std::uint16_t>(index)), "chunked wide tolower matches the scalar tolower");
+    Require(lowered.back() == 0x41, "chunked wide tolower stops at the end of the range");
     for (std::size_t index = 0; index < text.size(); ++index) widened[index] = static_cast<std::uint16_t>(index * 41 + 3);
     std::vector<char> narrowed(text.size() + 1, 'Z');
     Capped([&] { Require(_ZNKSt5ctypeIwE9do_narrowEPKwS2_cPc_nid_postfix(nullptr, widened.data(), widened.data() + text.size(), '?', narrowed.data()) == widened.data() + text.size(), "chunked narrow returns the end"); });
