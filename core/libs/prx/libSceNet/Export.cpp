@@ -5099,16 +5099,17 @@ int APS5_VABI sceNetResolverAbort(int rid, int flags) {
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
     if ((flags & ~preservation) != 0) throw std::runtime_error("sceNetResolverAbort: flags " + std::to_string(flags) + " are not supported");
     deliver_async_lookup(resolver->second);
+    const bool running = resolver->second.running != 0;
+    if (running) {
+        ++*resolver->second.aborts;
+        resolver->second.error = NET_ERROR_BASE | NET_EINTR;
+    }
     if (resolver->second.pending) {
         resolver->second.pending.reset();
         finish_async_lookup(resolver->second, NET_ERROR_BASE | NET_EINTR);
         return 0;
     }
-    if (resolver->second.running != 0) {
-        ++*resolver->second.aborts;
-        resolver->second.error = NET_ERROR_BASE | NET_EINTR;
-        return 0;
-    }
+    if (running) return 0;
     if ((flags & NET_RESOLVER_ABORT_FLAG_NTOA_PRESERVATION) != 0) resolver->second.abort_ntoa = true;
     if ((flags & NET_RESOLVER_ABORT_FLAG_ATON_PRESERVATION) != 0) resolver->second.abort_aton = true;
     return 0;

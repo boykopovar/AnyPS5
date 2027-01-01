@@ -1372,6 +1372,18 @@ static void CheckResolverInBackground() {
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0 && address == 0);
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", reinterpret_cast<void*>(0x10), 0, 0, async) == 0);
     Require(WaitForLookup(resolver, address) == static_cast<int>(0x8041010Eu));
+    other = 0;
+    auto synchronous = std::async(std::launch::async, [resolver, &other] {
+        return sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &other, 0, 0, 0);
+    });
+    while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async) == 0);
+    Require(sceNetResolverAbort(resolver, 0) == 0);
+    const bool ended = synchronous.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    blockedResolverLookup = 0;
+    Require(ended && synchronous.get() == static_cast<int>(0x80410104u));
+    Require(sceNetResolverGetError(resolver, &status) == 0 && status == static_cast<int>(0x80410104u));
+    Require(address == 0 && other == 0);
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1);
 
     for (int round = 0; round < 100; ++round) {
@@ -1399,6 +1411,7 @@ static void CheckResolverInBackground() {
         Require(answered());
         for (std::size_t index = 0; index < results.size(); ++index)
             Require(results[index] == 0 ? addresses[index] == 0x0100007fu : results[index] == static_cast<int>(0x804101DDu) && addresses[index] == 0);
+        Require(std::ranges::find(results, 0) != results.end());
     }
     Require(sceNetEpollDestroy(epoll) == 0 && sceNetResolverDestroy(resolver) == 0);
 }
