@@ -21,7 +21,7 @@ SAVES = [
 CCACHE_SAVE = "          save: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}"
 ACTIONS = {"./.github/workflows/build-linux.yml", "actions/cache/restore", "actions/cache/save", "actions/checkout", "actions/github-script",
            "actions/upload-artifact", "hendrikmuhs/ccache-action"}
-CACHING = ["area-labels.yml", "build-linux.yml", "build-manual.yml", "build.yml", "input-mapper.yml", "pages.yml", "pr-overlap.yml", "release.yml",
+CACHING = ["area-labels.yml", "build-linux.yml", "build-manual.yml", "build.yml", "emscripten-libraries.yml", "input-mapper.yml", "pages.yml", "pr-overlap.yml", "release.yml",
            "sanitizers.yml", "windows-msys2.yml"]
 BUILD = ["name: Build", "on:", "permissions:", "concurrency:", "env:", "jobs:"]
 MANUAL = ["name: Manual build", "on:", "permissions:", "jobs:"]
