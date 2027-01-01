@@ -35,6 +35,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <shared_mutex>
 #include <cstdio>
@@ -1832,6 +1833,7 @@ public:
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    std::uint64_t retiredPresent = 0u;
     std::optional<RenderedSampleLocations> rendered;
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
@@ -2312,6 +2314,10 @@ public:
         return mirrorPlane.storage.get();
     }
 
+    bool MirrorPending() const {
+        return mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty();
+    }
+
     bool AnyStale() const {
         return staleCount != 0;
     }
@@ -2396,14 +2402,20 @@ public:
         return ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && touches(false)) || ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && touches(true));
     }
 
-    std::vector<bool> StaleUnitsIn(std::uint64_t planeBytes, std::uint64_t begin, std::uint64_t end) const {
+    std::vector<bool> UnitsIn(std::uint64_t planeBytes, std::uint64_t begin, std::uint64_t end) const {
         std::vector<bool> units(staleUnits.size(), false);
         const auto plane = target.address;
         if (units.empty() || unitBytes == 0 || begin >= end || begin >= plane + planeBytes || plane >= end) return units;
         const auto from = std::max(begin, plane) - plane;
         const auto to = std::min(end, plane + planeBytes) - plane;
         const auto last = std::min<std::uint64_t>((to - 1u) / unitBytes, units.size() - 1u);
-        for (auto unit = from / unitBytes; unit <= last; ++unit) units[static_cast<std::size_t>(unit)] = staleUnits[static_cast<std::size_t>(unit)];
+        for (auto unit = from / unitBytes; unit <= last; ++unit) units[static_cast<std::size_t>(unit)] = true;
+        return units;
+    }
+
+    std::vector<bool> StaleUnitsIn(std::uint64_t planeBytes, std::uint64_t begin, std::uint64_t end) const {
+        auto units = UnitsIn(planeBytes, begin, end);
+        for (std::size_t unit = 0; unit < units.size(); ++unit) units[unit] = units[unit] && staleUnits[unit];
         return units;
     }
 
@@ -2651,6 +2663,13 @@ public:
 
     void DropMirror() {
         mirrorPlane = {};
+    }
+
+    void DropStaging() {
+        for (auto* plane : {&depthPlane, &stencilPlane, &mirrorPlane, &stencilMirror}) {
+            plane->staging.reset();
+            plane->conversion.reset();
+        }
     }
 
     bool StencilMirrorable() const {
@@ -4421,7 +4440,7 @@ bool samePlaneLayout(const DepthTarget& owner, const DepthTarget& target, VkImag
 }
 
 bool ownsPlane(const DepthSurface& surface);
-void retireStoringStale(DepthSurface& surface);
+void retireStoringStale(DepthSurface& surface, std::pair<std::uint64_t, std::uint64_t> replaced = {});
 
 bool storePendingDepth(const DepthSurface& surface, const DepthSurface* inherited) {
     if (!mirrorable(surface.target)) return false;
@@ -4813,21 +4832,25 @@ struct UnclaimedAddresses {
 };
 
 void retire(DepthSurface& surface);
+void publishShaderClear(const DepthTarget& bound);
 
-void releaseRetired(const Context& context) {
+void releaseRetired(const Context& context, std::span<const DepthTarget> bound, std::uint64_t idlePresents = 0u) {
     auto* recorder = Recorder::Active();
     if (recorder != nullptr && recorder->Device() != context.device) return;
     auto& list = surfaces();
     for (auto it = list.begin(); it != list.end();) {
         auto& surface = **it;
         const bool nativeReleased = surface.target.samples != 1u && !surface.active->load(std::memory_order_acquire) && !surface.hostWritten->load(std::memory_order_acquire);
-        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere()) {
+        const bool holdsClear = surface.target.samples == 1u && surface.shaderCleared && (surface.MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+        const bool clearsBound = holdsClear && std::ranges::any_of(bound, [&](const auto& target) { return target.htileAddress == surface.htileTarget.htileAddress; });
+        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere() || clearsBound || surface.MirrorPending() || (surface.retired && surface.retiredPresent + idlePresents > Recorder::Presents())) {
             ++it;
             continue;
         }
         auto& groups = layeredDepths();
         const auto holds = [&](const auto& group) { return std::ranges::find(group->slices, &surface) != group->slices.end(); };
         if (recorder != nullptr) recorder->ReserveRetention(1 + static_cast<std::size_t>(std::ranges::count_if(groups, holds)));
+        if (holdsClear) publishShaderClear(surface.htileTarget);
         if (!surface.retired) retire(surface);
         std::erase(drawnDepths, &surface);
         for (auto group = groups.begin(); group != groups.end();) {
@@ -4844,6 +4867,14 @@ void releaseRetired(const Context& context) {
         surfacesReleased.fetch_add(1, std::memory_order_release);
         if (recorder != nullptr) recorder->Keep(std::move(released));
     }
+}
+
+constexpr std::uint64_t RetiredSurfacePresents = 8u;
+
+void releaseIdleRetired(const Context& context, const DepthTarget& bound) {
+    static std::uint64_t checked = 0u;
+    const auto present = Recorder::Presents();
+    if (std::exchange(checked, present) != present) releaseRetired(context, std::span(&bound, 1u), RetiredSurfacePresents);
 }
 
 constexpr std::uint32_t DepthOnlyExpandedHtile = 0xfffc000fu;
@@ -6234,8 +6265,12 @@ void retireDepth(DepthSurface& surface) {
 }
 
 void retire(DepthSurface& surface) {
-    if (!surface.retired) surfacesSerial.fetch_add(1, std::memory_order_release);
+    if (!surface.retired) {
+        surfacesSerial.fetch_add(1, std::memory_order_release);
+        surface.retiredPresent = Recorder::Presents();
+    }
     surface.retired = true;
+    surface.DropStaging();
     surface.depthUnstored = false;
     surface.stencilUnstored = false;
     for (auto* owners : {&depthOwners(), &stencilOwners()}) {
@@ -6265,7 +6300,7 @@ std::vector<bool> storableUnits(const DepthSurface& surface, const std::vector<b
     return units;
 }
 
-void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
+void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&), std::pair<std::uint64_t, std::uint64_t> replaced = {}) {
     if (!surface.AnyStale() || !mirrorable(surface.target)) {
         release(surface);
         return;
@@ -6274,7 +6309,10 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     const auto planeBytes = surface.MirrorBytes();
     std::uint64_t generation = 0;
     GuestMemory::CollectWritesUncached(surface.target.address, static_cast<std::size_t>(planeBytes));
-    const auto written = surface.WrittenUnits(resource, generation);
+    auto written = surface.WrittenUnits(resource, generation);
+    const auto redrawn = surface.UnitsIn(planeBytes, replaced.first, replaced.second);
+    if (written.empty()) written = redrawn;
+    else std::transform(written.begin(), written.end(), redrawn.begin(), written.begin(), std::logical_or<>());
     auto units = storableUnits(surface, written);
     std::shared_ptr<StorageTexture> mirror;
     if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
@@ -6293,9 +6331,9 @@ void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
     retireStencil(surface);
 }
 
-void retireStoringStale(DepthSurface& surface) {
+void retireStoringStale(DepthSurface& surface, std::pair<std::uint64_t, std::uint64_t> replaced) {
     if (!surface.StencilWrittenInMemory()) storeStaleStencil(surface);
-    storeStaleDepth(surface, retire);
+    storeStaleDepth(surface, retire, replaced);
 }
 
 void retireReplaced(DepthSurface& surface, bool depthReplaced, bool stencilReplaced) {
@@ -6814,6 +6852,25 @@ void storeResultsOverPlane(const DepthTarget& target) {
     GuestMemory::CollectWritesUncached(target.address, bytes);
 }
 
+void retireCrossedSurfaces(const DepthSurface& surface) {
+    if (!mirrorable(surface.target)) return;
+    const auto plane = stalePlaneRange(surface);
+    std::vector<DepthSurface*> crossed;
+    livePlanes().AnyOverlapping(plane.first, plane.second, [&](const LivePlane& held) {
+        auto& other = *held.surface;
+        if (other.context.device != surface.context.device || !other.active->load(std::memory_order_acquire) || !mirrorable(other.target)) return false;
+        const auto range = stalePlaneRange(other);
+        if (range == plane || range.first != held.begin) return false;
+        if (other.stencilStale) {
+            const auto stencil = staleStencilRange(other);
+            if (stencil.first < plane.second && plane.first < stencil.second) return false;
+        }
+        crossed.push_back(&other);
+        return false;
+    });
+    for (auto* other : crossed) retireStoringStale(*other, plane);
+}
+
 void bindSurface(const Context& context, DepthSurface* surface, const DepthTarget& target, bool created, bool cleared, VkImageAspectFlags htileCleared, bool depthWritten, bool stencilTested, bool stencilWritten, std::span<DepthSurface* const> drawing, bool retiled = false) {
     const bool wasRetired = surface->retired;
     if (wasRetired) surfacesSerial.fetch_add(1, std::memory_order_release);
@@ -6879,6 +6936,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             other->DropMirror();
         }
     }
+    if (depthWritten || cleared) retireCrossedSurfaces(*surface);
     if ((depthWritten || cleared) && !mirrorable(target)) surface->depthUnstored = true;
     if ((depthWritten || cleared) && mirrorable(target)) markDrawn(*surface);
     if (stencilWritten || ((created || stencilRebound) && !surface->stencilStale)) surface->MarkStencilStale(stencilWritten);
@@ -6946,7 +7004,7 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
     const bool created = found == groups.end();
     if (created) {
         requirePlanesFree();
-        releaseRetired(context);
+        releaseRetired(context, slices);
         std::vector<std::unique_ptr<DepthSurface>> owned;
         std::vector<DepthSurface*> layers;
         for (std::uint32_t layer = 0; layer < target.layers; ++layer) {
@@ -7041,7 +7099,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         creationLease = target.samples == 1u || !sampling.refusal.empty() ? GuestAllocations::Lease{} : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
         lock.lock();
-        releaseRetired(context);
+        releaseRetired(context, std::span(&target, 1u));
         surfacesSerial.fetch_add(1, std::memory_order_release);
         surfaces().push_back(std::make_unique<DepthSurface>(context, target, std::move(sampling)));
         ++mirrorEpoch;
@@ -7058,6 +7116,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     clearedHtile.Consume();
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1), retiled);
     drawnDepths.assign(1, surface);
+    if (!created) releaseIdleRetired(context, target);
     return surface->view;
 }
 
