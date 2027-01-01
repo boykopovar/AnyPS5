@@ -2631,7 +2631,7 @@ std::uint32_t LoadMeshArgumentWord(SpirvEmitterState& state, std::uint32_t addre
 
 }
 
-std::uint32_t EmitMeshRestartStart(SpirvValueEmitContext& ctx, const IrValue& inst) {
+std::uint32_t EmitMeshRestartWord(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (state.program.Resources().stage != IrShaderStage::Mesh) {
         ctx.Fail(inst, "mesh restart table read outside a mesh shader");
@@ -2642,7 +2642,8 @@ std::uint32_t EmitMeshRestartStart(SpirvValueEmitContext& ctx, const IrValue& in
         const auto last = Binary(state, spv::OpISub, TypeU32(state), length, ConstantU32(state, 1u));
         const auto position = state.module.AllocateId();
         state.module.AddFunction(spv::OpExtInst, TypeU32(state), position, GlslStd450(state), GLSLstd450UMin, ctx.Arg(inst, 0), last);
-        return LoadMeshArgumentWord(state, address, Binary(state, spv::OpIAdd, TypeU32(state), position, ConstantU32(state, MeshRestartTableDword)));
+        const auto entry = inst.Argument(2)->ImmediateU32() == MeshRestartPositionColumn ? position : Binary(state, spv::OpIAdd, TypeU32(state), position, length);
+        return LoadMeshArgumentWord(state, address, Binary(state, spv::OpIAdd, TypeU32(state), entry, ConstantU32(state, MeshRestartTableDword)));
     });
 }
 

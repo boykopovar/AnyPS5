@@ -488,11 +488,24 @@ static void RequireZone(const char* zone, std::int64_t utc, std::int64_t standar
     Require(state.west_sec == universal.west_sec && state.dst_sec == universal.dst_sec);
 }
 
+static std::int32_t DaylightAt(std::time_t instant, std::int32_t daylightMinutes) {
+    std::tm local{};
+#ifdef _WIN32
+    Require(localtime_s(&local, &instant) == 0);
+#else
+    Require(localtime_r(&instant, &local) != nullptr);
+#endif
+    return local.tm_isdst > 0 ? RuntimeDaylight(daylightMinutes * 60) / 60 : 0;
+}
+
 static void RequireTimezone(const char* zone, std::int32_t minutesEast, std::int32_t daylightMinutes) {
     SetTimeZone(zone);
     KernelTimezone tz{-1, -1};
+    const auto before = std::time(nullptr);
     Require(sceKernelGettimezone(&tz) == SCE_OK);
-    Require(tz.tz_minuteswest == minutesEast && tz.tz_dsttime == RuntimeDaylight(daylightMinutes * 60) / 60);
+    const auto after = std::time(nullptr);
+    Require(tz.tz_minuteswest == minutesEast);
+    Require(tz.tz_dsttime == DaylightAt(before, daylightMinutes) || tz.tz_dsttime == DaylightAt(after, daylightMinutes));
 }
 
 #ifndef _WIN32
@@ -505,13 +518,16 @@ static bool HostZonesUseNegativeDaylight() {
 }
 #endif
 
-static void TimezoneReportsTheStandardOffsetAndDaylightAmount() {
+static void TimezoneReportsTheStandardOffsetAndCurrentDaylight() {
     RequireTimezone("UTC0", 0, 0);
     RequireTimezone("IST-5:30", 330, 0);
     RequireTimezone("BRT+3", -180, 0);
     RequireTimezone("EST5EDT", -300, 60);
     RequireTimezone("CET-1CEST", 60, 60);
 #ifndef _WIN32
+    RequireTimezone("CET-1CEST,M4.1.0,M9.1.0", 60, 60);
+    RequireTimezone("AEST-10AEDT,M10.1.0,M3.1.0", 600, 60);
+    RequireTimezone("LHST-10:30LHDT-11,M8.1.0,M5.1.0", 630, 30);
     RequireTimezone("IST-1GMT0,M10.5.0,M3.5.0/1", 60, -60);
     if (HostZonesUseNegativeDaylight()) RequireTimezone("Europe/Dublin", 60, -60);
     else RequireTimezone("Europe/Dublin", 0, 60);
@@ -797,7 +813,7 @@ int main() {
 #else
     UniversalDaylightAmountReachesPastSummerTime();
 #endif
-    TimezoneReportsTheStandardOffsetAndDaylightAmount();
+    TimezoneReportsTheStandardOffsetAndCurrentDaylight();
     SecondClockReportsWholeSeconds();
     ResolutionsAreTheConsoles();
     KernelTimezone zone{-1, -1};

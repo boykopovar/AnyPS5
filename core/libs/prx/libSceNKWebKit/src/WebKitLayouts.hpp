@@ -174,6 +174,34 @@
 #define NKWEBKIT_HTML_DOCUMENT_LAYOUT(X) \
     X(documentNamedItem, 0x9e0) X(windowNamedItem, 0x9e8)
 
+#define NKWEBKIT_SETTINGS_LAYOUT(X) \
+    X(vtable, 0x0) X(page, 0x8) X(minimumDOMTimerInterval, 0x10) X(imageLoadingSettingsTimer, 0x18) \
+    X(mediaContentTypesRequiringHardwareSupport, 0x48) X(refCount, 0x58) X(values, 0x60)
+
+#define NKWEBKIT_SETTINGS_VALUES_LAYOUT(X) \
+    X(authorAndUserStylesEnabledInspectorOverride, 0x0) X(iceCandidateFilteringEnabledInspectorOverride, 0x2) \
+    X(imagesEnabledInspectorOverride, 0x4) X(mediaCaptureRequiresSecureConnectionInspectorOverride, 0x6) \
+    X(mockCaptureDevicesEnabledInspectorOverride, 0x8) X(needsSiteSpecificQuirksInspectorOverride, 0xa) \
+    X(scriptEnabledInspectorOverride, 0xc) X(showDebugBordersInspectorOverride, 0xe) \
+    X(showRepaintCounterInspectorOverride, 0x10) X(webRTCEncryptionEnabledInspectorOverride, 0x12) \
+    X(webSecurityEnabledInspectorOverride, 0x14) X(fontGenericFamilies, 0x18) X(backForwardCacheExpirationInterval, 0x50) \
+    X(clipboardAccessPolicy, 0x58) X(defaultFixedFontSize, 0x60) X(defaultFontSize, 0x68) X(defaultTextEncodingName, 0x70) \
+    X(defaultVideoPosterURL, 0x78) X(deviceHeight, 0x80) X(deviceWidth, 0x84) X(editableLinkBehavior, 0x88) \
+    X(editingBehaviorType, 0x89) X(fontLoadTimingOverride, 0x8a) X(fontRenderingMode, 0x8b) \
+    X(forcedColorsAreInvertedAccessibilityValue, 0x8c) X(forcedDisplayIsMonochromeAccessibilityValue, 0x8d) \
+    X(forcedPrefersContrastAccessibilityValue, 0x8e) X(forcedPrefersReducedMotionAccessibilityValue, 0x8f) \
+    X(forcedSupportsHighDynamicRangeValue, 0x90) X(frameFlattening, 0x91) X(ftpDirectoryTemplatePath, 0x98) \
+    X(htmlParserScriptingFlagPolicy, 0xa0) X(incrementalRenderingSuppressionTimeoutInSeconds, 0xa8) \
+    X(javaScriptRuntimeFlags, 0xb0) X(layoutFallbackWidth, 0xb4) X(layoutViewportHeightExpansionFactor, 0xb8) \
+    X(localStorageDatabasePath, 0xc0) X(maxParseDuration, 0xc8) X(maximumAccelerated2dCanvasSize, 0xd0) \
+    X(maximumHTMLParserDOMTreeDepth, 0xd4) X(mediaKeysStorageDirectory, 0xd8) X(mediaTypeOverride, 0xe0) \
+    X(minimumAccelerated2dCanvasSize, 0xe8) X(minimumFontSize, 0xf0) X(minimumLogicalFontSize, 0xf8) \
+    X(passwordEchoDurationInSeconds, 0x100) X(pdfImageCachingPolicy, 0x108) X(pitchCorrectionAlgorithm, 0x109) \
+    X(sampledPageTopColorMaxDifference, 0x110) X(sampledPageTopColorMinHeight, 0x118) X(sessionStorageQuota, 0x120) \
+    X(storageBlockingPolicy, 0x124) X(systemLayoutDirection, 0x125) X(textDirectionSubmenuInclusionBehavior, 0x126) \
+    X(timeWithoutMouseMovementBeforeHidingControls, 0x128) X(userInterfaceDirectionPolicy, 0x130) \
+    X(userStyleSheetLocation, 0x138) X(validationMessageTimerMagnification, 0x160) X(visibleDebugOverlayRegions, 0x164)
+
 namespace NKWebKit::WebKitLayouts {
 
 constexpr std::size_t NodeSize = 0x50;
@@ -200,5 +228,8 @@ constexpr std::size_t SvgDocumentExtensionsSize = 0x58;
 constexpr std::size_t StringCallbackSize = 0x18;
 constexpr std::size_t DocumentSize = 0x9e0;
 constexpr std::size_t HtmlDocumentSize = 0x9f0;
+constexpr std::size_t FontGenericFamiliesSize = 0x38;
+constexpr std::size_t SettingsValuesSize = 0x190;
+constexpr std::size_t SettingsSize = 0x1f0;
 
 }

@@ -22,32 +22,27 @@ extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handle
 
 namespace {
 std::atomic<GuestWriteHook_nid_no_patch> g_guestWriteHook{nullptr};
-}
 
-extern "C" {
-
-void LibcSetGuestWriteHook_nid_no_patch(GuestWriteHook_nid_no_patch hook) {
-    g_guestWriteHook.store(hook, std::memory_order_release);
-}
-
-GuestWriteHook_nid_no_patch LibcGetGuestWriteHook_nid_no_patch() {
-    return g_guestWriteHook.load(std::memory_order_acquire);
-}
-
-char* APS5_VABI strndup_nid_postfix(const char* source, std::size_t limit) {
-    if (!source && limit != 0) GuestFault_nid_no_patch(__func__);
+char* DuplicateString(const char* source, std::size_t limit, const char* function) {
+    if (!source && limit != 0) GuestFault_nid_no_patch(function);
     const int savedErrno = errno;
     try {
         std::string text;
         const auto base = reinterpret_cast<std::uintptr_t>(source);
         for (std::size_t offset = 0; offset < limit;) {
-            if (offset > std::numeric_limits<std::uintptr_t>::max() - base) { errno = 14; return nullptr; }
+            if (offset > std::numeric_limits<std::uintptr_t>::max() - base) {
+                errno = savedErrno;
+                GuestFault_nid_no_patch(function);
+            }
             const auto current = base + offset;
             char buffer[256];
             const auto toPageEnd = 4096 - static_cast<std::size_t>(current % 4096);
             const std::size_t chunk = limit - offset < sizeof(buffer) ? limit - offset : sizeof(buffer);
             const std::size_t copied = toPageEnd < chunk ? toPageEnd : chunk;
-            if (!GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), copied)) { errno = 14; return nullptr; }
+            if (!GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), copied)) {
+                errno = savedErrno;
+                GuestFault_nid_no_patch(function);
+            }
             if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', copied))) {
                 text.append(buffer, static_cast<std::size_t>(end - buffer));
                 break;
@@ -66,10 +61,24 @@ char* APS5_VABI strndup_nid_postfix(const char* source, std::size_t limit) {
         return nullptr;
     }
 }
+}
+
+extern "C" {
+
+void LibcSetGuestWriteHook_nid_no_patch(GuestWriteHook_nid_no_patch hook) {
+    g_guestWriteHook.store(hook, std::memory_order_release);
+}
+
+GuestWriteHook_nid_no_patch LibcGetGuestWriteHook_nid_no_patch() {
+    return g_guestWriteHook.load(std::memory_order_acquire);
+}
+
+char* APS5_VABI strndup_nid_postfix(const char* source, std::size_t limit) {
+    return DuplicateString(source, limit, __func__);
+}
 
 char* APS5_VABI strdup_nid_postfix(const char* source) {
-    if (!source) GuestFault_nid_no_patch(__func__);
-    return strndup_nid_postfix(source, static_cast<std::size_t>(-1));
+    return DuplicateString(source, static_cast<std::size_t>(-1), __func__);
 }
 
 int APS5_VABI asprintf_nid_postfix(char** destination, const char* format, ...) {

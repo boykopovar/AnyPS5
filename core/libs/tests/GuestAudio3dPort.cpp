@@ -519,6 +519,13 @@ void CheckAudioOutPorts() {
     Require(sceAudio3dAudioOutOutput(open_handle, block.data()) == INVALID_PORT, "port close clears the associated ports");
     Require(sceAudio3dAudioOutClose(open_handle) == 0, "port close leaves the audio out handle open");
     Require(sceAudio3dAudioOutClose(open_handle) == INVALID_PORT, "audio out double close after port close");
+    Audio3dOpenParameters highParameters = Defaults();
+    std::uint32_t highId = 7;
+    Require(Open(highParameters, &highId) == 0 && highId == 0, "open for high format bits");
+    const int highHandle = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, highParameters.granularity, 48000, 0x101);
+    Require(highHandle > 0, "Audio3d keeps the low-byte format for high format bits");
+    Require(sceAudio3dAudioOutClose(highHandle) == 0, "close the high-format output");
+    Require(sceAudio3dPortClose(0) == 0, "close after the high format check");
 }
 
 void CheckRejectedOpenKeepsFrameSize() {
