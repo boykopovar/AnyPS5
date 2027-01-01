@@ -379,7 +379,7 @@ public:
     bool PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane = nullptr);
     void PresentPixels(std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels);
     bool PresentDisplayBuffer(const DisplayBuffer& buffer, const DisplayBuffer* plane = nullptr);
-    bool HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents);
+    bool HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents, VkFormat format);
     double FinishPresent();
     void QueuePresent();
     bool TakePresentTrace(std::uint32_t& width, std::uint32_t& height, std::uint64_t& serial);
