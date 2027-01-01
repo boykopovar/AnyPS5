@@ -56,6 +56,7 @@ alignas(256) constexpr std::array<std::uint32_t, 10> StoreTwoImagesCode{
 };
 
 constexpr std::uint32_t DrawSide = 64;
+constexpr std::size_t TiledTargetBytes = 0x10000;
 
 constexpr std::array<std::array<float, 4>, 3> DrawVertices{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f},
@@ -131,7 +132,7 @@ std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint
     return StorageTexture::FindLive(address, SurfaceBytes);
 }
 
-bool DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second, std::uint64_t pixels) {
+bool DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second, std::uint64_t pixels, bool tiled) {
     constexpr std::uint32_t waveSize = 64;
     const auto& target = device.Target();
     const auto vertices = reinterpret_cast<std::uintptr_t>(DrawVertices.data());
@@ -167,6 +168,10 @@ bool DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::ui
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
     state.color = {pixels, {DrawSide, DrawSide}, VK_FORMAT_R8G8B8A8_UNORM, DrawSide * DrawSide * 4u, 0xe4u};
+    if (tiled) {
+        state.color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+        state.color.bytes = TiledTargetBytes;
+    }
     state.colors = {state.color};
     state.hasColorTarget = true;
     state.renderExtent = {DrawSide, DrawSide};
@@ -185,9 +190,10 @@ bool DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::ui
 
 enum class EvictedStoreCase { Dispatch, RecordedDraw, SynchronousDraw };
 
-int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, EvictedStoreCase mode) {
+int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, EvictedStoreCase mode, bool tiledTarget) {
     const bool draw = mode != EvictedStoreCase::Dispatch;
     const auto second = base + SurfaceBytes;
+    const auto target = second + SurfaceBytes;
     const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
     const auto holding = [](std::uint64_t address, std::uint32_t value) {
         return std::ranges::count(std::span(reinterpret_cast<const std::uint32_t*>(address), SurfaceBytes / 4u), value);
@@ -198,7 +204,7 @@ int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, Evict
     const auto texels = draw ? static_cast<std::ptrdiff_t>(DrawSide * DrawSide) : holding(base, FirstStore);
     Require(holding(base, FirstStore) != 0 && holding(base, SecondStore) == 0, "the first dispatch did not store its value alone");
     if (draw) {
-        const bool recorded = DrawTwoImages(device, base, second, second + SurfaceBytes);
+        const bool recorded = DrawTwoImages(device, base, second, target, tiledTarget);
         if (mode == EvictedStoreCase::RecordedDraw && !recorded) {
             std::puts("skipped, the draw was not recorded");
             return VulkanTestSkipped;
@@ -210,7 +216,13 @@ int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, Evict
         RecordTwoImages(device, base, second);
     }
     Require(!cached(base) && cached(second), "the second image did not evict the first while the work was built, so the case tests nothing");
+    Require(!tiledTarget || StorageTexture::FindLive(target, TiledTargetBytes) == nullptr, "the images did not evict the color target while the draw was built, so the case tests nothing");
     device.WaitIdle();
+    if (tiledTarget) {
+        StorageTexture::FlushPending(target, TiledTargetBytes, nullptr, "test");
+        device.WaitIdle();
+        Require(std::ranges::count(std::span(reinterpret_cast<const std::uint32_t*>(target), TiledTargetBytes / 4u), 0xffffffffu) == texels, "the color target evicted before the draw was recorded lost its results");
+    }
     for (const auto address : {base, second}) StorageTexture::FlushPending(address, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
     device.WaitIdle();
     Require(holding(second, SecondStore) == texels, "the image made last lost its results");
@@ -584,8 +596,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
-        const bool evictedStoreDraw = argc == 2 && std::string(argv[1]) == "--evicted-image-store-draw";
-        const bool evictedStoreSyncDraw = argc == 2 && std::string(argv[1]) == "--evicted-image-store-sync-draw";
+        const bool evictedTargetDraw = argc == 2 && std::string(argv[1]) == "--evicted-target-store-draw";
+        const bool evictedTargetSyncDraw = argc == 2 && std::string(argv[1]) == "--evicted-target-store-sync-draw";
+        const bool evictedStoreDraw = evictedTargetDraw || (argc == 2 && std::string(argv[1]) == "--evicted-image-store-draw");
+        const bool evictedStoreSyncDraw = evictedTargetSyncDraw || (argc == 2 && std::string(argv[1]) == "--evicted-image-store-sync-draw");
         const bool evictedStore = evictedStoreDraw || evictedStoreSyncDraw || (argc == 2 && std::string(argv[1]) == "--evicted-image-store");
         const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
@@ -631,7 +645,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (evictedStore) {
-                const auto result = EvictedImageStore(*device, base, evictedStoreDraw ? EvictedStoreCase::RecordedDraw : evictedStoreSyncDraw ? EvictedStoreCase::SynchronousDraw : EvictedStoreCase::Dispatch);
+                const auto result = EvictedImageStore(*device, base, evictedStoreDraw ? EvictedStoreCase::RecordedDraw : evictedStoreSyncDraw ? EvictedStoreCase::SynchronousDraw : EvictedStoreCase::Dispatch, evictedTargetDraw || evictedTargetSyncDraw);
                 release();
                 return result;
             }

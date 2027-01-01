@@ -3811,6 +3811,9 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     for (std::size_t index = 0; index < residents.size(); ++index) {
         if (storeNow[index]) StorageTexture::FlushPending(residents[index]->Descriptor().baseAddress, static_cast<std::size_t>(residents[index]->GuestBytes()), nullptr, "linear target");
     }
+    for (const auto& target : residents) {
+        if (target != nullptr && target->LeftCache()) target->Flush("cache eviction");
+    }
     resources->StoreEvictedImages();
 }
 
@@ -6681,6 +6684,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         if (binding.resident != nullptr) {
             // The results stay on the GPU until something reads the target's memory.
             binding.resident->MarkSliceDirty(binding.color.arraySlice, binding.color.arrayLastSlice != 0 ? binding.color.layers : 1u);
+            if (binding.resident->LeftCache()) binding.resident->Flush("cache eviction");
             continue;
         }
         if (binding.gpuTiling) GuestMemory::WriteChanged(binding.color.address, binding.tiled->Bytes(), binding.original);
