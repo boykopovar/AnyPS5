@@ -1180,7 +1180,12 @@ private:
 
 extern "C" bool TimedWait_SleepNanosUnlessChanged_nid_no_patch(std::uint64_t nanos, const std::atomic<std::uint64_t>* counterPtr, std::uint64_t observed, [[maybe_unused]] std::uint64_t requestedNanos) {
     const auto& counter = *counterPtr;
-    const std::uint64_t deadlineNanos = NowNanos() + nanos;
+#ifdef __APPLE__
+    constexpr std::uint64_t CLOCK_STEP_NANOS = 1000;
+#else
+    constexpr std::uint64_t CLOCK_STEP_NANOS = 0;
+#endif
+    const std::uint64_t deadlineNanos = NowNanos() + nanos + CLOCK_STEP_NANOS;
 #ifdef _WIN32
     if (Coarse() || requestedNanos < SHORT_SLEEP_NANOS) {
         SleepNanos(nanos);

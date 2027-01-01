@@ -353,7 +353,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     tessReq.layout = {0u, 0u, 0u, 120u};
     GraphicsCompileContext tessGraphics{};
     tessGraphics.firstUserSgpr = 0u;
-    tessGraphics.tessellation = TessellationConfiguration{3u, 4u, 1u, 2u, 3u, 128u, 32u, true, 16u, true, true};
+    tessGraphics.tessellation = TessellationConfiguration{3u, 4u, 1u, 2u, 3u, 128u, 32u, true, 16u, true, true, true};
     tessGraphics.draw.indexCount = 300u;
     tessGraphics.draw.instanceCount = 4u;
     tessReq.graphics = tessGraphics;
@@ -431,7 +431,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     const auto& tess = loaded[4];
     Require(tess.stage == ShaderStage::TessellationControl && tess.gcnGuestShaders, "tessellation GCN flag mismatch");
     Require(tess.graphics.has_value() && tess.graphics->tessellation.has_value(), "tessellation config missing");
-    Require(tess.graphics->tessellation->breakAtInstance && tess.graphics->tessellation->instancePatches == 16u && tess.graphics->tessellation->drawParameters && tess.graphics->tessellation->mergedHull, "tessellation fields mismatch");
+    Require(tess.graphics->tessellation->breakAtInstance && tess.graphics->tessellation->instancePatches == 16u && tess.graphics->tessellation->drawParameters && tess.graphics->tessellation->mergedHull && tess.graphics->tessellation->onChip, "tessellation fields mismatch");
     Require(tess.graphics->drawIndexCount == 300u && tess.graphics->drawInstanceCount == 4u, "tessellation draw counts mismatch");
 }
 
@@ -681,6 +681,11 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     std::vector<JournaledShaderRequest> loaded;
     ShaderRequestJournalLoadStats stats{};
     Require(!LoadShaderRequestJournal(badMagicPath, loaded, &stats) && !stats.headerValid, "bad magic should fail load");
+
+    const auto olderFormatPath = dir / "older_format.journal";
+    WriteRawJournal(olderFormatPath, FileHeaderRaw{ShaderRequestJournalMagic, ShaderRequestJournalFormat - 1u, 0u, 0u, {0u, 0u}}, {});
+    Require(IsShaderRequestJournalFile(olderFormatPath), "older format magic not detected");
+    Require(!LoadShaderRequestJournal(olderFormatPath, loaded, &stats) && loaded.empty() && !stats.headerValid, "an older journal format should fail load");
 
     const auto corruptHashPath = dir / "bad_hash.journal";
     {

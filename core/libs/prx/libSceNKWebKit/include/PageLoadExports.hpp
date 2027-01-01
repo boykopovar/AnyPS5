@@ -103,6 +103,9 @@ using WKPageNavigationPolicyCallbackV1 = void (APS5_VABI*)(const void* page, con
 using WKPageNavigationPolicyCallbackV2 = void (APS5_VABI*)(const void* page, const void* frame, std::uint32_t navigationType, std::uint32_t modifiers, std::int32_t mouseButton,
     const void* originatingFrame, const void* originalRequest, const void* request, const void* listener, const void* userData, const void* clientInfo);
 
+using WKPageResponsePolicyCallbackV0 = void (APS5_VABI*)(const void* page, const void* frame, const void* response, const void* request, const void* listener, const void* userData, const void* clientInfo);
+using WKPageResponsePolicyCallbackV1 = void (APS5_VABI*)(const void* page, const void* frame, const void* response, const void* request, bool canShowMIMEType, const void* listener, const void* userData, const void* clientInfo);
+
 struct WKPageNavigationClientV0 {
     WKPageClientBase base;
     WKPagePolicyCallback decidePolicyForNavigationAction;
@@ -224,13 +227,13 @@ struct WKPagePolicyClientV0 {
     WKPageClientBase base;
     WKPageNavigationPolicyCallbackV0 decidePolicyForNavigationAction_deprecatedForUseWithV0;
     WKPageUnusedCallback decidePolicyForNewWindowAction;
-    WKPageUnusedCallback decidePolicyForResponse_deprecatedForUseWithV0;
+    WKPageResponsePolicyCallbackV0 decidePolicyForResponse_deprecatedForUseWithV0;
     WKPageUnusedCallback unableToImplementPolicy;
 };
 
 struct WKPagePolicyClientV1 : WKPagePolicyClientV0 {
     WKPageNavigationPolicyCallbackV1 decidePolicyForNavigationAction_deprecatedForUseWithV1;
-    WKPageUnusedCallback decidePolicyForResponse;
+    WKPageResponsePolicyCallbackV1 decidePolicyForResponse;
 };
 
 struct WKPagePolicyClientV2 : WKPagePolicyClientV1 {
@@ -290,6 +293,13 @@ void APS5_VABI WKPageLoadAlternateHTMLString(const void* pageRef, const void* ht
 void APS5_VABI WKPageLoadAlternateHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* unreachableURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef);
 void APS5_VABI WKPageLoadDataWithUserData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const void* userDataRef);
+void APS5_VABI WKPageLoadURL(const void* pageRef, const void* urlRef);
+void APS5_VABI WKPageLoadURLWithUserData(const void* pageRef, const void* urlRef, const void* userDataRef);
+void APS5_VABI WKPageLoadURLWithShouldOpenExternalURLsPolicy(const void* pageRef, const void* urlRef, bool shouldOpenExternalURLs);
+void APS5_VABI WKPageLoadURLRequest(const void* pageRef, const void* urlRequestRef);
+void APS5_VABI WKPageLoadURLRequestWithUserData(const void* pageRef, const void* urlRequestRef, const void* userDataRef);
+void APS5_VABI WKPageLoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef);
+void APS5_VABI WKPageLoadFileWithUserData(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringRef, const void* baseURLRef);
 void APS5_VABI WKPageLoadHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadPlainTextString(const void* pageRef, const void* plainTextStringRef);

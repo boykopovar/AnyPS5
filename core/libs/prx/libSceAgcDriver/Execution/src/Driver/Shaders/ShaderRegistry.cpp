@@ -1253,8 +1253,8 @@ std::optional<std::vector<std::uint32_t>> RetargetDriverBlockPointers(std::span<
 #endif
 
 std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderSnapshot& snapshot, std::size_t codeOffset, bool record) {
-    const bool gcnVertex = ShaderRecompiler::GcnGuestShaders() && request.shader.stage == ShaderRecompiler::ShaderStage::Vertex;
-    if (request.shader.stage != ShaderRecompiler::ShaderStage::Compute && !gcnVertex) return nullptr;
+    const bool gcnFetch = ShaderRecompiler::GcnGuestShaders() && (request.shader.stage == ShaderRecompiler::ShaderStage::Vertex || request.shader.stage == ShaderRecompiler::ShaderStage::Local);
+    if (request.shader.stage != ShaderRecompiler::ShaderStage::Compute && !gcnFetch) return nullptr;
     const auto code = request.shader.code;
     if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
     const ShaderRecompiler::SwappcInfo swappc{false, request.context.userDataBaseRegister, static_cast<std::uint32_t>(request.context.userData.size()), request.context.waveSize};
@@ -2239,6 +2239,28 @@ std::optional<ShaderRecompiler::ShaderFloatMode> DispatchFloatMode(const ShaderS
 
 namespace {
 
+std::atomic<std::uint64_t> pushlessPixelVariantsSkipped{0};
+
+}
+
+std::uint64_t PushlessPixelVariantsSkipped() {
+    return pushlessPixelVariantsSkipped.load(std::memory_order_relaxed);
+}
+
+std::vector<ShaderRecompiler::RecompileRequest> RegistrationRequests(const ShaderRecompiler::RecompileRequest& request) {
+    std::vector<ShaderRecompiler::RecompileRequest> requests{request};
+    if (request.context.compute) {
+        requests.push_back(request);
+        requests.back().context.compute->partialThreads = {1, 1, 1};
+    } else if (request.context.pixel && !request.target.fixedPushSlots) {
+        requests.push_back(request);
+        requests.back().layout.pushConstantSizeBytes = 0;
+    }
+    return requests;
+}
+
+namespace {
+
 template<typename TValue>
 std::vector<TValue> ReadHeaderArray(const ShaderSnapshot& snapshot, const TValue* pointer, std::size_t count) {
     if (count == 0) return {};
@@ -2477,14 +2499,17 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
 }
 
 std::vector<PreparedShaders::Entry> PrepareRegistered(RegisteredPreparation& plan) {
-    auto& request = *plan.request;
+    const auto& request = *plan.request;
+    const auto requests = RegistrationRequests(request);
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (profile && request.context.pixel && request.target.fixedPushSlots) pushlessPixelVariantsSkipped.fetch_add(1, std::memory_order_relaxed);
     std::vector<PreparedShaders::Entry> entries;
     ShaderRecompiler::ShaderPreparationContext preparation;
-    const auto append = [&] {
+    const auto append = [&](const ShaderRecompiler::RecompileRequest& variant) {
         PerformanceTimer timing("Shader.PrepareArtifact");
-        entries.push_back({plan.codeOffset, PrepareShaderWithDiagnostics(request, &preparation)});
+        entries.push_back({plan.codeOffset, PrepareShaderWithDiagnostics(variant, &preparation)});
     };
-    append();
+    append(requests.front());
     if (plan.prebuildDevice != nullptr && request.target.registrationModules && request.shader.stage == ShaderRecompiler::ShaderStage::Fragment && LibraryPrebuildEnabled()) {
         try {
             PrebuildStageLibrary(plan.prebuildDevice, {Graphics::ShaderPath::Vertex, 0u, 32u, request.context.waveSize, {}, {}}, request.shader.stage, ShaderRecompiler::RegistrationResult(request, *entries.front().handle), request.layout.pushConstantOffsetBytes, plan.program);
@@ -2492,13 +2517,7 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(RegisteredPreparation& pla
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
     }
-    if (request.context.compute) {
-        request.context.compute->partialThreads = {1, 1, 1};
-        append();
-    } else if (request.context.pixel) {
-        request.layout.pushConstantSizeBytes = 0;
-        append();
-    }
+    for (std::size_t index = 1; index < requests.size(); ++index) append(requests[index]);
     if (plan.registration) {
         for (const auto& entry : entries) {
             if (entry.handle != nullptr) ShaderRecompiler::ReleaseUndrawnResourcePlan(*entry.handle);
@@ -3365,7 +3384,7 @@ std::vector<PreparedGraphicsStage> PrepareLinkedStages(const DrawDecode& decoded
         }
         std::optional<ShaderRecompiler::ShaderVertexStageInfo> vertex;
         try {
-            if (!fragment) vertex = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, nullptr, true, 8u - program.firstUserSgpr);
+            if (!fragment) vertex = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, nullptr, true, program.hiddenUserWords);
         } catch (const std::exception& error) {
             if (!deferUnprepared) throw;
             stages.Defer(*program.snapshot, error.what());

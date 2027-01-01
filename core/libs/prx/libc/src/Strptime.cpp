@@ -325,12 +325,14 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 0, 23, val)) return nullptr;
                 state.hour24 = val;
+                state.hour12 = -1;
                 break;
             }
             case 'I': {
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 1, 12, val)) return nullptr;
                 state.hour12 = val;
+                state.hour24 = -1;
                 break;
             }
             case 'j': {
@@ -354,6 +356,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 break;
             }
             case 'p': {
+                if (state.hour24 > 12) return nullptr;
                 const char* trial = b;
                 if (MatchesCaseInsensitive(trial, "am")) {
                     b = trial;
@@ -363,6 +366,10 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                     state.pmOffset = 12;
                 } else {
                     return nullptr;
+                }
+                if (state.hour24 >= 0) {
+                    state.hour24 = state.hour24 % 12 + state.pmOffset;
+                    state.pmOffset = -1;
                 }
                 break;
             }
@@ -506,6 +513,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 0, 23, val)) return nullptr;
                 state.hour24 = val;
+                state.hour12 = -1;
                 break;
             }
             case 'l': {
@@ -513,6 +521,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 1, 12, val)) return nullptr;
                 state.hour12 = val;
+                state.hour24 = -1;
                 break;
             }
             default: {

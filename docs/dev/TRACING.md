@@ -344,9 +344,10 @@ analysis succeeded. The app's exit is a separate field.
 
 **Open folder** takes one run directory. **Compare folder** selects the second run.
 **Refresh** rescans installed tools. Double-click a row in **Additional Diagnostics** to see its
-details. The Evidence and Raw JSON views show up to 250000 characters. Sanitization masks common
-path, token, identity and environment patterns. Free text and unknown fields may still contain
-personal data. Keep original logs and captures private.
+details. The Evidence and Raw JSON views show up to 250,000 characters. For longer results, a
+notice above the preview gives the full character count. This limit does not affect copying or
+exporting. Sanitization masks common path, token, identity and environment patterns. Free text and
+unknown fields may still contain personal data. Keep original logs and captures private.
 
 ### Built-in investigation guide
 
@@ -363,6 +364,12 @@ python tools/diagnostics.py guide performance --budget-ms 16.667 --compact
 ```
 
 Read `suggested_topics` as investigation leads. A crash workflow can also cover an abort.
+
+On Linux x86-64, C++ termination through the guest runtime prints the thread name and a
+best-effort stack to stderr before aborting. An address such as `app.elf+0x…` identifies
+a file offset in the relinked executable. The frame chain can end early when frame
+pointers are omitted; the separate stack candidates are code addresses, not confirmed
+call frames.
 For example, the missing-function report has a recorded stop and a missing call. Use
 `inspect_finding` for the highest-ranked finding or choose a step from
 `workflows["missing-function"].steps` to inspect recorded calls. Steps are argument arrays.
