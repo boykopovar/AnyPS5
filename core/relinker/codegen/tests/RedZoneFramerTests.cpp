@@ -1,4 +1,5 @@
 #include <codegen/x86/RedZoneFramer.hpp>
+#include <codegen/x86/UnlistedFunctions.hpp>
 #include <algorithm>
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <algorithm>
@@ -2946,6 +2947,79 @@ void refusesRipRelativeIndirectJumpWidening() {
                 "a guard widened across a RIP-relative indirect jump");
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> unlisted(const std::vector<std::uint8_t>& code, const std::vector<Codegen::RedZoneFunction>& listed = {}, const std::vector<Domain::CodeRange>& data = {}) {
+    const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, Base, Base, code.size(), code.size(), 16}};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> found;
+    for (const auto& function : Codegen::FindUnlistedFunctions(code, segments, listed, data)) found.emplace_back(function.Begin - Base, function.End - Base);
+    return found;
+}
+
+using Found = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+void findsFunctionsBetweenPadding() {
+    auto code = padTo({0x31, 0xc0, 0xc3}, 0x10);
+    append(code, {0x89, 0xf8, 0xc3});
+    code = padTo(code, 0x20);
+    require(unlisted(code) == Found{{0, 3}, {0x10, 0x13}}, "functions between int3 padding were not found");
+    require(unlisted(padTo({0xff, 0xcf, 0x75, 0xfc, 0xc3}, 0x10)) == Found{{0, 5}}, "a function that loops to its first instruction was not found");
+    require(unlisted(code, {{Base, Base + 3}}) == Found{{0x10, 0x13}}, "a listed function was reported as unlisted");
+    require(unlisted(code, {}, {{Base + 0x10, Base + 0x20}}) == Found{{0, 3}}, "data was reported as a function");
+}
+
+void splitsFunctionsThatNopsSeparate() {
+    std::vector<std::uint8_t> code{0x31, 0xc0, 0xc3, 0x0f, 0x1f, 0x80, 0, 0, 0, 0, 0x66, 0x0f, 0x1f, 0x44, 0, 0, 0x89, 0xf8, 0xc3};
+    require(unlisted(padTo(code, 0x20)) == Found{{0, 3}, {0x10, 0x13}}, "an aligned function after an exit and nops was not split from the one before it");
+    code[0] = 0x74;
+    code[1] = 0x0e;
+    require(unlisted(padTo(code, 0x20)) == Found{{0, 0x13}}, "a function was split at a block its own branch enters");
+}
+
+void splitsFunctionsAtCallTargets() {
+    std::vector<std::uint8_t> code{0x89, 0xf8, 0xc3, 0x31, 0xc0, 0xc3};
+    code = padTo(code, 0x10);
+    append(code, callTo(0x10, 3));
+    code.push_back(0xc3);
+    require(unlisted(padTo(code, 0x20)) == Found{{0, 3}, {3, 6}, {0x10, 0x16}}, "a function that a call enters was not split from the one before it");
+}
+
+void keepsSwitchCasesInTheirFunction() {
+    std::vector<std::uint8_t> code{0x55, 0x48, 0x89, 0xe5, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x0f, 0x1f, 0x00, 0x31, 0xc0, 0x5d, 0xc3};
+    require(unlisted(padTo(code, 0x20)) == Found{{0, 0x14}}, "an aligned switch case was taken for a function");
+    append(code, {0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, 0x0f, 0x1f, 0x00, 0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3});
+    require(unlisted(padTo(code, 0x30)) == Found{{0, 0x14}, {0x20, 0x26}}, "a function that sets its frame after a switch was not split from it");
+}
+
+void splitsFunctionsEnteredThroughPointers() {
+    std::vector<std::uint8_t> code{0x85, 0xff, 0x74, 0x01, 0xc3, 0x31, 0xc0, 0xc3};
+    require(unlisted(padTo(code, 0x10)) == Found{{0, 8}}, "a function was split at a block its own branch enters");
+    append(code, {0x48, 0x8d, 0x05, 0xf6, 0xff, 0xff, 0xff, 0xc3});
+    require(unlisted(padTo(code, 0x20)) == Found{{0, 5}, {5, 8}}, "a function whose address a lea loads was not split from the one that jumps to it");
+
+    auto file = padTo({0x85, 0xff, 0x74, 0x01, 0xc3, 0x31, 0xc0, 0xc3}, 0x10);
+    append(file, {0x05, 0x10, 0, 0, 0, 0, 0, 0});
+    const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, Base, Base, 0x10, 0x10, 16}};
+    const auto found = Codegen::FindUnlistedFunctions(file, segments, {}, {});
+    require(found.size() == 2 && found[1].Begin == Base + 5 && found[1].End == Base + 8, "a function whose address the file stores was not split from the one that jumps to it");
+}
+
+void splitsFunctionsThatSetTheirFrameAfterAnExit() {
+    std::vector<std::uint8_t> code{0x85, 0xff, 0x75, 0x01, 0xc3, 0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3};
+    require(unlisted(padTo(code, 0x10)) == Found{{0, 5}, {5, 11}}, "a function entered by a tail jump was joined to the one before it");
+}
+
+void endsFunctionsBeforeCodeNothingEnters() {
+    std::vector<std::uint8_t> code{0x31, 0xc0, 0xc3, 0x89, 0xf8, 0xc3};
+    require(unlisted(padTo(code, 0x10)) == Found{{0, 3}}, "unaligned code after an exit that nothing enters was joined to the function before it");
+}
+
+void dropsCodeThatIsNoWholeFunction() {
+    require(unlisted(padTo({0x31, 0xc0, 0x89, 0xf8}, 0x10)).empty(), "code that falls into padding was taken for a function");
+    require(unlisted(padTo({0x31, 0xc0, 0x06, 0xc3}, 0x10)).empty(), "code with an invalid instruction was taken for a function");
+    auto code = padTo({0xc3}, 5);
+    append(code, {0x31, 0xc0, 0xc3});
+    require(unlisted(padTo(code, 0x10)) == Found{{0, 1}}, "unaligned code after padding was taken for a function");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -3090,6 +3164,14 @@ int main() {
         keepsIslandsOffOutOfFunctionJumpTargets();
         refusesHighByteImmediateWriteToIndex();
         refusesRipRelativeIndirectJumpWidening();
+        findsFunctionsBetweenPadding();
+        splitsFunctionsThatNopsSeparate();
+        splitsFunctionsAtCallTargets();
+        keepsSwitchCasesInTheirFunction();
+        splitsFunctionsEnteredThroughPointers();
+        splitsFunctionsThatSetTheirFrameAfterAnExit();
+        endsFunctionsBeforeCodeNothingEnters();
+        dropsCodeThatIsNoWholeFunction();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
