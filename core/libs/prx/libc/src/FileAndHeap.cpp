@@ -1886,6 +1886,9 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
+#ifdef __GLIBC__
+    if (result == 0) stream->NotePositioned();
+#endif
     if (result) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
     else stream->SetLowSurrogate(0);
     return result;

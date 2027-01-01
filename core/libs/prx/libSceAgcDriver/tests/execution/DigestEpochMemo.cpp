@@ -486,7 +486,29 @@ void RunAliases(std::string_view mode) {
     before = GuestMemory::DigestMemoCounted();
     Require(check(), "the first view did not match after a host write needing more than four ranges");
     after = GuestMemory::DigestMemoCounted();
-    if (memo) Require(after.hostWritesAnywhere - before.hostWritesAnywhere == 1 && after.hits == before.hits, "a host write over five views of one backing was not recorded as a write anywhere");
+    if (memo) Require(after.hits - before.hits == 1 && after.hostWritesAnywhere == before.hostWritesAnywhere, "a host write to another part of five views of one backing ended the match");
+    for (std::size_t index = 0; index < 5; ++index) {
+        auto* const written = memory + index * Bytes + offset + GuestMemory::DigestPageBytes + 9;
+        const auto flip = [&] {
+            const GuestArena::HostWrite write(written, 1);
+            *written ^= std::byte{0x20};
+        };
+        flip();
+        before = GuestMemory::DigestMemoCounted();
+        Require(!check(), "a host write through one of five views of one backing was answered from the memo");
+        after = GuestMemory::DigestMemoCounted();
+        if (memo) Require(after.hostWritesOver - before.hostWritesOver == 1, "a host write through one of five views of one backing was not counted as an overlapping host write");
+        flip();
+        Require(check(), "the first view did not match after a host write through one of five views was undone");
+    }
+    {
+        const GuestArena::HostWrite write(memory + 3 * Bytes + offset, 1);
+        before = GuestMemory::DigestMemoCounted();
+        Require(check(), "the first view did not match while a host write was open through one of five views");
+        after = GuestMemory::DigestMemoCounted();
+        if (memo) Require(after.openWrites - before.openWrites == 1 && after.hits == before.hits && !state.HasMatch(), "a match was kept while a host write was open through one of five views");
+    }
+    Require(check(), "the first view did not match after a host write open through one of five views ended");
     pendingBegin = reinterpret_cast<std::uintptr_t>(memory + 4 * Bytes + offset);
     pendingEnd = pendingBegin + length;
     Require(checkPending(), "the first view did not match while a GPU write was pending through one of five views");
@@ -508,6 +530,225 @@ void RunAliases(std::string_view mode) {
     CloseHandle(section);
     std::printf("%s", GuestMemory::DigestMemoReport().c_str());
 }
+
+void RunSpacedAliases(std::string_view mode) {
+    const bool memo = mode != "off";
+    constexpr std::array<std::size_t, 5> slots{0, 1, 5, 8, 11};
+    constexpr std::size_t length = 2 * GuestMemory::DigestPageBytes;
+    constexpr std::size_t middle = Bytes / 2;
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+    Require(section != nullptr, "cannot create the backing of spaced views");
+    auto* const memory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix((slots.back() + 1) * Bytes, 65536));
+    Require(memory != nullptr, "cannot reserve spaced views");
+    for (const auto slot : slots) {
+        GuestArena::GuestArenaMap_nid_postfix(memory + slot * Bytes, Bytes, section, 0, PAGE_READWRITE);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory + slot * Bytes, Bytes, true, true, false);
+    }
+    {
+        const GuestArena::HostWrite fill(memory, Bytes);
+        for (std::size_t index = 0; index < Bytes; ++index) memory[index] = static_cast<std::byte>(index * 3 >> 1);
+    }
+    GuestMemory::BumpCollectEpoch();
+    const auto check = [&](std::byte* checked, GuestMemory::DigestMemo& state) { return GuestMemory::EqualsCommittedDigestsOnce(reinterpret_cast<std::uintptr_t>(checked), length, state, false); };
+    const auto flip = [&](std::byte* written) {
+        const GuestArena::HostWrite write(written, 1);
+        *written ^= std::byte{0x20};
+    };
+    for (const auto checkedSlot : slots) {
+        auto* const checked = memory + checkedSlot * Bytes;
+        GuestMemory::DigestMemo state;
+        state.Reset(reinterpret_cast<std::uintptr_t>(checked), std::span(checked, length));
+        Require(check(checked, state), "a spaced view did not match its digests");
+        for (const auto writtenSlot : slots) {
+            auto* const written = memory + writtenSlot * Bytes + GuestMemory::DigestPageBytes + 9;
+            flip(written);
+            Require(!check(checked, state), "a host write through one spaced view was answered from the memo of another");
+            flip(written);
+            Require(check(checked, state), "a spaced view did not match after a host write through another was undone");
+        }
+    }
+
+    auto* const joined = memory + middle;
+    auto* const apart = memory + 5 * Bytes + middle;
+    GuestMemory::DigestMemo joinedState;
+    GuestMemory::DigestMemo apartState;
+    joinedState.Reset(reinterpret_cast<std::uintptr_t>(joined), std::span(joined, length));
+    apartState.Reset(reinterpret_cast<std::uintptr_t>(apart), std::span(apart, length));
+    Require(check(joined, joinedState) && check(apart, apartState), "the middle of a spaced view did not match its digests");
+    { const GuestArena::HostWrite elsewhere(memory + 9, 1); }
+    auto before = GuestMemory::DigestMemoCounted();
+    Require(check(joined, joinedState), "memory between two joined ranges did not match after a host write beside it");
+    auto after = GuestMemory::DigestMemoCounted();
+    if (memo) Require(after.hostWritesOver - before.hostWritesOver == 1 && after.hits == before.hits, "the closest two of five ranges were not joined");
+    before = GuestMemory::DigestMemoCounted();
+    Require(check(apart, apartState), "memory between two ranges far apart did not match after a host write beside it");
+    after = GuestMemory::DigestMemoCounted();
+    if (memo) Require(after.hits - before.hits == 1, "a host write ended a match between two ranges that are not the closest");
+
+    {
+        GuestAllocations::Mutation mutation;
+        for (const auto slot : slots) mutation.Remove(memory + slot * Bytes);
+    }
+    GuestArena::GuestArenaReset_nid_postfix(memory, (slots.back() + 1) * Bytes);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, (slots.back() + 1) * Bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
+}
+
+void RunManyAliases(std::string_view mode) {
+    const bool memo = mode != "off";
+    constexpr std::size_t Listed = 64;
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+    Require(section != nullptr, "cannot create the backing of many views");
+    auto* const memory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix((Listed + 1) * Bytes, 65536));
+    Require(memory != nullptr, "cannot reserve many views");
+    const auto map = [&](std::size_t index) {
+        GuestArena::GuestArenaMap_nid_postfix(memory + index * Bytes, Bytes, section, 0, PAGE_READWRITE);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory + index * Bytes, Bytes, true, true, false);
+    };
+    for (std::size_t index = 0; index < Listed; ++index) map(index);
+    {
+        const GuestArena::HostWrite fill(memory, Bytes);
+        for (std::size_t index = 0; index < Bytes; ++index) memory[index] = static_cast<std::byte>(index * 5 >> 1);
+    }
+    constexpr std::size_t length = 2 * GuestMemory::DigestPageBytes;
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    GuestMemory::DigestMemo state;
+    state.Reset(address, std::span(memory, length));
+    GuestMemory::BumpCollectEpoch();
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false); };
+    const auto flip = [&](std::byte* written) {
+        const GuestArena::HostWrite write(written, 1);
+        *written ^= std::byte{0x20};
+    };
+    Require(check(), "the first of 64 views did not match its digests");
+    { const GuestArena::HostWrite elsewhere(memory + Bytes - 128, 16); }
+    auto before = GuestMemory::DigestMemoCounted();
+    Require(check(), "the first of 64 views did not match after a host write to another part of the backing");
+    auto after = GuestMemory::DigestMemoCounted();
+    if (memo) Require(after.hits - before.hits == 1, "a host write to another part of 64 views of one backing ended the match");
+    for (std::size_t index = 0; index < Listed; ++index) {
+        auto* const written = memory + index * Bytes + GuestMemory::DigestPageBytes + 9;
+        flip(written);
+        Require(!check(), "a host write through one of 64 views of one backing was answered from the memo");
+        flip(written);
+        Require(check(), "the first of 64 views did not match after a host write through one of them was undone");
+    }
+    map(Listed);
+    Require(check(), "the first of 65 views did not match its digests");
+    { const GuestArena::HostWrite elsewhere(memory + Bytes - 128, 16); }
+    before = GuestMemory::DigestMemoCounted();
+    Require(check(), "the first of 65 views did not match after a host write to another part of the backing");
+    after = GuestMemory::DigestMemoCounted();
+    if (memo) Require(after.hostWritesAnywhere - before.hostWritesAnywhere == 1 && after.hits == before.hits, "a host write over 65 views of one backing was not recorded as a write anywhere");
+    {
+        GuestAllocations::Mutation mutation;
+        for (std::size_t index = 0; index <= Listed; ++index) mutation.Remove(memory + index * Bytes);
+    }
+    GuestArena::GuestArenaReset_nid_postfix(memory, (Listed + 1) * Bytes);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, (Listed + 1) * Bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
+}
+
+void RunRepeatedLargeWrites(std::string_view mode) {
+    const bool memo = mode != "off";
+    const auto backing = [] {
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+        Require(section != nullptr, "cannot create a backing for repeated large writes");
+        return section;
+    };
+    HANDLE first = backing();
+    HANDLE second = backing();
+    auto* const memory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(3 * Bytes, 65536));
+    Require(memory != nullptr, "cannot reserve the views for repeated large writes");
+    const auto map = [&](std::size_t index, HANDLE section) {
+        GuestArena::GuestArenaMap_nid_postfix(memory + index * Bytes, Bytes, section, 0, PAGE_READWRITE);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory + index * Bytes, Bytes, true, true, false);
+    };
+    const auto unmap = [&](std::size_t index) {
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(memory + index * Bytes);
+        }
+        GuestArena::GuestArenaReset_nid_postfix(memory + index * Bytes, Bytes);
+    };
+    const auto touch = [&] { const GuestArena::HostWrite write(memory, Bytes); };
+    const auto flip = [&] {
+        const GuestArena::HostWrite write(memory, Bytes);
+        memory[GuestMemory::DigestPageBytes + 9] ^= std::byte{0x20};
+    };
+    constexpr std::size_t length = 2 * GuestMemory::DigestPageBytes;
+    const auto seen = [&](std::size_t index, const std::string& when) {
+        auto* const view = memory + index * Bytes;
+        const auto address = reinterpret_cast<std::uintptr_t>(view);
+        GuestMemory::DigestMemo state;
+        state.Reset(address, std::span(view, length));
+        const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false); };
+        Require(check(), when + ": the view did not match its digests");
+        for (std::size_t repeat = 0; repeat < 2; ++repeat) {
+            flip();
+            Require(!check(), when + ": a repeated large write was answered from the memo");
+            flip();
+            Require(check(), when + ": the view did not match after a repeated large write was undone");
+        }
+    };
+    const auto unseen = [&](std::size_t index, const std::string& when) {
+        auto* const view = memory + index * Bytes;
+        const auto address = reinterpret_cast<std::uintptr_t>(view);
+        GuestMemory::DigestMemo state;
+        state.Reset(address, std::span(view, length));
+        Require(GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false), when + ": the view did not match its digests");
+        touch();
+        const auto before = GuestMemory::DigestMemoCounted();
+        Require(GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false), when + ": the view did not match after a large write elsewhere");
+        const auto after = GuestMemory::DigestMemoCounted();
+        if (memo) Require(after.hits - before.hits == 1, when + ": a repeated large write to another backing ended the match");
+    };
+
+    map(0, first);
+    GuestMemory::BumpCollectEpoch();
+    touch();
+    const auto listed = GuestMemory::DigestMemoCounted();
+    touch();
+    if (memo) Require(GuestMemory::DigestMemoCounted().reusedListings > listed.reusedListings, "a repeated large write was listed again");
+    seen(0, "one view");
+    map(1, first);
+    seen(1, "a second view mapped after the write was listed");
+    unmap(1);
+    touch();
+    map(1, second);
+    unseen(1, "the second view moved to another backing");
+    unmap(0);
+    map(0, second);
+    seen(1, "the written view moved to the backing of the second");
+    map(2, first);
+    unseen(2, "a view of the backing the written view left");
+
+    auto* const view = memory + Bytes;
+    const auto address = reinterpret_cast<std::uintptr_t>(view);
+    GuestMemory::DigestMemo state;
+    state.Reset(address, std::span(view, length));
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false); };
+    for (std::size_t round = 0; round < 8; ++round) {
+        Require(check(), "the view did not match before a large write from a thread");
+        std::thread([&] { touch(); flip(); }).join();
+        Require(!check(), "a large write from a thread that ended was answered from the memo");
+        std::thread(flip).join();
+    }
+    Require(check(), "the view did not match after the large writes from threads were undone");
+
+    for (std::size_t index = 0; index < 3; ++index) unmap(index);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, 3 * Bytes);
+    for (HANDLE section : {first, second}) {
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+}
+
 void RunAliasReuse(std::string_view mode, bool reuse) {
     const bool memo = mode != "off";
     const bool verifyAliases = std::getenv("APS5_VERIFY_DIGEST_ALIAS_MEMO") != nullptr;
@@ -613,6 +854,9 @@ int main(int argc, char** argv) {
         Run(mode);
 #ifdef _WIN32
         RunAliases(mode);
+        RunSpacedAliases(mode);
+        RunManyAliases(mode);
+        RunRepeatedLargeWrites(mode);
         RunAliasReuse(mode, true);
         RunAliasReuse(mode, false);
 #elif defined(__linux__)

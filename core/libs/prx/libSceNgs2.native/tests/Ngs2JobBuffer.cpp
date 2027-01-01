@@ -545,6 +545,8 @@ static void TestCaptureValidation() {
         });
         Control(fresh, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
         ExpectRejected<std::invalid_argument>(accepted, "a block that does not fit a buffered setup", [&] { AddBlocks(fresh, pcm.data(), 0, {0, 1, 0, 0, 2, 0, 0}); });
+        const Ngs2CustomVoiceChannelMixerParam mixer{{sizeof(mixer), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER}, {}};
+        Require(sceNgs2VoiceControl(configured, &mixer.header) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
         Require(accepted == 0);
         Require(AddBlocks(fresh, pcm.data(), 0, {0, 4, 0, 0, 2, 0, 0}) == SCE_NGS2_OK);
         Require(AddBlocks(configured, pcm.data(), SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND, {0, 2, 0, 0, 0, 0, 0}) == SCE_NGS2_OK);
@@ -554,6 +556,32 @@ static void TestCaptureValidation() {
     };
     for (unsigned grain = 0; grain < 3; ++grain) RenderGrain(setup.system);
     Require(checked == 1 && sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
+static void TestBufferedPortDelay() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto voice = MonoSampler(setup.system);
+    bool accepted = false;
+    unsigned unexpected = 0;
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        Ngs2VoicePortDelayParam delay{{sizeof(delay), 0, SCE_NGS2_VOICE_PARAM_PORT_DELAY}, 0, 0};
+        try { accepted = sceNgs2VoiceControl(voice, &delay.header) == SCE_NGS2_OK; }
+        catch (const std::runtime_error&) {}
+        if (!accepted) return;
+        delay.num_samples = 1;
+        ExpectRejected<std::runtime_error>(unexpected, "a nonzero port delay", [&] { sceNgs2VoiceControl(voice, &delay.header); });
+        delay.num_samples = 0;
+        delay.port = 0xffffffffu;
+        ExpectRejected<std::invalid_argument>(unexpected, "a delay on a missing port", [&] { sceNgs2VoiceControl(voice, &delay.header); });
+    };
+    RenderGrain(setup.system);
+    Require(accepted && unexpected == 0);
+    RenderGrain(setup.system);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
     ResetBuffers(firstBuffer);
 }
 
@@ -1235,6 +1263,115 @@ static void TestBufferedReverbControls() {
     Require(std::any_of(killed.samples.end() - 64, killed.samples.end(), [](float sample) { return sample != 0.0f; }));
 }
 
+static std::uintptr_t CustomSubmixer(const PeerSystem& setup, std::uint32_t moduleId) {
+    Ngs2CustomSubmixerRackOption option{};
+    auto& common = option.custom_rack_option.rack_option;
+    common.size = sizeof(option);
+    common.max_grain_samples = 512;
+    common.max_voices = 1;
+    common.max_matrices = 1;
+    common.max_ports = 1;
+    option.custom_rack_option.num_buffers = 1;
+    option.custom_rack_option.state_size = 16;
+    option.custom_rack_option.num_modules = 1;
+    option.custom_rack_option.module[0].module_id = moduleId;
+    option.max_channels = 1;
+    option.max_inputs = 1;
+    Ngs2ContextBufferInfo query{};
+    Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, &common, &query) == SCE_NGS2_OK);
+    const auto buffer = Buffer(query);
+    std::uintptr_t rack = 0;
+    Require(TestRackCreate(setup.system, SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, &common, &buffer, &rack) == SCE_NGS2_OK);
+    const auto voice = Voice(rack);
+    Control(voice, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 1, 1, 0, 0});
+    Patch(voice, setup.master);
+    return voice;
+}
+
+template <typename TControl>
+static void RequireBufferedModuleControl(std::uint32_t moduleId, TControl moduleControl) {
+    static const auto pcm = [] {
+        std::array<std::int16_t, 64> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) values[i] = static_cast<std::int16_t>((i * 7919 % 4001) * 4 - 8000);
+        return values;
+    }();
+    const auto build = [&](const PeerSystem& setup) {
+        const auto source = MonoSampler(setup.system);
+        const auto voice = CustomSubmixer(setup, moduleId);
+        Patch(source, voice);
+        Require(AddBlocks(source, pcm.data(), 0, {0, sizeof(pcm), 0xffffffffu, 0, 64, 0, 0}) == SCE_NGS2_OK);
+        Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        const auto control = [voice, moduleControl](unsigned tick) {
+            if (tick == 2 || tick == 6) moduleControl(voice, tick == 2);
+        };
+        return std::pair{voice, control};
+    };
+    const auto between = RunControls(false, 10, build);
+    const auto during = RunControls(true, 10, build);
+    Require(!std::equal(between.samples.begin(), between.samples.begin() + 3 * 64, between.samples.end() - 3 * 64));
+    Require(during.samples == between.samples);
+}
+
+static void TestBufferedCustomChannelMixer() {
+    RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, [](std::uintptr_t voice, bool first) {
+        Ngs2CustomVoiceChannelMixerParam mixer{};
+        mixer.level[0][0] = first ? 0.5f : 0.25f;
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER, mixer);
+    });
+    for (std::uint16_t size = 0; size < sizeof(Ngs2VoiceParamHeader); ++size) {
+        RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, [size](std::uintptr_t voice, bool first) {
+            if (first) {
+                Ngs2CustomVoiceChannelMixerParam mixer{};
+                mixer.level[0][0] = 0.5f;
+                Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER, mixer);
+                return;
+            }
+            const Ngs2VoiceParamHeader header{size, 0, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER};
+            Require(sceNgs2VoiceControl(voice, &header) == SCE_NGS2_OK);
+        });
+    }
+}
+
+static void TestBufferedCustomFilter() {
+    RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_FILTER, [](std::uintptr_t voice, bool first) {
+        Ngs2CustomVoiceFilterParam filter{};
+        filter.type = 1;
+        filter.param.fcq.frequency = first ? 800.0f : 3000.0f;
+        filter.param.fcq.q = 0.707f;
+        filter.param.fcq.level = 1.0f;
+        auto bad = filter;
+        bad.type = 12;
+        bad.header = {sizeof(bad), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER};
+        Require(sceNgs2VoiceControl(voice, &bad.header) == SCE_NGS2_ERROR_INVALID_FILTER_TYPE);
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER, filter);
+    });
+}
+
+static void TestBufferedCustomReverb() {
+    RequireBufferedModuleControl(SCE_NGS2_CUSTOM_MODULE_ID_REVERB, [](std::uintptr_t voice, bool first) {
+        Ngs2ReverbI3DL2Param room{};
+        room.wet = first ? 0.75f : 0.25f;
+        room.dry = first ? 0.5f : 0.125f;
+        room.decay_time = 1.5f;
+        room.decay_hf_ratio = 0.8f;
+        room.reflections_delay = 0.001f;
+        room.reverb_delay = 0.002f;
+        room.diffusion = room.density = 100.0f;
+        room.hf_reference = 5000.0f;
+        Ngs2ReverbVoiceI3DL2Param bad{{sizeof(bad), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB}, room};
+        bad.i3dl2.wet = std::nanf("");
+        bool threw = false;
+        try {
+            sceNgs2VoiceControl(voice, &bad.header);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB, Ngs2ReverbVoiceI3DL2Param{{}, room});
+    });
+}
+
 static void TestBufferedExitLoop() {
     static const auto pcm = [] {
         std::array<std::int16_t, 192> values{};
@@ -1378,7 +1515,11 @@ int main(int argc, char** argv) {
     TestBlockQueueRace();
     if (!Ps4Library) { TestScheduledPcmReset(); ++cases; }
     TestBufferedEmptyMatrixLevels();
-    cases += 8;
+    TestBufferedPortDelay();
+    TestBufferedCustomChannelMixer();
+    TestBufferedCustomFilter();
+    TestBufferedCustomReverb();
+    cases += 12;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
     return 0;
 }
