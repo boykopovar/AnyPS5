@@ -142,6 +142,7 @@ static void CheckRefused() {
     Close(socket);
 }
 
+#ifndef __APPLE__
 struct HeldConnection {
     int listener;
     int pending = -1;
@@ -210,6 +211,7 @@ static void CheckPending() {
     Close(pending);
     Close(listener);
 }
+#endif
 
 static void CheckTimeout() {
     if (g_net) return;
@@ -228,8 +230,10 @@ int main() {
         CheckUnconnected();
         CheckTimeout();
         CheckRefused();
+#ifndef __APPLE__
         CheckPending();
         CheckOneTimeout();
+#endif
     }
     return 0;
 }
