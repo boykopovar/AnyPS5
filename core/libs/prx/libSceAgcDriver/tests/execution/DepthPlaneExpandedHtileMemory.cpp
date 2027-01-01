@@ -183,7 +183,13 @@ public:
         stencils.assign(Texels, 0u);
     }
 
+    void ExpectClearDepth() { depths.assign(Texels, Encode(1.0f)); }
     void ExpectClearStencil() { stencils.assign(Texels, 0u); }
+
+    void TakeStencilOf(const Target& other) {
+        surface.stencil = other.surface.stencil;
+        stencils = other.stencils;
+    }
 
     void ExpectPlane(float depth) { depths.assign(Texels, Encode(depth)); }
 
@@ -308,7 +314,8 @@ void TestPartlyExpanded(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     Target target(device, shaders, kind, kind.Expanded());
     target.Write(17);
     target.SetHtile(3, word);
-    target.ExpectClear();
+    target.ExpectClearDepth();
+    if (kind.htileStencil && (word & 0x300u) != 0x300u) target.ExpectClearStencil();
     target.Expect("with one HTILE word " + std::to_string(word & 0xfu) + " that is not expanded");
 }
 
@@ -318,6 +325,17 @@ void TestCompressedStencil(AgcDriver::VulkanDevice& device, const DepthFastClear
     target.SetHtile(3, kind.Expanded() & ~0x200u);
     target.ExpectClearStencil();
     target.Expect("with one HTILE word whose stencil is compressed");
+}
+
+void TestOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind, bool cleared) {
+    Target target(device, shaders, kind, cleared ? ClearedHtile : kind.Expanded());
+    Target other(device, shaders, kind, kind.Expanded());
+    target.Write(29);
+    other.Write(31);
+    target.DrawOver(Whole, 0.75f, 3);
+    target.DrawOver(Across, 0.25f, 1);
+    target.TakeStencilOf(other);
+    target.Expect(std::string("through a first binding beside another stencil plane behind ") + (cleared ? "cleared" : "expanded") + " HTILE");
 }
 
 void TestUnderDrawnSurface(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind, bool drawn) {
@@ -357,6 +375,35 @@ void TestFailedLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     target.Expect("after a first draw that could not read it");
 }
 
+std::uint32_t flushesBeforeFailure = 0;
+void (*deviceFlush)(std::uint64_t, std::size_t) = nullptr;
+
+void FailInHtile(std::uint64_t address, std::size_t bytes) {
+    if (address < failingAddress + HtileBytes && failingAddress < address + bytes && flushesBeforeFailure-- == 0u) throw std::bad_alloc();
+    deviceFlush(address, bytes);
+}
+
+void TestFailedHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind) {
+    for (std::uint32_t flushes = 0;; ++flushes) {
+        Target target(device, shaders, kind, kind.Expanded());
+        target.Write(37);
+        failingAddress = target.Htile();
+        flushesBeforeFailure = flushes;
+        deviceFlush = AgcDriver::GuestMemory::CurrentFlushHook();
+        AgcDriver::GuestMemory::SetFlushHook(&FailInHtile);
+        bool failed = false;
+        try {
+            static_cast<void>(target.Draw({}));
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        AgcDriver::GuestMemory::SetFlushHook(deviceFlush);
+        Require(failed || flushes != 0u, std::string("the injected failure never reached the HTILE of the ") + kind.name);
+        target.Expect("after a first draw that could not read its HTILE");
+        if (!failed) return;
+    }
+}
+
 void Run(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind) {
     TestFirstDraw(device, shaders, kind);
     TestFirstTest(device, shaders, kind);
@@ -366,11 +413,16 @@ void Run(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& 
     TestPartlyExpanded(device, shaders, kind, ClearedHtile);
     TestPartlyExpanded(device, shaders, kind, CompressedHtile);
     if (kind.htileStencil) TestCompressedStencil(device, shaders, kind);
+    if (kind.Stencil()) {
+        TestOtherStencil(device, shaders, kind, false);
+        TestOtherStencil(device, shaders, kind, true);
+    }
     if (kind.TexelBytes() == 4u) {
         TestUnderDrawnSurface(device, shaders, kind, false);
         TestUnderDrawnSurface(device, shaders, kind, true);
     }
     TestFailedLoad(device, shaders, kind);
+    TestFailedHtile(device, shaders, kind);
 }
 
 }

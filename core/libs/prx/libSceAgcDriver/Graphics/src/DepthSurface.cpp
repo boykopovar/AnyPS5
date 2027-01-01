@@ -2753,6 +2753,7 @@ public:
     }
 
     VkImageAspectFlags unloadedPlanes = 0;
+    VkImageAspectFlags undecidedPlanes = 0;
     bool writtenSinceClear = false;
     bool stencilWrittenSinceClear = false;
     bool stencilStale = false;
@@ -6809,9 +6810,9 @@ VkImageAspectFlags startsFromMemory(const Context& context, const DepthTarget& t
     GuestMemory::ReadCommittedUnsynced(target.htileAddress, std::as_writable_bytes(std::span(words)));
     auto expanded = ~std::uint32_t{0};
     for (const auto word : words) expanded &= word;
-    if ((expanded & 0xfu) != 0xfu) return 0;
+    const bool depth = (expanded & 0xfu) == 0xfu;
     const bool stencil = stencilMirrorable(target) && (!target.htileStencil || (expanded & 0x300u) == 0x300u) && usable(target.stencilAddress, 1u);
-    return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    return (depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
 }
 
 void storeResultsOverPlane(const DepthTarget& target) {
@@ -6856,7 +6857,9 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     settleUntouchedPages(*surface);
     const bool depthCleared = created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     const bool unorm16 = aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT) == 2u;
-    const auto fromMemory = created && !depthCleared && (supplied & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u ? startsFromMemory(context, target) & ~(supplied | clearAspects) : 0u;
+    if (created && !depthCleared) surface->undecidedPlanes = VK_IMAGE_ASPECT_DEPTH_BIT | (surface->StencilMirrorable() ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    surface->undecidedPlanes &= ~(supplied | clearAspects);
+    const auto fromMemory = surface->undecidedPlanes != 0u ? startsFromMemory(context, target) & surface->undecidedPlanes : 0u;
     surface->unloadedPlanes |= fromMemory;
     if (created && retiled) surface->unloadedPlanes |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (mirrorable(target)) {
@@ -6868,6 +6871,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
         if (!stencilResized) surface->StoreForeignStencil(stencilCleared);
         surface->SyncStencilForDraw(stencilResource(target));
     }
+    surface->undecidedPlanes = 0u;
     surface->TakeStencilStorage(stencilCleared);
     surface->ApplyFastClear();
     if (takesClear) surface->shaderClearSettled = !depthWritten;
