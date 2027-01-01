@@ -1,5 +1,6 @@
 #include "prx/libSceJson/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
@@ -178,13 +179,31 @@ void CountOpenedReads(std::uintptr_t, std::uintptr_t) {
 }
 
 void CheckTrappedPage(GuardedPages& pages) {
-    const auto address = reinterpret_cast<std::uintptr_t>(pages.mapped);
-    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages.mapped, pages.pageSize);
-    if (!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, pages.pageSize) || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountOpenedReads)) {
-        std::fprintf(stderr, "read traps are not available, trapped page not checked\n");
+#ifdef _WIN32
+    constexpr std::size_t blockBytes = 65536;
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) {
+        std::fprintf(stderr, "trapped page not checked: there is no guest arena\n");
         return;
     }
-    auto* value = reinterpret_cast<Value*>(pages.mapped);
+    auto* const page = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(blockBytes, blockBytes));
+    CHECK(page != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(page, blockBytes, PAGE_READWRITE, blockBytes);
+    std::memset(page, 0xa5, blockBytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(page);
+#else
+    auto* const page = pages.mapped;
+    const auto address = reinterpret_cast<std::uintptr_t>(page);
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page, pages.pageSize);
+    if (!GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, pages.pageSize)) {
+        std::fprintf(stderr, "trapped page not checked: the write watch does not cover the page\n");
+        return;
+    }
+#endif
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&CountOpenedReads)) {
+        std::fprintf(stderr, "trapped page not checked: read traps are not available\n");
+        return;
+    }
+    auto* value = reinterpret_cast<Value*>(page);
     _ZN3sce4Json5ValueC1Ev_nid_no_patch(value);
     const auto trapped = [&](auto&& call) {
         openedReads = 0;
@@ -202,10 +221,16 @@ void CheckTrappedPage(GuardedPages& pages) {
     trapped([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(value); });
     CHECK(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(value) == TypeNull);
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(value);
-    auto* root = reinterpret_cast<RootParam*>(pages.mapped + 128);
+    auto* root = reinterpret_cast<RootParam*>(page + 128);
     _ZN3sce4Json9RootParamC1Ev_nid_no_patch(root);
     trapped([&] { _ZN3sce4Json9RootParamD1Ev_nid_no_patch(root); });
-    CHECK(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pages.mapped, pages.pageSize));
+#ifdef _WIN32
+    GuestArena::GuestArenaReset_nid_postfix(page, blockBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(page, blockBytes);
+#else
+    CHECK(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page, pages.pageSize));
+#endif
+    std::puts("trapped page checked");
 }
 
 }

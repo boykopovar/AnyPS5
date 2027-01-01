@@ -1039,7 +1039,13 @@ private:
     void dropLateAudio() {
         if (audio.stream < 0) return;
         const auto now = presentationClock.Now();
-        while (!audio.frames.empty() && !cancelledLoop(audio.frames.front().epoch) && (audio.frames.front().epoch < clockEpoch || static_cast<double>(audio.frames.front().info.timestamp) <= now)) recycleFront(audio);
+        const auto current = std::max(minEpoch, clockEpoch);
+        while (!audio.frames.empty()) {
+            const auto& frame = audio.frames.front();
+            if (cancelledLoop(frame.epoch) || (video.stream >= 0 && frame.epoch > current)) break;
+            if (frame.epoch >= current && static_cast<double>(frame.info.timestamp) > now) break;
+            recycleFront(audio);
+        }
     }
 
     bool demuxerSaturated() const {

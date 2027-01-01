@@ -1,8 +1,11 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -20,7 +23,44 @@ static std::filesystem::path VerbatimPath(const std::filesystem::path& path) {
     return verbatim;
 }
 
+static void CheckInaccessibleMemory() {
+    char name[] = "EXECVP_ABSENT_BINARY";
+    char* arguments[] = {name, nullptr};
+    auto* const unmappedText = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    auto* const unmappedArray = reinterpret_cast<char* const*>(std::uintptr_t{0x10});
+    char* badEntry[] = {name, unmappedText, nullptr};
+    const auto faults = [](const char* path, char* const* argv, char* const* envp) {
+        const auto refused = [](auto call) {
+            *__error_nid_postfix() = 0;
+            return call() == -1 && *__error_nid_postfix() == 14;
+        };
+        return refused([&] { return execve_nid_postfix(path, argv, envp); }) &&
+               (envp != nullptr || (refused([&] { return execv_nid_postfix(path, argv); }) && refused([&] { return execvp_nid_postfix(path, argv); })));
+    };
+    Require(faults(unmappedText, arguments, nullptr));
+    Require(faults(name, unmappedArray, nullptr));
+    Require(faults(name, badEntry, nullptr));
+    Require(faults(name, arguments, unmappedArray));
+    Require(faults(name, arguments, badEntry));
+
+    GuardedBuffer strings;
+    char* const edge = strings.At<char>(4);
+    std::memcpy(edge, "abc", 4);
+    char* edgeEntries[] = {edge, nullptr};
+    Require(execve_nid_postfix(name, edgeEntries, edgeEntries) == -1 && *__error_nid_postfix() == 2);
+    edge[3] = 'd';
+    Require(faults(name, edgeEntries, nullptr));
+    Require(faults(edge, arguments, nullptr));
+
+    GuardedBuffer vectors;
+    char** const unterminated = vectors.At<char*>(1);
+    unterminated[0] = name;
+    Require(faults(name, unterminated, nullptr));
+    Require(faults(name, arguments, unterminated));
+}
+
 int main() {
+    CheckInaccessibleMemory();
     char name[] = "EXECVP_ABSENT_BINARY";
     char* arguments[] = {name, nullptr};
     char unpairedEntry[] = "EXECVP_SECOND_STAGE";

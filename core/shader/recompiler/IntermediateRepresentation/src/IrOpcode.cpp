@@ -502,7 +502,7 @@ constexpr std::array<OpcodeMeta, static_cast<std::size_t>(IrOpcode::Count)> Meta
     makeMeta("SwizzleU32", U32, U32, U32, U1),
     makeMeta("ImageQueryDimensions", U32x4, ImageResource, ImageAddress, U1),
     makeMeta("ImageQueryLod", U32x4, ImageResource, SamplerResource, ImageAddress, U1),
-    makeMeta("ImageRead", U32x4, ImageResource, ImageAddress, U1),
+    makeMeta("ImageRead", U32x4, ImageResource, ImageAddress, U32x4, U1),
     makeMeta("ImageWrite", Void, ImageResource, ImageAddress, U32x4, U1),
     makeMeta("ImageSampleRaw", U32x4, ImageResource, SamplerResource, ImageAddress, U1),
     makeMeta("ImageGatherRaw", U32x4, ImageResource, SamplerResource, ImageAddress, U1),
