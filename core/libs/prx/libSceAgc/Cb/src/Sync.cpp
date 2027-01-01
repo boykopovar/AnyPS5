@@ -11,6 +11,7 @@
 extern "C" {
 
 std::uint32_t* APS5_VABI sceAgcCbNop_nid_postfix(CommandBuffer* buf, std::uint32_t sizeInDwords) {
+    if (buf != nullptr && sizeInDwords == 0) return nullptr;
     return Agc::Command::WriteNop(buf, sizeInDwords, __func__);
 }
 

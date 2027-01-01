@@ -191,7 +191,7 @@ int main() {
     Reject([&] { AgcDriver::Pm4::Validate(contextStateCount4, 0); });
 
     auto* savedCursor = buffer.cursor_up;
-    Reject([&] { sceAgcCbNop_nid_postfix(&buffer, 0); });
+    Require(sceAgcCbNop_nid_postfix(&buffer, 0) == nullptr);
     Require(buffer.cursor_up == savedCursor);
     Reject([&] { sceAgcSetNop(&buffer, 0); });
     Require(buffer.cursor_up == savedCursor);
