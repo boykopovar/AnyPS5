@@ -67,6 +67,7 @@
 #include "prx/libkernel/Socket/include/PendingConnect.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
+#include "prx/libkernel/Socket/include/WindowsPoll.hpp"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -923,7 +924,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
         if (remaining < 1000000) return false;
         timeout = static_cast<INT>(std::min<std::uint64_t>(remaining / 1000000, timeout));
     }
-    if (WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), timeout) == SOCKET_ERROR)
+    if (GuestSockets::PollWithRefusals(entries.data(), entries.size(), timeout) == SOCKET_ERROR)
         throw std::runtime_error("equeue wait: WSAPoll failed, guest errno " + std::to_string(NativeError()));
     TimedWait::ReapDeliveryDrain();
 #elif defined(__APPLE__)
@@ -2247,7 +2248,7 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
-    if (WSAPoll(&entry, 1, 0) <= 0 && !sendShut) return false;
+    if (GuestSockets::PollWithRefusals(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (write && socket->type == 1 && socket->family != GuestUnix && (entry.revents & POLLERR) == 0) entry.revents = static_cast<SHORT>(entry.revents & ~POLLHUP);
 #elif defined(__APPLE__)
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : POLLIN), 0};
@@ -2468,7 +2469,7 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
             native[index].fd = NeverConnectedStream(*held[index]) && !ReceiveShut(*held[index]) ? -1 : held[index]->value;
 #endif
 #ifdef _WIN32
-        result = WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice);
+        result = GuestSockets::PollWithRefusals(native.data(), native.size(), slice);
 #else
         result = ::poll(native.data(), static_cast<nfds_t>(native.size()), slice);
 #endif
@@ -4895,7 +4896,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         if (!native.empty()) {
             for (auto& request : native) request.revents = 0;
 #ifdef _WIN32
-            if (WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice) < 0) return Fail(NativeError());
+            if (GuestSockets::PollWithRefusals(native.data(), native.size(), slice) < 0) return Fail(NativeError());
 #else
             if (::poll(native.data(), static_cast<nfds_t>(native.size()), slice) < 0) return Fail(NativeError());
 #endif
