@@ -162,7 +162,7 @@ static void Document() {
     Require(_ZNK3sce4Json5Value9getStringEv_nid_no_patch(&Element(b, 0)) == _ZN3sce4Json5Value12s_nullstringE_nid_no_patch);
     Require(_ZNK3sce4Json5Value7getRootEv_nid_no_patch(&Element(b, 7)) == &root);
     Require(Serialize(root) ==
-        "{\"a\":{\"k\":18446744073709551615,\"m\":-9223372036854775807,\"n\":-9223372036854775808},"
+        "{\"a\":{\"k\":18446744073709551615,\"m\":-9223372036854775807,\"n\":-9223372036854775807.999900},"
         "\"b\":[1,-2,0.500000,100,true,false,null,\"s\xc3\xa9\xf0\x9f\x98\x80\\/\"],\"c\":\"x\"}");
     String out = EmptyString();
     _ZNK3sce4Json5Value8toStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&Element(b, 7), &out);
@@ -183,6 +183,19 @@ static void Document() {
     Require(Serialize(copy).find("null,\"s") == std::string::npos && Serialize(copy).find("-1.250000") != std::string::npos);
     FreeString(key);
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(&copy);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&root);
+}
+
+static void RealFormatting() {
+    Value root {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&root);
+    Require(Parse(root, "[0.0078125,-0.0078125,-0.0,1e23]") == 0);
+    Require(Serialize(root) == "[0.007813,-0.007813,-0,99999999999999991611391]");
+
+    String out = MakeString("value=");
+    _ZNK3sce4Json5Value8toStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&Element(root, 3), &out);
+    Require(std::string(Text(&out), out.size) == "value=99999999999999991611391");
+    FreeString(out);
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(&root);
 }
 
@@ -728,6 +741,7 @@ int main() {
     _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
     Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKc_nid_no_patch(&value, "missing.json") == ErrorFileBufferSize);
     Document();
+    RealFormatting();
     ScalarConstructors();
     ScalarReferences();
     NullAccess();

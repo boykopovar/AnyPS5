@@ -55,6 +55,22 @@ static void Exercise(int descriptor) {
     Require(sceNetSetsockopt(descriptor, 41, 28, &enabled, sizeof(enabled)) == static_cast<int>(0x8041012au) && *sceNetErrnoLoc() == 42);
 }
 
+static void ExerciseDontFragment(int descriptor, int type) {
+    const int enabled = 1;
+    Require(sceNetSetsockopt(descriptor, 41, 62, &enabled, sizeof(enabled)) == 0);
+    int output = -1;
+    std::uint32_t length = sizeof(output);
+    Require(sceNetGetsockopt(descriptor, 41, 62, &output, &length) == 0);
+    Require(length == sizeof(output) && output == (type == 1 ? 0 : 1));
+    for (const std::uint32_t huge : {0x80000000u, UINT32_MAX}) {
+        output = 0x5a5a5a5a;
+        length = huge;
+        Require(sceNetGetsockopt(descriptor, 41, 62, &output, &length) == static_cast<int>(0x80410116u) && *sceNetErrnoLoc() == 22);
+        Require(length == huge && output == 0x5a5a5a5a);
+        Require(sceNetSetsockopt(descriptor, 41, 62, &enabled, huge) == static_cast<int>(0x80410116u) && *sceNetErrnoLoc() == 22);
+    }
+}
+
 static void DualStack(int receiver, int type) {
     const int disabled = 0;
     Require(sceNetSetsockopt(receiver, 41, 27, &disabled, sizeof(disabled)) == 0);
@@ -188,6 +204,7 @@ int main() {
         if (descriptor < 0 && (*sceNetErrnoLoc() == 43 || *sceNetErrnoLoc() == 47)) return 77;
         Require(descriptor >= 0);
         Exercise(descriptor);
+        ExerciseDontFragment(descriptor, type);
         DualStack(descriptor, type);
         Require(sceNetSocketClose(descriptor) == 0);
     }

@@ -17,6 +17,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__) && defined(__x86_64__)
+namespace LibcCrashReport {
+void TerminateStack() noexcept;
+}
+#endif
+
 #ifdef __APPLE__
 namespace {
 
@@ -120,6 +126,9 @@ const char* CaughtWhat(const char** typeName) {
 }
 
 [[noreturn]] static void DefaultTerminate() {
+#if defined(__linux__) && defined(__x86_64__)
+    LibcCrashReport::TerminateStack();
+#endif
     if (globals.caught && Native(globals.caught->unwind.exception_class)) {
         const char* typeName = nullptr;
         const char* what = CaughtWhat(&typeName);
@@ -142,6 +151,9 @@ const char* CaughtWhat(const char** typeName) {
 inline std::atomic<void(*)()> terminateHandler {DefaultTerminate};
 [[noreturn]] void InvokeTerminate(void (*handler)()) {
     const bool runtimeHandler = handler == nullptr || handler == DefaultTerminate || handler == std::abort;
+#if defined(__linux__) && defined(__x86_64__)
+    if (handler != DefaultTerminate) LibcCrashReport::TerminateStack();
+#endif
     if (runtimeHandler) LibcRunReportTerminate_nid_no_patch(CaughtWhat(nullptr));
     try { if (handler) handler(); } catch (...) {}
     if (!runtimeHandler) LibcRunReportTerminate_nid_no_patch(CaughtWhat(nullptr));
@@ -697,6 +709,9 @@ void APS5_VABI __cxa_end_catch_nid_postfix() {
 [[noreturn]] void APS5_VABI __cxa_rethrow_nid_no_patch() {
     using namespace LibcException;
     auto* header = globals.caught;
+#ifdef __APPLE__
+    if (!header && abi::__cxa_current_exception_type()) abi::__cxa_rethrow();
+#endif
     if (!header) Terminate();
 #ifdef __APPLE__
     if (header->hostCatch) RethrowHostCatch();
