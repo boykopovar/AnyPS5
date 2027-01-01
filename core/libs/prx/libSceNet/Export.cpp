@@ -152,6 +152,7 @@ constexpr int NET_EHOSTUNREACH = 65;
 constexpr int NET_ENOTINIT = 200;
 constexpr int NET_ENODATA = 0xA4;
 constexpr int NET_ERROR_BASE = static_cast<int>(0x80410100u);
+constexpr int NET_RESOLVER_EBUSY = 221;
 constexpr int NET_ERROR_RESOLVER_ENODNS = static_cast<int>(0x804101E1u);
 constexpr int NET_CONFIG_ERROR_INVALID_ADDRESS = static_cast<int>(0x8041130Eu);
 constexpr int NET_CONFIG_ERROR_NO_ROUTE = static_cast<int>(0x8041130Cu);
@@ -707,6 +708,16 @@ struct LookupGeneration {
     bool Aborted() const { return abortCount && *abortCount != aborts; }
 };
 
+struct HostLookup {
+    int result = 0;
+    std::vector<std::array<std::uint8_t, 16>> addresses;
+};
+
+struct PendingLookup {
+    std::future<HostLookup> found;
+    void* address = nullptr;
+};
+
 struct Resolver {
     std::uint64_t identity = 0;
     int error = 0;
@@ -716,6 +727,7 @@ struct Resolver {
     bool abort_aton = false;
     std::uint64_t completions = 0;
     bool hangup = false;
+    std::shared_ptr<PendingLookup> pending;
 };
 FlatSortedMap<int, Resolver> g_resolvers;
 std::uint64_t g_nextResolverIdentity = 1;
@@ -962,10 +974,30 @@ int set_kernel_timeout(int descriptor, int optname, const void* value, std::uint
     return 0;
 }
 
+void finish_async_lookup(Resolver& resolver, int error) {
+    resolver.pending.reset();
+    resolver.error = error;
+    resolver.hangup = error == (NET_ERROR_BASE | NET_EINTR);
+    ++resolver.completions;
+    g_cv.NotifyAll();
+}
+
+void deliver_async_lookup(Resolver& resolver) {
+    if (!resolver.pending || resolver.pending->found.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    const auto pending = resolver.pending;
+    const auto lookup = pending->found.get();
+    int error = 0;
+    if (lookup.result != 0 || lookup.addresses.empty()) error = NET_ERROR_RESOLVER_ENODNS;
+    else if (!GuestCopyOut_nid_no_patch(pending->address, lookup.addresses.front().data(), sizeof(std::uint32_t))) error = NET_ERROR_BASE | NET_EFAULT;
+    finish_async_lookup(resolver, error);
+}
+
 int begin_lookup(int rid, bool Resolver::*preservedAbort, LookupGeneration& generation) {
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
+    deliver_async_lookup(resolver->second);
+    if (resolver->second.pending) return fail(NET_RESOLVER_EBUSY);
     generation = {resolver->second.identity, *resolver->second.aborts, resolver->second.aborts};
     if (std::exchange(resolver->second.*preservedAbort, false)) {
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;
@@ -986,8 +1018,7 @@ int end_lookup(int rid, const LookupGeneration& generation, int error) {
 }
 
 template<class TWork>
-auto run_abortable_lookup(const LookupGeneration& generation, TWork work) -> std::optional<decltype(work())> {
-    constexpr auto slice = std::chrono::milliseconds(10);
+auto start_lookup(TWork work) -> std::future<decltype(work())> {
     const auto task = std::make_shared<std::packaged_task<decltype(work())()>>(std::move(work));
     auto found = task->get_future();
     try {
@@ -995,6 +1026,13 @@ auto run_abortable_lookup(const LookupGeneration& generation, TWork work) -> std
     } catch (const std::system_error&) {
         (*task)();
     }
+    return found;
+}
+
+template<class TWork>
+auto run_abortable_lookup(const LookupGeneration& generation, TWork work) -> std::optional<decltype(work())> {
+    constexpr auto slice = std::chrono::milliseconds(10);
+    auto found = start_lookup(std::move(work));
     while (found.wait_for(slice) == std::future_status::timeout) {
         if (generation.Aborted()) return std::nullopt;
 #ifdef _WIN32
@@ -1008,10 +1046,7 @@ int complete_async_lookup(int rid, const LookupGeneration& generation, int error
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
-    resolver->second.error = error;
-    resolver->second.hangup = error == (NET_ERROR_BASE | NET_EINTR);
-    ++resolver->second.completions;
-    g_cv.NotifyAll();
+    finish_async_lookup(resolver->second, error);
     return 0;
 }
 
@@ -4453,6 +4488,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         std::vector<Watch> watches;
         std::vector<Watch> kernelWatches;
         bool lookupCompleted = false;
+        bool lookupPending = false;
         {
             std::lock_guard lk(g_mutex);
             if (g_epolls.count(eid) == 0) return fail(NET_EBADF);
@@ -4460,7 +4496,9 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             const auto registration = g_epoll_socks.find(eid);
             if (registration != g_epoll_socks.end()) {
                 for (const auto& entry : registration->second) {
-                    if (g_resolvers.count(entry.first) != 0) {
+                    if (const auto resolver = g_resolvers.find(entry.first); resolver != g_resolvers.end()) {
+                        deliver_async_lookup(resolver->second);
+                        if (resolver->second.pending) lookupPending = true;
                         if (UnreportedLookup(eid, entry) != nullptr) lookupCompleted = true;
                         continue;
                     }
@@ -4498,7 +4536,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             std::unique_lock lk(g_mutex);
             const auto now = std::chrono::steady_clock::now();
             if (timeout > 0 && now >= deadline) return 0;
-            const auto slice = std::chrono::milliseconds(100);
+            const auto slice = std::chrono::milliseconds(lookupPending ? 10 : 100);
             const auto wake = timeout > 0 ? std::min(deadline, now + slice) : now + slice;
             g_cv.WaitUntil(lk, wake);
             continue;
@@ -4769,11 +4807,6 @@ int APS5_VABI sceNetResolverDestroy(int rid) {
     return 0;
 }
 
-struct HostLookup {
-    int result = 0;
-    std::vector<std::array<std::uint8_t, 16>> addresses;
-};
-
 HostLookup resolve_host(const std::string& hostname, int family) {
     HostLookup found;
     if (const auto lookup = g_resolverLookupForTests.load()) {
@@ -4855,9 +4888,44 @@ static bool resolver_exists(int rid) {
     return g_resolvers.find(rid) != g_resolvers.end();
 }
 
+bool is_address_literal(const char* hostname) {
+    std::string name;
+    if (CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, name) != 0 || name.empty() || !initialize_sockets()) return false;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_NUMERICHOST;
+    addrinfo* results = nullptr;
+    if (::getaddrinfo(name.c_str(), nullptr, &hints, &results) != 0) return false;
+    ::freeaddrinfo(results);
+    return true;
+}
+
+static int start_async_ntoa(int rid, const std::string& hostname, void* address) {
+    LookupGeneration generation;
+    if (const int error = begin_lookup(rid, &Resolver::abort_ntoa, generation)) return complete_async_lookup(rid, generation, error);
+    auto found = start_lookup([hostname] { return resolve_host(hostname, AF_INET); });
+    std::lock_guard lk(g_mutex);
+    const auto resolver = g_resolvers.find(rid);
+    if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return 0;
+    --resolver->second.running;
+    if (generation.Aborted()) {
+        finish_async_lookup(resolver->second, NET_ERROR_BASE | NET_EINTR);
+        return 0;
+    }
+    resolver->second.error = 0;
+    resolver->second.pending = std::make_shared<PendingLookup>(PendingLookup{std::move(found), address});
+    return 0;
+}
+
 int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
     if (!valid_lookup_arguments(timeout, retry, flags)) return fail(NET_EINVAL);
     if (!hostname || !addr) return fail(NET_EINVAL);
+    if ((flags & NET_RESOLVER_ASYNC) != 0) {
+        std::string name;
+        DnsOverride::Address overridden{};
+        if (CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, name) == 0 && initialize_sockets() && !is_address_literal(hostname) &&
+            (g_resolverLookupForTests.load() != nullptr || !DnsOverride::LookupOverride(name.c_str(), overridden))) return start_async_ntoa(rid, name, addr);
+    }
     std::vector<std::uint32_t> addresses;
     LookupGeneration generation;
     int error = lookup_ipv4(rid, hostname, __func__, generation, addresses);
@@ -4878,18 +4946,6 @@ int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr
 
 static_assert(sizeof(NetResolverRecord) == 32 && offsetof(NetResolverRecord, family) == 16);
 static_assert(sizeof(NetResolverInfo) == 384 && offsetof(NetResolverInfo, count) == 320 && offsetof(NetResolverInfo, count4) == 324);
-
-bool is_address_literal(const char* hostname) {
-    std::string name;
-    if (CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, name) != 0 || name.empty() || !initialize_sockets()) return false;
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_flags = AI_NUMERICHOST;
-    addrinfo* results = nullptr;
-    if (::getaddrinfo(name.c_str(), nullptr, &hints, &results) != 0) return false;
-    ::freeaddrinfo(results);
-    return true;
-}
 
 int lookup_records(int rid, const char* hostname, NetResolverInfo* info, int flags, int supportedFlags, const char* func) {
     if ((flags & ~supportedFlags) != 0) throw std::runtime_error(std::string(func) + ": flags " + std::to_string(flags) + " are not supported");
@@ -4979,6 +5035,7 @@ int APS5_VABI sceNetResolverGetError(int rid, int* status) {
         std::lock_guard lk(g_mutex);
         const auto resolver = g_resolvers.find(rid);
         if (resolver == g_resolvers.end()) return fail(NET_EBADF);
+        deliver_async_lookup(resolver->second);
         error = resolver->second.error;
     }
     if (!GuestWritable_nid_no_patch(status, sizeof(error)) ||
@@ -4994,6 +5051,11 @@ int APS5_VABI sceNetResolverAbort(int rid, int flags) {
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
     if ((flags & ~preservation) != 0) throw std::runtime_error("sceNetResolverAbort: flags " + std::to_string(flags) + " are not supported");
+    deliver_async_lookup(resolver->second);
+    if (resolver->second.pending) {
+        finish_async_lookup(resolver->second, NET_ERROR_BASE | NET_EINTR);
+        return 0;
+    }
     if (resolver->second.running != 0) {
         ++*resolver->second.aborts;
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;

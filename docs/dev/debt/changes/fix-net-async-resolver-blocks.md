@@ -1,0 +1,5 @@
+# libSceNet
+
+## change [sceNetResolverStartNtoa]
+
+- [sceNetResolverStartNtoa](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) ignores flag bit 0x10000, the timeout and the retry count: each lookup runs once on the host resolver. Flag 0x1 (`ASYNC`) follows [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/811bfcd7d17ed8ae975c477d9ff28abc744e1ca8/src/core/libraries/net/net_resolver.cpp), unmeasured: until the lookup ends `sceNetResolverGetError` gives 0 and another lookup on the resolver `RESOLVER_EBUSY`; then each epoll holding it gets `EPOLLIN | EPOLLDESCID` (`EPOLLHUP` after an abort) once. The address is written by the `sceNetEpollWait` or resolver call that finds the lookup ended, so a title that only watches the address never sees it. The argument checks follow [prosper's reading of the module](https://github.com/mattias800/prosper/blob/6c09a34a092a00898fcead5f855200ca7c368cd2/prosper/src/hle/net/hle_net.cpp#L579-L587) and a [13.42 run of it](https://github.com/boykopovar/AnyPS5/pull/9727#issuecomment-6362795252).
