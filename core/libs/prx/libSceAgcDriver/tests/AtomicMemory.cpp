@@ -44,6 +44,14 @@ private:
         Submission submission{};
         submission.queue = ComputeQueue;
         submission.commands.assign(command.begin(), command.end());
+        const auto now = std::chrono::steady_clock::now();
+        submission.receivedAt = now;
+        submission.copiedAt = now;
+        submission.validatedAt = now;
+        submission.roomReadyAt = now;
+        submission.enqueuedAt = now;
+        submission.dequeuedAt = now;
+        submission.orderedAt = now;
         Driver::Get().execute(submission);
     }
 };
