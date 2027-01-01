@@ -768,6 +768,44 @@ void relocatesFrameLocalsBelowTheSavedRegisterWithADeeperShift() {
     require(sites[0].Body.size() >= lowerBy0x90.size() && std::equal(lowerBy0x90.begin(), lowerBy0x90.end(), sites[0].Body.begin()), "the relocated frame leaf does not lower rsp by 0x90, below its saved rbp and the red zone under it");
 }
 
+Codegen::RedZoneFrameReport frameLateFramePointer(const std::vector<std::uint8_t>& frame, const std::vector<std::uint8_t>& body, const std::vector<std::uint8_t>& exit, std::vector<std::uint8_t> bytes = {0x48, 0x85, 0xff, 0x75, 0x01, 0xc3}) {
+    append(bytes, frame);
+    append(bytes, body);
+    append(bytes, exit);
+    const auto input = image({bytes});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(sites.size() == report.Relocated && report.Framed == 0, "a leaf that sets its frame pointer after its first instructions was framed in place");
+    return report;
+}
+
+void relocatesLeavesThatSetTheirFramePointerAfterAnEarlyReturn() {
+    const std::vector<std::uint8_t> storeBelowRbp{0x48, 0x89, 0x7d, 0xf0, 0x48, 0x8b, 0x45, 0xf0};
+    const auto plain = frameLateFramePointer({0x55, 0x48, 0x89, 0xe5}, storeBelowRbp, {0x5d, 0xc3});
+    require(plain.RedZoneFunctions == 1 && plain.Relocated == 1, "a leaf that keeps values below a frame pointer set after an early return was not relocated");
+    const auto pushing = frameLateFramePointer({0x55, 0x48, 0x89, 0xe5, 0x53}, storeBelowRbp, {0x5b, 0x5d, 0xc3});
+    require(pushing.RedZoneFunctions == 1 && pushing.Relocated == 1, "a value below the registers pushed after a late frame pointer was not counted");
+    const auto behindPush = frameLateFramePointer({0x53, 0x55, 0x48, 0x89, 0xe5}, storeBelowRbp, {0x5d, 0x5b, 0xc3}, {});
+    require(behindPush.RedZoneFunctions == 1 && behindPush.Relocated == 1, "a leaf that sets its frame pointer after another push was not relocated");
+    const auto aligned = frameLateFramePointer({0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xe0}, storeBelowRbp, {0x48, 0x89, 0xec, 0x5d, 0xc3});
+    require(aligned.RedZoneFunctions == 1, "a value below a late frame pointer was not counted where rsp is aligned behind it");
+    const auto second = frameLateFramePointer({0x55, 0x48, 0x89, 0xe5}, storeBelowRbp, {0x5d, 0xc3, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0xc9, 0xc3});
+    require(second.RedZoneFunctions == 1, "a second frame that allocates hid the values below the first one");
+}
+
+void leavesLateFramePointersWithoutValuesBelowRspAlone() {
+    const std::vector<std::uint8_t> storeAtRbpMinus16{0x48, 0x89, 0x7d, 0xf0, 0x48, 0x8b, 0x45, 0xf0};
+    const auto pushing = frameLateFramePointer({0x55, 0x48, 0x89, 0xe5, 0x53, 0x53}, storeAtRbpMinus16, {0x5b, 0x5b, 0x5d, 0xc3});
+    require(pushing.RedZoneFunctions == 0, "a slot pushed after a late frame pointer was taken for the red zone");
+    const auto allocating = frameLateFramePointer({0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10}, storeAtRbpMinus16, {0xc9, 0xc3});
+    require(allocating.RedZoneFunctions == 0, "a slot allocated after a late frame pointer was taken for the red zone");
+    const auto general = frameLateFramePointer({0x55, 0x48, 0x89, 0xf5}, storeAtRbpMinus16, {0x5d, 0xc3});
+    require(general.RedZoneFunctions == 0, "an operand of rbp as a general register was taken for the red zone");
+    const auto copying = frameLateFramePointer({0x48, 0x89, 0xe0}, storeAtRbpMinus16, {0xc3});
+    require(copying.RedZoneFunctions == 0, "a copy of rsp in another register was taken for a frame pointer");
+}
+
 void refusesRelocatingStackReadsOfAPushedRegister() {
     const std::vector<std::uint8_t> framePrologue{0x55, 0x48, 0x89, 0xe5};
     const std::vector<std::uint8_t> leaveRet{0xc9, 0xc3};
@@ -1386,6 +1424,33 @@ void skipsSitesTakenByOtherStubs() {
     std::vector<Codegen::RedZoneDisplacement> displacements;
     const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, report, displacements);
     require(sites.empty() && report.Skipped.at("overlaps another stub") == 1, "a site over another stub was framed");
+}
+
+void comparesSitesWithOtherStubsByTheirBytes() {
+    const auto input = image({leaf(StoreBelowPushes)});
+    const auto entry = Base + 0x40;
+    const auto body = entry + Prologue.size();
+    const auto exit = body + StoreBelowPushes.size();
+    const auto end = exit + Exit.size();
+    struct Case {
+        std::uint64_t Address;
+        std::size_t Length;
+        bool Framed;
+    };
+    const std::vector<Case> cases{
+        {entry - 5, 5, true}, {entry - 4, 5, false}, {body - 1, 1, false}, {body, exit - body, true}, {exit - 4, 5, false},
+        {end - 1, 5, false}, {end, 5, true}, {end, 0x1000, true}, {entry - 1, 0x1000, false},
+    };
+    for (const auto& item : cases) {
+        Codegen::TrampolineSite other{};
+        other.Address = item.Address;
+        other.Length = item.Length;
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, report, displacements);
+        require(sites.size() == (item.Framed ? 2 : 0) && report.Skipped.contains("overlaps another stub") != item.Framed,
+            "a leaf was not checked against the " + std::to_string(item.Length) + " bytes of another stub at offset " + std::to_string(item.Address - Base));
+    }
 }
 
 void framesAPointerOnlyFunctionByItsOwnBounds() {
@@ -2886,6 +2951,7 @@ int main() {
         framesRedZoneLeaf();
         leavesOtherFunctions();
         skipsSitesTakenByOtherStubs();
+        comparesSitesWithOtherStubsByTheirBytes();
         framesLeafWithoutFramePointer();
         shiftsByTheDeepestOperandBelowRsp();
         movesPositiveOperandsThatFitAfterTheShift();
@@ -2933,6 +2999,8 @@ int main() {
         refusesRelocatingLeavesEnteredMidwayFromElsewhere();
         refusesRelocatingSixteenBitPushesAndPops();
         relocatesFrameLocalsBelowTheSavedRegisterWithADeeperShift();
+        relocatesLeavesThatSetTheirFramePointerAfterAnEarlyReturn();
+        leavesLateFramePointersWithoutValuesBelowRspAlone();
         refusesRelocatingStackReadsOfAPushedRegister();
         skipsWideningOverBranchTargets();
         skipsBranchesIntoTheInstructionsAfterAShortPrologue();
