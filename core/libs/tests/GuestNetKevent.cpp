@@ -6,6 +6,7 @@
 #include <cstring>
 #include <thread>
 #include "prx/libSceNet/libSceNet.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/libkernel.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 
@@ -59,8 +60,8 @@ static int Wait(KernelEqueue queue, KernelEvent& event, KernelUseconds microseco
     int count = 0;
     event = {};
     const int result = sceKernelWaitEqueue(queue, &event, 1, &count, &microseconds);
-    Require(result == 0 || count <= 0);
-    return result == 0 ? count : 0;
+    Require((result == 0 && count == 1) || (result == SCE_KERNEL_ERROR_ETIMEDOUT && count == 0));
+    return count;
 }
 
 static int Change(int queue, int descriptor, std::int16_t filter, std::uint16_t flags, std::uint32_t fflags = 0, std::int64_t data = 0) {
