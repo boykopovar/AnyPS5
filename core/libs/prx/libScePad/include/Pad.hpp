@@ -66,9 +66,14 @@ struct PadLeonardoProfile;
 struct PadProfileInfo;
 struct PadActiveProfileInfo;
 struct PadSavedSettingInfo;
-struct PadUsbDetectionState;
-struct PadVrUsbConnectionStatus;
-struct PadDeviceInfo;
+struct PadUsbDetectionState {
+    std::int32_t state;
+};
+
+struct PadVrUsbConnectionStatus {
+    std::uint8_t values[4];
+};
+
 struct PadLicenseControllerInformation;
 struct PadRemoteSetting;
 struct PadVirtualTriggerSetting;
@@ -113,7 +118,35 @@ struct PadAstonTrackerData;
 struct PadUiData;
 struct PadUiTuningData;
 struct PadLotusButtonData;
-struct PadVersionInfo;
+struct PadVersionInfo {
+    char buildDate[16];
+    char buildTime[16];
+    std::uint8_t reserved0[16];
+    std::uint32_t hardwareVersion;
+    std::uint32_t firmwareVersion;
+    std::uint8_t reserved1[40];
+};
+static_assert(sizeof(PadVersionInfo) == 0x60);
+
+struct PadDeviceInfo {
+    std::uint8_t busType;
+    std::uint8_t reserved0[3];
+    std::int32_t deviceId;
+    std::uint8_t bluetoothAddress[6];
+    std::uint8_t reserved1[2];
+    std::uint16_t vendorId;
+    std::uint16_t productId;
+    std::uint8_t reserved2[16];
+    PadVersionInfo version;
+    std::uint32_t capability;
+    std::uint8_t reserved3[20];
+    std::uint32_t touchPixelDensity;
+    std::uint16_t touchWidth;
+    std::uint16_t touchHeight;
+    std::uint8_t stickDeadZone[2];
+    std::uint8_t reserved4[2];
+};
+static_assert(sizeof(PadDeviceInfo) == 0xa8);
 struct PadTelemetryInfo;
 struct PadPortInfo;
 struct PadVrControllerCombinedState;
@@ -239,7 +272,7 @@ int APS5_VABI scePadSetVibrationStrength(std::int32_t handle, std::uint32_t stre
 int APS5_VABI scePadSetLightBarBaseBrightness(std::int32_t handle, std::uint32_t brightness);
 int APS5_VABI scePadSetLightBarBlinking(std::int32_t handle, const PadLightBarBlinkingParameter* parameter);
 std::uint64_t APS5_VABI scePadGetIdleCount(std::int32_t userId);
-int APS5_VABI scePadGetControllerIdleCount(std::int32_t handle, std::uint64_t* count);
+int APS5_VABI scePadGetControllerIdleCount(std::int32_t deviceId, std::uint64_t* count);
 int APS5_VABI scePadSetPowerSavingState(std::int32_t handle, std::uint8_t state);
 int APS5_VABI scePadSetAutoPowerOffCount(std::int32_t count);
 int APS5_VABI scePadEnableUsbConnection(bool enabled);
@@ -251,7 +284,7 @@ int APS5_VABI scePadGetCapability(std::int32_t deviceId, std::uint32_t* capabili
 int APS5_VABI scePadShareOutputData(std::int32_t source, std::int32_t destination);
 int APS5_VABI scePadShareOutputDataWithFunctionType(std::int32_t source, std::int32_t destination, std::uint32_t functionType);
 int APS5_VABI scePadSetVibrationForce(std::int32_t handle, const PadVibrationParam* param);
-int APS5_VABI scePadGetVersionInfo(std::int32_t handle, PadVersionInfo* info);
+int APS5_VABI scePadGetVersionInfo(std::int32_t deviceId, PadVersionInfo* info);
 int APS5_VABI scePadGetControllerType(std::int32_t handle, std::int32_t* type);
 int APS5_VABI scePadDisableDataConversion(std::int32_t handle, bool disabled);
 int APS5_VABI scePadSetButtonRemappingInfo(std::int32_t handle, const PadButtonRemappingInfo* info);
@@ -306,7 +339,7 @@ int APS5_VABI scePadIsCoPilot(std::int32_t handle);
 int APS5_VABI scePadSetIsCoPilot(std::int32_t handle, bool enabled);
 int APS5_VABI scePadRegisterCollaboInputMgrProcess(void);
 int APS5_VABI scePadGetTelemetryInfo(std::int32_t handle, PadTelemetryInfo* info);
-int APS5_VABI scePadGetActiveTime(std::int32_t handle, std::int32_t type, std::uint64_t* activeTime);
+int APS5_VABI scePadGetActiveTime(std::int32_t deviceId, std::int32_t type, std::uint64_t* activeTime);
 int APS5_VABI scePadGetDeviceId(std::int32_t handle, std::int32_t* deviceId);
 int APS5_VABI scePadGetInfoByPortType(std::int32_t type, PadPortInfo* info);
 int APS5_VABI scePadResetLightBarAll(void);
@@ -326,7 +359,7 @@ bool APS5_VABI scePadIsMoveConnected(std::int32_t handle);
 int APS5_VABI scePadGetBluetoothAddress(std::int32_t handle, std::uint64_t* address);
 int APS5_VABI scePadIsMoveReproductionModel(std::int32_t handle);
 int APS5_VABI scePadReadAstonForTracker(std::int32_t handle, PadAstonTrackerData* data, std::int32_t count);
-int APS5_VABI scePadGetAstonModel(std::int32_t handle);
+int APS5_VABI scePadGetAstonModel(std::int32_t deviceId);
 int APS5_VABI scePadMbusInit(void);
 int APS5_VABI scePadMbusTerm(void);
 int APS5_VABI scePadConnectPort(std::int32_t userId, std::int32_t portType);

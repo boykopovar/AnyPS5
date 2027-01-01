@@ -49,6 +49,13 @@ int main() {
     alignas(16) int busBuffer[3] = {-1, -1, -1};
     Require(scePadGetControllerBusType(handle, &busBuffer[1]) == PAD_OK);
     Require(busBuffer[0] == -1 && busBuffer[1] == PAD_CONNECT_TYPE_BLUETOOTH && busBuffer[2] == -1);
+    PadSetPortUsb_nid_postfix(0, true);
+    Require(scePadGetControllerBusType(handle, &busBuffer[1]) == PAD_OK);
+    Require(busBuffer[0] == -1 && busBuffer[1] == PAD_CONNECT_TYPE_USB && busBuffer[2] == -1);
+    PadInfo padInfo{};
+    Require(scePadGetInfo_nid_postfix(&padInfo) == PAD_OK && padInfo.padTypeInfo[0].connectType == PAD_CONNECT_TYPE_USB);
+    PadSetPortUsb_nid_postfix(0, false);
+    Require(scePadGetInfo_nid_postfix(&padInfo) == PAD_OK && padInfo.padTypeInfo[0].connectType == PAD_CONNECT_TYPE_BLUETOOTH);
     Require(scePadGetJackState(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     errno = 71;
     Require(scePadGetJackState(handle, reinterpret_cast<int*>(0x10)) == PAD_ERROR_INVALID_ARG);

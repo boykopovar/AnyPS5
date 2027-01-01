@@ -103,7 +103,9 @@ void SetAngularVelocityDeadband(bool enabled);
 void SetAngularVelocityBiasCorrection(int port, bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
+bool IsUsb(int port);
 PadConnection Connection(int port);
+std::uint64_t IdleTime();
 bool IsPortOpen(int port);
 bool OpenPort(int port);
 void ClosePort(int port);
@@ -125,6 +127,7 @@ extern "C" void PadQueueLegacyAudioHaptics_nid_postfix(int source, std::uint64_t
 extern "C" void PadClearLegacyAudioHaptics_nid_postfix(int source);
 extern "C" void PadSubmitAudioHapticsForPort_nid_postfix(int port, std::uint8_t large, std::uint8_t small);
 extern "C" void PadSetPortConnected_nid_postfix(int port, bool connected);
+extern "C" void PadSetPortUsb_nid_postfix(int port, bool usb);
 extern "C" void PadSetHapticStreamOpen_nid_postfix(bool open);
 extern "C" bool PadHapticStreamOpen_nid_postfix();
 extern "C" void PadSubmitHapticFrames_nid_postfix(const float* left, const float* right, std::size_t stride, std::uint32_t frames, std::uint32_t rate);
