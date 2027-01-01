@@ -2926,6 +2926,9 @@ void importDeviceBudgetTests() {
     Require(HostImportBudgetWith(6400 * MiB, true, 4480 * MiB, true, 0) == 6400 * MiB, "a host heap report lowered a set import budget after a vkAllocateMemory failure");
     Require(HostImportBudgetWith(6400 * MiB, true, 4480 * MiB, true, 3752 * MiB) == 3752 * MiB, "the ceiling after a vkAllocateMemory failure did not lower a set import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, false, 0) == 5888 * MiB, "a host heap report lowered the default import budget before any vkAllocateMemory failure");
+    Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, false, 0, VK_DRIVER_ID_MESA_RADV) == 4480 * MiB, "RADV waited for an allocation failure before reserving room for command submission");
+    Require(HostImportBudgetWith(5888 * MiB, true, 4480 * MiB, false, 0, VK_DRIVER_ID_MESA_RADV) == 5888 * MiB, "RADV lowered a set import budget");
+    Require(HostImportBudgetWith(5888 * MiB, false, unreported, false, 0, VK_DRIVER_ID_MESA_RADV) == 5888 * MiB, "RADV changed the default without a heap report");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, true, 0) == 4480 * MiB, "the default import budget did not take a lower host heap report after a vkAllocateMemory failure");
     Require(HostImportBudgetWith(5888 * MiB, false, 8 * GiB, true, 0) == 5888 * MiB, "a higher host heap report raised the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, unreported, true, 0) == 5888 * MiB, "a device without a memory budget report changed the default import budget");

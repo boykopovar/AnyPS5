@@ -2579,12 +2579,12 @@ std::optional<std::uint32_t> hostHeapIndex(const VkPhysicalDeviceMemoryPropertie
     return heap;
 }
 
-void noteReportedBudget(HostImports& state, std::uint64_t configured, bool set, std::uint64_t reported) {
+void noteReportedBudget(HostImports& state, std::uint64_t configured, bool set, std::uint64_t reported, bool radv) {
     if (reported >= configured || state.reportedHeapBudget == 0) return;
     const std::uint8_t stage = !set && state.allocationFailed ? 2 : 1;
     if (state.reportNoted >= stage) return;
     state.reportNoted = stage;
-    const char* outcome = set ? "the setting stays, as the report never lowers it" : stage == 2 ? "imports are held to it since an import's vkAllocateMemory failed" : "the default stays until an import's vkAllocateMemory fails";
+    const char* outcome = set ? "the setting stays, as the report never lowers it" : radv ? "imports are held to it to reserve room for RADV command submission" : stage == 2 ? "imports are held to it since an import's vkAllocateMemory failed" : "the default stays until an import's vkAllocateMemory fails";
     std::fprintf(stderr, "[gpu] host import budget: host heap %u reports a VK_EXT_memory_budget budget of %llu MiB and a usage of %llu MiB with %llu MiB of imports live, which leaves imports %llu MiB of the %llu MiB %s; %s\n", state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u), static_cast<unsigned long long>(state.liveBytes >> 20u), static_cast<unsigned long long>(reported >> 20u), static_cast<unsigned long long>(configured >> 20u), set ? "APS5_HOST_IMPORT_MIB sets" : "of the default", outcome);
 }
 
@@ -2608,9 +2608,10 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
         }
         reported = state.reportedBudget;
     }
-    noteReportedBudget(state, configured, set, reported);
+    const bool radv = context.driverId == VK_DRIVER_ID_MESA_RADV;
+    noteReportedBudget(state, configured, set, reported, radv);
     const bool grows = !set && !state.allocationFailed && reported != std::numeric_limits<std::uint64_t>::max();
-    const auto budget = HostImportBudgetWith(grows ? state.grownBudget : configured, set, reported, state.allocationFailed, state.ceiling);
+    const auto budget = HostImportBudgetWith(grows ? state.grownBudget : configured, set, reported, state.allocationFailed, state.ceiling, context.driverId);
     if (budget > state.growthFloor) state.growthDue = true;
     return budget;
 }
@@ -6392,8 +6393,9 @@ std::uint64_t GrownHostImportBudget(std::uint64_t configured, std::uint64_t gran
 #endif
 }
 
-std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling) {
-    const auto budget = set || !allocationFailed ? configured : std::max<std::uint64_t>(std::min(configured, reported), 1);
+std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling, VkDriverId driver) {
+    const bool limit = !set && (allocationFailed || driver == VK_DRIVER_ID_MESA_RADV);
+    const auto budget = limit ? std::max<std::uint64_t>(std::min(configured, reported), 1) : configured;
     return ceiling != 0 ? std::min(budget, ceiling) : budget;
 }
 
