@@ -1191,7 +1191,7 @@ template <typename TOperation>
 auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOperation operation, bool timed = true, int length = 0,
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now()) {
 #ifdef _WIN32
-    using Result = decltype(operation(0));
+    using Result = decltype(operation(0, flags));
     const bool nonblocking = (flags & NET_MSG_DONTWAIT) != 0 || socket.nonblock.load();
     const int completeLength = send && socket.stream && !nonblocking ? length : 0;
     const int timeout = timed ? (send ? socket.sendTimeout.load() : socket.receiveTimeout.load()) : 0;
@@ -1199,7 +1199,7 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         : std::chrono::steady_clock::time_point::max();
     int transferred = 0;
     for (;;) {
-        const auto result = operation(transferred);
+        const auto result = operation(transferred, flags);
         if (result != static_cast<Result>(-1)) {
             if (completeLength == 0) return result;
             transferred += static_cast<int>(result);
@@ -1224,13 +1224,39 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         if (ready == 0) KernelReapRaisedDeliveries_nid_no_patch();
     }
 #else
-    static_cast<void>(socket);
-    static_cast<void>(flags);
-    static_cast<void>(send);
-    static_cast<void>(timed);
-    static_cast<void>(length);
-    static_cast<void>(started);
-    return operation(0);
+    using Result = decltype(operation(0, flags));
+    const int timeout = timed && (flags & NET_MSG_DONTWAIT) == 0 && !socket.nonblock.load()
+        ? (send ? socket.sendTimeout.load() : socket.receiveTimeout.load()) : 0;
+    const auto deadline = started + std::chrono::microseconds(timeout);
+    auto result = operation(0, flags);
+    if (result != -1 || errno != EINTR || timeout <= 0) return result;
+    const int completeLength = send && socket.stream ? length : 0;
+#ifdef __linux__
+    constexpr short receiveEnded = POLLRDHUP;
+#else
+    constexpr short receiveEnded = 0;
+#endif
+    const auto events = static_cast<short>(send ? POLLOUT : POLLIN | receiveEnded);
+    int attemptFlags = flags | NET_MSG_DONTWAIT;
+    int transferred = 0;
+    for (;;) {
+        result = operation(transferred, attemptFlags);
+        if (result != -1) {
+            if (completeLength == 0) return result;
+            transferred += static_cast<int>(result);
+            if (transferred == completeLength || result == 0) return static_cast<Result>(transferred);
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return transferred > 0 ? static_cast<Result>(transferred) : result;
+        }
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            errno = EAGAIN;
+            return transferred > 0 ? static_cast<Result>(transferred) : static_cast<Result>(-1);
+        }
+        pollfd descriptor{socket.value, events, 0};
+        if (::poll(&descriptor, 1, static_cast<int>(remaining)) < 0 && errno != EINTR) return transferred > 0 ? static_cast<Result>(transferred) : static_cast<Result>(-1);
+        if (!send && (descriptor.revents & receiveEnded) != 0) attemptFlags = flags;
+    }
 #endif
 }
 
@@ -1241,7 +1267,7 @@ auto receive_remainder(const NativeSocketHandle& socket, int flags, TOperation o
     const auto deadline = timeout > 0 ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
         : std::chrono::steady_clock::time_point::max();
     for (;;) {
-        const auto result = operation(0);
+        const auto result = operation(0, flags);
 #ifdef _WIN32
         if (result != -1 || WSAGetLastError() != WSAEWOULDBLOCK) return result;
         WSAPOLLFD descriptor{socket.value, POLLRDNORM, 0};
@@ -1286,7 +1312,7 @@ std::int64_t send_stream_in_chunks(const NativeSocketHandle& socket, int flags, 
 #ifdef _WIN32
 int TransferSocketForKernel(KernelSocketPoll::NativeOwner* owner, bool send, void* buffer, int length) {
     const auto* socket = static_cast<NativeSocketHandle*>(owner);
-    return native_transfer(*socket, 0, send, [&](int offset) {
+    return native_transfer(*socket, 0, send, [&](int offset, int) {
         return send ? ::send(socket->value, offset ? static_cast<const char*>(buffer) + offset : static_cast<const char*>(buffer), length - offset, 0)
             : ::recv(socket->value, static_cast<char*>(buffer), length, 0);
     }, true, length);
@@ -2137,7 +2163,7 @@ int APS5_VABI sceNetListen(int s, int backlog) {
 
 static bool host_timeout_ended_accept(const NativeSocketHandle& listener) {
 #ifdef __linux__
-    return errno == EAGAIN && !listener.nonblock.load() && (listener.shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0;
+    return (errno == EAGAIN || errno == EINTR) && !listener.nonblock.load() && (listener.shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0;
 #else
     static_cast<void>(listener);
     return false;
@@ -2161,7 +2187,7 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
     bool readShut = false;
-    const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int) {
+    const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int, int) {
         NativeSocket result;
         do {
             peer_length = sizeof(peer);
@@ -2622,9 +2648,8 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
     if (len == 0 && datagram_queue_empty(socket)) return 0;
-    const int native_flags = native_message_flags(flags);
-    const int result = native_transfer(*socket.native, flags, false, [&](int) {
-        return ::recv(socket.native->value, static_cast<char*>(buf), static_cast<int>(len), native_flags);
+    const int result = native_transfer(*socket.native, flags, false, [&](int, int attemptFlags) {
+        return ::recv(socket.native->value, static_cast<char*>(buf), static_cast<int>(len), native_message_flags(attemptFlags));
     }, true, 0, started);
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) return static_cast<int64_t>(len);
@@ -2682,11 +2707,10 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
-    const int native_flags = native_message_flags(flags);
-    const auto receive = [&](int) {
+    const auto receive = [&](int, int attemptFlags) {
         peer_length = sizeof(peer);
         return ::recvfrom(socket.native->value, static_cast<char*>(buf), static_cast<int>(len),
-            native_flags, returnAddress ? reinterpret_cast<sockaddr*>(&peer) : nullptr, returnAddress ? &peer_length : nullptr);
+            native_message_flags(attemptFlags), returnAddress ? reinterpret_cast<sockaddr*>(&peer) : nullptr, returnAddress ? &peer_length : nullptr);
     };
     int result = waitForRemainder ? receive_remainder(*socket.native, flags, receive)
                                  : native_transfer(*socket.native, flags, false, receive, true, 0, started);
@@ -2762,8 +2786,8 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
         return ::send(socket.native->value, data, size, NATIVE_SEND_FLAGS | native_message_flags(flags));
     });
 #else
-    const int result = native_transfer(*socket.native, flags, true, [&](int offset) {
-        return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags));
+    const int result = native_transfer(*socket.native, flags, true, [&](int offset, int attemptFlags) {
+        return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(attemptFlags));
     }, true, static_cast<int>(len));
 #endif
     return result >= 0 ? result : fail(send_error(socket));
@@ -3227,10 +3251,10 @@ int64_t SendSocketData(const char* apiName, int s, const void* buf, size_t len, 
         }
 #ifndef _WIN32
         if (!hostControl.empty()) {
-            result = native_transfer(*socket.native, flags, true, [&](int offset) {
+            result = native_transfer(*socket.native, flags, true, [&](int offset, int attemptFlags) {
                 return NativeSendMessage(socket.native->value,
                     offset ? static_cast<const char*>(buf) + offset : buf,
-                    static_cast<std::size_t>(static_cast<int>(len) - offset), flags, nullptr, 0, hostControl);
+                    static_cast<std::size_t>(static_cast<int>(len) - offset), attemptFlags, nullptr, 0, hostControl);
             }, true, static_cast<int>(len));
         } else
 #endif
@@ -3240,8 +3264,8 @@ int64_t SendSocketData(const char* apiName, int s, const void* buf, size_t len, 
                 return ::send(socket.native->value, data, size, NATIVE_SEND_FLAGS | native_message_flags(flags));
             });
 #else
-            result = native_transfer(*socket.native, flags, true, [&](int offset) {
-                return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags));
+            result = native_transfer(*socket.native, flags, true, [&](int offset, int attemptFlags) {
+                return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(attemptFlags));
             }, true, static_cast<int>(len));
 #endif
         }
@@ -3269,10 +3293,10 @@ int64_t SendSocketData(const char* apiName, int s, const void* buf, size_t len, 
         }
 #ifndef _WIN32
         if (!hostControl.empty()) {
-            result = native_transfer(*socket.native, flags, true, [&](int offset) {
+            result = native_transfer(*socket.native, flags, true, [&](int offset, int attemptFlags) {
                 return NativeSendMessage(socket.native->value,
                     offset ? static_cast<const char*>(buf) + offset : buf,
-                    static_cast<std::size_t>(static_cast<int>(len) - offset), flags, &destination, destination_length, hostControl);
+                    static_cast<std::size_t>(static_cast<int>(len) - offset), attemptFlags, &destination, destination_length, hostControl);
             }, true, static_cast<int>(len));
         } else
 #endif
@@ -3286,8 +3310,8 @@ int64_t SendSocketData(const char* apiName, int s, const void* buf, size_t len, 
 #ifdef _WIN32
             LoopbackForUnspecifiedInet(destination);
 #endif
-            result = native_transfer(*socket.native, flags, true, [&](int offset) {
-                return ::sendto(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags),
+            result = native_transfer(*socket.native, flags, true, [&](int offset, int attemptFlags) {
+                return ::sendto(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(attemptFlags),
                     reinterpret_cast<const sockaddr*>(&destination), destination_length);
             }, true, static_cast<int>(len));
 #endif
@@ -3401,8 +3425,8 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         const int savedErrno = errno;
         if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
             char probe{};
-            const auto probed = native_transfer(*socket.native, flags, false, [&](int) {
-                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(flags), nullptr, nullptr);
+            const auto probed = native_transfer(*socket.native, flags, false, [&](int, int attemptFlags) {
+                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(attemptFlags), nullptr, nullptr);
             });
 #ifdef _WIN32
             if (probed < 0 && WSAGetLastError() == WSAECONNRESET) return fail(NET_ECONNREFUSED);
@@ -3416,14 +3440,14 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
-    std::int64_t received = native_transfer(*socket.native, flags, false, [&](int) {
+    std::int64_t received = native_transfer(*socket.native, flags, false, [&](int, int attemptFlags) {
         peer_length = sizeof(peer);
         return ::recvfrom(socket.native->value, buffer.data(), static_cast<int>(buffer.size()),
-            native_message_flags(flags), reinterpret_cast<sockaddr*>(&peer), &peer_length);
+            native_message_flags(attemptFlags), reinterpret_cast<sockaddr*>(&peer), &peer_length);
     }, true, 0, started);
     while (waitAll && !datagram && received > 0 && received < total) {
-        const std::int64_t more = receive_remainder(*socket.native, flags, [&](int) {
-            return ::recv(socket.native->value, buffer.data() + received, static_cast<int>(total - received), native_message_flags(flags));
+        const std::int64_t more = receive_remainder(*socket.native, flags, [&](int, int attemptFlags) {
+            return ::recv(socket.native->value, buffer.data() + received, static_cast<int>(total - received), native_message_flags(attemptFlags));
         });
         if (more <= 0) break;
         received += more;
