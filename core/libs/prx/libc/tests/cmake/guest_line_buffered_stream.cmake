@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_line_buffered_stream_tests ${LIBS_INCLUDE_DIR}/tests/GuestLineBufferedStream.cpp)
+    target_include_directories(guest_line_buffered_stream_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_line_buffered_stream_tests PRIVATE libc)
+    configure_windows_unwind(guest_line_buffered_stream_tests)
+    add_test(NAME guest_line_buffered_stream COMMAND guest_line_buffered_stream_tests)
+    set_tests_properties(guest_line_buffered_stream PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_line_buffered_stream PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

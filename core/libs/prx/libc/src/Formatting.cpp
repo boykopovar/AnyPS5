@@ -968,6 +968,7 @@ int APS5_VABI printf_nid_postfix(const char* format, ...) {
     __builtin_sysv_va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
     const int result = LibcDetail::PrintWindows(format, args);
+    _Stdout_nid_postfix.WriteCompleteLines();
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -979,6 +980,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
     __builtin_sysv_va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
     const int result = LibcDetail::PrintWindows(format, args);
+    _Stdout_nid_postfix.WriteCompleteLines();
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -1105,7 +1107,9 @@ int APS5_VABI vprintf_nid_postfix(const char* str, VaList* c) {
     if (!operation.Open()) { errno = 9; return -1; }
 #ifdef _WIN32
     _Stdout_nid_postfix.Orientation(-1);
-    return LibcDetail::PrintWindows(str, c);
+    const int printed = LibcDetail::PrintWindows(str, c);
+    _Stdout_nid_postfix.WriteCompleteLines();
+    return printed;
 #else
     _Stdout_nid_postfix.Orientation(-1);
     if (RequiresGuestFormatting(str)) return LibcDetail::PrintWindows(str, c);
@@ -1120,7 +1124,11 @@ int APS5_VABI vprintf_nid_postfix(const char* str, VaList* c) {
 int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
-    return LibcDetail::PrintWindows(format, args);
+    const int printed = LibcDetail::PrintWindows(format, args);
+#ifdef _WIN32
+    _Stdout_nid_postfix.WriteCompleteLines();
+#endif
+    return printed;
 }
 
 int APS5_VABI vsprintf_nid_no_patch(char* str, const char* format, VaList* args) {
@@ -1339,6 +1347,9 @@ int APS5_VABI puts_nid_no_patch(const char* s) {
     _Stdout_nid_postfix.Orientation(-1);
     if (!_Stdout_nid_postfix.SwitchToWriting()) return EOF;
     if (std::fputs(s, native) < 0 || std::fputc('\n', native) == EOF) return EOF;
+#ifdef _WIN32
+    _Stdout_nid_postfix.WriteCompleteLines();
+#endif
     return 0;
 }
 
