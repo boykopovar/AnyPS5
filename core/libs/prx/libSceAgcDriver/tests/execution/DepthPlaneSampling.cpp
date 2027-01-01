@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RecordingPool.hpp"
@@ -1396,6 +1397,45 @@ void ExpectRefusal(AgcDriver::VulkanDevice& device, GuestBlock& block, std::size
     Require(false, what + " was not refused");
 }
 
+void DirectSliceCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::PlaneSliceCopyCount;
+    using AgcDriver::Graphics::PlaneSliceDrawCount;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    constexpr VkExtent2D extent{160, 90};
+    const auto stride = AgcDriver::Graphics::DepthSliceBytes(extent, 4u);
+    const auto stencilStride = AgcDriver::Graphics::DepthSliceBytes(extent, 1u);
+    auto* base = block.At(StencilArrayDepthOffset);
+    auto* stencil = block.At(StencilArrayOffset);
+    const Shape shape{Format32Float, extent.width, extent.height, Type2DArray, 2, Swizzle64KbZX};
+    const bool switchedOff = RuntimeSwitches::Set(RuntimeSwitch::NoDirectPlaneSlices);
+    const bool draws = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).depthRangeUnrestricted;
+    FillSlice(base + 2u * stride, stride, Bits(0.75f), 4u);
+    float depth = 0.125f;
+    for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+        const bool stenciled = format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+        for (const bool staged : {false, true, false}) {
+            RuntimeSwitches::Assign(RuntimeSwitch::NoDirectPlaneSlices, staged);
+            const auto copies = PlaneSliceCopyCount();
+            const auto drawn = PlaneSliceDrawCount();
+            for (std::uint32_t slice = 0; slice < 2u; ++slice) {
+                DrawDepth(device, reinterpret_cast<std::uintptr_t>(base + slice * stride), extent, format, depth + 0.5f * static_cast<float>(slice), 0, stenciled ? reinterpret_cast<std::uintptr_t>(stencil + slice * stencilStride) : 0u, stenciled ? std::optional<std::uint8_t>(0x21u) : std::nullopt);
+            }
+            const std::array<float, 3> expected{depth, depth + 0.5f, 0.75f};
+            for (const std::uint32_t row : {0u, extent.height - 1u}) {
+                for (std::uint32_t slice = 0; slice < 3u; ++slice) {
+                    Load(device, base, shape, slice, output, false, row);
+                    Expect(output, Bits(expected[slice]), "vk format " + std::to_string(format) + " array slice " + std::to_string(slice) + " row " + std::to_string(row) + (staged ? " through the staging buffer" : " copied directly"));
+                }
+            }
+            Require((PlaneSliceCopyCount() > copies) == (!staged && !stenciled), "the slices of a depth array took the wrong way through an image copy");
+            Require((PlaneSliceDrawCount() > drawn) == (!staged && stenciled && draws), "the slices of a depth array took the wrong way through a depth draw");
+            depth += 0.03125f;
+        }
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::NoDirectPlaneSlices, switchedOff);
+}
+
 void StencilArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
     constexpr VkExtent2D extent{160, 90};
     const auto depthStride = AgcDriver::Graphics::DepthSliceBytes(extent, 4u);
@@ -1801,6 +1841,8 @@ int main(int argc, char** argv) {
         SmallD16CubeCase(*device, block, output);
         present();
         PaddedD16CubeCase(*device, block, output);
+        present();
+        DirectSliceCase(*device, block, output);
         present();
         StencilArrayCase(*device, block, output);
         present();

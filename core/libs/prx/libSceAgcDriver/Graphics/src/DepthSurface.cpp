@@ -125,6 +125,9 @@ void ensureDeviceBuffer(std::shared_ptr<DeviceBuffer>& buffer, const Context& co
 
 std::atomic<bool> depthTransferPasses{std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") == nullptr};
 std::atomic<std::uint64_t> depthTransferPassCount{0};
+std::atomic<std::uint64_t> depthPlaneDrawCount{0};
+std::atomic<std::uint64_t> planeSliceCopyCount{0};
+std::atomic<std::uint64_t> planeSliceDrawCount{0};
 std::atomic<std::uint64_t> armedHtileClears{0};
 std::atomic<std::size_t> registeredHtileFills{0};
 std::atomic<std::uint64_t> discardedHtileClears{0};
@@ -132,6 +135,12 @@ std::atomic<std::uint64_t> discardedHtileClears{0};
 bool depthToStoragePass(const Context& context, VkFormat depthFormat, VkFormat colorFormat) {
     if (!context.pushDescriptors || !depthTransferPasses.load(std::memory_order_relaxed)) return false;
     return aspectCopyBytes(depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT) == 4 && singleComponent(colorFormat, 4);
+}
+
+bool depthPlaneDraws(const Context& context, VkFormat depthFormat, const StorageTexture& storage) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoDepthPlaneDraw)) return false;
+    if (depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT || !context.depthRangeUnrestricted) return false;
+    return singleComponent(storage.ImageFormat(), 4) && storage.AllowsViewFormat(VK_FORMAT_R32_SFLOAT);
 }
 
 struct RectPush {
@@ -2177,6 +2186,14 @@ public:
             ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
             return;
         }
+        if (auto* recorder = RecorderFor(context); recorder != nullptr && depthPlaneDraws(context, hostFormat, *storage)) {
+            static_cast<void>(recorder->Commands(PassBreak::Copy));
+            recorder->Keep(storage);
+            const std::array<VkRect2D, 1> whole{{{{0, 0}, target.extent}}};
+            drawPlane(*recorder, storage, whole);
+            Recorder::CountBarriers(Recorder::CommandClass::Copy, 2);
+            return;
+        }
         const bool direct = DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat());
         if (!direct && depthPlane.staging == nullptr) depthPlane.staging = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(target.extent.width) * target.extent.height * (d16 ? 2u : 4u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         auto* recorder = RecorderFor(context);
@@ -2652,6 +2669,8 @@ public:
     void DropMirror() {
         mirrorPlane = {};
     }
+
+    VkImageView DepthPlaneView() { return depthTransferView(); }
 
     bool StencilMirrorable() const {
         return stencilMirrorable(target);
@@ -3171,6 +3190,17 @@ private:
         RecordDepthSampleImport(context, recording, {image, view, hostFormat, target.extent, target.samples, SampleOrderMethod::Depth, owned}, sampled->View(), kept);
     }
 
+    void drawPlane(Recorder& recorder, const std::shared_ptr<StorageTexture>& storage, std::span<const VkRect2D> areas) {
+        std::vector<std::shared_ptr<void>> kept;
+        const auto texels = std::make_shared<Texture>(context, storage->Image(), VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, VkComponentMapping{}, VK_IMAGE_VIEW_TYPE_2D, 0u, std::shared_ptr<OwnedImage>{}, VK_IMAGE_USAGE_SAMPLED_BIT);
+        kept.push_back(texels);
+        recorder.RecordUncounted([&](CommandState& recording) {
+            RecordDepthPlaneDraw(context, recording, {image, view, hostFormat, target.extent, target.samples, SampleOrderMethod::Depth, owned}, texels->View(), areas, kept);
+        });
+        for (auto& object : kept) recorder.Keep(std::move(object));
+        if (depthPlaneDrawCount.fetch_add(1, std::memory_order_relaxed) == 0) ProfilePrint_nid_no_patch("[depth] storage images go into D32_S8 depth planes through a depth draw\n");
+    }
+
     void copySamples(VkCommandBuffer commands, VkImage samples) {
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {target.extent.width, target.extent.height, 1}};
@@ -3540,7 +3570,8 @@ private:
         const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
         const bool direct = !stencil && DirectDepthCopy(context, hostFormat, aspect, storage->ImageFormat());
         const bool passes = toStorage && !stencil && target.samples == 1 && depthToStoragePass(context, hostFormat, storage->ImageFormat());
-        if (!direct && !passes && plane.staging == nullptr) plane.staging = std::make_shared<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const bool draws = !toStorage && !stencil && target.samples == 1 && recorder != nullptr && depthPlaneDraws(context, hostFormat, *storage);
+        if (!direct && !passes && !draws && plane.staging == nullptr) plane.staging = std::make_shared<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
         if (recorder != nullptr) {
             recorder->Keep(storage);
@@ -3565,6 +3596,13 @@ private:
                 planeRegions.push_back(region);
                 moved += static_cast<std::size_t>(rect.extent.width) * rect.extent.height * texelBytes;
             }
+        }
+        if (draws) {
+            const std::array<VkRect2D, 1> whole{{{{0, 0}, target.extent}}};
+            drawPlane(*recorder, storage, rects != nullptr ? std::span<const VkRect2D>(*rects) : std::span<const VkRect2D>(whole));
+            Recorder::CountBarriers(Recorder::CommandClass::Copy, 2);
+            recorder->EndGpuTiming(timing, moved);
+            return;
         }
         if (passes) {
             const std::vector<VkRect2D> whole{{{0, 0}, target.extent}};
@@ -3690,6 +3728,7 @@ struct DepthPlaneSlice {
     std::uint64_t written = 0;
     VkFormat hostFormat = VK_FORMAT_UNDEFINED;
     bool convert = false;
+    VkImageView depthView = VK_NULL_HANDLE;
 };
 
 bool DepthPlaneReuse() {
@@ -3699,8 +3738,8 @@ bool DepthPlaneReuse() {
 
 class DepthPlaneCopy {
 public:
-    DepthPlaneCopy(const Context& context, std::uint64_t address, VkExtent2D extent, VkFormat format, std::uint32_t layers, std::uint32_t backed) : context(context), address(address), extent(extent), format(format), layers(layers), resident(layers), guestLayers(layers), surfaceLayers(layers) {
-        auto info = PlaneCopyInfo(extent, format, layers);
+    DepthPlaneCopy(const Context& context, std::uint64_t address, VkExtent2D extent, VkFormat format, std::uint32_t layers, std::uint32_t backed, bool attachable) : context(context), address(address), extent(extent), format(format), layers(layers), attachable(attachable), resident(layers), guestLayers(layers), surfaceLayers(layers) {
+        auto info = PlaneCopyInfo(extent, format, layers, attachable);
         const std::array<std::uint32_t, 2> families{context.queueFamily, context.sparseFamily};
         try {
             if (backed < layers && PlaneCopyCanBeSparse(context, info)) {
@@ -3724,7 +3763,7 @@ public:
                     return;
                 }
                 release();
-                info = PlaneCopyInfo(extent, format, layers);
+                info = PlaneCopyInfo(extent, format, layers, attachable);
             }
             Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage depth plane copy");
             owned = std::make_shared<OwnedImage>(context, image, VK_NULL_HANDLE);
@@ -3738,7 +3777,7 @@ public:
         }
     }
 
-    static VkImageCreateInfo PlaneCopyInfo(VkExtent2D extent, VkFormat format, std::uint32_t layers) {
+    static VkImageCreateInfo PlaneCopyInfo(VkExtent2D extent, VkFormat format, std::uint32_t layers, bool attachable = false) {
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         info.flags = layers % 6u == 0 && extent.width == extent.height ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
         info.imageType = VK_IMAGE_TYPE_2D;
@@ -3749,9 +3788,14 @@ public:
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.tiling = VK_IMAGE_TILING_OPTIMAL;
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (attachable) info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         return info;
+    }
+
+    static bool DrawsSlice(const Context& context, const DepthPlaneSlice& slice) {
+        return slice.depthView != VK_NULL_HANDLE && context.depthRangeUnrestricted && !RuntimeSwitches::Set(RuntimeSwitch::NoDirectPlaneSlices);
     }
 
     static bool PlaneCopyCanBeSparse(const Context& context, const VkImageCreateInfo& info) {
@@ -3811,12 +3855,15 @@ public:
             uploadGuest.push_back(current);
         }
         if (!copiedLayers.empty() || !uploads.empty()) {
-            if (staging != nullptr && allocatedStagingBytes > staging->Size()) {
+            std::vector<SliceRoute> routes;
+            for (const auto layer : copiedLayers) routes.push_back(routeOf(slices[layer]));
+            const bool staged = !uploads.empty() || std::find(routes.begin(), routes.end(), SliceRoute::Staging) != routes.end();
+            if (staged && staging != nullptr && allocatedStagingBytes > staging->Size()) {
                 if (auto* current = RecorderFor(context)) current->Keep(staging, staging->Size());
             }
-            if (staging == nullptr || allocatedStagingBytes > staging->Size()) staging = std::make_shared<DeviceBuffer>(context, allocatedStagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            if (staged && (staging == nullptr || allocatedStagingBytes > staging->Size())) staging = std::make_shared<DeviceBuffer>(context, allocatedStagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             try {
-                record(slices, resource, geometry, copiedLayers, uploads, uploadLayers, staging, stagingLayerStride);
+                record(slices, resource, geometry, copiedLayers, routes, uploads, uploadLayers, staging, stagingLayerStride);
             } catch (...) {
                 for (const auto layer : copiedLayers) {
                     surfaceLayers[layer] = {};
@@ -3853,6 +3900,7 @@ public:
     const VkExtent2D extent;
     const VkFormat format;
     const std::uint32_t layers;
+    const bool attachable;
     std::uint32_t resident;
     VkDeviceSize imageBytes = 0;
     std::uint64_t lastUse = 0;
@@ -3878,14 +3926,40 @@ private:
     std::map<std::array<std::uint32_t, 7>, std::shared_ptr<Texture>> textures;
     std::vector<GuestLayer> guestLayers;
     std::vector<DepthPlaneSlice> surfaceLayers;
+    std::map<std::uint32_t, std::shared_ptr<Texture>> attachments;
     bool filled = false;
 
-    void record(std::span<const DepthPlaneSlice> slices, const GuestTextureResource& resource, const SurfaceGeometry& geometry, std::span<const std::uint32_t> copiedLayers, std::span<const std::shared_ptr<Buffer>> uploads, std::span<const std::uint32_t> uploadLayers, const std::shared_ptr<DeviceBuffer>& staging, VkDeviceSize stagingLayerStride) {
+    enum class SliceRoute { Staging, Image, Draw };
+
+    SliceRoute routeOf(const DepthPlaneSlice& slice) const {
+        if (slice.convert || sourceAspect() != VK_IMAGE_ASPECT_DEPTH_BIT || aspect() != VK_IMAGE_ASPECT_DEPTH_BIT || RuntimeSwitches::Set(RuntimeSwitch::NoDirectPlaneSlices)) return SliceRoute::Staging;
+        if (slice.hostFormat == format) return SliceRoute::Image;
+        return attachable && DrawsSlice(context, slice) && RecorderFor(context) != nullptr ? SliceRoute::Draw : SliceRoute::Staging;
+    }
+
+    void drawSlices(Recorder& recorder, std::span<const DepthPlaneSlice> slices, std::span<const std::uint32_t> drawnLayers) {
+        const std::array<VkRect2D, 1> whole{{{{0, 0}, extent}}};
+        std::vector<std::shared_ptr<void>> kept;
+        for (const auto layer : drawnLayers) {
+            auto& attachment = attachments[layer];
+            if (attachment == nullptr) attachment = std::make_shared<Texture>(context, image, format, VK_IMAGE_ASPECT_DEPTH_BIT, VkComponentMapping{}, VK_IMAGE_VIEW_TYPE_2D, layer, owned, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+            kept.push_back(attachment);
+        }
+        recorder.RecordUncounted([&](CommandState& recording) {
+            for (const auto layer : drawnLayers) RecordDepthPlaneDraw(context, recording, {image, attachments.at(layer)->View(), format, extent, 1u, SampleOrderMethod::Depth, owned}, slices[layer].depthView, whole, kept);
+        });
+        for (auto& object : kept) recorder.Keep(std::move(object));
+    }
+
+    void record(std::span<const DepthPlaneSlice> slices, const GuestTextureResource& resource, const SurfaceGeometry& geometry, std::span<const std::uint32_t> copiedLayers, std::span<const SliceRoute> routes, std::span<const std::shared_ptr<Buffer>> uploads, std::span<const std::uint32_t> uploadLayers, const std::shared_ptr<DeviceBuffer>& staging, VkDeviceSize stagingLayerStride) {
         const auto requested = static_cast<std::uint32_t>(slices.size());
         std::vector<std::uint32_t> convertedLayers;
         for (const auto layer : copiedLayers) {
             if (slices[layer].convert) convertedLayers.push_back(layer);
         }
+        std::vector<VkImageCopy> imageCopies;
+        std::vector<VkImage> imageSources;
+        std::vector<std::uint32_t> drawnLayers;
         if (!uploads.empty() || !convertedLayers.empty()) {
             Require(context.detiler != nullptr, "depth plane copy requires a texture detiler");
             context.detiler->BeginBatch();
@@ -3906,6 +3980,7 @@ private:
         std::unique_ptr<CommandBatch> batch;
         if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
         const auto commands = recorder != nullptr ? recorder->Commands(uploads.empty() ? PassBreak::Copy : PassBreak::Upload) : batch->Handle();
+        const std::uint32_t timing = recorder != nullptr ? recorder->BeginGpuTiming(Recorder::CommandClass::PlaneSlices) : 0u;
         const auto registerValidation = [&](std::function<void()> validation) {
             if (recorder != nullptr) recorder->OnValidated(std::move(validation));
             else batch->OnValidated(std::move(validation));
@@ -3931,12 +4006,23 @@ private:
             return copy;
         };
         if (recorder != nullptr) {
-            recorder->Keep(staging, staging->Size());
+            if (staging != nullptr) recorder->Keep(staging, staging->Size());
             if (conversion != nullptr) recorder->Keep(conversion, conversion->Size());
             if (owned != nullptr) recorder->Keep(owned);
         }
-        for (const auto layer : copiedLayers) {
-            if (slices[layer].convert) {
+        for (std::size_t index = 0; index < copiedLayers.size(); ++index) {
+            const auto layer = copiedLayers[index];
+            const auto route = routes[index];
+            if (route == SliceRoute::Draw) {
+                drawnLayers.push_back(layer);
+            } else if (route == SliceRoute::Image) {
+                VkImageCopy copy{};
+                copy.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, slices[layer].layer, 1};
+                copy.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, layer, 1};
+                copy.extent = {extent.width, extent.height, 1};
+                imageCopies.push_back(copy);
+                imageSources.push_back(slices[layer].image);
+            } else if (slices[layer].convert) {
                 VkBufferImageCopy copy{};
                 copy.bufferOffset = hostSlotBytes * layer;
                 copy.bufferRowLength = 0;
@@ -3971,18 +4057,38 @@ private:
         toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toTransfer.image = image;
         toTransfer.subresourceRange = {aspect(), 0, 1, 0, layers};
-        const VkBufferMemoryBarrier staged{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, staging->Handle(), 0, VK_WHOLE_SIZE};
-        barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &staged, 1, &toTransfer);
-        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging->Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
-        VkImageMemoryBarrier toGeneral = toTransfer;
-        toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        toGeneral.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+        constexpr VkPipelineStageFlags writers = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (!regions.empty() || !imageCopies.empty()) {
+            VkBufferMemoryBarrier staged{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+            if (!regions.empty()) staged.buffer = staging->Handle();
+            barrier(commands, writers, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, regions.empty() ? 0u : 1u, &staged, 1, &toTransfer);
+            if (!regions.empty()) context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging->Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+            for (std::size_t index = 0; index < imageCopies.size(); ++index) context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, imageSources[index], VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageCopies[index]);
+            VkImageMemoryBarrier toGeneral = toTransfer;
+            toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            toGeneral.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+        } else if (!filled) {
+            VkImageMemoryBarrier toGeneral = toTransfer;
+            toGeneral.srcAccessMask = 0;
+            toGeneral.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier(commands, writers, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+        }
         filled = true;
-        if (batch) batch->SubmitAndWait();
-        else Recorder::CountBarriers(Recorder::CommandClass::Draw, 3);
+        if (!drawnLayers.empty()) drawSlices(*recorder, slices, drawnLayers);
+        const auto copiedBefore = planeSliceCopyCount.fetch_add(imageCopies.size(), std::memory_order_relaxed);
+        const auto drawnBefore = planeSliceDrawCount.fetch_add(drawnLayers.size(), std::memory_order_relaxed);
+        if (copiedBefore == 0 && !imageCopies.empty()) ProfilePrint_nid_no_patch("[depth] slices of a sampled depth array are copied from image to image\n");
+        if (drawnBefore == 0 && !drawnLayers.empty()) ProfilePrint_nid_no_patch("[depth] D32_S8 slices of a sampled depth array are copied through a depth draw\n");
+        if (batch) {
+            batch->SubmitAndWait();
+        } else {
+            recorder->EndGpuTiming(timing, sliceBytes() * (copiedLayers.size() + uploads.size()));
+            Recorder::CountBarriers(Recorder::CommandClass::PlaneSlices, 3u + 2u * static_cast<std::uint32_t>(drawnLayers.size()));
+        }
     }
 
     std::uint32_t texelBytes() const {
@@ -4012,6 +4118,7 @@ private:
             }
         }
         textures.clear();
+        attachments.clear();
         staging.reset();
         conversion.reset();
         if (owned != nullptr) owned.reset();
@@ -8608,7 +8715,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
             if (stencil && slice != found && slice->StencilMirrorable()) slice->SyncStencilFromMemory(stencilResource(slice->target));
             if (!stencil && slice != found && mirrorable(slice->target)) slice->SyncFromMemory(mirrorResource(slice->target));
             slice->ApplyFastClear();
-            slices.push_back({slice->image, slice->layer, drawn(slice) ? 0u : slice->written, slice->hostFormat, !stencil && fallbackDepthFormat(base.format, slice->hostFormat)});
+            slices.push_back({slice->image, slice->layer, drawn(slice) ? 0u : slice->written, slice->hostFormat, !stencil && fallbackDepthFormat(base.format, slice->hostFormat), imageFormat == VK_FORMAT_D32_SFLOAT && slice->hostFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ? slice->DepthPlaneView() : VK_NULL_HANDLE});
         } else {
             slices.push_back({});
         }
@@ -8616,8 +8723,10 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     const CopyKey copyKey{context.device, viewedAddress, extent.width, extent.height, imageFormat};
     auto planeCopy = copies.find(copyKey);
     const auto backed = layered && !cube ? backedPlaneLayers(viewedAddress, geometry, slices) : viewedLayers;
-    const bool replaced = planeCopy != copies.end() && planeCopy->second != nullptr && (planeCopy->second->layers < viewedLayers || planeCopy->second->resident < std::min(backed, viewedLayers));
-    if (planeCopy == copies.end() || planeCopy->second == nullptr || replaced) planeCopy = copies.insert_or_assign(copyKey, std::make_unique<DepthPlaneCopy>(context, viewedAddress, extent, imageFormat, viewedLayers, backed)).first;
+    const bool copied = planeCopy != copies.end() && planeCopy->second != nullptr;
+    const bool attachable = (copied && planeCopy->second->attachable) || std::any_of(slices.begin(), slices.end(), [&](const auto& slice) { return DepthPlaneCopy::DrawsSlice(context, slice); });
+    const bool replaced = copied && (planeCopy->second->attachable != attachable || planeCopy->second->layers < viewedLayers || planeCopy->second->resident < std::min(backed, viewedLayers));
+    if (planeCopy == copies.end() || planeCopy->second == nullptr || replaced) planeCopy = copies.insert_or_assign(copyKey, std::make_unique<DepthPlaneCopy>(context, viewedAddress, extent, imageFormat, viewedLayers, backed, attachable)).first;
     auto& copy = planeCopy->second;
     copy->lastUse = ++planeCopyClock();
     copy->lastPresent = Recorder::Presents();
@@ -9375,6 +9484,18 @@ void SetDepthTransferPasses(bool enabled) {
 
 std::uint64_t DepthTransferPassCount() {
     return depthTransferPassCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PlaneSliceCopyCount() {
+    return planeSliceCopyCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PlaneSliceDrawCount() {
+    return planeSliceDrawCount.load(std::memory_order_relaxed);
+}
+
+std::uint64_t DepthPlaneDrawCount() {
+    return depthPlaneDrawCount.load(std::memory_order_relaxed);
 }
 
 std::uint64_t ArmedHtileDepthClearCount() {
