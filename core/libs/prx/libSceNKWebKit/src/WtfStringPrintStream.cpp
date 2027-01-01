@@ -30,7 +30,10 @@
 #include "prx/libSceNKWebKit/src/WtfUtf8Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -46,8 +49,35 @@ namespace {
 
 constexpr std::size_t MaxStringLength = std::numeric_limits<std::int32_t>::max();
 
-StringPrintStream& Require(StringPrintStream* stream, const char* function) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+StringPrintStream& RequireWritableStream(StringPrintStream* stream, const char* function) {
     if (!stream) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireWritable(stream, sizeof(*stream), function);
+    return *stream;
+}
+
+const StringPrintStream& RequireReadableStream(const StringPrintStream* stream, const char* function) {
+    if (!stream) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadable(stream, sizeof(*stream), function);
+    RequireReadable(stream->buffer, stream->next, function);
     return *stream;
 }
 
@@ -126,52 +156,57 @@ void StringPrintStream::Reset() {
 extern "C" {
 
 void APS5_VABI _ZN3WTF17StringPrintStreamC1Ev(StringPrintStream* self) {
-    new (&Require(self, __func__)) StringPrintStream();
+    new (&RequireWritableStream(self, __func__)) StringPrintStream();
 }
 
 void APS5_VABI _ZN3WTF17StringPrintStreamC2Ev(StringPrintStream* self) {
-    new (&Require(self, __func__)) StringPrintStream();
+    new (&RequireWritableStream(self, __func__)) StringPrintStream();
 }
 
 void APS5_VABI _ZN3WTF17StringPrintStreamD1Ev(StringPrintStream* self) {
-    Require(self, __func__).~StringPrintStream();
+    RequireWritableStream(self, __func__).~StringPrintStream();
 }
 
 void APS5_VABI _ZN3WTF17StringPrintStreamD2Ev(StringPrintStream* self) {
-    Require(self, __func__).~StringPrintStream();
+    RequireWritableStream(self, __func__).~StringPrintStream();
 }
 
 void APS5_VABI _ZN3WTF17StringPrintStreamD0Ev(StringPrintStream* self) {
-    Require(self, __func__).~StringPrintStream();
+    RequireWritableStream(self, __func__).~StringPrintStream();
     _ZN3WTF8fastFreeEPv(self);
 }
 
 void APS5_VABI _ZN3WTF17StringPrintStream7vprintfEPKcP13__va_list_tag(StringPrintStream* self, const char* format, VaList* arguments) {
-    StringPrintStream& stream = Require(self, __func__);
-    if (!arguments) GuestFault_nid_no_patch(__func__);
+    const char* const caller = __func__;
+    StringPrintStream& stream = RequireWritableStream(self, caller);
+    if (!arguments) GuestFault_nid_no_patch(caller);
+    RequireReadable(arguments, sizeof(*arguments), caller);
     stream.Vprintf(format, *arguments);
 }
 
 CString APS5_VABI _ZN3WTF17StringPrintStream9toCStringEv(StringPrintStream* self) {
-    return Require(self, __func__).ToCString();
+    return RequireReadableStream(self, __func__).ToCString();
 }
 
 ExpectedString APS5_VABI _ZN3WTF17StringPrintStream11tryToStringEv(StringPrintStream* self) {
-    const StringPrintStream& stream = Require(self, __func__);
+    const StringPrintStream& stream = RequireReadableStream(self, __func__);
     if (stream.next > MaxStringLength) return ExpectedString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     return ExpectedString(stream.ToString());
 }
 
 String APS5_VABI _ZN3WTF17StringPrintStream8toStringEv(StringPrintStream* self) {
-    return Require(self, __func__).ToString();
+    return RequireReadableStream(self, __func__).ToString();
 }
 
 String APS5_VABI _ZN3WTF17StringPrintStream26toStringWithLatin1FallbackEv(StringPrintStream* self) {
-    return Require(self, __func__).ToStringWithLatin1Fallback();
+    return RequireReadableStream(self, __func__).ToStringWithLatin1Fallback();
 }
 
 void APS5_VABI _ZN3WTF17StringPrintStream5resetEv(StringPrintStream* self) {
-    Require(self, __func__).Reset();
+    const char* const caller = __func__;
+    StringPrintStream& stream = RequireWritableStream(self, caller);
+    RequireWritable(stream.buffer, 1, caller);
+    stream.Reset();
 }
 
 }
