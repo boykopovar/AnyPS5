@@ -1,3 +1,4 @@
+#include "prx/libSceAgc/Acb/include/Sync.hpp"
 #include "prx/libSceAgc/Cb/include/Sync.hpp"
 #include "prx/libSceAgc/DcbFlow/include/Sync.hpp"
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
@@ -89,11 +90,25 @@ int main() {
     const std::array<std::uint32_t, 4> condPayload{emptyCondExec[1], emptyCondExec[2], emptyCondExec[3], emptyCondExec[4]};
     Require(sceAgcSetNop(emptyCondExec) == 0);
     Require(emptyCondExec[0] == 0xc0031000u && buffer.cursor_up == cursorAfterCondExec);
-    Require(std::equal(condPayload.begin(), condPayload.end(), emptyCondExec + 1));
+    Require(emptyCondExec[1] == 0u && std::equal(condPayload.begin() + 1, condPayload.end(), emptyCondExec + 2));
     Require(AgcDriver::Pm4::PacketWords(emptyCondExec[0]) == 5);
     AgcDriver::Pm4::Validate({emptyCondExec, 5}, 0);
     AgcDriver::Pm4::Validate({emptyCondExec, 5}, 0x20);
     AgcDriver::Pm4::Execute({emptyCondExec, 5}, queue);
+
+    for (const auto emitCondExec : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
+        for (const auto address : {std::uintptr_t{0x1068740000ull}, std::uintptr_t{0x1068750000ull}, std::uintptr_t{0x106875fffcull}, std::uintptr_t{0x1068760000ull}}) {
+            std::array<std::uint32_t, 5> condWords{};
+            CommandBuffer condBuffer{condWords.data(), condWords.data() + condWords.size(), condWords.data(), condWords.data() + condWords.size(), nullptr, nullptr, 0};
+            const auto* guestCondition = reinterpret_cast<const volatile std::uint32_t*>(address);
+            auto* pkt = emitCondExec(&condBuffer, guestCondition, 0);
+            Require(pkt == condWords.data() && pkt[1] == static_cast<std::uint32_t>(address));
+            Require(sceAgcSetNop(pkt) == 0 && pkt[0] == 0xc0031000u && pkt[1] == 0u);
+            AgcDriver::Pm4::Validate({pkt, 5}, 0);
+            AgcDriver::Pm4::Validate({pkt, 5}, 0x20);
+            AgcDriver::Pm4::Execute({pkt, 5}, queue);
+        }
+    }
 
     Require(AgcDriver::Pm4::PacketWords(0x80000000u) == 1);
     Require(AgcDriver::Pm4::FillerPacket(0x80000000u));

@@ -224,29 +224,36 @@ void testNop() {
     const auto* savedCursor = storage.buffer.cursor_up;
     for (const auto header : {0xffff1000u, 0xffff1001u, 0xc0001200u, 0xc0001201u, 0xc0012d00u, 0xc0023f01u, 0xc0032200u, 0xc0043701u, 0xc004105cu, 0xfffe2200u, 0xfffe2201u}) {
         *packet = header;
+        packet[1] = 0x68750777u;
         const auto dwords = sceAgcGetPacketSize(packet);
         auto expectedWords = storage.words;
         expectedWords[8] = (dwords == 1u ? 0xffff1000u : Agc::Command::Header(0x10u, dwords)) | (header & 1u);
+        if (dwords > 1u) {
+            expectedWords[9] = 0u;
+        }
         check(sceAgcSetNop(packet) == 0, "in-place NOP returned an error");
         check(sceAgcGetPacketSize(packet) == dwords && storage.words == expectedWords, "in-place NOP changed packet size or payload");
         check(storage.buffer.cursor_up == savedCursor, "in-place NOP advanced the cursor");
     }
 
-    alignas(4) std::uint32_t condition = 0;
     for (const auto emitCondExec : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
-        Storage condStorage;
-        condStorage.words.fill(0xa5a5a5a5u);
-        auto* condExec = emitCondExec(&condStorage.buffer, &condition, 0);
-        const auto* end = condStorage.buffer.cursor_up;
-        auto* after = sceAgcDcbClearState(&condStorage.buffer, 2);
-        const auto* finalCursor = condStorage.buffer.cursor_up;
-        auto expectedCond = condStorage.words;
-        expectedCond[0] = 0xc0031000u;
-        const auto setNopWithTrailingRegister = reinterpret_cast<int (APS5_VABI*)(std::uint32_t*, const std::uint32_t*)>(sceAgcSetNop);
-        check(condExec[0] == 0xc0032200u && end == condExec + 5 && after == condExec + 5, "unexpected empty COND_EXEC layout");
-        check(setNopWithTrailingRegister(condExec, end) == 0, "empty COND_EXEC in-place NOP failed");
-        check(sceAgcGetPacketSize(condExec) == 5 && condStorage.words == expectedCond && condStorage.buffer.cursor_up == finalCursor,
-            "empty COND_EXEC in-place NOP changed size, payload, following packet or cursor");
+        for (const auto address : {std::uintptr_t{0x1068740000ull}, std::uintptr_t{0x1068750000ull}, std::uintptr_t{0x106875fffcull}, std::uintptr_t{0x1068760000ull}}) {
+            Storage condStorage;
+            condStorage.words.fill(0xa5a5a5a5u);
+            const auto* condition = reinterpret_cast<const volatile std::uint32_t*>(address);
+            auto* condExec = emitCondExec(&condStorage.buffer, condition, 0);
+            const auto* end = condStorage.buffer.cursor_up;
+            auto* after = sceAgcDcbClearState(&condStorage.buffer, 2);
+            const auto* finalCursor = condStorage.buffer.cursor_up;
+            auto expectedCond = condStorage.words;
+            expectedCond[0] = 0xc0031000u;
+            expectedCond[1] = 0u;
+            const auto setNopWithTrailingRegister = reinterpret_cast<int (APS5_VABI*)(std::uint32_t*, const std::uint32_t*)>(sceAgcSetNop);
+            check(condExec[0] == 0xc0032200u && condExec[1] == static_cast<std::uint32_t>(address) && end == condExec + 5 && after == condExec + 5, "unexpected empty COND_EXEC layout");
+            check(setNopWithTrailingRegister(condExec, end) == 0, "empty COND_EXEC in-place NOP failed");
+            check(sceAgcGetPacketSize(condExec) == 5 && condStorage.words == expectedCond && condStorage.buffer.cursor_up == finalCursor,
+                "empty COND_EXEC in-place NOP has unexpected contents, size or cursor");
+        }
     }
 
     for (const auto invalidHeader : {0u, 0x40001000u, 0x80000000u, 0xffff2200u, 0xffff2201u, 0xffff1002u}) {
@@ -258,9 +265,9 @@ void testNop() {
     expectFailure([] { sceAgcSetNop(nullptr); });
     expectFailure([&] { sceAgcSetNop(reinterpret_cast<std::uint32_t*>(reinterpret_cast<unsigned char*>(packet) + 1)); });
     expectFailure([] { sceAgcSetNop(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10})); });
-    static const std::uint32_t readOnlyPacket = 0xc0032200u;
-    expectFailure([] { sceAgcSetNop(const_cast<std::uint32_t*>(&readOnlyPacket)); });
-    check(readOnlyPacket == 0xc0032200u, "in-place NOP modified a read-only packet");
+    static const std::array<std::uint32_t, 2> readOnlyPacket{0xc0032200u, 0x68750000u};
+    expectFailure([] { sceAgcSetNop(const_cast<std::uint32_t*>(readOnlyPacket.data())); });
+    check(readOnlyPacket[0] == 0xc0032200u && readOnlyPacket[1] == 0x68750000u, "in-place NOP modified a read-only packet");
 }
 
 void testClearState() {

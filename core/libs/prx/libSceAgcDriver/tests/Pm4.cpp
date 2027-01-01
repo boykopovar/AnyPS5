@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgc/Acb/include/Memory.hpp"
+#include "prx/libSceAgc/Acb/include/Sync.hpp"
 #include "prx/libSceAgc/Cb/include/Registers.hpp"
 #include "prx/libSceAgc/Cb/include/Sync.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
@@ -32,6 +33,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -275,13 +277,32 @@ void testNopPad() {
         CommandBuffer buffer{};
         buffer.bottom = buffer.cursor_up = words.data();
         buffer.top = buffer.cursor_down = words.data() + words.size();
-        auto* condExec = sceAgcDcbCondExec(&buffer, &condition, 0);
-        check(sceAgcSetNop(condExec) == 0 && condExec[0] == 0xc0031000u && buffer.cursor_up == words.data() + 5,
+        auto* emptyCondExec = sceAgcDcbCondExec(&buffer, &condition, 0);
+        const std::array<std::uint32_t, 4> condPayload{emptyCondExec[1], emptyCondExec[2], emptyCondExec[3], emptyCondExec[4]};
+        check(sceAgcSetNop(emptyCondExec) == 0 && emptyCondExec[0] == 0xc0031000u && buffer.cursor_up == words.data() + 5,
             "an empty COND_EXEC was not turned into a five-dword NOP in place");
+        check(emptyCondExec[1] == 0u && std::equal(condPayload.begin() + 1, condPayload.end(), emptyCondExec + 2),
+            "the patched NOP has unexpected payload words");
         const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
         for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
         AgcDriver::QueueState state;
         execute(state, packet);
+    }
+    for (const auto emitCondExec : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
+        for (const auto address : {std::uintptr_t{0x1068740000ull}, std::uintptr_t{0x1068750000ull}, std::uintptr_t{0x106875fffcull}, std::uintptr_t{0x1068760000ull}}) {
+            std::array<std::uint32_t, 5> words{};
+            CommandBuffer buffer{};
+            buffer.bottom = buffer.cursor_up = words.data();
+            buffer.top = buffer.cursor_down = words.data() + words.size();
+            const auto* condition = reinterpret_cast<const volatile std::uint32_t*>(address);
+            auto* pkt = emitCondExec(&buffer, condition, 0);
+            check(pkt == words.data() && pkt[1] == static_cast<std::uint32_t>(address), "COND_EXEC encoded an unexpected address");
+            check(sceAgcSetNop(pkt) == 0 && pkt[0] == 0xc0031000u && pkt[1] == 0u, "the patched NOP has an unexpected header or marker word");
+            AgcDriver::Pm4::Validate({pkt, 5}, 0);
+            AgcDriver::Pm4::Validate({pkt, 5}, 0x20);
+            AgcDriver::QueueState queue;
+            AgcDriver::Pm4::Execute({pkt, 5}, queue);
+        }
     }
     AgcDriver::Pm4::Validate(makePacket(0x10, {0}), 0);
     std::vector<std::uint32_t> largest(0x4000, 0);
