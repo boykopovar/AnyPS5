@@ -73,6 +73,8 @@ namespace {
         std::array<std::uint8_t, 2> audioHapticRumble{};
         PadAudioHapticQueue legacyHaptics;
         std::uint64_t timestamp = 0;
+        std::uint64_t lastInputAt = 0;
+        bool injectedActive = false;
         std::uint32_t pressedSinceRead = 0;
         std::uint8_t pressedAnalogL2 = 0;
         std::uint8_t pressedAnalogR2 = 0;
@@ -87,6 +89,16 @@ namespace {
         std::uint8_t connectedCount = 0;
     };
 
+    constexpr float kAngularVelocityDeadband = 0.017453292f;
+
+    bool PlayerInput(const PadInputState& input, bool motionEnabled = true) {
+        constexpr int deadZone = 13;
+        return input.buttons != 0 || input.analogButtonsL2 != 0 || input.analogButtonsR2 != 0 || input.touchLeft || input.touchRight ||
+            input.touch[0].active || input.touch[1].active ||
+            std::any_of(input.sticks.begin(), input.sticks.end(), [](std::uint8_t axis) { return std::abs(axis - 128) > deadZone; }) ||
+            (motionEnabled && input.hasMotion && std::any_of(input.gyro.begin(), input.gyro.end(), [](float axis) { return std::abs(axis) >= kAngularVelocityDeadband; }));
+    }
+
     std::mutex stateMutex;
     std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> opened{};
     std::array<PadSlot, PAD_MAX_CONTROLLERS> slots = [] {
@@ -97,7 +109,6 @@ namespace {
     std::exception_ptr failure;
     std::atomic<bool> initialized{false};
     Pad::InputScript* Script();
-    constexpr float kAngularVelocityDeadband = 0.017453292f;
 
     bool RefreshAudioHaptics(PadSlot& slot) {
         if (std::chrono::steady_clock::now() >= slot.audioHapticEnd) slot.audioHapticRumble = {};
@@ -346,6 +357,16 @@ void FillWithdrawnData(PadData& data, PadSlot& slot) {
     data.connected_count = CountConnection(slot);
 }
 
+bool InjectedActivity(const Pad::InputCommandFile::Input& injected) {
+    PadInputState input;
+    input.buttons = injected.buttons;
+    InjectSticks(input.sticks, injected);
+    input.touchLeft = injected.touchLeft;
+    input.touchRight = injected.touchRight;
+    input.touch[0].active = injected.hasTouch && injected.touchActive;
+    return PlayerInput(input);
+}
+
 Pad::InputCommandFile& InjectedCommands() {
     static Pad::InputCommandFile commands([] {
 #ifdef _WIN32
@@ -457,6 +478,9 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
     }
     injectedHeldAt = now;
     injected.buttons &= ~injectedHeldThroughCapture;
+    const bool active = !WithdrawnPort(0, slots[0]) && !slots[0].state.intercepted && InjectedActivity(injected);
+    if (active || slots[0].injectedActive) slots[0].lastInputAt = now;
+    slots[0].injectedActive = active;
     return injected;
 }
 
@@ -935,6 +959,12 @@ void LearnGyroBias(PadSlot& slot, const PadInputState& input) {
 }
 }
 
+static void EndInjectedActivity(PadSlot& slot) {
+    if (!slot.injectedActive) return;
+    slot.injectedActive = false;
+    slot.lastInputAt = PadTime();
+}
+
 void Pad::SetConnected(int port, bool connected) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
@@ -947,6 +977,8 @@ void Pad::SetConnected(int port, bool connected) {
         slot.newConnection = true;
         return;
     }
+    EndInjectedActivity(slot);
+    if (PlayerInput(slot.state, slot.output.motionEnabled)) slot.lastInputAt = PadTime();
     slot.state = PadInputState{};
     slot.state.intercepted = intercepted;
     slot.timestamp = PadTime();
@@ -962,6 +994,14 @@ PadConnection Pad::Connection(int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return {};
     std::lock_guard lock(stateMutex);
     return {slots[port].connected, CountConnection(slots[port])};
+}
+
+std::uint64_t Pad::IdleTime() {
+    std::lock_guard lock(stateMutex);
+    const std::uint64_t now = PadTime();
+    std::uint64_t lastInputAt = 0;
+    for (const auto& slot : slots) lastInputAt = std::max(lastInputAt, PlayerInput(slot.state, slot.output.motionEnabled) || slot.injectedActive ? now : slot.lastInputAt);
+    return now - std::min(now, lastInputAt);
 }
 
 bool Pad::IsPortOpen(int port) {
@@ -1010,6 +1050,7 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
     if (input.gyroSource != PadGyroSource::Simulated) {
         for (std::size_t axis = 0; axis < input.gyro.size(); ++axis) input.gyro[axis] -= slot.appliedGyroBias[axis];
     }
+    if (PlayerInput(slot.state, slot.output.motionEnabled) || PlayerInput(input, slot.output.motionEnabled)) slot.lastInputAt = PadTime();
     for (std::size_t i = 0; i < input.touch.size(); ++i) {
         auto& contact = input.touch[i];
         if (!contact.active) continue;
@@ -1028,6 +1069,7 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
         slot.state.touch == input.touch && slot.state.deviceKind == input.deviceKind && slot.state.intercepted == input.intercepted) return;
     slot.timestamp = PadTime();
     if (input.intercepted) {
+        EndInjectedActivity(slot);
         slot.pressedSinceRead = 0;
         slot.pressedClickAt.reset();
         slot.pressedAnalogL2 = 0;

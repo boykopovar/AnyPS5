@@ -1,4 +1,5 @@
 #include "prx/libScePadTracker/include/Api.hpp"
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -59,8 +60,12 @@ int APS5_VABI scePadTrackerReadState(std::int32_t handle, void* state) {
     std::lock_guard lock(trackerMutex);
     if (!trackerInitialized) return PAD_TRACKER_ERROR_NOT_INITIALIZED;
     if (state == nullptr) return PAD_TRACKER_ERROR_INVALID_ARG;
-    if (handle == 0) NotImplemented_nid_no_patch("scePadTrackerReadState for handle 0 before an update");
-    return PAD_TRACKER_ERROR_HANDLE_NOT_FOUND;
+    if (handle != 0) return PAD_TRACKER_ERROR_HANDLE_NOT_FOUND;
+    constexpr std::array<std::uint8_t, 0x18> empty{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(state, empty.data(), empty.size());
+    errno = savedErrno;
+    return copied ? 0 : PAD_TRACKER_ERROR_INVALID_ARG;
 }
 
 int APS5_VABI scePadTrackerTerm(void) {

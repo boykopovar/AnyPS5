@@ -479,6 +479,11 @@ if(BUILD_TESTING)
     set_tests_properties(pad_physical_cap1 PROPERTIES TIMEOUT 20 ENVIRONMENT
         "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-idle.script" "100 cross 5000\nstick left 255 128 6000 1000\nstick left 130 128 8000 1000\n9200 circle 1000\n11000 cross 1000\n13000 cross 1000\n")
+    add_test(NAME pad_script_idle_time COMMAND pad_press_expiry_tests idle)
+    set_tests_properties(pad_script_idle_time PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-idle.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
     add_test(NAME pad_command_timestamps COMMAND pad_press_expiry_tests commands)
     set_tests_properties(pad_command_timestamps PROPERTIES TIMEOUT 20 ENVIRONMENT
         "APS5_PAD_SCRIPT=;APS5_PAD_INPUT_FILE=pad-cmd-times.commands;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")

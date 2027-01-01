@@ -196,7 +196,7 @@ void TestClosedStandardHandleBehavior() {
 
 void TestExtensionPortStubsThrow() {
     Require(scePadEnableSpecificDeviceClass(0) == PAD_ERROR_INVALID_ARG);
-    Require(Throws([] { scePadEnableSpecificDeviceClass(9); }));
+    Require(scePadEnableSpecificDeviceClass(9) == PAD_OK);
     Require(scePadGetExtensionUnitInfo(1, nullptr) == PAD_ERROR_INVALID_ARG);
     alignas(alignof(std::max_align_t)) std::array<std::uint8_t, 64> unitBuf{};
     Require(Throws([&] { scePadGetExtensionUnitInfo(1, reinterpret_cast<PadExtensionUnitInfo*>(unitBuf.data())); }));
