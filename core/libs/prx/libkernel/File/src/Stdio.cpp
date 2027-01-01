@@ -388,6 +388,7 @@ bool File::LimitSharedMemoryWrite_nid_no_patch(int descriptor, std::size_t& size
 }
 
 static int NativeWriteErrno(DWORD error) {
+    if (GuestArena::HostRefusedBuffer(error)) return EFAULT;
     switch (error) {
         case ERROR_ACCESS_DENIED: return EBADF;
         case ERROR_DISK_FULL:
@@ -449,7 +450,7 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
     if (error != ERROR_SUCCESS && done == 0) {
         const bool pastLimit = error == ERROR_INVALID_PARAMETER && nbytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - offset);
         if (!write && (error == ERROR_HANDLE_EOF || pastLimit)) return 0;
-        errno = write ? NativeWriteErrno(error) : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
+        errno = write ? NativeWriteErrno(error) : GuestArena::HostRefusedBuffer(error) ? EFAULT : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
         return -1;
     }
     return static_cast<std::int64_t>(done);
@@ -460,6 +461,11 @@ std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_
 }
 bool File::IsDiskHandle(void* handle) {
     return ::GetFileType(handle) == FILE_TYPE_DISK;
+}
+bool File::RefusesConsoleSource(int descriptor, void* handle, const void* buf, std::size_t nbytes) {
+    if ((descriptor > 2 && IsDiskHandle(handle)) || nbytes == 0 || File::IsNullDevice(descriptor) || ReadableForHostTransfer_nid_no_patch(buf, nbytes)) return false;
+    errno = EFAULT;
+    return true;
 }
 std::int64_t File::WriteAtEnd(int descriptor, const void* buf, std::size_t nbytes) {
     const auto handle = reinterpret_cast<HANDLE>(WithoutParameterHandler([descriptor] { return ::_get_osfhandle(descriptor); }));
@@ -519,6 +525,7 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
         read.Took(result);
         return result;
     }
+    if (File::RefusesConsoleSource(descriptor, handle, buf, nbytes)) return -1;
     const int result = File::TransferDescriptor(handle, [&] { return ::_write(descriptor, buf, static_cast<unsigned int>(nbytes)); });
     if (result < 0 && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor))) == FILE_TYPE_PIPE) {
         errno = EPIPE;

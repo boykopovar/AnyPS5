@@ -64,6 +64,9 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
 extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept;
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
+#ifdef _WIN32
+extern "C" bool ReadableForHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes);
+#endif
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
 extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" long double PowerScaled_nid_no_patch(long double base, long double exp, short* scale);
