@@ -320,7 +320,7 @@ void PageLoader::webPageFindFiles(const Load& load) {
     auto found = std::exchange(files.namedInHeader, {});
     std::ranges::move(files.finder.FindNew(load->content->TakePlacedElements()), std::back_inserter(found));
     for (auto& request : found) {
-        SheetUse use{{}, request.integrity, request.isInactive};
+        SheetUse use{{}, request.integrity, request.owner, request.isInactive, request.isAlternate};
         if (request.kind != FileKind::StyleText) {
             webPageRequestFile(load, std::move(request), std::move(use));
             continue;
@@ -466,7 +466,7 @@ void PageLoader::webPageQueueFile(const Load& load, const File& file) {
         file->ticket = queue.Move(file->ticket, std::move(connection), std::move(start));
         return;
     }
-    const bool canWait = ProgramWebKitVersion() != WebKitVersion::V610 && !load->files->hasShownLayout && (file->request.kind == FileKind::Image || file->request.isInactive);
+    const bool canWait = ProgramWebKitVersion() != WebKitVersion::V610 && (file->request.kind == FileKind::Image || file->request.isInactive);
     file->ticket = queue.Add({load.get(), address.host, std::move(connection), canWait, std::move(start)});
 }
 
@@ -612,6 +612,7 @@ void PageLoader::webPageEndFile(const Load& load, const File& file, bool hasFail
     file->hasFailed = hasFailed;
     auto uses = std::exchange(file->uses, {});
     load->files->End(file);
+    if (std::ranges::any_of(uses, [](const SheetUse& use) { return !use.isAlternate; })) load->files->hasNewStyle = true;
     if (!hasFailed) {
         for (auto& use : uses) webPageReadSheet(load, *file, std::move(use));
     }
@@ -648,7 +649,7 @@ void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& te
         request.referrerPolicy = load->files->finder.ReferrerPolicy();
         request.charset = charset;
         request.isUpgraded = Dom::PolicyOf(load->content->Document()).upgradesRequests;
-        webPageRequestFile(load, std::move(request), {use.parents, {}, use.isInactive});
+        webPageRequestFile(load, std::move(request), {use.parents, {}, use.owner, use.isInactive, use.isAlternate});
     }
     for (const auto& address : named.others) {
         if (const auto url = Dom::ParseUrl(base, WtfAbi::MakeString(address), encoding); Dom::IsValid(url)) load->files->namedDomains.push_back(DomainOfAddress(url));
@@ -658,12 +659,16 @@ void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& te
 void PageLoader::webPageCheckFiles(const Load& load) {
     auto& files = *load->files;
     if (files.isFinished || (!files.isDocumentRead && !files.documentError)) return;
-    if (files.isDocumentRead && !files.hasShownLayout && !files.HasOpenSheet()) {
-        files.hasShownLayout = true;
-        webPageShowFirstLayout(load);
+    const auto showLayout = [&] {
+        if (!std::exchange(files.hasShownLayout, true)) webPageShowFirstLayout(load);
+    };
+    if (files.isDocumentRead && !files.hasShownLayout && std::exchange(files.hasNewStyle, false) && !files.HoldsLayout(load->content->Document(), false)) {
+        showLayout();
         FileQueue::Shared().Release(load.get());
     }
     if (files.HeldBy()) return;
+    if (files.isDocumentRead) showLayout();
+    FileQueue::Shared().Release(load.get());
     files.isFinished = true;
     if (!files.documentError) return webPageFinishLoad(load);
     post(&PageLoader::didFinishProgress);

@@ -311,6 +311,7 @@ void DocumentFiles::readLink(const Element& link) {
     file.charset = TextOf(link, NodeName::charsetAttr);
     file.integrity = TextOf(link, NodeName::integrityAttr);
     file.isInactive = isAlternate || AnswerForMedia(TextOf(link, NodeName::mediaAttr)) == MediaAnswer::No;
+    file.isAlternate = isAlternate;
     addLink(link, std::move(file));
 }
 
@@ -329,7 +330,7 @@ void DocumentFiles::readStyle(const Element& style) {
     if (!type.empty() && (isHtml ? Lowered(type) : type) != u"text/css") return;
     DocumentFile file{FileKind::StyleText};
     file.url = complete(style, u"");
-    file.isInactive = AnswerForMedia(TextOf(style, NodeName::mediaAttr)) == MediaAnswer::No;
+    file.owner = Dom::Ref(const_cast<Dom::Element*>(&style));
     file.text = Dom::UnitsOf(Dom::TextContent(style, false).impl);
     file.isUpgraded = upgrades;
     found.push_back(std::move(file));
@@ -340,7 +341,6 @@ void DocumentFiles::readStyleAttribute(const Element& element) {
     if (declarations.find(u'(') == std::u16string::npos || Dom::IsStyleRefused(element, Dom::StyleSource::Attribute)) return;
     DocumentFile file{FileKind::StyleText, complete(element, u"")};
     file.text = u"*{" + declarations + u"}";
-    file.isInactive = true;
     found.push_back(std::move(file));
 }
 
@@ -360,6 +360,7 @@ void DocumentFiles::addLink(const Element& link, DocumentFile file) {
 
 void DocumentFiles::add(const Element& element, DocumentFile file) {
     const auto name = Dom::ElementNameOf(element);
+    file.owner = Dom::Ref(const_cast<Dom::Element*>(&element));
     const bool hasPolicy = name == ElementName::HTML_link || name == ElementName::HTML_img;
     const auto ownPolicy = hasPolicy ? PolicyFromWord(Lowered(TextOf(element, NodeName::referrerpolicyAttr))) : std::nullopt;
     file.referrerPolicy = ownPolicy.value_or(referrerPolicy);

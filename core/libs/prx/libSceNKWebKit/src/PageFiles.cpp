@@ -1,4 +1,34 @@
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/page/FrameView.cpp
+/*
+ * Copyright (C) 1998, 1999 Torben Weis <weis@kde.org>
+ *                     1999 Lars Knoll <knoll@kde.org>
+ *                     1999 Antti Koivisto <koivisto@kde.org>
+ *                     2000 Dirk Mueller <mueller@kde.org>
+ * Copyright (C) 2004-2019 Apple Inc. All rights reserved.
+ *           (C) 2006 Graham Dennis (graham.dennis@gmail.com)
+ *           (C) 2006 Alexey Proskuryakov (ap@nypop.com)
+ * Copyright (C) 2009 Google Inc. All rights reserved.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Library General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Library General Public License for more details.
+ *
+ * You should have received a copy of the GNU Library General Public License
+ * along with this library; see the file COPYING.LIB.  If not, write to
+ * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301, USA.
+ */
+
 #include "prx/libSceNKWebKit/src/PageFiles.hpp"
+
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/ShownText.hpp"
 
 #include <algorithm>
 
@@ -45,8 +75,19 @@ std::size_t PageFiles::HeldBy() const {
     return static_cast<std::size_t>(std::ranges::count_if(files, &PageFile::holdsLoad));
 }
 
-bool PageFiles::HasOpenSheet() const {
-    return std::ranges::any_of(files, [](const File& file) { return std::ranges::any_of(file->uses, [](const SheetUse& use) { return !use.isInactive; }); });
+bool PageFiles::HoldsLayout(const Dom::Document& document, bool isReading) const {
+    constexpr std::size_t lengthOfLittleText = 200;
+    std::vector<const Dom::Element*> openSheets;
+    for (const auto& file : files) {
+        for (const auto& use : file->uses) {
+            if (use.isInactive) continue;
+            if (!use.owner || IsInHead(*use.owner)) return true;
+            openSheets.push_back(use.owner.Get());
+        }
+    }
+    if (HasShownText(document, openSheets, lengthOfLittleText)) return false;
+    const bool ignoresInactive = ProgramWebKitVersion() == WebKitVersion::V616;
+    return isReading || std::ranges::any_of(files, [&](const File& file) { return file->request.kind == FileKind::Sheet && !(ignoresInactive && file->request.isInactive); });
 }
 
 bool PageFiles::HasLoaded(const std::string& address) const {

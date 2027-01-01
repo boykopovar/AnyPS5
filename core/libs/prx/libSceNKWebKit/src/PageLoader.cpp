@@ -2041,9 +2041,16 @@ void PageLoader::webPageShowDocument(const Load& load) {
 }
 
 void PageLoader::webPageFinishDocument(const Load& load) {
+    auto& files = *load->files;
+    if (files.isReadEarly) {
+        webPageFindFiles(load);
+        files.hasShownLayout = !files.HoldsLayout(load->content->Document(), true);
+        if (files.hasShownLayout) webPageShowFirstLayout(load);
+    }
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     webPageFindFiles(load);
-    load->files->isDocumentRead = true;
+    files.isDocumentRead = true;
+    files.hasNewStyle = !files.isReadEarly;
     webPageCheckFiles(load);
 }
 

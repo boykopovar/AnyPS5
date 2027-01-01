@@ -401,6 +401,7 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
         webPageCommitArrivingDocument(load);
     }
     if (arrivingLoad != load || !load->content->IsReading()) return;
+    load->files->isReadEarly = ProgramWebKitVersion() == WebKitVersion::V616 && !error && !load->content->HoldsText();
     if (!error) webPageReadArrivingDocument(load, true);
     arrivingLoad = nullptr;
     if (error) {

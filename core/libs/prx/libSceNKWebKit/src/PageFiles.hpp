@@ -20,7 +20,9 @@ namespace NKWebKit {
 struct SheetUse {
     std::vector<std::string> parents;
     std::u16string integrity;
+    Dom::Ref<Dom::Element> owner{};
     bool isInactive{};
+    bool isAlternate{};
 };
 
 struct PageFile {
@@ -64,7 +66,7 @@ public:
     void End(const File& file);
     void Close();
     std::size_t HeldBy() const;
-    bool HasOpenSheet() const;
+    bool HoldsLayout(const Dom::Document& document, bool isReading) const;
     bool HasLoaded(const std::string& address) const;
     bool HasTrackedFile() const;
 
@@ -73,6 +75,8 @@ public:
     std::optional<LoadError> documentError;
     std::vector<std::string> namedDomains;
     bool isDocumentRead{};
+    bool isReadEarly{};
+    bool hasNewStyle{};
     bool hasShownLayout{};
     bool isFinished{};
 

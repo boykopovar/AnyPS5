@@ -26,7 +26,9 @@ struct DocumentFile {
     std::u16string charset{};
     std::u16string integrity{};
     bool isPreload{};
+    Dom::Ref<Dom::Element> owner{};
     bool isInactive{};
+    bool isAlternate{};
     bool isUpgraded{};
     bool isDecided{};
 };
