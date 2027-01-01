@@ -124,9 +124,10 @@ constexpr std::array<TargetFlag, 15> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
-constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics},
     {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
 }};
 
@@ -154,7 +155,7 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
 
 constexpr std::uint32_t HashedRecordHeaderFormat = 4u;
-static_assert(PipelineJournalFileFormat == 23u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
+static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion and PortableGraphicsMinimumRecordVersion with the recipe layout");
 
 bool readableFormat(std::uint32_t format) {
     return format >= PipelineInputsMinimumFormat && format <= PipelineInputsFormat;
@@ -485,7 +486,8 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
 
 std::string recordProblem(const RecordHeader& record) {
     if (!knownKind(record.kind)) return "incompatible: unknown record kind " + std::to_string(record.kind);
-    if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
+    const auto minimum = record.kind == static_cast<std::uint32_t>(PipelineInputKind::PortableGraphics) ? PortableGraphicsMinimumRecordVersion : PipelineInputsMinimumRecordVersion;
+    if (record.version < minimum) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(minimum);
     if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
     return {};
 }

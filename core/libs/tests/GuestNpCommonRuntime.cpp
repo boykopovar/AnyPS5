@@ -10,6 +10,7 @@
 #include <chrono>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +36,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+
+extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, void (*hook)(Pthread));
 
 namespace {
 
@@ -2314,6 +2317,24 @@ public:
 #endif
     }
 
+    void WritableTail() {
+#ifdef _WIN32
+        DWORD previous {};
+        Require(VirtualProtect(base + guard, size - guard, PAGE_READWRITE, &previous) != 0, "the tail page is made writable");
+#else
+        Require(mprotect(base + guard, size - guard, PROT_READ | PROT_WRITE) == 0, "the tail page is made writable");
+#endif
+    }
+
+    void NoAccessHead() {
+#ifdef _WIN32
+        DWORD previous {};
+        Require(VirtualProtect(base, guard, PAGE_NOACCESS, &previous) != 0, "the head page is protected");
+#else
+        Require(mprotect(base, guard, PROT_NONE) == 0, "the head page is protected");
+#endif
+    }
+
     std::size_t PageSize() const { return guard; }
 
 private:
@@ -2424,6 +2445,212 @@ void TestAtomicGuestPointers() {
 
     std::int32_t value = 5;
     Require(sceNpAtomicInc32(&value) == 5 && value == 6, "a writable counter is still incremented");
+}
+
+template <typename Call>
+bool FaultsIn(const char* function, Call call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        const std::size_t length = std::strlen(function);
+        return errno == 71 && std::strncmp(error.what(), function, length) == 0 && error.what()[length] == ' ';
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+    return false;
+}
+
+struct ObjectMember {
+    const char* function;
+    void (*call)(void* self);
+};
+
+constexpr ObjectMember ObjectMembers[] {
+    {"_ZN3sce2np9SemaphoreD1Ev", [](void* self) { _ZN3sce2np9SemaphoreD1Ev(static_cast<NpSemaphoreObject*>(self)); }},
+    {"_ZN3sce2np9Semaphore6CreateEiiPKc", [](void* self) { _ZN3sce2np9Semaphore6CreateEiiPKc(static_cast<NpSemaphoreObject*>(self), 0, 1, "NpFault"); }},
+    {"_ZN3sce2np9Semaphore4OpenEPKc", [](void* self) { _ZN3sce2np9Semaphore4OpenEPKc(static_cast<NpSemaphoreObject*>(self), "NpFault"); }},
+    {"_ZN3sce2np5Mutex4dtorEv", [](void* self) { _ZN3sce2np5Mutex4dtorEv(static_cast<NpMutexObject*>(self)); }},
+    {"_ZN3sce2np5MutexD0Ev", [](void* self) { _ZN3sce2np5MutexD0Ev(static_cast<NpMutexObject*>(self)); }},
+    {"_ZN3sce2np5Mutex4InitEPKcj", [](void* self) { _ZN3sce2np5Mutex4InitEPKcj(static_cast<NpMutexObject*>(self), "NpFault", 0); }},
+    {"_ZN3sce2np5Mutex7DestroyEv", [](void* self) { _ZN3sce2np5Mutex7DestroyEv(static_cast<NpMutexObject*>(self)); }},
+    {"_ZN3sce2np4Cond4dtorEv", [](void* self) { _ZN3sce2np4Cond4dtorEv(static_cast<NpCondObject*>(self)); }},
+    {"_ZN3sce2np4CondD0Ev", [](void* self) { _ZN3sce2np4CondD0Ev(static_cast<NpCondObject*>(self)); }},
+    {"_ZN3sce2np4Cond4InitEPKcPNS0_5MutexE", [](void* self) { _ZN3sce2np4Cond4InitEPKcPNS0_5MutexE(static_cast<NpCondObject*>(self), "NpFault", nullptr); }},
+    {"_ZN3sce2np4Cond7DestroyEv", [](void* self) { _ZN3sce2np4Cond7DestroyEv(static_cast<NpCondObject*>(self)); }},
+    {"_ZN3sce2np4Cond4WaitEj", [](void* self) { _ZN3sce2np4Cond4WaitEj(static_cast<NpCondObject*>(self), 1000); }},
+    {"_ZN3sce2np9EventFlag4dtorEv", [](void* self) { _ZN3sce2np9EventFlag4dtorEv(static_cast<NpEventFlagObject*>(self)); }},
+    {"_ZN3sce2np9EventFlagD0Ev", [](void* self) { _ZN3sce2np9EventFlagD0Ev(static_cast<NpEventFlagObject*>(self)); }},
+    {"_ZN3sce2np9EventFlag6CreateEPKcj", [](void* self) { _ZN3sce2np9EventFlag6CreateEPKcj(static_cast<NpEventFlagObject*>(self), "NpFault", 0); }},
+    {"_ZN3sce2np9EventFlag4OpenEPKc", [](void* self) { _ZN3sce2np9EventFlag4OpenEPKc(static_cast<NpEventFlagObject*>(self), "NpFault"); }},
+    {"_ZN3sce2np9EventFlag7DestroyEv", [](void* self) { _ZN3sce2np9EventFlag7DestroyEv(static_cast<NpEventFlagObject*>(self)); }},
+};
+
+void TestObjectGuestPointers() {
+    constexpr std::size_t stateOffset = 2 * sizeof(std::uintptr_t);
+    static_assert(offsetof(NpSemaphoreObject, state) == stateOffset && offsetof(NpMutexObject, isInit) == stateOffset
+        && offsetof(NpCondObject, mutex) == stateOffset && offsetof(NpEventFlagObject, state) == stateOffset);
+    GuardedPage page;
+    auto* const object = reinterpret_cast<std::uintptr_t*>(page.End() - stateOffset);
+    for (const auto& member : ObjectMembers) {
+        object[0] = 0x5A5A;
+        object[1] = 0;
+        Require(FaultsIn(member.function, [&] { member.call(object); }) && object[0] == 0x5A5A && object[1] == 0,
+            (std::string(member.function) + " faults on an unreadable state and leaves the object unchanged").c_str());
+    }
+
+    NpRefObject counted {reinterpret_cast<const void* const*>(page.End() - sizeof(void*)), 1};
+    Require(FaultsIn("_ZN3sce2np9RefObject7ReleaseEv", [&] { _ZN3sce2np9RefObject7ReleaseEv(&counted); }),
+        "releasing the last reference faults on an unreadable deleting destructor entry");
+}
+
+NpCalloutContext* PlaceCalloutContext(void* address) {
+    auto* context = static_cast<NpCalloutContext*>(address);
+    Require(sceNpMutexInit(&context->mutex, "np-fault", 1) == 0 && sceNpCondInit(&context->cond, "np-fault", 0) == 0,
+        "a callout context without a thread is prepared");
+    context->initialized = 1;
+    return context;
+}
+
+template <typename Call>
+bool FaultsAndUnlocks(NpCalloutContext* context, const char* function, Call call) {
+    return sceNpMutexLock(&context->mutex) == 0 && FaultsIn(function, call) && sceNpMutexUnlock(&context->mutex) == 0
+        && sceNpMutexUnlock(&context->mutex) == KernelNotPermitted;
+}
+
+void TestCalloutQueueGuestPointers() {
+    constexpr const char* start = "sceNpCalloutStartOnCtx64";
+    constexpr const char* stop = "sceNpCalloutStopOnCtx";
+    NpCallout queued {nullptr, RecordUnexpected, UINT64_MAX, nullptr, 0};
+    NpCallout added {};
+
+    GuardedPage guarded;
+    auto* unreadable = PlaceCalloutContext(guarded.End() - offsetof(NpCalloutContext, pending));
+    Require(FaultsAndUnlocks(unreadable, start, [&] { sceNpCalloutStartOnCtx64(unreadable, &added, 0, RecordUnexpected, nullptr); }),
+        "starting a callout faults on an unreadable queue head and unlocks the context once");
+    Require(FaultsAndUnlocks(unreadable, stop, [&] { sceNpCalloutStopOnCtx(unreadable, &added, nullptr); }),
+        "stopping a callout faults on an unreadable queue head and unlocks the context once");
+
+    NpCalloutContext context {};
+    PlaceCalloutContext(&context);
+    auto* const badCallout = reinterpret_cast<NpCallout*>(guarded.End());
+    Require(FaultsAndUnlocks(&context, start, [&] { sceNpCalloutStartOnCtx64(&context, badCallout, 0, RecordUnexpected, nullptr); })
+            && context.pending == nullptr, "starting an unwritable callout faults and queues nothing");
+    context.pending = badCallout;
+    Require(FaultsAndUnlocks(&context, stop, [&] { sceNpCalloutStopOnCtx(&context, badCallout, nullptr); })
+            && context.pending == badCallout, "stopping an unreadable queued callout faults and leaves the queue unchanged");
+    queued.next = badCallout;
+    context.pending = &queued;
+    Require(FaultsAndUnlocks(&context, start, [&] { sceNpCalloutStartOnCtx64(&context, &added, 0, RecordUnexpected, nullptr); })
+            && context.pending == &queued && added.handler == nullptr,
+        "starting a callout faults on an unreadable entry behind its place in the queue");
+    queued.next = nullptr;
+
+    GuardedPage pages(2);
+    auto* readOnly = PlaceCalloutContext(pages.End() - pages.PageSize() - offsetof(NpCalloutContext, pending));
+    readOnly->pending = &queued;
+    pages.ReadOnlyTail();
+    Require(FaultsAndUnlocks(readOnly, start, [&] { sceNpCalloutStartOnCtx64(readOnly, &added, 0, RecordUnexpected, nullptr); })
+            && readOnly->pending == &queued, "starting a callout faults on a read-only queue head");
+    Require(FaultsAndUnlocks(readOnly, stop, [&] { sceNpCalloutStopOnCtx(readOnly, &queued, nullptr); })
+            && readOnly->pending == &queued, "stopping a callout faults on a read-only queue head");
+}
+
+struct CalloutPages {
+    GuardedPage pages {2};
+    NpCalloutContext* context = reinterpret_cast<NpCalloutContext*>(pages.End() - pages.PageSize() - offsetof(NpCalloutContext, initialized));
+    std::atomic<bool> started {false};
+    std::atomic<bool> faulted {false};
+    std::atomic<bool> finished {false};
+};
+
+template <typename Condition>
+bool WaitUntil(Condition condition) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+GuardedPage* g_initializedPages = nullptr;
+
+void ProtectBeforeInitialized(Pthread) {
+    g_initializedPages->ReadOnlyTail();
+}
+
+void TestCalloutInitGuestPointers() {
+    constexpr const char* init = "sceNpCalloutInitCtx";
+    for (const std::size_t offset : {offsetof(NpCalloutContext, initialized), offsetof(NpCalloutContext, pending)}) {
+        GuardedPage pages(2);
+        auto* context = reinterpret_cast<NpCalloutContext*>(pages.End() - pages.PageSize() - offset);
+        pages.ReadOnlyTail();
+        Require(FaultsIn(init, [&] { sceNpCalloutInitCtx(context, "np-fault", 0x4000, 0, 0); }) && context->mutex == nullptr
+                && context->thread == nullptr, "initialising a context with a read-only queue faults before anything is created");
+    }
+
+    GuardedPage split(2);
+    constexpr std::size_t stoppingOffset = offsetof(NpCalloutContext, stopping);
+    char* const tail = split.End() - split.PageSize();
+    std::array<char, sizeof(NpCalloutContext) - stoppingOffset> untouched;
+    untouched.fill(0x5A);
+    std::memcpy(tail, untouched.data(), untouched.size());
+    split.NoAccessHead();
+    Require(FaultsIn(init, [&] { sceNpCalloutInitCtx(reinterpret_cast<NpCalloutContext*>(tail - stoppingOffset), "np-fault", 0x4000, 0, 0); })
+            && std::memcmp(tail, untouched.data(), untouched.size()) == 0,
+        "initialising a context with an unreadable state faults before the queue is cleared");
+
+    CalloutPages late;
+    Require(sceNpCreateThread(&late.context->thread, ReturnArgument, nullptr, 0, 0x10000, 0, "np-fault") == 0
+            && sceNpJoinThread(late.context->thread, nullptr) == 0, "a joined thread is left in the context");
+    g_initializedPages = &late.pages;
+    APS5_Test_SetFinalThreadReleaseHook(late.context->thread, ProtectBeforeInitialized);
+    Require(FaultsIn(init, [&] { sceNpCalloutInitCtx(late.context, "np-fault", 0x4000, 0, 0); }) && late.context->initialized == 0,
+        "initialising a context faults when its state is read-only after the thread is created");
+    late.pages.WritableTail();
+    late.context->initialized = 1;
+    sceNpCalloutTermCtx(late.context);
+    Require(late.context->initialized == 0, "the thread of the faulted context ends");
+}
+
+void APS5_VABI ProtectWhileTerminating(void* arg) {
+    auto* fixture = static_cast<CalloutPages*>(arg);
+    fixture->started = true;
+    if (WaitUntil([&] { return std::atomic_ref<int>(fixture->context->stopping).load() != 0; })) fixture->pages.ReadOnlyTail();
+}
+
+void* APS5_VABI TerminateAsCalloutThread(void* arg) {
+    auto* fixture = static_cast<CalloutPages*>(arg);
+    Require(sceNpThreadGetId(&fixture->context->thread) == 0, "the context belongs to the calling thread");
+    fixture->pages.ReadOnlyTail();
+    fixture->faulted = FaultsIn("sceNpCalloutTermCtx", [&] { sceNpCalloutTermCtx(fixture->context); });
+    fixture->finished = true;
+    return nullptr;
+}
+
+void TestCalloutTermGuestPointers() {
+    constexpr const char* term = "sceNpCalloutTermCtx";
+    CalloutPages running;
+    PlaceCalloutContext(running.context);
+    running.pages.ReadOnlyTail();
+    Require(FaultsAndUnlocks(running.context, term, [&] { sceNpCalloutTermCtx(running.context); }) && running.context->stopping == 0,
+        "terminating a context faults on a read-only stop flag and unlocks the context once");
+
+    CalloutPages joined;
+    NpCallout callout {};
+    Require(sceNpCalloutInitCtx(joined.context, "np-fault", 0x4000, 0, 0) == 0
+            && sceNpCalloutStartOnCtx64(joined.context, &callout, 0, ProtectWhileTerminating, &joined) == 0
+            && WaitUntil([&] { return joined.started.load(); }), "a running callout waits for the termination");
+    Require(FaultsIn(term, [&] { sceNpCalloutTermCtx(joined.context); }) && joined.context->stopping == 1 && joined.context->initialized == 1,
+        "terminating a context faults when its state is read-only after the thread has ended");
+
+    CalloutPages own;
+    PlaceCalloutContext(own.context);
+    Pthread thread {};
+    Require(sceNpCreateThread(&thread, TerminateAsCalloutThread, &own, 0, 0x10000, 0, "np-fault") == 0, "a thread terminates its own context");
+    Require(WaitUntil([&] { return own.finished.load(); }) && own.faulted && own.context->initialized == 1,
+        "terminating a context from its own thread faults on a read-only state");
 }
 
 void TestUtilGuestPointers() {
@@ -2598,12 +2825,20 @@ void TestHexAndCopies() {
     Require(sceNpStrcpyToBuf(copy, 6, "Hello") == 0 && Equals(copy, "Hello"), "a string that fits is copied");
     Require(sceNpStrcpyToBuf(copy, 5, "Hello") == NpBufferTooSmall, "a string without room for its terminator is refused");
     copy[0] = 'x';
-    Require(sceNpStrcpyToBuf(copy, 6, nullptr) == NpUtilInvalid && copy[0] == 'x', "a null source is refused");
+    errno = 71;
+    Require(sceNpStrcpyToBuf(copy, 6, nullptr) == NpUtilInvalid && copy[0] == 'x' && errno == 71, "a null source is refused");
     copy[0] = 'x';
-    Require(sceNpStrncpyToBuf(copy, 0, nullptr, 0) == NpBufferTooSmall && copy[0] == 'x', "a null source with a zero limit still needs room for the terminator");
-    Require(sceNpStrncpyToBuf(copy, 1, nullptr, 0) == 0 && copy[0] == '\0', "a null source with a zero limit copies an empty string into a one-byte buffer");
+    Require(sceNpStrncpyToBuf(copy, 0, nullptr, 0) == NpBufferTooSmall && copy[0] == 'x' && errno == 71,
+        "a null source with a zero limit still needs room for the terminator");
+    Require(sceNpStrncpyToBuf(copy, 1, nullptr, 0) == 0 && copy[0] == '\0' && errno == 71,
+        "a null source with a zero limit copies an empty string into a one-byte buffer");
     copy[0] = 'x';
-    Require(sceNpStrncpyToBuf(copy, 8, nullptr, 4) == NpUtilInvalid && copy[0] == 'x', "a null source with a non-zero limit is refused");
+    Require(sceNpStrncpyToBuf(copy, 8, nullptr, 4) == NpUtilInvalid && copy[0] == 'x' && errno == 71,
+        "a null source with a non-zero limit is refused");
+    copy[0] = 'x';
+    Require(RaisesGuestFault([&] { sceNpStrncpyToBuf(copy, 2, nullptr, 0); })
+            && RaisesGuestFault([&] { sceNpStrncpyToBuf(copy, 8, nullptr, 0); }) && copy[0] == 'x' && errno == 71,
+        "a null source with a zero limit and room for more than an empty string faults");
     Require(sceNpStrncpyToBuf(copy, 6, "Hello World", 5) == 0 && Equals(copy, "Hello"), "the length limit sizes the copy");
     Require(sceNpStrncpyToBuf(copy, 5, "Hello World", 5) == NpBufferTooSmall, "the limited string still needs a terminator");
     const char unterminated[] = {'A', 'B', 'C', 'D', 'E', 'F', '\0'};
@@ -3243,6 +3478,10 @@ int main(int argc, char** argv) {
     TestCallouts();
     TestCalloutSelfTermination();
     TestCalloutFarDeadline();
+    TestObjectGuestPointers();
+    TestCalloutQueueGuestPointers();
+    TestCalloutInitGuestPointers();
+    TestCalloutTermGuestPointers();
     TestIds();
     TestUtilGuestPointers();
     TestJid();

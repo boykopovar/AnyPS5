@@ -1135,6 +1135,41 @@ void CheckTargetRecordedBeforeFusedFma() {
     Require(ApplyPipelineInputTarget(malformed, applyTo, gcnGuestShaders) == "unreadable: malformed target float16FusedFma", "a malformed fused f16 FMA field was accepted");
 }
 
+void CheckOlderRecordVersions(const std::filesystem::path& path) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const ShaderBinary binary{ShaderStage::Compute, 0x3000, code, 0x5000, std::as_bytes(std::span(header))};
+    RecompileRequest request{};
+    request.shader = binary;
+    request.context.waveSize = 64;
+    request.context.compute.emplace();
+    const auto compute = MakePortableComputeInput(request, binary, ShaderCodeSha256(std::array{9u}), true, false);
+    GraphicsPipelineRecipe recipe{};
+    recipe.stages.push_back({ShaderStage::Vertex, {17u, 19u}, 0, false});
+    recipe.state.stages.tessellation = TessellationConfiguration{3u, 3u, 1u, 0u, 2u};
+    recipe.state.stages.tessellation->onChip = true;
+    const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, compute.id, 0}};
+    const auto graphics = MakePortableGraphicsRecipe(recipe, refs);
+    const auto resolved = ResolvePortableGraphicsRecipe(graphics);
+    Require(resolved.has_value() && resolved->state.stages.tessellation.has_value() && resolved->state.stages.tessellation->onChip, "a portable graphics recipe lost on-chip tessellation");
+    const auto stamped = [](std::vector<std::byte> record, std::uint32_t version) {
+        std::memcpy(record.data() + sizeof(std::uint32_t), &version, sizeof(version));
+        RehashRecordHeader(record);
+        return record;
+    };
+    constexpr std::uint32_t olderVersion = PortableGraphicsMinimumRecordVersion - 1u;
+    const std::array records{stamped(EncodePortableComputeInput(compute), olderVersion), stamped(EncodePortableGraphicsRecipe(graphics), olderVersion)};
+    WriteRecords(path, records);
+    const auto older = ReadPipelineInputs(path);
+    Require(older.headerValid && older.records == 2 && older.portableCompute.size() == 1 && older.portableCompute.front().id == compute.id, "an older portable compute record was refused");
+    Require(older.portableGraphics.empty() && older.skipped.size() == 1 && older.skipped.contains("incompatible: record version " + std::to_string(olderVersion) + " below minimum " + std::to_string(PortableGraphicsMinimumRecordVersion)),
+        "a portable graphics record with an older recipe layout was read");
+    Require(AppendPortableGraphicsRecipe(path, graphics), "an older portable graphics record kept the current one from being appended");
+    const auto current = ReadPipelineInputs(path);
+    Require(current.records == 3 && current.portableGraphics.size() == 1 && current.portableGraphics.front().id == graphics.id, "the current portable graphics record was not read beside the older one");
+}
+
 int main() try {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root), "could not create the input store fixture");
@@ -1331,8 +1366,10 @@ int main() try {
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckRecordedOptionalTarget("laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics);
     CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);
     CheckTargetRecordedBeforeFusedFma();
+    CheckOlderRecordVersions(root / "older-record-versions");
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     {

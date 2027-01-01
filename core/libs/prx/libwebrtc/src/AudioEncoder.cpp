@@ -41,6 +41,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -65,29 +66,46 @@ std::int64_t DivideRoundToNearest(std::int64_t dividend, std::int64_t divisor) {
 }
 
 void CallUplinkBandwidth(WebRtcAudioEncoder* encoder, int targetAudioBitrateBps, WebRtcOptionalInt64 bwePeriodMs, const char* name) {
-    if (!encoder || !encoder->vtable)
+    if (!encoder)
         throw std::invalid_argument(std::string("AudioEncoder::") + name + " requires an encoder with a vtable");
-    const void* const slot = static_cast<const void* const*>(encoder->vtable)[OnReceivedUplinkBandwidthSlot];
+    const void* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, &encoder->vtable, sizeof(vtable)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable AudioEncoder");
+    if (!vtable)
+        throw std::invalid_argument(std::string("AudioEncoder::") + name + " requires an encoder with a vtable");
+    const void* slot = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&slot, static_cast<const void* const*>(vtable) + OnReceivedUplinkBandwidthSlot, sizeof(slot)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable AudioEncoder vtable");
     if (!slot)
         throw std::invalid_argument(std::string("AudioEncoder::") + name + " requires an encoder with OnReceivedUplinkBandwidth");
     using UplinkBandwidth = void(APS5_VABI*)(WebRtcAudioEncoder*, int, WebRtcOptionalInt64);
     reinterpret_cast<UplinkBandwidth>(const_cast<void*>(slot))(encoder, targetAudioBitrateBps, bwePeriodMs);
 }
 
-void ClearOptional(WebRtcOptionalUint32& optional) {
-    optional.storage.nullState = 0;
-    optional.engaged = false;
+template<typename TValue>
+void WriteGuest(TValue* destination, const TValue& value) {
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch("libwebrtc: unwritable ANAStats");
 }
 
-void ConstructAnaStats(WebRtcAnaStats& stats) {
-    ClearOptional(stats.bitrateActionCounter);
-    ClearOptional(stats.channelActionCounter);
-    ClearOptional(stats.dtxActionCounter);
-    ClearOptional(stats.fecActionCounter);
-    ClearOptional(stats.frameLengthIncreaseCounter);
-    ClearOptional(stats.frameLengthDecreaseCounter);
-    stats.uplinkPacketLossFraction.storage.nullState = 0;
-    stats.uplinkPacketLossFraction.engaged = false;
+void ClearOptional(WebRtcOptionalUint32* optional) {
+    const char zero = 0;
+    const bool disengaged = false;
+    WriteGuest(&optional->storage.nullState, zero);
+    WriteGuest(&optional->engaged, disengaged);
+}
+
+void ConstructAnaStats(WebRtcAnaStats* stats) {
+    ClearOptional(&stats->bitrateActionCounter);
+    ClearOptional(&stats->channelActionCounter);
+    ClearOptional(&stats->dtxActionCounter);
+    ClearOptional(&stats->fecActionCounter);
+    ClearOptional(&stats->frameLengthIncreaseCounter);
+    ClearOptional(&stats->frameLengthDecreaseCounter);
+    const char zero = 0;
+    const bool disengaged = false;
+    WriteGuest(&stats->uplinkPacketLossFraction.storage.nullState, zero);
+    WriteGuest(&stats->uplinkPacketLossFraction.engaged, disengaged);
 }
 
 }
@@ -97,13 +115,13 @@ extern "C" {
 void APS5_VABI _ZN6webrtc8ANAStatsC1Ev_nid_postfix(WebRtcAnaStats* stats) {
     if (!stats)
         throw std::invalid_argument("ANAStats::ANAStats requires stats");
-    ConstructAnaStats(*stats);
+    ConstructAnaStats(stats);
 }
 
 WebRtcAnaStats* APS5_VABI _ZNK6webrtc12AudioEncoder11GetANAStatsEv_nid_postfix(WebRtcAnaStats* result, const WebRtcAudioEncoder*) {
     if (!result)
         throw std::invalid_argument("AudioEncoder::GetANAStats requires a result");
-    ConstructAnaStats(*result);
+    ConstructAnaStats(result);
     return result;
 }
 
