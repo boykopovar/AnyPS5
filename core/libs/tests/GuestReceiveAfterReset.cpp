@@ -302,6 +302,49 @@ void CheckWaitAll(int way) {
     Require(TCalls::Close(client) == 0);
 }
 
+#ifdef __linux__
+void CheckAbort(bool abortFirst, int way) {
+    const char* const name = abortFirst ? "abort, then the peer closes" : "peer closes, then abort";
+    const auto [client, server] = Connected<NetCalls>();
+    char bytes[4]{};
+    int pending = -1;
+    if (!abortFirst) {
+        Require(KernelCalls::Close(server) == 0);
+        Expect(NetCalls::Name, name, way, "receive at the end", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), 0));
+    }
+    Require(Net(sceNetSocketAbort(client, 0)) == 0);
+    if (abortFirst) Require(KernelCalls::Close(server) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Expect(NetCalls::Name, name, way, "peek behind them", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), Peek));
+    Expect(NetCalls::Name, name, way, "receive behind them", 0, NetCalls::Receive(way, client, bytes, sizeof(bytes), 0));
+    Expect(NetCalls::Name, name, way, "SO_ERROR call behind them", 0, NetCalls::Option(client, pending));
+    Expect(NetCalls::Name, name, way, "SO_ERROR behind them", 0, pending);
+    Require(NetCalls::Close(client) == 0);
+}
+
+void CheckUnwritableMessage(bool afterWaitAll) {
+    const char* const name = afterWaitAll ? "recvmsg without a writable buffer behind MSG_WAITALL" : "recvmsg without a writable buffer";
+    char bytes[4]{};
+    int client = -1;
+    if (afterWaitAll) {
+        const auto streams = Connected<KernelCalls>();
+        client = streams.client;
+        Require(KernelCalls::Send(streams.server, bytes, 2) == 2 && KernelCalls::Receive(0, client, bytes, 1, Peek) == 1);
+        int received = 0;
+        std::thread reader([&] { received = KernelCalls::Receive(0, client, bytes, sizeof(bytes), WaitAll); });
+        while (!KernelCalls::Drained(client)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Reset(streams.server);
+        reader.join();
+        Require(received == 2);
+    } else {
+        client = ResetStream<KernelCalls>(false);
+    }
+    Expect(KernelCalls::Name, name, 2, "first receive", ConnectionReset, KernelCalls::Receive(2, client, reinterpret_cast<void*>(16), sizeof(bytes), 0));
+    Expect(KernelCalls::Name, name, 2, "second receive", 0, KernelCalls::Receive(2, client, bytes, sizeof(bytes), 0));
+    Require(KernelCalls::Close(client) == 0);
+}
+#endif
+
 }
 
 int main() {
@@ -326,6 +369,12 @@ int main() {
 #endif
         }
     }
+#ifdef __linux__
+    for (const bool first : {false, true}) {
+        for (int way = 0; way < 3; ++way) CheckAbort(first, way);
+        CheckUnwritableMessage(first);
+    }
+#endif
     CheckPendingErrorFirst<NetCalls>();
     CheckPendingErrorFirst<KernelCalls>();
     CheckRefusedConnect<NetCalls>();
