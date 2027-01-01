@@ -797,6 +797,9 @@ void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
     if (it == g_directMappings.end() || it->first >= end) return;
+#if defined(__linux__)
+    GuestWriteWatch::GuestWriteWatchHandOverWrites_nid_postfix(start, end - start);
+#endif
     const auto headPhys = it->second.phys + (start - it->first);
     if (it->first < start) SplitPhysicalSpan(headPhys);
     const auto& [lastBase, last] = *std::prev(g_directMappings.lower_bound(end));
