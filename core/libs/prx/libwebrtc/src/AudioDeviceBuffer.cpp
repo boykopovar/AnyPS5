@@ -42,7 +42,9 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <stdexcept>
@@ -76,31 +78,42 @@ void WriteField(TValue* field, const TValue& value, const char* function) {
         throw std::invalid_argument(std::string(function) + " requires a writable AudioDeviceBuffer");
 }
 
+template<typename TValue>
+void StoreAtomicField(TValue* field, TValue value, const char* function) {
+    const int savedErrno = errno;
+    GuestArena::HostWrite access(field, sizeof(*field));
+    const bool ok = access.Open() && GuestWritable_nid_no_patch(field, sizeof(*field));
+    if (ok) std::atomic_ref<TValue>(*field).store(value);
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(std::string(function) + " requires a writable AudioDeviceBuffer");
+}
+
 }
 
 extern "C" {
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer22SetRecordingSampleRateEj_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint32_t sampleRateHz) {
     constexpr const char* function = "AudioDeviceBuffer::SetRecordingSampleRate";
-    WriteField(&RequireBuffer(buffer, function)->recordingSampleRate, sampleRateHz, function);
+    StoreAtomicField(&RequireBuffer(buffer, function)->recordingSampleRate, sampleRateHz, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer20SetPlayoutSampleRateEj_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint32_t sampleRateHz) {
     constexpr const char* function = "AudioDeviceBuffer::SetPlayoutSampleRate";
-    WriteField(&RequireBuffer(buffer, function)->playoutSampleRate, sampleRateHz, function);
+    StoreAtomicField(&RequireBuffer(buffer, function)->playoutSampleRate, sampleRateHz, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint64_t channels) {
     constexpr const char* function = "AudioDeviceBuffer::SetRecordingChannels";
-    WriteField(&RequireBuffer(buffer, function)->recordingChannels, channels, function);
+    StoreAtomicField(&RequireBuffer(buffer, function)->recordingChannels, channels, function);
     return 0;
 }
 
 std::int32_t APS5_VABI _ZN6webrtc17AudioDeviceBuffer18SetPlayoutChannelsEm_nid_postfix(WebRtcAudioDeviceBuffer* buffer, std::uint64_t channels) {
     constexpr const char* function = "AudioDeviceBuffer::SetPlayoutChannels";
-    WriteField(&RequireBuffer(buffer, function)->playoutChannels, channels, function);
+    StoreAtomicField(&RequireBuffer(buffer, function)->playoutChannels, channels, function);
     return 0;
 }
 
