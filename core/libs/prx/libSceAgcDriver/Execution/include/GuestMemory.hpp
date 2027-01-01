@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +45,19 @@ struct Commitment {
 Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writable = false, Protection protection = Protection::Host);
 void CopyGuestBytes(void* destination, const void* source, std::size_t bytes);
 void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t alignment = 1);
+inline void RequireLabel(std::uint64_t address, std::size_t bytes) {
+    if (bytes != sizeof(std::uint32_t) && bytes != sizeof(std::uint64_t)) throw std::invalid_argument("a guest label is 4 or 8 bytes");
+    if (address % bytes != 0) throw std::invalid_argument("a guest label is aligned to its width");
+}
+inline void RequireLabels(std::uint64_t address, std::size_t bytes, std::size_t width) {
+    RequireLabel(address, width);
+    if (bytes == 0 || bytes % width != 0) throw std::invalid_argument("guest labels are whole words of their width");
+}
+inline std::uint64_t LoadAlignedLabel(std::uint64_t address, std::size_t bytes) {
+    RequireLabel(address, bytes);
+    if (bytes == sizeof(std::uint64_t)) return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_acquire);
+    return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
+}
 std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);
 // Variants for resources in heaps the guest commits on demand (partially resident textures, GPU
 // scratch heaps): uncommitted pages read as zeros, are not compared, and are never stored.
@@ -110,7 +124,14 @@ void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes)
 void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, bool keepGuest = false);
+constexpr std::size_t LabelStoreWidth(std::uint64_t address, std::size_t bytes) noexcept {
+    if (bytes == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0) return sizeof(std::uint64_t);
+    if ((bytes == sizeof(std::uint32_t) || bytes == sizeof(std::uint64_t)) && address % sizeof(std::uint32_t) == 0) return sizeof(std::uint32_t);
+    return 0;
+}
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1, const std::function<void()>& stored = {});
+void StoreLabelWords(std::uint64_t address, std::span<const std::byte> source, std::size_t width);
+void WriteLabels(std::uint64_t address, std::span<const std::byte> source, std::size_t width, const std::function<void()>& stored = {});
 // Stores the parts of `current` that differ from `original` (the guest bytes the GPU started from), so
 // guest writes made meanwhile to untouched bytes survive. Compares in 256-byte blocks.
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
@@ -156,6 +177,9 @@ bool SweepSubscription(const WriteSubscription& subscription);
 bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t generation, std::vector<std::uint64_t>& blocks, std::vector<std::uint64_t>& lookupBlocks);
 void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t generation);
 std::uint64_t WriteBlockOf(std::uint64_t address);
+enum class WriterSource : std::uint8_t { Cpu, Gpu, Unproven };
+void SetWriterHook(void (*hook)(WriterSource source, std::uint64_t address, std::size_t bytes));
+void NoteGpuWrite(std::uint64_t address, std::size_t bytes);
 void NoteGpuPending(std::uint64_t address, std::size_t bytes);
 void NoteTextureReleased(std::uint64_t address);
 enum class WriteBumpSource : std::uint8_t { Cpu, Driver, Pending, Unwatch, Forget, Release, Import, Count };
@@ -180,6 +204,19 @@ struct UnchangedQuery {
     std::uint64_t generation;
 };
 bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool WrittenBesidesImageSavesSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+class ImageSaveScope {
+public:
+    ImageSaveScope();
+    ~ImageSaveScope();
+    ImageSaveScope(const ImageSaveScope&) = delete;
+    ImageSaveScope& operator=(const ImageSaveScope&) = delete;
+
+private:
+    bool previous;
+};
+bool AliasTracking();
+void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 void CollectWatchedParts(std::uint64_t address, std::size_t bytes);
 bool CpuStoredSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
@@ -203,6 +240,7 @@ void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes)
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source, const std::function<void()>& stored = {});
+std::uint64_t StoreOwnLabels(std::uint64_t address, std::span<const std::byte> source, std::size_t width, const std::function<void()>& stored = {});
 void SetOwnStoreCompare(bool compare);
 void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void SetLeftWatchCompare(bool compare);

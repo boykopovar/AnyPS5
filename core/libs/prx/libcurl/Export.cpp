@@ -4,6 +4,7 @@
 #include "prx/libcurl/include/InventoryExports.hpp"
 #include "prx/libcurl/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 
@@ -1059,14 +1060,31 @@ std::string HostFileName(CURLoption option, const char* name) {
     return ResolvePathError_nid_no_patch(name, host) == 0 ? host.string() : std::string{};
 }
 
+CURLcode SetArchivedPart(curl_mimepart* part, const std::filesystem::path& path) {
+    ::curl_mime_data(part, nullptr, 0);
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory) return CURLE_READ_ERROR;
+    if (node.Size > static_cast<std::uint64_t>(std::numeric_limits<curl_off_t>::max())) return CURLE_FILESIZE_EXCEEDED;
+    if (!node.Size) return ::curl_mime_data(part, "", 0);
+    try {
+        auto bytes = std::make_unique_for_overwrite<char[]>(node.Size);
+        if (AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.get(), node.Size) != node.Size) return CURLE_READ_ERROR;
+        return ::curl_mime_data(part, bytes.get(), node.Size);
+    } catch (const std::bad_alloc&) {
+        return CURLE_OUT_OF_MEMORY;
+    }
+}
+
 CURLcode SetPartFile(curl_mimepart* part, const char* filename) {
     char base[1024];
     if (!basename_r_nid_postfix(filename, base))
         throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
     std::filesystem::path host;
-    const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
+    const bool resolved = ResolvePathError_nid_no_patch(filename, host, false, true) == 0;
+    const bool archived = resolved && AppArchiveOnly_nid_no_patch(host);
+    const auto hostName = resolved && !archived ? host.string() : std::string{};
     const auto released = TakePartContent(part);
-    const auto result = ::curl_mime_filedata(part, hostName.c_str());
+    const auto result = archived ? SetArchivedPart(part, host) : ::curl_mime_filedata(part, hostName.c_str());
     const auto named = ::curl_mime_filename(part, base);
     return named == CURLE_OK ? result : named;
 }

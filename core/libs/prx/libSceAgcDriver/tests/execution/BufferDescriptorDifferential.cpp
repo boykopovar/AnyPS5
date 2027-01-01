@@ -22,6 +22,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -460,8 +461,8 @@ std::vector<std::uint32_t> RecordEdges(const Addressing& addressing, std::uint32
     return {edges.begin(), edges.end()};
 }
 
-void FormatMatrix(Differential& differential, const GuestBlock& guest) {
-    for (const auto& program : Programs) {
+void FormatMatrix(Differential& differential, const GuestBlock& guest, std::span<const NamedProgram> programs) {
+    for (const auto& program : programs) {
         if (!program.formatted) continue;
         differential.Program(program);
         const auto rotations = program.store ? 2u : static_cast<std::uint32_t>(SelectorValues.size());
@@ -480,8 +481,8 @@ void FormatMatrix(Differential& differential, const GuestBlock& guest) {
     }
 }
 
-void BoundsMatrix(Differential& differential, const GuestBlock& guest) {
-    for (const auto& program : Programs) {
+void BoundsMatrix(Differential& differential, const GuestBlock& guest, std::span<const NamedProgram> programs) {
+    for (const auto& program : programs) {
         if (program.code.data() == LoadFormatD16Xyzw.data() || program.code.data() == StoreFormatD16Xyzw.data()) continue;
         differential.Program(program);
         for (std::uint32_t outOfBounds = 0; outOfBounds < 4u; ++outOfBounds) {
@@ -505,8 +506,8 @@ void BoundsMatrix(Differential& differential, const GuestBlock& guest) {
     }
 }
 
-void NullMatrix(Differential& differential, const GuestBlock& guest) {
-    for (const auto& program : Programs) {
+void NullMatrix(Differential& differential, const GuestBlock& guest, std::span<const NamedProgram> programs) {
+    for (const auto& program : programs) {
         differential.Program(program);
         const auto base = guest.Address(program.store ? TargetOffset : InputOffset);
         const auto format = program.formatted ? Formats : RawFormat;
@@ -521,8 +522,8 @@ void NullMatrix(Differential& differential, const GuestBlock& guest) {
     }
 }
 
-void TypeMatrix(Differential& differential, const GuestBlock& guest) {
-    for (const auto& program : Programs) {
+void TypeMatrix(Differential& differential, const GuestBlock& guest, std::span<const NamedProgram> programs) {
+    for (const auto& program : programs) {
         differential.Program(program);
         for (std::uint32_t type = 1; type < 4u; ++type) {
             Descriptor descriptor;
@@ -536,8 +537,8 @@ void TypeMatrix(Differential& differential, const GuestBlock& guest) {
     }
 }
 
-void ReservedSelectorMatrix(Differential& differential, const GuestBlock& guest) {
-    for (const auto& program : Programs) {
+void ReservedSelectorMatrix(Differential& differential, const GuestBlock& guest, std::span<const NamedProgram> programs) {
+    for (const auto& program : programs) {
         if (!program.formatted || program.store) continue;
         differential.Program(program);
         for (const auto selector : {2u, 3u}) {
@@ -590,6 +591,16 @@ void VertexAttributeRefusal(AgcDriver::VulkanDevice& device, const GuestBlock& g
 
 int main(int argc, char** argv) {
     try {
+        std::string only = argc > 1 ? argv[1] : "";
+        std::span<const NamedProgram> programs(Programs);
+        const auto named = std::ranges::find_if(Programs, [&only](const NamedProgram& program) { return only == program.name; });
+        const bool oneProgram = named != Programs.end();
+        if (oneProgram) {
+            programs = std::span<const NamedProgram>(&*named, 1u);
+            only.clear();
+        }
+        constexpr std::array<std::string_view, 6> sections{"formats", "bounds", "null", "type", "reserved", "vertex"};
+        Require(only.empty() || std::ranges::find(sections, only) != sections.end(), "buffer descriptor differential: unknown section or program " + only);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device->WaitForPipelineJournalReplay();
@@ -612,14 +623,13 @@ int main(int argc, char** argv) {
             std::memcpy(guest.At(SourceOffset + word * 4u), &value, 4u);
         }
         std::memcpy(guest.At(SourceOffset), specials.data(), sizeof(specials));
-        const std::string only = argc > 1 ? argv[1] : "";
         Differential differential(*device, guest);
-        if (only.empty() || only == "formats") FormatMatrix(differential, guest);
-        if (only.empty() || only == "bounds") BoundsMatrix(differential, guest);
-        if (only.empty() || only == "null") NullMatrix(differential, guest);
-        if (only.empty() || only == "type") TypeMatrix(differential, guest);
-        if (only.empty() || only == "reserved") ReservedSelectorMatrix(differential, guest);
-        if (only.empty() || only == "vertex") VertexAttributeRefusal(*device, guest);
+        if (only.empty() || only == "formats") FormatMatrix(differential, guest, programs);
+        if (only.empty() || only == "bounds") BoundsMatrix(differential, guest, programs);
+        if (only.empty() || only == "null") NullMatrix(differential, guest, programs);
+        if (only.empty() || only == "type") TypeMatrix(differential, guest, programs);
+        if (only.empty() || only == "reserved") ReservedSelectorMatrix(differential, guest, programs);
+        if ((only.empty() && !oneProgram) || only == "vertex") VertexAttributeRefusal(*device, guest);
         std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the specialized side, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads read zero on both sides; %llu program matrices whose specialized side reads V# dwords 1 and 3 at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.ZeroLoads()), static_cast<unsigned long long>(differential.RuntimeFieldPrograms()), static_cast<unsigned long long>(differential.DifferenceCount()));
         for (const auto& difference : differential.Differences()) std::printf("difference: %s\n", difference.c_str());
         return differential.DifferenceCount() == 0u ? 0 : 1;
