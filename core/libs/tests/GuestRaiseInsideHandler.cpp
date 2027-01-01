@@ -30,9 +30,11 @@ bool g_otherSignal = false;
 bool g_jumpsInside = false;
 bool g_many = false;
 KernelSema g_idle{};
+KernelSema g_idleAfterJump{};
 KernelSema g_resume{};
 std::atomic<bool> g_started{false};
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_jumped{false};
 std::atomic<int> g_entered{0};
 std::atomic<int> g_otherEntered{0};
 std::atomic<int> g_depth{0};
@@ -67,6 +69,7 @@ void APS5_VABI OtherHandler(int) {
 
 void LeaveHandler() {
     if (g_leave == Leave::Exit) scePthreadExit(nullptr);
+    g_jumped.store(g_leave != Leave::Return);
     if (g_leave == Leave::Jump) longjmp_nid_postfix(g_jump.data(), 1);
     if (g_leave == Leave::JumpWithoutMask) _longjmp_nid_postfix(g_jump.data(), 1);
     if (g_leave == Leave::Context) setcontext_nid_postfix(&g_context);
@@ -90,7 +93,7 @@ void APS5_VABI Handler(int, void*) {
 void Idle() {
     g_started.store(true);
     while (!g_stop.load())
-        if (g_waits) sceKernelWaitSema(g_idle, 1, nullptr);
+        if (g_waits) sceKernelWaitSema(g_jumped.load() ? g_idleAfterJump : g_idle, 1, nullptr);
 }
 
 void* APS5_VABI Target(void*) {
@@ -111,7 +114,7 @@ int main(int argc, char** argv) {
     g_otherSignal = way == "other" || g_jumpsInside;
     g_many = way == "many";
     g_waits = std::string_view(argv[2]) == "wait";
-    Check(sceKernelCreateSema(&g_idle, "idle", 0, 0, 1, nullptr) == 0 && sceKernelCreateSema(&g_resume, "resume", 0, 0, 1, nullptr) == 0, "semaphores");
+    Check(sceKernelCreateSema(&g_idle, "idle", 0, 0, 1, nullptr) == 0 && sceKernelCreateSema(&g_idleAfterJump, "jumped", 0, 0, 1, nullptr) == 0 && sceKernelCreateSema(&g_resume, "resume", 0, 0, 1, nullptr) == 0, "semaphores");
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "installing the handler");
     const GuestSigaction other{reinterpret_cast<std::uintptr_t>(&OtherHandler), 0, {{1u << (SigUsr1 - 1)}}};
     const GuestSigaction jumping{reinterpret_cast<std::uintptr_t>(&JumpingHandler), 0, {}};
@@ -136,6 +139,6 @@ int main(int argc, char** argv) {
     Check(g_entered.load() == expected, "a raise that came while the handler ran was lost or doubled");
     if (g_leave == Leave::Exit) return 0;
     g_stop.store(true);
-    if (g_waits) Check(sceKernelSignalSema(g_idle, 1) == 0, "waking the target");
+    if (g_waits) Check(sceKernelSignalSema(g_jumped.load() ? g_idleAfterJump : g_idle, 1) == 0, "waking the target");
     Check(scePthreadJoin(thread, nullptr) == 0, "joining the target");
 }
