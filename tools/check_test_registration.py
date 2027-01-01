@@ -46,6 +46,7 @@ _TEST_SCRIPT_NAME = re.compile(r"^test_\w+\.py$")
 KNOWN_UNRUN = set()
 SANITIZER_SKIPPED_LIBRARIES = {"libSceAddressSanitizer"}
 SET_VARIABLE = re.compile(r'^[ \t]*set\(\s*(\w+)\s+"?([^"\s()]+)"?\s*\)', re.M | re.I)
+ASSIGNED_VARIABLE = re.compile(r'^[ \t]*set\(\s*(\w+)', re.M | re.I)
 VARIABLE = re.compile(r"\$\{(\w+)\}")
 SCRIPT = re.compile(r"(?<![\w./-])(?:[\w.-]+/)*test_\w+\.py(?![\w./-])")
 EXPORTED = re.compile(r"\bAPS5_VABI\s+[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:noexcept\s*)?(?:->\s*[^;{]+)?(?:try\s*)?\{")
@@ -363,7 +364,7 @@ def commands(content):
         if command.start() < parsed_until:
             continue
         name = command.group(1).lower()
-        if name != "foreach" and (name in SCOPE_START or name.removeprefix("end") in SCOPE_START or name in {"else", "elseif"}):
+        if name in SCOPE_START or name.removeprefix("end") in SCOPE_START or name in {"else", "elseif"}:
             depth = 1
             for paren in _PAREN.finditer(code, command.end()):
                 depth += 1 if paren.group() == "(" else -1
@@ -372,8 +373,9 @@ def commands(content):
                     break
             else:
                 raise ValueError(f"unterminated {name} command at position {command.start()}")
-            yield name, []
-            continue
+            if name != "foreach" or _PAREN.search(code, command.end(), paren.start()):
+                yield name, []
+                continue
         position, arguments = command.end(), []
         length = len(content)
         while position < length:
@@ -783,21 +785,22 @@ def is_disabled(value):
     return value is not None and value.upper() in ("1", "ON", "YES", "TRUE", "Y")
 
 
-def literal_loop(arguments):
+def loop_binding(arguments):
     variable, items = arguments[0], arguments[1:]
     if items[:2] == ["IN", "ITEMS"]:
         items = items[2:]
     elif items[:1] in (["IN"], ["RANGE"]):
-        return None
+        return variable, None
     if any("${" in item or item in ("LISTS", "ZIP_LISTS", "ITEMS") for item in items):
-        return None
+        return variable, None
     return variable, items
 
 
-def expanded(arguments, loops):
-    for values in itertools.product(*(items for _, items in loops)):
+def expanded(arguments, bindings, assigned):
+    literal = {variable: items for variable, items in dict(bindings).items() if items is not None and variable not in assigned}
+    for values in itertools.product(*literal.values()):
         result = arguments
-        for (variable, _), value in zip(loops, values):
+        for variable, value in zip(literal, values):
             result = [argument.replace(f"${{{variable}}}", value) for argument in result]
         yield result
 
@@ -814,8 +817,8 @@ def run_scripts(root, files, invocations=None):
             for index, (command, arguments) in enumerate(commands(content)):
                 if command in SCOPE_START:
                     scopes.append((index, index, command))
-                    if command == "foreach" and arguments and (loop := literal_loop(arguments)):
-                        loops[index] = loop
+                    if command == "foreach" and arguments:
+                        loops[index] = loop_binding(arguments)
                 elif command.removeprefix("end") in SCOPE_START:
                     if scopes:
                         scopes.pop()
@@ -855,10 +858,11 @@ def run_scripts(root, files, invocations=None):
                                     test[2] = None, test[2][1] and updated[1]
             if tests:
                 variables = dict(SET_VARIABLE.findall(content)) if invocations is not None else None
+                assigned = set(ASSIGNED_VARIABLE.findall(content))
                 for _, arguments, value, enclosing in tests:
                     if value[1]:
                         continue
-                    for command_line in expanded(arguments, [loops[start] for start, _, _ in enclosing if start in loops]):
+                    for command_line in expanded(arguments, [loops[start] for start, _, _ in enclosing if start in loops], assigned):
                         run.update(argument.rpartition("}")[2].lstrip("/") for argument in command_line)
                         if invocations is not None:
                             invocations.append([VARIABLE.sub(lambda match: variables.get(match.group(1), match.group()), argument)
