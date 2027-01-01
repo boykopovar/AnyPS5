@@ -1181,7 +1181,7 @@ public:
             release();
             throw;
         }
-        if (target.samples != 1u) rendered = RenderedSampleLocations{.samples = target.samples};
+        if (target.samples != 1u && this->sampling.refusal.empty()) rendered = RenderedSampleLocations{.samples = target.samples};
         if (this->sampling.overwriteStencil) pendingOverwriteProofs().fetch_add(1u, std::memory_order_acq_rel);
     }
 
