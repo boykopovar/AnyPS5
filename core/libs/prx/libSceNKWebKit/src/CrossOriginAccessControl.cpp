@@ -53,6 +53,8 @@
  */
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginAccessControlExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
@@ -63,6 +65,7 @@
 #include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -86,13 +89,50 @@ using NKWebKit::WtfAbi::ExpectedVoidString;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
 
-CrossOriginAccessControlCheckDisabler& Checked(CrossOriginAccessControlCheckDisabler* self) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+CrossOriginAccessControlCheckDisabler& Checked(CrossOriginAccessControlCheckDisabler* self, const char* caller) {
     if (!self) throw std::invalid_argument("null WebCore::CrossOriginAccessControlCheckDisabler");
+    RequireWritable(self, sizeof(*self), caller);
     return *self;
 }
 
-const CrossOriginAccessControlCheckDisabler& Checked(const CrossOriginAccessControlCheckDisabler* self) {
+const CrossOriginAccessControlCheckDisabler& Checked(const CrossOriginAccessControlCheckDisabler* self, const char* caller) {
     if (!self) throw std::invalid_argument("null WebCore::CrossOriginAccessControlCheckDisabler");
+    RequireReadable(self, sizeof(*self), caller);
     return *self;
 }
 
@@ -150,17 +190,21 @@ String Concatenate(std::initializer_list<StringView> parts) {
     return result;
 }
 
-bool CheckEnabled(const CrossOriginAccessControlCheckDisabler& disabler) {
-    if (!disabler.vptr || !disabler.vptr->crossOriginAccessControlCheckEnabled)
+bool CheckEnabled(const CrossOriginAccessControlCheckDisabler& disabler, const char* caller) {
+    const auto* vptr = ReadGuest(&disabler.vptr, caller);
+    if (!vptr)
         throw std::invalid_argument("WebCore::CrossOriginAccessControlCheckDisabler without a virtual table");
-    return disabler.vptr->crossOriginAccessControlCheckEnabled(&disabler);
+    const auto callback = ReadGuest(&vptr->crossOriginAccessControlCheckEnabled, caller);
+    if (!callback)
+        throw std::invalid_argument("WebCore::CrossOriginAccessControlCheckDisabler without a virtual table");
+    return callback(&disabler);
 }
 
 ExpectedVoidString AccessControlCheck(const ResourceResponseBase& response, StoredCredentialsPolicy storedCredentialsPolicy, const SecurityOrigin& securityOrigin,
-                                      const CrossOriginAccessControlCheckDisabler* checkDisabler, bool reportStatusCode) {
+                                      const CrossOriginAccessControlCheckDisabler* checkDisabler, bool reportStatusCode, const char* caller) {
     const String allowedOrigin = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(&response, HTTPHeaderName::AccessControlAllowOrigin);
     bool starAllowed = storedCredentialsPolicy == StoredCredentialsPolicy::DoNotUse;
-    if (!starAllowed) starAllowed = checkDisabler && !CheckEnabled(*checkDisabler);
+    if (!starAllowed) starAllowed = checkDisabler && !CheckEnabled(Checked(checkDisabler, caller), caller);
     const bool isStar = EqualsLiteral(allowedOrigin, "*");
     if (isStar && starAllowed) return ExpectedVoidString();
 
@@ -196,17 +240,21 @@ CrossOriginAccessControlCheckDisabler& APS5_VABI _ZN7WebCore37CrossOriginAccessC
 }
 
 void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisabler39setCrossOriginAccessControlCheckEnabledEb(CrossOriginAccessControlCheckDisabler* self, bool enabled) {
-    Checked(self).accessControlCheckEnabled = enabled;
+    const char* const caller = __func__;
+    WriteGuest(&Checked(self, caller).accessControlCheckEnabled, enabled, caller);
 }
 
 bool APS5_VABI _ZNK7WebCore37CrossOriginAccessControlCheckDisabler36crossOriginAccessControlCheckEnabledEv(const CrossOriginAccessControlCheckDisabler* self) {
-    return Checked(self).accessControlCheckEnabled;
+    const char* const caller = __func__;
+    return ReadGuest(&Checked(self, caller).accessControlCheckEnabled, caller);
 }
 
 void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerC2Ev(CrossOriginAccessControlCheckDisabler* self) {
-    auto& disabler = Checked(self);
-    disabler.vptr = &Vtable.dispatch;
-    disabler.accessControlCheckEnabled = true;
+    const char* const caller = __func__;
+    auto& disabler = Checked(self, caller);
+    const auto* vptr = &Vtable.dispatch;
+    WriteGuest(&disabler.vptr, vptr, caller);
+    WriteGuest(&disabler.accessControlCheckEnabled, true, caller);
 }
 
 void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerC1Ev(CrossOriginAccessControlCheckDisabler* self) {
@@ -214,10 +262,12 @@ void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerC1Ev(CrossOrigi
 }
 
 void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerC2ERKS0_(CrossOriginAccessControlCheckDisabler* self, const CrossOriginAccessControlCheckDisabler* other) {
-    auto& disabler = Checked(self);
-    const auto& source = Checked(other);
-    disabler.vptr = &Vtable.dispatch;
-    disabler.accessControlCheckEnabled = source.accessControlCheckEnabled;
+    const char* const caller = __func__;
+    auto& disabler = Checked(self, caller);
+    const auto& source = Checked(other, caller);
+    const auto* vptr = &Vtable.dispatch;
+    WriteGuest(&disabler.vptr, vptr, caller);
+    WriteGuest(&disabler.accessControlCheckEnabled, ReadGuest(&source.accessControlCheckEnabled, caller), caller);
 }
 
 void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerC1ERKS0_(CrossOriginAccessControlCheckDisabler* self, const CrossOriginAccessControlCheckDisabler* other) {
@@ -225,8 +275,9 @@ void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerC1ERKS0_(CrossO
 }
 
 CrossOriginAccessControlCheckDisabler& APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisableraSERKS0_(CrossOriginAccessControlCheckDisabler* self, const CrossOriginAccessControlCheckDisabler* other) {
-    auto& disabler = Checked(self);
-    disabler.accessControlCheckEnabled = Checked(other).accessControlCheckEnabled;
+    const char* const caller = __func__;
+    auto& disabler = Checked(self, caller);
+    WriteGuest(&disabler.accessControlCheckEnabled, ReadGuest(&Checked(other, caller).accessControlCheckEnabled, caller), caller);
     return disabler;
 }
 
@@ -245,24 +296,34 @@ void APS5_VABI _ZN7WebCore37CrossOriginAccessControlCheckDisablerD0Ev(CrossOrigi
 ExpectedVoidString APS5_VABI _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
     const ResourceResponseBase* response, StoredCredentialsPolicy storedCredentialsPolicy, const SecurityOrigin* securityOrigin,
     const CrossOriginAccessControlCheckDisabler* checkDisabler) {
+    const char* const caller = __func__;
     if (!response) throw std::invalid_argument("null WebCore::ResourceResponse");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610);
+    RequireReadable(response, sizeof(*response), caller);
+    RequireReadable(securityOrigin, sizeof(*securityOrigin), caller);
+    return AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610, caller);
 }
 
 ExpectedVoidString APS5_VABI _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
     const LegacyResourceRequestBase* request, const ResourceResponseBase* response, StoredCredentialsPolicy storedCredentialsPolicy, const SecurityOrigin* securityOrigin,
     const CrossOriginAccessControlCheckDisabler* checkDisabler) {
+    const char* const caller = __func__;
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (!response) throw std::invalid_argument("null WebCore::ResourceResponse");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
+    RequireReadable(request, sizeof(*request), caller);
+    RequireReadable(response, sizeof(*response), caller);
+    RequireReadable(securityOrigin, sizeof(*securityOrigin), caller);
     const int statusCode = _ZNK7WebCore20ResourceResponseBase14httpStatusCodeEv(response);
     if (statusCode < 200 || statusCode >= 300) return ExpectedVoidString(Concatenate({Literal("Preflight response is not successful")}));
-    ExpectedVoidString accessControlCheckResult = AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, false);
+    ExpectedVoidString accessControlCheckResult = AccessControlCheck(*response, storedCredentialsPolicy, *securityOrigin, checkDisabler, false, caller);
     if (!accessControlCheckResult.hasValue) return accessControlCheckResult;
     auto result = NKWebKit::PreflightCache::Create(storedCredentialsPolicy, *response);
     if (!result.item) return ExpectedVoidString(std::move(result.error));
-    if (!request->resourceRequestUpdated) request->resourceRequestUpdated = true;
+    if (!request->resourceRequestUpdated) {
+        RequireWritable(const_cast<LegacyResourceRequestBase*>(request), sizeof(*request), caller);
+        request->resourceRequestUpdated = true;
+    }
     auto errorDescription = NKWebKit::PreflightCache::ValidateMethodAndHeaders(
         *result.item, request->httpMethod, reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin);
@@ -273,26 +334,40 @@ ExpectedVoidString APS5_VABI _ZN7WebCore25validatePreflightResponseERKNS_15Resou
 
 LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(
     const LegacyResourceRequestBase* request, SecurityOrigin* securityOrigin, const String* referrer) {
+    const char* const caller = __func__;
     if (!request) throw std::invalid_argument("null WebCore::ResourceRequest");
     if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
     if (!referrer) throw std::invalid_argument("null WTF::String");
-    const bool isLongReferrer = referrer->impl && referrer->impl->length > NKWebKit::kMaxReferrerLength;
+    RequireReadable(request, sizeof(*request), caller);
+    RequireReadable(securityOrigin, sizeof(*securityOrigin), caller);
+    RequireReadable(referrer, sizeof(*referrer), caller);
+    const auto* referrerImpl = ReadGuest(&referrer->impl, caller);
+    const bool isLongReferrer = referrerImpl && ReadGuest(&referrerImpl->length, caller) > NKWebKit::kMaxReferrerLength;
     const std::optional<String> referrerHeader = isLongReferrer ? NKWebKit::OriginOfLongReferrer_nid_no_patch(*referrer) : *referrer;
-    if (!request->resourceRequestUpdated) request->resourceRequestUpdated = true;
+    if (!request->resourceRequestUpdated) {
+        RequireWritable(const_cast<LegacyResourceRequestBase*>(request), sizeof(*request), caller);
+        request->resourceRequestUpdated = true;
+    }
     const String unsafeHeaders =
         NKWebKit::PreflightCache::UnsafeRequestHeaderNames(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request->httpHeaderFields));
     const String origin = _ZNK7WebCore14SecurityOrigin8toStringEv(securityOrigin);
 
     LegacyResourceRequestBase preflightRequest{};
     preflightRequest.url = request->url;
-    if (preflightRequest.url.impl) preflightRequest.url.impl->refCount += 2;
+    if (preflightRequest.url.impl) {
+        const auto refCount = ReadGuest(&preflightRequest.url.impl->refCount, caller);
+        WriteGuest(&preflightRequest.url.impl->refCount, static_cast<decltype(refCount)>(refCount + 2), caller);
+    }
     if (preflightRequest.url.passwordEnd > preflightRequest.url.userStart) _ZN3WTF3URL17removeCredentialsEv(&preflightRequest.url);
     preflightRequest.httpMethod = Concatenate({Literal("OPTIONS")});
     preflightRequest.cachePartition = String(NKWebKit::WtfAbi::EmptyStringImpl());
     preflightRequest.priority = request->priority;
     if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) {
         preflightRequest.firstPartyForCookies = request->firstPartyForCookies;
-        if (preflightRequest.firstPartyForCookies.impl) preflightRequest.firstPartyForCookies.impl->refCount += 2;
+        if (preflightRequest.firstPartyForCookies.impl) {
+            const auto refCount = ReadGuest(&preflightRequest.firstPartyForCookies.impl->refCount, caller);
+            WriteGuest(&preflightRequest.firstPartyForCookies.impl->refCount, static_cast<decltype(refCount)>(refCount + 2), caller);
+        }
         preflightRequest.isAppInitiated = request->isAppInitiated;
     }
     preflightRequest.resourceRequestUpdated = true;
@@ -300,7 +375,7 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     auto& headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap&>(preflightRequest.httpHeaderFields);
     NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Origin, origin, false);
     NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestMethod, request->httpMethod, false);
-    if (referrer->impl && referrerHeader) NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Referer, *referrerHeader, false);
+    if (referrerImpl && referrerHeader) NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::Referer, *referrerHeader, false);
     if (unsafeHeaders.impl && unsafeHeaders.impl->length)
         NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestHeaders, unsafeHeaders, false);
     return preflightRequest;
