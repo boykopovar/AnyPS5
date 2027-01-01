@@ -5539,7 +5539,7 @@ std::shared_ptr<Graphics::StorageTexture> PresentableResident(const Graphics::Co
 
 Graphics::DccKeys ResidentKeys(const Graphics::StorageTexture& resident) {
     const auto& own = resident.Descriptor();
-    GuestMemory::CollectWritesUncached(own.dccAddress, Graphics::DccKeyBytes(resident.GuestBytes()));
+    GuestMemory::CollectWritesUncached(own.dccAddress, Graphics::DccReadKeyCount(own, resident.GuestBytes()));
     return Graphics::ProvedClearKeys(own, resident.GuestBytes(), resident.KeyProof());
 }
 

@@ -175,18 +175,18 @@ void KeyCountTests() {
         Expect(keys == extent.keys && aligned == extent.keys, name + " SW_64KB_R_X 8-byte DCC covers " + std::to_string(keys) + " key bytes and " + std::to_string(aligned) + " from its descriptor, expected " + std::to_string(extent.keys));
         Expect(unaligned == wideBytes / 256, name + " unaligned 8-byte DCC covers " + std::to_string(unaligned) + " key bytes, expected " + std::to_string(wideBytes / 256));
     }
-    for (const auto elementBytes : {1u, 2u, 16u}) {
-        const auto elementSurfaceBytes = bytes / 4 * elementBytes;
-        Expect(AgcDriver::Graphics::DccKeyCount(TextureTileMode::kR64KBX, elementBytes, 1920, 1080, elementSurfaceBytes) == elementSurfaceBytes / 256, "a " + std::to_string(elementBytes) + "-byte surface's DCC left one key per 256 bytes");
+    for (const auto& [elementBytes, expected] : {std::pair{1u, 16384u}, std::pair{2u, 24576u}, std::pair{16u, 163840u}}) {
+        const auto keys = AgcDriver::Graphics::DccKeyCount(TextureTileMode::kR64KBX, elementBytes, 1920, 1080, bytes / 4 * elementBytes);
+        Expect(keys == expected, "a 1920x1080 SW_64KB_R_X " + std::to_string(elementBytes) + "-byte DCC covers " + std::to_string(keys) + " key bytes, expected " + std::to_string(expected));
     }
     const auto surface = Surface(1920, 1080, 0, true);
     auto shape = surface;
     shape.mipCount = 2;
-    Expect(AgcDriver::Graphics::DccKeyCount(shape, bytes + 65536) == (bytes + 65536) / 256, "a mip chain's DCC left one key per 256 bytes");
+    Expect(AgcDriver::Graphics::DccKeyCount(shape, bytes + 65536) == 49152 + 16384, "a two-level chain's DCC does not cover the meta blocks of both levels");
     shape = surface;
     shape.dimension = TextureDimension::k2DArray;
     shape.depthOrLastArray = 1;
-    Expect(AgcDriver::Graphics::DccKeyCount(shape, 2 * bytes) == 2 * bytes / 256, "a two-layer surface's DCC left one key per 256 bytes");
+    Expect(AgcDriver::Graphics::DccKeyCount(shape, 2 * bytes) == 2 * 49152, "a two-layer surface's DCC does not cover the meta blocks of both layers");
     Expect(AgcDriver::DisplayBufferKeyBytes({65536, 0x8000000000000000ull, 1920, 1080}) == 49152 && AgcDriver::DisplayBufferKeyBytes({65536, 0x8000000000000000ull, 259, 137}) == 4096, "display buffers do not read the console's DCC extent");
 }
 

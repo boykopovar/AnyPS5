@@ -2334,6 +2334,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         totals.storageBytes += texture->guestBytes;
         if (++totals.storageCount % 50 == 0) AgcDriver::ProfilePrint_nid_no_patch("[texture] %llu storage images (%.0f MiB): create %.0f ms, write-back %.0f ms (alloc %.0f, host copy %.0f, gpu %.0f, store %.0f), %llu reused, %llu direct uploads, %llu direct write-backs, clears %llu recorded / %llu waited\n", static_cast<unsigned long long>(totals.storageCount), totals.storageBytes / 1048576.0, totals.storageCreate, totals.storageWriteBack, totals.storageAlloc, totals.storageHostCopy, totals.storageGpu, totals.storageStore, static_cast<unsigned long long>(totals.storageReused), static_cast<unsigned long long>(totals.storageDirectUploads), static_cast<unsigned long long>(totals.storageDirectWriteBacks), static_cast<unsigned long long>(totals.storageRecordedClears), static_cast<unsigned long long>(totals.storageWaitedClears));
     }
+    if (!texture->levelClears.empty()) texture->clearKeyedLevels();
     return texture;
 }
 
@@ -3269,7 +3270,15 @@ std::atomic<bool> storeFailureForTest{false};
 
 }
 
-bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, bool borrows) {
+bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) {
+    levelClears.clear();
+    const bool reused = refreshTexels(firstLayer, lastLayer);
+    if (levelClears.empty()) return reused;
+    clearKeyedLevels();
+    return false;
+}
+
+bool StorageTexture::refreshTexels(std::uint32_t firstLayer, std::uint32_t lastLayer, bool borrows) {
     const bool profile = LookupOutcomes::Profiled();
     auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool scoped = firstLayer != 0 || lastLayer != trackedLayers;
@@ -3284,7 +3293,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
     const auto proofBefore = GuestMemory::ProofSerial();
     const auto pendingBefore = PendingSerial();
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyBytes(guestBytes));
+    if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyCount(descriptor, guestBytes));
     if (refreshProved()) {
         layerBehind.clear();
         if (epoch != 0) {
@@ -3521,7 +3530,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
             }
         };
         const auto keysStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        keys = handOverKeys.has_value() ? *handOverKeys : ProvedKeys();
+        keys = handOverKeys.has_value() ? *handOverKeys : imageKeys(ProvedKeys());
         if (profile && descriptor.dccAddress != 0) LookupOutcomes::Add(LookupOutcomes::DccScan, keysStart);
         if (keys != uploadedKeys) {
             changed.assign(trackedLayers, true);
@@ -3625,7 +3634,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
                 if (unit >= trackedLayers) break;
                 if (alias->layerPending[theirs] && (!aliasTracked || (aliasStamped[unit] != GuestMemory::BlockUnchanged && !alias->unitKeptByCpu(theirs)))) {
                     static_cast<void>(FlushPending(scopeBegin, scopeBytes, nullptr, "storage refresh", PublishScope::None));
-                    return refresh(firstLayer, lastLayer, false);
+                    return refreshTexels(firstLayer, lastLayer, false);
                 }
                 if (!aliasTracked || !alias->layerPending[theirs] || aliasStamped[unit] != 0 || alias->layerGeneration[theirs] == 0 || layerPending[unit]) continue;
                 if (sameBorrow && borrowedUnits[unit]) continue;
@@ -3700,7 +3709,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
     // drop rule. Debug aid: APS5_KEYFLIP_DROP=1 drops as before.
     static const bool keyFlipDrop = std::getenv("APS5_KEYFLIP_DROP") != nullptr;
     static const bool traceKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
-    const bool keyFlip = keysChanged && blockUnits && !keyFlipDrop && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && keys == DccKeys::Uncompressed && stampedBlocks.size() >= trackedLayers;
+    const bool keyFlip = keysChanged && blockUnits && !keyFlipDrop && DccKeysReplaceTexels(uploadedKeys) && keys == DccKeys::Uncompressed && stampedBlocks.size() >= trackedLayers;
     if (traceKeys && keysChanged) {
         std::size_t pendingUnits = 0, stampedUnits = 0;
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
@@ -3736,7 +3745,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
         stored[layer] = true;
         anyStored = true;
     }
-    if (anyStored && !keysChanged && descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle)) stored.assign(trackedLayers, true);
+    if (anyStored && !keysChanged && descriptor.dccAddress != 0 && DccKeysReplaceTexels(uploadedKeys)) stored.assign(trackedLayers, true);
     if (pendingResults) {
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] storage image 0x%llx: guest memory changed while GPU results were pending; keeping the CPU's blocks\n", static_cast<unsigned long long>(descriptor.baseAddress));
@@ -3828,8 +3837,8 @@ const char* StorageTexture::RefreshObligation(std::uint32_t first, std::uint32_t
         if (otherPendingInside(base, bytes)) return "another image's pending results";
     }
     auto* recorder = Recorder::Active();
-    const auto keyCount = static_cast<std::size_t>(guestBytes / 256);
-    if (descriptor.dccAddress != 0 && keyCount != 0 && (recorder == nullptr || !recorder->PendingWriteOverlaps(descriptor.dccAddress, keyCount)) && ScannedDccKeys(descriptor.dccAddress, keyCount) != uploadedKeys) return "a DCC key change";
+    const auto keyCount = DccReadKeyCount(descriptor, guestBytes);
+    if (descriptor.dccAddress != 0 && keyCount != 0 && (recorder == nullptr || !recorder->PendingWriteOverlaps(descriptor.dccAddress, keyCount)) && ScannedDccKeys(descriptor, guestBytes) != uploadedKeys) return "a DCC key change";
     if (storesMayDiscard.load(std::memory_order_acquire) && discardingUnits.AnyIn(firstLayer, lastLayer - firstLayer)) return "stores to guest pages that cannot keep them";
     if (original.size() != guestBytes) return nullptr;
     for (auto unit = firstLayer; unit < lastLayer; ++unit) {
@@ -3850,7 +3859,7 @@ bool StorageTexture::refreshProved() {
     if (GuestMemory::CollectWrites(descriptor.baseAddress, bytes) == 0) return false;
     queries[used++] = {descriptor.baseAddress, bytes, generation};
     if (descriptor.dccAddress != 0) {
-        const auto keyCount = static_cast<std::size_t>(guestBytes / 256);
+        const auto keyCount = DccReadKeyCount(descriptor, guestBytes);
         if (keyCount == 0 || keyProof.generation != refreshProof.keyGeneration || keyProof.keys != uploadedKeys || !PendingKeyProofHolds(descriptor, guestBytes, keyProof)) return false;
         if (GuestMemory::CollectWrites(descriptor.dccAddress, keyCount) == 0) return false;
         queries[used++] = {descriptor.dccAddress, keyCount, keyProof.generation};
@@ -3899,7 +3908,7 @@ bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) con
     if (dccAddress == descriptor.dccAddress) {
         ClearLayout layout{};
         if (!ClearLayoutFor(storageFormat, layout) || layout.channels != 1) return true;
-        const auto independent = [](DccKeys keys) { return keys != DccKeys::Clear0001 && keys != DccKeys::Clear1110; };
+        const auto independent = [](DccKeys keys) { return keys != DccKeys::Clear0001 && keys != DccKeys::Clear1110 && !IsDccPartlyCleared(keys); };
         return independent(uploadedKeys) && independent(filledKeys) && independent(readFollowed());
     }
     const auto readNamed = [&] {
@@ -3918,7 +3927,7 @@ bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) con
 }
 
 std::array<std::pair<std::uint64_t, std::uint64_t>, 2> StorageTexture::KeySpansServing(std::uint64_t dccAddress) const {
-    const auto span = [&](std::uint64_t address) { return address != 0 ? std::pair<std::uint64_t, std::uint64_t>{address, address + DccKeyBytes(guestBytes)} : std::pair<std::uint64_t, std::uint64_t>{}; };
+    const auto span = [&](std::uint64_t address) { return address != 0 ? std::pair<std::uint64_t, std::uint64_t>{address, address + DccKeyCount(descriptor, guestBytes)} : std::pair<std::uint64_t, std::uint64_t>{}; };
     return {span(descriptor.dccAddress), span(dccAddress != descriptor.dccAddress ? dccAddress : 0)};
 }
 
@@ -4489,11 +4498,46 @@ std::vector<bool> StorageTexture::cpuUploadLayers(const std::vector<bool>& units
     return selected;
 }
 
+DccKeys StorageTexture::imageKeys(DccKeys keys) {
+    levelClears.clear();
+    if (!IsDccPartlyCleared(keys)) return keys;
+    if (keepLevelClears || geometry.thick || geometry.imageDepth != 1 || geometry.layers != 1 || !GuestMemory::GpuMutex().HeldByThisThread() || Recorder::Active() == nullptr) return keys;
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(descriptor.baseAddress), static_cast<std::size_t>(guestBytes), true)) return keys;
+    auto clears = DccLevelClears(descriptor, guestBytes);
+    const auto clearable = [&](const DccLevelClear& clear) {
+        VkClearColorValue value{};
+        return StorageKeyClearColor(storageFormat, descriptor.format, clear.keys, descriptor.dccAlphaOnMsb, value);
+    };
+    if (clears.empty() || !std::ranges::all_of(clears, clearable)) return keys;
+    levelClears = std::move(clears);
+    return DccKeys::Uncompressed;
+}
+
+void StorageTexture::clearKeyedLevels() {
+    const auto clears = std::exchange(levelClears, {});
+    const auto elementBytes = BytesPerElement(descriptor.format);
+    for (const auto& clear : clears) {
+        std::array<std::byte, 16> texel{};
+        const char* refusal = nullptr;
+        if (FillDccClear(DccClearTextureFormat(descriptor.format), clear.keys, descriptor.dccAlphaOnMsb, std::span(texel).first(elementBytes)) && ClearMip(texel, clear.level, true, refusal)) {
+            MarkDccUncompressed(context, clear.metaAddress, geometry.mips[clear.level].tiledSize, clear.keyCount);
+            continue;
+        }
+        struct Keep {
+            bool& keep;
+            ~Keep() { keep = false; }
+        } keep{keepLevelClears};
+        keepLevelClears = true;
+        refreshTexels(0, trackedLayers);
+        return;
+    }
+}
+
 void StorageTexture::upload(const std::vector<bool>* layers) {
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyBytes(guestBytes));
+    if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyCount(descriptor, guestBytes));
     CaptureTrace::Log("upload image=%llx bytes=%llu generation=%llu reason=%s partial=%d", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(generation), uploadReason, layers != nullptr);
     const auto elementBytes = BytesPerElement(descriptor.format);
     const auto linearBytes = sliceLinearBytes * arrayLayers;
@@ -4535,7 +4579,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         if (!settled.empty()) settleDiscarded(settled);
         refreshGeneration();
     };
-    uploadedKeys = ProvedClearKeys(descriptor, guestBytes, keyProof);
+    uploadedKeys = imageKeys(ProvedClearKeys(descriptor, guestBytes, keyProof));
     filledKeys = DccKeys::Uncompressed;
     std::vector<ImportSegment> singleSegments;
     const auto expandsOnGpu = [&] {
@@ -5863,35 +5907,35 @@ bool StorageTexture::overlapsLive(std::uint64_t address, std::size_t bytes) cons
     return !released && guestBytes != 0 && overlaps(address, bytes);
 }
 
-// A fill of this image's DCC keys starts at the dccAddress and is at least one key per 256 guest
-// bytes. While any live image overlaps the fill (`overlapped`), it must also stay inside the key extent
+// A fill of this image's DCC keys starts at the dccAddress and covers every key a read of the image
+// takes (DccReadKeyCount, at least one key per 256 guest bytes). While any live image overlaps the fill (`overlapped`), it must also stay inside the key extent
 // (DccKeyCount, the pipe-aligned count, at least guestBytes / 256): the bytes past the keys may be
 // memory the overlapping image owns, so a longer fill is not a key fill. The bound is inferred, not
 // measured (docs/dev/TechnicalDebt.md). With nothing overlapping, the length rule alone decides, as
 // it did before the bound.
 bool StorageTexture::keysFillMatches(std::uint64_t address, std::size_t bytes, bool overlapped) const {
     constexpr std::uint64_t keyBytes = 256;
-    if (released || descriptor.dccAddress != address || guestBytes / keyBytes == 0 || bytes < guestBytes / keyBytes) return false;
+    if (released || descriptor.dccAddress != address || guestBytes / keyBytes == 0 || bytes < DccReadKeyCount(descriptor, guestBytes)) return false;
     return !overlapped || bytes <= DccKeyCount(descriptor, guestBytes);
 }
 
 bool StorageTexture::keysReplacedByClear() const {
-    const auto keyCount = DccKeyBytes(guestBytes);
+    const auto keyCount = DccReadKeyCount(descriptor, guestBytes);
     if (keyCount == 0 || keyProof.generation == 0 || keyProof.keys != uploadedKeys || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
     if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(descriptor.dccAddress, keyCount)) return false;
     if (!GuestMemory::CpuWroteSince(descriptor.dccAddress, keyCount, keyProof.generation)) return false;
-    const auto keys = ReadDccKeys(descriptor.dccAddress, guestBytes);
+    const auto keys = ReadDccKeys(descriptor, guestBytes);
     return IsDccClear(keys) && keys != uploadedKeys;
 }
 
 void StorageTexture::RequireDccKeysWritableForFirstWrite() const {
-    if (descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && !IsDccClear(filledKeys) && !keysReplacedByClear()) {
+    if (descriptor.dccAddress != 0 && DccKeysReplaceTexels(uploadedKeys) && !IsDccClear(filledKeys) && !keysReplacedByClear()) {
         RequireDccKeysWritable(descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
     }
 }
 
 void StorageTexture::MarkDirty(std::optional<std::uint64_t> streamPosition) {
-    if (descriptor.dccAddress != 0 && (IsDccClear(uploadedKeys) || uploadedKeys == DccKeys::ClearSingle) && !IsDccClear(filledKeys)) {
+    if (descriptor.dccAddress != 0 && DccKeysReplaceTexels(uploadedKeys) && !IsDccClear(filledKeys)) {
         traceKeyStore("first write", descriptor, guestBytes);
         RequireDccKeysWritableForFirstWrite();
         if (!keysReplacedByClear()) MarkDccUncompressed(context, descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
@@ -9084,7 +9128,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         // Under a clear code reads see that value whatever the texels hold, and keys a recorded
         // kernel still writes are not in the bytes yet: only keys that read as uncompressed now let
         // the image stand for the texels.
-        if (!allowRegisterClear && Recorder::SnapshotWriteOverlaps(descriptor.dccAddress, static_cast<std::size_t>(guestBytes / 256))) {
+        if (!allowRegisterClear && Recorder::SnapshotWriteOverlaps(descriptor.dccAddress, DccReadKeyCount(descriptor, guestBytes))) {
             refusal = "keys pending";
             return false;
         }
@@ -9192,7 +9236,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         cancelStoredSaves();
         releaseUnheldOriginal();
     }
-    uploadedKeys = DccKeys::Uncompressed;
+    if (!IsDccPartlyCleared(uploadedKeys)) uploadedKeys = DccKeys::Uncompressed;
     if (layer != WholeImage && trackedLayers > 1) {
         // The cleared layer's units alone: their stamps above lie below this generation, the other
         // units keep theirs (their pages are consumed by their own collects).
@@ -9208,6 +9252,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         refreshGeneration();
         forgetBorrowed(first, count);
         markLayersPending(first, count);
+        if (IsDccPartlyCleared(uploadedKeys)) MarkDirty();
         return true;
     }
     if (!watched) captureGuestBytes(nullptr);
@@ -9238,7 +9283,7 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
         return false;
     }
     if (descriptor.dccAddress != 0 && !verifiedCodeClear) {
-        if (Recorder::SnapshotWriteOverlaps(descriptor.dccAddress, static_cast<std::size_t>(guestBytes / 256)) || TextureClearKeys(descriptor, guestBytes) != DccKeys::Uncompressed) {
+        if (Recorder::SnapshotWriteOverlaps(descriptor.dccAddress, DccReadKeyCount(descriptor, guestBytes)) || TextureClearKeys(descriptor, guestBytes) != DccKeys::Uncompressed) {
             refusal = "keys";
             return false;
         }
@@ -9318,6 +9363,7 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
         markLayersPending(0, trackedLayers);
     }
     holdsClearFill = true;
+    if (DccKeysReplaceTexels(uploadedKeys)) MarkDirty();
     return true;
 }
 
@@ -9555,7 +9601,7 @@ void StorageTexture::MarkWholeWritten(std::optional<std::uint64_t> streamPositio
     } else {
         captureGuestBytes(nullptr);
     }
-    uploadedKeys = DccKeys::Uncompressed;
+    if (!IsDccPartlyCleared(uploadedKeys)) uploadedKeys = DccKeys::Uncompressed;
     const auto now = GuestMemory::CollectWritesUncached(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) layerGeneration[layer] = collectedLayerGeneration(layer, now, true);
     refreshGeneration();
@@ -9713,10 +9759,10 @@ std::optional<DccKeys> StorageTexture::clearHandOver() {
     if (others.empty()) return std::nullopt;
     const auto begin = descriptor.baseAddress;
     const auto end = descriptor.baseAddress + guestBytes;
-    const auto keyBytes = DccKeyBytes(guestBytes);
+    const auto keyBytes = DccKeyCount(descriptor, guestBytes);
     for (const auto& other : others) {
         if (!other->blockUnits || other->storesWhole()) return std::nullopt;
-        if (other->descriptor.dccAddress != 0 && other->descriptor.dccAddress < descriptor.dccAddress + keyBytes && descriptor.dccAddress < other->descriptor.dccAddress + DccKeyBytes(other->guestBytes)) return std::nullopt;
+        if (other->descriptor.dccAddress != 0 && other->descriptor.dccAddress < descriptor.dccAddress + keyBytes && descriptor.dccAddress < other->descriptor.dccAddress + DccKeyCount(other->descriptor, other->guestBytes)) return std::nullopt;
         for (std::uint32_t unit = 0; unit < other->trackedLayers; ++unit) {
             if (!other->layerPending[unit]) continue;
             const auto from = other->layerBegin(unit);
@@ -9825,7 +9871,7 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
     if (!ClearHandOverOn().load(std::memory_order_relaxed) || descriptor.dccAddress == 0 || IsBlockCompressed(descriptor.format)) return storeFirst();
     const auto geometry = DescribeSurface(descriptor);
     if (geometry.guestBytes != guestBytes || !StorageBlockUnits(descriptor, geometry)) return storeFirst();
-    const auto keyBytes = DccKeyBytes(guestBytes);
+    const auto keyBytes = DccKeyCount(descriptor, guestBytes);
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     CompletePendingCpuWrites(context, descriptor.dccAddress, keyBytes);
     if (!GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) return storeFirst();
@@ -9835,7 +9881,7 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
     const auto end = descriptor.baseAddress + guestBytes;
     for (const auto& other : others) {
         if (!other->blockUnits || other->storesWhole()) return storeFirst();
-        if (other->descriptor.dccAddress != 0 && other->descriptor.dccAddress < descriptor.dccAddress + keyBytes && descriptor.dccAddress < other->descriptor.dccAddress + DccKeyBytes(other->guestBytes)) return storeFirst();
+        if (other->descriptor.dccAddress != 0 && other->descriptor.dccAddress < descriptor.dccAddress + keyBytes && descriptor.dccAddress < other->descriptor.dccAddress + DccKeyCount(other->descriptor, other->guestBytes)) return storeFirst();
         for (std::uint32_t unit = 0; unit < other->trackedLayers; ++unit) {
             if (!other->layerPending[unit]) continue;
             const auto from = other->layerBegin(unit);

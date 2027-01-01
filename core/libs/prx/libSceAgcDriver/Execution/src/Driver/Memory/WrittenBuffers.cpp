@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -73,7 +74,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const S
             const auto resource = Graphics::DecodeTextureResource(words);
             const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
             ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
-            if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownImageBytes));
+            if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? std::max<std::uint64_t>(Graphics::DccKeyCount(resource, surfaceBytes), surfaceBytes / 256 + 1) : UnknownImageBytes));
         }
     }
     visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
@@ -122,7 +123,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
                 if (resource.baseAddress == 0) continue;
                 const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
                 add(resource.baseAddress, surfaceBytes != 0 ? surfaceBytes : UnknownBytes);
-                add(resource.dccAddress, surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownBytes);
+                add(resource.dccAddress, surfaceBytes != 0 ? std::max<std::uint64_t>(Graphics::DccKeyCount(resource, surfaceBytes), surfaceBytes / 256 + 1) : UnknownBytes);
             }
         }
     }
@@ -133,7 +134,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
             const std::uint64_t sliceStride = mipmappedLayers ? Graphics::ComputeSurfaceSize(Graphics::ComputeElementMipLayout(Graphics::ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1) : color.bytes;
             const auto bytes = sliceStride * (slices - 1u) + color.bytes;
             add(color.address, bytes);
-            add(color.dccAddress, (bytes + 255) / 256);
+            const auto alignedKeys = color.dccPipeAligned && color.depth == 1u ? slices * Graphics::DccKeyCount(Graphics::ColorTextureTileMode(color.tileMode), color.elementBytes, color.extent.width, color.extent.height, sliceStride) : 0u;
+            add(color.dccAddress, std::max<std::uint64_t>((bytes + 255) / 256, alignedKeys));
             add(color.cmaskAddress, static_cast<std::uint64_t>(color.cmaskBytes) * slices);
             return;
         }

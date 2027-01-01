@@ -1,16 +1,20 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -469,9 +473,14 @@ std::uint64_t One(Kind kind, std::uint32_t bits) {
     return 0;
 }
 
+bool blockKeysRead(const GuestTextureResource& surface, std::uint64_t surfaceBytes) {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoBlockKeys) && DccKeyLayout::Covers(surface, surfaceBytes);
+}
+
 }
 
 const char* DccKeysName(DccKeys keys) {
+    if (IsDccPartlyCleared(keys)) return "partly cleared";
     switch (keys) {
         case DccKeys::Uncompressed: return "uncompressed";
         case DccKeys::Clear0000: return "0000";
@@ -482,6 +491,7 @@ const char* DccKeysName(DccKeys keys) {
         case DccKeys::ClearSingle: return "single";
         case DccKeys::Mixed: return "mixed";
         case DccKeys::Unreadable: return "unreadable";
+        case DccKeys::PartlyCleared: break;
     }
     return "?";
 }
@@ -492,33 +502,55 @@ std::size_t DccKeyBytes(std::uint64_t surfaceBytes) {
 
 std::size_t DccKeyCount(TextureTileMode tileMode, std::uint32_t elementBytes, std::uint32_t width, std::uint32_t height, std::uint64_t surfaceBytes) {
     const auto keys = DccKeyBytes(surfaceBytes);
-    if (tileMode != TextureTileMode::kR64KBX || (elementBytes != 4 && elementBytes != 8)) return keys;
+    if (tileMode != TextureTileMode::kR64KBX || !std::has_single_bit(elementBytes) || elementBytes > 16) return keys;
     return std::max(keys, DccMipKeySlice(width, height, elementBytes));
 }
 
 std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes) {
-    const bool single = surface.mipCount == 1 && surface.baseArray == 0 && surface.depthOrLastArray == 0 && (surface.dimension == TextureDimension::k2D || surface.dimension == TextureDimension::k2DArray);
-    if (!single || !surface.dccPipeAligned || surface.tileMode != TextureTileMode::kR64KBX) return DccKeyBytes(surfaceBytes);
-    return DccKeyCount(surface.tileMode, BytesPerElement(surface.format), surface.width, surface.height, surfaceBytes);
+    const auto keys = DccKeyBytes(surfaceBytes);
+    const bool layered = surface.dimension == TextureDimension::k2DArray || surface.dimension == TextureDimension::kCube;
+    if ((!layered && surface.dimension != TextureDimension::k2D) || surface.samples != 1 || surface.gcnPitch != 0 || IsBlockCompressed(surface.format)) return keys;
+    if (!surface.dccPipeAligned || surface.tileMode != TextureTileMode::kR64KBX) return keys;
+    if (layered && surface.depthOrLastArray != 0 && surface.mipCount != 1) return keys;
+    const auto elementBytes = BytesPerElement(surface.format);
+    if (!std::has_single_bit(elementBytes) || elementBytes > 16) return keys;
+    const std::size_t layers = layered ? surface.depthOrLastArray + 1u : 1u;
+    auto layerKeys = DccMipKeySlice(surface.width, surface.height, elementBytes);
+    if (surface.mipCount > 1) {
+        MipLayoutStorage storage;
+        const auto mips = ComputeMipLayoutInto(storage, surface.tileMode, surface.format, surface.width, surface.height, surface.mipCount);
+        const auto firstTailLevel = static_cast<std::uint32_t>(std::ranges::find_if(mips, &TileMipLayout::tail) - mips.begin());
+        if (firstTailLevel == 0) layerKeys = DccKeyBlockKeys;
+        else layerKeys += *DccMipKeyOffset(surface.width, surface.height, elementBytes, surface.mipCount, firstTailLevel, 0);
+    }
+    return std::max(keys, layers * layerKeys);
+}
+
+std::size_t DccReadKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes) {
+    return blockKeysRead(surface, surfaceBytes) ? DccKeyCount(surface, surfaceBytes) : DccKeyBytes(surfaceBytes);
 }
 
 std::size_t DccMipKeySlice(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes) {
-    constexpr std::uint32_t Log2MetaBlockTexelBytes = 20;
-    constexpr std::size_t MetaBlockKeys = 4096;
-    const auto log2Texels = Log2MetaBlockTexelBytes - static_cast<std::uint32_t>(std::countr_zero(elementBytes));
-    const auto metaBlockWidth = 1u << ((log2Texels + 1u) / 2u);
-    const auto metaBlockHeight = 1u << (log2Texels / 2u);
-    const auto pitch = (width + metaBlockWidth - 1u) / metaBlockWidth;
-    const auto rows = (height + metaBlockHeight - 1u) / metaBlockHeight;
-    return static_cast<std::size_t>(pitch) * rows * MetaBlockKeys;
+    const auto block = DccKeyBlockExtent(elementBytes);
+    const auto pitch = (width + block[0] - 1u) / block[0];
+    const auto rows = (height + block[1] - 1u) / block[1];
+    return static_cast<std::size_t>(pitch) * rows * DccKeyBlockKeys;
+}
+
+namespace {
+
+std::size_t levelKeySlice(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, std::uint32_t level) {
+    const auto shiftCeil = [level](std::uint32_t extent) { return std::max<std::uint32_t>((extent + (1u << level) - 1u) >> level, 1u); };
+    return DccMipKeySlice(shiftCeil(width), shiftCeil(height), elementBytes);
+}
+
 }
 
 std::optional<std::size_t> DccMipKeyOffset(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, std::uint32_t mipCount, std::uint32_t firstTailLevel, std::uint32_t level) {
     if (level >= mipCount) return std::nullopt;
     if (level >= firstTailLevel) return std::size_t{0};
-    const auto shiftCeil = [](std::uint32_t extent, std::uint32_t shift) { return std::max<std::uint32_t>((extent + (1u << shift) - 1u) >> shift, 1u); };
-    std::size_t offset = firstTailLevel < mipCount ? 4096u : 0u;
-    for (auto above = firstTailLevel; above-- > level + 1u;) offset += DccMipKeySlice(shiftCeil(width, above), shiftCeil(height, above), elementBytes);
+    std::size_t offset = firstTailLevel < mipCount ? DccKeyBlockKeys : 0u;
+    for (auto above = firstTailLevel; above-- > level + 1u;) offset += levelKeySlice(width, height, elementBytes, above);
     return offset;
 }
 
@@ -563,14 +595,114 @@ DccKeys htileSampleKeys(HtileSample htile) {
     return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
 }
 
+bool convertedClear(std::uint32_t guestFormat, DccKeys keys) {
+    if (DccClearTextureFormat(guestFormat) != ResolveTextureFormat(guestFormat) || !IsConvertedTextureFormat(guestFormat)) return false;
+    if (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110) return true;
+    const auto format = static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat);
+    return keys == DccKeys::Clear1111 && (format == ShaderRecompiler::IrBufferFormat::Format6E4Float || ShaderRecompiler::IsConvertedSignedTextureFormat(format) || ShaderRecompiler::IsConvertedScaledTextureFormat(format));
+}
+
+std::vector<std::uint8_t> landedKeyBytes(std::uint64_t begin, std::size_t count, bool& pending) {
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), count)) return {};
+    const auto* memory = reinterpret_cast<const std::uint8_t*>(begin);
+    const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
+    if (AnyShadowedOverlaps(begin, count)) {
+        pending = true;
+        if (!locked) return {};
+        PublishShadow(begin, count, PublishScope::Whole, PublishReason::Keys);
+    }
+    auto* recorder = locked ? Recorder::Active() : nullptr;
+    if (recorder == nullptr || !recorder->PendingWriteOverlaps(begin, count)) return {memory, memory + count};
+    if (!AnyShadowedOverlaps(begin, count)) {
+        auto writes = recorder->PendingWritesOver(begin, count);
+        std::ranges::sort(writes, {}, &Recorder::PendingWrite::note);
+        std::vector<std::uint8_t> landed(memory, memory + count);
+        std::vector<std::uint8_t> unknown(count, 0);
+        for (const auto& write : writes) {
+            const auto from = static_cast<std::size_t>(std::max(write.begin, begin) - begin);
+            const auto to = static_cast<std::size_t>(std::min(write.end, begin + count) - begin);
+            const bool known = write.value >= 0 || write.word >= 0;
+            std::fill(unknown.begin() + static_cast<std::ptrdiff_t>(from), unknown.begin() + static_cast<std::ptrdiff_t>(to), static_cast<std::uint8_t>(!known));
+            if (!known) continue;
+            if (write.finished) std::memcpy(landed.data() + from, memory + from, to - from);
+            else if (write.value >= 0) std::memset(landed.data() + from, write.value, to - from);
+            else for (auto key = from; key < to; ++key) landed[key] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(write.word) >> (8u * ((begin + key - write.begin) % 4u)));
+        }
+        pending = true;
+        if (std::ranges::all_of(unknown, [](std::uint8_t key) { return key == 0; })) return landed;
+    }
+    pending = false;
+    Recorder::CountSync(2);
+    recorder->SyncThrough(begin, count);
+    return {memory, memory + count};
+}
+
+struct BlockFills {
+    std::array<bool, 256> readable{};
+    std::array<std::array<std::byte, KeyBytes>, 4> clears{};
+
+    explicit BlockFills(const GuestTextureResource& resource) {
+        readable[0xff] = true;
+        readable[0x10] = SingleKeysReadable(resource);
+        for (std::size_t clear = 0; clear < clears.size(); ++clear) {
+            const auto key = static_cast<std::uint8_t>(clear << 6u);
+            const auto keys = ByteKeys(key);
+            readable[key] = !convertedClear(resource.format, keys) && FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, clears[clear]);
+        }
+    }
+};
+
+DccKeys blockKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoBlockKeys)) return DccKeys::Mixed;
+    const auto layout = DccKeyLayout::Find(resource, guestBytes);
+    if (!layout) return DccKeys::Mixed;
+    bool pending = false;
+    const auto keys = landedKeyBytes(resource.dccAddress, layout->KeyCount(), pending);
+    memoized = pending;
+    if (keys.empty()) return DccKeys::Mixed;
+    const BlockFills fills(resource);
+    std::optional<std::uint8_t> first;
+    bool uniform = true;
+    bool readable = true;
+    std::uint64_t digest = 0xcbf29ce484222325ull;
+    layout->ForEachTile([&](std::uint64_t, std::size_t index) {
+        const auto key = keys[index];
+        if (!first) first = key;
+        uniform &= key == *first;
+        readable &= fills.readable[key];
+        digest = (digest ^ key) * 0x100000001b3ull;
+    });
+    if (uniform && first) return ByteKeys(*first);
+    if (!readable || !GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), keys.size(), true)) return DccKeys::Mixed;
+    return static_cast<DccKeys>(digest | static_cast<std::uint64_t>(DccKeys::PartlyCleared));
+}
+
+void fillClearedBlocks(const GuestTextureResource& resource, std::span<std::byte> bytes) {
+    const auto layout = DccKeyLayout::Find(resource, bytes.size());
+    Require(layout.has_value(), "a partly cleared DCC surface is read over a size that is not its own");
+    bool pending = false;
+    const auto keys = landedKeyBytes(resource.dccAddress, layout->KeyCount(), pending);
+    Require(!keys.empty(), "the DCC keys of a partly cleared surface are no longer readable");
+    const BlockFills fills(resource);
+    const auto elementBytes = BytesPerElement(resource.format);
+    layout->ForEachTile([&](std::uint64_t offset, std::size_t index) {
+        const auto key = keys[index];
+        if (key == 0xff || !fills.readable[key]) return;
+        const auto block = bytes.subspan(static_cast<std::size_t>(offset), KeyBytes);
+        if (key == 0x10) ExpandSingleBlocks(block, elementBytes);
+        else std::ranges::copy(fills.clears[key >> 6u], block.begin());
+    });
+}
+
 DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized, HtileSample htile) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     if (htile != HtileSample::Unknown) return htileSampleKeys(htile);
     DccKeys keys;
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
-    else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
-    if (keys == DccKeys::Uncompressed || (keys == DccKeys::ClearSingle && SingleKeysReadable(resource))) return keys;
+    else keys = currentDccKeys(resource.dccAddress, DccReadKeyCount(resource, guestBytes), memoized);
+    if (keys == DccKeys::Mixed) keys = blockKeys(resource, guestBytes, memoized);
+    if (keys == DccKeys::Uncompressed || IsDccPartlyCleared(keys) || (keys == DccKeys::ClearSingle && SingleKeysReadable(resource))) return keys;
     RequireConvertedDccClearEncodable(resource.format, keys);
     std::byte probe[16]{};
     if (!IsDccClear(keys) || !FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) {
@@ -614,6 +746,35 @@ std::size_t StoredKeyCount(std::uint64_t metaAddress, std::uint64_t surfaceBytes
 DccKeys ReadDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceBytes) {
     bool memoized = false;
     return readDccKeys(metaAddress, DccKeyBytes(surfaceBytes), memoized);
+}
+
+DccKeys ReadDccKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
+    bool memoized = false;
+    const auto keys = readDccKeys(resource.dccAddress, DccReadKeyCount(resource, guestBytes), memoized);
+    return keys == DccKeys::Mixed ? blockKeys(resource, guestBytes, memoized) : keys;
+}
+
+std::vector<DccLevelClear> DccLevelClears(const GuestTextureResource& resource, std::uint64_t guestBytes) {
+    if (resource.mipCount <= 1 || !blockKeysRead(resource, guestBytes)) return {};
+    bool pending = false;
+    const auto keys = landedKeyBytes(resource.dccAddress, DccKeyCount(resource, guestBytes), pending);
+    if (keys.empty()) return {};
+    const auto elementBytes = BytesPerElement(resource.format);
+    MipLayoutStorage storage;
+    const auto mips = ComputeMipLayoutInto(storage, resource.tileMode, resource.format, resource.width, resource.height, resource.mipCount);
+    const auto firstTailLevel = static_cast<std::uint32_t>(std::ranges::find_if(mips, &TileMipLayout::tail) - mips.begin());
+    if (firstTailLevel < resource.mipCount && !AllKeysEqual(keys.data(), DccKeyBlockKeys, 0xff)) return {};
+    std::vector<DccLevelClear> clears;
+    for (std::uint32_t level = 0; level < firstTailLevel; ++level) {
+        const auto offset = *DccMipKeyOffset(resource.width, resource.height, elementBytes, resource.mipCount, firstTailLevel, level);
+        const auto count = levelKeySlice(resource.width, resource.height, elementBytes, level);
+        if (!AllKeysEqual(keys.data() + offset, count, keys[offset])) return {};
+        const auto state = ByteKeys(keys[offset]);
+        if (state == DccKeys::Uncompressed) continue;
+        if (!IsDccClear(state) || state == DccKeys::ClearRegister) return {};
+        clears.push_back({level, state, resource.dccAddress + offset, count});
+    }
+    return clears;
 }
 
 DccKeys CurrentDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceBytes) {
@@ -667,6 +828,14 @@ std::optional<DccKeys> KnownPendingDccKeys(std::uint64_t metaAddress, std::uint6
     auto* recorder = Recorder::Active();
     if (recorder == nullptr || !recorder->PendingWriteOverlaps(metaAddress, count)) return std::nullopt;
     return PendingStoreKeys(*recorder, metaAddress, count);
+}
+
+bool IsDccPartlyCleared(DccKeys keys) {
+    return (static_cast<std::uint64_t>(keys) & static_cast<std::uint64_t>(DccKeys::PartlyCleared)) != 0;
+}
+
+bool DccKeysReplaceTexels(DccKeys keys) {
+    return IsDccClear(keys) || keys == DccKeys::ClearSingle || IsDccPartlyCleared(keys);
 }
 
 bool IsDccClear(DccKeys keys) {
@@ -735,7 +904,7 @@ void MarkDccUncompressed(const Context& context, std::uint64_t metaAddress, std:
 }
 
 void RequireConvertedDccClearEncodable(std::uint32_t guestFormat, DccKeys keys) {
-    if (DccClearTextureFormat(guestFormat) == ResolveTextureFormat(guestFormat) && IsConvertedTextureFormat(guestFormat) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float) || ShaderRecompiler::IsConvertedSignedTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)) || ShaderRecompiler::IsConvertedScaledTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)))))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(guestFormat) + " is not implemented");
+    if (convertedClear(guestFormat, keys)) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(guestFormat) + " is not implemented");
 }
 
 bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std::byte> bytes) {
@@ -790,6 +959,17 @@ DccKeys ScannedDccKeys(std::uint64_t metaAddress, std::size_t keyCount) {
     return std::ranges::all_of(keys, [&](std::uint8_t key) { return key == keys.front(); }) ? ByteKeys(keys.front()) : DccKeys::Mixed;
 }
 
+DccKeys ScannedDccKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
+    const auto keys = ScannedDccKeys(resource.dccAddress, DccReadKeyCount(resource, guestBytes));
+    bool memoized = false;
+    return keys == DccKeys::Mixed ? blockKeys(resource, guestBytes, memoized) : keys;
+}
+
+std::uint64_t DccKeyShape(const GuestTextureResource& resource) {
+    const std::uint64_t layers = resource.dimension == TextureDimension::k2D ? 0u : resource.depthOrLastArray;
+    return resource.width | std::uint64_t{resource.height} << 16u | layers << 32u | std::uint64_t{resource.mipCount} << 48u | std::uint64_t{resource.dccPipeAligned} << 52u | std::uint64_t{resource.dccKeyXor >> 8u} << 53u;
+}
+
 DccKeys TextureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
     bool memoized = false;
     return textureClearKeys(resource, guestBytes, memoized, SampledHtileClear(resource));
@@ -812,7 +992,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
         bool unused = false;
         return textureClearKeys(resource, guestBytes, unused, HtileSample::Unknown);
     }
-    const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
+    const auto count = DccReadKeyCount(resource, guestBytes);
     // The collect precedes the scan: a write landing between them is stamped above `collected`, so
     // the proof it would invalidate is never taken as current.
     const auto collected = count == 0 ? 0 : GuestMemory::CollectWrites(resource.dccAddress, count);
@@ -842,7 +1022,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
 }
 
 DccKeyProof PendingKeyProof(const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeys keys) {
-    const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
+    const auto count = DccReadKeyCount(resource, guestBytes);
     if (!KeyFastPath() || resource.dccAddress == 0 || count == 0 || keys == DccKeys::Mixed || keys == DccKeys::Unreadable || !GuestMemory::GpuMutex().HeldByThisThread()) return {};
     auto* recorder = Recorder::Active();
     if (recorder == nullptr) return {};
@@ -857,7 +1037,7 @@ DccKeyProof PendingKeyProof(const GuestTextureResource& resource, std::uint64_t 
 
 bool PendingKeyProofHolds(const GuestTextureResource& resource, std::uint64_t guestBytes, const DccKeyProof& proof) {
     if (proof.pendingNote == 0) return true;
-    const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
+    const auto count = DccReadKeyCount(resource, guestBytes);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return false;
     auto* recorder = Recorder::Active();
     if (recorder == nullptr || recorder->Id() != proof.pendingRecorder || recorder->NewestWriteNote(resource.dccAddress, count) != proof.pendingNote) return false;
@@ -896,9 +1076,10 @@ DccKeys ProvedCurrentDccKeys(std::uint64_t metaAddress, std::uint64_t surfaceByt
 void ReadTextureSurface(const GuestTextureResource& resource, DccKeys keys, std::span<std::byte> bytes) {
     // Named for the [hooksync] attribution: the read goes through the flush hook.
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureRead);
-    if (keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) GuestMemory::ReadCommitted(resource.baseAddress, bytes);
+    if (keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle || IsDccPartlyCleared(keys)) GuestMemory::ReadCommitted(resource.baseAddress, bytes);
     else FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, bytes);
     if (keys == DccKeys::ClearSingle) ExpandSingleBlocks(bytes, BytesPerElement(resource.format));
+    if (IsDccPartlyCleared(keys)) fillClearedBlocks(resource, bytes);
 }
 
 bool SingleKeysReadable(const GuestTextureResource& resource) {
@@ -986,7 +1167,7 @@ bool DccKeyWriterNeedsSync(std::uint64_t metaAddress, std::size_t count) {
 }
 
 std::optional<DccKeys> WaitForKeyWriters(const GuestTextureResource& resource, std::uint64_t guestBytes) {
-    const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
+    const auto count = DccReadKeyCount(resource, guestBytes);
     const auto metaAddress = resource.dccAddress;
     if (metaAddress == 0 || count == 0 || !GuestMemory::GpuMutex().HeldByThisThread()) return std::nullopt;
     auto& waits = KeyWaits();
@@ -1000,7 +1181,7 @@ std::optional<DccKeys> WaitForKeyWriters(const GuestTextureResource& resource, s
         waits.known.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
     }
-    if (PendingFillsLeaveUncompressed(*recorder, resource, count)) {
+    if (!blockKeysRead(resource, guestBytes) && PendingFillsLeaveUncompressed(*recorder, resource, count)) {
         waits.fillsUncompressed.fetch_add(1, std::memory_order_relaxed);
         return DccKeys::Uncompressed;
     }

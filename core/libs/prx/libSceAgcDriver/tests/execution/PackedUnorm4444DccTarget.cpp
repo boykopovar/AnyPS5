@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccKeyLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
@@ -50,7 +51,7 @@ constexpr std::uint32_t Width = 256;
 constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
-constexpr std::size_t KeyBytes = BlockBytes / 256;
+constexpr std::size_t KeyBytes = AgcDriver::Graphics::DccKeyBlockKeys;
 constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u);
 constexpr std::uint32_t DccEnable = 0x10000000u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
@@ -324,7 +325,7 @@ void DrawAndStore(AgcDriver::VulkanDevice& device, Block& block, Block& keys, co
 
 void ClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
-    Require(layout.Bytes() == block.bytes && block.bytes / 256u == KeyBytes && keys.bytes >= KeyBytes, "the test surface or its keys disagree with the target's layout");
+    Require(layout.Bytes() == block.bytes && AgcDriver::Graphics::DccKeyCount(AgcDriver::Graphics::TextureTileMode::kR64KBX, 2, Width, Height, block.bytes) == KeyBytes && keys.bytes >= KeyBytes, "the test surface or its keys disagree with the target's layout");
     std::uint32_t seed = 0;
     for (const auto& [swap, drawn] : swaps) {
         for (int round = 0; round < 2; ++round) {

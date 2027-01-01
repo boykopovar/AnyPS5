@@ -202,9 +202,9 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     Require(wide->GuestBytes() == SurfaceBytes, "fill cover test: the 8-byte image does not fill one 64 KiB block");
 
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    // (a) a key-sized fill (and one up to the whole key extent) at the keys of an image whose keys
-    // lie in another live image: the key fill the bloom target's keys get over dead aliased images.
-    ExpectCover(aKeys, KeyBytes, Cover::Keys, "a key-sized fill over the keys of an image inside another live image");
+    // (a) a fill of the whole key extent at the keys of an image whose keys lie in another live image,
+    // while a shorter one clears only some of its blocks: the key fill the bloom target's keys get over dead aliased images.
+    ExpectCover(aKeys, KeyBytes, Cover::Inside, "a fill of one key per 256 bytes, part of a pipe-aligned key extent, inside another live image");
     ExpectCover(aKeys, extent, Cover::Keys, "a fill of the whole key extent over the keys of an image inside another live image");
     // (c) past the key extent, the same fill also writes the memory after the keys, which the
     // overlapping image may own: not a key fill (inferred, see docs/dev/TechnicalDebt.md).
@@ -212,12 +212,14 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     // (b) the same lengths not at a key address stay what they were.
     ExpectCover(aKeys + 0x100, KeyBytes, Cover::Inside, "a key-sized fill not at a dccAddress, over another live image");
     ExpectCover(aKeys + 0x100, 0x10000, Cover::Several, "a fill not at a dccAddress over two live images");
-    // The consumer applies the same match: a fill past the key extent notes no keys, a key-sized one
-    // notes them on its image.
+    // The consumer applies the same match: a fill past the key extent or short of it notes no keys, one
+    // of the whole extent notes them on its image.
     Expect(StorageTexture::NoteKeysFill(aKeys, extent + 1, 0x00) == 0 && keyed.FilledKeys() == DccKeys::Uncompressed, "NoteKeysFill noted keys for a fill past the key extent over another live image");
-    Expect(StorageTexture::NoteKeysFill(aKeys, KeyBytes, 0x00) == 1 && keyed.FilledKeys() == DccKeys::Clear0000, "NoteKeysFill did not note a key-sized fill over an image inside another live image");
+    Expect(StorageTexture::NoteKeysFill(aKeys, KeyBytes, 0x00) == 0 && keyed.FilledKeys() == DccKeys::Uncompressed, "NoteKeysFill noted a clear of the whole image for a fill of some of its keys");
+    Expect(StorageTexture::NoteKeysFill(aKeys, extent, 0x00) == 1 && keyed.FilledKeys() == DccKeys::Clear0000, "NoteKeysFill did not note a fill of the whole key extent over an image inside another live image");
     // (d) with nothing overlapping, the length rule alone decides, as before the bound.
-    ExpectCover(dKeys, KeyBytes, Cover::Keys, "a key-sized fill at the keys of an image nothing else overlaps");
+    ExpectCover(dKeys, KeyBytes, Cover::None, "a fill of some of the keys of an image nothing else overlaps");
+    ExpectCover(dKeys, extent, Cover::Keys, "a fill of the whole key extent of an image nothing else overlaps");
     ExpectCover(dKeys, 2 * extent, Cover::Keys, "a fill past the key extent at the keys of an image nothing else overlaps");
     Expect(StorageTexture::NoteKeysFill(dKeys, 2 * extent, 0x00) == 1 && alone->FilledKeys() == DccKeys::Clear0000, "NoteKeysFill refused a fill past the key extent with nothing overlapping");
     ExpectCover(wideKeys, KeyExtent, Cover::Keys, "a fill of the whole key extent of an 8-byte image inside another live image");

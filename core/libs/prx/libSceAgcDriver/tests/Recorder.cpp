@@ -20138,7 +20138,6 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
     }
     constexpr std::uint32_t side = 256;
     constexpr std::size_t surfaceBytes = side * side * 4;
-    constexpr std::size_t keyCount = surfaceBytes / 256;
     constexpr std::size_t bytes = surfaceBytes + 65536;
 #ifdef _WIN32
     void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -20207,7 +20206,7 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
     Require(CurrentDccKeys(color.dccAddress, surfaceBytes, extent) == DccKeys::Uncompressed, "the register fast clear eliminate did not store uncompressed keys over the target's console DCC extent");
     Require(memoryHolds({0x10, 0x20, 0x40, 0x80}), "the register fast clear eliminate did not store CB_COLOR_CLEAR_WORD");
     Require(std::all_of(keys, keys + extent, [](std::uint8_t key) { return key == 0xff; }), "the stored keys are not uncompressed");
-    std::memset(keys, 0xc0, keyCount);
+    std::memset(keys, 0xc0, extent);
     RunColorMetadataPass(context, {ColorMetadataPass::Mode::DccDecompress, {color}});
     Require(StorageTexture::FindPending(address, surfaceBytes) != nullptr, "the DCC decompress did not stay in the resident image");
     Require(keysUncompressed(), "the DCC decompress left the keys compressed");
@@ -20216,9 +20215,9 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
         const auto* import = HostImportFor(base, address, bytes);
         Require(import != nullptr, "the metadata pass block lost its import");
         const auto commands = recorder.Commands();
-        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, color.dccAddress - import->base, keyCount, 0x20202020u);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, color.dccAddress - import->base, extent, 0x20202020u);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
-        recorder.NotePendingWrite(color.dccAddress, keyCount);
+        recorder.NotePendingWrite(color.dccAddress, extent);
         Require(keys[0] == 0xff, "the recorded key fill landed before its batch ran");
         Require(CurrentDccKeys(color.dccAddress, surfaceBytes) == DccKeys::ClearRegister, "the keys read past a pending fast-clear fill");
     }
@@ -20243,7 +20242,7 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
     plain.dstSelZ = 6;
     plain.dstSelW = 7;
     const auto unkeyed = CachedStorageSurface(context, plain);
-    std::memset(keys, 0xc0, keyCount);
+    std::memset(keys, 0xc0, extent);
     RunColorMetadataPass(context, pass);
     const auto keyed = StorageTexture::FindPending(address, surfaceBytes);
     Require(keyed != nullptr && keyed != unkeyed && keyed->Descriptor().dccAddress == color.dccAddress, "a pass over a resident image under other keys did not remake it under the target's keys");
@@ -20252,10 +20251,10 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
         const auto* import = HostImportFor(base, address, bytes);
         Require(import != nullptr, "the metadata pass block lost its import");
         const auto commands = recorder.Commands();
-        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, color.dccAddress - import->base, keyCount, 0x20202020u);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, import->buffer, color.dccAddress - import->base, extent, 0x20202020u);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
-        recorder.NotePendingWrite(color.dccAddress, keyCount);
-        NoteKeysFillOnGpu(color.dccAddress, keyCount, DccKeys::ClearRegister);
+        recorder.NotePendingWrite(color.dccAddress, extent);
+        NoteKeysFillOnGpu(color.dccAddress, extent, DccKeys::ClearRegister);
     }
     Require(KnownPendingDccKeys(color.dccAddress, surfaceBytes) == DccKeys::ClearRegister, "the keys of a pending register clear store were not known");
     const std::array<std::uint32_t, 4> clearPattern{0x80402010u, 0x80402010u, 0x80402010u, 0x80402010u};
@@ -20263,10 +20262,10 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
     Require(!keyed->FillClear(clearPattern, StorageTexture::WholeImage, refusal) && refusal != nullptr && std::strcmp(refusal, "keys pending") == 0, "a clear over pending keys was not refused without the proof");
     refusal = nullptr;
     Require(keyed->FillClear(clearPattern, StorageTexture::WholeImage, refusal, true), "a clear over known pending keys was refused");
-    Require(recorder.PendingWriteOverlaps(color.dccAddress, keyCount) && keys[0] == 0xff, "the clear over known pending keys waited for the key store");
-    MarkDccUncompressed(context, color.dccAddress, surfaceBytes);
+    Require(recorder.PendingWriteOverlaps(color.dccAddress, extent) && keys[0] == 0xff, "the clear over known pending keys waited for the key store");
+    MarkDccUncompressed(context, color.dccAddress, surfaceBytes, extent);
     Require(memoryHolds({0x10, 0x20, 0x40, 0x80}), "the clear recorded behind a pending key store did not store CB_COLOR_CLEAR_WORD");
-    Require(std::all_of(keys, keys + keyCount, [](std::uint8_t key) { return key == 0xff; }), "the keys after a clear behind a pending key store are not uncompressed");
+    Require(std::all_of(keys, keys + extent, [](std::uint8_t key) { return key == 0xff; }), "the keys after a clear behind a pending key store are not uncompressed");
 }
 
 void metadataPassRefusalTests(const Device& device) {
