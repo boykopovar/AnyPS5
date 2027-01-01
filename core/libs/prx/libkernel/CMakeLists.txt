@@ -2746,6 +2746,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_socket_send_before_connect PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_blocked_send_shutdown_tests ${LIBS_INCLUDE_DIR}/tests/GuestBlockedSendShutdown.cpp)
+    target_include_directories(guest_blocked_send_shutdown_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_blocked_send_shutdown_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_blocked_send_shutdown_tests)
+    add_test(NAME guest_blocked_send_shutdown COMMAND guest_blocked_send_shutdown_tests)
+    set_tests_properties(guest_blocked_send_shutdown PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_blocked_send_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_socket_port_zero_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketPortZero.cpp)
     target_include_directories(guest_socket_port_zero_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_socket_port_zero_tests PRIVATE libkernel libc)
