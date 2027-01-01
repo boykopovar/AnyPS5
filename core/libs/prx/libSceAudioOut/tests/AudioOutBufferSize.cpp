@@ -107,6 +107,9 @@ void RunInvalidFormat() {
     constexpr int expectedError = -2144993273;
     Require(sceAudioOutOpen(0, 0, 0, 512, 48000, 8) == expectedError, "format 8 did not return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT");
     Require(sceAudioOutOpen(0, 0, 0, 512, 48000, 0xFF) == expectedError, "format 0xFF did not return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT");
+    Require(sceAudioOutOpen(0, 0, 0, 512, 48000, 0x101) == expectedError, "format 0x101 did not return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT");
+    Require(sceAudioOutOpen(0, 0, 0, 512, 48000, 0x1000001) == expectedError, "format 0x1000001 did not return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT");
+    Require(sceAudioOutOpen(0, 0, 0, 512, 48000, 0x80000001) == expectedError, "format 0x80000001 did not return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT");
     Require(opened == 0, "an invalid format opened an audio device");
 }
 

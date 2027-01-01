@@ -63,7 +63,7 @@ const LegacyCookieJarVtable* CookieJarVtable() {
         Slot(_ZNK7WebCore9CookieJar7cookiesERNS_8DocumentERKN3WTF3URLE),
         Slot(_ZN7WebCore9CookieJar10setCookiesERNS_8DocumentERKN3WTF3URLERKNS3_6StringE),
         Slot(_ZNK7WebCore9CookieJar14cookiesEnabledERKNS_8DocumentE),
-        _ZNK7WebCore9CookieJar29cookieRequestHeaderFieldValueERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesE,
+        Slot(_ZNK7WebCore9CookieJar29cookieRequestHeaderFieldValueERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_20IncludeSecureCookiesE),
         Slot(_ZNK7WebCore9CookieJar13getRawCookiesERKNS_8DocumentERKN3WTF3URLERNS4_6VectorINS_6CookieELm0ENS4_15CrashOnOverflowELm16ENS4_10FastMallocEEE),
         Slot(_ZN7WebCore9CookieJar12setRawCookieERKNS_8DocumentERKNS_6CookieE),
         Slot(_ZN7WebCore9CookieJar12deleteCookieERKNS_8DocumentERKN3WTF3URLERKNS4_6StringE),

@@ -17,6 +17,7 @@ SAFE = {"GuestCopyIn_nid_no_patch": (0, 1), "GuestCopyOut_nid_no_patch": (0, 1),
         "CopyGuestPath_nid_no_patch": (0,), "CopyGuestEnvironment_nid_no_patch": (0,),
         "ReadGuest": (0, 1), "WriteGuest": (0, 1), "ReadGuestBytes": (0, 1), "WriteGuestBytes": (0, 1)}
 UNEVALUATED = ("sizeof", "alignof", "decltype", "noexcept")
+ADDRESS_ONLY = {"FreeTypeIsRegisteredBitmap_nid_no_patch": (0,)}
 RAW_CALLS = {
     "memcpy": (0, 1), "memmove": (0, 1), "memset": (0,), "memcmp": (0, 1), "memchr": (0,),
     "strcpy": (0, 1), "strncpy": (0, 1), "strlen": (0,), "strnlen": (0,), "strcmp": (0, 1), "strncmp": (0, 1),
@@ -78,7 +79,15 @@ _SAFE_NULL_COMPARE_RIGHT = re.compile(r"^\s*(?:==|!=)\s*(?:nullptr|NULL|0)\b")
 _SAFE_BOOL_BEFORE = re.compile(r"(?:!|&&|\|\||\bif\s*\(\s*!?\s*|\bwhile\s*\(\s*!?\s*)$")
 _SAFE_BOOL_AFTER = re.compile(r"^\s*(?:\)|&&|\|\||;)")
 _CAST_ONLY = re.compile(r"^(?:\(\s*[\w\s:*<>]+\)(?=\s*\S)|(?:reinterpret|static|const)_cast\s*" + CAST_TYPE + r")\s*")
-_FUNCTION_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(", re.MULTILINE)
+_MACRO_NAME = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.MULTILINE)
+_MEMBER_TEMPLATE = re.compile(r"(?:\.|->|::)\s*template\s*$")
+
+
+def _qualified_name(before):
+    if not before.endswith("::"):
+        return False
+    prefix = before[:-2]
+    return bool(prefix) and (prefix[-1].isalnum() or prefix[-1] in "_>)]")
 _PARAM_NAME = re.compile(r"(\w+)\s*(?:=[^,]*)?$")
 _UNSAFE_OFFSET = re.compile(r"[\[\]*?:,=;{}]|\+\+|--|->")
 _WORD_BOUNDARY_CACHE = {}
@@ -669,7 +678,13 @@ def _all_parameter_names(signature):
     names = set()
     for _, part in split_top_level(signature):
         part = part.split("=")[0].strip()
-        if not part or "(" in part:
+        if not part:
+            continue
+        pointer = re.search(r"\(\s*\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\)", part)
+        if pointer is not None:
+            names.add(pointer.group(1))
+            continue
+        if "(" in part:
             continue
         part = re.sub(r"\[[^\]]*\]$", "", part).strip()
         match = _PARAM_NAME.search(part)
@@ -800,6 +815,45 @@ def _safe_wrapper_addressed_accesses(evaluated_body, names, helpers, source, par
                     for index, kind in hits:
                         if _safe_wrapper_addressed_access(cleaned, name, index, kind):
                             found_by_name[name].add((base + index, kind))
+    return found_by_name
+
+
+def _address_only_accesses(body, names, parameter_names=(), macros=()):
+    found_by_name = {name: set() for name in names}
+    if "&" not in body or not ADDRESS_ONLY:
+        return found_by_name
+    for match in _HELPER_NAME.finditer(body):
+        called = match.group(1)
+        positions = ADDRESS_ONLY.get(called)
+        if positions is None or called in _NOT_HELPERS:
+            continue
+        if called in macros or _has_local_binding(body, parameter_names, called):
+            continue
+        before = text_before(body, match.start())
+        if before.endswith((".", "->")) or _MEMBER_TEMPLATE.search(before) or _qualified_name(before):
+            continue
+        if match.group(2).strip():
+            continue
+        open_paren = match.end(2)
+        inside = body[open_paren + 1:closing(body, open_paren)]
+        if "&" not in inside:
+            continue
+        arguments = split_arguments(inside) if inside.strip() else []
+        for position in positions:
+            if position >= len(arguments):
+                continue
+            offset, argument = arguments[position]
+            if "&" not in argument:
+                continue
+            active = {name for name in names if name in argument}
+            if not active:
+                continue
+            cleaned = quiet(argument)
+            base = open_paren + 1 + offset
+            for name, hits in _all_accesses(cleaned, active).items():
+                for index, kind in hits:
+                    if _safe_wrapper_addressed_access(cleaned, name, index, kind):
+                        found_by_name[name].add((base + index, kind))
     return found_by_name
 
 
@@ -1069,16 +1123,19 @@ def audit_text(text, helpers=None, source=None, follow_helpers=True):
             checked = _all_checked_argument_accesses(evaluated_body, active_set)
         else:
             checked = None
-        if helpers is not None and "&" in original_body and ("->" in original_body or "[" in original_body):
+        if "&" in original_body and ("->" in original_body or "[" in original_body):
             if evaluated_body is None:
                 evaluated_body = quiet(original_body, safe=False)
             parameter_names = _all_parameter_names(text[open_paren + 1:close_paren])
             suppressed = _safe_wrapper_addressed_accesses(evaluated_body, active_set, helpers, source, parameter_names)
+            address_only = _address_only_accesses(
+                evaluated_body, active_set, parameter_names, helpers.macros if helpers is not None else ())
             for parameter in active:
-                if suppressed[parameter]:
-                    by_param[parameter] = [hit for hit in by_param[parameter] if hit not in suppressed[parameter]]
+                dropped = suppressed[parameter] | address_only[parameter]
+                if dropped:
+                    by_param[parameter] = [hit for hit in by_param[parameter] if hit not in dropped]
                     if checked is not None and checked[parameter]:
-                        checked[parameter] = [hit for hit in checked[parameter] if hit not in suppressed[parameter]]
+                        checked[parameter] = [hit for hit in checked[parameter] if hit not in dropped]
         line_base += text.count("\n", line_pos, body_start)
         line_pos = body_start
         through = helpers.calls(original_body, active_set, source) if (helpers is not None and follow_helpers) else {}
@@ -1120,7 +1177,7 @@ def library_helpers(library):
         text = source_code(source.read_text(encoding="utf-8", errors="ignore"))
         header = source.suffix != ".cpp"
         definitions.extend(helper_definitions(text, source, header=header))
-        macros.update(_FUNCTION_MACRO.findall(text))
+        macros.update(_MACRO_NAME.findall(text))
         unmodeled.extend(unmodeled_helpers(text, source, header=header))
     return Helpers(definitions, macros=macros, unmodeled=unmodeled)
 

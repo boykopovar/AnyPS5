@@ -427,8 +427,39 @@ double SecondsUntil(const TimeWithDynamicClockType& timeout) {
     return timeout.m_value - _ZNK3WTF24TimeWithDynamicClockType16nowWithSameClockEv(&timeout).m_value;
 }
 
+struct ParkExitRecovery {
+    void* context = nullptr;
+    void (*recover)(void*) = nullptr;
+};
+
+struct ParkedThreadExit {
+    ThreadData* threadData;
+    const void* address;
+    ParkExitRecovery recovery;
+    std::unique_lock<std::mutex>* lock = nullptr;
+};
+
+void RemoveParkedThreadOnThreadExit(void* raw) {
+    auto* context = static_cast<ParkedThreadExit*>(raw);
+    ThreadData& me = *context->threadData;
+    if (context->lock != nullptr && context->lock->owns_lock()) context->lock->unlock();
+    DequeueThreads(
+        context->address,
+        [&](ThreadData* element, bool) {
+            return element == &me ? DequeueResult::RemoveAndStop : DequeueResult::Ignore;
+        },
+        [](bool) {});
+    {
+        const std::lock_guard<std::mutex> locker(me.parkingLock);
+        if (me.address == context->address) me.address = nullptr;
+    }
+    if (context->recovery.recover != nullptr && me.token != 0) {
+        context->recovery.recover(context->recovery.context);
+    }
+}
+
 template<typename Validation, typename BeforeSleep>
-ParkResult ParkConditionally(const void* address, const Validation& validation, const BeforeSleep& beforeSleep, const TimeWithDynamicClockType& timeout) {
+ParkResult ParkConditionally(const void* address, const Validation& validation, const BeforeSleep& beforeSleep, const TimeWithDynamicClockType& timeout, ParkExitRecovery recovery = {}) {
     ThreadData& me = MyThreadData();
     me.token = 0;
     if (me.address) throw std::logic_error("WTF::ParkingLot: the thread is already parked");
@@ -438,10 +469,14 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         return &me;
     });
     if (!enqueued) return ParkResult();
+    ParkedThreadExit exitContext{&me, address, recovery};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(RemoveParkedThreadOnThreadExit, &exitContext);
     beforeSleep();
     bool didGetDequeued;
     {
         std::unique_lock<std::mutex> locker(me.parkingLock);
+        exitContext.lock = &locker;
         while (me.address) {
             if (IsInfinite(timeout)) {
                 me.parkingCondition.Wait(locker);
@@ -453,8 +488,12 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
             me.parkingCondition.WaitUntil(locker, TimedWait::DeadlineNanos(static_cast<std::uint64_t>(micros.count())));
         }
         didGetDequeued = !me.address;
+        exitContext.lock = nullptr;
     }
-    if (didGetDequeued) return ParkResult{true, me.token};
+    if (didGetDequeued) {
+        exitCleanup.Unregister();
+        return ParkResult{true, me.token};
+    }
     bool didDequeue = false;
     DequeueThreads(
         address,
@@ -466,11 +505,14 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         [](bool) {});
     {
         std::unique_lock<std::mutex> locker(me.parkingLock);
+        exitContext.lock = &locker;
         if (!didDequeue) {
             while (me.address) me.parkingCondition.Wait(locker);
         }
         me.address = nullptr;
+        exitContext.lock = nullptr;
     }
+    exitCleanup.Unregister();
     ParkResult result;
     result.wasUnparked = !didDequeue;
     if (!didDequeue) result.token = me.token;
@@ -534,6 +576,24 @@ struct LockAlgorithm {
     static constexpr std::intptr_t BargingOpportunity = 0;
     static constexpr std::intptr_t DirectHandoff = 1;
 
+    static void RecoverHandoff(Word& word) {
+        UnparkOneWithCallback(&word, [&](UnparkResult result) -> std::intptr_t {
+            if (result.didUnparkThread) return DirectHandoff;
+            std::atomic_ref<Word> lock(word);
+            Word value = lock.load();
+            Word newValue;
+            do {
+                newValue = static_cast<Word>(value & ~Mask);
+                if (result.mayHaveMoreThreads) newValue = static_cast<Word>(newValue | HasParkedBit);
+            } while (!lock.compare_exchange_weak(value, newValue));
+            return BargingOpportunity;
+        });
+    }
+
+    static void RecoverHandoffEntry(void* raw) {
+        RecoverHandoff(*static_cast<Word*>(raw));
+    }
+
     static void LockSlow(Word& word) {
         std::atomic_ref<Word> lock(word);
         unsigned spinCount = 0;
@@ -554,7 +614,8 @@ struct LockAlgorithm {
                 currentValue = newValue;
             }
             const ParkResult parkResult = ParkConditionally(
-                &word, [&] { return lock.load() == currentValue; }, [] {}, Infinity);
+                &word, [&] { return lock.load() == currentValue; }, [] {}, Infinity,
+                ParkExitRecovery{&word, &RecoverHandoffEntry});
             if (parkResult.wasUnparked && parkResult.token == DirectHandoff) {
                 if (!(lock.load() & IsHeldBit)) throw std::logic_error("WTF::Lock: direct handoff of a lock that is not held");
                 return;

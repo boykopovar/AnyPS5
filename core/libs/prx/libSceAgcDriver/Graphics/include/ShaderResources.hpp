@@ -98,6 +98,7 @@ struct TextureCacheUse {
 };
 TextureCacheUse TextureCacheUsage();
 void RechargeCachedStorageImage(const StorageTexture& image);
+void AgeSampledRescanForTest(std::chrono::steady_clock::duration age);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
@@ -137,8 +138,22 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // Whether `image` is still the storage cache's image of its surface (what CachedStorageSurface
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
-bool StorageImageServesKeys(const StorageTexture& image, std::uint64_t dccAddress);
+struct StorageImageKeys {
+    std::uint64_t dccAddress = 0;
+    bool dccAlphaOnMsb = false;
+};
+bool StorageImageServesKeys(const StorageTexture& image, StorageImageKeys keys);
 bool StorageImageServesMetadata(const StorageTexture& image, const GuestTextureResource& resource);
+struct VariantKeySpan {
+    std::uint64_t dccAddress = 0;
+    std::uint64_t bytes = 0;
+    DccKeys keys = DccKeys::Uncompressed;
+    bool requireSameKeys = false;
+};
+struct VariantWrite {
+    std::uint64_t base = 0;
+    std::optional<StorageTexture::WriteRecord> write;
+};
 std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, const GuestTextureResource& resource, const std::shared_ptr<StorageTexture>& stored);
 
 // Defined in Texture.cpp beside the pending-results registry, for the fast Revalidate below: whether
@@ -428,6 +443,7 @@ public:
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
+    bool sizeFollowsWords(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
     static std::uint64_t SwizzledBytesUpTo(const ShaderRecompiler::ShaderBufferResource& descriptor, std::uint64_t bytes, std::uint64_t other);
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
@@ -653,6 +669,7 @@ private:
         bool imageTable = false;
         std::optional<std::array<std::uint32_t, 8>> storedWords;
         std::uint32_t storedMip = 0;
+        bool storedFirstLayer = false;
     };
     std::vector<DescribedRange> describedRanges;
     struct Allocation {
@@ -673,6 +690,10 @@ private:
         std::uint32_t dataByte = 0;
         bool oversized = false;
         bool atomic = false;
+        std::array<std::uint32_t, 4> guestWords{};
+        std::uint64_t guestTargetAddress = 0;
+        bool hasGuestWords = false;
+        bool guestTargetIndependent = false;
     };
     struct DataPatch {
         std::size_t allocation;
@@ -711,6 +732,10 @@ private:
     };
     std::vector<TableStage> tableStages;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
+    std::vector<VariantKeySpan> variantKeySpans;
+    bool variantKeySpansHold() const;
+    std::vector<VariantWrite> variantWrites;
+    bool variantWritesHold() const;
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};
     std::array<std::size_t, 2> storageTableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
@@ -864,6 +889,7 @@ private:
         bool depthCompare = false;
         bool table = false;
         bool known = false;
+        bool variant = false;
     };
     std::shared_ptr<GuestMemory::WriteSubscription> writeSubscription;
     std::uint64_t subscribedGeneration = 0;
@@ -973,11 +999,7 @@ private:
     std::vector<std::shared_ptr<StorageTexture>> storageTextures;
     std::vector<VkImageView> multisampleStorageViews;
     std::vector<std::uint32_t> storageMips;
-    struct StorageBindingKeys {
-        std::uint64_t address;
-        bool alphaOnMsb;
-    };
-    std::vector<StorageBindingKeys> storageKeys;
+    std::vector<StorageImageKeys> storageKeys;
     std::vector<bool> storageFirstLayer;
     std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;

@@ -13,6 +13,7 @@ const char* GuestWriteWatchUnavailableReason_nid_postfix();
 void GuestWriteWatchRegister_nid_postfix(const void* pointer, std::size_t bytes);
 bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes, bool keepAliases = false);
 bool GuestWriteWatchAlias_nid_postfix(const void* first, const void* second, std::size_t bytes);
+void GuestWriteWatchHandOverWrites_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp);
 std::uint64_t GuestWriteWatchAliasSerial_nid_postfix();
 std::uint64_t GuestWriteWatchLinkSerial_nid_postfix();
@@ -45,6 +46,7 @@ bool GuestWriteWatchResolveReadTrapsLater_nid_postfix(std::uintptr_t address, st
 void GuestWriteWatchReleaseReads_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void GuestWriteWatchRearmReadTraps_nid_postfix();
 std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
+std::uint64_t GuestWriteWatchReadTrapChanges_nid_postfix();
 bool GuestWriteWatchAwaitsReadTrap_nid_postfix(std::uint64_t thread);
 bool GuestWriteWatchBeginUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestWriteWatchEndUntrappedAccess_nid_postfix(const void* pointer, std::size_t bytes);

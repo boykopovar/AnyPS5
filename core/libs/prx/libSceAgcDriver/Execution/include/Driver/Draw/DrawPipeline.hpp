@@ -95,7 +95,7 @@ public:
     std::uint64_t DecodeDrainSkips() const { return decodeDrainSkips.load(std::memory_order_relaxed); }
     std::optional<std::uint64_t> PendingLabel(std::uint64_t address, std::size_t bytes);
     static std::uint64_t StreamPosition();
-    static bool HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition = std::numeric_limits<std::uint64_t>::max());
+    static bool HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition = std::numeric_limits<std::uint64_t>::max(), std::uint64_t after = 0);
     std::uint64_t CommitterThread() const { return committerThread.load(std::memory_order_acquire); }
     static std::uint64_t HeldReadQueries();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);

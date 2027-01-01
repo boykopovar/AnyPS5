@@ -8,13 +8,18 @@
 // https://github.com/llvm/llvm-project/blob/6009708b4367171ccdbf4b5905cb6a803753fe18/libcxx/src/filesystem/operations.cpp
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestDirectory.hpp"
 #include "prx/libc/include/LibcxxFilesystem.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -22,6 +27,7 @@ using LibcxxFilesystem::Attributes;
 using LibcxxFilesystem::ErrorReporter;
 using LibcxxFilesystem::FileType;
 using LibcxxFilesystem::Inspect;
+using LibcxxFilesystem::InspectLink;
 using LibcxxFilesystem::Kernel;
 using LibcxxFilesystem::ReadPath;
 
@@ -30,12 +36,15 @@ constexpr int Exists = 17;
 constexpr int NotDirectory = 20;
 constexpr int IsDirectory = 21;
 constexpr int Invalid = 22;
+constexpr int ReadOnlyFilesystem = 30;
 constexpr int NotSupported = 45;
 constexpr std::uint32_t KernelErrnoMask = 0xffffu;
 constexpr std::uint16_t DefaultDirectoryMode = 0777;
 constexpr std::uint32_t PermissionMask = 07777;
 constexpr std::uint32_t UnknownPermissions = 0xffff;
 constexpr std::uint64_t UnknownSize = UINT64_MAX;
+constexpr std::int64_t NanosecondsPerSecond = 1000000000;
+constexpr auto EarliestTime = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127);
 
 struct FileStatus {
     FileType type;
@@ -85,14 +94,9 @@ std::optional<bool> MakeDirectories(const std::string& path, void* error, const 
     return created;
 }
 
-}
-
-extern "C" {
-
-void* APS5_VABI _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error) {
-    const auto text = ReadPath(path, __func__).text;
-    const auto attributes = Inspect(text);
-    const ErrorReporter reporter(__func__, "posix_stat", error, &text);
+void* WriteStatus(void* result, const std::string& path, void* error, Attributes (*inspect)(const std::string&), const char* caller) {
+    const auto attributes = inspect(path);
+    const ErrorReporter reporter(caller, "posix_stat", error, &path);
     if (attributes.error != 0 && (error != nullptr || attributes.type != FileType::NotFound)) {
         reporter.Report(attributes.error, "failed to determine attributes for the specified path");
     }
@@ -100,9 +104,95 @@ void* APS5_VABI _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_code
     auto* bytes = static_cast<unsigned char*>(result);
     if (!GuestCopyOut_nid_no_patch(bytes + offsetof(FileStatus, type), &attributes.type, sizeof(attributes.type)) ||
         !GuestCopyOut_nid_no_patch(bytes + offsetof(FileStatus, permissions), &permissions, sizeof(permissions))) {
-        GuestFault_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(caller);
     }
     return result;
+}
+
+std::vector<std::string> ReadNames(void* directory, int& failure) {
+    std::vector<std::string> names;
+    while (true) {
+        *__error_nid_postfix() = 0;
+        const auto* const entry = readdir_nid_postfix(directory);
+        if (entry == nullptr) break;
+        std::string name(entry->name, entry->nameLength);
+        if (name != "." && name != "..") names.push_back(std::move(name));
+    }
+    failure = *__error_nid_postfix();
+    closedir_nid_postfix(directory);
+    return names;
+}
+
+int ProtectApp0(const std::string& path) {
+    try {
+        std::filesystem::path directory;
+        if (const int error = ResolvePathError_nid_no_patch(path.c_str(), directory)) return error;
+        return HoldsApp0_nid_no_patch(directory) ? ReadOnlyFilesystem : 0;
+    } catch (const std::filesystem::filesystem_error& error) {
+        return FilesystemError(error.code());
+    }
+}
+
+std::uint64_t RemoveAll(const std::string& path, int& failure) {
+    const auto attributes = InspectLink(path);
+    if (attributes.error == NoSuchFile) return 0;
+    if (attributes.error != 0) {
+        failure = attributes.error;
+        return 0;
+    }
+    std::uint64_t count = 0;
+    if (attributes.type == FileType::Directory) {
+        failure = ProtectApp0(path);
+        if (failure != 0) return 0;
+        void* const directory = opendir_nid_postfix(path.c_str());
+        if (directory == nullptr) {
+            failure = *__error_nid_postfix();
+            return 0;
+        }
+        const auto prefix = path.back() == '/' ? path : path + "/";
+        int unreadable = 0;
+        for (const auto& name : ReadNames(directory, unreadable)) {
+            count += RemoveAll(prefix + name, failure);
+            if (failure != 0) break;
+        }
+        if (failure == 0) failure = unreadable;
+    }
+    if (remove_nid_postfix(path.c_str()) == 0) return count + 1;
+    failure = *__error_nid_postfix();
+    return count;
+}
+
+}
+
+extern "C" {
+
+void* APS5_VABI _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error) {
+    return WriteStatus(result, ReadPath(path, __func__).text, error, Inspect, __func__);
+}
+
+void* APS5_VABI _ZNSt3__14__fs10filesystem16__symlink_statusERKNS1_4pathEPNS_10error_codeE_nid_postfix(void* result, const void* path, void* error) {
+    return WriteStatus(result, ReadPath(path, __func__).text, error, InspectLink, __func__);
+}
+
+__int128 APS5_VABI _ZNSt3__14__fs10filesystem17__last_write_timeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error) {
+    const auto text = ReadPath(path, __func__).text;
+    const ErrorReporter reporter(__func__, "last_write_time", error, &text);
+    const auto attributes = Inspect(text);
+    if (attributes.error != 0) {
+        reporter.Report(attributes.error);
+        return EarliestTime;
+    }
+    return static_cast<__int128>(attributes.stat.st_mtim.tv_sec) * NanosecondsPerSecond + attributes.stat.st_mtim.tv_nsec;
+}
+
+std::uint64_t APS5_VABI _ZNSt3__14__fs10filesystem12__remove_allERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error) {
+    const auto text = ReadPath(path, __func__).text;
+    const ErrorReporter reporter(__func__, "remove_all", error, &text);
+    int failure = 0;
+    const auto count = RemoveAll(text, failure);
+    if (failure == 0) return count;
+    reporter.Report(failure);
+    return UnknownSize;
 }
 
 std::uint64_t APS5_VABI _ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error) {

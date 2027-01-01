@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {diagnostic, initialLocale, locales, messages, translate} from '../i18n.js';
 import {captureKey} from '../capture.js';
-import {parseIni, serialize} from '../validation.js';
+import {parseIni, serialize, validate, validateSettings} from '../validation.js';
 
 test('every selectable language supplies the primary interface and English fallbacks are complete', () => {
     assert.equal(locales[0].code, 'ar-EG');
     assert.equal(new Set(locales.map(item => item.code)).size, locales.length);
     const required = ['controls', 'configuration', 'help', 'settings', 'language', 'close', 'intro', 'search', 'import', 'reset', 'select', 'add', 'capture', 'remove', 'download', 'copy', 'backControls', 'helpIntro', 'configIntro', 'controllerButtons', 'noOverride', 'inputSettings', 'inputSettingsHelp', 'inheritSetting'];
+    required.push('replaceTitle', 'replaceHelp', 'keepEditing', 'discard', 'draftTitle', 'draftHelp', 'restoreDraft', 'draftRestored');
+    required.push('profileTitleId', 'profileTitleIdHelp', 'profileTitleIdError');
+    required.push('importRejected', 'importRead', 'line', 'preserved', 'imported', 'importFailed', 'fileTooLarge', 'invalidUtf8');
+    required.push('downloaded', 'copied', 'clipboardFailed');
     for (let index = 0; index < 6; index++) required.push(`group${index}`);
     for (let index = 0; index < 4; index++) required.push(`faq${index}Question`, `faq${index}Answer`);
     for (const [key, message] of Object.entries(messages.en)) {
@@ -29,6 +33,20 @@ test('every selectable language supplies the primary interface and English fallb
 test('first visits use English while valid saved language preferences are retained', () => {
     for (const saved of [undefined, null, '', 'unsupported']) assert.equal(initialLocale(saved), 'en');
     for (const locale of locales) assert.equal(initialLocale(locale.code), locale.code);
+});
+
+test('every language translates the controller scope and the key capture controls', () => {
+    const keys = ['controllerRemapScope', 'allControllers', 'skip', 'mainNav', 'groups', 'find', 'clock', 'output', 'captureHelp', 'captureCancelled', 'captureBlur', 'captured', 'resetDone', 'noDefault', 'bindingLabel', 'typeLabel', 'valueLabel', 'addLabel', 'captureLabel', 'removeLabel'];
+    const placeholders = text => (text.match(/\{\w+\}/gu) ?? []).sort();
+    for (const {code} of locales) {
+        for (const key of keys) {
+            const text = messages[code][key];
+            assert.ok(text?.trim(), `${code}: ${key}`);
+            if (code !== 'en') assert.notEqual(text, messages.en[key], `${code}: ${key}`);
+            assert.deepEqual(placeholders(text), placeholders(messages.en[key]), `${code}: ${key}`);
+        }
+        assert.notEqual(messages[code].controllerRemapScope, messages[code].allControllers, code);
+    }
 });
 
 test('language substitution preserves canonical inputs and exported INI bytes', () => {
@@ -59,6 +77,121 @@ test('translated controller diagnostics preserve button names and None', () => {
 });
 
 const controllerLocales = ['ar-EG', 'de', 'es', 'fr', 'pt-BR', 'sv', 'tr', 'zh-Hans'];
+
+test('setting diagnostics keep the rejected name and action verbatim', () => {
+    const name = 'LeftStickDeadzone and RightStickDeadzone';
+    const [setting] = validateSettings([{name, value: '10'}]).errors;
+    const [action] = parseIni('ToggleActions = Cross and Circle').errors;
+    assert.equal(diagnostic('sv', setting.message), `${name}: okänd inmatningsinställning.`);
+    for (const {code} of locales) {
+        assert.ok(diagnostic(code, action.message).includes('Cross and Circle'), code);
+        assert.ok(diagnostic(code, setting.message).includes(name), code);
+    }
+});
+
+test('right-to-left diagnostics isolate rejected INI names including signs and punctuation', () => {
+    const {errors} = parseIni('ToggleActions = -1\nSDLButton:left_ = Cross\n-Circle = KEY:A');
+    const names = ['-1', 'left_', '-Circle'];
+    assert.equal(errors.length, names.length);
+    for (const {code, direction} of locales) {
+        for (const [index, {message}] of errors.entries()) {
+            const text = diagnostic(code, message);
+            const name = names[index];
+            assert.ok(text.includes(name), code);
+            assert.equal(text.includes(`\u2066${name}\u2069`), direction === 'rtl', code);
+        }
+    }
+});
+
+test('rejected inputs keep words that also occur in translated messages', () => {
+    const [button, toggle, action] = parseIni([
+        'SDLButton:left controls right (built-in) = None',
+        'ToggleActions = INI content must be text.',
+        'Unknown or empty action. = KEY:A'
+    ].join('\n')).errors;
+    for (const code of controllerLocales) {
+        assert.ok(diagnostic(code, button.message).includes('left controls right (built-in)'), code);
+        assert.ok(diagnostic(code, toggle.message).includes('INI content must be text.'), code);
+        assert.match(diagnostic(code, action.message), /^\u2066?Unknown or empty action\./u, code);
+    }
+});
+
+test('setting errors translate the complete range or keep the English fallback', () => {
+    const [sensitivity] = parseIni('MouseSensitivity = 0').errors;
+    assert.equal(diagnostic('sv', sensitivity.message), 'MouseSensitivity måste vara ett tal större än 0 och högst 10.');
+    const [settings] = validateSettings(null).errors;
+    for (const code of ['ar-EG', 'pt-BR', 'sv']) assert.equal(diagnostic(code, settings.message), settings.message);
+});
+
+test('Swedish setting errors distinguish whole percentages, numeric ranges and duplicate settings', () => {
+    const {errors} = parseIni([
+        'LeftStickDeadzone = 80.5', 'RightStickSaturation = 80.5', 'rightsticksaturation = 90',
+        'LeftStickSaturation = 49.9', 'StickModifierScale = 0.04'
+    ].join('\n'));
+    assert.deepEqual(errors.map(({line, message}) => translate('sv', 'line', {line, message: diagnostic('sv', message)})), [
+        'Rad 1: LeftStickDeadzone måste anges i hela procent från 0 till 90.',
+        'Rad 3: RightStickSaturation anges mer än en gång.',
+        'Rad 4: LeftStickSaturation måste vara ett tal från 50 till 100.',
+        'Rad 5: StickModifierScale måste vara ett tal från 0.05 till 1.'
+    ]);
+});
+
+test('stick target errors keep both accepted INI values', () => {
+    const [error] = parseIni('MouseStickTarget = MIDDLE').errors;
+    for (const code of controllerLocales) {
+        const message = diagnostic(code, error.message);
+        assert.notEqual(message, error.message, code);
+        assert.match(message, /MouseStickTarget.*LEFT.*RIGHT/u, code);
+    }
+});
+
+test('Swedish and Egyptian Arabic explain each ToggleActions error and keep the rejected action', () => {
+    const {errors} = parseIni('ToggleActions = Cross,,Circle\nToggleActions = Cross and Circle\nToggleActions = ToggleMouse');
+    assert.deepEqual(errors.map(({message}) => diagnostic('sv', message)), [
+        'ToggleActions innehåller ett tomt åtgärdsnamn.',
+        "ToggleActions: okänd åtgärd 'Cross and Circle'.",
+        "ToggleActions får bara innehålla knappar på handkontrollen, inte 'ToggleMouse'."
+    ]);
+    assert.deepEqual(errors.map(({message}) => diagnostic('ar-EG', message)), [
+        'ToggleActions فيه اسم حركة فاضي.',
+        "ToggleActions: الحركة '\u2066Cross and Circle\u2069' مش معروفة.",
+        "ToggleActions بيقبل أزرار دراع التحكم بس، مش 'ToggleMouse'."
+    ]);
+});
+
+test('shared input warnings translate all owners and mark built-in bindings', () => {
+    const {entries} = parseIni('Cross = KEY:F\nSquare = KEY:F');
+    const [warning] = validate(entries).warnings;
+    assert.equal(diagnostic('sv', warning.message), 'KEY:F styr Cross och Square och RightStickLeft (inbyggd).');
+    for (const code of controllerLocales) {
+        const text = diagnostic(code, warning.message);
+        assert.match(text, /^\u2066?KEY:F\u2069? .*Cross .*Square .*RightStickLeft/u, code);
+        assert.doesNotMatch(text, / controls | and |\(built-in\)/u, code);
+    }
+});
+
+test('shared key warnings keep the bracket with its KEY prefix in right-to-left text', () => {
+    const {entries} = parseIni('Cross = KEY:[\nCircle = KEY:[');
+    const [warning] = validate(entries).warnings;
+    for (const {code, direction} of locales) {
+        const prefix = direction === 'rtl' ? '\u2066KEY:[\u2069 ' : 'KEY:[ ';
+        assert.ok(diagnostic(code, warning.message).startsWith(prefix), code);
+    }
+});
+
+test('duplicate bindings keep the complete input token together in right-to-left warnings', () => {
+    const {entries} = parseIni('Cross = KEY:[\nCircle = KEY:Keypad +/-\nToggleFullscreen = PAD:L1+R1');
+    const {warnings} = validate([...entries, ...entries]);
+    for (const [index, source] of ['KEY:[', 'KEY:Keypad +/-', 'PAD:L1+R1'].entries()) {
+        const {message} = warnings[index];
+        assert.match(message, /: duplicate /u);
+        for (const {code, direction} of locales) {
+            const text = diagnostic(code, message);
+            assert.ok(text.includes(source), code);
+            assert.equal(text.includes('\u2066' + source + '\u2069'), direction === 'rtl', code);
+        }
+    }
+});
 
 test('invalid controller slots list all four players in each translated diagnostic', () => {
     const {errors} = parseIni('SDLButton:P5:a = Cross\nSDLAxis:P0:leftx = None');
@@ -138,7 +271,7 @@ test('Egyptian diagnostics translate setting refusals with their names and range
     assert.equal(diagnostic('ar-EG', 'LeftStickDeadzone must be a whole percentage from 0 to 90.'), 'LeftStickDeadzone لازم يكون رقم صحيح من 0 لـ 90.');
     assert.equal(diagnostic('ar-EG', 'MouseSensitivity must be a number greater than 0 and at most 10.'), 'MouseSensitivity لازم يكون رقم أكبر من 0 وبحد أقصى 10.');
     assert.equal(diagnostic('ar-EG', 'MouseCurve must be a number from 0.2 to 5.'), 'MouseCurve لازم يكون رقم من 0.2 لـ 5.');
-    assert.equal(diagnostic('ar-EG', 'MadeUp: unknown input setting.'), 'الإعداد MadeUp مش معروف.');
+    assert.equal(diagnostic('ar-EG', 'MadeUp: unknown input setting.'), 'الإعداد \u2066MadeUp\u2069 مش معروف.');
 });
 
 test('TURBO and TurboRateHz diagnostics are translated in each locale that translates the native messages', () => {
@@ -155,6 +288,28 @@ test('TURBO and TurboRateHz diagnostics are translated in each locale that trans
     assert.equal(diagnostic('sv', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz måste vara ett heltal från 1 till 30.');
     assert.equal(diagnostic('ar-EG', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross: Turbo مينفعش يستخدم عجلة الماوس.');
     assert.equal(diagnostic('ar-EG', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz لازم يكون رقم صحيح من 1 لـ 30.');
+});
+
+test('Turbo errors keep the action, mode token and rate limits', () => {
+    const {errors} = parseIni('Shake = TURBO KEY:X\nCross = TURBO WHEEL:Up\nTurboRateHz = 31');
+    assert.deepEqual(errors.map(({message}) => diagnostic('tr', message)), [
+        'Shake: Turbo yalnızca kumanda düğmelerinde kullanılabilir.',
+        'Cross: Turbo fare tekerleğiyle kullanılamaz.',
+        'TurboRateHz, 1 ile 30 arasında bir tam sayı olmalıdır.'
+    ]);
+    assert.deepEqual(errors.map(({message}) => diagnostic('zh-Hans', message)), [
+        'Shake: Turbo 只能用于手柄按键。',
+        'Cross: Turbo 不能用于鼠标滚轮。',
+        'TurboRateHz 必须是 1 到 30 之间的整数。'
+    ]);
+    const [mode] = validate([{action: 'Cross', type: 'KEY', value: 'F', mode: 'RAPID'}]).errors;
+    const [rejected] = parseIni('Mode must be TURBO. = KEY:F').errors;
+    for (const code of controllerLocales) {
+        const translated = diagnostic(code, mode.message);
+        assert.match(translated, /^Cross\b.*\bTURBO\b/u, code);
+        assert.doesNotMatch(translated, /Mode must be/u, code);
+        assert.match(diagnostic(code, rejected.message), /^\u2066?Mode must be TURBO\./u, code);
+    }
 });
 
 test('Portuguese diagnostics keep action and type tokens', () => {
@@ -278,13 +433,33 @@ test('Spanish, Portuguese and German translate the per-game profile field', () =
     }
 });
 
+for (const key of ['replaceHelp', 'faq3Answer']) {
+    test(`${key} distinguishes a profile download from copied INI text`, () => {
+        assert.match(messages.en[key], /Title ID.*filename/u);
+        assert.match(messages.en[key], /only the INI text/u);
+        assert.match(messages.en[key], /fix any errors/iu);
+        if (key === 'faq3Answer') assert.match(messages.en[key], /after closing this tab/u);
+        for (const {code} of locales) {
+            const help = translate(code, key);
+            for (const button of ['download', 'copy']) {
+                assert.ok(help.includes(translate(code, button)), `${code} ${key}: ${button}`);
+            }
+        }
+    });
+}
+
+test('the discard dialog fallback matches the English guidance', () => {
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const fallback = /<p\b[^>]*\bdata-i18n="replaceHelp"[^>]*>([^<]*)<\/p>/u.exec(html);
+    assert.equal(fallback?.[1], messages.en.replaceHelp);
+});
+
 test('every translated title ID error states the native title ID length limit', () => {
     const source = readFileSync(new URL('../../../core/libs/prx/libScePad/include/InputMapping.hpp', import.meta.url), 'utf8');
     const [, limit] = source.match(/MaxTitleIdLength = (\d+);/u);
-    for (const locale of [{code: 'en'}, ...locales]) {
-        const message = messages[locale.code]?.profileTitleIdError;
-        if (message === undefined) continue;
-        const spellings = [limit, new Intl.NumberFormat(locale.code).format(Number(limit))];
-        assert.ok(spellings.some(spelling => message.includes(spelling)), `${locale.code}: ${message}`);
+    for (const {code} of locales) {
+        const message = messages[code].profileTitleIdError;
+        const spellings = [limit, new Intl.NumberFormat(code).format(Number(limit))];
+        assert.ok(spellings.some(spelling => message.includes(spelling)), `${code}: ${message}`);
     }
 });
