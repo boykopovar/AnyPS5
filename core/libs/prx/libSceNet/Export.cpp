@@ -2545,7 +2545,8 @@ static bool datagram_queue_empty(const Sock& socket) {
 #endif
 }
 
-static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
+static int64_t ReceiveStream(int s, void* buf, size_t len, int flags, bool* nothing = nullptr) {
+    if (nothing) *nothing = false;
     if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
@@ -2556,10 +2557,17 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
-    if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) return wait == RECEIVE_NOTHING ? 0 : fail(wait);
+    if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) {
+        if (wait != RECEIVE_NOTHING) return fail(wait);
+        if (nothing) *nothing = true;
+        return 0;
+    }
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
-    if (len == 0 && datagram_queue_empty(socket)) return 0;
+    if (len == 0 && datagram_queue_empty(socket)) {
+        if (nothing) *nothing = true;
+        return 0;
+    }
     const int native_flags = native_message_flags(flags);
     const int result = native_transfer(*socket.native, flags, false, [&](int) {
         return ::recv(socket.native->value, static_cast<char*>(buf), static_cast<int>(len), native_flags);
@@ -2572,11 +2580,14 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     return result >= 0 ? result : fail(native_error());
 }
 
+static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen, bool* nothing = nullptr);
+
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
     if (kernel_socket(s)) return kernel_result(recv_nid_postfix(s, buf, len, flags));
-    if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
-    const int64_t result = ReceiveStream(s, buf, len, flags);
-    if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
+    bool nothing = false;
+    const int64_t result = (flags & NET_MSG_WAITALL) != 0 ? ReceiveAll(s, buf, len, flags, nullptr, nullptr, &nothing)
+                                                          : ReceiveStream(s, buf, len, flags, &nothing);
+    if (result >= 0 && IsPeerDescriptor(s) && !(len == 0 && nothing)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 
@@ -2584,7 +2595,8 @@ int64_t APS5_VABI GuestNetRecv_nid_no_patch(int s, void* buf, size_t len, int fl
     return sceNetRecv(s, buf, len, flags);
 }
 
-static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen, bool waitForRemainder = false) {
+static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen, bool waitForRemainder = false, bool* nothing = nullptr) {
+    if (nothing) *nothing = false;
     if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
@@ -2603,6 +2615,7 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
         if (wait != RECEIVE_NOTHING) return fail(wait);
         constexpr std::uint32_t empty = 0;
         if (from && !GuestCopyOut_nid_no_patch(fromlen, &empty, sizeof(empty))) return fail(NET_EFAULT);
+        if (nothing) *nothing = true;
         return 0;
     }
     const bool returnAddress = from != nullptr && socket.type == NET_SOCK_DGRAM;
@@ -2615,6 +2628,7 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     if (len == 0 && datagram_queue_empty(socket)) {
         constexpr std::uint32_t empty = 0;
         if (from && !GuestCopyOut_nid_no_patch(fromlen, &empty, sizeof(empty))) return fail(NET_EFAULT);
+        if (nothing) *nothing = true;
         return 0;
     }
     sockaddr_storage peer{};
@@ -2628,6 +2642,7 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     int result = waitForRemainder ? receive_remainder(*socket.native, flags, receive)
                                  : native_transfer(*socket.native, flags, false, receive);
 #ifdef _WIN32
+    if (result < 0 && socket.type == NET_SOCK_STREAM && !socket.connectAttempted && WSAGetLastError() == WSAEINVAL) return fail(NET_ENOTCONN);
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
     if (result < 0 && receive_shut_down(socket)) {
         constexpr std::uint32_t empty = 0;
@@ -2647,12 +2662,12 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     return result;
 }
 
-static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
+static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen, bool* nothing) {
     const int single = flags & ~NET_MSG_WAITALL;
-    if ((flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(s)) return ReceiveFrom(s, buf, len, single, from, fromlen);
+    if ((flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(s)) return ReceiveFrom(s, buf, len, single, from, fromlen, false, nothing);
     size_t received = 0;
     for (;;) {
-        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen, received != 0);
+        const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen, received != 0, received == 0 ? nothing : nullptr);
         if (result < 0) return received > 0 ? static_cast<int64_t>(received) : result;
         received += static_cast<size_t>(result);
         if (result == 0 || received == len) return static_cast<int64_t>(received);

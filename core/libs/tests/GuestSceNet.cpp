@@ -4910,6 +4910,56 @@ static void CheckPeerSocketTypes() {
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
+static void CheckPeerSocketRecv() {
+    constexpr int Peek = 0x2;
+    constexpr int WaitAll = 0x40;
+    constexpr int DontWait = 0x80;
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1, 0x1e, 0x61};
+    const int receiver = sceNetSocket("peer-recv", 2, 6, 0);
+    const int sender = sceNetSocket("peer-recv-sender", 2, 2, 0);
+    Require(receiver >= 0 && sender >= 0);
+    Require(sceNetBind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(receiver, address.data(), &size) == 0 && size == address.size());
+    Require(address[8] == 0x1e && address[9] == 0x61);
+    char buffer[16]{};
+    Require(Failed(sceNetRecv(receiver, buffer, sizeof(buffer), DontWait), 35));
+    Require(Failed(sceNetRecv(receiver, buffer, sizeof(buffer), 0x1), 45));
+    Require(sceNetSendto(sender, "peer", 4, 0, address.data(), address.size()) == 4);
+    Require(Throws([&] { sceNetRecv(receiver, buffer, sizeof(buffer), Peek | DontWait); }));
+    Require(Throws([&] { sceNetRecv(receiver, buffer, sizeof(buffer), WaitAll); }));
+    Require(Failed(sceNetRecv(receiver, buffer, sizeof(buffer), DontWait), 35));
+    Require(sceNetSendto(sender, "waitall", 7, 0, address.data(), address.size()) == 7);
+    Require(Throws([&] { sceNetRecv(receiver, buffer, sizeof(buffer), WaitAll | Peek); }));
+    Require(Throws([&] { sceNetRecv(receiver, buffer, sizeof(buffer), WaitAll | DontWait); }));
+    Require(Failed(sceNetRecv(receiver, buffer, sizeof(buffer), DontWait), 35));
+    Require(sceNetRecv(receiver, buffer, 0, DontWait) == 0);
+    Require(sceNetRecv(receiver, buffer, 0, 0) == 0);
+    Require(sceNetRecv(receiver, buffer, 0, WaitAll) == 0);
+    Require(sceNetSendto(sender, "zero", 4, 0, address.data(), address.size()) == 4);
+    Require(Throws([&] { sceNetRecv(receiver, buffer, 0, 0); }));
+    Require(sceNetSendto(sender, "zero", 4, 0, address.data(), address.size()) == 4);
+    Require(Throws([&] { sceNetRecv(receiver, buffer, 0, WaitAll); }));
+    const int stream = sceNetSocket("peer-recv-stream", 2, 10, 0);
+    Require(stream >= 0);
+    Require(Failed(sceNetRecv(stream, buffer, sizeof(buffer), DontWait), 57));
+    Require(Failed(sceNetRecv(stream, buffer, sizeof(buffer), WaitAll | DontWait), 57));
+    Require(sceNetSocketClose(stream) == 0);
+#if defined(_WIN32) || defined(__APPLE__)
+    const int stopped = sceNetSocket("peer-recv-stopped", 2, 6, 0);
+    Require(stopped >= 0);
+    Require(Failed(sceNetShutdown(stopped, 0), 57));
+    Require(Throws([&] { sceNetRecv(stopped, buffer, sizeof(buffer), 0); }));
+    Require(Throws([&] { sceNetRecv(stopped, buffer, sizeof(buffer), DontWait); }));
+    Require(Throws([&] { sceNetRecv(stopped, buffer, sizeof(buffer), WaitAll); }));
+    Require(sceNetRecv(stopped, buffer, 0, 0) == 0);
+    Require(sceNetRecv(stopped, buffer, 0, DontWait) == 0);
+    Require(sceNetRecv(stopped, buffer, 0, WaitAll) == 0);
+    Require(sceNetSocketClose(stopped) == 0);
+#endif
+    Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--connect-timeout-expiry") == 0) {
         CheckConnectTimeoutExpiry();
@@ -5748,6 +5798,7 @@ int main(int argc, char** argv) {
         Require(sceNetCtlUnregisterCallbackForNpToolkit(cid) == 0);
     }
     CheckPeerSocketTypes();
+    CheckPeerSocketRecv();
     if (ipv6Unavailable) {
         std::puts("skipped the IPv6 socket checks, the host has no usable IPv6 loopback");
         return 77;
