@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTiming.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include <atomic>
 #include <cstdio>
 #include <string>
@@ -59,7 +60,7 @@ void Driver::addDrawPhases(const std::array<double, DrawDriverPhaseCount>& ms, b
         std::snprintf(text, sizeof(text), ", total %.1f (%.1f ms; queue wait %.1f ms, Graphics::Draw %.1f ms, skipped %.1f ms)", handedTotal * 1000 / static_cast<double>(totals.handed), handedTotal, totals.queueMs, totals.finisherMs[DrawRowGraphics], totals.finisherMs[DrawRowSkipped]);
         finisher += text;
     }
-    AgcDriver::ProfilePrint_nid_no_patch( "[draw] driver phases (10 s, %llu draw packets, %llu drawn, %llu captures), us per packet:%s, total %.1f (%.1f ms; Graphics::Draw %.1f ms, skipped %.1f ms)%s\n", static_cast<unsigned long long>(totals.packets), static_cast<unsigned long long>(totals.drawn), static_cast<unsigned long long>(totals.captures), report.c_str(), total * 1000 / static_cast<double>(totals.packets), total, totals.ms[DrawRowGraphics], totals.ms[DrawRowSkipped], finisher.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch( "[draw] driver phases (10 s, %llu draw packets, %llu drawn, %llu captures), us per packet:%s, total %.1f (%.1f ms; Graphics::Draw %.1f ms, skipped %.1f ms)%s; push-less pixel variants left out at registration %llu (cumulative)\n", static_cast<unsigned long long>(totals.packets), static_cast<unsigned long long>(totals.drawn), static_cast<unsigned long long>(totals.captures), report.c_str(), total * 1000 / static_cast<double>(totals.packets), total, totals.ms[DrawRowGraphics], totals.ms[DrawRowSkipped], finisher.c_str(), static_cast<unsigned long long>(PushlessPixelVariantsSkipped()));
     totals.ms = {};
     totals.packets = totals.drawn = totals.captures = 0;
     totals.finisherMs = {};

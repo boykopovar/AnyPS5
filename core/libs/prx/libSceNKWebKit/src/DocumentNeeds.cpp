@@ -106,7 +106,8 @@ public:
             checkAttributes(*element);
             checkElement(*element);
         }
-        if (hasForm && hasControl) stop(u"the element form");
+        if (Dom::UnsupportedStateOf(document).hasUncertainFormAction) stop(u"a form action that may be insecure");
+        if (hasForm && hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
     }
 
 private:
@@ -151,7 +152,7 @@ private:
             return;
         case ElementName::HTML_audio:
         case ElementName::HTML_video:
-            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source)) stopAt(element);
+            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source) || showsFailedLoad(element)) stopAt(element);
             return;
         case ElementName::HTML_track:
             if (loadsWithoutMedia(element)) stopAt(element);
@@ -226,6 +227,10 @@ private:
 
     static bool isInPicture(const Element& element) {
         return element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_picture);
+    }
+
+    static bool showsFailedLoad(const Element& media) {
+        return Dom::AttributeValue(media, NodeName::srcAttr) && ProgramWebKitVersion() == WebKitVersion::V613;
     }
 
     static bool loadsWithoutMedia(const Element& track) {
@@ -316,6 +321,7 @@ private:
     }
 
     void checkStyleElement(const Element& element) const {
+        if (!Dom::HasFlag(element, WebCoreAbi::NodeFlagIsParsingChildrenFinished)) return;
         const auto* type = Dom::AttributeValue(element, NodeName::typeAttr);
         const auto equals = Dom::NamespaceOf(element) == Namespace::HTML ? WtfAbi::EqualsLettersIgnoringAsciiCase : WtfAbi::EqualsLiteral;
         if (!type || !type->length || equals(type, "text/css")) CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");

@@ -9,7 +9,7 @@ import os
 import re
 import sys
 
-METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)')
+METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)(?=\s|$)')
 FLIP = re.compile(r' flip_complete_at_ms=(\S*)')
 FLIP_INTERVAL = re.compile(r' flip_interval_ms=(\S*)')
 FRAME_FIELDS = re.compile(r' (frame|output)=([0-9]+)(?=\s|$)')
@@ -154,7 +154,7 @@ def main(argv=None):
     if args.end is not None and args.end < args.start:
         parser.error("--to must be greater than or equal to --from")
     try:
-        with open(args.log, encoding='utf-8', errors='replace') as handle:
+        with open(args.log, encoding='utf-8-sig', errors='replace') as handle:
             report = summarize(handle, args.start, args.end, outlier_limit=args.outliers,
                                output_handle=args.output_handle)
     except OSError as error:

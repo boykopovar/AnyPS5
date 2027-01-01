@@ -450,10 +450,10 @@ void ParserVectors(const HostDirectory& host) {
     for (const auto& vector : vectors) {
         const std::string path = WriteConfig(host, vector.file, vector.content);
         void* conf = NCONF_new_nid_no_patch(nullptr);
-        long line = 0;
+        std::int64_t line = vector.loaded ? 77 : 0;
         ERR_clear_error_nid_postfix();
         const int loaded = NCONF_load_nid_no_patch(conf, path.c_str(), &line);
-        Require(loaded == vector.loaded && line == vector.line, vector.file);
+        Require(loaded == vector.loaded && line == (vector.loaded ? 77 : vector.line), vector.file);
         if (loaded) Require(Equal(NCONF_get_string_nid_no_patch(conf, vector.section, vector.name), vector.value), vector.file);
         Require(Drain() == vector.errors, vector.file);
         NCONF_free_nid_no_patch(conf);

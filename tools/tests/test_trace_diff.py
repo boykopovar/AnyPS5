@@ -59,6 +59,16 @@ def write_trace(directory, name, items):
 
 
 class DiffTests(unittest.TestCase):
+    def test_coverage_counts_threads_that_share_a_name_separately(self):
+        items = events(10000)
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        b = write_trace(self.tmp.name, "b.json.gz", items + [dict(items[0], tid=3), complete(3, "Driver.Packet", 0, 4000)])
+        result = trace_diff.compare(a, b, coverage=True)
+
+        self.assertEqual(result["coverage"]["a"]["threads"], 2)
+        self.assertEqual(result["coverage"]["b"]["threads"], 3)
+        self.assertEqual(result["coverage"]["delta"]["untraced_ms_per_frame"], 16.0)
+
     def test_selects_through_the_recorded_capture_end(self):
         items = events(10000)
         items.extend([complete(1, "Driver.Final", 25000, 1000),

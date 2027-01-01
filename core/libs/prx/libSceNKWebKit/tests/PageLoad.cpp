@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/HeldCall.hpp"
 #include "prx/libSceNKWebKit/tests/LibraryHeap.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1011,10 +1012,6 @@ void TestDocumentsThatStop() {
         {"<video><track kind=metadata default src=x></video>", "the element track"},
         {"<audio><track><track kind='' default src='#a'></audio>", "the element track"},
         {"<input type=IMAGE src=x>", "the element input"},
-        {"<form><input></form>", "the element form"},
-        {"<form><button></button></form>", "the element form"},
-        {"<form><textarea></textarea></form>", "the element form"},
-        {"<select></select><form></form>", "the element form"},
         {"<html manifest=x>", "the attribute manifest"},
         {"<body onload='x()'>", "the attribute onload"},
         {"<p onanything=x>", "the attribute onanything"},
@@ -1086,6 +1083,9 @@ void TestDocumentsThatNeedNothing() {
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
         "<form><input type=hidden><p></form>",
+        "<form><input></form>",
+        "<form action=x method=post><input autofocus required><input type=password><button>a</button><select><option>b</select><textarea>c</textarea></form>",
+        "<select></select><form id=a></form><input form=a>",
     };
     for (const auto* html : documents) {
         Scene scene(html);
@@ -1113,11 +1113,15 @@ void TestNeedsThatDifferByVersion() {
         {"<link rel=modulepreload as=IMAGE href=x>", webKit616, "the element link"},
         {"<link rel=modulepreload as=font href=x><link rel=modulepreload as=image href=x><link rel=modulepreload as=style href=x><link rel=modulepreload as=track href=x><link rel=modulepreload as=Fetch href=x>", none, nullptr},
         {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
+        {"<video src></video>", webKit613, "the element video"},
+        {"<audio src=' '></audio>", webKit613, "the element audio"},
+        {"<template><video src=''></video></template><svg><audio src=''/></svg>", none, nullptr},
         {"<p style='background: url(#a)'>", webKit610, "the style text url("},
         {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
         {"<svg><path><set attributeName=cursor to='url(#a), auto'/></path></svg>", webKit610, "the style text url("},
         {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
+        {"<form action=x><input type=hidden></form>", none, nullptr},
     };
     for (const auto version : {webKit610, webKit613, webKit616}) {
         const ProgramOf program(version);
@@ -1144,6 +1148,87 @@ void TestNeedsThatDifferByVersion() {
         scene.Load(("<title>yes</title><table><tr><td><" + parent + "><template shadowrootmode=open></template>").c_str());
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+    }
+}
+
+void TestFormControlsOutsideWebKit613() {
+    for (const std::uint32_t version : {0x05500000, 0x09000000}) {
+        const ProgramOf program(version);
+        for (const auto* html : {"<form><input></form>", "<form><button></button></form>", "<form><textarea></textarea></form>", "<select></select><form></form>"}) {
+            Scene scene(html);
+            ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with the element form not implemented", __LINE__);
+        }
+    }
+}
+
+std::string EventsOfParsing(Scene& scene) {
+    scene.hooks[Commit] = [](Scene& at) { at.TakeEvents(); };
+    scene.Turn();
+    const auto events = scene.TakeEvents();
+    return events.substr(0, events.find("\nparsed"));
+}
+
+void TestInsecureFormActions() {
+    constexpr const char* https = "https://example.test/a";
+    enum Security { Secure, Insecure, Uncertain };
+    struct Form {
+        const char* html;
+        const char* address;
+        Security security;
+    };
+    constexpr Form forms[] = {
+        {"<form action=http://a.test/></form>", https, Insecure},
+        {"<form action='\t\n HTTP://a.test/x '><input></form>", https, Insecure},
+        {"<table><form action=http://a.test/><tr></table>", https, Insecure},
+        {"<form action=mailto:a@b.test></form>", https, Insecure},
+        {"<form action=ws://a.test/></form>", https, Insecure},
+        {"<form action=xhttps://a.test/></form>", https, Insecure},
+        {"<form action=file:///a></form>", https, Insecure},
+        {"<form action=blob:http://a.test/1></form>", https, Uncertain},
+        {"<base href=http://a.test/><form action=x></form>", https, Insecure},
+        {"<base href=http://a.test/><form action='?'></form>", https, Insecure},
+        {"<meta http-equiv=content-security-policy content=x><base href=https://a.test/><form action=x></form>", https, Uncertain},
+        {"<base href=http://a.test/><form action=//b.test/x></form>", https, Insecure},
+        {"<form action=http://a.test/></form>", "blob:https://example.test/1", Uncertain},
+        {"<form action=http://a.test/></form>", "HTTPS://example.test:1234", Insecure},
+        {"<form action=http://a.test/></form><form action=x></form>", https, Insecure},
+        {"<form action=http://localhost/></form>", https, Insecure},
+        {"<form action=http://127.0.0.1/></form>", https, Insecure},
+        {"<form action=https://a.test/></form>", "blob:https://example.test/1", Secure},
+        {"<form action=http://a.test/></form>", "http://example.test/a", Secure},
+        {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", "http://example.test/a", Secure},
+        {"<form action=http://a.test/></form>", "file:///a", Secure},
+        {"<form action=http://a.test/></form>", nullptr, Secure},
+        {"<form action=https://a.test/></form><form action=x><input></form><form action=//a.test/></form>", https, Secure},
+        {"<form action=about:blank></form><form action=data:,x></form><form action=wss://a.test/></form>", https, Secure},
+        {"<form action=' JavaScript:x()'></form><form action=http://></form><form action='http://a b/'></form>", https, Secure},
+        {"<form action></form><form action=' \t'></form><form></form>", https, Secure},
+        {"<base href=http://a.test/><form></form><form action=' '></form><form action=https:x></form>", https, Secure},
+        {"<form action=x></form><base href=http://a.test/>", https, Secure},
+        {"<base href=http://a.test/><form action=https://b.test/></form>", https, Secure},
+        {"<meta http-equiv=content-security-policy content=x><form action=x></form>", https, Secure},
+        {"<template><form action=http://a.test/></form></template>", https, Secure},
+        {"<form><form action=http://a.test/></form></form>", https, Secure},
+        {"<svg><form action=http://a.test/></form></svg><div action=http://a.test/></div>", https, Secure},
+        {"<form data-action=http://a.test/><button formaction=http://a.test/></button><input type=submit formaction=http://a.test/></form>", https, Secure},
+    };
+    for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        for (const auto& form : forms) {
+            const bool hasControl = std::string_view(form.html).find("<input") != std::string_view::npos;
+            if (hasControl && version != 0x08600000) continue;
+            Scene scene(form.html);
+            const auto load = [&] { scene.Load((std::string(form.html) + "<title>yes</title>").c_str(), form.address); };
+            if (form.security == Uncertain) {
+                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented", __LINE__);
+                continue;
+            }
+            load();
+            const bool usesNetwork = form.address && !std::string_view(form.address).starts_with("file:") && !std::string_view(form.address).starts_with("blob:");
+            const std::string states = std::string(form.security == Insecure ? " wSec dSec" : "") + (version == 0x05500000 ? " wTitle dTitle" : "") + (usesNetwork ? " wNet dNet" : "");
+            ExpectEvents(EventsOfParsing(scene), states.empty() ? states : "\n." + states, __LINE__);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+        }
     }
 }
 
@@ -1512,10 +1597,15 @@ void APS5_VABI DecideV2(const void* page, const void* frame, std::uint32_t type,
     PolicySceneOf(clientInfo).Asked("v2", page, frame, type, modifiers, button, originatingFrame, originalRequest, request, listener);
 }
 
+void APS5_VABI UnusedResponseV0(const void*, const void*, const void*, const void*, const void*, const void*, const void*) { std::abort(); }
+void APS5_VABI UnusedResponseV1(const void*, const void*, const void*, const void*, bool, const void*, const void*, const void*) { std::abort(); }
+
 void PolicyScene::ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2, bool hasUnable) {
     WKPagePolicyClientV2 client{};
     client.base = {version, this};
-    client.decidePolicyForNewWindowAction = client.decidePolicyForResponse_deprecatedForUseWithV0 = client.decidePolicyForResponse = &Unused;
+    client.decidePolicyForNewWindowAction = &Unused;
+    client.decidePolicyForResponse_deprecatedForUseWithV0 = &UnusedResponseV0;
+    client.decidePolicyForResponse = &UnusedResponseV1;
     if (hasUnable) client.unableToImplementPolicy = &Unused;
     if (hasV0) client.decidePolicyForNavigationAction_deprecatedForUseWithV0 = &DecideV0;
     if (hasV1) client.decidePolicyForNavigationAction_deprecatedForUseWithV1 = &DecideV1;
@@ -1987,6 +2077,388 @@ void TestLoadsOfAClosedPage() {
         scene.Turn();
         Require(countDocuments() == before);
     }
+}
+
+std::vector<NKWebKit::WebCoreAbi::Document*> AllDocuments() {
+    using Traits = NKWebKit::Dom::DocumentsMapTraits;
+    const auto range = _ZN7WebCore8Document12allDocumentsEv();
+    std::vector<NKWebKit::WebCoreAbi::Document*> documents;
+    for (const auto* entry = range.begin.position; entry != range.end.position; ++entry)
+        if (!Traits::IsEmpty(*entry) && !Traits::IsDeleted(*entry)) documents.push_back(entry->document);
+    return documents;
+}
+
+std::string TitleElementOf(const NKWebKit::WebCoreAbi::Document& document) {
+    namespace Dom = NKWebKit::Dom;
+    for (const Dom::Node* node = document.firstChild; node; node = Dom::NextInTree(*node, nullptr))
+        if (Dom::HasElementName(*node, Dom::ElementName::HTML_title)) return NKWebKit::EncodeUtf8(Dom::UnitsOf(Dom::TextContent(*node, false).impl));
+    return "no title";
+}
+
+void TestDocumentsAProgramCanFind() {
+    const auto textOf = [](const NKWebKit::WtfAbi::String& string) { return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(string.impl)); };
+    const ProgramOf program(0x06000000);
+    Require(AllDocuments().empty());
+    {
+        Scene scene("the documents that a program can find");
+        Require(AllDocuments().empty());
+        LoadBytes(scene, "<title>caf\xe9</title><input autofocus>", "text/html", "latin1");
+        scene.Turn();
+        Require(AllDocuments().size() == 1);
+        auto* document = AllDocuments().front();
+        Require(TitleElementOf(*document) == "caf\xc3\xa9");
+        Require(textOf(_ZNK7WebCore8Document6domainEv(document)) == "example.test");
+        Require(textOf(_ZNK7WebCore8Document29originIdentifierForPasteboardEv(document)) == "https://example.test");
+        Require(textOf(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document)) == "windows-1252");
+        Require(textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/html");
+        const auto relative = NKWebKit::WtfAbi::MakeString(u"/x?\u00e9");
+        const auto url = _ZNK7WebCore8Document11completeURLERKN3WTF6StringENS_22ScriptExecutionContext9ForceUTF8E(document, &relative, false);
+        Require(NKWebKit::WtfAbi::EqualsLiteral(url.impl, "https://example.test/x?%E9"));
+        Require(Stopped([&] { _ZN7WebCore8Document13activeElementEv(document); }) == "WebCore::TreeScope::focusedElementInScope not implemented");
+        Require(Stopped([&] { _ZN7WebCore8Document19accessSVGExtensionsEv(document); }) == "WebCore::Page::isVisible not implemented");
+
+        LoadBytes(scene, "hello", "text/plain", nullptr);
+        scene.Turn();
+        Require(AllDocuments().size() == 1);
+        document = AllDocuments().front();
+        Require(TitleElementOf(*document) == "no title" && textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/plain");
+    }
+    RunUntilIdle();
+    Require(AllDocuments().empty());
+
+    const auto typeOf = [&](const NKWebKit::Dom::Ref<NKWebKit::Dom::Document>& document) { return textOf(_ZNK7WebCore8Document11contentTypeEv(document.Get())); };
+    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> last;
+    {
+        Scene scene("the content type of a document that the page no longer shows");
+        const auto load = [&](const std::function<void()>& beforeCommit = [] {}) {
+            const auto before = AllDocuments();
+            LoadBytes(scene, "hello", "text/plain", nullptr);
+            auto after = AllDocuments();
+            std::erase_if(after, [&](const auto* document) { return std::find(before.begin(), before.end(), document) != before.end(); });
+            Require(after.size() == 1);
+            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading(after.front());
+            beforeCommit();
+            scene.Turn();
+            return loading;
+        };
+        const auto first = load();
+        Require(typeOf(first) == "text/plain");
+        const auto second = load();
+        Require(typeOf(first) == "text/html" && typeOf(second) == "text/plain");
+        const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/html");
+        Require(typeOf(load([&] { WKPageStopLoading(scene.page); })) == "text/html");
+        WKPreferencesSetWebSecurityEnabled(preferences, true);
+        const auto third = load();
+        Require(typeOf(third) == "text/plain");
+        WKPageTerminate(scene.page);
+        Require(typeOf(third) == "text/html");
+        scene.hooks[Commit] = [&](Scene&) {
+            const auto plain = [&] { return std::ranges::count_if(AllDocuments(), [&](const auto* document) { return textOf(_ZNK7WebCore8Document11contentTypeEv(document)) == "text/plain"; }); };
+            Require(plain() == 1);
+            WKPageTerminate(scene.page);
+            Require(plain() == 0);
+        };
+        Require(typeOf(load()) == "text/html");
+        last = load();
+        Require(typeOf(last) == "text/plain");
+    }
+    RunUntilIdle();
+    Require(typeOf(last) == "text/html");
+
+    const Scene::Hook drops[] = {
+        [](Scene& scene) { WKPageStopLoading(scene.page); },
+        [](Scene& scene) { LoadBytes(scene, "other", "text/plain", nullptr); },
+        [](Scene& scene) { WKPageTerminate(scene.page); },
+        [](Scene& scene) { WKPageClose(scene.page); },
+        [](Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); },
+    };
+    for (const bool isFirstLoad : {true, false}) {
+        for (const auto& drop : drops) {
+            Scene scene("the content type of a document that waits for a policy answer");
+            if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
+            scene.Turn();
+            const auto before = AllDocuments();
+            scene.ListenToNavigation(true);
+            const void* listener = nullptr;
+            scene.hooks[Policy] = [&](Scene& at) { listener = WKRetain(at.listener); };
+            LoadBytes(scene, "hello", "text/plain", nullptr);
+            scene.Turn();
+            const Owned kept(listener);
+            auto waiting = AllDocuments();
+            std::erase_if(waiting, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
+            Require(waiting.size() == 1 && kept.Get());
+            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> document(waiting.front());
+            Require(typeOf(document) == "text/plain");
+            drop(scene);
+            scene.Turn();
+            Require(typeOf(document) == "text/html");
+        }
+    }
+
+    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading;
+    int moments = 0;
+    const auto load = [&](Scene& scene, const char* text) {
+        const auto before = AllDocuments();
+        LoadBytes(scene, text, "text/plain", nullptr);
+        auto after = AllDocuments();
+        std::erase_if(after, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
+        Require(after.size() == 1);
+        loading = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(after.front());
+        scene.Turn();
+    };
+    const Scene::Hook isGivenUp = [&](Scene&) {
+        Require(typeOf(loading) == "text/html");
+        ++moments;
+    };
+    for (const Event event : {Policy, Start}) {
+        Scene scene("the content type of a document while its load ends with the process");
+        scene.ListenToNavigation(event == Policy);
+        scene.hooks[event] = [&](Scene& at) {
+            Require(typeOf(loading) == "text/plain");
+            WKPageTerminate(at.page);
+            isGivenUp(at);
+        };
+        load(scene, "ended");
+    }
+    Require(moments == 2);
+    {
+        Scene scene("the content type of a document while its load fails");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) {
+            WKFramePolicyListenerUse(at.listener);
+            WKPageStopLoading(at.page);
+        };
+        scene.hooks[Fail] = isGivenUp;
+        load(scene, "stopped");
+        Require(moments == 3);
+    }
+    {
+        Scene scene("the content type of a document while the program decides about the next one");
+        scene.ListenToNavigation(true);
+        load(scene, "waits for an answer");
+        Require(typeOf(loading) == "text/plain");
+        const auto waiting = loading;
+        scene.hooks[Policy] = [&](Scene& at) {
+            Require(typeOf(waiting) == "text/html");
+            ++moments;
+            WKFramePolicyListenerUse(at.listener);
+        };
+        load(scene, "the next one");
+        Require(moments == 4 && typeOf(loading) == "text/plain");
+    }
+    loading = {};
+    RunUntilIdle();
+
+    const auto encodingOf = [&](const char* defaultEncoding) {
+        Scene scene("the encoding that a document gets by default");
+        WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(defaultEncoding).Get());
+        LoadBytes(scene, "x", "text/plain", nullptr);
+        scene.Turn();
+        for (auto* document : AllDocuments()) if (document != last.Get()) return textOf(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document));
+        return std::string();
+    };
+    Require(encodingOf("utf-8") == "UTF-8" && encodingOf("latin1") == "windows-1252");
+}
+
+void TestInsecureContentOfAPage() {
+    constexpr const char* insecure = "<title>x</title><form action=http://a.test/></form>";
+    for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        const std::string title = version == 0x05500000 ? "wTitle dTitle " : "";
+        const std::string commit = version == 0x09000000 ? "\ncommit\n. " : " wCert dCert\ncommit\n. ";
+        const std::string end = "\nparsed\n. wProg dProg wLoad dLoad\nfinish" + std::string(title.empty() ? "\n. wTitle dTitle" : "");
+        const auto load = [&](Scene& scene, const char* html, const char* address) {
+            scene.Load(html, address);
+            scene.Turn();
+            return scene.TakeEvents();
+        };
+        Scene scene("insecure content of one page after another");
+        ExpectEvents(load(scene, insecure, "https://example.test/1"), kLoadCall + ("\n. wSec dSec\nstart\n. wNet dNet" + commit) + title + "wSec dSec wNet dNet" + end, __LINE__);
+        const auto next = [&](const char* html, const char* address, const std::string& beforeStart, const std::string& atCommit, const std::string& whileParsing, int line) {
+            const std::string certificate = version == 0x09000000 ? "" : "wCert ", certificateEnd = version == 0x09000000 ? "" : "dCert ";
+            const std::string changes = "wTitle " + std::string(atCommit.empty() ? "" : "wSec ") + certificate + certificateEnd + (atCommit.empty() ? "" : "dSec ") + "dTitle";
+            ExpectEvents(load(scene, html, address), kNextLoadCall + beforeStart + "\nstart\n. wNet dNet " + changes + "\ncommit\n. " + whileParsing + "wNet dNet" + end, line);
+        };
+        next(insecure, "https://example.test/2", "", "secure", title + "wSec dSec ", __LINE__);
+        next("<form action=http://a.test/></form><title>x</title><form action=http://a.test/></form>", "https://example.test/3", "", "secure", "wSec dSec " + title, __LINE__);
+        next("<title>x</title><form action=x></form>", "https://example.test/4", "", "secure", title, __LINE__);
+        next("<title>x</title><form action=http://a.test/></form><frameset></frameset>", "https://example.test/5", "", "", title + "wSec dSec ", __LINE__);
+        next(insecure, "http://example.test/6", "", "", title, __LINE__);
+        next("<title>x</title>", "https://example.test/7", "\n. wSec dSec", "", title, __LINE__);
+    }
+    {
+        const ProgramOf program(0x08600000);
+        const std::pair<const char*, const char*> documents[] = {{"<form action=http://a.test/></form>", "\n. wNet dNet wSec dSec"}, {"<meta charset=utf-8><form action=http://a.test/></form>", "\n. wSec dSec wNet dNet"}};
+        for (const auto& [document, events] : documents) {
+            Scene scene(document);
+            LoadBytes(scene, document, "text/html", nullptr);
+            ExpectEvents(EventsOfParsing(scene), events, __LINE__);
+        }
+    }
+    {
+        const ProgramOf program(0x08600000);
+        const auto load = [](Scene& scene, const char* html, const char* address) {
+            scene.Load(html, address);
+            scene.Turn();
+            return scene.TakeEvents();
+        };
+        const std::string end = "\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+        Scene terminated("a new process after an insecure page");
+        load(terminated, insecure, "https://example.test/1");
+        WKPageTerminate(terminated.page);
+        RequireEvents(terminated, "\nterminated\n. wTitle wAct wProg dProg dAct dTitle");
+        ExpectEvents(load(terminated, "<title>x</title>", "https://example.test/2"), kLoadCall + ("\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet" + end), __LINE__);
+
+        Scene cancelled("a load that is cancelled on an insecure page");
+        load(cancelled, insecure, "https://example.test/1");
+        cancelled.ListenToNavigation(true);
+        cancelled.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        ExpectEvents(load(cancelled, "<title>x</title>", "https://example.test/2"), kNextLoadCall + std::string("\npolicy\nstart\n. wNet dNet wNet dNet wLoad wAct dAct dLoad\nfail 'WebKitErrorDomain' 302 'Load request cancelled' 'H/2'\n. wProg dProg"), __LINE__);
+        cancelled.ListenToNavigation();
+        ExpectEvents(load(cancelled, "<title>x</title>", "https://example.test/3"), kNextLoadCall + ("\nstart\n. wNet dNet wTitle wSec wCert dCert dSec dTitle\ncommit\n. wNet dNet" + end), __LINE__);
+    }
+    {
+        const ProgramOf program(0x05500000);
+        for (const auto* titles : {"<title></title>", "<title></title><title>x</title>"}) {
+            Scene scene("insecure content after an empty title that loses its place");
+            scene.Load((std::string("<table><tr><td>") + titles + "<form action=http://a.test/></form></td></tr><title>y</title></table>").c_str());
+            ExpectEvents(EventsOfParsing(scene), "\n. wSec dSec wTitle dTitle wNet dNet", __LINE__);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'y'");
+        }
+    }
+    {
+        const ProgramOf program(0x08600000);
+        Scene scene("a scheme that the program calls secure before the commit");
+        scene.Load("<form action=secured:x></form><form action=other:x></form>");
+        ExpectEvents(EventsOfParsing(scene), "\n. wSec dSec wNet dNet", __LINE__);
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("other").Get());
+        scene.Load("<form action=secured:x></form><form action=other:x></form>", "https://example.test/2");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Secured").Get());
+        ExpectEvents(EventsOfParsing(scene), "\n. wNet dNet", __LINE__);
+    }
+    {
+        const ProgramOf program(0x08600000);
+        for (const std::u16string action : {u"http://1.2.3.4.5/", u"http://a.xn--a/", u"http://a.test/"}) {
+            Scene scene("hosts that the parser may refuse");
+            scene.Load(("<form action=" + std::string(action.begin(), action.end()) + "></form>").c_str());
+            const bool isValid = NKWebKit::Dom::IsValid(NKWebKit::Dom::CompleteUrl(*AllDocuments().front(), NKWebKit::WtfAbi::MakeString(action), false));
+            ExpectEvents(EventsOfParsing(scene), isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
+        }
+    }
+}
+
+NKWebKit::WebCoreAbi::Element* ElementOfThePage(const char16_t* id) {
+    Require(AllDocuments().size() == 1);
+    const auto name = NKWebKit::WtfAbi::MakeString(id);
+    return _ZNK7WebCore9TreeScope14getElementByIdERKN3WTF6StringE(&AllDocuments().front()->scope, &name);
+}
+
+void TestFormAProgramCanRead() {
+    const ProgramOf program(0x06000000);
+    Scene scene("the form of a loaded page");
+    scene.Load("<form id=form action=x><label id=label for=name>n</label><input id=name size=7><select id=list><option>a<option>b</select><textarea id=text>c</textarea></form>");
+    scene.Turn();
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore15HTMLFormElement6actionEv(ElementOfThePage(u"form")).impl, "https://example.test/x"));
+    Require(_ZNK7WebCore16HTMLLabelElement7controlEv(ElementOfThePage(u"label")).Get() == ElementOfThePage(u"name"));
+    Require(_ZNK7WebCore16HTMLInputElement4sizeEv(ElementOfThePage(u"name")) == 7);
+    Require(_ZNK7WebCore17HTMLSelectElement6lengthEv(ElementOfThePage(u"list")) == 2);
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore19HTMLTextAreaElement12defaultValueEv(ElementOfThePage(u"text")).impl, "c"));
+}
+
+void TestFormHeldAfterItsPage() {
+    using HeldElement = NKWebKit::Dom::Ref<NKWebKit::WebCoreAbi::Element>;
+    const ProgramOf program(0x06000000);
+    HeldElement form;
+    HeldElement fieldset;
+    HeldElement legend;
+    const auto isStillTheOwner = [&] {
+        return _ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()) == 1 && _ZNK7WebCore17HTMLLegendElement4formEv(legend.Get()) == form.Get();
+    };
+    {
+        Scene scene("a form that a program holds longer than its page");
+        scene.Load("<form id=x></form><fieldset id=s form=x><legend id=g></legend></fieldset>");
+        scene.Turn();
+        form = HeldElement(ElementOfThePage(u"x"));
+        fieldset = HeldElement(ElementOfThePage(u"s"));
+        legend = HeldElement(ElementOfThePage(u"g"));
+        Require(isStillTheOwner());
+    }
+    RunUntilIdle();
+    Require(!form->parentNode && !fieldset->parentNode);
+    Require(isStillTheOwner());
+}
+
+void TestOriginOfALocalPage() {
+    using Change = void (*)(const void* preferences, bool isOn);
+    const auto originAfter = [](Change change) {
+        Scene scene("the origin of a local page");
+        const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        if (change) change(preferences, true);
+        scene.Load("x", "file:///app0/x.html");
+        scene.Turn();
+        if (change) change(preferences, false);
+        const auto& object = NKWebKit::Dom::SecurityOriginOf(*AllDocuments().front());
+        const auto& origin = reinterpret_cast<const NKWebKit::WebCoreAbi::SecurityOrigin613&>(object);
+        return NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(_ZNK7WebCore14SecurityOrigin8toStringEv(&object).impl)) + (origin.universalAccess ? " universal" : "")
+            + (origin.enforcesFilePathSeparation ? " separate" : "") + (origin.needsStorageAccessFromFileURLsQuirk ? " quirk " : " ") + std::to_string(static_cast<int>(origin.storageBlockingPolicy));
+    };
+    const ProgramOf program(0x06000000);
+    Require(originAfter(nullptr) == "null separate quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetFileAccessFromFileURLsAllowed(preferences, isOn); }) == "file:// quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetUniversalAccessFromFileURLsAllowed(preferences, isOn); }) == "file:// universal quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetWebSecurityEnabled(preferences, !isOn); }) == "file:// universal quirk 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetNeedsStorageAccessFromFileURLsQuirk(preferences, !isOn); }) == "null separate 0");
+    Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetStorageBlockingPolicy(preferences, isOn ? kWKBlockAllStorage : kWKBlockThirdPartyStorage); }) == "null separate quirk 2");
+}
+
+void FillFreedMemory() {
+    std::vector<void*> blocks;
+    for (std::size_t size = 16; size <= 1536; size += 8)
+        for (int index = 0; index < 128; ++index) blocks.push_back(std::memset(_ZN3WTF10fastMallocEm(size), 0xaa, size));
+    for (void* block : blocks) _ZN3WTF8fastFreeEPv(block);
+}
+
+void TestElementsThatExportsRead() {
+    struct Export {
+        std::string name;
+        void* function;
+    };
+#define NamedExport(function) {#function, reinterpret_cast<void*>(&function)}
+    const Export inputExports[] = {
+        NamedExport(_ZN7WebCore16HTMLInputElement5filesEv),
+        NamedExport(_ZN7WebCore16HTMLInputElement11selectColorEN3WTF10StringViewE),
+        NamedExport(_ZNK7WebCore16HTMLInputElement5widthEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement6heightEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement11valueAsDateEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement13valueAsNumberEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement21autoFillButtonElementEv),
+    };
+#undef NamedExport
+    const auto answerOf = [](const Export& input, NKWebKit::WebCoreAbi::Node* element) -> std::string {
+        try {
+            reinterpret_cast<std::uint64_t (APS5_VABI*)(void*)>(input.function)(element);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "no error";
+    };
+    const ProgramOf program(0x06000000);
+    FillFreedMemory();
+    std::vector<std::size_t> sizes;
+    {
+        Scene scene("the elements that exports read");
+        LoadBytes(scene, "<video></video><audio controls></audio><input><input type=image><p></p><svg><video/></svg>", "text/html", "latin1");
+        scene.Turn();
+        const auto* body = _ZNK7WebCore8Document4bodyEv(AllDocuments().front());
+        for (auto* element = _ZNK7WebCore13ContainerNode17firstElementChildEv(body); element; element = _ZNK7WebCore4Node18nextElementSiblingEv(element)) {
+            sizes.push_back(_ZN3WTF14fastMallocSizeEPKv(element));
+            if (sizes.size() <= 2) Require(_ZNK7WebCore16HTMLMediaElement12networkStateEv(element) == 0 && _ZNK7WebCore16HTMLMediaElement5errorEv(element) == 0);
+            if (sizes.size() == 3 || sizes.size() == 4)
+                for (const auto& input : inputExports) ExpectEvents(answerOf(input, element), input.name + " requires an object with a delegate", __LINE__);
+        }
+    }
+    Require(sizes == std::vector<std::size_t>({1416, 1344, 264, 264, 120, 120}));
 }
 
 void TestContentsOfPlainText() {
@@ -4417,6 +4889,29 @@ void TestCallbacksThatThrow() {
     }
 }
 
+void APS5_VABI ThrowAtAListChange(const void* page, const void*, const void*, const void*) {
+    WKPageSetPageLoaderClient(page, nullptr);
+    throw std::runtime_error("list");
+}
+
+void TestLoadAfterAMoveThatThrew() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        ItemScene scene("a load after a move in the list whose callback threw", {"https://example.test/x", "https://example.test/y"}, nullptr, false);
+        WKPageLoaderClientV6 client{};
+        client.base = {6, &scene};
+        client.didChangeBackForwardList = &ThrowAtAListChange;
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+        WKPageGoBack(scene.page);
+        Require(ErrorOf(&RunUntilIdle) == "list" && ErrorOf(&RunUntilIdle) == "no error");
+        scene.navigationType = 5;
+        WKPageSetPageNavigationClient(scene.page, nullptr);
+        WKPageLoadPlainTextString(scene.page, Text("z").Get());
+        scene.Turn();
+        Require(ContentsOf(scene.page) == "'z'");
+    }
+}
+
 void APS5_VABI PresentedAndThrew(const void*, void* context) {
     static_cast<Scene*>(context)->Add("presented");
     throw std::runtime_error("presented");
@@ -5005,6 +5500,7 @@ void TestOrderOfMessagesFromAnotherThread() {
             }
         }},
         {"load and stop", [&](Scene& scene) { load(scene, "1"); WKPageStopLoading(scene.page); }},
+        {"load, question and close", [&](Scene& scene) { load(scene, "1"); WKPageGetContentsAsString(scene.page, &scene, &AddContents); WKPageClose(scene.page); }},
     };
     const std::pair<const char*, Scene::Hook> callbacks[] = {
         {"nested loop", [](Scene&) { RunNested(); }},
@@ -5173,6 +5669,126 @@ void TestPolicyAnswersOfAnotherThread() {
     }
 }
 
+void TestSourceOfAFrameWhosePageWaits() {
+    struct Pair {
+        Pair() {
+            for (auto* scene : {&first, &second}) {
+                WKPageLoadPlainTextString(scene->page, Text("old").Get());
+                scene->Turn();
+                scene->ListenToNavigation(true);
+                WKPageLoadPlainTextString(scene->page, Text("new").Get());
+                scene->Turn();
+            }
+        }
+
+        void Use(bool startsWithFirst) const {
+            for (const bool isFirst : {startsWithFirst, !startsWithFirst}) WKFramePolicyListenerUse((isFirst ? first : second).listener);
+        }
+
+        void Ask(bool startsWithFirst) {
+            for (const bool isFirst : {startsWithFirst, !startsWithFirst}) {
+                const auto& [asked, shown] = isFirst ? std::tie(first, second) : std::tie(second, first);
+                WKPageGetSourceForFrame(asked.page, WKPageGetMainFrame(shown.page), &sources[isFirst], &TakeText);
+                WKPageGetContentsAsString(asked.page, &contents[isFirst], &TakeText);
+            }
+        }
+
+        Scene first{"first page of a waiting pair"};
+        Scene second{"second page of a waiting pair", false, first.page};
+        Text8 sources[2];
+        Text8 contents[2];
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const char* const source = sdkVersion == 0x09000000u ? "old" : "new";
+        for (const bool usesFirst : {true, false}) {
+            for (const bool asksFirst : {true, false}) {
+                for (const bool asksThere : {true, false}) {
+                    Pair expected, pair;
+                    expected.Use(usesFirst);
+                    expected.Ask(asksFirst);
+                    RunUntilIdle();
+                    OnAnotherThread([&] {
+                        pair.Use(usesFirst);
+                        if (asksThere) pair.Ask(asksFirst);
+                    });
+                    if (!asksThere) pair.Ask(asksFirst);
+                    RunUntilIdle();
+                    for (const int page : {0, 1}) {
+                        RequireSame(expected.sources[page], source, __LINE__);
+                        RequireSame(pair.sources[page], source, __LINE__);
+                        RequireSame(pair.contents[page], expected.contents[page].text, __LINE__);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void TestSourceOfAFrameDuringALoad() {
+    enum class During { Load, Callback, CallbackThatCloses };
+    const auto play = [](During during, bool isThere) {
+        Scene asking("page that asks another one");
+        Scene shown("page that loads while another one asks", false, asking.page);
+        for (auto* scene : {&asking, &shown}) {
+            WKPageLoadPlainTextString(scene->page, Text("old").Get());
+            scene->Turn();
+            scene->TakeEvents();
+        }
+        const auto* frame = WKPageGetMainFrame(shown.page);
+        Text8 source;
+        const auto ask = [&] { WKPageGetSourceForFrame(asking.page, frame, &source, &TakeText); };
+        std::atomic<int> step{0};
+        const auto go = [&step](int next) {
+            step = next;
+            step.notify_all();
+        };
+        if (during != During::Load) {
+            shown.stateHooks[LoadingChanged] = [&](Scene& scene) {
+                if (isThere) {
+                    go(1);
+                    step.wait(1);
+                } else {
+                    ask();
+                }
+                if (during == During::CallbackThatCloses) WKPageClose(scene.page);
+                if (!isThere) return;
+                go(3);
+                step.wait(3);
+            };
+        }
+        const auto load = [&] {
+            WKPageLoadPlainTextString(shown.page, Text("new").Get());
+            if (during == During::Load) ask();
+        };
+        if (!isThere) {
+            load();
+        } else if (during == During::Load) {
+            OnAnotherThread(load);
+        } else {
+            std::thread other(load);
+            step.wait(0);
+            ask();
+            go(2);
+            step.wait(2);
+            RunUntilIdle();
+            Require(!source.count);
+            go(4);
+            other.join();
+        }
+        RunUntilIdle();
+        Require(source.count == 1 && !shown.stateHooks[LoadingChanged]);
+        return source.text + asking.TakeEvents() + shown.TakeEvents() + "\n" + PageText(shown.page);
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto during : {During::Load, During::Callback, During::CallbackThatCloses}) {
+            const auto expected = play(during, false);
+            ExpectEvents(play(during, true), expected, __LINE__);
+        }
+    }
+}
+
 struct KeptListener {
     explicit KeptListener(const void* page) {
         WKPageNavigationClientV3 client{};
@@ -5262,6 +5878,170 @@ struct MovingScene : ItemScene {
     const Owned frame{WKRetain(WKPageGetMainFrame(page))};
 };
 
+void TestQuestionsBehindAMoveOfAnotherPage() {
+    struct End {
+        void (*apply)(const Scene& scene);
+        std::string_view sourceAfterwards;
+    };
+    const End ends[] = {
+        {[](const Scene&) {}, "'<p>shown'\n'<p>shown'\n"},
+        {[](const Scene& scene) { WKPageClose(scene.page); }, "'<p>shown'\n''\n"},
+        {[](const Scene& scene) { WKPageTerminate(scene.page); }, "''\n''\n"},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto& [end, expected] : ends) {
+            for (const bool loadsNext : {false, true}) {
+                for (const bool isThere : {false, true}) {
+                    const Scene asking("a page that asks for a frame whose list moves");
+                    const MovingScene moving(asking);
+                    std::string sources;
+                    const auto call = [&] {
+                        WKPageGoBack(moving.page);
+                        if (loadsNext) moving.LoadNext();
+                        moving.AskThrough(asking, sources);
+                        end(moving);
+                        moving.AskThrough(asking, sources);
+                    };
+                    if (isThere) OnAnotherThread(call);
+                    else call();
+                    RunUntilIdle();
+                    const bool showsNext = loadsNext && &end == &ends[0].apply && sdkVersion < 0x09000000;
+                    const bool hasErrors = &end == &ends[2].apply && sdkVersion < 0x06000000;
+                    ExpectEvents(sources, showsNext ? "'<p>next'\n'<p>next'\n" : hasErrors ? "'' error\n'' error\n" : expected, __LINE__);
+                }
+            }
+        }
+    }
+}
+
+void TestQuestionsBehindAMoveOfAnotherThread() {
+    const auto loadLast = [](const Scene& scene) { LoadAlternate(scene, "<p>last", "https://example.test/", "https://example.test/last"); };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const bool answersAfterTheLoad = sdkVersion < 0x09000000;
+        std::string sources;
+        const auto take = [&sources] {
+            RunUntilIdle();
+            return std::exchange(sources, {});
+        };
+        Scene asking("a page that asks while another thread calls");
+        ListenToAlternateNavigation(asking);
+        {
+            HeldCall held;
+            const MovingScene shown(asking);
+            HoldCallsOf(shown, held);
+            Require(held.Run([&shown] { WKPageGoBack(shown.page); }, [&] {
+                shown.LoadNext();
+                shown.AskThrough(asking, sources);
+                ExpectEvents(take(), "", __LINE__);
+            }));
+            ExpectEvents(take(), answersAfterTheLoad ? "'<p>next'\n" : "'<p>shown'\n", __LINE__);
+        }
+        {
+            HeldCall held;
+            const MovingScene moving(asking), shown(asking);
+            HoldCallsOf(shown, held);
+            WKPageGoBack(moving.page);
+            Require(held.Run([&shown] { shown.LoadNext(); }, [&] {
+                loadLast(shown);
+                shown.AskThrough(asking, sources);
+                shown.LoadNext();
+                ExpectEvents(take(), "", __LINE__);
+            }));
+            ExpectEvents(take(), answersAfterTheLoad ? "'<p>last'\n" : "'<p>shown'\n", __LINE__);
+        }
+        {
+            HeldCall held;
+            const MovingScene moving(asking), shown(asking);
+            HoldCallsOf(shown, held);
+            LoadAlternate(asking, "<p>asks", "https://example.test/", "https://example.test/asks");
+            WKPageGoBack(moving.page);
+            shown.AskThrough(asking, sources);
+            Require(held.Run([&shown] { shown.LoadNext(); }, [&] {
+                loadLast(shown);
+                ExpectEvents(take(), "'<p>shown'\n", __LINE__);
+            }));
+            ExpectEvents(take(), "", __LINE__);
+        }
+        {
+            HeldCall held;
+            Scene caller("a page whose call another thread makes", false, asking.page);
+            ListenToAlternateNavigation(caller);
+            LoadAlternate(caller, "<p>calls", "https://example.test/", "https://example.test/calls");
+            caller.Turn();
+            const MovingScene moving(asking), shown(asking);
+            HoldCallsOf(caller, held);
+            WKPageGoBack(moving.page);
+            shown.AskThrough(caller, sources);
+            Require(held.Run([&] { loadLast(caller); }, [&] {
+                WKPageGetSourceForFrame(caller.page, WKPageGetMainFrame(caller.page), &sources, &AddSource);
+                ExpectEvents(take(), "", __LINE__);
+            }));
+            ExpectEvents(take(), answersAfterTheLoad ? "'<p>shown'\n'<p>last'\n" : "'<p>shown'\n'<p>calls'\n", __LINE__);
+        }
+        {
+            HeldCall held;
+            const MovingScene moving(asking), shown(asking);
+            HoldCallsOf(shown, held);
+            WKPageGoBack(moving.page);
+            loadLast(shown);
+            shown.AskThrough(asking, sources);
+            Require(held.Run([&shown] { shown.LoadNext(); }, [&] { ExpectEvents(take(), answersAfterTheLoad ? "" : "'<p>shown'\n", __LINE__); }));
+            ExpectEvents(take(), answersAfterTheLoad ? "'<p>last'\n" : "", __LINE__);
+        }
+        {
+            HeldCall held;
+            const MovingScene moving(asking), shown(asking);
+            HoldCallsOf(shown, held);
+            Require(held.Run([&shown] { shown.LoadNext(); }, [&] {
+                shown.AskThrough(asking, sources);
+                ExpectEvents(take(), "", __LINE__);
+            }));
+            WKPageGoBack(moving.page);
+            loadLast(shown);
+            shown.AskThrough(asking, sources);
+            ExpectEvents(take(), answersAfterTheLoad ? "'<p>next'\n'<p>last'\n" : "'<p>shown'\n'<p>shown'\n", __LINE__);
+        }
+        HeldCall held;
+        const MovingScene moving(asking), shown(asking);
+        HoldCallsOf(shown, held);
+        Require(held.Run([&shown] { shown.LoadNext(); }, [&] { loadLast(shown); }));
+        WKPageGoBack(moving.page);
+        shown.AskThrough(asking, sources);
+        ExpectEvents(take(), answersAfterTheLoad ? "'<p>last'\n" : "'<p>shown'\n", __LINE__);
+    }
+}
+
+void TestHoldThatEndsBetweenTwoMoves() {
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const bool answersAfterTheLoad = sdkVersion < 0x09000000;
+        std::string sources;
+        HeldCall held;
+        const Scene asking("a page whose process three others use");
+        const MovingScene moving(asking), movingToo(asking), shown(asking);
+        HoldCallsOf(shown, held);
+        const auto loadAndAsk = [&](const Scene& movingFirst, const char* text) {
+            WKPageGoBack(movingFirst.page);
+            LoadAlternate(shown, text, "https://example.test/", "https://example.test/other");
+            shown.AskThrough(shown, sources);
+        };
+        loadAndAsk(moving, "<p>1");
+        loadAndAsk(movingToo, "<p>2");
+        Require(held.Run([&shown] { shown.LoadNext(); }, [] {
+            WKRunLoopCallOnMainThread([](void*) APS5_VABI { WKRunLoopStopMain(); }, nullptr);
+            WKRunLoopRunMain();
+        }));
+        RunUntilIdle();
+        const std::string answers = answersAfterTheLoad ? "'<p>1'\n'<p>2'\n" : "'<p>shown'\n'<p>shown'\n";
+        ExpectEvents(sources, answers, __LINE__);
+        shown.AskThrough(shown, sources);
+        RunUntilIdle();
+        ExpectEvents(sources, answers + "'<p>next'\n", __LINE__);
+    }
+}
+
 void TestPageThatClosesDuringAMove() {
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
         const ProgramOf program(sdkVersion);
@@ -5332,6 +6112,94 @@ void TestQuestionAndCloseDuringACall() {
             WKPageTerminate(other.page);
             RunUntilIdle();
             ExpectEvents(contents, asksFirst ? "'hello'" : "''", __LINE__);
+        }
+    }
+}
+
+void TestProcessThatEndsDuringAMove() {
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        std::string sources;
+        const auto take = [&sources] {
+            RunUntilIdle();
+            return std::exchange(sources, {});
+        };
+        HeldCall movingCall, otherCall;
+        const Scene asking("a page whose process three others use");
+        const MovingScene moving(asking), other(asking), shown(asking);
+        HoldCallsOf(moving, movingCall);
+        HoldCallsOf(other, otherCall);
+        WKPageGoBack(moving.page);
+        shown.AskThrough(shown, sources);
+        shown.AskThrough(other, sources);
+        Require(movingCall.Run([&moving] { moving.LoadNext(); }, [&] {
+            ExpectEvents(take(), "", __LINE__);
+            WKPageTerminate(shown.page);
+            ExpectEvents(take(), sdkVersion < 0x06000000 ? "'' error\n'' error\n" : "''\n''\n", __LINE__);
+            shown.LoadNext();
+            other.LoadNext();
+            ExpectEvents(take(), "", __LINE__);
+            Require(otherCall.Run([&other] { LoadAlternate(other, "<p>last", "https://example.test/", "https://example.test/last"); }, [&] {
+                WKPageGetSourceForFrame(shown.page, WKPageGetMainFrame(other.page), &sources, &AddSource);
+                ExpectEvents(take(), "", __LINE__);
+                movingCall.Return();
+                ExpectEvents(take(), "", __LINE__);
+            }));
+            ExpectEvents(take(), sdkVersion < 0x09000000 ? "'<p>last'\n" : "'<p>next'\n", __LINE__);
+        }));
+    }
+}
+
+void TestLoadAfterTheEndOfAProcess() {
+    enum class End { BeforeTheQuestionArrives, BehindTheCall, BehindTheMove };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto end : {End::BeforeTheQuestionArrives, End::BehindTheCall, End::BehindTheMove}) {
+            std::string ended, sources;
+            HeldCall movingCall, firstCall, secondCall;
+            const Scene first("a page that loads again while others of its old process wait");
+            const MovingScene moving(first), other(first), shown(first);
+            HoldCallsOf(moving, movingCall);
+            HoldCallsOf(other, firstCall);
+            const auto endProcess = [&] {
+                WKPageTerminate(shown.page);
+                RunUntilIdle();
+            };
+            const auto expectAnswer = [&] {
+                shown.LoadNext();
+                RunUntilIdle();
+                Require(WKPageGetMainFrame(shown.page));
+                WKPageGetSourceForFrame(shown.page, WKPageGetMainFrame(shown.page), &sources, &AddSource);
+                RunUntilIdle();
+                ExpectEvents(sources, "'<p>next'\n", __LINE__);
+            };
+            Require(firstCall.Run([&other] { other.LoadNext(); }, [&] {
+                RunUntilIdle();
+                other.AskThrough(other, ended);
+                other.AskThrough(shown, ended);
+                if (end == End::BeforeTheQuestionArrives) {
+                    endProcess();
+                    return expectAnswer();
+                }
+                RunUntilIdle();
+                WKPageGoBack(moving.page);
+                Require(movingCall.Run([&moving] { moving.LoadNext(); }, [&] {
+                    RunUntilIdle();
+                    if (end == End::BehindTheCall) endProcess();
+                    firstCall.Return();
+                    RunUntilIdle();
+                    if (end == End::BehindTheCall) return expectAnswer();
+                    endProcess();
+                    HoldCallsOf(other, secondCall);
+                    Require(secondCall.Run([&other] { LoadAlternate(other, "<p>last", "https://example.test/", "https://example.test/last"); }, [&] {
+                        RunUntilIdle();
+                        movingCall.Return();
+                        RunUntilIdle();
+                        expectAnswer();
+                    }));
+                }));
+            }));
+            RunUntilIdle();
         }
     }
 }
@@ -5801,16 +6669,25 @@ struct QuestionLocks {
     }
 
     static int Lock(pthread_mutex_t* mutex) {
-        if (std::this_thread::get_id() == asking.load() && !held++ && ++count == pausedAt) {
-            Change(State::Waits);
-            state.wait(State::Waits);
-        }
+        if (std::this_thread::get_id() == asking.load() && !held++) Pass();
         return lock(mutex);
     }
 
     static int Unlock(pthread_mutex_t* mutex) {
-        if (std::this_thread::get_id() == asking.load()) --held;
-        return unlock(mutex);
+        const int result = unlock(mutex);
+        if (std::this_thread::get_id() == asking.load() && !--held) Pass();
+        return result;
+    }
+
+    static void Pass() {
+        if (++count != pausedAt) return;
+        Change(State::Waits);
+        state.wait(State::Waits);
+    }
+
+    static void Install() {
+        if (lock) return;
+        Require(InspectorTest::ReplaceLibraryImport("pthread_mutex_lock", &Lock, lock) && InspectorTest::ReplaceLibraryImport("pthread_mutex_unlock", &Unlock, unlock));
     }
 
     static inline std::atomic<std::thread::id> asking;
@@ -5827,7 +6704,7 @@ struct QuestionLocks {
 void TestQuestionsWhileTheirPageEnds() {
 #ifdef _WIN32
     using Locks = QuestionLocks;
-    Require(InspectorTest::ReplaceLibraryImport("pthread_mutex_lock", &Locks::Lock, Locks::lock) && InspectorTest::ReplaceLibraryImport("pthread_mutex_unlock", &Locks::Unlock, Locks::unlock));
+    Locks::Install();
     const std::pair<const char*, Scene::Hook> endings[] = {
         {"terminate", [](Scene& scene) { WKPageTerminate(scene.page); }},
         {"terminate and load", [](Scene& scene) { WKPageTerminate(scene.page); WKPageLoadPlainTextString(scene.page, Text("2").Get()); scene.Turn(); }},
@@ -6023,6 +6900,48 @@ void TestLoadsOfTwoThreads() {
     }
 }
 
+struct LoadsToDecide {
+    static void APS5_VABI Decide(const void*, const void*, const void* listener, const void*, const void* clientInfo) {
+        --static_cast<const LoadsToDecide*>(clientInfo)->open;
+        WKFramePolicyListenerUse(listener);
+    }
+
+    mutable std::atomic<int> open{0};
+};
+
+void TestLoadsDuringLoadsOfOnePage() {
+    constexpr const char* addresses[] = {"https://example.test/a-longer-address", "https://example.test/another-address"};
+    constexpr decltype(&WKPageCopyTitle) copies[] = {&WKPageCopyTitle, &WKPageCopyActiveURL, &WKPageCopyProvisionalURL, &WKPageCopyCommittedURL, &WKPageCopyPendingAPIRequestURL};
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        LoadsToDecide loads;
+        Scene scene("loads during loads of one page");
+        WKPageSetPageStateClient(scene.page, nullptr);
+        WKPageNavigationClientV3 client{};
+        client.base = {3, &loads};
+        client.decidePolicyForNavigationAction = &LoadsToDecide::Decide;
+        WKPageSetPageNavigationClient(scene.page, &client.base);
+        std::atomic<bool> isDone{false};
+        std::thread other([&] {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            for (int load = 0; load % 2 || std::chrono::steady_clock::now() < end;) {
+                if (loads.open > 8) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                ++loads.open;
+                scene.Load("<title>x</title>", addresses[load++ % 2]);
+                for (const auto copy : copies) const Owned read(copy(scene.page));
+            }
+            isDone = true;
+        });
+        while (!isDone) RunUntilIdle();
+        other.join();
+        RunUntilIdle();
+        Require(!loads.open && Quoted(Owned(WKPageCopyCommittedURL(scene.page)), nullptr) == "'H/another-address'");
+    }
+}
+
 void TestManyLoadsOfAnotherThread() {
 #ifdef _WIN32
     static std::atomic<std::size_t> allocations;
@@ -6050,6 +6969,91 @@ void TestManyLoadsOfAnotherThread() {
 
 }  // namespace
 
+void TestPresentationOfAProcessThatIsGone() {
+#ifdef _WIN32
+    using Locks = QuestionLocks;
+    enum class Moment { BeforeTheTurn, AfterTheTurn, InsideTheNewAnswer };
+    Locks::Install();
+    constexpr int kBeforeTheProcessIsRead = 1;
+    const auto runTurnsInside = [] {
+        for (int turn = 0; turn < 3; ++turn) {
+            WKRunLoopCallOnMainThread(&StopTheLoop, nullptr);
+            WKRunLoopRunMain();
+        }
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        const std::string answerAtTheEnd = sdkVersion >= 0x09000000 ? "main" : "";
+        for (const auto moment : {Moment::BeforeTheTurn, Moment::AfterTheTurn, Moment::InsideTheNewAnswer}) {
+            Locks::pausedAt = 0;
+            do {
+                ++Locks::pausedAt;
+                Locks::count = 0;
+                Scene scene("a presentation that is asked for while the process changes");
+                scene.Load("<p>1");
+                scene.Turn();
+                ThreadPresentation late(scene), next(scene);
+                std::string nextBeforeLateEnds;
+                ThreadPresentation replaced(scene), last(scene);
+                replaced.Ask();
+                OnAnotherThread([&last] { last.Ask(); });
+                scene.Turn();
+                Require(replaced.answers.empty() && last.answers == "main");
+                Locks::state = Locks::State::Asks;
+                std::thread other([&] {
+                    Locks::asking = std::this_thread::get_id();
+                    late.Ask();
+                    Locks::asking = std::thread::id();
+                    Locks::Change(Locks::State::Done);
+                });
+                const auto goOn = [&other] {
+                    Locks::Change(Locks::State::Asks);
+                    other.join();
+                };
+                Locks::state.wait(Locks::State::Asks);
+                const bool isBetween = Locks::state == Locks::State::Waits;
+                const bool isLate = isBetween && Locks::pausedAt > kBeforeTheProcessIsRead;
+                if (isBetween) {
+                    WKPageTerminate(scene.page);
+                    scene.Load("<p>2");
+                    if (isLate) {
+                        late.onAnswer = [&] {
+                            if (next.answers.empty()) runTurnsInside();
+                            nextBeforeLateEnds = next.answers;
+                        };
+                    }
+                    if (moment == Moment::InsideTheNewAnswer) {
+                        next.onAnswer = [&] {
+                            goOn();
+                            runTurnsInside();
+                        };
+                    }
+                    next.Ask();
+                    if (moment != Moment::BeforeTheTurn) scene.Turn();
+                }
+                if (other.joinable()) goOn();
+                scene.Turn();
+                if (isLate) {
+                    Require(next.answers == "main");
+                    Require(late.answers == answerAtTheEnd && nextBeforeLateEnds == answerAtTheEnd);
+                }
+            } while (Locks::count >= Locks::pausedAt);
+            Require(Locks::pausedAt > kBeforeTheProcessIsRead + 1 && !Locks::held);
+        }
+
+        Scene scene("a presentation that another one replaces before the process ends");
+        scene.Load("<p>1");
+        scene.Turn();
+        ThreadPresentation first(scene), second(scene);
+        first.Ask();
+        OnAnotherThread([&second] { second.Ask(); });
+        WKPageTerminate(scene.page);
+        scene.Turn();
+        Require(first.answers.empty() && second.answers == answerAtTheEnd);
+    }
+#endif
+}
+
 int main() {
     Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
     Require(!_ZN3WTF13isMainRunLoopEv());
@@ -6070,6 +7074,8 @@ int main() {
     TestTitles();
     TestDocumentsThatStop();
     TestNeedsThatDifferByVersion();
+    TestFormControlsOutsideWebKit613();
+    TestInsecureFormActions();
     TestPreferencesDecideWhatStops();
     TestData();
     TestDeclaredEncodings();
@@ -6096,7 +7102,13 @@ int main() {
     TestSourceBeforeTheFirstCommit();
     TestDocumentOfAClosedPage();
     TestLoadsOfAClosedPage();
+    TestDocumentsAProgramCanFind();
+    TestInsecureContentOfAPage();
+    TestFormAProgramCanRead();
+    TestFormHeldAfterItsPage();
+    TestOriginOfALocalPage();
     TestContentsOfPlainText();
+    TestElementsThatExportsRead();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();
@@ -6118,6 +7130,7 @@ int main() {
     TestProgramOfWebKit610();
     TestAnswersAtACommit();
     TestCallbacksThatThrow();
+    TestLoadAfterAMoveThatThrew();
     TestPageControlsAfterACallbackThrew();
     TestAnswersAtAProcessStart();
     TestCallsThatStop();
@@ -6127,11 +7140,18 @@ int main() {
     TestAnswersAndLoadsOfAnotherThread();
     TestCallsInsideAnswers();
     TestPolicyAnswersOfAnotherThread();
+    TestSourceOfAFrameWhosePageWaits();
+    TestSourceOfAFrameDuringALoad();
     TestBlobsAllowedByAnotherThread();
     TestQuestionsBehindAMoveInTheList();
+    TestQuestionsBehindAMoveOfAnotherPage();
+    TestQuestionsBehindAMoveOfAnotherThread();
+    TestHoldThatEndsBetweenTwoMoves();
     TestPageThatClosesDuringAMove();
     TestQuestionAfterACloseDuringAMove();
     TestQuestionAndCloseDuringACall();
+    TestProcessThatEndsDuringAMove();
+    TestLoadAfterTheEndOfAProcess();
     TestUnreachableAddressOfAnotherThread();
     TestPresentationOfAnotherThread();
     TestDuePresentationOfAHeldPage();
@@ -6143,6 +7163,8 @@ int main() {
     TestStateClientOfAnotherThread();
     TestProcessesEndedByAnotherThread();
     TestQuestionsWhileTheirPageEnds();
+    TestPresentationOfAProcessThatIsGone();
     TestLoadsOfTwoThreads();
+    TestLoadsDuringLoadsOfOnePage();
     TestManyLoadsOfAnotherThread();
 }

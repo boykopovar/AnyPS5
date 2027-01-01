@@ -10,9 +10,41 @@ import sys
 from pathlib import Path
 
 CHECK = re.compile(r"^//(Have (include|includes|function|symbol|library|variable|correct prototype) |Test |Result of (TRY_COMPILE|TRY_RUN|try_run\(\)|TEST_BIG_ENDIAN|check_)|CHECK_TYPE_SIZE: )")
-ENTRY = re.compile(r"^([^#:][^:]*):([A-Z]+)=(.*)$")
-QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
+ENTRY = re.compile(r"^([^:][^:=]*)(?::([^=]*))?=(.*)$")
+QUOTED_ENTRY = re.compile(r'^"(.*?)":([^"=]*)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
+QUOTED_UNTYPED_ENTRY = re.compile(r'^"([^":]*)"=')
+
+
+def cache_entry(line, help_text, found):
+    if help_text.startswith("Test "):
+        name = help_text[5:]
+        key = f'"{name}"' if ":" in name or name.startswith("//") else name
+        prefix = key + ":INTERNAL="
+        if line.startswith(prefix):
+            return name, "INTERNAL", line[len(prefix):]
+
+    if line.startswith('"'):
+        key, _, tail = line.rpartition('":')
+        if key:
+            key = key[1:]
+        else:
+            key, _, tail = line.partition(":")
+        if key in found and help_text in ("", found[key][1]) and "=" in tail:
+            kind, _, value = tail.partition("=")
+            return key, kind, value
+        if untyped := QUOTED_UNTYPED_ENTRY.match(line):
+            return untyped[1], None, ""
+        if quoted := QUOTED_ENTRY.match(line):
+            return quoted.groups() if len(QUOTED_DELIMITER.findall(line)) <= 1 else None
+
+    if match := ENTRY.match(line):
+        name, kind, value = match.groups()
+        if kind is None and help_text and not help_text.startswith("Test "):
+            key, _, tail = line.partition(":")
+            if tail.startswith("INTERNAL="):
+                return key, "INTERNAL", tail.removeprefix("INTERNAL=")
+        return name, kind, value
 
 
 def checks(cache, *, for_seed=True):
@@ -20,20 +52,25 @@ def checks(cache, *, for_seed=True):
     if not stat.S_ISREG(cache.stat().st_mode):
         raise OSError("configure cache must be a regular file")
     found, doc = {}, []
-    with cache.open(encoding="utf-8-sig") as source:
+    with cache.open(encoding="utf-8-sig", newline="\n") as source:
         for line_number, raw in enumerate(source, 1):
             if "\0" in raw:
                 raise UnicodeError(f"{cache}:{line_number}: NUL byte in configure cache")
-            line = raw.removesuffix("\n")
+            line = raw.removesuffix("\n").removesuffix("\r")
+            if not doc:
+                line = line.lstrip(" \t\r")
+                if line.startswith("#"):
+                    continue
             if line.startswith("//"):
                 doc.append(line)
                 continue
-            quoted = QUOTED_ENTRY.match(line)
-            match = (None if len(QUOTED_DELIMITER.findall(line)) > 1 else quoted) if quoted else ENTRY.match(line)
-            if match:
-                name, kind, value = match.groups()
-                if kind == "INTERNAL" and doc and CHECK.match(doc[0]):
-                    help_text = "".join("\n" + line[4:] if line.startswith("//\\n") else line[2:] for line in doc)
+            help_text = ""
+            if doc and CHECK.match(doc[0]):
+                help_text = "".join("\n" + part[4:] if part.startswith("//\\n") else part[2:] for part in doc)
+            if entry := cache_entry(line, help_text, found):
+                name, kind, value = entry
+                if kind == "INTERNAL" and help_text:
+                    value = value.rstrip(" \t\r") or value
                     if len(value) >= 2 and value[0] == value[-1] == "'":
                         value = value[1:-1]
                     found[name] = (value, help_text)
@@ -49,7 +86,8 @@ def checks(cache, *, for_seed=True):
 
 
 def quote(value):
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+    value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + value.replace("$", "\\$").replace("@", "\\@").replace("\r", "\\r") + '"'
 
 
 def write_seed(path, text):

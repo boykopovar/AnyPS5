@@ -170,6 +170,24 @@ class IntervalCsvTests(unittest.TestCase):
             self.assertIn(b"interval 2", strict.stderr)
             self.assertIn(b"trace_dropped", strict.stderr)
 
+    def test_require_complete_rejects_contradictory_drop_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            command = [sys.executable, trace_intervals_csv.__file__, str(path), "--require-complete"]
+            first = interval_line(0, 30, 20, 5)
+            worker = {"events_lost": 0, "totals_full": False}
+            second = interval_line(30, 60, 20, 5, trace_dropped_threads={"worker": worker})
+            second["window"]["first_present"] = first["presents"]
+            path.write_text("\n".join(map(json.dumps, (first, second))), encoding="utf-8")
+            complete = subprocess.run(command, capture_output=True)
+            self.assertEqual(complete.returncode, 0, complete.stderr)
+            worker["events_lost"] = 7
+            path.write_text("\n".join(map(json.dumps, (first, second))), encoding="utf-8")
+            lost = subprocess.run(command, capture_output=True)
+            self.assertEqual(lost.returncode, 2, lost.stderr)
+            self.assertEqual(lost.stdout, b"")
+            self.assertIn(b"summary.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped", lost.stderr)
+
     def test_require_complete_rejects_empty_capture_and_changed_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.jsonl"

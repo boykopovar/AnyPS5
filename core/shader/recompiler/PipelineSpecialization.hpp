@@ -17,7 +17,7 @@ struct PipelineSpecializationConstant {
 namespace PipelineSpecialization {
 
 inline constexpr std::uint32_t CompareBase = 49152u;
-inline constexpr std::uint32_t CompareWords = 6u;
+inline constexpr std::uint32_t CompareWords = 3u;
 inline constexpr std::uint32_t BufferBase = 0u;
 inline constexpr std::uint32_t BufferWords = 4u;
 inline constexpr std::uint32_t ImageBase = 1024u;
@@ -60,6 +60,7 @@ inline constexpr std::uint32_t LevelsPastViewBase = 8576u;
 inline constexpr std::uint32_t DescriptorQueryBase = 8704u;
 inline constexpr std::uint32_t StoreQuantizeBase = 12288u;
 inline constexpr std::uint32_t StoreQuantizeWords = 4u;
+inline constexpr std::uint32_t StoreChannelsBase = 12800u;
 inline constexpr std::uint32_t DescriptorIndexBase = 16384u;
 inline constexpr std::uint32_t DescriptorIndexStride = 256u;
 inline constexpr std::uint32_t FoldOffsetBase = 59456u;
@@ -88,6 +89,7 @@ inline constexpr std::uint32_t PointRoundCoordFixedLevel = 1u << 27u;
 inline constexpr std::uint32_t PointRoundCoordGuestBiasBeyond = 1u << 28u;
 inline constexpr std::uint32_t ScaleUnnormalizedBase = 58880u;
 inline constexpr std::uint32_t GatherBorderBase = 59328u;
+inline constexpr std::uint32_t GatherCompareFunctionShift = 2u;
 inline constexpr std::uint32_t PackedGatherClampBase = 60224u;
 inline constexpr std::uint32_t PackedGatherClampToEdge = 0x92u;
 

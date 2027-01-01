@@ -37,20 +37,24 @@ bool Enabled() {
 }
 
 void Sleep(std::uint64_t nanos) {
-    Sleep(nanos, nanos);
+    Request request{nanos};
+    Sleep(nanos, request);
 }
 
-void Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
+bool Sleep(std::uint64_t nanos, Request& request) {
     ThreadState& state = State();
     bool woken = false;
-    if (nanos != 0 && requestedNanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
-        const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
-        if (!run) state.earlyWakes = 0;
-        const bool submitted = std::exchange(state.submitted, false);
-        const std::uint64_t observed = run || submitted ? state.seenCompletions : completions.load(std::memory_order_seq_cst);
+    bool early = false;
+    if (nanos != 0 && request.nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+        if (!request.observed) {
+            const bool run = TimedWait::NowNanos() - state.lastSleepEndNanos < nanos;
+            if (!run) state.earlyWakes = 0;
+            const bool submitted = std::exchange(state.submitted, false);
+            request.observed = run || submitted ? state.seenCompletions : completions.load(std::memory_order_seq_cst);
+        }
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            const bool early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed);
+            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, *request.observed, request.nanos);
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;
@@ -59,6 +63,7 @@ void Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
     if (!woken) TimedWait::SleepNanos(nanos);
     state.lastSleepEndNanos = TimedWait::NowNanos();
     state.seenCompletions = completions.load(std::memory_order_seq_cst);
+    return early;
 }
 
 }

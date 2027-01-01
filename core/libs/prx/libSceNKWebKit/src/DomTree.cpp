@@ -273,6 +273,33 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+/*
+ * Copyright (C) 2013 Apple Inc. All rights reserved.
+ *
+ * Derived from Source/WebCore/dom/TextNodeTraversal.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
 
 #include "prx/libc/include/General.hpp"
@@ -280,8 +307,13 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentMetadata.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
+#include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
+#include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
+#include "prx/libSceNKWebKit/src/MixedContent.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -291,6 +323,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -313,6 +346,7 @@ struct NodeClass {
 struct DocumentStorage : HTMLDocument {
     ParserEnvironment environment;
     UnsupportedState unsupportedState;
+    FormIdObservers formIdObservers;
 };
 
 constexpr ElementName ElementsWithoutClass[] = {
@@ -352,6 +386,7 @@ void* VirtualTableFor() {
 
 void DestroyElement(Node& node, DeletionQueue& queue);
 void DestroyTemplateElement(Node& node, DeletionQueue& queue);
+void DestroyAttributeNode(Node& node, DeletionQueue& queue);
 void DestroyCharacterData(Node& node, DeletionQueue& queue);
 void DestroyDocument(Node& node, DeletionQueue& queue);
 void DestroyDocumentType(Node& node, DeletionQueue& queue);
@@ -359,6 +394,7 @@ void DestroyDocumentFragment(Node& node, DeletionQueue& queue);
 
 constexpr NodeClass ElementClass{NodeType::Element, DestroyElement};
 constexpr NodeClass TemplateElementClass{NodeType::Element, DestroyTemplateElement};
+constexpr NodeClass AttributeClass{NodeType::Attribute, DestroyAttributeNode};
 constexpr NodeClass TextClass{NodeType::Text, DestroyCharacterData};
 constexpr NodeClass CommentClass{NodeType::Comment, DestroyCharacterData};
 constexpr NodeClass DocumentClass{NodeType::Document, DestroyDocument};
@@ -370,7 +406,7 @@ const NodeClass* ClassOf(const Node& node) {
     if (!node.vtable) return nullptr;
     for (void* table : {VirtualTableFor<ElementClass>(), VirtualTableFor<TextClass>(), VirtualTableFor<CommentClass>(),
              VirtualTableFor<TemplateElementClass>(), VirtualTableFor<DocumentClass>(), VirtualTableFor<DocumentTypeClass>(),
-             VirtualTableFor<DocumentFragmentClass>(), VirtualTableFor<TemplateContentClass>()}) {
+             VirtualTableFor<DocumentFragmentClass>(), VirtualTableFor<TemplateContentClass>(), VirtualTableFor<AttributeClass>()}) {
         if (node.vtable == table) return static_cast<const NodeClass* const*>(table)[-1];
     }
     return nullptr;
@@ -378,9 +414,13 @@ const NodeClass* ClassOf(const Node& node) {
 
 const NodeClass& DestructibleClassOf(const Node& node) {
     const NodeClass* nodeClass = ClassOf(node);
-    if (!nodeClass || node.wrapper || node.rendererWithStyleFlags & CompactPointerMask || node.rareDataWithBitfields & CompactPointerMask)
+    const Element* element = As<Element>(&node);
+    const bool hasUnknownRareData = !element && node.rareDataWithBitfields & CompactPointerMask;
+    const bool hasStyle = TypeOf(node) == NodeType::Attribute && static_cast<const Attr&>(node).style;
+    if (!nodeClass || node.wrapper || node.rendererWithStyleFlags & CompactPointerMask || hasUnknownRareData || hasStyle)
         NotImplemented_nid_no_patch("WebCore::Node::~Node");
     if (HasFlag(node, NodeFlagHasEventTargetData)) NotImplemented_nid_no_patch("WebCore::EventTarget::~EventTarget");
+    if (element) RequireDestructibleRareData(*element);
     return *nodeClass;
 }
 
@@ -425,6 +465,21 @@ TNode* AllocateNode(Document* document, void* vtable, std::uint32_t flags) {
         ++RequireDocument(*document).referencingNodeCount;
     }
     return node;
+}
+
+Element* AllocateElement(Document& document, ElementName name, std::uint32_t flags) {
+    switch (name) {
+    case ElementName::HTML_template_:
+        return AllocateNode<HTMLTemplateElement>(&document, VirtualTableFor<TemplateElementClass>(), flags);
+    case ElementName::HTML_input:
+        return AllocateNode<HTMLInputElement>(&document, VirtualTableFor<ElementClass>(), flags);
+    case ElementName::HTML_audio:
+        return AllocateNode<HTMLMediaElement>(&document, VirtualTableFor<ElementClass>(), flags);
+    case ElementName::HTML_video:
+        return AllocateNode<HTMLVideoElement>(&document, VirtualTableFor<ElementClass>(), flags);
+    default:
+        return AllocateNode<Element>(&document, VirtualTableFor<ElementClass>(), flags);
+    }
 }
 
 StringImpl* LeakRef(String string) {
@@ -505,6 +560,17 @@ void DestroyMaps(TreeScope& scope) {
     delete static_cast<OrderedMap*>(std::exchange(scope.elementsByName, nullptr));
 }
 
+void AddId(TreeScope& scope, const StringImpl& id, Element& element) {
+    AddToMap(scope.elementsById, id, element);
+    FormIdChanged(*scope.documentScope, id);
+}
+
+void RemoveId(TreeScope& scope, const StringImpl& id, Element& element) {
+    if (!scope.elementsById) return;
+    RemoveFromMap(scope.elementsById, id, element);
+    FormIdChanged(*scope.documentScope, id);
+}
+
 void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
     TreeScope& oldScope = *root.treeScope;
     if (&oldScope == &newScope) return;
@@ -512,6 +578,7 @@ void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
     Document& newDocument = *newScope.documentScope;
     for (const Node* node = &root; node && &oldDocument != &newDocument; node = NextInTree(*node, &root)) {
         if (TemplateContentIfExists(*node)) NotImplemented_nid_no_patch("WebCore::HTMLTemplateElement::didMoveToNewDocument");
+        if (HasFlag(*node, NodeFlagHasSyntheticAttrChildNodes)) NotImplemented_nid_no_patch("WebCore::Element::didMoveToNewDocument");
     }
     ++RequireDocument(oldDocument).referencingNodeCount;
     for (const Node* current = &root; current; current = NextInTree(*current, &root)) {
@@ -535,7 +602,7 @@ void InsertedIntoAncestor(Node& node, TreeChange change, ContainerNode& parentOf
     Element* element = As<Element>(&node);
     if (!element || !IsInTreeScope(parentOfInsertedTree) || !change.isTreeScopeChanged) return;
     TreeScope& scope = *parentOfInsertedTree.treeScope;
-    if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) AddToMap(scope.elementsById, *id, *element);
+    if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) AddId(scope, *id, *element);
     if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) AddToMap(scope.elementsByName, *name, *element);
     if (change.isConnected) MetadataElementInserted(*element);
 }
@@ -544,7 +611,7 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
     Element* element = As<Element>(&node);
     if (element && IsInTreeScope(oldParentOfRemovedTree) && change.isTreeScopeChanged) {
         TreeScope& scope = *oldParentOfRemovedTree.treeScope;
-        if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) RemoveFromMap(scope.elementsById, *id, *element);
+        if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) RemoveId(scope, *id, *element);
         if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) RemoveFromMap(scope.elementsByName, *name, *element);
     }
     if (change.isConnected) node.nodeFlags &= ~NodeFlagIsConnected;
@@ -554,14 +621,21 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
 
 void NotifyChildInserted(ContainerNode& parent, Node& child) {
     const TreeChange change{HasFlag(parent, NodeFlagIsConnected), IsInTreeScope(parent)};
-    for (const Node* node = &child; node; node = NextInTree(*node, &child))
+    for (const Node* node = &child; node; node = NextInTree(*node, &child)) {
         InsertedIntoAncestor(*const_cast<Node*>(node), change, parent);
+        auto* element = const_cast<Element*>(As<Element>(node));
+        if (element && IsFormAssociated(*element)) FormControlInserted(*element);
+    }
 }
 
 void NotifyChildRemoved(ContainerNode& oldParent, Node& child) {
     const TreeChange change{HasFlag(child, NodeFlagIsConnected), IsInTreeScope(oldParent)};
-    for (const Node* node = &child; node; node = NextInTree(*node, &child))
+    for (const Node* node = &child; node; node = NextInTree(*node, &child)) {
+        auto* element = const_cast<Element*>(As<Element>(node));
+        if (element && HasElementName(*element, ElementName::HTML_form)) FormRemoved(*element);
         RemovedFromAncestor(*const_cast<Node*>(node), change, oldParent);
+        if (element && IsFormAssociated(*element)) FormControlRemoved(*element);
+    }
 }
 
 void SetDocumentElement(Document& document, Element* element) {
@@ -635,7 +709,9 @@ void DestroyElementData(ElementData* data) {
 
 void DestroyElement(Node& node, DeletionQueue& queue) {
     auto& element = static_cast<Element&>(node);
+    ForgetFormOwner(element);
     RemoveDetachedChildren(element, queue);
+    DestroyRareData(element);
     DestroyElementData(std::exchange(element.elementData, nullptr));
     Name::ReleaseImpl(std::exchange(element.tagName, nullptr));
     FreeNode(element);
@@ -649,6 +725,13 @@ void DestroyTemplateElement(Node& node, DeletionQueue& queue) {
         return;
     }
     DestroyElement(node, queue);
+}
+
+void DestroyAttributeNode(Node& node, DeletionQueue&) {
+    auto& attribute = static_cast<Attr&>(node);
+    Name::ReleaseImpl(std::exchange(attribute.name, nullptr));
+    WtfAbi::Release(std::exchange(attribute.standaloneValue, nullptr));
+    FreeNode(attribute);
 }
 
 void DestroyCharacterData(Node& node, DeletionQueue&) {
@@ -722,7 +805,18 @@ UniqueElementData* CreateUniqueElementData(const Element& element, std::size_t e
     return data;
 }
 
+bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
+    const bool isXLink = IsAttributeNamed(attribute, NodeName::XLink_hrefAttr);
+    if (!isXLink && !IsAttributeNamed(attribute, NodeName::hrefAttr)) return false;
+    const ElementName name = ElementNameOf(element);
+    return name == ElementName::SVG_a || (!isXLink && (name == ElementName::HTML_a || name == ElementName::HTML_area));
+}
+
 void AttributeAdded(Element& element, const Attribute& attribute) {
+    if (!attribute.value) return;
+    if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
+    if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
+    if (IsAttributeNamed(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
     const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
     if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
     if (IsAttributeNamed(attribute, NodeName::nameAttr)) {
@@ -735,7 +829,7 @@ void AttributeAdded(Element& element, const Attribute& attribute) {
     String id(attribute.value);
     if (InQuirksMode(DocumentOf(element))) id = WtfAbi::AtomLowercase(id);
     WtfAbi::Release(std::exchange(element.elementData->idForStyleResolution, LeakRef(std::move(id))));
-    if (IsInTreeScope(element) && attribute.value->length) AddToMap(element.treeScope->elementsById, *attribute.value, element);
+    if (IsInTreeScope(element) && attribute.value->length) AddId(*element.treeScope, *attribute.value, element);
 }
 
 template <typename TUnit>
@@ -800,12 +894,27 @@ const ParserEnvironment& ParserEnvironmentOf(const Document& document) {
     return static_cast<const DocumentStorage&>(RequireDocument(document)).environment;
 }
 
+const LoadedPage* LoadedPageOf(const Document& document) {
+    const std::optional<LoadedPage>& page = ParserEnvironmentOf(document).page;
+    return page ? &*page : nullptr;
+}
+
+void LeavePage(Document& document) {
+    LoadedPage& page = *static_cast<DocumentStorage&>(RequireDocument(document)).environment.page;
+    page.mimeType = String();
+    page.lastModified.clear();
+}
+
 UnsupportedState& UnsupportedStateOf(Document& document) {
     return static_cast<DocumentStorage&>(RequireDocument(document)).unsupportedState;
 }
 
 const UnsupportedState& UnsupportedStateOf(const Document& document) {
     return UnsupportedStateOf(const_cast<Document&>(document));
+}
+
+FormIdObservers& FormIdObserversOf(Document& document) {
+    return static_cast<DocumentStorage&>(RequireDocument(document)).formIdObservers;
 }
 
 bool IsHtmlDocument(const Document& document) {
@@ -939,6 +1048,7 @@ Ref<Document> CreateDocument(bool isHtmlDocument, const ParserEnvironment& envir
     document->scope.rootNode = document;
     document->scope.documentScope = document;
     document->environment = environment;
+    if (environment.settings) document->settings = WebCoreAbi::ShareSettings(*environment.settings).release();
     InitializeDocument(*document, url, isHtmlDocument ? DocumentClassHTML : 0);
     return Ref<Document>::Adopt(document);
 }
@@ -994,12 +1104,18 @@ Ref<Element> CreateElement(Document& document, const Name& name) {
     default:
         break;
     }
-    Element* element = elementName == ElementName::HTML_template_
-        ? AllocateNode<HTMLTemplateElement>(&document, VirtualTableFor<TemplateElementClass>(), flags)
-        : AllocateNode<Element>(&document, VirtualTableFor<ElementClass>(), flags);
+    Element* element = AllocateElement(document, elementName, flags);
     element->tagName = Name(name).Leak();
     if (isUpgradeCandidate) element->rareDataWithBitfields = RareDataCustomElementUndefined;
     return Ref<Element>::Adopt(element);
+}
+
+Ref<Attr> CreateAttributeNode(Element& element, const Name& name) {
+    auto* node = AllocateNode<Attr>(&DocumentOf(element), VirtualTableFor<AttributeClass>(), 0);
+    node->treeScope = element.treeScope;
+    node->element = &element;
+    node->name = Name(name).Leak();
+    return Ref<Attr>::Adopt(node);
 }
 
 Ref<CharacterData> CreateTextNode(Document& document, const String& data) {
@@ -1182,6 +1298,10 @@ String TextContent(const Node& node, bool convertBreaksToNewlines) {
     case NodeType::Comment:
         AppendCharacters(node, content);
         return WtfAbi::MakeString(content);
+    case NodeType::Attribute: {
+        const String& value = ValueOf(static_cast<const Attr&>(node)).string;
+        return value.impl ? value : String(WtfAbi::EmptyStringImpl());
+    }
     case NodeType::Element:
     case NodeType::DocumentFragment:
         break;
@@ -1201,6 +1321,14 @@ String TextContent(const Node& node, bool convertBreaksToNewlines) {
         current = NextInTree(*current, &node);
     }
     return WtfAbi::MakeString(content);
+}
+
+String ChildTextContent(const ContainerNode& parent) {
+    std::u16string text;
+    for (const Node* child = parent.firstChild; child; child = child->next) {
+        if (IsText(*child)) AppendCharacters(*child, text);
+    }
+    return WtfAbi::MakeString(text);
 }
 
 std::u16string UnitsOf(const StringImpl* string) {

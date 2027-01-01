@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -64,6 +67,7 @@ constexpr unsigned int DefaultKeepIdle = 7200;
 constexpr unsigned int DefaultKeepInterval = 75;
 constexpr unsigned int DefaultKeepCount = 8;
 constexpr int GuestIpv6Only = 27;
+constexpr int GuestIpv6DontFrag = 62;
 constexpr int GuestIpTypeOfService = 3;
 constexpr int GuestIpTimeToLive = 4;
 constexpr int GuestIpMulticastTimeToLive = 10;
@@ -74,6 +78,7 @@ constexpr int GuestIpDropMembership = 13;
 constexpr int GuestIpReceiveDestination = 7;
 constexpr int GuestIpReceiveInterface = 20;
 constexpr int GuestIpReceiveTimeToLive = 65;
+constexpr int GuestIpDontFrag = 67;
 constexpr std::uint32_t MulticastRequestWithIndex = 12;
 constexpr int GuestLocalPeerCredentials = 1;
 constexpr int GuestLocalConnectWait = 4;
@@ -123,6 +128,12 @@ using NativeOptionValue = const void*;
 using NativeOptionOutput = void*;
 int HostError() { return GuestErrorFromHost(errno); }
 #endif
+
+int NativeSocketType(NativeHandle handle, int& type) {
+    socklen_t size = sizeof(type);
+    if (::getsockopt(handle, SOL_SOCKET, SO_TYPE, reinterpret_cast<NativeOptionOutput>(&type), &size)) return HostError();
+    return 0;
+}
 
 int NativeBoolean(int option) {
     switch (option) {
@@ -568,6 +579,28 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
         return 0;
     }
     if (option == GuestIpMulticastInterface) return SetMulticastInterface(handle, state, value, length);
+    if (option == GuestIpDontFrag) {
+        if (length < sizeof(int)) return ErrorInvalid;
+        int number;
+        if (const int fault = ReadValue(&number, value, sizeof(number))) return fault;
+        int type;
+        if (const int error = NativeSocketType(handle, type)) return error;
+        if (type != SOCK_STREAM) {
+#ifdef _WIN32
+            constexpr int nativeOption = IP_DONTFRAGMENT;
+            const int mode = number != 0;
+#elif defined(__linux__)
+            constexpr int nativeOption = IP_MTU_DISCOVER;
+            const int mode = number != 0 ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+#else
+            constexpr int nativeOption = IP_DONTFRAG;
+            const int mode = number != 0;
+#endif
+            if (::setsockopt(handle, IPPROTO_IP, nativeOption, reinterpret_cast<NativeOptionValue>(&mode), sizeof(mode))) return HostError();
+        }
+        state.ipDontFrag = number != 0;
+        return 0;
+    }
     if (const int bit = IpReceiveBit(option); bit != 0) {
         if (length < sizeof(int)) return ErrorInvalid;
         int number;
@@ -616,6 +649,7 @@ int GetIpLevelOption(SocketOptionState& state, bool ipv4, bool datagram, int opt
     int number;
     if (const int bit = IpReceiveBit(option); bit != 0) number = (state.ipReceiveOptions & bit) != 0 ? 1 : 0;
     else if (option == GuestIpTimeToLive) number = state.ipTimeToLive;
+    else if (option == GuestIpDontFrag) number = state.ipDontFrag;
     else if (option == GuestIpTypeOfService) number = state.ipTypeOfService;
     else if (option == GuestIpMulticastTimeToLive) number = state.multicastTimeToLive;
     else if (option == GuestIpMulticastLoop) number = state.multicastLoop ? 1 : 0;
@@ -627,14 +661,28 @@ int GetIpLevelOption(SocketOptionState& state, bool ipv4, bool datagram, int opt
     return Copy(value, length, &number, sizeof(number));
 }
 
+static int ResolveIpv6Option(NativeHandle handle, int option, int& nativeOption) {
+    if (option == GuestIpv6Only) {
+        nativeOption = IPV6_V6ONLY;
+        return 0;
+    }
+    if (option != GuestIpv6DontFrag) return ErrorNoProtocolOption;
+    int type;
+    if (const int error = NativeSocketType(handle, type)) return error;
+    nativeOption = type == SOCK_STREAM ? 0 : IPV6_DONTFRAG;
+    return 0;
+}
+
 int SetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, const void* value, std::uint32_t length) {
     if (!ipv6) return ErrorInvalid;
-    if (option != GuestIpv6Only) return ErrorNoProtocolOption;
+    const auto handle = static_cast<NativeHandle>(native);
+    int nativeOption;
+    if (const int error = ResolveIpv6Option(handle, option, nativeOption)) return error;
     if (length != sizeof(int)) return ErrorInvalid;
     int number;
     if (const int fault = ReadValue(&number, value, sizeof(number))) return fault;
     const int enabled = number != 0 ? 1 : 0;
-    if (::setsockopt(static_cast<NativeHandle>(native), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<NativeOptionValue>(&enabled), sizeof(enabled))) return HostError();
+    if (nativeOption && ::setsockopt(handle, IPPROTO_IPV6, nativeOption, reinterpret_cast<NativeOptionValue>(&enabled), sizeof(enabled))) return HostError();
     return 0;
 }
 
@@ -649,10 +697,12 @@ int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, bool c
 
 int GetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, void* value, std::uint32_t* length) {
     if (!ipv6) return ErrorInvalid;
-    if (option != GuestIpv6Only) return ErrorNoProtocolOption;
+    const auto handle = static_cast<NativeHandle>(native);
+    int nativeOption;
+    if (const int error = ResolveIpv6Option(handle, option, nativeOption)) return error;
     int enabled = 0;
     socklen_t size = sizeof(enabled);
-    if (::getsockopt(static_cast<NativeHandle>(native), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<NativeOptionOutput>(&enabled), &size)) return HostError();
+    if (nativeOption && ::getsockopt(handle, IPPROTO_IPV6, nativeOption, reinterpret_cast<NativeOptionOutput>(&enabled), &size)) return HostError();
     const int number = enabled != 0 ? 1 : 0;
     return Copy(value, length, &number, sizeof(number));
 }

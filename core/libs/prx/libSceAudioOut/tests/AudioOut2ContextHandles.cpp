@@ -152,6 +152,50 @@ void UncreatedContextIsInvalid() {
     Require(sceAudioOut2ContextDestroy(live) == 0, "a live context was not destroyed");
 }
 
+void ContextZeroTakesPushAndAdvance() {
+    const auto context = CreateContext();
+    Require(sceAudioOut2ContextPush(0, 0) == 0, "context 0 did not take a non-blocking push");
+    Require(sceAudioOut2ContextPush(0, 1) == 0, "context 0 did not take a blocking push");
+    Require(sceAudioOut2ContextAdvance(0) == 0, "context 0 did not advance");
+    std::uint32_t level = 99;
+    std::uint32_t available = 99;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 0 && available == 2, "a context-0 push or advance changed a live context");
+    Require(sceAudioOut2ContextGetQueueLevel(0, &level, &available) == errorInvalidHandle, "context 0 reported a queue level");
+    Require(sceAudioOut2LoContextGetQueueLevel(0, nullptr, nullptr) == errorInvalidHandle, "the low-latency queue level accepted context 0");
+    Require(sceAudioOut2ContextDestroy(0) == errorInvalidHandle, "context 0 was destroyed");
+    Require(sceAudioOut2LoContextDestroy(0) == errorInvalidHandle, "context 0 was destroyed through the low-latency call");
+    Require(sceAudioOut2ContextSetAttributes(0, nullptr, 0) == errorInvalidHandle, "context 0 took a null attribute list");
+    Require(sceAudioOut2LoContextPush(0, 0) == errorInvalidHandle, "the low-latency push accepted context 0");
+    Require(sceAudioOut2LoContextPush(0, 1) == errorInvalidHandle, "the low-latency blocking push accepted context 0");
+    Require(sceAudioOut2LoContextAdvance(0) == errorInvalidHandle, "the low-latency advance accepted context 0");
+    for (const AudioOut2ContextHandle handle : {AudioOut2ContextHandle{1}, static_cast<AudioOut2ContextHandle>(-1)}) {
+        level = 77;
+        available = 78;
+        Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == errorInvalidHandle, "an invalid context reported a queue level");
+        Require(level == 77 && available == 78, "a refused queue level query wrote its outputs");
+        Require(sceAudioOut2ContextPush(handle, 0) == errorInvalidHandle, "an invalid context took a non-blocking push");
+        Require(sceAudioOut2ContextPush(handle, 1) == errorInvalidHandle, "an invalid context took a blocking push");
+        Require(sceAudioOut2ContextAdvance(handle) == errorInvalidHandle, "an invalid context advanced");
+        Require(sceAudioOut2ContextDestroy(handle) == errorInvalidHandle, "an invalid context was destroyed");
+        Require(sceAudioOut2ContextSetAttributes(handle, nullptr, 0) == errorInvalidHandle, "an invalid context took attributes");
+        Require(sceAudioOut2LoContextPush(handle, 0) == errorInvalidHandle, "the low-latency push accepted an invalid context");
+        Require(sceAudioOut2LoContextAdvance(handle) == errorInvalidHandle, "the low-latency advance accepted an invalid context");
+    }
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context created for the context-0 checks was not destroyed");
+}
+
+void QueueLevelRequiresAnOutput() {
+    const auto context = CreateContext();
+    std::uint32_t level = 77;
+    std::uint32_t available = 78;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0 && level == 0, "the level alone was not returned");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, &available) == 0 && available == 2, "the available count alone was not returned");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == static_cast<int>(0x80268001), "a queue query with no outputs was accepted");
+    Require(sceAudioOut2LoContextGetQueueLevel(context, nullptr, nullptr) == 0, "the low-latency query lost its optional outputs");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the queue-query context was not destroyed");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == errorInvalidHandle, "outputs were checked before the context");
+}
+
 void QueueLevelRejectsUnwritableOutputs() {
     const auto context = CreateContext();
     auto* const invalidOutput = reinterpret_cast<std::uint32_t*>(0x10);
@@ -447,7 +491,9 @@ int main(int argc, char** argv) {
     OversizedGrainIsRefused();
     BadGuestPointersAreRefused();
     UncreatedContextIsInvalid();
+    ContextZeroTakesPushAndAdvance();
     ContextAttributesNullList();
+    QueueLevelRequiresAnOutput();
     QueueLevelRejectsUnwritableOutputs();
     DestroyedContextIsInvalid();
     std::filesystem::remove(path);

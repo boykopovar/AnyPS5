@@ -35,6 +35,13 @@ void ClearPooledTail(void* mapping, std::size_t size, VkDeviceSize mappedBytes, 
 }
 
 #endif
+VkResult NoteLoss(const Context& context, VkResult result) {
+    if (result != VK_ERROR_DEVICE_LOST) return result;
+    const auto* recorder = context.recorder != nullptr ? context.recorder : Recorder::Active();
+    if (recorder != nullptr && recorder->Device() == context.device) recorder->NoteDeviceLost();
+    return result;
+}
+
 bool TransferOnlyUsage(VkBufferUsageFlags usage) {
     return usage != 0 && (usage & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) == 0;
 }
@@ -527,7 +534,7 @@ void CommandBatch::release() noexcept {
             const QueueAccess access(context.queue);
             result = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
         }
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
+        if (NoteLoss(context, result) != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
     }
     if (commands) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
     if (fence) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
@@ -566,10 +573,10 @@ void CommandBatch::Submit() {
     submission.commandBufferCount = 1;
     submission.pCommandBuffers = &commands;
     timing.Mark("command_end");
-    DestroyDeferredAtIdle(context);
+    Check(NoteLoss(context, DestroyDeferredAtIdle(context)), "vkQueueWaitIdle before graphics submit");
     {
         const QueueAccess access(context.queue);
-        Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence), "vkQueueSubmit graphics");
+        Check(NoteLoss(context, context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence)), "vkQueueSubmit graphics");
     }
     pending = true;
     submitted = true;
@@ -594,7 +601,7 @@ void CommandBatch::Wait() {
     }
     timing.Mark("fence_wait");
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) pending = false;
-    Check(result, "vkWaitForFences graphics");
+    Check(NoteLoss(context, result), "vkWaitForFences graphics");
     ReleaseStandalone();
     if (!validationChecked) {
         validationChecked = true;
