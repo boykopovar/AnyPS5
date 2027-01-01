@@ -365,11 +365,26 @@ bool ImportStaysWatched(const AgcDriver::Graphics::Context& context) {
     return watched;
 }
 
+std::optional<AgcDriver::Graphics::Context> forcedWatch;
+
+class ComparedImports {
+public:
+    ComparedImports() {
+        if (forcedWatch) AgcDriver::Graphics::SetImportWatch(*forcedWatch, AgcDriver::Graphics::ImportWatch::Unwatch);
+    }
+    ~ComparedImports() {
+        if (forcedWatch) AgcDriver::Graphics::SetImportWatch(*forcedWatch, AgcDriver::Graphics::ImportWatch::Watch);
+    }
+    ComparedImports(const ComparedImports&) = delete;
+    ComparedImports& operator=(const ComparedImports&) = delete;
+};
+
 bool WatchImports(const AgcDriver::Graphics::Context& context) {
     if (context.hostImportAlignment == 0 || !AgcDriver::GuestMemory::WriteWatched()) return false;
     if (ImportStaysWatched(context)) return true;
     if (context.driverId != VK_DRIVER_ID_MESA_LLVMPIPE) return false;
     AgcDriver::Graphics::SetImportWatch(context, AgcDriver::Graphics::ImportWatch::Watch);
+    forcedWatch = context;
     return ImportStaysWatched(context);
 }
 
@@ -512,10 +527,13 @@ enum class Late { None, DuringStore };
 bool StepsAgree(const Surface& image, bool requireWatch, const char* name, const Steps& steps, const Steps& between = {}, Late late = Late::None) {
     const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
     GuestSurface settled;
-    for (const auto& step : steps) {
-        step(settled.Data());
-        StorageTexture::FlushAllPending("test");
-        Read(settled.Data(), bytes);
+    {
+        const ComparedImports compared;
+        for (const auto& step : steps) {
+            step(settled.Data());
+            StorageTexture::FlushAllPending("test");
+            Read(settled.Data(), bytes);
+        }
     }
     GuestSurface surface;
     lateStored = false;
@@ -614,6 +632,7 @@ int main(int argc, char** argv) {
             if (watchedImports) {
                 AgcDriver::DriverDetail::DriverTestAccess::UseDevice(device);
                 if (!WatchImports(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) {
+                    forcedWatch.reset();
                     AgcDriverShutdown_nid_postfix();
                     std::puts("skipped, the driver compares host imports on this device instead of watching them, so no page was split");
                     return VulkanTestSkipped;
@@ -659,11 +678,13 @@ int main(int argc, char** argv) {
         }
         for (const bool unmapped : {false, true}) DropsAtNextBind(requireWarning, unmapped);
         importer.reset();
+        forcedWatch.reset();
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
+        forcedWatch.reset();
         AgcDriverShutdown_nid_postfix();
         return 1;
     }

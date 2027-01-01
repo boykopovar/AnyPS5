@@ -2876,6 +2876,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_kqueue guest_kqueue_cleared_race guest_kqueue_edges PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(guest_kqueue_interrupted_pipe_tests ${LIBS_INCLUDE_DIR}/tests/GuestKqueueInterruptedPipe.cpp)
+        target_include_directories(guest_kqueue_interrupted_pipe_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_kqueue_interrupted_pipe_tests PRIVATE libkernel libc ${CMAKE_DL_LIBS})
+        add_test(NAME guest_kqueue_interrupted_pipe COMMAND guest_kqueue_interrupted_pipe_tests)
+        set_tests_properties(guest_kqueue_interrupted_pipe PROPERTIES TIMEOUT 20)
+    endif()
     add_test_executable(guest_socket_descriptors_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketDescriptors.cpp)
     target_include_directories(guest_socket_descriptors_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_socket_descriptors_tests PRIVATE libkernel libc)

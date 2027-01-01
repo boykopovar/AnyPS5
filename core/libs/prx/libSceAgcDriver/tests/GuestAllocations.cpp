@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include <cstring>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <stdexcept>
 #include <memory>
@@ -266,6 +267,21 @@ void listedRangeTests() {
     Require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().empty(), "removed ranges remain listed");
 }
 
+struct PinnedWait {
+    GuestAllocations::Lease::Ranges held;
+    std::chrono::milliseconds firstRound{0};
+    int releasedAt = 0;
+    int rounds = 0;
+};
+
+PinnedWait pinnedWait;
+
+bool answerPinnedWait(std::uintptr_t, std::size_t) {
+    if (++pinnedWait.rounds == 1) std::this_thread::sleep_for(pinnedWait.firstRound);
+    if (pinnedWait.rounds == pinnedWait.releasedAt) pinnedWait.held.clear();
+    return false;
+}
+
 }
 
 void RunGuestLeaseWaitTests() {
@@ -316,6 +332,39 @@ void RunGuestLeaseWaitTests() {
     Require(excluded, "a lease taken during an unmap wait listed the range being unmapped");
     if (failure) std::rethrow_exception(failure);
     Require(unmapped, "waiting unmap did not resume after the lease was released");
+}
+
+void RunGuestPinWaiterTests() {
+    const auto before = std::chrono::steady_clock::now();
+    const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+    const auto leastLimit = deadline - std::chrono::steady_clock::now();
+    const auto shortRound = std::chrono::milliseconds(0);
+    const auto longRound = std::chrono::ceil<std::chrono::milliseconds>(deadline - before) + std::chrono::milliseconds(50);
+    std::array<std::byte, 64> memory{};
+    struct Restore {
+        ~Restore() { GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr); }
+    } restore;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&answerPinnedWait);
+    GuestAllocations::Mutation mutation;
+    const auto removed = [&](std::chrono::milliseconds firstRound, int releasedAt) {
+        mutation.Add(memory.data(), memory.size(), true, true, true);
+        pinnedWait = {{mutation.Lookup(reinterpret_cast<std::uintptr_t>(memory.data()))}, firstRound, releasedAt};
+        try {
+            mutation.Remove(memory.data());
+        } catch (const std::runtime_error&) {
+            pinnedWait.held.clear();
+            mutation.Remove(memory.data());
+            return false;
+        }
+        return true;
+    };
+    for (const int releasedAt : {2, 512}) Require(removed(longRound, releasedAt), "a wait failed after one round of the driver that outlasted its limit");
+    Require(!removed(longRound, 0) && pinnedWait.rounds == 512, "a wait past its limit did not fail after the driver's 512th round");
+    Require(removed(shortRound, 1024), "a wait failed before its limit because the driver answered often");
+    Require(removed(longRound, 2), "a wait counted the rounds of an earlier wait of its mutation");
+    const auto started = std::chrono::steady_clock::now();
+    Require(!removed(shortRound, 0), "a wait for a lease the driver never drops did not fail");
+    Require(std::chrono::steady_clock::now() - started >= leastLimit, "a wait for a lease the driver never drops failed before its limit");
 }
 
 void RunGuestAllocationTests() {
