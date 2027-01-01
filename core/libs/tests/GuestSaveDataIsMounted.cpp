@@ -28,7 +28,7 @@ void TestUninitializedState() {
     SaveDataMountPoint point{};
     std::memcpy(point.data, "uninit", sizeof("uninit"));
     SaveDataMountInfo info{};
-    Require(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotMounted);
+    Require(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized);
     Require(sceSaveDataUmount2(0, &point) == SaveDataErrorNotInitialized);
 }
 

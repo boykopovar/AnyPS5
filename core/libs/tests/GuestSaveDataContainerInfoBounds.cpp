@@ -35,7 +35,7 @@ void TestUninitializedBounds() {
     SaveDataMountPoint point{};
     std::memcpy(point.data, "uninit_cont", sizeof("uninit_cont"));
     SaveDataMountInfo info{};
-    Require(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotMounted);
+    Require(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized);
     Require(sceSaveDataGetMountInfo(nullptr, &info) == SaveDataErrorParameter);
     Require(sceSaveDataGetMountInfo(&point, nullptr) == SaveDataErrorParameter);
 

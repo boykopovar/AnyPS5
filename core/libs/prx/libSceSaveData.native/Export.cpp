@@ -1829,6 +1829,7 @@ static int getMountInfo(const SaveDataMountPoint* mount_point, SaveDataMountInfo
     }
     if (tracePoint != nullptr) *tracePoint = localPoint.data;
     std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     const int slot = find_slot_by_mount_point(localPoint.data);
     if (slot == -1) {
         return SAVE_DATA_ERROR_NOT_MOUNTED;

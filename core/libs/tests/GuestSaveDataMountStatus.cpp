@@ -108,7 +108,7 @@ void CheckUnmountedCalls() {
     Check(sceSaveDataGetMountInfo(nullptr, &info) == SaveDataErrorParameter, "getMountInfo null point is PARAMETER");
     Check(sceSaveDataGetMountInfo(reinterpret_cast<const SaveDataMountPoint*>(0x10), &info) == SaveDataErrorParameter, "getMountInfo unmapped point is PARAMETER");
     Check(sceSaveDataGetMountInfo(&point, nullptr) == SaveDataErrorParameter, "getMountInfo null info is PARAMETER");
-    Check(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotMounted, "getMountInfo unmounted point is NOT_MOUNTED");
+    Check(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized, "getMountInfo unmounted point before initialize is NOT_INITIALIZED");
     Check(sceSaveDataGetParam(nullptr, 1, buf, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam null point is PARAMETER");
     Check(sceSaveDataGetParam(reinterpret_cast<const SaveDataMountPoint*>(0x10), 1, buf, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam unmapped point is PARAMETER");
     Check(sceSaveDataGetParam(&point, 1, nullptr, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam null buf is PARAMETER");
@@ -196,6 +196,12 @@ void CheckCallsWithoutInitialize(const std::string& when) {
     SaveDataMountPoint point{};
     std::memcpy(point.data, "/savedata0", sizeof("/savedata0"));
     Check(sceSaveDataUmount(&point) == SaveDataErrorNotInitialized, "umount " + when + " is NOT_INITIALIZED");
+    SaveDataMountInfo info{};
+    std::memset(&info, 0x5A, sizeof(info));
+    SaveDataMountInfo unfilled{};
+    std::memcpy(&unfilled, &info, sizeof(info));
+    Check(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized, "getMountInfo " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&info, &unfilled, sizeof(info)) == 0, "getMountInfo " + when + " leaves the result");
     SaveDataCommitParam commit{};
     Check(sceSaveDataCommit(&commit) == SaveDataErrorNotInitialized, "commit " + when + " is NOT_INITIALIZED");
 }
