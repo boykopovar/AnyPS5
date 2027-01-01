@@ -86,6 +86,29 @@ void CheckInvalid() {
     Require(OBJ_txt2obj_nid_postfix(nullptr, 1) == nullptr);
 }
 
+void CheckArcSyntax() {
+    constexpr std::array<unsigned char, 2> small{0x2a, 0x03};
+    for (const char* text : {"1 2 3", "01.2.3"}) {
+        auto* object = OBJ_txt2obj_nid_postfix(text, 1);
+        Require(object != nullptr);
+        Require(SameData(object, small));
+        ASN1_OBJECT_free_nid_postfix(object);
+    }
+
+    struct Rejected {
+        const char* text;
+        std::uint64_t reason;
+    };
+    for (const Rejected rejected : {Rejected{"", 187}, {"1", 138}, {"1.", 187}, {" 1.2", 187}, {"1.2 ", 131}, {"1.2 3", 131},
+                                    {"3.2", 122}, {"0.40", 147}, {"1.40", 147}, {"00.1", 187}, {"1.00.2", 187}, {"1.2.x", 130},
+                                    {"x.2", 131}, {"2.184467440737095516150", 155}}) {
+        ERR_clear_error_nid_postfix();
+        Require(OBJ_txt2obj_nid_postfix(rejected.text, 1) == nullptr);
+        Require(ERR_get_error_nid_postfix() == (0x0dfff000u | rejected.reason));
+        Require(ERR_get_error_nid_postfix() == 0);
+    }
+}
+
 void CheckAddedNames() {
     OBJ_cleanup_nid_disambig1_nid_postfix();
     ERR_clear_error_nid_postfix();
@@ -153,6 +176,7 @@ int main() {
     CheckNumeric();
     CheckNames();
     CheckInvalid();
+    CheckArcSyntax();
     CheckAddedNames();
     std::puts("libSceLibreSsl3 OBJ_txt2obj tests passed");
 }

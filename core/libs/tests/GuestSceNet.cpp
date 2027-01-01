@@ -1897,13 +1897,7 @@ static void CheckMessages(int receiver, int sender, const std::array<std::uint8_
     NetMsghdr with_control = send;
     with_control.control = control;
     with_control.control_length = sizeof(control);
-    bool threw = false;
-    try {
-        sceNetSendmsg(sender, &with_control, 0);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    Require(Failed(sceNetSendmsg(sender, &with_control, 0), 22));
 }
 
 static void CheckOverlappingReceiveVectors(int receiver, int sender, const std::array<std::uint8_t, 16>& address) {

@@ -22,6 +22,7 @@ int DuplicateTo(int descriptor, int target);
 int Close(int descriptor);
 void Forget(int descriptor);
 bool IsOpen(int descriptor);
+bool Transfers(int descriptor);
 bool Releasing(int descriptor);
 int Family(int descriptor);
 int Type(int descriptor);

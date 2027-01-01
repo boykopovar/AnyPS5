@@ -111,6 +111,7 @@ constexpr std::uint32_t FlagNotAfterCheck = 0x8;
 constexpr std::uint32_t FlagNotBeforeCheck = 0x10;
 constexpr std::uint32_t FlagKnownCaCheck = 0x20;
 constexpr std::uint32_t VerifyOptionMask = 0x3f;
+constexpr std::uint32_t DisableVerifyOptionMask = VerifyOptionMask | 0x2000;
 constexpr std::uint32_t InitialVerifyOptions = FlagServerVerify | FlagCnCheck | FlagKnownCaCheck;
 
 constexpr std::int64_t TicksPerSecond = 1000000;
@@ -1348,7 +1349,7 @@ int APS5_VABI sceSslDisableVerifyOption(int sslConnectionId, std::uint32_t optio
     std::lock_guard lock(State().mutex);
     auto* connection = FindConnection(sslConnectionId);
     if (!connection) return ErrorInvalidId;
-    if (option & ~VerifyOptionMask) return ErrorInvalidValue;
+    if (option & ~DisableVerifyOptionMask) return ErrorInvalidValue;
     connection->verifyOptions &= ~option;
     return 0;
 }

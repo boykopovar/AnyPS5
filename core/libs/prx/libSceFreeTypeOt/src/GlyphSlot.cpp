@@ -7,9 +7,12 @@
 #include "prx/libSceFreeTypeOt/include/GlyphSlot.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 
 using namespace FreeType;
 
@@ -38,39 +41,49 @@ GuestMemoryRec* FaceMemory(const GuestGlyphSlotRec& slot, const char* function) 
     return static_cast<GuestMemoryRec*>(guestFace.memory);
 }
 
-bool FreeOwned(GuestMemoryRec* memory, GuestGlyphSlotRec* slot, GuestGlyphSlotRec& guestSlot, const char* function) {
-    if (guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(function);
-    std::uint8_t* cleared = nullptr;
+struct BitmapRelease {
+    using Active = HostThreadSlot<const BitmapRelease*, struct BitmapReleaseTag>;
+    const GuestGlyphSlotRec* slot;
+    const BitmapRelease* previous;
+
+    explicit BitmapRelease(const GuestGlyphSlotRec* target) : slot(target), previous(Active::Get()) { Active::Set(this); }
+    ~BitmapRelease() { Active::Set(previous); }
+    BitmapRelease(const BitmapRelease&) = delete;
+    BitmapRelease& operator=(const BitmapRelease&) = delete;
+};
+
+bool FreeOwned(GuestMemoryRec* memory, GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& guestSlot, std::uint8_t* replacement) {
+    for (auto* release = BitmapRelease::Active::Get(); release; release = release->previous) {
+        if (release->slot == slot) return false;
+    }
     const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &cleared, sizeof(cleared));
+    const GuestArena::HostWrite write(&slot->bitmap.buffer, sizeof(replacement));
+    const bool writable = write.Open() && GuestWritable_nid_no_patch(&slot->bitmap.buffer, sizeof(replacement));
     errno = savedErrno;
-    if (!written) return false;
-    OtMemFree(memory, guestSlot.bitmap.buffer);
-    guestSlot.bitmap.buffer = nullptr;
+    if (!writable) return false;
+    if (guestSlot.bitmap.buffer) {
+        const BitmapRelease release(slot);
+        OtMemFree(memory, guestSlot.bitmap.buffer);
+    }
+    std::memcpy(&slot->bitmap.buffer, &replacement, sizeof(replacement));
     return true;
 }
 
-bool FreeBitmap(GuestGlyphSlotRec* slot, GuestGlyphSlotRec& guestSlot, const char* function) {
+void ReplaceBitmap(GuestGlyphSlotRec* slot, const GuestGlyphSlotRec& guestSlot, std::uint8_t* replacement, const char* function) {
     GuestSlotInternalRec* internal = Internal(guestSlot);
     if (internal && (internal->flags & GlyphOwnBitmap)) {
         GuestMemoryRec* memory = FaceMemory(guestSlot, function);
         if (guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(function);
-        std::uint8_t* cleared = nullptr;
         const int savedErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &cleared, sizeof(cleared));
+        const GuestArena::HostWrite write(&internal->flags, sizeof(internal->flags));
+        const bool writable = write.Open() && GuestWritable_nid_no_patch(&internal->flags, sizeof(internal->flags));
         errno = savedErrno;
-        if (!written) return false;
-        OtMemFree(memory, guestSlot.bitmap.buffer);
-        guestSlot.bitmap.buffer = nullptr;
-        internal->flags &= ~GlyphOwnBitmap;
-        return true;
+        if (writable && FreeOwned(memory, slot, guestSlot, replacement)) internal->flags &= ~GlyphOwnBitmap;
+        return;
     }
-    std::uint8_t* cleared = nullptr;
     const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &cleared, sizeof(cleared));
+    GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &replacement, sizeof(replacement));
     errno = savedErrno;
-    if (written) guestSlot.bitmap.buffer = nullptr;
-    return written;
 }
 
 bool DriverOf(
@@ -165,7 +178,7 @@ void SlotDoneWithDriver(
     if (!slot || !CopySlotIn(slot, guestSlot)) return;
     GuestMemoryRec* memory = guestDriver.root_memory;
     if (guestClazz.done_slot) guestClazz.done_slot(slot);
-    FreeBitmap(slot, guestSlot, function);
+    ReplaceBitmap(slot, guestSlot, nullptr, function);
     GuestSlotInternalRec* internal = Internal(guestSlot);
     if (!internal) return;
     bool usesOutlines = false;
@@ -302,32 +315,13 @@ int APS5_VABI FT_New_GlyphSlot_nid_postfix(GuestFaceRec* face, GuestGlyphSlotRec
 void APS5_VABI ft_glyphslot_free_bitmap_nid_postfix(GuestGlyphSlotRec* slot) {
     if (!slot) GuestFault_nid_no_patch(__func__);
     GuestGlyphSlotRec guestSlot{};
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&guestSlot, slot, sizeof(guestSlot));
-    errno = savedErrno;
-    if (!copied) return;
-    FreeBitmap(slot, guestSlot, __func__);
+    if (CopySlotIn(slot, guestSlot)) ReplaceBitmap(slot, guestSlot, nullptr, __func__);
 }
 
 void APS5_VABI ft_glyphslot_set_bitmap_nid_postfix(GuestGlyphSlotRec* slot, std::uint8_t* buffer) {
     if (!slot) GuestFault_nid_no_patch(__func__);
     GuestGlyphSlotRec guestSlot{};
-    const int readErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&guestSlot, slot, sizeof(guestSlot));
-    errno = readErrno;
-    if (!copied) return;
-    GuestSlotInternalRec* internal = Internal(guestSlot);
-    const bool owned = internal && (internal->flags & GlyphOwnBitmap);
-    GuestMemoryRec* memory = owned ? FaceMemory(guestSlot, __func__) : nullptr;
-    if (owned && guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(__func__);
-    const int writeErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &buffer, sizeof(buffer));
-    errno = writeErrno;
-    if (!written) return;
-    if (owned) {
-        OtMemFree(memory, guestSlot.bitmap.buffer);
-        internal->flags &= ~GlyphOwnBitmap;
-    }
+    if (CopySlotIn(slot, guestSlot)) ReplaceBitmap(slot, guestSlot, buffer, __func__);
 }
 
 int APS5_VABI ft_glyphslot_alloc_bitmap_nid_postfix(GuestGlyphSlotRec* slot, std::uint64_t size) {
@@ -343,7 +337,8 @@ int APS5_VABI ft_glyphslot_alloc_bitmap_nid_postfix(GuestGlyphSlotRec* slot, std
     GuestSlotInternalRec* internal = Internal(guestSlot);
     const bool owned = (internal->flags & GlyphOwnBitmap) != 0;
     if (owned) {
-        if (!FreeOwned(memory, slot, guestSlot, function)) return InvalidArgument;
+        if (guestSlot.bitmap.buffer && !memory) GuestFault_nid_no_patch(function);
+        if (!FreeOwned(memory, slot, guestSlot, nullptr)) return InvalidArgument;
     }
     const auto bytes = static_cast<std::int64_t>(size);
     if (bytes > 0 && !memory) GuestFault_nid_no_patch(function);
