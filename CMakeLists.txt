@@ -442,9 +442,20 @@ if(BUILD_TESTING)
     add_test(NAME shader_image_overwrite_proof COMMAND shader_image_overwrite_proof_tests)
     set_tests_properties(shader_image_overwrite_proof PROPERTIES TIMEOUT 20)
     file(GLOB shaderDecoderSources CONFIGURE_DEPENDS core/shader/recompiler/RdnaDecoder/src/*.cpp)
+    add_library(rdna_decoder_host_test_objects OBJECT EXCLUDE_FROM_ALL ${shaderDecoderSources})
+    target_include_directories(rdna_decoder_host_test_objects PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/libs
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/IntermediateRepresentation/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include)
+    set_target_properties(rdna_decoder_host_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+    if(MINGW)
+        target_compile_options(rdna_decoder_host_test_objects PRIVATE -fasynchronous-unwind-tables)
+    endif()
     add_test_executable(shader_decoder_llvm_reference_tests
         core/shader/recompiler/tests/DecoderLlvmReference.cpp
-        ${shaderDecoderSources})
+        $<TARGET_OBJECTS:rdna_decoder_host_test_objects>)
     target_include_directories(shader_decoder_llvm_reference_tests PRIVATE
         core/libs
         core/shader/recompiler
