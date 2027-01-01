@@ -133,6 +133,15 @@ void TestWholeBufferViewRoundsTheLengthDown() {
     JSGlobalContextRelease(ctx);
 }
 
+void TestResizedBuffersGiveTheCurrentLength() {
+    JSGlobalContextRef ctx = JSGlobalContextCreate(nullptr);
+    RequireView(ctx, EvalObject(ctx, "var grown = new Uint8Array(new ArrayBuffer(2, {maxByteLength: 8})); grown.buffer.resize(6); grown"), 6, 6, 0);
+    RequireView(ctx, EvalObject(ctx, "var shrunk = new Uint16Array(new ArrayBuffer(8, {maxByteLength: 8}), 2); shrunk.buffer.resize(7); shrunk"), 2, 4, 2);
+    RequireView(ctx, EvalObject(ctx, "var fixed = new Uint8Array(new ArrayBuffer(8, {maxByteLength: 8}), 1, 3); fixed.buffer.resize(4); fixed"), 3, 3, 1);
+    RequireView(ctx, EvalObject(ctx, "fixed.buffer.resize(3); fixed"), 0, 0, 0);
+    JSGlobalContextRelease(ctx);
+}
+
 void TestBufferArgumentMessage() {
     JSGlobalContextRef ctx = JSGlobalContextCreate(nullptr);
     JSObjectRef plain = EvalObject(ctx, "({})");
@@ -263,6 +272,7 @@ void TestDetachedBuffersGiveNoException() {
 
 int main() {
     TestWholeBufferViewRoundsTheLengthDown();
+    TestResizedBuffersGiveTheCurrentLength();
     TestBufferArgumentMessage();
     TestArrayBufferGettersDeclineQuietly();
     TestDataViewAnswersTheViewGetters();
