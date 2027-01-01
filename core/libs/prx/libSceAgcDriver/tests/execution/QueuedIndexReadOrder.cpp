@@ -56,7 +56,7 @@ constexpr std::uint32_t ImageHeight = 120;
 constexpr std::uint8_t Sentinel = 0xc7;
 constexpr std::uint32_t DepthInfo32Float = 3u | (24u << 4u);
 constexpr std::uint32_t DepthTestAlwaysAndWrite = 0x76u;
-constexpr float DrawnDepth = 0.5f;
+constexpr float DrawnDepth = 1.0f;
 constexpr std::uint32_t DepthInfo16Unorm = 1u | (24u << 4u);
 constexpr std::uint32_t StencilInfo8 = 1u | (24u << 4u);
 constexpr std::uint8_t DrawnStencil = 0x5b;
@@ -535,7 +535,7 @@ std::string PacketStoreLoss(DrawnPlane kind, const char* packet, PacketPlace pla
     AgcDriverWaitIdle_nid_postfix();
     std::vector<std::uint32_t> plane(Block / sizeof(std::uint32_t));
     AgcDriver::GuestMemory::Read(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Copied)), std::as_writable_bytes(std::span(plane)));
-    const auto drawnWord = kind == DrawnPlane::Depth32 ? std::bit_cast<std::uint32_t>(DrawnDepth) : kind == DrawnPlane::Depth16 ? 0x80008000u : DrawnStencil * 0x01010101u;
+    const auto drawnWord = kind == DrawnPlane::Depth32 ? std::bit_cast<std::uint32_t>(DrawnDepth) : kind == DrawnPlane::Depth16 ? 0xffffffffu : DrawnStencil * 0x01010101u;
     const auto texelBytes = kind == DrawnPlane::Depth32 ? 4u : kind == DrawnPlane::Depth16 ? 2u : 1u;
     const auto covered = std::min<std::size_t>(Block, static_cast<std::size_t>(Width) * Height * texelBytes) / sizeof(std::uint32_t);
     const auto drawn = static_cast<std::size_t>(std::count(plane.begin(), plane.end(), drawnWord));
@@ -603,7 +603,7 @@ int main() {
         Register(PixelStoreShader, PixelStoreCode.data(), sizeof(PixelStoreCode), 1);
         std::memset(Pool, Sentinel, PoolBytes);
         std::memcpy(Pool, Indices.data(), Indices.size() * sizeof(std::uint32_t));
-        for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {Negative[i], Negative[i], Negative[i], 0.0f}};
+        for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], DrawnDepth, 1.0f}, {Negative[i], Negative[i], Negative[i], 0.0f}};
         std::memcpy(Pool + VertexOffset, Vertices.data(), sizeof(Vertex) * Vertices.size());
 
         const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
