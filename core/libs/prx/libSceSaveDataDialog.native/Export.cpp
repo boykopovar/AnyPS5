@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libSceSaveDataDialog.native/SaveDataDialog.hpp"
@@ -123,6 +124,7 @@ int APS5_VABI sceSaveDataDialogOpen(const void* param) {
  }
  char dir_name[sizeof(g_dir_name)] = {};
  if (items.dir_names != nullptr) {
+  const char* preferred = p.mode == SAVE_DATA_DIALOG_MODE_LIST ? std::getenv("ANYPS5_SAVEDATA_DIALOG_DIR") : nullptr;
   for (std::uint32_t i = 0; i < items.dir_names_num; i++) {
    SaveDataDirName name{};
    if (!GuestCopyIn_nid_no_patch(&name, &items.dir_names[i], sizeof(name))) {
@@ -134,8 +136,9 @@ int APS5_VABI sceSaveDataDialogOpen(const void* param) {
      errno = savedErrno;
      return SAVE_DATA_DIALOG_ERROR_ARG_NULL;
     }
-    std::snprintf(dir_name, sizeof(dir_name), "%s", name.data);
-    break;
+    const bool match = preferred != nullptr && std::strcmp(preferred, name.data) == 0;
+    if (dir_name[0] == '\0' || match) std::snprintf(dir_name, sizeof(dir_name), "%s", name.data);
+    if (preferred == nullptr || *preferred == '\0' || match) break;
    }
   }
  }

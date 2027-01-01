@@ -12,7 +12,7 @@ CHECK = "Import resolution evidence"
 API_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError)
 SOURCES = ("core/relinker/", "core/libs/nid/")
 TOOLS = ("tools/import_audit.py", "tools/nid_names.py")
-WIRING = {".github/workflows/build.yml", "CMakeLists.txt", "core/relinker/CMakeLists.txt",
+WIRING = {".github/workflows/build.yml", ".github/workflows/build-linux.yml", "CMakeLists.txt", "core/relinker/CMakeLists.txt",
           "tools/tests/test_import_audit.py",
           *(f"core/relinker/relinker/tests/{name}.py" for name in (
               "guest_import_fixtures", "test_guest_deferred_dependencies", "test_guest_import_audit",
@@ -24,6 +24,7 @@ WORKFLOWS = {
 }
 JOBS = {
     "linux": ("Linux", "linux"),
+    "linux / linux": ("Linux", "linux"),
     "windows": ("Windows", "windows-latest"),
     "relinker (ubuntu-latest, g++)": ("Linux", "ubuntu-latest"),
     "relinker (windows-latest, g++)": ("Windows", "windows-latest"),

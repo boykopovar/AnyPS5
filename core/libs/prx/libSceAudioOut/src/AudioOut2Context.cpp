@@ -46,6 +46,7 @@ static constexpr std::uint32_t MAX_GRAIN = AUDIO_OUT2_SAMPLE_RATE * MAX_QUEUED_M
 // A blocking push on a full queue gives up after this long.
 static constexpr std::chrono::milliseconds FULL_WAIT_TIMEOUT{200};
 static constexpr std::chrono::milliseconds FULL_WAIT_STEP{1};
+static constexpr std::uint32_t FULL_ANSWERS_WITHOUT_WAIT = 64;
 static constexpr std::chrono::microseconds READ_DELAY{100};
 static constexpr std::uint16_t DEVICE_SAMPLES = 512;
 // The summed ports (a 7.1 bed folded to stereo plus the object ports) peak above full scale in the
@@ -150,13 +151,27 @@ struct QueueLevelPublisher {
     const std::unique_lock<std::mutex>& lock;
 
     ~QueueLevelPublisher() {
-        if (lock.owns_lock() && context.device != 0) PublishQueueLevel(context);
+        if (!lock.owns_lock()) return;
+        if (context.device != 0) PublishQueueLevel(context);
+        context.fullAnswers.store(0, std::memory_order_relaxed);
     }
 };
 
 static void DeviceCallback(void* userdata, Uint8* stream, int length);
 
 static constexpr auto DEFAULT_OUTPUT_CHECK = std::chrono::seconds(1);
+
+static void ResumeOutput(AudioOut2Context& context) {
+    std::lock_guard lock(context.lock);
+    if (!context.fallbackOutputEnd) return;
+    using Frames = std::chrono::duration<std::int64_t, std::ratio<1, AUDIO_OUT2_SAMPLE_RATE>>;
+    const auto remaining = std::max(*context.fallbackOutputEnd - Now(context), Clock::duration::zero());
+    const auto frames = std::chrono::ceil<Frames>(remaining).count();
+    const auto keep = std::min(context.output.size(), static_cast<std::size_t>(frames) * AUDIO_OUT2_OUTPUT_CHANNELS);
+    context.output.erase(context.output.begin(), context.output.end() - static_cast<std::ptrdiff_t>(keep));
+    if (context.output.empty()) context.priming = true;
+    context.fallbackOutputEnd.reset();
+}
 
 static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
     if (InitializeSdlAudio_nid_no_patch() < 0) {
@@ -187,6 +202,7 @@ static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
     context.followsDefaultOutput = !(requested != nullptr && name == requested);
     context.defaultOutput = context.followsDefaultOutput ? name : std::string();
     context.nextDefaultOutputCheck = Now(context) + DEFAULT_OUTPUT_CHECK;
+    ResumeOutput(context);
     SDL_PauseAudioDevice(device, 0);
     AUDIOOUT2_TRACE("SDL device %u opened: %d Hz, format 0x%x, %u channels, %u samples\n", device, obtained.freq, obtained.format, obtained.channels, obtained.samples);
     return device;
@@ -195,6 +211,8 @@ static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
 static void CloseDevice(SDL_AudioDeviceID device) {
     if (device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) SDL_CloseAudioDevice(device);
 }
+
+static void QueuePendingGrain(AudioOut2Context& context);
 
 static void UpdateMainDevice(AudioOut2Context& context) {
     if (!context.deviceBacked) return;
@@ -217,9 +235,13 @@ static void UpdateMainDevice(AudioOut2Context& context) {
         }
     }
     if (!replace) return;
+    Clock::time_point outputEnd{};
+    Clock::time_point readAt{};
     if (current != 0) {
         {
             std::lock_guard lock(context.lock);
+            outputEnd = context.playHead;
+            if (!context.pendingSince.empty()) readAt = context.pendingSince.back() + READ_DELAY;
             context.device = 0;
             context.publishedQueueLevel.store(UNPUBLISHED_QUEUE_LEVEL, std::memory_order_release);
         }
@@ -228,8 +250,15 @@ static void UpdateMainDevice(AudioOut2Context& context) {
     context.defaultOutput.clear();
     context.hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     const auto device = OpenDevice(context);
+    if (device == 0 && current != 0) std::this_thread::sleep_until(readAt);
     std::lock_guard lock(context.lock);
-    if (device == 0) context.nextDeviceRetry = Now(context) + DEFAULT_OUTPUT_CHECK;
+    if (device == 0) {
+        if (current != 0) {
+            while (!context.pendingGrains.empty()) QueuePendingGrain(context);
+            context.fallbackOutputEnd = outputEnd;
+        }
+        context.nextDeviceRetry = Now(context) + DEFAULT_OUTPUT_CHECK;
+    }
     context.device = device;
 }
 
@@ -377,33 +406,47 @@ static void TraceSummary(AudioOut2Context& context, Clock::time_point now) {
     context.summaryPeak = 0.0f;
 }
 
-static Clock::time_point WaitForRoom(AudioOut2Context& context, std::unique_lock<std::mutex>& lock) {
+static void WaitOneStep([[maybe_unused]] bool timerOnly) {
     constexpr auto stepUs = std::chrono::microseconds(FULL_WAIT_STEP).count();
+#ifdef _WIN32
+    if (timerOnly) {
+        PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), stepUs * 10ULL);
+        return;
+    }
+#endif
+    PreciseSleepUs(stepUs);
+}
+
+static Clock::time_point WaitForRoom(AudioOut2Context& context, std::unique_lock<std::mutex>& lock) {
     auto now = Now(context);
     const auto waitStart = now;
     while (!context.destroyed && QueueLevel(context, now) >= context.queueCapacity && now - waitStart <= FULL_WAIT_TIMEOUT) {
-#ifdef _WIN32
         const bool timerOnly = context.device != 0;
-#endif
         lock.unlock();
-#ifdef _WIN32
-        if (timerOnly) {
-            PreciseSleepWaitableTimerWithHandle(PreciseWaitThreadTimer(), stepUs * 10ULL);
-        } else
-#endif
-        {
-            PreciseSleepUs(stepUs);
-        }
+        WaitOneStep(timerOnly);
         lock.lock();
         now = Now(context);
     }
     return now;
 }
 
+static void WaitAfterFullAnswers(const AudioOut2Context& context) {
+    if (context.fullAnswers.load(std::memory_order_relaxed) < FULL_ANSWERS_WITHOUT_WAIT) return;
+    const int savedErrno = errno;
+    WaitOneStep(true);
+    errno = savedErrno;
+}
+
+static void CountAnswer(AudioOut2Context& context, std::uint32_t level) {
+    if (level < context.queueCapacity) context.fullAnswers.store(0, std::memory_order_relaxed);
+    else if (context.fullAnswers.load(std::memory_order_relaxed) < FULL_ANSWERS_WITHOUT_WAIT) context.fullAnswers.fetch_add(1, std::memory_order_relaxed);
+}
+
 extern "C" {
 
 int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
     const AudioOutCall call;
+    if (ctx == 0) return 0;
     const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     std::unique_lock lock(context->lock);
@@ -418,11 +461,9 @@ int APS5_VABI sceAudioOut2ContextAdvance(AudioOut2ContextHandle ctx) try {
         }
         context->advancedMode = true;
     }
-    if (context->advancedMode) {
-        if (context->device == 0 && context->advancedGrains.size() >= context->queueCapacity) context->advancedGrains.pop_front();
-        context->advancedGrains.push_back(AudioOut2CaptureGrain(*context, true));
-        context->grainReady.notify_one();
-    }
+    if (context->device == 0 && context->advancedGrains.size() >= context->queueCapacity) context->advancedGrains.pop_front();
+    context->advancedGrains.push_back(AudioOut2CaptureGrain(*context, true));
+    context->grainReady.notify_one();
     context->advances++;
     context->summaryAdvances++;
     if (context->advances <= CALL_TRACE_FULL) AUDIOOUT2_TRACE("t=%.3f Advance ctx %p (pushes so far %llu)\n", AudioOut2TraceSeconds(), static_cast<void*>(context.get()), static_cast<unsigned long long>(context->pushes));
@@ -441,6 +482,7 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
         CloseDevice(unused->device);
         delete unused;
     });
+    context->hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     context->padSpeakerFallbackGain = padSpeakerFallbackGain;
     context->grain = guestParams.num_grains ? guestParams.num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
     context->queueCapacity = std::min(std::max(guestParams.queue_depth, 1u), UNPUBLISHED_QUEUE_LEVEL - 2) + 1;
@@ -493,9 +535,10 @@ int APS5_VABI sceAudioOut2ContextDestroy(AudioOut2ContextHandle ctx) try {
     LibcAwaitExit_nid_postfix();
 }
 
-int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
+static int GetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue, bool requireOutput) {
     const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (requireOutput && !queue_level && !available_queue) return static_cast<int>(0x80268001);
     const auto copyOutput = [](std::uint32_t* destination, std::uint32_t value) {
         if (!destination) return true;
         const int savedErrno = errno;
@@ -503,9 +546,11 @@ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint3
         errno = savedErrno;
         return copied;
     };
+    WaitAfterFullAnswers(*context);
     if (context->deviceBacked && !AudioOut2TraceEnabled()) {
         const auto level = context->publishedQueueLevel.load(std::memory_order_acquire);
         if (level != UNPUBLISHED_QUEUE_LEVEL) {
+            CountAnswer(*context, level);
             if (!copyOutput(queue_level, level) || !copyOutput(available_queue, context->queueCapacity - level))
                 return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
             return 0;
@@ -513,6 +558,7 @@ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint3
     }
     std::lock_guard lock(context->lock);
     const auto level = std::min(context->queueCapacity, QueueLevel(*context, Now(*context)) + static_cast<std::uint32_t>(context->advancedGrains.size()));
+    CountAnswer(*context, level);
     if (!copyOutput(queue_level, level) || !copyOutput(available_queue, context->queueCapacity - level))
         return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     context->queueLevelPolls++;
@@ -521,8 +567,17 @@ int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint3
     return 0;
 }
 
+int APS5_VABI sceAudioOut2ContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
+    return GetQueueLevel(ctx, queue_level, available_queue, true);
+}
+
+int APS5_VABI sceAudioOut2LoContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
+    return GetQueueLevel(ctx, queue_level, available_queue, false);
+}
+
 int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t blocking) try {
     const AudioOutCall call;
+    if (ctx == 0) return 0;
     const auto context = AudioOut2FindContext(ctx);
     if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     UpdateMainDevice(*context);
@@ -547,8 +602,9 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
     context->queued++;
     context->playHead += GrainDuration(*context);
     UpdatePadDevice(*context, now);
-    auto grain = context->advancedMode ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
-    if (context->advancedMode) context->advancedGrains.pop_front();
+    const bool hasAdvancedGrain = !context->advancedGrains.empty();
+    auto grain = hasAdvancedGrain ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
+    if (hasAdvancedGrain) context->advancedGrains.pop_front();
     const auto mixed = static_cast<std::uint32_t>(grain.size());
     context->lastPush = Clock::now();
     if (context->device == 0) {

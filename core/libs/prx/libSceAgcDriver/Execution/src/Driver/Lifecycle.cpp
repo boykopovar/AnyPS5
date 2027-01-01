@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -278,7 +279,8 @@ void Driver::stop() {
     Graphics::ReportHostImports();
     device.Reset();
     replacedDevices.clear();
-    Graphics::FlushPipelineJournal();
+    Graphics::FlushPipelineJournalAtShutdown();
+    Graphics::ShutdownShaderRequestJournal();
     Graphics::ShutdownGuestBufferWorkers();
     Graphics::StopCompareHelpers();
     ShaderRecompiler::ShaderDiskCache::Shutdown();
@@ -358,24 +360,23 @@ void Driver::WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, 
     {
         std::unique_lock lock(mutex);
         const auto target = accepted;
+        const auto exempt = [&](std::uint64_t serial, const ReopenExemption& exemption) {
+            if (serial > target || exemption.flipHandle == handle) return false;
+            const auto other = exemption.address;
+            return exemption.bytes == 0 || (other < address ? address - other >= exemption.bytes : other - address >= bytes);
+        };
         ++idleWaiters;
         changed.wait(lock, [&] {
             if (failure != nullptr || stopping || completed >= target) return true;
             const auto finished = std::distance(completedOutOfOrder.begin(), completedOutOfOrder.upper_bound(target));
             auto pending = target - completed - static_cast<std::uint64_t>(finished);
             for (const auto& [serial, exemption] : reopenExemptions) {
-                if (serial > target) break;
-                if (exemption.flipHandle == handle) continue;
-                if (exemption.bytes != 0) {
-                    const auto other = exemption.address;
-                    const bool overlaps = other < address ? address - other < exemption.bytes : other - address < bytes;
-                    if (overlaps) continue;
-                }
-                --pending;
+                if (exempt(serial, exemption)) --pending;
             }
             return pending == 0;
         });
         --idleWaiters;
+        for (auto& [serial, exemption] : reopenExemptions) exemption.passed = exemption.passed || exempt(serial, exemption);
         rethrowFailure();
         checkStopping();
     }

@@ -179,6 +179,22 @@ class FrameDiagnosticTests(unittest.TestCase):
         counts = trace_digest.batch_delays(trace, trace.frames(None), 0)
         self.assertEqual((counts["gaps"], counts["negative_gaps"], counts["negative"]), ([], [], 273))
 
+    def test_fractional_batch_ends_at_exact_boundaries(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    dict(ph="i", name="present", ts=0),
+                                    dict(ph="i", name="present", ts=16666.667),
+                                    dict(ph="i", name="present window end", ts=33000),
+                                    dict(complete(1, "record", 9900.2, 100.1), args={"batch": 1}),
+                                    dict(complete(3, "batch", 10000.3, 100), args={"batch": 1}),
+                                    dict(complete(1, "record", 16566.567, 100.1), args={"batch": 2}),
+                                    dict(complete(3, "batch", 16666.667, 100), args={"batch": 2}),
+                                    dict(complete(3, "batch", 19900.9, 100.2), args={"batch": 3}),
+                                    dict(complete(1, "record", 20001.1, 100), args={"batch": 3})])
+        result = trace_digest.batch_delays(trace, trace.frames(None), 3)
+        self.assertEqual({row["batch"]: (row["gap_ms"], row["frame_shift"]) for row in result["gaps"]},
+                         {1: (0, 0), 2: (0, 0)})
+        self.assertEqual((result["negative"], result["gpu_finished_before_cpu"]), (1, 1))
+
     def test_frame_shift_at_present_and_capture_end(self):
         trace = trace_digest.Trace([*EVENTS, {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}}])
         trace.batched = [
@@ -2183,6 +2199,20 @@ class IntervalSchemaTests(unittest.TestCase):
                 self.write({**baseline, field: value})
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
+
+    def test_interval_drop_details(self):
+        for details in ({"trace_dropped_threads": {"worker": {"events_lost": 7}}},
+                        {"trace_dropped_threads": {"gpu": {"totals_full": True}}},
+                        {"owned_draw_counts": {"OwnedDraw.unbound": 2}},
+                        {"owned_storage_counts": {"OwnedStorage.unbound": 1}}):
+            with self.subTest(details=details):
+                record = interval_line(0, 1, 20, 1, trace_dropped=False, **details)
+                self.write(record)
+                with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4: .*disagrees? with trace_dropped"):
+                    trace_digest.load_intervals(self.path)
+                record["trace_dropped"] = True
+                self.write(record)
+                self.assertEqual(trace_digest.load_intervals(self.path), [record])
 
     def test_invalid_submits_and_gpu_write_waits_are_rejected(self):
         baseline = interval_line(0, 1, 20, 1)

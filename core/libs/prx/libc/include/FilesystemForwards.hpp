@@ -32,3 +32,12 @@ struct FilesystemForwards_nid_no_patch {
 
 extern "C" void RegisterFilesystemForwards_nid_no_patch(const FilesystemForwards_nid_no_patch* forwards);
 extern "C" const FilesystemForwards_nid_no_patch* RegisteredFilesystemForwards_nid_no_patch();
+
+struct FilesystemLinkForwards_nid_no_patch {
+    int (APS5_VABI* link)(const char*, const char*);
+    int (APS5_VABI* symlink)(const char*, const char*);
+    std::int64_t (APS5_VABI* readlink)(const char*, char*, std::size_t);
+};
+
+extern "C" void RegisterFilesystemLinkForwards_nid_no_patch(const FilesystemLinkForwards_nid_no_patch* forwards);
+extern "C" const FilesystemLinkForwards_nid_no_patch* RegisteredFilesystemLinkForwards_nid_no_patch();

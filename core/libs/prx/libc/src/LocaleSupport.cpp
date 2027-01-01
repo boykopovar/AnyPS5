@@ -93,7 +93,7 @@ GuestLocale::Facet* APS5_VABI ReleaseCopiedLocale(GuestLocale::Facet* self) {
 const GuestLocale::FacetVtable g_localeVtable{DestroyClassicLocale, DestroyClassicLocale, RetainLocale, ReleaseLocale};
 const GuestLocale::FacetVtable g_copiedLocaleVtable{DestroyCopiedLocale, DestroyCopiedLocale, RetainCopiedLocale, ReleaseCopiedLocale};
 GuestLocale::Facet* g_classicFacets[1]{};
-GuestLocale::Implementation g_classicLocale{{&g_localeVtable, 1, 0}, g_classicFacets, 1, 0, false, "C"};
+GuestLocale::Implementation g_classicLocale{{&g_localeVtable, 1, 0}, g_classicFacets, 1, 0x3f, false, "C"};
 std::atomic<GuestLocale::Implementation*> g_globalLocale{&g_classicLocale};
 
 GuestLocale::Implementation* InitializedGlobalLocale() {
@@ -4500,6 +4500,10 @@ const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch() {
     return &g_locimpVtable;
 }
 
+bool LibcOwnsLocaleVtable_nid_no_patch(const GuestLocale::FacetVtable* table) {
+    return table == &g_locimpVtable || table == &g_localeVtable || table == &g_copiedLocaleVtable;
+}
+
 GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch() {
     std::lock_guard<std::mutex> lock(g_localeInitMutex);
     GuestLocale::Implementation* global = InitializedGlobalLocale();
@@ -4990,13 +4994,24 @@ void APS5_VABI _ZNSt8__sce_v28_Locinfo13_Locinfo_dtorEPS0__nid_postfix(GuestLoca
 
 int APS5_VABI _Mbtowcx_nid_no_patch(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
     if (dst == nullptr || src == nullptr || st == nullptr || count == 0) throw std::invalid_argument("_Mbtowcx: invalid conversion arguments");
+    mbstate_t state;
+    if (!GuestCopyIn_nid_no_patch(&state, st, sizeof(state))) GuestFault_nid_no_patch(__func__);
     wchar_t converted{};
-    const auto result = std::mbrtowc(&converted, src, count, st);
+    size_t result = static_cast<size_t>(-2);
+    size_t consumed = 0;
+    while (result == static_cast<size_t>(-2) && consumed < count) {
+        char byte{};
+        if (!GuestCopyIn_nid_no_patch(&byte, src+consumed, sizeof(byte))) GuestFault_nid_no_patch(__func__);
+        result = std::mbrtowc(&converted, &byte, 1, &state);
+        consumed+=1;
+    }
     if (result == static_cast<std::size_t>(-1)) throw std::runtime_error("_Mbtowcx: invalid multibyte character");
+    if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     if (result == static_cast<std::size_t>(-2)) throw std::runtime_error("_Mbtowcx: incomplete multibyte character");
-    if (result > static_cast<std::size_t>(std::numeric_limits<int>::max()) || static_cast<std::uint32_t>(converted) > 0xffff) throw std::runtime_error("_Mbtowcx: conversion exceeds guest character limits");
-    *dst = static_cast<std::uint16_t>(converted);
-    return static_cast<int>(result);
+    if (static_cast<std::uint32_t>(converted) > 0xffff) throw std::runtime_error("_Mbtowcx: conversion exceeds guest character limits");
+    const auto wide = static_cast<std::uint16_t>(converted);
+    if (!GuestCopyOut_nid_no_patch(dst, &wide, sizeof(wide))) GuestFault_nid_no_patch(__func__);
+    return result == 0 ? 0 : static_cast<int>(consumed);
 }
 
 int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
@@ -5005,9 +5020,13 @@ int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::siz
 
 int APS5_VABI _Wctombx_nid_no_patch(char* dst, std::uint16_t src, mbstate_t* st) {
     if (dst == nullptr || st == nullptr) throw std::invalid_argument("_Wctombx: invalid conversion arguments");
-    const auto result = std::wcrtomb(dst, static_cast<wchar_t>(src), st);
+    mbstate_t state;
+    if (!GuestCopyIn_nid_no_patch(&state, st, sizeof(state))) GuestFault_nid_no_patch(__func__);
+    std::array<char, MB_LEN_MAX> bytes{};
+    const auto result = std::wcrtomb(&bytes[0], static_cast<wchar_t>(src), &state);
     if (result == static_cast<std::size_t>(-1)) throw std::runtime_error("_Wctombx: invalid wide character");
-    if (result > static_cast<std::size_t>(std::numeric_limits<int>::max())) throw std::runtime_error("_Wctombx: conversion size exceeds guest limits");
+    if (!GuestCopyOut_nid_no_patch(dst, bytes.data(), result)) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     return static_cast<int>(result);
 }
 

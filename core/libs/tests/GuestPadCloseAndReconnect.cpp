@@ -104,9 +104,22 @@ void TestConnectedCount() {
     Reconnect();
     Reconnect();
     Require(ConnectedCount(handle) == 4);
+    Require(scePadOpen_nid_postfix(kUser, PAD_PORT_TYPE_STANDARD, 0, nullptr) < 0);
+    Require(ConnectedCount(handle) == 4);
     Require(scePadClose_nid_postfix(handle) == PAD_OK);
 
+    PadData internal{};
+    Require(scePadGetDataInternal(0, &internal) == PAD_OK);
+    Reconnect();
     handle = Open();
+    Require(ConnectedCount(handle) == 1);
+    Require(scePadClose_nid_postfix(handle) == PAD_OK);
+
+    Require(scePadGetDataInternal(0, &internal) == PAD_OK);
+    PadSetPortConnected_nid_postfix(0, false);
+    handle = Open();
+    Require(ConnectedCount(handle) == 0);
+    PadSetPortConnected_nid_postfix(0, true);
     Require(ConnectedCount(handle) == 1);
     Require(scePadClose_nid_postfix(handle) == PAD_OK);
 }

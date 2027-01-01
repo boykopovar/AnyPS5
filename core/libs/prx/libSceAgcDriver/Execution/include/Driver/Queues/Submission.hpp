@@ -109,6 +109,7 @@ struct Submission {
         bool copiedUnderWrite = false;
         std::size_t copiedWords = 0;
         std::shared_ptr<const std::vector<std::uint32_t>> source{};
+        bool chained = false;
     };
     std::vector<IndirectSegment> indirectSegments;
     std::map<std::uint32_t, std::shared_ptr<IVideoOutput>> outputs;
@@ -117,7 +118,6 @@ struct Submission {
     std::uint64_t rootCopiedAt = 0;
     bool rootCopiedUnderWrite = false;
     bool rootUnread = false;
-    std::size_t loweredPackets = 0;
 };
 
 struct QueueWorker {

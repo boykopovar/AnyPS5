@@ -1000,6 +1000,25 @@ static void CheckGuestPointers() {
     long double value = 8.0L;
     Require(RejectsKeepingErrno([&] { _LDunscale_nid_postfix(unmappedExponent, &value); }));
     Require(RejectsKeepingErrno([&] { _LDnorm_nid_postfix(unmappedWords); }));
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    Require(RejectsKeepingErrno([&] { _Dint_nid_postfix(unmappedDouble, 0); }));
+    Require(RejectsKeepingErrno([&] { _FDint_nid_postfix(unmappedFloat, 0); }));
+    Require(RejectsKeepingErrno([&] { _Dnorm_nid_postfix(unmappedWords); }));
+    Require(RejectsKeepingErrno([&] { _FDnorm_nid_postfix(unmappedWords); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(unmappedDouble, 1); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix(unmappedFloat, 1); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v28_LDscaleEPel_nid_postfix(unmappedDouble, 1); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v24_ExpEPdds_nid_postfix(unmappedDouble, 1.0, 0); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v25_FExpEPffs_nid_postfix(unmappedFloat, 1.0f, 0); }));
+    double doubleValue = 8.0;
+    float floatValue = 8.0f;
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(&exponent, unmappedDouble); }) && exponent == 7);
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v210_FDunscaleEPsPf_nid_postfix(&exponent, unmappedFloat); }) && exponent == 7);
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(unmappedExponent, &doubleValue); }) && doubleValue == 8.0);
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v210_FDunscaleEPsPf_nid_postfix(unmappedExponent, &floatValue); }) && floatValue == 8.0f);
+    Require(RejectsKeepingErrno([&] { _Poly_nid_postfix(2.0, unmappedDouble, 3); }));
+    Require(RejectsKeepingErrno([&] { _FPoly_nid_postfix(2.0f, unmappedFloat, 3); }));
     Require(RejectsKeepingErrno([&] { _LPoly_nid_postfix(2.0L, reinterpret_cast<const long double*>(std::uintptr_t{0x10}), 3); }));
     Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(2.0, reinterpret_cast<const double*>(std::uintptr_t{0x10}), 3); }));
 
@@ -1010,11 +1029,13 @@ static void CheckGuestPointers() {
 
     long double longTable[41];
     double table[41];
+    float floatTable[41];
     long double longExpected = 1.0L;
     double expected = 1.0;
     for (int index = 0; index < 41; ++index) {
         longTable[index] = static_cast<long double>(index + 1);
         table[index] = static_cast<double>(index + 1);
+        floatTable[index] = index == 0 || index == 32 ? 1.0f : 0.0f;
         if (index > 0) {
             longExpected = longExpected * 0.5L + longTable[index];
             expected = expected * 0.5 + table[index];
@@ -1022,6 +1043,10 @@ static void CheckGuestPointers() {
     }
     Require(_LPoly_nid_postfix(0.5L, longTable, 40) == longExpected);
     Require(_ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(0.5, table, 40) == expected);
+    double fused = table[0];
+    for (int index = 1; index < 41; ++index) fused = std::fma(fused, 0.3, table[index]);
+    Require(_Poly_nid_postfix(0.3, table, 40) == fused && _Poly_nid_postfix(0.3, table, 0) == 1.0 && _Poly_nid_postfix(0.3, table, -3) == 1.0);
+    Require(_FPoly_nid_postfix(1.0f, floatTable, 40) == 2.0f && _FPoly_nid_postfix(2.0f, floatTable, 31) == 0x1p31f);
     Require(_LPoly_nid_postfix(0.5L, longTable, -3) == 1.0L && _ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(0.5, table, -3) == 1.0);
 
     GuardedPage page;
@@ -1033,6 +1058,8 @@ static void CheckGuestPointers() {
     for (int index = 0; index < 3; ++index) doubleTail[index] = 1.0;
     Require(_ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(1.0, doubleTail, 2) == 3.0);
     Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(1.0, doubleTail, 3); }));
+    Require(_Poly_nid_postfix(1.0, doubleTail, 2) == 3.0);
+    Require(RejectsKeepingErrno([&] { _Poly_nid_postfix(1.0, doubleTail, 3); }));
 
     auto* finite = reinterpret_cast<long double*>(page.End() - 4 * sizeof(long double));
     auto* nan = reinterpret_cast<long double*>(page.End() - 5 * sizeof(long double));
@@ -1045,7 +1072,25 @@ static void CheckGuestPointers() {
     auto* integralSlot = reinterpret_cast<long double*>(page.End() - 8 * sizeof(long double));
     *quotientSlot = -4;
     *integralSlot = 2.5L;
+    auto* const fraction = reinterpret_cast<double*>(page.End() - 9 * sizeof(long double));
+    auto* const floatFraction = reinterpret_cast<float*>(page.End() - 10 * sizeof(long double));
+    auto* const whole64 = reinterpret_cast<double*>(page.End() - 11 * sizeof(long double));
+    *fraction = 2.5;
+    *floatFraction = 2.5f;
+    *whole64 = 4.0;
     page.ReadOnly();
+    Require(_Dint_nid_postfix(whole64, 0) == 0 && _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(whole64, 0) == -1);
+    Require(RejectsKeepingErrno([&] { _Dint_nid_postfix(fraction, 0); }));
+    Require(RejectsKeepingErrno([&] { _FDint_nid_postfix(floatFraction, 0); }));
+    Require(RejectsKeepingErrno([&] { _Dnorm_nid_postfix(reinterpret_cast<std::uint16_t*>(fraction)); }));
+    Require(RejectsKeepingErrno([&] { _FDnorm_nid_postfix(reinterpret_cast<std::uint16_t*>(floatFraction)); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(fraction, 1); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix(floatFraction, 1); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(&exponent, fraction); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v210_FDunscaleEPsPf_nid_postfix(&exponent, floatFraction); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v24_ExpEPdds_nid_postfix(fraction, 1.0, 0); }));
+    Require(RejectsKeepingErrno([&] { _ZNSt8__sce_v25_FExpEPffs_nid_postfix(floatFraction, 1.0f, 0); }));
+    Require(*fraction == 2.5 && *floatFraction == 2.5f && *whole64 == 4.0);
     Require(_LDtest_nid_postfix(finite) == -1);
     Require(_LDint_nid_postfix(nan, 0) == 2 && _LDscale_nid_postfix(nan, 3) == 2);
     Require(_LExp_nid_postfix(nan, 1.0L, 0) == 2);

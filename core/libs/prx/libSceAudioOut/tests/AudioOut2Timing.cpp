@@ -52,7 +52,8 @@ constexpr std::uint32_t formatStereoFloat = 2u << 8;
 constexpr std::uint32_t attributeData = 0;
 constexpr int queueFull = static_cast<int>(0x80260507);
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
+constexpr int errorPortAlreadyDestroyed = static_cast<int>(0x80268009);
 constexpr float masterGain = 0.5f;
 constexpr float tolerance = 1e-5f;
 
@@ -437,8 +438,28 @@ void TestLowLatencyCallsRejectBadArguments() {
     const std::uint32_t measuredValue = 1;
     const AudioOut2Attribute measured{2, 0, &measuredValue, sizeof(measuredValue)};
     Require(sceAudioOut2LoContextSetAttributes(session.context, &measured, 1) == 0);
-    Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 1) == errorInvalidArgument);
-    Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 0) == 0);
+    Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 1) == errorInvalidParam);
+    Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 0) == errorInvalidParam);
+    Require(sceAudioOut2LoPortSetAttributes(session.port, &measured, 0) == errorInvalidParam);
+    Require(sceAudioOut2PortSetAttributes(session.port, nullptr, 1) == errorInvalidParam);
+    Require(sceAudioOut2PortSetAttributesEx(session.port, nullptr, 0) == errorInvalidParam);
+    const std::uint32_t attributeValue = 1;
+    AudioOut2Attribute ignored{};
+    ignored.value = &attributeValue;
+    ignored.value_size = sizeof(attributeValue);
+    for (const std::uint32_t id : {0x0eu, 0x1fu, 0x37u, 0x38u, 0x39u, 0x3au}) {
+        ignored.attribute_id = id;
+        Require(sceAudioOut2LoPortSetAttributes(session.port, &ignored, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributesEx(session.port, &ignored, 1) == 0);
+        Require(sceAudioOut2PortSetAttributes(session.port, &ignored, 1) == 0);
+        Require(sceAudioOut2PortSetAttributesEx(session.port, &ignored, 1) == 0);
+    }
+    ignored.attribute_id = 1;
+    ignored.value = nullptr;
+    Require(sceAudioOut2PortSetAttributes(session.port, &ignored, 1) == 0);
+    Require(sceAudioOut2PortSetAttributesEx(session.port, &ignored, 1) == 0);
+    ignored.attribute_id = 6;
+    Require(sceAudioOut2PortSetAttributes(session.port, &ignored, 1) == 0);
     Require(sceAudioOut2LoPortGetState(session.port, nullptr) == errorInvalidArgument);
     Require(sceAudioOut2LoPortGetStateEx(session.port, nullptr, &extra) == errorInvalidParam);
     Require(extra == 0xAA);
@@ -456,7 +477,7 @@ void TestLowLatencyCallsRejectBadArguments() {
     Require(extra == 0);
     const auto destroyed = session.port;
     Require(sceAudioOut2LoPortDestroy(destroyed) == 0);
-    Require(sceAudioOut2LoPortDestroy(destroyed) == errorInvalidHandle);
+    Require(sceAudioOut2LoPortDestroy(destroyed) == errorPortAlreadyDestroyed);
     Require(sceAudioOut2LoPortGetState(destroyed, &state) == errorInvalidHandle);
     extra = 0xBB;
     Require(sceAudioOut2LoPortGetStateEx(destroyed, &state, &extra) == errorInvalidHandle);

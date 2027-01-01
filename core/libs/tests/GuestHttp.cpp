@@ -486,8 +486,6 @@ static int CheckUriLocales() {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--uri-locale") == 0) return CheckUriLocales();
-    Require(argc == 1);
     const std::uint64_t processSize = processParameters.size();
     const std::uint32_t processMagic = 0x4942524f;
     std::uint32_t sdkVersion = 0x1000000;
@@ -495,9 +493,22 @@ int main(int argc, char** argv) {
     std::memcpy(processParameters.data() + 8, &processMagic, sizeof(processMagic));
     std::memcpy(processParameters.data() + 16, &sdkVersion, sizeof(sdkVersion));
     Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
+    if (argc == 2 && std::strcmp(argv[1], "--uri-locale") == 0) return CheckUriLocales();
+    Require(argc == 1);
     CheckCaList();
-    for (const std::uint32_t version : {0u, 0xffffffu, 0x1000000u}) {
+    for (const std::uint32_t version : {0u, 0x00990000u, 0xffffffu, 0x1000000u, 0x13420001u}) {
         std::memcpy(processParameters.data() + 16, &version, sizeof(version));
+        char escaped[5] = {'x', 'x', 'x', 'x', 'x'};
+        std::size_t size = 0;
+        const bool legacy = version < 0x1000000;
+        Require(sceHttpUriEscape(nullptr, &size, 0, "~") == 0 && size == (legacy ? 4 : 2));
+        Require(sceHttpUriEscape(nullptr, &size, 0, "*") == 0 && size == (legacy ? 2 : 4));
+        Require(sceHttpUriEscape(escaped, nullptr, sizeof(escaped), "~*") == 0);
+        Require(std::memcmp(escaped, legacy ? "%7E*" : "~%2A", sizeof(escaped)) == 0);
+        char partial[] = "xxx";
+        size = 77;
+        Require(sceHttpUriEscape(partial, &size, 2, "*~") == static_cast<int>(0x80431022) && size == 77);
+        Require(Equal(partial, legacy ? "*xx" : "xxx"));
         for (unsigned value = 1; value < 256; ++value) {
             if (value == '%') continue;
             const char input[]{static_cast<char>(value), 0};

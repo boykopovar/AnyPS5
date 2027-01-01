@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -169,7 +170,7 @@ private:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
-            const auto selection = RequestedFixtureDeviceRequest();
+            const auto selection = library == nullptr ? FixtureDeviceRequest{} : RequestedFixtureDeviceRequest();
             int selectedRank = -1;
             std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
@@ -813,6 +814,12 @@ public:
             --failCommits;
             Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         }
+        if (exhaustedPool != nullptr && image == failImage) {
+            ++poolFailures;
+            VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocation.allocationSize = poolBytes;
+            static_cast<void>(exhaustedPool->AllocateMemory(allocation, "injected image memory"));
+        }
         if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
         if (std::exchange(remapDuringCommit, false)) {
             memory.Remap();
@@ -829,6 +836,8 @@ public:
         resolution.address = prepared.address;
         resolution.bytes = prepared.bytes;
         resolution.generation = prepared.generation;
+        if (storage.contains(image)) resolution.storageImage = StorageImage(image);
+        resolution.externalImage = external.contains(image);
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
         if (keyed.contains(image)) {
@@ -839,7 +848,7 @@ public:
             resolution.keyGeneration = pending ? 0u : memory.Collect(Keys(image), KeyBytes);
         }
 #ifdef APS5_AGC_ALLOCATION_COUNT
-        if (failAllocation >= 0) SetAllocationFailureCountdown_nid_no_patch(std::exchange(failAllocation, -1));
+        if (failAllocation >= 0) FailAllocationsAfter_nid_no_patch(static_cast<std::size_t>(std::exchange(failAllocation, -1)));
 #endif
         return resolution;
     }
@@ -872,6 +881,7 @@ public:
     static constexpr std::uint64_t Keys(std::uint32_t image) { return (std::uint64_t{1} << 62u) + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
     long References(std::uint32_t image) const { return owners.at(image).use_count(); }
 
+    static VkImage StorageImage(std::uint32_t image) { return reinterpret_cast<VkImage>(std::uintptr_t{image} + 1u); }
     void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
         unmapAddress = address;
         unmapBytes = bytes;
@@ -889,6 +899,9 @@ public:
     std::uint32_t samplerImage = DistinctImages;
     std::uint32_t failCommits = 0;
     std::uint32_t failImage = 0;
+    AgcDriver::Graphics::BufferPool* exhaustedPool = nullptr;
+    std::uint64_t poolFailures = 0;
+    VkDeviceSize poolBytes = 1u << 20u;
     bool remapDuringCommit = false;
     std::function<void()> onCommit;
     std::function<void(const DeviceImageKeys::Key&)> onPrepare;
@@ -903,6 +916,8 @@ public:
     std::set<std::uint32_t> reused;
     std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> placed;
     std::set<std::uint32_t> dcc;
+    std::set<std::uint32_t> storage;
+    std::set<std::uint32_t> external;
     std::map<std::uint32_t, std::uint32_t> variants;
     std::set<std::pair<std::uint32_t, std::uint32_t>> refusedSamplers;
     std::optional<std::uint64_t> producer;
@@ -3777,6 +3792,69 @@ void splitOtherVariantReadTests(const Device& device) {
     std::cout << "another table's S#: null and reported once, exact from the next serve on\n";
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL refuseMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+
+void exhaustedMemoryTests(const Device& device) {
+    Fixture fixture(device);
+    AgcDriver::Graphics::DeviceFunctions functions{};
+    functions.allocateMemory = refuseMemory;
+    auto exhausted = fixture.context;
+    exhausted.functions = &functions;
+    exhausted.cacheReclaim = nullptr;
+    AgcDriver::Graphics::BufferPool pool(exhausted);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    const auto image = fixture.records[0].image;
+    const auto resident = [&](std::uint32_t record) {
+        const auto value = service.Find(fixture.Key(record));
+        return value.has_value() && value->fault == 0u;
+    };
+    fixture.resolver->failImage = image;
+    fixture.resolver->exhaustedPool = &pool;
+    service.Serve(served, recorder);
+    Require(!service.Find(fixture.Key(0u)).has_value(), "a texture without device memory was kept as a fault instead of being tried again");
+    Require(resident(1u), "a texture without device memory kept another record out");
+    for (unsigned serve = 0; serve != 10u; ++serve) service.Serve(served, recorder);
+    Require(fixture.resolver->poolFailures == 3u, "ten more serves of one frame asked for device memory " + std::to_string(fixture.resolver->poolFailures) + " times in all, not 3");
+    const auto present = [&] {
+        service.AfterPresentWait(recorder, 0u);
+        service.Serve(served, recorder);
+        service.Serve(served, recorder);
+    };
+    for (unsigned frame = 0; frame != 96u; ++frame) present();
+    Require(fixture.resolver->poolFailures == 10u, "96 frames without device memory asked for it " + std::to_string(fixture.resolver->poolFailures) + " times in all, not 10");
+    fixture.resolver->exhaustedPool = nullptr;
+    unsigned waited = 0;
+    for (; waited != 32u && !resident(0u); ++waited) present();
+    Require(resident(0u), "a texture was not tried again within 32 frames after device memory became free");
+    fixture.resolver->exhaustedPool = &pool;
+    fixture.memory->Touch(fixture.resolver->Surface(image), TextureService::PageBytes);
+    service.Serve(served, recorder);
+    Require(fixture.resolver->poolFailures > 10u && !service.Find(fixture.Key(0u)).has_value(), "a changed texture without device memory was kept or became a fault");
+    fixture.resolver->exhaustedPool = nullptr;
+    service.Serve(served, recorder);
+    Require(resident(0u), "a changed texture was not created again after device memory became free");
+    fixture.resolver->failImage = fixture.records[2].image;
+    fixture.resolver->exhaustedPool = &pool;
+    fixture.resolver->poolFailures = 0;
+    fixture.resolver->poolBytes = exhausted.memory.memoryHeaps[exhausted.memory.memoryTypes[0].heapIndex].size + 1u;
+    const std::array<std::uint64_t, 1> oversized{service.Register(fixture.Registration(2u, 1u))};
+    for (unsigned frame = 0; frame != 40u; ++frame) {
+        service.AfterPresentWait(recorder, 0u);
+        service.Serve(oversized, recorder);
+    }
+    const auto refused = service.Find(fixture.Key(2u));
+    Require(refused.has_value() && refused->fault != 0u && fixture.resolver->poolFailures == 1u, "a texture larger than its memory heap was not refused once: " + std::to_string(fixture.resolver->poolFailures) + " tries in 40 frames");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "exhausted device memory: 10 tries in 97 frames, resident " << waited << " frames after memory became free, one try for a texture larger than the heap\n";
+}
+
 void splitDeferredImageTests(const Device& device) {
     Fixture fixture(device);
     const auto image = fixture.records[3u].image;
@@ -3996,6 +4074,7 @@ void fullKeyTableTests(const Device& device) {
     splitUnservedImagesTests(device);
     splitOtherVariantReadTests(device);
     splitDeferredImageTests(device);
+    exhaustedMemoryTests(device);
     splitReturnedImageTests(device);
 }
 
@@ -4058,6 +4137,87 @@ void perUseGainTests(const Device& device) {
     recorder.Sync();
     Require(afterServe.dccRefreshed - beforeServe.dccRefreshed >= 1u, "an entry that became per-use when it was re-proved with the same view was not refreshed per use");
     std::cout << "per-use gain: an entry re-proved as per-use with the same view is refreshed at the next serve\n";
+}
+
+void guestDispatchTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 1u))};
+    const std::array<std::uint64_t, 2> both{first[0], service.Register(fixture.Registration(1u, 1u))};
+    const auto expect = [&](std::span<const std::uint64_t> tables, std::uint64_t guestDispatch, std::uint64_t checked, std::uint64_t stale, const std::string& what) {
+        const auto before = service.Totals();
+        service.Serve(tables, recorder, guestDispatch);
+        const auto after = service.Totals();
+        Require(after.servedChecked - before.servedChecked == checked && after.servedStale - before.servedStale == stale, what + ": " + std::to_string(after.servedChecked - before.servedChecked) + " checked and " + std::to_string(after.servedStale - before.servedStale) + " stale");
+    };
+    const auto surface = fixture.resolver->Surface(fixture.records[0].image);
+    expect(first, 1u, 1u, 0u, "first part of a dispatch");
+    const auto slot = service.Find(fixture.Key(0u)).value().slot;
+    fixture.memory->Touch(surface, TextureService::PageBytes);
+    expect(first, 1u, 0u, 0u, "second part of the same dispatch");
+    Require(service.Find(fixture.Key(0u)).value().slot == slot, "a part changed an image its dispatch already uses");
+    expect(both, 1u, 1u, 0u, "part that adds a table");
+    expect(first, 2u, 1u, 1u, "first part of the next dispatch");
+    fixture.memory->Touch(surface, TextureService::PageBytes);
+    expect(first, 0u, 1u, 1u, "serve outside a split dispatch");
+    expect(first, 0u, 1u, 0u, "second serve outside a split dispatch");
+    recorder.Sync();
+    std::cout << "split dispatch: its parts check each table once, the next dispatch checks it again\n";
+}
+
+void guestDispatchRetryTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto faulted = [&](std::uint32_t record) { return service.Find(fixture.Key(record)).value().fault != 0u; };
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+    fixture.resolver->refuseWhilePending = true;
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+    service.Serve(served, recorder, 1u);
+    Require(faulted(0u), "a split dispatch's first part served an image whose producer is pending");
+    service.Serve(served, recorder, 1u);
+    Require(faulted(0u), "a later part served an image whose producer is still pending");
+    fixture.resolver->producer.reset();
+    service.Serve(served, recorder, 1u);
+    Require(!faulted(0u), "a later part of the same dispatch did not retry an image after its producer finished");
+    const auto checked = service.Totals().servedChecked;
+    service.Serve(served, recorder, 1u);
+    service.Serve(served, recorder, 1u);
+    Require(service.Totals().servedChecked - checked <= 1u, "a table without a waiting image is still checked at every part");
+
+    fixture.mask = 1u;
+    fixture.Dispatch(recorder, 0xd00u);
+    recorder.Submit();
+    recorder.Sync();
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[1].image);
+    service.Serve(served, recorder, 1u);
+    Require(faulted(1u), "a missed key whose producer is pending was not refused");
+    fixture.resolver->producer.reset();
+    service.Serve(served, recorder, 1u);
+    Require(!faulted(1u), "a later part of the same dispatch did not retry a missed key after its producer finished");
+    fixture.mask = Fixture::Records - 1u;
+
+    const std::array<std::uint64_t, 1> resident{service.Register(fixture.Registration(2u, 1u))};
+    service.Serve(resident, recorder, 2u);
+    fixture.memory->Unmap(fixture.Address(2u), 2u * 32u);
+    const std::array<std::uint64_t, 1> unmapped{service.Register(fixture.Registration(2u, 2u))};
+    service.Serve(unmapped, recorder, 3u);
+    fixture.memory->Touch(fixture.resolver->Surface(fixture.records[2].image), TextureService::PageBytes);
+    fixture.memory->Remap();
+    const auto stale = service.Totals().servedStale;
+    service.Serve(unmapped, recorder, 3u);
+    Require(service.Totals().servedStale - stale == 1u && service.Find(fixture.Key(3u)).has_value(), "a table mapped between two parts did not check its image");
+    recorder.Sync();
+    std::cout << "split dispatch: later parts retry images that wait for a producer and check a table mapped since\n";
 }
 
 void surfaceRangeTests(const Device& device) {
@@ -4991,6 +5151,8 @@ void sharedBudgetTests(const Device& device) {
     Fixture fixture(device);
     fixture.records[7].image = 0u;
     fixture.write(7u, false);
+    fixture.resolver->storage = {0u};
+    fixture.resolver->external = {1u};
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::uint64_t live = 8u * TextureService::PageBytes;
@@ -5013,6 +5175,9 @@ void sharedBudgetTests(const Device& device) {
     draw(recent, 7u);
     const auto before = service.Totals();
     Require(before.entries == 8u && before.pinnedBytes == 7u * TextureService::PageBytes, "the two keys did not share an image");
+    std::vector<std::pair<VkImage, bool>> reachable;
+    const std::vector<std::pair<VkImage, bool>> shared{{TestResolver::StorageImage(0u), false}};
+    Require(!service.AppendStorageImages(reachable) && reachable == shared, "the heap did not list its storage image once or missed its external image");
     live = 6u * TextureService::PageBytes;
     service.Revalidate(recorder);
     const auto trimmed = service.Totals();
@@ -5027,6 +5192,8 @@ void sharedBudgetTests(const Device& device) {
     service.Revalidate(recorder);
     const auto empty = service.Totals();
     Require(empty.pinnedBytes == 0u && empty.entries == 0u && empty.evicted == 8u, "an idle shared image could not be reclaimed with its last key");
+    reachable.clear();
+    Require(service.AppendStorageImages(reachable) && reachable.empty(), "an empty heap still lists an image");
     recorder.Sync();
     service.Publish(recorder);
 }
@@ -7061,7 +7228,7 @@ void stateConsistencyTests(const Device& device) {
             } catch (const std::bad_alloc&) {
                 ++failed;
             }
-            SetAllocationFailureCountdown_nid_no_patch(-1);
+            StopAllocationFailures_nid_no_patch();
             Require(service.Find(key) == fixture.table->Find(key), "a failed bindless placement split host and shader keys");
             service.Serve(served, recorder);
             const auto retried = service.Find(key);
@@ -7096,7 +7263,7 @@ void stateConsistencyTests(const Device& device) {
             } catch (const std::bad_alloc&) {
                 ++failed;
             }
-            SetAllocationFailureCountdown_nid_no_patch(-1);
+            StopAllocationFailures_nid_no_patch();
             fixture.resolver->failAllocation = -1;
             fixture.table->ForgetReportedMisses();
             std::fill_n(order, Fixture::Records, first);
@@ -7716,6 +7883,8 @@ int main(int argc, char** argv) {
         failedSamplerServeRetryTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
+        guestDispatchTests(*device);
+        guestDispatchRetryTests(*device);
         surfaceRangeTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

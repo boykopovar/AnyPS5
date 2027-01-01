@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/tests/execution/VulkanTestDevice.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Recompiler.hpp"
 
 #include <array>
@@ -437,6 +438,51 @@ void expectFuseRejected(Shader* output, const Shader* front, const Shader* back,
     check(scratchBytes == 0 || std::memcmp(scratchBefore.data(), scratch, scratchBytes) == 0, message);
 }
 
+std::uintptr_t copyHookAddress = 0;
+void* copyHookPage = nullptr;
+unsigned copyHookOpens = 0;
+
+void ProtectOutputAtCopyHook(std::uintptr_t address, std::size_t) {
+    if (address != copyHookAddress) return;
+    ++copyHookOpens;
+    if (copyHookOpens != 2) return;
+#ifdef _WIN32
+    DWORD previous = 0;
+    VirtualProtect(copyHookPage, GuardPageSize, PAGE_READONLY, &previous);
+#else
+    mprotect(copyHookPage, GuardPageSize, PROT_READ);
+#endif
+}
+
+void testSizeOutputProtectionChange() {
+    Halves halves;
+    void* page = allocateGuardPage(false);
+    check(page != nullptr, "the output page could not be allocated");
+#ifdef _WIN32
+    DWORD previous = 0;
+    check(VirtualProtect(page, GuardPageSize, PAGE_READWRITE, &previous) != 0, "the output page could not be made writable");
+#else
+    check(mprotect(page, GuardPageSize, PROT_READ | PROT_WRITE) == 0, "the output page could not be made writable");
+#endif
+    auto* const output = static_cast<SizeAlign*>(page);
+    copyHookAddress = reinterpret_cast<std::uintptr_t>(output);
+    copyHookPage = page;
+    copyHookOpens = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectOutputAtCopyHook);
+    expectFailure([&] { sceAgcGetFusedShaderSize_0080(output, &halves.front, &halves.back); });
+    check(copyHookOpens == 2, "the versioned size query defined its output through a copy only");
+#ifdef _WIN32
+    check(VirtualProtect(page, GuardPageSize, PAGE_READWRITE, &previous) != 0, "the output page could not be made writable again");
+#else
+    check(mprotect(page, GuardPageSize, PROT_READ | PROT_WRITE) == 0, "the output page could not be made writable again");
+#endif
+    copyHookOpens = 0;
+    expectFailure([&] { sceAgcGetFusedShaderSize(output, &halves.front, &halves.back); });
+    check(copyHookOpens == 2, "the unversioned size query defined its output through a copy only");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    freeGuardPage(page);
+}
+
 void testFuseUnusableGuestPointers() {
     Halves halves;
     void* readOnly = allocateGuardPage(true);
@@ -794,6 +840,7 @@ int main() {
         testRejections();
         testUnusableGuestPointers();
         testSizeOutputAcrossPageBoundary();
+        testSizeOutputProtectionChange();
         testFuseUnusableGuestPointers();
         testFrontConstantBuffer();
         for (const bool frontConstants : {false, true}) {
