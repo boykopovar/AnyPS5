@@ -103,9 +103,9 @@ bool IsCustomName(const Token& token) {
     return token.Type() == TokenType::Ident && !IsOneOf(token.Value(), {"initial", "inherit", "unset", "revert", "revert-layer", "default"});
 }
 
-bool IsDashedName(TokenRange prelude) {
+bool IsDashedName(TokenRange prelude, std::size_t shortestLength) {
     const auto& token = prelude.ConsumeIncludingWhitespace();
-    return token.Type() == TokenType::Ident && token.Value().Units().starts_with(u"--") && prelude.AtEnd();
+    return token.Type() == TokenType::Ident && token.Value().length >= shortestLength && token.Value().Units().starts_with(u"--") && prelude.AtEnd();
 }
 
 bool IsLayerBlock(TokenRange prelude) {
@@ -217,19 +217,96 @@ Validity ValidityOfBlockRule(const Css::TextView& name, const TokenRange& prelud
     if (EqualsIgnoringAsciiCase(name, "page")) return ValidityOf(IsPage(prelude));
     if (version == WebKitVersion::V610) return Validity::Invalid;
     if (EqualsIgnoringAsciiCase(name, "layer")) return ValidityOf(IsLayerBlock(prelude));
-    if (EqualsIgnoringAsciiCase(name, "font-palette-values")) return ValidityOf(IsDashedName(prelude));
+    if (EqualsIgnoringAsciiCase(name, "font-palette-values")) return ValidityOf(IsDashedName(prelude, 2));
     if (version == WebKitVersion::V613) return Validity::Invalid;
     if (EqualsIgnoringAsciiCase(name, "container")) return ValidityOf(IsContainerQuery(prelude));
-    if (EqualsIgnoringAsciiCase(name, "property")) return ValidityOf(IsDashedName(prelude));
+    if (EqualsIgnoringAsciiCase(name, "property")) return ValidityOf(IsDashedName(prelude, 3));
     return IsOneOf(name, {"counter-style", "font-feature-values"}) ? Validity::Unknown : Validity::Invalid;
 }
 
-bool IsListReadAlikeInEveryVersion(TokenRange list) {
-    if (!Css::SelectorParser::Parse(list, {}).First()) return false;
-    while (!list.AtEnd()) {
-        if (list.Consume().Type() == TokenType::Colon) return false;
+bool HasColon(TokenRange range) {
+    while (!range.AtEnd()) {
+        if (range.Consume().Type() == TokenType::Colon) return true;
+    }
+    return false;
+}
+
+bool HasOnlyCompounds(const Css::SelectorList& list) {
+    for (const auto* selector = list.First(); selector; selector = Css::SelectorList::NextInList(selector)) {
+        for (const auto* part = selector; part->Next(); part = part->Next()) {
+            if (part->Relation() != Css::RelationType::Subselector) return false;
+        }
     }
     return true;
+}
+
+Validity ValidityOfListIn610(TokenRange list, bool isAny) {
+    const auto selectors = Css::SelectorParser::Parse(list, {});
+    if (!selectors.First() || HasColon(list)) return Validity::Unknown;
+    return ValidityOf(!isAny || HasOnlyCompounds(selectors));
+}
+
+bool IsOnlyPseudoClass(TokenRange list) {
+    list.ConsumeWhitespace();
+    if (list.Consume().Type() != TokenType::Colon || list.ConsumeIncludingWhitespace().Type() != TokenType::Ident) return false;
+    return list.AtEnd();
+}
+
+Validity ValidityAfterElementIn610(TokenRange rest) {
+    const bool isPart = EqualsIgnoringAsciiCase(rest.Peek().Value(), "part");
+    const bool isSlotted = EqualsIgnoringAsciiCase(rest.Peek().Value(), "slotted");
+    rest.ConsumeComponentValue();
+    while (!rest.AtEnd() && rest.Peek().Type() == TokenType::Colon) {
+        rest.Consume();
+        const bool isElement = rest.Peek().Type() == TokenType::Colon;
+        if (isElement) rest.Consume();
+        const auto& token = rest.Peek();
+        if (isElement || IsOneOf(token.Value(), {"after", "before", "first-letter", "first-line"})) return ValidityOf(!isSlotted);
+        const bool isFunction = token.Type() == TokenType::Function;
+        const auto argument = rest;
+        rest.ConsumeComponentValue();
+        if (isPart || !isFunction) continue;
+        if (IsOneOf(token.Value(), {"-webkit-any", "is", "matches", "where"})) return Validity::Invalid;
+        if (EqualsIgnoringAsciiCase(token.Value(), "not") && !IsOnlyPseudoClass(TokenRange(argument).ConsumeBlock())) return Validity::Unknown;
+    }
+    return Validity::Valid;
+}
+
+bool HasComma(TokenRange range) {
+    while (!range.AtEnd()) {
+        if (range.Peek().Type() == TokenType::Comma) return true;
+        range.ConsumeComponentValue();
+    }
+    return false;
+}
+
+bool HasFunction(TokenRange range, std::initializer_list<std::string_view> names) {
+    while (!range.AtEnd()) {
+        const auto& token = range.Consume();
+        if (token.Type() == TokenType::Function && IsOneOf(token.Value(), names)) return true;
+    }
+    return false;
+}
+
+bool HasNotAfterElement(TokenRange range) {
+    bool followsElement = false;
+    while (!range.AtEnd()) {
+        if (range.Peek().Type() != TokenType::Colon) {
+            followsElement = false;
+            range.ConsumeComponentValue();
+            continue;
+        }
+        range.Consume();
+        const bool isElement = !range.AtEnd() && range.Peek().Type() == TokenType::Colon;
+        if (isElement) range.Consume();
+        if (range.AtEnd()) return false;
+        const auto& token = range.Peek();
+        const bool isFunction = token.Type() == TokenType::Function;
+        if (followsElement && isFunction && EqualsIgnoringAsciiCase(token.Value(), "not")) return true;
+        if (isElement) followsElement = !IsOneOf(token.Value(), {"after", "before", "first-letter", "first-line", "highlight", "marker", "slotted"}) && !(isFunction && EqualsIgnoringAsciiCase(token.Value(), "cue"));
+        range.ConsumeComponentValue();
+    }
+    return false;
 }
 
 bool HasWord(TokenRange range, std::string_view word) {
@@ -240,21 +317,26 @@ bool HasWord(TokenRange range, std::string_view word) {
     return false;
 }
 
-Validity ValidityOfReadPseudo(TokenRange rest) {
+Validity ValidityOfReadPseudo(TokenRange rest, bool isElement) {
     const auto version = ProgramWebKitVersion();
     const auto& token = rest.Peek();
     const auto name = token.Value();
     const bool isFunction = token.Type() == TokenType::Function;
     if (version == WebKitVersion::V610) {
         if (IsOneOf(name, {"-webkit-autofill-and-obscured", "autofill", "backdrop", "buffering", "file-selector-button", "muted", "paused", "playing", "seeking", "stalled", "volume-locked"})) return Validity::Invalid;
-        if (isFunction && IsOneOf(name, {"-webkit-any", "is", "matches", "where"}) && !IsListReadAlikeInEveryVersion(rest.ConsumeBlock())) return Validity::Unknown;
+        if (isElement || IsOneOf(name, {"after", "before", "first-letter", "first-line"})) return ValidityAfterElementIn610(rest);
+        if (isFunction && IsOneOf(name, {"-webkit-any", "is", "matches", "where"})) return ValidityOfListIn610(rest.ConsumeBlock(), EqualsIgnoringAsciiCase(name, "-webkit-any"));
     }
-    if (version == WebKitVersion::V616 && isFunction && IsOneOf(name, {"nth-last-of-type", "nth-of-type"}) && HasWord(rest.ConsumeBlock(), "of")) return Validity::Invalid;
-    return Validity::Valid;
+    if (version != WebKitVersion::V616 || !isFunction) return Validity::Valid;
+    const bool isCount = IsOneOf(name, {"nth-last-of-type", "nth-of-type"}), isHost = EqualsIgnoringAsciiCase(name, "host");
+    const auto arguments = rest.ConsumeBlock();
+    return ValidityOf(!(isCount && HasWord(arguments, "of")) && !(isHost && HasComma(arguments)));
 }
 
-Validity ValidityOfUnreadPseudo(const Css::TextView& name, bool isElement) {
+Validity ValidityOfUnreadPseudo(TokenRange rest, bool isElement) {
     const auto version = ProgramWebKitVersion();
+    const auto name = rest.Peek().Value();
+    if (version == WebKitVersion::V610 && rest.Peek().Type() == TokenType::Function && IsOneOf(name, {"-webkit-any", "host"}) && HasColon(rest.ConsumeBlock())) return Validity::Unknown;
     if (IsOneOf(name, {"-internal-html-document", "-internal-modal-dialog", "-webkit-direct-focus", "role"})) return Validity::Unknown;
     if (version != WebKitVersion::V610 && IsOneOf(name, {"focus-visible", "has"})) return Validity::Unknown;
     if (version != WebKitVersion::V616) return Validity::Invalid;
@@ -266,6 +348,7 @@ Validity ValidityOfUnreadPseudo(const Css::TextView& name, bool isElement) {
 
 Validity ValidityOfSelector(const TokenRange& prelude) {
     const bool isRead = Css::SelectorParser::Parse(prelude, {}).First() != nullptr;
+    if (ProgramWebKitVersion() == WebKitVersion::V610 && !isRead && HasNotAfterElement(prelude)) return Validity::Unknown;
     auto validity = isRead ? Validity::Valid : Validity::Invalid;
     int colons = 0;
     for (auto range = prelude; !range.AtEnd(); range.Consume()) {
@@ -276,8 +359,8 @@ Validity ValidityOfSelector(const TokenRange& prelude) {
         }
         if (!isRead && token.IsDelimiter(u'&') && ProgramWebKitVersion() == WebKitVersion::V616) return Validity::Unknown;
         if (colons != 0 && (token.Type() == TokenType::Ident || token.Type() == TokenType::Function)) {
-            const auto found = isRead ? ValidityOfReadPseudo(range) : ValidityOfUnreadPseudo(token.Value(), colons == 2);
-            if (found == Validity::Invalid && isRead) return Validity::Invalid;
+            const auto found = isRead ? ValidityOfReadPseudo(range, colons == 2) : ValidityOfUnreadPseudo(range, colons == 2);
+            if (found == Validity::Invalid && isRead) return ProgramWebKitVersion() == WebKitVersion::V616 && HasFunction(prelude, {"-webkit-any", "is", "matches", "where"}) ? Validity::Unknown : Validity::Invalid;
             if (found == Validity::Unknown) validity = Validity::Unknown;
         }
         colons = 0;
