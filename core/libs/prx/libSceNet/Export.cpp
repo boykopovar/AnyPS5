@@ -2650,12 +2650,21 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
 static int64_t ReceiveAll(int s, void* buf, size_t len, int flags, void* from, uint32_t* fromlen) {
     const int single = flags & ~NET_MSG_WAITALL;
     if ((flags & NET_MSG_PEEK) != 0 || !IsStreamSocket(s)) return ReceiveFrom(s, buf, len, single, from, fromlen);
+    int timeout = 0;
+    {
+        std::lock_guard lk(g_mutex);
+        const auto it = g_socks.find(s);
+        if (it != g_socks.end()) timeout = it->second.native->receiveTimeout.load();
+    }
+    const auto deadline = timeout > 0 ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
+        : std::chrono::steady_clock::time_point::max();
     size_t received = 0;
     for (;;) {
         const auto result = ReceiveFrom(s, buf == nullptr ? nullptr : static_cast<char*>(buf) + received, len - received, single, from, fromlen, received != 0);
         if (result < 0) return received > 0 ? static_cast<int64_t>(received) : result;
         received += static_cast<size_t>(result);
         if (result == 0 || received == len) return static_cast<int64_t>(received);
+        if (timeout > 0 && std::chrono::steady_clock::now() >= deadline) return static_cast<int64_t>(received);
     }
 }
 
@@ -3308,6 +3317,10 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         if (!destinations.emplace_back(entry.base, static_cast<std::size_t>(entry.length)).Open()) return fail(NET_EFAULT);
     }
     const bool datagram = socket.type != NET_SOCK_STREAM;
+    const int recvTimeout = socket.native->receiveTimeout.load();
+    const auto waitAllDeadline = waitAll && !datagram && recvTimeout > 0
+        ? std::chrono::steady_clock::now() + std::chrono::microseconds(recvTimeout)
+        : std::chrono::steady_clock::time_point::max();
     if (const int wait = wait_for_local_address(s, socket, total == 0, flags)) {
         if (wait != RECEIVE_NOTHING) return fail(wait);
         header.flags = 0;
@@ -3358,6 +3371,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
             native_message_flags(flags), reinterpret_cast<sockaddr*>(&peer), &peer_length);
     });
     while (waitAll && !datagram && received > 0 && received < total) {
+        if (std::chrono::steady_clock::now() >= waitAllDeadline) break;
         const std::int64_t more = receive_remainder(*socket.native, flags, [&](int) {
             return ::recv(socket.native->value, buffer.data() + received, static_cast<int>(total - received), native_message_flags(flags));
         });
