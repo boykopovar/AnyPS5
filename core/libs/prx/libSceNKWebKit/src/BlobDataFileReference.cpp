@@ -110,6 +110,7 @@ void WriteGuest(T* destination, const T& value, const char* caller) {
 void RequireReadable(const void* source, std::size_t size, const char* caller) {
     if (!size) return;
     const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
     if (!GuestReadable_nid_no_patch(source, size))
         GuestFault_nid_no_patch(caller);
 }
@@ -134,6 +135,7 @@ Reference& Checked(Reference* self, const char* caller) {
 const String& CheckedPath(const String* path, const char* caller) {
     if (!path) throw std::invalid_argument(std::string("WebCore::BlobDataFileReference::") + caller + ": null path");
     RequireReadable(path, sizeof(*path), caller);
+    if (const auto* impl = ReadGuest(&path->impl, caller)) static_cast<void>(ReadGuest(&impl->refCount, caller));
     return *path;
 }
 
