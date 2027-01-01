@@ -16,17 +16,28 @@ inline void RequireStatus(const std::int32_t* status) {
 
 inline bool Failure(const std::int32_t* status) {
     RequireStatus(status);
-    return *status > 0;
+    std::int32_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, status, sizeof(value))) GuestFault_nid_no_patch("libSceIcu: unreadable UErrorCode");
+    return value > 0;
 }
 
 template<class T>
 void Terminate(T* destination, std::int32_t capacity, std::int32_t length, std::int32_t* status) {
-    if (*status > 0 || length < 0) return;
+    RequireStatus(status);
+    std::int32_t current = 0;
+    if (!GuestCopyIn_nid_no_patch(&current, status, sizeof(current))) GuestFault_nid_no_patch("libSceIcu: unreadable UErrorCode");
+    if (current > 0 || length < 0) return;
     if (length < capacity) {
-        destination[length] = 0;
-        if (*status == NotTerminated) *status = 0;
+        const T terminator = 0;
+        if (!GuestCopyOut_nid_no_patch(destination + length, &terminator, sizeof(terminator)))
+            GuestFault_nid_no_patch("libSceIcu: unwritable output buffer");
+        if (current == NotTerminated) {
+            const std::int32_t ok = 0;
+            if (!GuestCopyOut_nid_no_patch(status, &ok, sizeof(ok))) GuestFault_nid_no_patch("libSceIcu: unwritable UErrorCode");
+        }
     } else {
-        *status = length == capacity ? NotTerminated : BufferOverflow;
+        const std::int32_t next = length == capacity ? NotTerminated : BufferOverflow;
+        if (!GuestCopyOut_nid_no_patch(status, &next, sizeof(next))) GuestFault_nid_no_patch("libSceIcu: unwritable UErrorCode");
     }
 }
 

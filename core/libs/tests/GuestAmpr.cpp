@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -266,6 +267,43 @@ void TestReadFileRejections() {
     const auto inaccessible = buffer;
     requireFault(&buffer);
     Require(std::memcmp(&buffer, &inaccessible, sizeof(buffer)) == 0);
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<std::uint8_t*>(mapped);
+#endif
+    const auto protectFirstPage = [&](bool writable) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(pages, pageSize, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(pages, pageSize, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0);
+#endif
+    };
+    const Apr::CommandBufferObject recordable{Apr::BufferType::Apr, 0, 0, 0, memory.size(), memory.data()};
+    for (const std::size_t readOnlyBytes : {sizeof(recordable), offsetof(Apr::CommandBufferObject, numCommands), offsetof(Apr::CommandBufferObject, offset)}) {
+        auto* const object = pages + pageSize - readOnlyBytes;
+        std::memcpy(object, &recordable, sizeof(recordable));
+        protectFirstPage(false);
+        errno = EILSEQ;
+        requireFault(reinterpret_cast<Apr::CommandBufferObject*>(object));
+        Require(errno == EILSEQ);
+        Require(std::memcmp(object, &recordable, readOnlyBytes) == 0);
+        protectFirstPage(true);
+    }
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(mapped, pageSize * 2);
+#endif
 }
 
 void TestReadFileDescriptorOverlap() {

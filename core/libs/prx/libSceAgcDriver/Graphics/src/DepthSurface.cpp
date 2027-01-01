@@ -4591,6 +4591,51 @@ std::map<std::uint64_t, HtileFillState>& htileFillStates() {
 
 std::uint64_t htileFillSerial = 0u;
 
+class ClearedHtileUse {
+public:
+    ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target);
+    ClearedHtileUse(const ClearedHtileUse&) = delete;
+    ClearedHtileUse& operator=(const ClearedHtileUse&) = delete;
+    ~ClearedHtileUse() { Release(true); }
+    bool Cleared() const { return !record.empty(); }
+    void Consume() { Release(false); }
+    static bool Holds(std::uint64_t address) {
+        for (const auto* use = first; use != nullptr; use = use->next) {
+            if (use->record.key() == address) return true;
+        }
+        return false;
+    }
+    static void ForgetWritten(std::uint64_t begin, std::uint64_t end) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->record.key() < end && begin < use->record.key() + use->record.mapped()) use->restorable = false;
+        }
+    }
+    static void ForgetFill(std::uint64_t serial) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->serial == serial) use->restorable = false;
+        }
+    }
+    static bool RevertFill(std::uint64_t serial, std::size_t previousBytes, std::size_t copyBytes, std::uint64_t previousSerial) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->serial != serial) continue;
+            use->record.mapped() = use->record.mapped() < copyBytes ? std::min(previousBytes, use->record.mapped()) : previousBytes;
+            use->serial = previousSerial;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    void Release(bool restore);
+
+    inline static ClearedHtileUse* first = nullptr;
+    std::unique_lock<std::recursive_mutex>& lock;
+    std::map<std::uint64_t, std::size_t>::node_type record;
+    std::uint64_t serial = 0u;
+    bool restorable = true;
+    ClearedHtileUse* next = nullptr;
+};
+
 bool pendingHtileFill(std::uint64_t address) {
     const auto& states = htileFillStates();
     const auto found = states.find(address);
@@ -4599,7 +4644,7 @@ bool pendingHtileFill(std::uint64_t address) {
 
 void publishRegisteredHtileFills() {
     const auto& cleared = clearedHtiles();
-    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first); });
+    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first) && !ClearedHtileUse::Holds(state.first); });
     registeredHtileFills.store(cleared.size(), std::memory_order_release);
 }
 
@@ -4612,6 +4657,7 @@ void forgetClearedHtiles(std::uint64_t address, std::size_t bytes) {
     auto& cleared = clearedHtiles();
     auto& states = htileFillStates();
     const auto end = address + bytes;
+    ClearedHtileUse::ForgetWritten(address, end);
     std::vector<Kept> kept;
     const auto overlapped = std::erase_if(cleared, [&](const auto& entry) {
         const auto entryEnd = entry.first + entry.second;
@@ -4651,12 +4697,25 @@ std::vector<bool> takeClearedHtiles(std::span<const DepthTarget> targets) {
     return taken;
 }
 
-bool takeClearedHtile(const DepthTarget& target) {
+ClearedHtileUse::ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target) : lock(lock) {
     const auto found = findClearedHtile(target);
-    if (found == clearedHtiles().end()) return false;
-    clearedHtiles().erase(found);
+    if (found == clearedHtiles().end()) return;
+    const auto state = htileFillStates().find(found->first);
+    if (state != htileFillStates().end()) serial = state->second.serial;
+    record = clearedHtiles().extract(found);
+    next = std::exchange(first, this);
+}
+
+void ClearedHtileUse::Release(bool restore) {
+    if (record.empty()) return;
+    if (!lock.owns_lock()) lock.lock();
+    auto** link = &first;
+    while (*link != this) link = &(*link)->next;
+    *link = next;
+    const auto state = htileFillStates().find(record.key());
+    if (restore && restorable && state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().insert(std::move(record));
+    record = {};
     publishRegisteredHtileFills();
-    return true;
 }
 
 std::vector<DepthSurface*> drawnDepths;
@@ -4766,11 +4825,13 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
+        auto& groups = layeredDepths();
+        const auto holds = [&](const auto& group) { return std::ranges::find(group->slices, &surface) != group->slices.end(); };
+        if (recorder != nullptr) recorder->ReserveRetention(1 + static_cast<std::size_t>(std::ranges::count_if(groups, holds)));
         if (!surface.retired) retire(surface);
         std::erase(drawnDepths, &surface);
-        auto& groups = layeredDepths();
         for (auto group = groups.begin(); group != groups.end();) {
-            if (std::find((*group)->slices.begin(), (*group)->slices.end(), &surface) == (*group)->slices.end()) {
+            if (!holds(*group)) {
                 ++group;
                 continue;
             }
@@ -6920,7 +6981,8 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = takeClearedHtile(target);
+    ClearedHtileUse clearedHtile(lock, target);
+    const bool cleared = clearedHtile.Cleared();
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
@@ -6993,6 +7055,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
+    clearedHtile.Consume();
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1), retiled);
     drawnDepths.assign(1, surface);
     return surface->view;
@@ -8164,14 +8227,21 @@ void DropHtileFill(HtileFillNote& note) noexcept {
         auto& cleared = clearedHtiles();
         auto& states = htileFillStates();
         const auto found = states.find(note.address);
-        const auto whole = cleared.find(note.address);
-        if (note.previousBytes.has_value() && found != states.end() && found->second.serial == note.serial && whole != cleared.end()) {
-            whole->second = whole->second < note.copyBytes ? std::min(*note.previousBytes, whole->second) : *note.previousBytes;
-            found->second = {note.previousSerial, note.previousPending};
+        if (found != states.end() && found->second.serial == note.serial && note.previousBytes.has_value()) {
+            const auto whole = cleared.find(note.address);
+            bool reverted = false;
+            if (whole != cleared.end()) {
+                whole->second = whole->second < note.copyBytes ? std::min(*note.previousBytes, whole->second) : *note.previousBytes;
+                reverted = true;
+            } else {
+                reverted = ClearedHtileUse::RevertFill(note.serial, *note.previousBytes, note.copyBytes, note.previousSerial);
+            }
+            if (reverted) found->second = {note.previousSerial, note.previousPending};
         }
         for (const auto& [address, state] : states) {
             if (state.serial == note.serial) cleared.erase(address);
         }
+        ClearedHtileUse::ForgetFill(note.serial);
         publishRegisteredHtileFills();
     }
     note = {};
