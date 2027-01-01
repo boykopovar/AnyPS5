@@ -330,6 +330,50 @@ void TestDisplacedExtentAndRelease(AgcDriver::VulkanDevice& device, const DepthF
             "displaced clean " + format.name + " surfaces were not released after FlushDepthPlanes (" + std::to_string(releasedAfter - releasedBefore) + " released)");
 }
 
+void TestHtileInsideLargerDepthTail(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
+    auto* memory = AllocateWatched(Units * Unit);
+    std::memset(memory, 0, Units * Unit);
+    std::memset(memory + 2u * Unit, 0xff, DepthFastClearHarness::HtileBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const auto htileAddr = base + 2u * Unit;
+    const VkExtent2D large{format.block.width * 2u, format.block.height * 2u};
+    const VkExtent2D small{format.block.width, format.block.height};
+    const Surface smallSurface{base, 0, htileAddr, false, format.format, 0, 0, 24u};
+    const Surface largeSurface{base, 0, 0, false, format.format, 0, 0, 24u};
+    const auto first = DepthFastClearHarness::Draw(device, shaders, smallSurface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = Near, .maxDepth = Near}, small, std::span(Pixels).first(static_cast<std::size_t>(small.width) * small.height * 4u));
+    Require(first == small.width * small.height, "initial draw for " + format.name + " HTILE-in-tail test did not cover small target");
+    const auto second = DepthFastClearHarness::Draw(device, shaders, largeSurface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.0f, .maxDepth = 0.0f}, large, std::span(Pixels).first(static_cast<std::size_t>(large.width) * large.height * 4u));
+    Require(second == large.width * large.height, "large draw for " + format.name + " HTILE-in-tail test did not cover large target");
+    const auto passed = DepthFastClearHarness::Draw(device, shaders, smallSurface, {.depthTest = true, .depthWrite = false, .depthCompare = VK_COMPARE_OP_LESS, .minDepth = 0.5f, .maxDepth = 0.5f}, small, std::span(Pixels).first(static_cast<std::size_t>(small.width) * small.height * 4u));
+    Require(passed == small.width * small.height, "storeBackClearedHtile did not flush overlapping stale " + format.name + " depth tail over HTILE (" + std::to_string(passed) + " passed)");
+}
+
+void TestStencilInsideLargerDepthTail(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
+    auto* memory = AllocateWatched(Units * Unit);
+    std::memset(memory, 0, Units * Unit);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const auto stencilAddr = base + Unit;
+    const VkExtent2D large{format.block.width * 2u, format.block.height * 2u};
+    const VkExtent2D small{format.block.width, format.block.height};
+    const Surface largeSurface{base, 0, 0, false, format.format, 0, 0, 24u};
+    const Surface smallSurface{base, stencilAddr, 0, false, format.withStencil, 0, 0, 24u};
+    const auto filled = DepthFastClearHarness::Draw(device, shaders, largeSurface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 1.0f, .maxDepth = 1.0f}, large, std::span(Pixels).first(static_cast<std::size_t>(large.width) * large.height * 4u));
+    Require(filled == large.width * large.height, "large draw for " + format.name + " stencil-in-tail test did not cover large target");
+    const VkStencilOpState checkNonZero{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL, 0xffu, 0x00u, 0u};
+    const auto readNonZero = DepthFastClearHarness::Draw(device, shaders, smallSurface, {.depthTest = false, .depthWrite = false, .stencilTest = true, .stencil = checkNonZero}, small, std::span(Pixels).first(static_cast<std::size_t>(small.width) * small.height * 4u));
+    Require(readNonZero > 0u, "bindSurface did not flush overlapping stale " + format.name + " depth tail before SyncStencilForDraw");
+    const VkStencilOpState write5a{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0x5au};
+    const auto wrote = DepthFastClearHarness::Draw(device, shaders, smallSurface, {.depthTest = false, .depthWrite = false, .stencilTest = true, .stencil = write5a}, small, std::span(Pixels).first(static_cast<std::size_t>(small.width) * small.height * 4u));
+    Require(wrote == small.width * small.height, "stencil write for " + format.name + " stencil-in-tail test did not cover small target");
+    AgcDriver::Graphics::FlushDepthPlanes(base, Units * Unit);
+    device.WaitIdle();
+    const VkStencilOpState check5a{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0x00u, 0x5au};
+    const auto read5a = DepthFastClearHarness::Draw(device, shaders, smallSurface, {.depthTest = false, .depthWrite = false, .stencilTest = true, .stencil = check5a}, small, std::span(Pixels).first(static_cast<std::size_t>(small.width) * small.height * 4u));
+    Require(read5a == small.width * small.height, "stale " + format.name + " depth tail overwrote stencil value 0x5a on FlushDepthPlanes (" + std::to_string(read5a) + " passed)");
+}
+
 }
 
 int main() {
@@ -358,6 +402,8 @@ int main() {
             TestStencilFillWhileDisplaced(*device, shaders, format, false);
             TestStencilFillWhileDisplaced(*device, shaders, format, true);
             TestDisplacedExtentAndRelease(*device, shaders, format);
+            TestHtileInsideLargerDepthTail(*device, shaders, format);
+            TestStencilInsideLargerDepthTail(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");
         return 0;
