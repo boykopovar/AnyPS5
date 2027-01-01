@@ -1,6 +1,7 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/CodegenException.hpp>
 #include <codegen/IInstructionScanner.hpp>
+#include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -2663,6 +2664,9 @@ bool StubKeepsRedZone(const TrampolineSite& site) {
 void LowerRspAroundStub(TrampolineSite& site) {
     const auto lower = lowerRsp(kRedZoneBytes);
     const auto raise = raiseRsp(kRedZoneBytes);
+    const auto added = lower.size() + raise.size();
+    const auto constants = site.ReturnBranchOffset + kJumpBytes;
+    const std::size_t padding = site.Body.size() > constants ? (Amd64OnlySubstitutionTable::kStubAlignment - added % Amd64OnlySubstitutionTable::kStubAlignment) % Amd64OnlySubstitutionTable::kStubAlignment : 0;
     auto original = site.Body;
     visitStub(site, [&](const Insn& insn) {
         const auto target = internalRipTarget(site, insn);
@@ -2670,7 +2674,7 @@ void LowerRspAroundStub(TrampolineSite& site) {
             const auto field = insn.Offset + insn.Info.RipRelativeDispOffset;
             std::int32_t displacement = 0;
             std::memcpy(&displacement, original.data() + field, sizeof(displacement));
-            displacement += static_cast<std::int32_t>(raise.size());
+            displacement += static_cast<std::int32_t>(raise.size() + padding);
             std::memcpy(original.data() + field, &displacement, sizeof(displacement));
         }
         return true;
@@ -2679,9 +2683,11 @@ void LowerRspAroundStub(TrampolineSite& site) {
     std::vector<std::uint8_t> body(lower.begin(), lower.end());
     body.insert(body.end(), site.Body.begin(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset));
     body.insert(body.end(), raise.begin(), raise.end());
-    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.end());
+    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.begin() + static_cast<std::ptrdiff_t>(constants));
+    body.insert(body.end(), padding, Amd64OnlySubstitutionTable::kTrapFill);
+    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(constants), site.Body.end());
     shiftRelocations(site.Relocations, lower.size());
-    site.ReturnBranchOffset += lower.size() + raise.size();
+    site.ReturnBranchOffset += added;
     site.Body = std::move(body);
 }
 
