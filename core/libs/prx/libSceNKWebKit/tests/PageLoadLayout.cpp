@@ -125,8 +125,9 @@ void TestPreloadsAfterTheLoad() {
     server->TakeRequests();
     scene->LoadURL("after.html");
     scene->RunUntil({"\nparsed"});
-    WaitForRequests(3);
-    Require(OpenConnections() == (ProgramWebKitVersion() == WebKitVersion::V610 ? 4 : 2));
+    const std::size_t open = ProgramWebKitVersion() == WebKitVersion::V610 ? 4 : 2;
+    WaitForRequests(1 + open);
+    Require(OpenConnections() == open);
     server->Release();
     scene->RunUntil({"\nfinish"});
     WaitUntil([] { return server->waitingAnswers == 3; }, __LINE__);
