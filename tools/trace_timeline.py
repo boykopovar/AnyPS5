@@ -267,7 +267,10 @@ def main(arguments=None):
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
-    trace = trace_digest.load_trace(options.trace, include_batches=False)
+    try:
+        trace = trace_digest.load_trace(options.trace, include_batches=False)
+    except (EOFError, OSError, zlib.error) as error:
+        raise ValueError(f"{options.trace}: {error}") from error
     start_us = microseconds(options.from_ms)
     end_us = trace_end(trace) if options.to_ms is None else microseconds(options.to_ms)
     if options.thread:

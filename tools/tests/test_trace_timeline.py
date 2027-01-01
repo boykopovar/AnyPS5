@@ -724,5 +724,18 @@ class ClosedPipeTests(unittest.TestCase):
             trace_timeline.sys.stdout = original
 
 
+class BadCompressedCaptureTests(unittest.TestCase):
+    def test_cli_bad_gzip_capture_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.json.gz"
+            path.write_bytes(b"not gzip")
+            done = subprocess.run([sys.executable, trace_timeline.__file__, str(path),
+                                   "-o", str(Path(directory) / "out.html")],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(done.returncode, 2)
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertIn(str(path), done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

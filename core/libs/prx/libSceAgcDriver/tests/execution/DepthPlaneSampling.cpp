@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
@@ -1832,7 +1833,10 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--epoch-exit") {
             const bool planeChecked = EpochExitPlaneCase(*device, block);
             EpochExitSurfaceCase(*device, block, epochOutput);
-            if (AgcDriver::Graphics::EpochProofCountsProfiled()) AgcDriver::Graphics::ReportEpochProofCounts();
+            if (AgcDriver::Graphics::EpochProofCountsProfiled()) {
+                AgcDriver::Graphics::ReportEpochProofCounts();
+                AgcDriver::ProfileOutput_nid_no_patch().Flush();
+            }
             if (!planeChecked) return VulkanTestSkipped;
             std::puts("depth plane epoch exit tests passed");
             return 0;

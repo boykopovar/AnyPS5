@@ -213,6 +213,19 @@ struct UnchangedQuery {
     std::uint64_t generation;
 };
 bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool WrittenBesidesImageSavesSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+class ImageSaveScope {
+public:
+    ImageSaveScope();
+    ~ImageSaveScope();
+    ImageSaveScope(const ImageSaveScope&) = delete;
+    ImageSaveScope& operator=(const ImageSaveScope&) = delete;
+
+private:
+    bool previous;
+};
+bool AliasTracking();
+void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 void CollectWatchedParts(std::uint64_t address, std::size_t bytes);
 bool CpuStoredSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
