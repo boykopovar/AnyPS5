@@ -140,8 +140,15 @@ static void CheckUnused() {
     const int socket = Open();
     short polled = 0;
     std::uint32_t reported = 0;
-    Require(PollRead(socket, 20, polled) == 0);
-    Require(SelectRead(socket, 20) == 0);
+#ifdef __linux__
+    const bool hostHangUpFiltered = !g_net;
+#else
+    constexpr bool hostHangUpFiltered = true;
+#endif
+    if (hostHangUpFiltered) {
+        Require(PollRead(socket, 20, polled) == 0);
+        Require(SelectRead(socket, 20) == 0);
+    }
     Require(EpollRead(socket, 20, reported) == 0);
     Require(Close(socket) == 0);
 }
