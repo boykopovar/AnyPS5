@@ -135,6 +135,56 @@ void CheckHostWrite() {
     GuestWriteWatchReleaseReads_nid_postfix(region.Address(), region.page);
 }
 
+void CheckHostWriteFirst() {
+    Region region(2);
+    for (unsigned write = 0; write < 100; ++write) GuestWriteWatchBeginHostWrite_nid_postfix(region.base + write, 16);
+    Require(!GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a page under host writes that began before any trap was trapped");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(1), region.page), "a page beside the host writes was not trapped");
+    for (unsigned write = 0; write < 99; ++write) GuestWriteWatchEndHostWrite_nid_postfix(region.base + write, 16);
+    Require(!GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a page was trapped before its last host write ended");
+    GuestWriteWatchEndHostWrite_nid_postfix(region.base + 99, 16);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a page was not trapped after its host writes ended");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(), region.page);
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(1), region.page);
+    Require(resolved.load() == 0, "a host write beside a trap ran the resolver");
+}
+
+void CheckHostWriteThreads() {
+    constexpr unsigned Writers = 4;
+    constexpr unsigned Rounds = 20000;
+    Region region(Writers);
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> closed{0};
+    std::vector<std::thread> writers;
+    for (unsigned writer = 0; writer < Writers; ++writer) {
+        writers.emplace_back([&, writer] {
+            auto* target = region.base + writer * region.page;
+            while (!stop.load(std::memory_order_relaxed)) {
+                GuestWriteWatchBeginHostWrite_nid_postfix(target, 16);
+                for (unsigned store = 0; store < 32; ++store) static_cast<volatile std::uint8_t*>(target)[store % 16] = static_cast<std::uint8_t>(store);
+                if (GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(target), region.page)) closed.fetch_add(1);
+                GuestWriteWatchEndHostWrite_nid_postfix(target, 16);
+                std::this_thread::yield();
+            }
+        });
+    }
+    unsigned trapped = 0;
+    for (unsigned round = 0; round < Rounds; ++round) {
+        const auto address = region.Address(round % Writers);
+        if (!GuestWriteWatchTrapReads_nid_postfix(address, region.page)) continue;
+        ++trapped;
+        GuestWriteWatchReleaseReads_nid_postfix(address, region.page);
+    }
+    stop.store(true);
+    for (auto& writer : writers) writer.join();
+    Require(closed.load() == 0, "a page was trapped while a host write to it was open");
+    Require(trapped != 0, "no trap was set between the host writes");
+    for (unsigned writer = 0; writer < Writers; ++writer) {
+        Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(writer), region.page), "a host write stayed registered after it ended");
+        GuestWriteWatchReleaseReads_nid_postfix(region.Address(writer), region.page);
+    }
+}
+
 std::mutex holderLock;
 std::atomic<bool> resolving{false};
 thread_local bool holding = false;
@@ -678,7 +728,7 @@ extern "C" int sched_yield() noexcept {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
+        Require(argc == 2, "expected trap, release, protect, host, host-first, host-threads, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -722,6 +772,8 @@ int main(int argc, char** argv) {
         else if (mode == "release") CheckRelease();
         else if (mode == "protect") CheckProtect();
         else if (mode == "host") CheckHostWrite();
+        else if (mode == "host-first") CheckHostWriteFirst();
+        else if (mode == "host-threads") CheckHostWriteThreads();
         else if (mode == "unknown") CheckUnknown();
         else if (mode == "unregister") CheckUnregister();
         else if (mode == "threads") CheckThreads();
