@@ -499,6 +499,29 @@ void DebtWaitsForImport(Fixture& fixture) {
     Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see the CPU store loaded beside a map-time import");
 }
 
+void RetiredClearOwesNothing(Fixture& fixture) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
+    const auto owed = [&] { return AgcDriver::Graphics::StencilUnwatchLocksGpu(plane); };
+    auto replaced = fixture.Surface(0u);
+    replaced.swizzle = 0u;
+    replaced.htile = fixture.Stencil(3u);
+    replaced.htileStencil = true;
+    replaced.clearStencil = 90u;
+    std::memset(reinterpret_cast<void*>(replaced.htile), 0xff, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(fixture.Draw(replaced, Fixture::Options(37u, true)) == Texels, "source stencil draw did not cover the plane");
+    static_cast<void>(DepthFastClearHarness::Draw(fixture.device, fixture.shaders, fixture.Surface(0u), Fixture::Options(0u, false), {Extent.width / 2u, Extent.height / 2u}, std::span(Colors).first(Texels)));
+    AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    AgcDriver::GuestMemory::Rewatch(plane);
+    Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block) && !owed(), "the stencil plane is not write-watched without a debt");
+    std::memset(reinterpret_cast<void*>(replaced.htile), 0, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::Graphics::NoteDepthMetadataFill(replaced.htile, Block, 0u);
+    Require(!owed(), "an HTILE clear of a surface whose planes another surface took owes a stencil baseline");
+    const auto tested = fixture.Draw(replaced, Fixture::Options(90u, false));
+    Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see an HTILE clear once the surface takes its planes back");
+}
+
 void StoredThenCleared(Fixture& fixture, bool otherSwizzle) {
     auto surface = fixture.Surface(0u);
     surface.htile = fixture.Stencil(3u);
@@ -708,7 +731,7 @@ int main(int argc, char** argv) {
                 std::puts("skipped, guest write watch unavailable");
                 return VulkanTestSkipped;
             }
-            if ((mode.starts_with("leaves_watch_again") || mode == "leaves_watch_debt_waits_for_import") && !AgcDriver::GuestMemory::RewatchSupported()) {
+            if ((mode.starts_with("leaves_watch_again") || mode == "leaves_watch_debt_waits_for_import" || mode == "leaves_watch_retired_clear") && !AgcDriver::GuestMemory::RewatchSupported()) {
                 std::puts("skipped, the guest write watch cannot take a range back");
                 return VulkanTestSkipped;
             }
@@ -718,6 +741,7 @@ int main(int argc, char** argv) {
                     return VulkanTestSkipped;
                 }
             } else if (mode == "leaves_watch_debt_waits_for_import") DebtWaitsForImport(fixture);
+            else if (mode == "leaves_watch_retired_clear") RetiredClearOwesNothing(fixture);
             else if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
             else CpuStore(fixture, mode == "cpu_fresh");
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {

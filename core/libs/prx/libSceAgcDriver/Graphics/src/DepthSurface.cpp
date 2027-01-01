@@ -1619,7 +1619,7 @@ public:
         const auto bytes = static_cast<std::size_t>(end - begin);
         if (GuestMemory::Watched(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
             stencilBaseline.clear();
-            if (!retired) OweStencilBaseline();
+            OweStencilBaseline();
             return;
         }
         SettleStencilBaseline();
@@ -1628,7 +1628,7 @@ public:
     }
 
     void OweStencilBaseline() {
-        if (owesStencilBaseline || !stencilBaseline.empty()) return;
+        if (retired || owesStencilBaseline || !stencilBaseline.empty()) return;
         StorageTexture::InstallUnwatchHook();
         const auto [begin, end] = staleStencilRange(*this);
         const MapImportGate::PublishHold publication(begin, end - begin);
