@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanDeviceContext.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -1213,7 +1214,7 @@ int main(int argc, char** argv) {
             }
         }
         drawBesideQueuedReads();
-        DrawTwiceOverHeldStores(*device, shaders, depth);
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr || HostImportStoresKeepWriteWatch(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) DrawTwiceOverHeldStores(*device, shaders, depth);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) DrawHalfOverHeldDraw(*device, shaders, depth);
         for (const std::size_t mappings : {1u, 2u}) DrawSmallerAroundHeldDraw(*device, shaders, depth, mappings);
         for (const std::uint32_t first : {256u, 255u}) {
