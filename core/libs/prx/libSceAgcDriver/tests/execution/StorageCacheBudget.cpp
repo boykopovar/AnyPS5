@@ -9,6 +9,7 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -188,6 +189,9 @@ bool DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::ui
     return Recorder::Active() != nullptr && Recorder::Active()->Recording() && Recorder::Active()->Submissions() == submissions;
 }
 
+std::atomic<std::uint64_t> watchedStore{0};
+std::atomic<bool> watchedStoreSeen{false};
+
 enum class EvictedStoreCase { Dispatch, RecordedDraw, SynchronousDraw };
 
 int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, EvictedStoreCase mode, bool tiledTarget) {
@@ -204,7 +208,12 @@ int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, Evict
     const auto texels = draw ? static_cast<std::ptrdiff_t>(DrawSide * DrawSide) : holding(base, FirstStore);
     Require(holding(base, FirstStore) != 0 && holding(base, SecondStore) == 0, "the first dispatch did not store its value alone");
     if (draw) {
+        watchedStore = target;
+        StorageTexture::SetFlushingRangeHookForTest([](std::uint64_t address, std::size_t) {
+            if (address == watchedStore) watchedStoreSeen = true;
+        });
         const bool recorded = DrawTwoImages(device, base, second, target, tiledTarget);
+        StorageTexture::SetFlushingRangeHookForTest(nullptr);
         if (mode == EvictedStoreCase::RecordedDraw && !recorded) {
             std::puts("skipped, the draw was not recorded");
             return VulkanTestSkipped;
@@ -222,6 +231,7 @@ int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, Evict
         StorageTexture::FlushPending(target, TiledTargetBytes, nullptr, "test");
         device.WaitIdle();
         Require(std::ranges::count(std::span(reinterpret_cast<const std::uint32_t*>(target), TiledTargetBytes / 4u), 0xffffffffu) == texels, "the color target evicted before the draw was recorded lost its results");
+        Require(watchedStoreSeen, "the color target was not stored from the cache by its draw, so the case tests nothing");
     }
     for (const auto address : {base, second}) StorageTexture::FlushPending(address, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
     device.WaitIdle();
