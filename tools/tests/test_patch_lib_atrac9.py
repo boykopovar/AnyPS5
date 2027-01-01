@@ -15,12 +15,15 @@ BIT_READER_PEEK = "\tconst int byteIndex = br->Position / 8;\n\tconst int bitInd
 DECINIT_GUARD = "header != 0xFE || validationBit != 0"
 UTILITY_REVERSE = "\treturn value >> (32 - bitCount);"
 UTILITY_SIGN_EXTEND = "\treturn (value << shift) >> shift;"
+BEX_GROUP = "\t\tbexBand = BexGroupInfo[block->QuantizationUnitCount - 13].BandCount;"
+BEX_HEADER = "\tBexReadHeader(&block->Channels[0], br, bexBand);"
+BEX_EMPTY = "\tif (block->BexDataLength == 0) return ERR_SUCCESS;"
 FINE_PRECISION = "channel->PrecisionsFine[i] = channel->Precisions[i] - 15;"
 
 
 def write_sources(root, extra_unpack=""):
     root.mkdir(parents=True, exist_ok=True)
-    (root / "unpack.c").write_text("int unpack(void) { if (" + UNPACK_GUARD + ") return 1; return 0; }\n" + extra_unpack)
+    (root / "unpack.c").write_text("int unpack(void) { if (" + UNPACK_GUARD + ") return 1; return 0; }\nvoid bex(void) {\n" + BEX_GROUP + "\n" + BEX_HEADER + "\n" + BEX_EMPTY + "\n}\n" + extra_unpack)
     (root / "bit_reader.c").write_text("int peek(void) {\n" + BIT_READER_PEEK + "\n\treturn 0; }\n")
     (root / "decinit.c").write_text("int decinit(void) { return (" + DECINIT_GUARD + "); }\n")
     (root / "utility.c").write_text("int reverse(void) {\n" + UTILITY_REVERSE + "\n}\nint sign_extend(void) {\n" + UTILITY_SIGN_EXTEND + "\n}\n")
@@ -61,6 +64,8 @@ class PatchLibAtrac9Tests(unittest.TestCase):
         result = self.run_patch()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("block->GradientEndUnit > 31", (self.output / "unpack.c").read_text())
+        self.assertIn("block->QuantizationUnitCount > 20", (self.output / "unpack.c").read_text())
+        self.assertIn("(1 << BexDataLengths", (self.output / "unpack.c").read_text())
         self.assertIn(">> 3", (self.output / "bit_reader.c").read_text())
         self.assertIn("config->ChannelConfigIndex > 5", (self.output / "decinit.c").read_text())
         self.assertIn(": 0u;", (self.output / "utility.c").read_text())

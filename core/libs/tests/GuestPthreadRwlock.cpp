@@ -719,6 +719,82 @@ static void CheckTimedWriterTimeoutWakesReaders() {
     Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
 }
 
+static void* APS5_VABI ReadWithoutUnlock(void* arg) {
+    auto& reader = *static_cast<Holder*>(arg);
+    Require(scePthreadRwlockRdlock(reader.rwlock) == SCE_OK);
+    reader.held.store(true);
+    while (!reader.release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return nullptr;
+}
+
+static void StartWithoutUnlock(Holder& reader) {
+    Require(scePthreadCreate(&reader.thread, nullptr, ReadWithoutUnlock, &reader, nullptr) == SCE_OK);
+    while (!reader.held.load()) std::this_thread::yield();
+}
+
+static void* APS5_VABI UnlockOnce(void* arg) {
+    Require(scePthreadRwlockUnlock(static_cast<PthreadRwlock*>(arg)) == SCE_OK);
+    return nullptr;
+}
+
+static void UnlockFromAnotherThread(PthreadRwlock* rwlock) {
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, UnlockOnce, rwlock, nullptr) == SCE_OK);
+    Require(scePthreadJoin(thread, nullptr) == SCE_OK);
+}
+
+static void Finish(Holder& reader) {
+    reader.release.store(true);
+    Require(scePthreadJoin(reader.thread, nullptr) == SCE_OK);
+}
+
+static void RequireNewReadersRefused(PthreadRwlock* rwlock) {
+    RefusalProbe probe{rwlock};
+    Pthread prober = nullptr;
+    Require(scePthreadCreate(&prober, nullptr, ProbeRefusal, &probe, nullptr) == SCE_OK);
+    Require(scePthreadJoin(prober, nullptr) == SCE_OK);
+    Require(probe.result.load() == GUEST_EBUSY);
+}
+
+static void CheckReadUnlockFromAnotherThread() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, "cross") == SCE_OK);
+
+    Holder only{&rwlock, false};
+    StartWithoutUnlock(only);
+    UnlockFromAnotherThread(&rwlock);
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_KERNEL_ERROR_EPERM);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Finish(only);
+
+    Holder unlockedElsewhere{&rwlock, false};
+    Holder stillReading{&rwlock, false};
+    StartWithoutUnlock(unlockedElsewhere);
+    Start(stillReading);
+    UnlockFromAnotherThread(&rwlock);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_KERNEL_ERROR_EBUSY);
+    WaitingWriter afterBoth{&rwlock};
+    StartWaitingWriter(afterBoth);
+    RequireNewReadersRefused(&rwlock);
+    Require(!afterBoth.acquired.load());
+    Finish(stillReading);
+    Require(scePthreadJoin(afterBoth.thread, nullptr) == SCE_OK);
+    Finish(unlockedElsewhere);
+
+    Holder waitedFor{&rwlock, false};
+    StartWithoutUnlock(waitedFor);
+    WaitingWriter woken{&rwlock};
+    StartWaitingWriter(woken);
+    RequireNewReadersRefused(&rwlock);
+    Require(!woken.acquired.load());
+    UnlockFromAnotherThread(&rwlock);
+    Require(scePthreadJoin(woken.thread, nullptr) == SCE_OK);
+    Finish(waitedFor);
+
+    Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+}
+
 static void CheckStrayUnlockRaceWithWaitingWriter() {
     PthreadRwlock rwlock = nullptr;
     Require(scePthreadRwlockInit(&rwlock, nullptr, "stray") == SCE_OK);
@@ -796,6 +872,64 @@ static void CheckStrayUnlockRaceWithWaitingWriter() {
     stray.join();
     writer.join();
     Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+}
+
+struct LockCycle {
+    PthreadRwlock first = nullptr;
+    PthreadRwlock second = nullptr;
+    std::atomic<int> holding{0};
+    std::atomic<bool> start{false};
+    std::atomic<int> done{0};
+};
+
+static void* APS5_VABI ReadFirstThenWriteSecond(void* arg) {
+    auto& cycle = *static_cast<LockCycle*>(arg);
+    Require(scePthreadRwlockRdlock(&cycle.first) == SCE_OK);
+    cycle.holding.fetch_add(1);
+    while (!cycle.start.load()) std::this_thread::yield();
+    Require(scePthreadRwlockWrlock(&cycle.second) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&cycle.second) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&cycle.first) == SCE_OK);
+    cycle.done.fetch_add(1);
+    return nullptr;
+}
+
+static void* APS5_VABI ReadSecondThenFirst(void* arg) {
+    auto& cycle = *static_cast<LockCycle*>(arg);
+    Require(scePthreadRwlockRdlock(&cycle.second) == SCE_OK);
+    cycle.holding.fetch_add(1);
+    while (!cycle.start.load()) std::this_thread::yield();
+    Require(scePthreadRwlockRdlock(&cycle.first) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&cycle.first) == SCE_OK);
+    Require(scePthreadRwlockTimedrdlock(&cycle.first, 1000000) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&cycle.first) == SCE_OK);
+    Require(scePthreadRwlockTryrdlock(&cycle.first) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&cycle.first) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&cycle.second) == SCE_OK);
+    cycle.done.fetch_add(1);
+    return nullptr;
+}
+
+static void CheckReaderOfAnotherLockPassesWaitingWriter() {
+    LockCycle cycle;
+    Require(scePthreadRwlockInit(&cycle.first, nullptr, "cycle_a") == SCE_OK);
+    Require(scePthreadRwlockInit(&cycle.second, nullptr, "cycle_b") == SCE_OK);
+    Pthread threads[2]{};
+    Require(scePthreadCreate(&threads[0], nullptr, ReadFirstThenWriteSecond, &cycle, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&threads[1], nullptr, ReadSecondThenFirst, &cycle, nullptr) == SCE_OK);
+    while (cycle.holding.load() != 2) std::this_thread::yield();
+    WaitingWriter writer{&cycle.first};
+    StartWaitingWriter(writer);
+    RequireNewReadersRefused(&cycle.first);
+    cycle.start.store(true);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (cycle.done.load() != 2 || !writer.acquired.load()) {
+        Require(std::chrono::steady_clock::now() < limit);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (auto* thread : {threads[0], threads[1], writer.thread}) Require(scePthreadJoin(thread, nullptr) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&cycle.first) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&cycle.second) == SCE_OK);
 }
 
 int main() {
@@ -930,5 +1064,7 @@ int main() {
     CheckConcurrentFastPaths();
     CheckRecursiveReaderWithWaitingWriter();
     CheckTimedWriterTimeoutWakesReaders();
+    CheckReadUnlockFromAnotherThread();
     CheckStrayUnlockRaceWithWaitingWriter();
+    CheckReaderOfAnotherLockPassesWaitingWriter();
 }
