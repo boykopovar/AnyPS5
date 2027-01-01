@@ -55,6 +55,7 @@ namespace AgcDriver::Graphics {
 namespace {
 
 std::uint64_t depthWrites = 0;
+std::uint64_t depthWriteOrder = 0;
 std::uint64_t mirrorEpoch = 0;
 std::atomic<void (*)(DepthPublicationStage)> depthPublicationHook{nullptr};
 
@@ -1428,19 +1429,20 @@ public:
         pendingClear = 0;
         SettleShaderClear();
         if (aspects == 0) return;
-        RecordClear(aspects);
+        RecordClear(aspects, false);
     }
 
-    void RecordClear(VkImageAspectFlags aspects) {
+    void RecordClear(VkImageAspectFlags aspects, bool advanceOrder = true) {
         const float depth = depthFill.value_or(clearDepth);
         const std::uint8_t stencil = stencilFill.value_or(clearStencil);
         depthFill.reset();
         stencilFill.reset();
-        RecordClearValue(aspects, depth, stencil);
+        RecordClearValue(aspects, depth, stencil, advanceOrder);
     }
 
-    void RecordClearValue(VkImageAspectFlags aspects, float depth, std::uint8_t stencil) {
+    void RecordClearValue(VkImageAspectFlags aspects, float depth, std::uint8_t stencil, bool advanceOrder = true) {
         written = ++depthWrites;
+        if (advanceOrder) writeOrder = ++depthWriteOrder;
         auto* recorder = RecorderFor(context);
         std::unique_ptr<CommandBatch> batch;
         if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
@@ -1666,6 +1668,7 @@ public:
         const bool raised = (pendingClear & aspects) != aspects;
         ForgetClear(aspects);
         pendingClear |= aspects;
+        if (aspects != 0u) writeOrder = ++depthWriteOrder;
         if (raised) noteDepthProducer();
         if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) {
             NoteDepthWork();
@@ -1682,6 +1685,7 @@ public:
         const bool raised = (pendingClear & aspect) == 0u;
         replacementClear &= ~aspect;
         pendingClear |= aspect;
+        writeOrder = ++depthWriteOrder;
         if (raised) noteDepthProducer();
         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
             depthFill = depth;
@@ -1826,6 +1830,7 @@ public:
     bool depthUnstored = false;
     bool stencilUnstored = false;
     std::uint64_t written = ++depthWrites;
+    std::uint64_t writeOrder = ++depthWriteOrder;
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
@@ -2059,6 +2064,7 @@ public:
                 if (stencil || !StoreOverwrite(candidate)) copyPlane(plane, plane.storage, stencil, false);
                 replacementClear &= ~(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
                 written = ++depthWrites;
+                writeOrder = ++depthWriteOrder;
                 NoteHostWrite();
                 return true;
             }
@@ -2110,6 +2116,7 @@ public:
             ForgetClear(aspect);
             replacementClear &= ~aspect;
             written = ++depthWrites;
+            writeOrder = ++depthWriteOrder;
             NoteHostWrite();
             return true;
         }
@@ -2150,6 +2157,7 @@ public:
         stencilTaken = storage;
         stencilTakenVersion = storage->Version();
         written = ++depthWrites;
+        writeOrder = ++depthWriteOrder;
         NoteHostWrite();
     }
 
@@ -4448,7 +4456,7 @@ bool storePendingDepth(const DepthSurface& surface, const DepthSurface* inherite
         pending.push_back(other.get());
     }
     if (pending.empty()) return false;
-    std::ranges::sort(pending, {}, &DepthSurface::written);
+    std::ranges::sort(pending, {}, &DepthSurface::writeOrder);
     return storePendingDepthRanges(pending, begin, end);
 }
 
@@ -4490,6 +4498,7 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) {
                 const bool raised = (surface.pendingClear & aspect) == 0u;
                 surface.pendingClear |= aspect;
+                surface.writeOrder = std::max(surface.writeOrder, owner->writeOrder);
                 if (raised) noteDepthProducer();
             }
         } else {
@@ -6657,6 +6666,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     auto* surface = drawnDepths.size() == 1u ? drawnDepths.front() : nullptr;
     if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || (depthWritten && surface->shaderClearSettled) || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
     surface->written = ++depthWrites;
+    surface->writeOrder = ++depthWriteOrder;
     if (depthWritten && !mirrorable(target)) surface->depthUnstored = true;
     if (depthWritten && mirrorable(target)) {
         surface->NoteDepthWork();
@@ -6906,15 +6916,19 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (takesClear) surface->shaderClearSettled = !depthWritten;
     if (stencilTested && surface->samplingActive) surface->RequireStencilProven();
     for (auto* previous : drawnDepths) {
-        if (std::find(drawing.begin(), drawing.end(), previous) == drawing.end()) previous->written = ++depthWrites;
+        if (std::find(drawing.begin(), drawing.end(), previous) == drawing.end()) {
+            previous->written = ++depthWrites;
+            previous->writeOrder = ++depthWriteOrder;
+        }
     }
     surface->written = ++depthWrites;
+    surface->writeOrder = ++depthWriteOrder;
     surface->NoteMemory();
     if (mirrorable(target) && surface->scannedEpoch != mirrorEpoch) {
         surface->scannedEpoch = mirrorEpoch;
         const auto plane = stalePlaneRange(*surface);
         for (const auto& other : surfaces()) {
-            if (other.get() == surface || other->context.device != context.device || other->written >= surface->written || !mirrorable(other->target)) continue;
+            if (other.get() == surface || other->context.device != context.device || other->writeOrder >= surface->writeOrder || !mirrorable(other->target)) continue;
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
@@ -7400,7 +7414,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         std::vector<DepthSurface*> ordered;
         ordered.reserve(surfaces().size());
         for (const auto& surface : surfaces()) ordered.push_back(surface.get());
-        std::ranges::sort(ordered, {}, &DepthSurface::written);
+        std::ranges::sort(ordered, {}, &DepthSurface::writeOrder);
         std::vector<ReadyDepth> ready;
         for (auto* const surface : ordered) {
             if (surface->stencilStale && !surface->syncing) {
@@ -7629,7 +7643,7 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
     for (const auto& surface : surfaces()) {
         if (surface->active->load(std::memory_order_acquire) && !surface->retired && !surface->syncing) newestLast.push_back(surface.get());
     }
-    std::ranges::sort(newestLast, {}, &DepthSurface::written);
+    std::ranges::sort(newestLast, {}, &DepthSurface::writeOrder);
     for (auto* const surface : newestLast) {
         if (surface->target.samples != 1u) {
             if (surface->hostWritten->load(std::memory_order_acquire)) ++result.left;
@@ -9089,6 +9103,7 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
         for (const auto& slice : slices) {
             slice.surface->replacementClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
             slice.surface->written = ++depthWrites;
+            slice.surface->writeOrder = ++depthWriteOrder;
             slice.surface->NoteHostWrite();
         }
         return true;

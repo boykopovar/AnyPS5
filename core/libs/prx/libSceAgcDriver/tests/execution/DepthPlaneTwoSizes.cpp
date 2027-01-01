@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -269,7 +270,7 @@ void TestPartialStoreBeforeSmallerTarget(AgcDriver::VulkanDevice& device, const 
     plane.ExpectStored("after storing the first unit and drawing half of a smaller target");
 }
 
-void TestHtileClearWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format, bool smallFirst, bool handoverAfter, bool partialFlush = false) {
+void TestHtileClearWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format, bool smallFirst, bool handoverAfter, std::optional<std::uint64_t> partialFlushOffset = std::nullopt) {
     SharedPlane plane{device, shaders, format};
     const auto large = plane.Blocks(2, 2);
     const auto small = plane.Blocks(1, 1);
@@ -282,9 +283,10 @@ void TestHtileClearWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFa
         const auto wide = plane.Blocks(2, 1);
         plane.Draw(wide, RightHalf(wide), Near, 0, true);
     }
-    if (partialFlush) AgcDriver::Graphics::FlushDepthPlanes(plane.Address(), Unit);
+    if (partialFlushOffset.has_value()) AgcDriver::Graphics::FlushDepthPlanes(plane.Address() + *partialFlushOffset, Unit);
     const std::string order = smallFirst ? "small-first" : "large-first";
-    const std::string suffix = std::string(handoverAfter ? " and a handover to a third target" : "") + (partialFlush ? " after a partial flush" : "");
+    const std::string partialSuffix = partialFlushOffset.has_value() ? " after a partial flush of unit " + std::to_string(*partialFlushOffset / Unit) : "";
+    const std::string suffix = std::string(handoverAfter ? " and a handover to a third target" : "") + partialSuffix;
     plane.ExpectStored("after a clear and a draw into the smaller target while the larger one is displaced (" + order + ")" + suffix);
 }
 
@@ -329,8 +331,10 @@ int main() {
             TestHtileClearWhileDisplaced(*device, shaders, format, false, false);
             TestHtileClearWhileDisplaced(*device, shaders, format, true, true);
             TestHtileClearWhileDisplaced(*device, shaders, format, false, true);
-            TestHtileClearWhileDisplaced(*device, shaders, format, true, false, true);
-            TestHtileClearWhileDisplaced(*device, shaders, format, false, false, true);
+            TestHtileClearWhileDisplaced(*device, shaders, format, true, false, std::uint64_t{0u});
+            TestHtileClearWhileDisplaced(*device, shaders, format, false, false, std::uint64_t{0u});
+            TestHtileClearWhileDisplaced(*device, shaders, format, true, false, Unit);
+            TestHtileClearWhileDisplaced(*device, shaders, format, false, false, Unit);
             TestDisplacedExtentAndRelease(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");
