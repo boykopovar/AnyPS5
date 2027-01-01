@@ -114,10 +114,21 @@ static bool RegularFile(const std::filesystem::path& path) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
 }
 
+static bool MovesDirectory(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    std::error_code error;
+    const auto from = NativeVerbatimPath_nid_no_patch(source, error);
+    const auto attributes = GetFileAttributesW((error ? source : from).c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+    error.clear();
+    const auto to = NativeVerbatimPath_nid_no_patch(destination, error);
+    return GetFileAttributesW((error ? destination : to).c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
 static bool FileHeld(const std::error_code& error, const std::filesystem::path& source, const std::filesystem::path& destination) {
     if (error.category() != std::system_category()) return false;
     if (error.value() == ERROR_SHARING_VIOLATION) return true;
-    return error.value() == ERROR_ACCESS_DENIED && RegularFile(source) && RegularFile(destination);
+    if (error.value() != ERROR_ACCESS_DENIED) return false;
+    return (RegularFile(source) && RegularFile(destination)) || MovesDirectory(source, destination);
 }
 #endif
 
