@@ -29,6 +29,12 @@ void RequireUnavailable(const WebCoreAbi::Document* document) {
     Require(false);
 }
 
+Dom::Ref<Dom::Document> Read(const DocumentSource& source, WebCoreAbi::Settings* pageSettings) {
+    DocumentReader reader(source, {}, pageSettings, "Document default charset test");
+    reader.Read(source.bytes, true);
+    return Dom::Ref<Dom::Document>(&reader.Document());
+}
+
 }
 
 int main() {
@@ -39,9 +45,9 @@ int main() {
         const auto pageSettings = WebCoreAbi::CreateSettings();
         auto& defaultEncoding = pageSettings->values.defaultTextEncodingName;
         defaultEncoding = WtfAbi::MakeString(u"Shift_JIS");
-        const auto result = ReadDocument(source, {}, pageSettings.get(), "Document default charset test");
-        Require(static_cast<bool>(result.document));
-        const auto* document = result.document.Get();
+        const auto result = Read(source, pageSettings.get());
+        Require(static_cast<bool>(result));
+        const auto* document = result.Get();
         first = _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv(document);
         Require(first.impl == defaultEncoding.impl);
         Require(WtfAbi::EqualsLiteral(_ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(document).impl, "UTF-8"));
@@ -54,7 +60,7 @@ int main() {
         ProgramSdkVersion::Set(0x06000000u);
     }
     Require(WtfAbi::EqualsLiteral(first.impl, "Shift_JIS"));
-    const auto withoutSettings = ReadDocument(source, {}, nullptr, "Document default charset test");
-    RequireUnavailable(withoutSettings.document.Get());
+    const auto withoutSettings = Read(source, nullptr);
+    RequireUnavailable(withoutSettings.Get());
     return 0;
 }
