@@ -1354,7 +1354,7 @@ public:
         if (held()) return true;
         if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& held) { return held.owner != 0 && held.first < last && first < held.last; })) return false;
-        _traps.reserve(_traps.size() + 1);
+        if (_traps.size() == _traps.capacity()) _traps.reserve(2 * _traps.size() + 1);
         countTrap(first, last, true);
         if (hostWriteOverlapsLocked(first, last)) {
             countTrap(first, last, false);
