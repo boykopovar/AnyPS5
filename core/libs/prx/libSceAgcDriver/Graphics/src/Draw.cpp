@@ -4653,7 +4653,7 @@ std::optional<DepthSampleLocations> passDepthLocations(const Context& context, c
     auto locations = DepthSurfaceSampleLocations(context, *state.depth);
     locations.grid = pipeline.HostSampleLocationGrid();
     locations.locations = SampleLocations(state);
-    locations.written = rendersDepthTarget(state);
+    locations.written = rendersDepthTarget(state) || pipeline.ReordersSamples();
     return locations;
 }
 

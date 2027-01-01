@@ -1488,6 +1488,25 @@ void CheckRecipeDepth(AgcDriver::VulkanDevice& device, const Context& context, c
     std::printf("%s: a depth-only 2x draw replayed from its recipe as the first draw of a pass leaves the depth the recorded draw left%s, bit for bit\n", what.c_str(), readAtGuestLocations ? "" : " as the device reads both back");
 }
 
+std::optional<Context> ReorderingContext(const Context& context, std::uint32_t samples, const std::string& what) {
+    auto emulated = context;
+    emulated.sampleLocationGridSampleCounts = 0u;
+    AgcDriver::Graphics::State probe{};
+    probe.samples = samples;
+    probe.customSampleLocations = true;
+    probe.sampleLocationGrid = true;
+    probe.sampleLocations = VillageLocations;
+    probe.depth = AgcDriver::Graphics::DepthTarget{0x100000u, 0u, ReferenceExtent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    probe.depth->samples = samples;
+    const auto refusal = AgcDriver::Graphics::SampleOrderRefusal(emulated, probe);
+    if (!refusal.empty()) {
+        std::printf("%s is not checked: the device does not put its samples in the guest's order: %s\n", what.c_str(), refusal.c_str());
+        return std::nullopt;
+    }
+    Require(AgcDriver::Graphics::ReordersSamples(AgcDriver::Graphics::HostSampleLocationsFor(emulated, probe).order), "the context without a 2x2 grid did not take the exact path");
+    return emulated;
+}
+
 int RecipeDepthLocations(AgcDriver::VulkanDevice& device) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     ClearTargets clearTargets{device, context.device};
@@ -1505,23 +1524,10 @@ int RecipeDepthLocations(AgcDriver::VulkanDevice& device) {
         return VulkanTestSkipped;
     }
     CheckRecipeDepth(device, context, UniformLocations(VillageLocations, 0u), 0u, "pixel (0,0)'s locations in every pixel", false);
-    auto emulated = context;
-    emulated.sampleLocationGridSampleCounts = 0u;
-    AgcDriver::Graphics::State probe{};
-    probe.samples = samples;
-    probe.customSampleLocations = true;
-    probe.sampleLocationGrid = true;
-    probe.sampleLocations = VillageLocations;
-    probe.depth = AgcDriver::Graphics::DepthTarget{0x100000u, 0u, ReferenceExtent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
-    probe.depth->samples = samples;
-    const auto refusal = AgcDriver::Graphics::SampleOrderRefusal(emulated, probe);
-    if (!refusal.empty()) {
-        std::printf("the checkerboard through the exact path is not checked: the device does not put its samples in the guest's order: %s\n", refusal.c_str());
-        return 0;
-    }
-    Require(AgcDriver::Graphics::ReordersSamples(AgcDriver::Graphics::HostSampleLocationsFor(emulated, probe).order), "the context without a 2x2 grid did not take the exact path");
-    CheckRecipeDepth(device, emulated, UniformLocations(VillageLocations, 0u), 1u, "pixel (0,0)'s locations in every pixel, without a 2x2 grid", false);
-    CheckRecipeDepth(device, emulated, VillageLocations, 2u, "the 2x checkerboard through the exact path", true);
+    const auto emulated = ReorderingContext(context, samples, "the checkerboard through the exact path");
+    if (!emulated) return 0;
+    CheckRecipeDepth(device, *emulated, UniformLocations(VillageLocations, 0u), 1u, "pixel (0,0)'s locations in every pixel, without a 2x2 grid", false);
+    CheckRecipeDepth(device, *emulated, VillageLocations, 2u, "the 2x checkerboard through the exact path", true);
     return 0;
 }
 
@@ -1765,6 +1771,14 @@ int PassDepthEvaluations(AgcDriver::VulkanDevice& device) {
     CheckEvaluations(device, context, writeFirst, locations, std::array{clear}, 1u, "a clear before a pass that writes first");
     CheckEvaluations(device, context, writeFirst, locations, std::array{slopes, reads}, 1u, "a pass that writes depth, then reads it");
     matches(writeFirst, "a pass that writes depth, then reads it");
+    const auto reordering = ReorderingContext(context, samples, "a pass that only reads depth and reorders its samples");
+    if (!reordering) return 0;
+    const auto swapped = target(3u);
+    CheckEvaluations(device, *reordering, swapped, VillageLocations, std::array{clear}, 3u, "a clear that reorders its samples");
+    CheckEvaluations(device, *reordering, swapped, VillageLocations, std::array{slopes}, 3u, "a pass that writes depth and reorders its samples");
+    const auto before = ReadDepth(context, swapped, samples);
+    CheckEvaluations(device, *reordering, swapped, VillageLocations, std::array{reads}, 3u, "a pass that only reads depth and reorders its samples");
+    Require(Differences(before, ReadDepth(context, swapped, samples), samples, "a pass that only reads depth and reorders its samples", true) == 0u, "a pass that only reads depth and reorders its samples changed the depth");
     return 0;
 }
 
