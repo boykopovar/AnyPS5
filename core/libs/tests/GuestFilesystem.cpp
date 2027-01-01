@@ -2072,6 +2072,10 @@ int main() {
     Require(lseek_nid_postfix(-1, 0, 7) == -1 && *__error_nid_postfix() == 9);
     Require(lseek_nid_postfix(0x7fffffff, 0, -1) == -1 && *__error_nid_postfix() == 9);
     Require(lseek_nid_postfix(locked, 0, 7) == -1 && *__error_nid_postfix() == 22);
+    Require(lseek_nid_postfix(-1, 0, 3) == -1 && *__error_nid_postfix() == 9);
+    Require(lseek_nid_postfix(-1, 0, 4) == -1 && *__error_nid_postfix() == 9);
+    Require(lseek_nid_postfix(locked, 0, 3) == -1 && *__error_nid_postfix() == 22);
+    Require(lseek_nid_postfix(locked, 0, 4) == -1 && *__error_nid_postfix() == 22);
     {
         char transfer[4]{};
         int transferPipe[2] = {-1, -1};

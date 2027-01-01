@@ -540,6 +540,8 @@ void Transfers() {
     Require(writev_nid_postfix(d, &none, 1) == -1 && Error() == Eopnotsupp);
     Require(lseek_nid_postfix(d, 0, 0) == -1 && Error() == Espipe);
     Require(lseek_nid_postfix(d, 0, 7) == -1 && Error() == Espipe);
+    Require(lseek_nid_postfix(d, 0, 3) == -1 && Error() == Espipe);
+    Require(lseek_nid_postfix(d, 0, 4) == -1 && Error() == Espipe);
     Require(lseek_nid_postfix(d, -1, 0) == -1 && Error() == Espipe);
     Require(pread_nid_postfix(d, &byte, 1, 0) == -1 && Error() == Espipe);
     Require(pread_nid_postfix(d, nullptr, 1, -1) == -1 && Error() == Espipe);
@@ -556,6 +558,8 @@ void Transfers() {
     Require(sceKernelWritev(d, &one, 1) == SceKernelError(Eopnotsupp));
     Require(sceKernelLseek(d, 0, 0) == SceKernelError(Espipe));
     Require(sceKernelLseek(d, 0, 7) == SceKernelError(Espipe));
+    Require(sceKernelLseek(d, 0, 3) == SceKernelError(Espipe));
+    Require(sceKernelLseek(d, 0, 4) == SceKernelError(Espipe));
     Require(sceKernelPread(d, &byte, 1, 0) == SceKernelError(Espipe));
     Require(sceKernelPwrite(d, &byte, 1, 0) == SceKernelError(Espipe));
     Require(sceKernelPreadv(d, &one, 1, 0) == SceKernelError(Espipe));
