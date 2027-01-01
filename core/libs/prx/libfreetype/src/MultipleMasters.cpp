@@ -34,7 +34,7 @@ bool WriteValues(std::int64_t* destination, std::uint32_t count, const std::vect
 }
 
 std::int32_t Synced(FreeType::GuestFaceRec* face, FT_Error error) {
-    FreeTypeSyncFace_nid_no_patch(face);
+    FreeTypeSyncVariation_nid_no_patch(face);
     return error;
 }
 

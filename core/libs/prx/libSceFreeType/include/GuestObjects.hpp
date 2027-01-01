@@ -109,6 +109,7 @@ void SyncSlot(GuestFace& face);
 }
 
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face);
+extern "C" void FreeTypeSyncVariation_nid_no_patch(FreeType::GuestFaceRec* face);
 extern "C" FT_GlyphSlot FreeTypeGlyphSlotHost_nid_no_patch(FreeType::GuestGlyphSlotRec* slot);
 extern "C" void FreeTypeSyncGlyphSlot_nid_no_patch(FreeType::GuestGlyphSlotRec* slot);
 extern "C" bool FreeTypeIsRegisteredBitmap_nid_no_patch(const FreeType::GuestBitmap* bitmap);
