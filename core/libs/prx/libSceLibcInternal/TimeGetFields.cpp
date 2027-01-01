@@ -2,6 +2,9 @@
 /* Copyright (c) Microsoft Corporation.
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "prx/libSceLibcInternal/include/TimeGetFields.hpp"
+#include "prx/libSceLibcInternal/include/TimeGetOrder.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
@@ -656,6 +659,21 @@ inline constexpr std::int32_t DateOrderMdy = 2;
 inline constexpr std::int32_t DateOrderYmd = 3;
 inline constexpr std::int32_t DateOrderYdm = 4;
 
+struct GuestTimeGetCharFacet {
+    GuestLocale::Facet base;
+    const char* days;
+    const char* months;
+    const char* amPm;
+    std::int32_t dateOrder;
+    std::array<mbstate_t*, 2> states;
+};
+static_assert(offsetof(GuestTimeGetCharFacet, days) == 0x10);
+static_assert(offsetof(GuestTimeGetCharFacet, months) == 0x18);
+static_assert(offsetof(GuestTimeGetCharFacet, amPm) == 0x20);
+static_assert(offsetof(GuestTimeGetCharFacet, dateOrder) == 0x28);
+static_assert(offsetof(GuestTimeGetCharFacet, states) == 0x30);
+static_assert(sizeof(GuestTimeGetCharFacet) == 0x40);
+
 struct GuestTimeGetWideFacet {
     GuestLocale::Facet base;
     const char16_t* days;
@@ -963,6 +981,25 @@ GuestLocale::OutputIterator APS5_VABI TimeFieldsWideDoPut_nid_no_patch(const Gue
     return LibcWideTimePutDoPut_nid_no_patch(self, out, stream, fill, time, format, modifier);
 }
 
+void APS5_VABI TimeFieldsDeleteCharTimeGet_nid_no_patch(GuestLocale::Facet* self) {
+    _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch(self);
+}
+
+std::int32_t APS5_VABI TimeFieldsCharDateOrder_nid_no_patch(const GuestLocale::Facet* self) {
+    return _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE13do_date_orderEv_nid_postfix(self);
+}
+
+const GuestLocale::TimeGetVtable g_charTimeGetVtable{
+    {_ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_postfix, TimeFieldsDeleteCharTimeGet_nid_no_patch, TimeFieldsRetainFacet_nid_no_patch, TimeFieldsReleaseFacet_nid_no_patch},
+    TimeFieldsCharDateOrder_nid_no_patch,
+    _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix,
+    _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix,
+    _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix,
+    _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix,
+    _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix,
+    _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix,
+};
+
 const GuestLocale::TimeGetVtable g_wideTimeGetVtable{
     {TimeFieldsDestroyWideTimeGet_nid_no_patch, TimeFieldsDeleteWideTimeGet_nid_no_patch, TimeFieldsRetainFacet_nid_no_patch, TimeFieldsReleaseFacet_nid_no_patch},
     TimeFieldsWideDateOrder_nid_no_patch,
@@ -1009,6 +1046,34 @@ GuestLocale::Facet MakeFacetHeader(const GuestLocale::FacetVtable* vtable, std::
     return {vtable, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
 }
 
+void InitCharTimeGetFacet(GuestLocale::Facet* self, std::size_t refs, const char* caller) {
+    const GuestTimeGetCharFacet facet{{&g_charTimeGetVtable.facet, static_cast<std::uint32_t>(refs), 0}, kCharDays, kCharMonths, kCharAmPm,
+                                      DateOrderMdy, {_Getpmbstate_nid_no_patch(), _Getpwcstate_nid_no_patch()}};
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(facet));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument(std::string(caller) + ": unwritable facet");
+    CopyOut(self, &facet.base, offsetof(GuestLocale::Facet, reserved), caller, "facet header");
+    constexpr auto namesOffset = offsetof(GuestTimeGetCharFacet, days);
+    constexpr auto namesSize = offsetof(GuestTimeGetCharFacet, dateOrder) + sizeof(facet.dateOrder) - namesOffset;
+    CopyOut(reinterpret_cast<std::byte*>(self) + namesOffset, reinterpret_cast<const std::byte*>(&facet) + namesOffset, namesSize, caller, "facet names");
+    Store(reinterpret_cast<std::byte*>(self) + offsetof(GuestTimeGetCharFacet, states), facet.states, caller, "facet");
+}
+
+void ConstructCharTimeGetFacet(GuestLocale::Facet* self, const char* localeName, std::size_t refs, const char* caller) {
+    if (self == nullptr) GuestFault_nid_no_patch(caller);
+    ScopedClassicLocinfo locinfo(localeName);
+    InitCharTimeGetFacet(self, refs, caller);
+}
+
+void ConstructCharTimeGetFromLocinfo(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs, const char* caller) {
+    if (self == nullptr || info == nullptr) GuestFault_nid_no_patch(caller);
+    const auto locale = Load<GuestLocale::LocinfoStorage>(info, caller, "_Locinfo");
+    if (std::ranges::any_of(locale.bytes, [](unsigned char byte) { return byte != 0; }))
+        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    InitCharTimeGetFacet(self, refs, caller);
+}
+
 void InitWideTimeGetFacet(GuestLocale::Facet* self, std::size_t refs, const char* caller) {
     const GuestTimeGetWideFacet facet{MakeFacetHeader(&g_wideTimeGetVtable.facet, refs), kWideDays, kWideMonths, kWideAmPm, DateOrderMdy, 0};
     Store(self, facet, caller, "facet");
@@ -1033,6 +1098,34 @@ void InitTimePutCharFacet(GuestLocale::Facet* self, std::size_t refs) {
 } // namespace
 
 extern "C" {
+
+void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1EPKcm_nid_postfix(GuestLocale::Facet* self, const char* localeName, std::size_t refs) {
+    ConstructCharTimeGetFacet(self, localeName, refs, __func__);
+}
+
+void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2EPKcm_nid_no_patch(GuestLocale::Facet* self, const char* localeName, std::size_t refs) {
+    ConstructCharTimeGetFacet(self, localeName, refs, __func__);
+}
+APS5_EXPORT("M0n7l76UVyE", _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2EPKcm_nid_no_patch);
+
+void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    ConstructCharTimeGetFacet(self, "C", refs, __func__);
+}
+
+void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_no_patch(GuestLocale::Facet* self, std::size_t refs) {
+    ConstructCharTimeGetFacet(self, "C", refs, __func__);
+}
+APS5_EXPORT("dU8Q2yzFNQg", _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_no_patch);
+
+void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_no_patch(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    ConstructCharTimeGetFromLocinfo(self, info, refs, __func__);
+}
+APS5_EXPORT("iO5AOflrTaA", _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_no_patch);
+
+void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_no_patch(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    ConstructCharTimeGetFromLocinfo(self, info, refs, __func__);
+}
+APS5_EXPORT("l7OtvplI42U", _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_no_patch);
 
 void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1EPKcm_nid_postfix(GuestLocale::Facet* self, const char* localeName, std::size_t refs) {
     ConstructWideTimeGetFacet(self, localeName, refs, __func__);

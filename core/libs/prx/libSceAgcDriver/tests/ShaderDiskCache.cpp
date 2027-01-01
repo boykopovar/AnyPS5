@@ -3838,6 +3838,20 @@ void verifySharedPlans() {
     require(again != nullptr && samePlan(*again, expected), "a released shared plan did not load again");
 }
 
+void verifyLaneTablePlanModes() {
+    std::set<std::vector<std::byte>> encodings;
+    for (std::uint32_t flags = 0u; flags < 4u; ++flags) {
+        auto plan = handBuiltPlan();
+        auto& column = *plan.descriptorSources[1].tableColumn;
+        column.laneKey = (flags & 1u) != 0u;
+        column.implicitDerivatives = (flags & 2u) != 0u;
+        const auto bytes = encodedPlan(plan);
+        require(encodings.insert(bytes).second, "image table lane modes share a disk plan encoding");
+        IrResourcePlan decoded;
+        require(ShaderDiskCache::DecodePlan(bytes, decoded) && samePlan(plan, decoded), "image table lane modes changed in a disk plan round trip");
+    }
+}
+
 void verifyLegacyIdentityAndNonDensePlans() {
     {
         IrResourcePlan plan;
@@ -3894,6 +3908,7 @@ void verifyLegacyIdentityAndNonDensePlans() {
 }
 
 void verifyPlanRoundTrip() {
+    verifyLaneTablePlanModes();
     verifyLegacyIdentityAndNonDensePlans();
     const auto handBuilt = handBuiltPlan();
     const auto handBytes = encodedPlan(handBuilt);
