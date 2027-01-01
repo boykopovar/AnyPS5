@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
+#include "prx/libc/include/general/LogMacros.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -163,7 +164,13 @@ bool Submit(std::uint32_t index, std::uint64_t frame, const Pose* head) {
 void Flip(std::int32_t index, std::uint64_t frame) {
     std::lock_guard lock(mutex);
     const auto found = std::ranges::find_if(submitted, [&](const Frame& entry) { return static_cast<std::int32_t>(entry.index) == index && entry.id == frame; });
-    if (found == submitted.end()) return;
+    if (found == submitted.end()) {
+        static bool reported = false;
+        if (index >= 0 && !submitted.empty() && !std::exchange(reported, true)) {
+            APS5_LOG_OUT("[hmd] flip of buffer %d with argument %llu matches no waiting frame; the newest is buffer %u, frame %llu", index, static_cast<unsigned long long>(frame), submitted.back().index, static_cast<unsigned long long>(submitted.back().id));
+        }
+        return;
+    }
     latest = *found;
     ++serial;
     submitted.erase(submitted.begin(), found + 1);
