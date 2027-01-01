@@ -1259,6 +1259,42 @@ static void TestBufferedExitLoop() {
     Require(during == between);
 }
 
+static void TestExitLoopSkipsSinglePassBlock() {
+    static const auto pcm = [] {
+        std::array<std::int16_t, 320> values{};
+        std::fill_n(values.begin(), 128, 4000);
+        std::fill_n(values.begin() + 128, 64, 8000);
+        std::fill_n(values.begin() + 192, 128, 12000);
+        return values;
+    }();
+    const auto run = [](bool buffered, std::uint32_t passes) {
+        return RunControls(buffered, 8, [passes](const PeerSystem& setup) {
+            const auto voice = MonoSampler(setup.system);
+            Patch(voice, setup.master);
+            const std::array<Ngs2WaveformBlock, 3> blocks{{
+                {0, 256, passes, 0, 128, 0, 0},
+                {256, 128, UINT32_MAX, 0, 64, 0, 0},
+                {384, 256, 0, 0, 128, 0, 0},
+            }};
+            Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+                Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 3, blocks.data()});
+            Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+            return std::pair{voice, [voice](unsigned tick) {
+                if (tick != 0) return;
+                const Ngs2VoiceParamHeader exitLoop{sizeof(Ngs2VoiceParamHeader), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP};
+                Require(sceNgs2VoiceControl(voice, &exitLoop) == SCE_NGS2_OK);
+            }};
+        });
+    };
+    const auto reference = run(false, 0);
+    Require(reference.samples[3 * 64 + 32] > reference.samples[2 * 64 + 32] && reference.flags.back() == 0);
+    for (bool buffered : {false, true}) {
+        Require(run(buffered, 1) == reference);
+        const auto twoPass = run(buffered, 2);
+        Require(twoPass.samples[2 * 64 + 32] == reference.samples[2 * 64 + 32] && twoPass.flags.back() != 0);
+    }
+}
+
 static void TestPortVolumeOver() {
     for (bool custom : {false, true}) for (bool commands : {false, true}) for (unsigned order = 0; order < 3; ++order) TestBuffer(Update::Over, custom, commands, order, 64);
 }
@@ -1326,7 +1362,8 @@ int main(int argc, char** argv) {
     ++cases;
     TestBufferedReverbControls();
     TestBufferedExitLoop();
-    cases += 2;
+    TestExitLoopSkipsSinglePassBlock();
+    cases += 3;
     TestCaptureValidation();
     TestBufferedWaveformCodes();
     TestBufferedSetupRackInfo();

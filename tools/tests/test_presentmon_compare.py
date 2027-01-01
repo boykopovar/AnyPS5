@@ -173,6 +173,31 @@ class PresentMonCompareTests(unittest.TestCase):
         output = presentmon_compare.render_presentmon_comparison(report)
         self.assertIn("| A1 | baseline | captured | 1000002 | 1000001 |", output)
 
+    def test_presentmon_timestamp_tolerance_uses_decimal_milliseconds(self):
+        times = [("0.990000", "10.000"), ("1.000001", "10.001"), ("1.016667", "16.667"),
+                 ("1.033334", "16.667"), ("1.050001", "16.667")]
+        rows = [["Game.exe", 100, "0x0", "Other", 0, stamp, interval] for stamp, interval in times]
+        raw = self.csv("rounded.csv", rows, HEADER[:-1]).read_bytes()
+        run = {"pid": 100, "application": "Game.exe", "swapchain": "0x0", "start_s": 1}
+        metrics = presentmon_compare.presentmon_metrics(raw, run, 0.05)["metrics"]
+        self.assertEqual(metrics["present_ms_p50"], 16.667)
+        with self.assertRaisesRegex(ValueError, "msBetweenPresents disagrees"):
+            presentmon_compare.presentmon_metrics(raw.replace(b"16.667", b"16.668", 1), run, 0.05)
+
+    def test_equal_presentmon_medians_have_zero_change(self):
+        runs = self.captured_pair()
+        for run, first_us in zip(runs, (16659, 16666)):
+            ticks = [990000, 1000000, 1000000 + first_us, 1033332, 1050000]
+            rows = [["Game.exe", run["pid"], "0x0", "Other", 0, end / 1e6, (end - start) / 1000]
+                    for start, end in zip(ticks, ticks[1:])]
+            run["sha256"] = sha256(self.csv(run["capture"], rows, HEADER[:-1]))
+        plan = self.series(runs)
+        plan["duration_s"] = 0.05
+        report = self.compare(plan)
+        self.assertEqual(report["pairs"][0]["metrics"]["present_ms_p50"],
+                         {"baseline": 16.666, "candidate": 16.666, "change": 0, "change_pct": 0})
+        self.assertEqual(report["aggregate"]["metrics"]["present_ms_p50"]["mean_change_pct"], 0)
+
     def test_aggregates_complete_pairs_with_equal_weight(self):
         runs = self.captured_pair()
         runs += [self.captured("A2", "baseline", 102, CANDIDATE_TICKS),

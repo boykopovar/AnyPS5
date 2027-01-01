@@ -861,10 +861,16 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         code.Emit({0x85, 0xc0});
         unresolvedBranches.push_back(code.Branch({0x0f, 0x85}));
     }
-    if (!lazyBinding) {
-        for (const auto& relro : relroRanges) {
+    const auto protectRelro = [&](const std::optional<std::uint32_t> moduleHandleRva, const std::vector<PeRelroRange>& ranges) {
+        for (const auto& relro : ranges) {
             if (relro.Size == 0) continue;
-            code.Rip({0x48, 0x8d, 0x0d}, relro.Rva);
+            if (moduleHandleRva) {
+                code.Rip({0x48, 0x8b, 0x0d}, *moduleHandleRva);
+                code.Emit({0x48, 0x8d, 0x89});
+                code.U32(relro.Rva);
+            } else {
+                code.Rip({0x48, 0x8d, 0x0d}, relro.Rva);
+            }
             code.Emit({0xba});
             code.U32(relro.Size);
             code.Emit({0x41, 0xb8, 2, 0, 0, 0});
@@ -873,6 +879,11 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             code.Emit({0x89, 0xc0});
             requireNonzero(relroError, 0xc0000005u);
         }
+    };
+    if (!lazyBinding) {
+        protectRelro(std::nullopt, relroRanges);
+        for (std::size_t index = 0; index < guestModules.size(); ++index)
+            protectRelro(CheckedRva(handles + index * 8), guestModules[index].RelroRanges);
     }
     code.Rip({0x48, 0x8d, 0x0d}, reportLibrary);
     call("GetModuleHandleW");

@@ -1278,7 +1278,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
     const auto rgbaMapping = static_cast<std::uint8_t>(alternate ? 0xc6u : swap == 2 ? 0x1bu : swap == 3 ? 0x93u : 0xe4u);
     const auto pairMapping = static_cast<std::uint8_t>(alternate ? 0xecu : swap == 2 ? 0xe1u : swap == 3 ? 0xe3u : 0xe4u);
     const auto single = [&](VkFormat vkFormat, std::uint32_t bytes) { return DecodedColorFormat{vkFormat, bytes, static_cast<std::uint8_t>((0xe4u & ~3u) | swap)}; };
-    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 6 && format != 7 && format != 8 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
+    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 6 && format != 7 && format != 8 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 17 && format != 19) return fail();
     switch (format) {
         case 1:
             if (number == unorm) return single(VK_FORMAT_R8_UNORM, 1);
@@ -1357,9 +1357,11 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
         case 16:
             if ((swap != 0 && swap != 2) || number != unorm) return fail();
             return {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(swap == 2 ? 0xe4u : 0xc6u)};
-        case 17:
-            if (swap > 1 || number != unorm) return fail();
-            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(alternate ? 0xe4u : 0xc6u)};
+        case 17: {
+            if (number != unorm) return fail();
+            constexpr std::array<std::uint8_t, 4> mappings{0xc6u, 0xe4u, 0x39u, 0xb1u};
+            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, mappings[swap]};
+        }
         case 19:
             if (swap > 3 || number != unorm) return fail();
             return {VK_FORMAT_R16_UINT, 2, rgbaMapping, ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
@@ -1588,10 +1590,14 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         validate(outputType == 2 || (outputType == 1 && (!vertexWorkgroup || inputPrimitive == 2)) || (outputType == 0 && !vertexWorkgroup), "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
         const auto outputSize = outputType == 0 ? 1u : outputType == 1 ? 2u : 3u;
         const auto verticesPerPrimitive = vertexWorkgroup ? outputSize : read(queue.context, 0x2ce);
-        validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6 || inputPrimitive == 7 || (!vertexWorkgroup && inputPrimitive == 17)) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
-        const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 ? 2u : 3u;
+        if (!((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6 || inputPrimitive == 7 || (!vertexWorkgroup && (inputPrimitive == 3 || inputPrimitive == 17))) && verticesPerPrimitive >= outputSize)) {
+            std::ostringstream assembly;
+            assembly << "unsupported geometry input or output assembly (VGT_PRIMITIVE_TYPE=" << std::dec << inputPrimitive << " VGT_GS_OUT_PRIM_TYPE=0x" << std::hex << outputType << " VGT_GS_MAX_VERT_OUT=" << std::dec << verticesPerPrimitive << ")";
+            validate(false, assembly.str().c_str());
+        }
+        const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 || inputPrimitive == 3 ? 2u : 3u;
         validate(vertices >= inputSize && maxVertices != 0 && (!vertexWorkgroup || maxVertices >= inputSize) && maxVertices <= 256 && verticesPerPrimitive <= 256, "invalid geometry subgroup output");
-        const auto inputStep = inputPrimitive == 5 || inputPrimitive == 6 ? 1u : inputSize;
+        const auto inputStep = inputPrimitive == 3 || inputPrimitive == 5 || inputPrimitive == 6 ? 1u : inputSize;
         const auto outputLimit = vertexWorkgroup ? (maxVertices - inputSize) / inputStep + 1u : maxVertices / verticesPerPrimitive;
         const auto groupPrimitives = std::min({primitives, (vertices - inputSize) / inputStep + 1u, outputLimit});
         validate(groupPrimitives != 0, "geometry subgroup contains no primitives");
@@ -2430,6 +2436,15 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             state.blendEnable = VK_FALSE;
         }
         const bool reversed = mapping == 0x1bu || mapping == 0x93u;
+        if (state.blendEnable && !reversed && ((mapping >> 6u) & 3u) != 3u) {
+            const auto copies = [](std::uint32_t control) { return blendFactor(control & 0x1fu) == VK_BLEND_FACTOR_ONE && blendFactor((control >> 8u) & 0x1fu) == VK_BLEND_FACTOR_ZERO && blendOp((control >> 5u) & 7u) == VK_BLEND_OP_ADD; };
+            if (!copies(blend) || !copies((blend & 0x20000000u) != 0 ? blend >> 16u : blend)) {
+                char text[288];
+                std::snprintf(text, sizeof(text), "AGC graphics: blending into color target slot %u (CB_BLEND%u_CONTROL 0x%08x), whose component swap stores the export alpha outside the alpha channel (component mapping 0x%02x, VkFormat %d), is not implemented", slot, slot, blend, mapping, static_cast<int>(color.format));
+                throw std::runtime_error(text);
+            }
+            state.blendEnable = VK_FALSE;
+        }
         if (state.blendEnable) {
             const auto recordBlendConstant = [&](std::uint32_t channel, float value) {
                 Require((requiredBlendMask & (1u << channel)) == 0 || requiredBlendConstants[channel] == value, "color targets require conflicting blend constants after component swap");
@@ -2553,6 +2568,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 return std::string(detail);
             };
             if (!(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None)) Require(false, "blending unclamped normalized color into a multisampled or packed color target is not implemented" + where());
+            if (PackedStorageViewFormat(color.format) != VK_FORMAT_UNDEFINED) Require(false, "blending unclamped normalized color into a packed 16-bit color target, whose merge reads and writes float texels through the target's 16-bit unsigned integer storage view, is not implemented" + where());
             if (reversed || mapping == 0xecu || mapping == 0xe1u || mapping == 0xe3u) Require(false, "blending unclamped normalized color into a color target with a reversed or alternate component order is not implemented" + where());
             if (secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor)) Require(false, "dual-source blending of unclamped normalized color is not implemented" + where());
             if (!std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && !other.UnclampedBlend(); })) Require(false, "blending unclamped normalized color cannot join a partial write of a packed color target in one draw" + where());
@@ -3315,8 +3331,14 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
     }
     const auto modeControl = find(cx, 0x292);
     const bool multisampleRaster = modeControl != cx.end() && (modeControl->second & 1u) != 0;
-    const auto samples = resolve && rasterizerSamples && multisampleRaster ? decodeSamples(cx) : 1u;
-    if (!resolve) zero(cx, 0x2f8, ~0u, "multisampling or coverage conversion");
+    const auto samples = rasterizerSamples && (!resolve || multisampleRaster) ? decodeSamples(cx) : 1u;
+    if (!resolve && samples == 1) zero(cx, 0x2f8, ~0u, "multisampling or coverage conversion");
+    if (!resolve && samples != 1) {
+        for (const auto offset : {0x30eu, 0x30fu}) {
+            const auto mask = find(cx, offset);
+            Require(mask == cx.end() || mask->second == ~0u, "CB metadata pass with a sample mask is unsupported");
+        }
+    }
     zero(cx, 0x80, ~0u, "window offset");
     const auto requireCovered = [&](const ColorTarget& target) { Require(drawCovers(cx, target.extent, ColorTileModeIsGcn(target.tileMode) ? &target : nullptr), "CB metadata pass over part of a color target"); };
     if (resolve) {
@@ -3331,6 +3353,7 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
         if (NibblePacked(source.packing) || NibblePacked(destination.packing)) Require(source.packing == destination.packing && source.componentMapping == destination.componentMapping, "CB resolve between 4_4_4_4 unorm color targets of different layouts or ROUND_MODE is unsupported");
         Require(!NibblePacked(source.packing) || source.samples > 1u, "CB resolve of a 4_4_4_4 unorm color target that stores one sample is not implemented");
         Require(source.format != VK_FORMAT_R8G8B8A8_UINT || source.componentMapping == destination.componentMapping, "CB resolve between 8_8_8_8 UINT color targets of different component orders is unsupported");
+        if (source.format == VK_FORMAT_A1R5G5B5_UNORM_PACK16) Require(source.componentMapping == destination.componentMapping, "CB resolve between 1_5_5_5 color targets with different component swaps is unsupported");
         if (WordPacked(source.packing) && source.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10 && !NibblePacked(source.packing)) throw std::runtime_error("AGC graphics: CB resolves of " + std::string(PackedColorTargetName(source.packing)) + " color targets are unsupported");
         requireCovered(destination);
         pass.source = source;
@@ -3348,6 +3371,7 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
             if (pass.mode == ColorMetadataPass::Mode::DccDecompress) Require(target.dccAddress != 0, "DCC decompress of a multisampled target without a DCC address");
             else Require(target.cmaskAddress != 0, "fast-clear eliminate of a multisampled target without a CMASK address");
         }
+        Require(samples == 1 || target.coverageSamples == samples, "CB metadata pass over a target whose sample count differs from the rasterizer's");
         Require((read(cx, 0x31c + slot * 0xfu) & 0x10000000u) == 0 || target.dccAddress != 0, "CB metadata pass over a mipmapped DCC color target, whose keys are not modeled");
         if (target.dccAddress != 0 || (target.cmaskAddress != 0 && pass.mode != ColorMetadataPass::Mode::EliminateFastClear)) requireCovered(target);
         pass.targets.push_back(target);

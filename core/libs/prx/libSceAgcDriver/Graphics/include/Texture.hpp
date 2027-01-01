@@ -88,7 +88,7 @@ std::array<std::uint64_t, 2> StorageReadFormats(PFN_vkGetPhysicalDeviceFormatPro
 bool StorageSegmentsServe(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes);
 bool StorageSegmentsServe(const Context& context, const StorageTexture& image);
 VkFormat HostStorageFormat(const Context& context, VkFormat format);
-bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, DccKeys keys);
+bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, bool alphaOnMsb, DccKeys keys);
 std::uint64_t SampledTextureMemory();
 std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> SampledTextureMemory(VkDevice device);
 
@@ -98,7 +98,12 @@ struct SparseLevelBinds {
     VkDeviceSize bytes = 0;
 };
 
-std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel);
+std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, std::uint32_t imageLayers = 0);
+bool SparseLayersShareTail(std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t mipLevels, VkImageAspectFlags aspect);
+bool SparseImageSupported(const Context& context, const VkImageCreateInfo& info, VkImageAspectFlags aspect);
+std::vector<VkSparseImageMemoryRequirements> SparseRequirements(const Context& context, VkImage image);
+struct OwnedImage;
+VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, SparseLevelBinds& plan, const VkMemoryRequirements& requirements);
 bool ClearKeepsDenormals(const Context& context, VkFormat format);
 bool IntegerFormat(VkFormat format);
 bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<const std::uint32_t, 4> pattern, VkClearColorValue& clear);
@@ -181,6 +186,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    bool ViewsExternalImage() const { return image == VK_NULL_HANDLE && storageSource == nullptr; }
     const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
@@ -363,6 +369,7 @@ public:
     static void InstallUnwatchHook();
     static void SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     static bool UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static void AgeTrafficReportForTest(std::chrono::steady_clock::duration age);
     static void SetPublishHookForTest(void (*hook)());
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
@@ -475,7 +482,7 @@ public:
     };
     bool MirrorPublishCurrent(const MirrorTarget& target, std::uint64_t begin, std::uint64_t end) const;
     std::uint64_t PublishIntoMirror(const MirrorTarget& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t begin, std::uint64_t end);
-    enum class MirrorFallback : std::uint8_t { ReadTrap, DccKeys, DrawnRect, Unwatched, NoGeneration, Copied, Written, Untracked, NoRecorder, Count };
+    enum class MirrorFallback : std::uint8_t { ReadTrap, DccKeys, DrawnRect, Unwatched, NoGeneration, Copied, Written, Untracked, NoRecorder, Unsettled, Count };
     static constexpr std::size_t MirrorFallbackReasons = static_cast<std::size_t>(MirrorFallback::Count);
     static const char* MirrorFallbackName(MirrorFallback reason);
     struct MirrorPublishCounts {
@@ -502,6 +509,7 @@ public:
         std::uint64_t refreshes;
     };
     static OrderedSkipCounts TakeOrderedSkipCounts();
+    static std::uint64_t GpuClears();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
     static void SetStoreFailureForTest(bool fail);
@@ -597,6 +605,7 @@ public:
         const OverwriteClaim* previous;
     };
     static std::size_t DiscardPendingCovered(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const StorageTexture* self);
+    void ForgetUpload();
     // A fill of the whole surface (`layer` WholeImage) or of one array layer with the 16-byte
     // `pattern`, done as a GPU clear of the image instead of a store into guest memory: the
     // pattern must be one texel of the storage format repeated, exactly representable as a clear
@@ -644,6 +653,7 @@ public:
     // Generation (the write generation guest memory was last known to match the content at) it
     // validates textures copied from this image.
     std::uint64_t Version() const { return version; }
+    std::uint64_t WritePosition() const { return writePosition; }
     std::uint64_t Generation() const { return generation; }
     std::uint64_t GenerationFor(std::uint64_t address, std::uint64_t bytes) const;
     // The DCC keys the content was uploaded under and the last scan of the surface's keys
@@ -732,6 +742,12 @@ private:
     static const char* BaselineMissText(BaselineMiss miss);
     BaselineMiss baselineMiss(std::uint32_t unit) const;
     bool unitChangedOutsideWatch(std::uint32_t unit) const;
+    enum class StoreDiscard : std::uint8_t { None, Partial, Whole };
+    std::uint64_t writableBytes(std::span<const std::pair<std::uint64_t, std::uint64_t>> writable, std::uint32_t unit) const;
+    std::vector<StoreDiscard> discardedStores(std::uint32_t first, std::uint32_t last) const;
+    void noteDiscarded(std::uint32_t unit, std::span<const std::pair<std::uint64_t, std::uint64_t>> writable);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> withoutDiscarded(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
+    void settleDiscarded(std::span<const std::uint32_t> units);
     std::array<std::uint64_t, 2> unitContentHash(std::uint32_t unit) const;
     void hashBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven);
     void forgetUnwatchHash(std::uint32_t first, std::uint32_t count);
@@ -757,6 +773,23 @@ private:
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, std::vector<bool>& cutLayer, bool byPage);
+    struct SharedReadTrap {
+        SharedReadTrap(std::uint64_t address, std::size_t bytes);
+        SharedReadTrap(const SharedReadTrap&) = delete;
+        SharedReadTrap& operator=(const SharedReadTrap&) = delete;
+        ~SharedReadTrap();
+        void Release() const;
+
+        std::uint64_t address;
+        std::size_t bytes;
+        mutable std::atomic<bool> released{false};
+    };
+
+    void releaseOwnReadTrap(bool shared = false) const;
+    void takeReadTraps(const StorageTexture& source, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& superseded) const;
+    bool guardsReads() const;
+    bool takenOwnReadTrap() const;
+    bool sharesReadTrap(const StorageTexture& other) const;
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
@@ -856,7 +889,8 @@ private:
     // else from the import (`discard`: the image has no layout yet, a whole-surface first upload).
     // The write-back retiles into the import's unit shadow where a slab takes the piece
     // (`shadowed` receives those guest ranges, `imported` the pieces written to the import).
-    std::uint64_t uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard = false);
+    std::uint64_t uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard = false, bool singleBlocks = false);
+    bool singleBlocksDetilable() const;
     std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save = nullptr);
     struct DrawnRect {
         std::uint32_t left = 0;
@@ -1103,6 +1137,8 @@ private:
     bool holdsSlot = false;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
+    mutable std::atomic<bool> holdsTakenTraps{false};
+    mutable std::vector<std::shared_ptr<const SharedReadTrap>> takenReadTraps;
     mutable std::uint64_t readTrapGeneration = 0;
     bool drawnWhole = false;
     bool drawingTarget = false;
@@ -1123,6 +1159,9 @@ private:
     std::vector<bool> layerOriginal;
     std::vector<bool> layerUnmapped;
     std::atomic<bool> anyUnmapped{false};
+    UnitFlags discardingUnits;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> discardedRanges;
+    std::atomic<bool> storesMayDiscard{false};
     std::map<std::uint64_t, std::uint64_t> keptAtUnwatch;
     std::shared_ptr<Buffer> savedBytes;
     std::vector<std::uint64_t> savedTicket;

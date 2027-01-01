@@ -15,12 +15,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "prx/libSceFont/include/FontInternal.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 
@@ -332,12 +334,25 @@ static int OpenFontFileLocal(FontLibrary library, const char* path, std::uint32_
         return SCE_FONT_ERROR_INVALID_LIBRARY;
     }
     if (!pFontHandle) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    std::filesystem::path hostPath;
-    if (path && ResolvePathError_nid_no_patch(path, hostPath) != 0) {
+    const auto fail = [&](int error) {
         *pFontHandle = nullptr;
-        return SCE_FONT_ERROR_FS_OPEN_FAILED;
+        return error;
+    };
+    std::filesystem::path hostPath;
+    if (path && ResolvePathError_nid_no_patch(path, hostPath, false, true) != 0) return fail(SCE_FONT_ERROR_FS_OPEN_FAILED);
+    std::shared_ptr<std::vector<unsigned char>> archived;
+    if (path && AppArchiveOnly_nid_no_patch(hostPath)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(hostPath, &node) || node.Directory || !node.Size ||
+            node.Size > std::numeric_limits<std::uint32_t>::max()) return fail(SCE_FONT_ERROR_FS_OPEN_FAILED);
+        try {
+            archived = std::make_shared<std::vector<unsigned char>>(static_cast<std::size_t>(node.Size));
+        } catch (const std::bad_alloc&) {
+            return fail(SCE_FONT_ERROR_ALLOCATION_FAILED);
+        }
+        if (AppArchiveRead_nid_no_patch(node.Handle, 0, archived->data(), node.Size) != node.Size) return fail(SCE_FONT_ERROR_FS_OPEN_FAILED);
     }
-    const std::string hostPathString = hostPath.string();
+    const std::string hostPathString = archived ? std::string{} : hostPath.string();
     std::uint32_t libraryLock = 0;
     const int beginRc = BeginOpen(library, pFontHandle, libraryLock);
     if (beginRc != SCE_FONT_OK) return beginRc;
@@ -345,16 +360,22 @@ static int OpenFontFileLocal(FontLibrary library, const char* path, std::uint32_
     std::uint32_t subFontIndex = 0;
     std::int32_t uniqueId = -1;
     const std::uint32_t modeLow = openMode & 0x0Fu;
-    if (!ReadOpenDetail(openDetail, subFontIndex, uniqueId) || !path || uniqueId < -1 || modeLow < 1 || modeLow > 3 || hostPathString.empty()) {
+    if (!ReadOpenDetail(openDetail, subFontIndex, uniqueId) || !path || uniqueId < -1 || modeLow < 1 || modeLow > 3 || hostPath.empty()) {
         ReleaseLibraryLock(lib, libraryLock);
         *pFontHandle = nullptr;
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
-    const OpenRequest request{lib, lib->external_fonts_ctx, modeLow, modeLow + 4, hostPathString.c_str(), 0, false, subFontIndex, uniqueId};
+    OpenRequest request{lib, lib->external_fonts_ctx, modeLow, modeLow + 4, hostPathString.c_str(), 0, false, subFontIndex, uniqueId};
+    if (archived) {
+        request.driverMode = 1;
+        request.source = archived->data();
+        request.sourceSize = static_cast<std::uint32_t>(archived->size());
+    }
     const int rc = OpenFontInContext(request, libraryLock, pFontHandle);
     if (rc != SCE_FONT_OK) return rc;
     FontState& state = ResetState(*pFontHandle);
-    if (auto bytes = ReadFileBytes(hostPath)) LoadStateFace(state, std::move(bytes), subFontIndex);
+    if (archived) LoadStateFace(state, std::move(archived), subFontIndex);
+    else if (auto bytes = ReadFileBytes(hostPath)) LoadStateFace(state, std::move(bytes), subFontIndex);
     return SCE_FONT_OK;
 }
 

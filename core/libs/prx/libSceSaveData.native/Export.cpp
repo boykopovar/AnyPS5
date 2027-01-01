@@ -54,6 +54,7 @@
 
 extern "C" {
 static int publish_transactions(const std::vector<const MountSlot*>& mounts);
+static bool same_save_files(const std::string& left, const std::string& right);
 static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted);
 }
 
@@ -948,9 +949,86 @@ struct TransactionDirectory {
     TransactionDirectory& operator=(const TransactionDirectory&) = delete;
 };
 
-static void copy_transaction_save(const std::string& source, const std::string& destination) {
+#ifdef _WIN32
+using DirectoryTime = FILETIME;
+#else
+using DirectoryTime = std::filesystem::file_time_type;
+#endif
+
+static DirectoryTime directory_time(const std::filesystem::path& source) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &data)) {
+        throw std::filesystem::filesystem_error("SaveData: cannot read the modification time of", source, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    }
+    return data.ftLastWriteTime;
+#else
+    return std::filesystem::last_write_time(source);
+#endif
+}
+
+static void set_directory_time(const std::filesystem::path& destination, DirectoryTime written) {
+    std::error_code error;
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(destination.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        throw std::filesystem::filesystem_error("SaveData: cannot open the directory", destination, std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+    }
+    if (!SetFileTime(handle, nullptr, nullptr, &written)) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    CloseHandle(handle);
+#else
+    std::filesystem::last_write_time(destination, written, error);
+#endif
+    require_no_error(error, "SaveData: cannot set the modification time of", destination);
+}
+
+class WorkingDirectoryTimes {
+public:
+    WorkingDirectoryTimes() = default;
+    WorkingDirectoryTimes(const WorkingDirectoryTimes&) = delete;
+    WorkingDirectoryTimes& operator=(const WorkingDirectoryTimes&) = delete;
+
+    void synchronize(const std::filesystem::path& working, const std::filesystem::path& staged) {
+        const auto before = directory_time(working);
+        const auto after = directory_time(staged);
+#ifdef _WIN32
+        if (CompareFileTime(&before, &after) == 0) return;
+#else
+        if (before == after) return;
+#endif
+        originals.emplace_back(working, before);
+        set_directory_time(working, after);
+    }
+
+    void commit() {
+        originals.clear();
+    }
+
+    ~WorkingDirectoryTimes() {
+        for (const auto& [path, time] : originals) {
+            try {
+                set_directory_time(path, time);
+            } catch (const std::filesystem::filesystem_error& error) {
+                SAVEDATA_TRACE("cannot restore working save time: %s", error.what());
+            }
+        }
+    }
+
+private:
+    std::vector<std::pair<std::filesystem::path, DirectoryTime>> originals;
+};
+
+static void copy_transaction_save(const std::string& source, const std::string& destination, const std::string& live = {}) {
     require_plain_tree(source);
     copy_tree("transaction.copy", source, destination);
+    if (live.empty() || !path_exists(live)) {
+        set_directory_time(destination, directory_time(source));
+    } else if (same_save_files(destination, live)) {
+        set_directory_time(destination, directory_time(live));
+    } else if (std::filesystem::last_write_time(source) > std::filesystem::last_write_time(live)) {
+        set_directory_time(destination, directory_time(source));
+    }
     for (const char* suffix : {".param", ".blocks"}) {
         if (plain_type(source + suffix) != std::filesystem::file_type::not_found) {
             copy_file_step("transaction.copy", source + suffix, destination + suffix);
@@ -1090,16 +1168,21 @@ static int publish_transactions(const std::vector<const MountSlot*>& mounts) {
         const PublicationLock lock;
         recover_publication();
         TransactionDirectory publication;
+        WorkingDirectoryTimes workingTimes;
         std::vector<std::string> saves;
         for (const auto* mount : mounts) {
             const std::string dirName = std::filesystem::path(mount->real_path).filename().string();
             require_plain_paths(dirName, {SAVE_DIR});
             const std::string staging = publication.path + "/prepared/" + dirName;
             make_directories(staging);
-            copy_transaction_save(mount->data_path(), staging + "/next");
+            const auto working = mount->data_path();
+            const auto next = staging + "/next";
+            copy_transaction_save(working, next, mount->real_path);
+            workingTimes.synchronize(working, next);
             saves.push_back(mount->real_path);
         }
         publish_prepared(publication, saves);
+        workingTimes.commit();
     } catch (const std::filesystem::filesystem_error&) {
         return SAVE_DATA_ERROR_INTERNAL;
     }
@@ -1236,24 +1319,22 @@ static bool same_file_bytes(const std::filesystem::path& left, const std::filesy
     return leftFile.eof() && rightFile.eof();
 }
 
-static bool same_backup_copy(const std::string& left, const std::string& right) {
-    if (tree_sizes(left) != tree_sizes(right) || !same_file_bytes(param_path(left), param_path(right))) {
+static bool same_save_files(const std::string& left, const std::string& right) {
+    const auto sizes = tree_sizes(left);
+    if (sizes != tree_sizes(right)) {
         return false;
     }
-    std::error_code error;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(left, error)) {
-        if (error) {
-            return false;
-        }
-        if (entry_is_directory(entry)) {
-            continue;
-        }
-        const auto relative = entry.path().lexically_relative(left);
-        if (!same_file_bytes(entry.path(), std::filesystem::path(right) / relative)) {
+    for (const auto& [relative, size] : sizes) {
+        if (size != std::numeric_limits<std::uintmax_t>::max() &&
+            !same_file_bytes(std::filesystem::path(left) / relative, std::filesystem::path(right) / relative)) {
             return false;
         }
     }
-    if (error) {
+    return true;
+}
+
+static bool same_backup_copy(const std::string& left, const std::string& right) {
+    if (!same_save_files(left, right) || !same_file_bytes(param_path(left), param_path(right))) {
         return false;
     }
     std::error_code leftError;
@@ -1653,8 +1734,7 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
         const std::string stored = entry.path().filename().string();
         if (!stored.starts_with(prefix)) return;
         const std::string name = stored.substr(prefix.size());
-        if (prefix.empty() && stored.size() >= sizeof(SceSaveDataDirName::data) && stored.starts_with(PlayerMarker)) return;
-        if (!dir_name_match(name.c_str(), pattern)) {
+        if (name.size() >= sizeof(SceSaveDataDirName::data) || !valid_dir_name(name) || !dir_name_match(name.c_str(), pattern)) {
             return;
         }
         Match match{name, entry.path().string(), {}, search_info(entry.path().string())};
@@ -2021,10 +2101,19 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     }
     errno = savedErrno;
     if (!resultWritable) return SAVE_DATA_ERROR_PARAMETER;
+    bool orphanedParam = false;
+    if (newSave) {
+        const auto status = std::filesystem::symlink_status(param_path(real_path), error);
+        if (error == std::errc::no_such_file_or_directory) error.clear();
+        if (error) return SAVE_DATA_ERROR_INTERNAL;
+        orphanedParam = std::filesystem::exists(status);
+        if (orphanedParam && !std::filesystem::is_regular_file(status)) return SAVE_DATA_ERROR_INTERNAL;
+    }
     const bool created = (create || create2) && std::filesystem::create_directories(real_path, error);
     if (error) return SAVE_DATA_ERROR_INTERNAL;
     const auto blocksToStore = defaultNewSave ? SAVE_DATA_BLOCKS_MAX : localMount.blocks;
-    if (keepSize && !keep_save_blocks(real_path, blocksToStore)) {
+    if ((keepSize && !keep_save_blocks(real_path, blocksToStore)) ||
+        (created && orphanedParam && !std::filesystem::remove(param_path(real_path), error))) {
         if (created) {
             std::error_code ignored;
             std::filesystem::remove(real_path, ignored);
@@ -2048,6 +2137,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     AddPathAlias_nid_no_patch(mountPoint.c_str(), absolutePath.c_str());
     g_slots[slot].used = true;
     g_slots[slot].user_id = localMount.user_id;
+    g_slots[slot].read_only = open && rdonly && !rdwr;
     g_slots[slot].mount_point = mountPoint;
     g_slots[slot].real_path = real_path;
     g_slots[slot].resource = localMount.resource;
@@ -2158,6 +2248,7 @@ int APS5_VABI sceSaveDataSaveIcon(const SaveDataMountPoint* mount_point, const S
     if (slot == -1) {
         return SAVE_DATA_ERROR_NOT_MOUNTED;
     }
+    if (!g_slots[slot].can_write()) return SAVE_DATA_ERROR_BAD_MOUNTED;
     const std::size_t bytes = std::min(localIcon.buf_size, localIcon.data_size);
     const auto start = reinterpret_cast<std::uintptr_t>(localIcon.buf);
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - start) {
@@ -2191,6 +2282,7 @@ int APS5_VABI sceSaveDataSaveIconByPath(const SaveDataMountPoint* mount_point, c
     const int slot = find_slot_by_mount_point(localPoint.data);
     if (slot == -1) return SAVE_DATA_ERROR_NOT_MOUNTED;
 
+    if (!g_slots[slot].can_write()) return SAVE_DATA_ERROR_BAD_MOUNTED;
     try {
         const auto source = ResolveArchivedPath_nid_no_patch(guestPath.c_str(), false);
         std::vector<char> bytes;
@@ -2235,6 +2327,7 @@ static int setParam(const SaveDataMountPoint* mount_point, uint32_t param_type, 
     if (!param_field(param_type, &field) || param_buf_size == 0 || (!field.text && param_buf_size < field.size)) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
+    if (!g_slots[slot].can_write()) return SAVE_DATA_ERROR_BAD_MOUNTED;
     SaveDataParam param = load_param(g_slots[slot].data_path());
     char* destination = reinterpret_cast<char*>(&param) + field.offset;
     if (field.text) {

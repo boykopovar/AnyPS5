@@ -84,6 +84,14 @@ class Tests(unittest.TestCase):
         seed.write_bytes(b'set("HAVE_B_H" "0" CACHE INTERNAL "Have include b.h")\nset("HAVE_A_H" "1" CACHE INTERNAL "Have include a.h")\n')
         self.assertEqual(self.run_tool(cache, seed).returncode, 1)
 
+    def test_literal_at_references_in_seed(self):
+        cache, seed = self.root / "cache", self.root / "seed"
+        cache.write_bytes(b"//Test VALUE\nVALUE:INTERNAL=@CMAKE_VERSION@\n")
+        seed.write_bytes(b'set("VALUE" "@CMAKE_VERSION@" CACHE INTERNAL "Test VALUE")\n')
+        self.assertEqual(self.run_tool(cache, seed).returncode, 1)
+        seed.write_bytes(b'set("VALUE" "\\@CMAKE_VERSION\\@" CACHE INTERNAL "Test VALUE")\n')
+        self.assertEqual(self.run_tool(cache, seed).returncode, 0)
+
     def test_byte_comparison_rejects_crlf_and_bom_without_rewriting(self):
         cache, seed = self.root / "cache", self.root / "seed"
         cache.write_bytes(b"//Have include a.h\nHAVE_A_H:INTERNAL=1\n")

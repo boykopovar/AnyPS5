@@ -1,6 +1,7 @@
 #include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include <cstddef>
@@ -84,6 +85,12 @@ void WriteAllButBuffer(void* ios, const IosBase& value) {
     WriteRange<offsetof(IosBase, locale), sizeof(IosBase)>(ios, value);
 }
 
+void RequireWritable(void* ios) {
+    auto* const bytes = static_cast<std::byte*>(ios);
+    if (!GuestWritable_nid_no_patch(bytes + offsetof(IosBase, flags), offsetof(IosBase, buffer) - offsetof(IosBase, flags)) ||
+        !GuestWritable_nid_no_patch(bytes + offsetof(IosBase, locale), sizeof(IosBase) - offsetof(IosBase, locale))) Inaccessible();
+}
+
 void Notify(void* ios, int event) {
     for (auto index = Read(Member(ios, &IosBase::callbackCount)); index != 0;) {
         --index;
@@ -139,6 +146,8 @@ void* APS5_VABI _ZNSt3__18ios_base5imbueERKNS_6localeE_nid_postfix(void* result,
 void APS5_VABI _ZNSt3__18ios_base4swapERS0__nid_postfix(void* self, void* other) {
     const auto left = Read(static_cast<const IosBase*>(self));
     const auto right = Read(static_cast<const IosBase*>(other));
+    RequireWritable(self);
+    RequireWritable(other);
     WriteAllButBuffer(self, right);
     WriteAllButBuffer(other, left);
 }

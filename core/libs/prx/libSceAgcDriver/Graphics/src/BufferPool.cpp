@@ -26,9 +26,9 @@ constexpr unsigned allocationLimitRounds = 16;
 std::atomic<std::uint64_t> imageQuarantineOverflows{0};
 std::atomic<std::uint64_t> imageQuarantineReleases{0};
 
-class MemoryAllocationError : public std::runtime_error {
+class MemoryAllocationError : public VulkanCallError {
 public:
-    MemoryAllocationError(VkResult result, const char* details) : std::runtime_error(std::string("AGC graphics: ") + details + ": Vulkan result " + std::to_string(result)), result(result) {}
+    MemoryAllocationError(VkResult result, const char* details) : VulkanCallError(result, details), result(result) {}
     VkResult result;
 };
 
@@ -135,6 +135,9 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     const bool paused = fallback && tracked && std::chrono::steady_clock::now().time_since_epoch().count() < recoveryPausedUntil[allocation.memoryTypeIndex].load(std::memory_order_relaxed);
     const bool deferredRecovery = paused && initialResult == VK_ERROR_OUT_OF_DEVICE_MEMORY;
     bool otherHeapsKept = paused;
+    const auto heapBytes = [&](std::uint32_t type) { return type < memoryProperties.memoryTypeCount ? memoryProperties.memoryHeaps[memoryProperties.memoryTypes[type].heapIndex].size : VkDeviceSize{0}; };
+    auto largestHeap = heapBytes(allocation.memoryTypeIndex);
+    if (fallback) largestHeap = std::max(largestHeap, heapBytes(*hostType));
     if (exhausted(result) && reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
     if (exhausted(result) && !deferredRecovery) {
         const auto heap = failedHeap(result);
@@ -236,6 +239,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         for (std::uint32_t type = 0; type < typeCount; ++type) {
             if (type == allocation.memoryTypeIndex || (spillTypes & (1u << type)) == 0) continue;
             if ((memoryProperties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) continue;
+            largestHeap = std::max(largestHeap, heapBytes(type));
             auto spill = allocation;
             spill.memoryTypeIndex = type;
             memory = VK_NULL_HANDLE;
@@ -277,7 +281,9 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         }
     }
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    throw MemoryAllocationError(result, details);
+    const MemoryAllocationError error(result, details);
+    if (largestHeap != 0 && allocation.allocationSize > largestHeap) throw std::runtime_error(error.what());
+    throw error;
 }
 
 VkDeviceSize BufferPool::ImageBudget(VkDeviceSize deviceBudget) {

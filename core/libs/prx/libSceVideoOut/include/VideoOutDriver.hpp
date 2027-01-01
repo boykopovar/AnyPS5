@@ -267,6 +267,9 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     void Fail(std::exception_ptr error) noexcept override;
     void Cancel() noexcept;
     bool ReleaseLocked() noexcept;
+    void Submitted() override;
+    void ReserveReuseLocked();
+    void CompleteReuseLocked() noexcept;
 };
 
 struct FlipQueue {

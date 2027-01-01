@@ -1,5 +1,5 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityPolicy.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
-// Derived from WebKit/WebKit/Source/WebCore/page/SecurityPolicy.cpp@7dba47c0816064cba98c0aae6bb92ffd683eac85
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityPolicy.cpp@43f3e97af583e463b214bdee5b6277e568522d2e
 /*
  * Copyright (C) 2011 Google Inc. All rights reserved.
  *

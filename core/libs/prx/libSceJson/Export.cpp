@@ -705,6 +705,16 @@ void SetValue(Value& value, const Value& source) {
     }
 }
 
+template <typename Source>
+void ConstructFrom(Value* self, const Source* source, void (*set)(Value&, const Source&), const char* function) {
+    Value value {};
+    if (!self || !GuestCopyOut_nid_no_patch(self, &value, offsetof(Value, reserved))) GuestFault_nid_no_patch(function);
+    Source copy {};
+    if (!source || !GuestCopyIn_nid_no_patch(&copy, source, sizeof(copy))) GuestFault_nid_no_patch(function);
+    set(value, copy);
+    if (!GuestCopyOut_nid_no_patch(self, &value, offsetof(Value, reserved))) GuestFault_nid_no_patch(function);
+}
+
 void ConstructRootParam(RootParam* root) {
     if (!GuestWritable_nid_no_patch(root, sizeof(RootParam))) GuestFault_nid_no_patch(__func__);
     const RootParam prefix {};
@@ -762,17 +772,10 @@ void* AllocateFromChecked(const InitParameter& parameter, std::size_t size, cons
     return allocate(parameter.allocator, size, parameter.userData);
 }
 
-template <typename TApply>
-void MutateGuestValue(Value* self, const char* function, TApply&& apply) {
-    Value local = LoadGuestObject(self, function);
-    RequireGuestWritable(self, sizeof(local), function);
-    try {
-        apply(local);
-    } catch (...) {
-        StoreGuestObject(self, local, function);
-        throw;
-    }
-    StoreGuestObject(self, local, function);
+template <typename TObject>
+void RequireGuestObject(TObject* object, const char* function) {
+    static_cast<void>(LoadGuestObject(object, function));
+    RequireGuestWritable(object, sizeof(*object), function);
 }
 
 void DestroyRootParam(RootParam& root) {
@@ -1516,11 +1519,13 @@ void APS5_VABI _ZN3sce4Json9RootParamC2Ev_nid_no_patch(RootParam* self) {
 APS5_EXPORT("qDu+t28zExY", _ZN3sce4Json9RootParamC2Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamD1Ev_nid_no_patch(RootParam* self) {
+    static_cast<void>(LoadGuestObject(self, __func__));
     DestroyRootParam(*self);
 }
 APS5_EXPORT("vOTH9Iec7Yc", _ZN3sce4Json9RootParamD1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamD2Ev_nid_no_patch(RootParam* self) {
+    static_cast<void>(LoadGuestObject(self, __func__));
     DestroyRootParam(*self);
 }
 APS5_EXPORT("gyz287utQ6c", _ZN3sce4Json9RootParamD2Ev_nid_no_patch);
@@ -1562,22 +1567,22 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_n
     Initializer localSelf = LoadGuestObject(self, __func__);
     if (localSelf.initialized) return ErrorAlreadyInitialized;
     RequireGuestWritable(self, sizeof(localSelf), __func__);
-    const InitParameter localParameter = LoadGuestObject(parameter, __func__);
-    auto* stored = static_cast<InitParameter*>(AllocateFromChecked(localParameter, sizeof(InitParameter), __func__));
+    static_cast<void>(LoadGuestObject(parameter, __func__));
+    auto* stored = static_cast<InitParameter*>(AllocateFromChecked(*parameter, sizeof(InitParameter), __func__));
     *Required(stored) = {};
     _ZN3sce4Json11s_initparamE_nid_no_patch = stored;
-    *stored = localParameter;
+    *stored = *parameter;
     void* pending = nullptr;
     try {
-        auto* text = static_cast<String*>(pending = AllocateFromChecked(localParameter, sizeof(String), __func__));
+        auto* text = static_cast<String*>(pending = AllocateFromChecked(*parameter, sizeof(String), __func__));
         ConstructString(*Required(text));
         _ZN3sce4Json5Value12s_nullstringE_nid_no_patch = text;
         pending = nullptr;
-        auto* array = static_cast<Array*>(pending = AllocateFromChecked(localParameter, sizeof(Array), __func__));
+        auto* array = static_cast<Array*>(pending = AllocateFromChecked(*parameter, sizeof(Array), __func__));
         ConstructArray(*Required(array));
         _ZN3sce4Json5Value11s_nullarrayE_nid_no_patch = array;
         pending = nullptr;
-        auto* object = static_cast<Object*>(pending = AllocateFromChecked(localParameter, sizeof(Object), __func__));
+        auto* object = static_cast<Object*>(pending = AllocateFromChecked(*parameter, sizeof(Object), __func__));
         ConstructObject(*Required(object));
         _ZN3sce4Json5Value12s_nullobjectE_nid_no_patch = object;
         pending = nullptr;
@@ -1678,73 +1683,72 @@ void APS5_VABI _ZN3sce4Json5ValueC2Ed_nid_no_patch(Value* self, double value) {
 APS5_EXPORT("23nm4oXHlfI", _ZN3sce4Json5ValueC2Ed_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(Value* self, const String* value) {
-    InitValue(*self);
-    SetString(*self, *value);
+    ConstructFrom(self, value, SetString, __func__);
 }
 APS5_EXPORT("geskGcdamVE", _ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(Value* self, const String* value) {
-    InitValue(*self);
-    SetString(*self, *value);
+    ConstructFrom(self, value, SetString, __func__);
 }
 APS5_EXPORT("QaLXUjWq5uw", _ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(Value* self, const Array* value) {
-    InitValue(*self);
-    SetArray(*self, *value);
+    ConstructFrom(self, value, SetArray, __func__);
 }
 APS5_EXPORT("JGF+59cTHl0", _ZN3sce4Json5ValueC1ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(Value* self, const Array* value) {
-    InitValue(*self);
-    SetArray(*self, *value);
+    ConstructFrom(self, value, SetArray, __func__);
 }
 APS5_EXPORT("qwP9U9HsZ6k", _ZN3sce4Json5ValueC2ERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(Value* self, const Object* value) {
-    InitValue(*self);
-    SetObject(*self, *value);
+    ConstructFrom(self, value, SetObject, __func__);
 }
 APS5_EXPORT("xxZjYrZssiI", _ZN3sce4Json5ValueC1ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(Value* self, const Object* value) {
-    InitValue(*self);
-    SetObject(*self, *value);
+    ConstructFrom(self, value, SetObject, __func__);
 }
 APS5_EXPORT("iATcGLFMLw4", _ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC1ERKS1__nid_no_patch(Value* self, const Value* value) {
-    CopyValue(*self, *value);
+    ConstructFrom(self, value, CopyValue, __func__);
 }
 APS5_EXPORT("fSb2oQTNrgA", _ZN3sce4Json5ValueC1ERKS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueC2ERKS1__nid_no_patch(Value* self, const Value* value) {
-    CopyValue(*self, *value);
+    ConstructFrom(self, value, CopyValue, __func__);
 }
 APS5_EXPORT("TZyuFeGuw9Y", _ZN3sce4Json5ValueC2ERKS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(Value* self, ValueType type) {
-    MutateGuestValue(self, __func__, [&](Value& local) { SetType(local, type); });
+    RequireGuestObject(self, __func__);
+    SetType(*self, type);
 }
 APS5_EXPORT("IKQimvG9Wqs", _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEb_nid_no_patch(Value* self, bool value) {
-    MutateGuestValue(self, __func__, [&](Value& local) { SetBoolean(local, value); });
+    RequireGuestObject(self, __func__);
+    SetBoolean(*self, value);
 }
 APS5_EXPORT("5yHuiWXo2gg", _ZN3sce4Json5Value3setEb_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEl_nid_no_patch(Value* self, std::int64_t value) {
-    MutateGuestValue(self, __func__, [&](Value& local) { SetInteger(local, value); });
+    RequireGuestObject(self, __func__);
+    SetInteger(*self, value);
 }
 APS5_EXPORT("QxVVYhP-mvg", _ZN3sce4Json5Value3setEl_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEm_nid_no_patch(Value* self, std::uint64_t value) {
-    MutateGuestValue(self, __func__, [&](Value& local) { SetUInteger(local, value); });
+    RequireGuestObject(self, __func__);
+    SetUInteger(*self, value);
 }
 APS5_EXPORT("SIe1ZmW7e7s", _ZN3sce4Json5Value3setEm_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEd_nid_no_patch(Value* self, double value) {
-    MutateGuestValue(self, __func__, [&](Value& local) { SetReal(local, value); });
+    RequireGuestObject(self, __func__);
+    SetReal(*self, value);
 }
 APS5_EXPORT("BSmWDIkV4w4", _ZN3sce4Json5Value3setEd_nid_no_patch);
 
@@ -1813,7 +1817,8 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1__nid_no_patch(Value* self, Value* oth
 APS5_EXPORT("9PqrCLfKZZI", _ZN3sce4Json5Value4swapERS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv_nid_no_patch(Value* self) {
-    MutateGuestValue(self, __func__, [&](Value& local) { SetType(local, TypeNull); });
+    RequireGuestObject(self, __func__);
+    SetType(*self, TypeNull);
 }
 APS5_EXPORT("FIjXN2TkuTs", _ZN3sce4Json5Value5clearEv_nid_no_patch);
 

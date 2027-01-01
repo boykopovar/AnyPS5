@@ -62,6 +62,9 @@ public:
     static void StoreGpuBytes(std::uint64_t address, std::span<const std::byte> bytes, std::size_t alignment = 1) {
         GuestMemory::Write(address, bytes, alignment, [&] { NoteGpuStore(address, bytes); });
     }
+    static void StoreGpuLabels(std::uint64_t address, std::span<const std::byte> bytes, std::size_t width) {
+        GuestMemory::WriteLabels(address, bytes, width, [&] { NoteGpuStore(address, bytes); });
+    }
     void RewindTailFlips(std::uint64_t flips);
     void RewindReleased(std::uint32_t queue);
     void SetSettlementWaitObserverForTest(std::function<void()> observer);

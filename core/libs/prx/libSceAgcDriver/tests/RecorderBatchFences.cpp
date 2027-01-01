@@ -84,6 +84,7 @@ struct MockDevice {
     std::map<VkQueryPool, VkCommandBuffer> poolWriters;
     std::set<VkQueryPool> occlusionPools;
     std::uint64_t poolsCreated = 0;
+    std::uint64_t timestamps = 0;
     std::uint64_t poolsDestroyed = 0;
     std::uint64_t poolsFreedEarly = 0;
 };
@@ -301,6 +302,7 @@ VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool po
 VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t) {
     std::lock_guard lock(mockLock);
     mock.poolWriters[pool] = commands;
+    ++mock.timestamps;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo* info, const VkAllocationCallbacks*, VkQueryPool* pool) {
@@ -882,6 +884,27 @@ void QueryBatchesNeedNoFenceOffMoltenVk() {
     ExpectNoLeaks(mode);
 }
 
+void QueuesWithoutTimestampsRecordNone() {
+    const auto mode = Mode::Fenceless;
+    for (const bool supported : {true, false}) {
+        Begin(mode);
+        Recorder::RequestBatchStamps();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        {
+            auto context = mockContext(VK_DRIVER_ID_MESA_RADV);
+            context.queueTimestamps = supported;
+            const auto recorder = std::make_unique<Recorder>(context, true);
+            for (int index = 0; index < 3; ++index) Batch(*recorder, index);
+            CompleteAll();
+            recorder->Sync();
+            Expect(mode, recorder->Idle() && Settled(*recorder, 2), "the sync left a batch in flight");
+        }
+        if (supported) Expect(mode, mock.poolsCreated != 0 && mock.timestamps == 6, "three batches on a queue with timestamps wrote " + Count(mock.timestamps) + " timestamps, not six");
+        else Expect(mode, mock.poolsCreated == 0 && mock.timestamps == 0, "three batches on a queue without timestamps made " + Count(mock.poolsCreated) + " query pools and wrote " + Count(mock.timestamps) + " timestamps");
+        ExpectNoLeaks(mode);
+    }
+}
+
 void LongPictureKeepsItsCompletionRecords() {
     const auto mode = Mode::Fenceless;
     constexpr int batches = 2000;
@@ -1116,7 +1139,7 @@ void FlushOfBatchWithCompletionsAtSubmitTakesTheMutex(Mode mode) {
         {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
         {"a completion label", [](Recorder& recorder) {
              const std::array<std::byte, 4> label{};
-             recorder.AfterCompletions(Address(10), label, 1, 0, false);
+             recorder.AfterCompletions(Address(10), label, 4, 1, 0, false);
          }},
         {"a validation", [](Recorder& recorder) { recorder.OnValidated([] {}); }},
     }};
@@ -1141,7 +1164,7 @@ void FlushOfBatchGivenCompletionsAfterSubmitTakesTheMutex(Mode mode) {
         {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
         {"a GPU-stored completion label", [](Recorder& recorder) {
              const std::array<std::byte, 4> label{};
-             recorder.AfterCompletions(Address(11), label, 1, 0, true);
+             recorder.AfterCompletions(Address(11), label, 4, 1, 0, true);
          }},
         {"a write over its range", [](Recorder& recorder) {
              recorder.OnWriteComplete(Address(11), Length, [] {});
@@ -1169,7 +1192,7 @@ void FlushOfGpuStoredLabelTakesTheMutex(Mode mode) {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         recorder->NotePendingWrite(Address(12), Length);
         const std::array<std::byte, 16> label{};
-        recorder->AfterCompletions(Address(12), label, 1, 0, true);
+        recorder->AfterCompletions(Address(12), label, 4, 1, 0, true);
         recorder->Submit();
     }
     CompleteAll();
@@ -1305,7 +1328,7 @@ void FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(Mode mode) {
         Batch(*recorder, 23);
         Batch(*recorder, 24);
         const std::array<std::byte, 4> label{};
-        recorder->AfterCompletions(Address(23), label, 1, 0, false);
+        recorder->AfterCompletions(Address(23), label, 4, 1, 0, false);
     }
     CompleteAll();
     Expect(mode, FlushBlockedByTheMutex(mode, 23, "a late label"), "a flush over an earlier batch's range that a later batch was given a completion label for after its submit returned while another thread held the GPU mutex");
@@ -1550,6 +1573,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         TimestampPoolsOutliveLateHandlers();
         FailedFenceWaitAfterTimeline();
         QueryBatchesNeedNoFenceOffMoltenVk();
+        QueuesWithoutTimestampsRecordNone();
         LongPictureKeepsItsCompletionRecords();
 #ifdef _WIN32
         for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {

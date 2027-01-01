@@ -43,8 +43,9 @@ bool AudioOut2TryInitialize_nid_no_patch();
     } while (0)
 
 static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80260502);
-static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80260503);
-// Not recovered from a title or SDK header: follows the 0x802605xx pattern of the codes above. Returned
+static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80268001);
+static constexpr int SCE_AUDIO_OUT2_ERROR_PORT_ALREADY_DESTROYED = static_cast<int>(0x80268009);
+// Not recovered from a title or SDK header: follows the 0x802605xx pattern of the invalid-argument code. Returned
 // by a non-blocking push when the modelled hardware queue is full.
 static constexpr int SCE_AUDIO_OUT2_ERROR_QUEUE_FULL = static_cast<int>(0x80260507);
 
@@ -118,6 +119,7 @@ struct AudioOut2Context {
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
+    std::optional<std::chrono::steady_clock::time_point> fallbackOutputEnd;
     bool priming = true;
     std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;

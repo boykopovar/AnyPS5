@@ -1,10 +1,42 @@
+/* Derived from Source/WebCore/platform/network/curl/CookieJarDB.cpp in WebKit-300.zip of https://www.playstation.com/en-us/oss/ps5/webkit/ */
+/* Derived from Source/WebCore/platform/network/curl/CookieUtil.cpp in WebKit-300.zip of https://www.playstation.com/en-us/oss/ps5/webkit/ */
+/*
+ * Copyright (C) 2018 Sony Interactive Entertainment Inc.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ * ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
 
+#include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -63,6 +95,85 @@ double NowMilliseconds() {
     return static_cast<double>(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
 }
 
+std::u16string Units(const StringView& view) {
+    std::u16string units(view.length, u'\0');
+    for (unsigned index = 0; index < view.length; ++index) units[index] = Unit(view, index);
+    return units;
+}
+
+std::u16string LowercaseUnits(const StringView& view) {
+    auto units = Units(view);
+    std::transform(units.begin(), units.end(), units.begin(), ToASCIILower);
+    return units;
+}
+
+WtfAbi::String MakeText(const std::u16string& units, CookieText text) {
+    if (units.empty()) return WtfAbi::String(WtfAbi::EmptyStringImpl());
+    const auto isASCII = [](char16_t unit) { return unit < 0x80; };
+    if (text == CookieText::Wide || !std::all_of(units.begin(), units.end(), isASCII))
+        return _ZN3WTF10StringImpl6createEPKDsj(units.data(), static_cast<unsigned>(units.size()));
+    const std::string characters(units.begin(), units.end());
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(characters.data()), static_cast<unsigned>(characters.size()));
+}
+
+bool SameText(const WtfAbi::String& left, const WtfAbi::String& right) {
+    const auto a = View(left);
+    const auto b = View(right);
+    return a.length == b.length && (!a.length || _ZN3WTF5equalEPKNS_10StringImplES2_(left.impl, right.impl));
+}
+
+std::int64_t WholeMilliseconds(double value) {
+    constexpr double limit = 0x1p63;
+    return value >= -limit && value < limit ? static_cast<std::int64_t>(value) : std::numeric_limits<std::int64_t>::min();
+}
+
+Cookie ReadBack(const Cookie& stored, CookieText text) {
+    Cookie cookie;
+    cookie.name = MakeText(Units(View(stored.name)), text);
+    cookie.value = MakeText(Units(View(stored.value)), text);
+    cookie.domain = MakeText(LowercaseUnits(View(stored.domain)), text);
+    cookie.path = MakeText(Units(View(stored.path)), text);
+    if (!stored.session) cookie.expires = stored.expires;
+    cookie.httpOnly = stored.httpOnly;
+    cookie.secure = stored.secure;
+    cookie.session = stored.session;
+    return cookie;
+}
+
+std::u16string RegistrableDomainForSearch(const StringView& host) {
+    const auto units = Units(host);
+    const WtfAbi::String hostString = MakeText(units, CookieText::Wide);
+    if (units.find(u'.') == std::u16string::npos || _ZN3WTF3URL15hostIsIPAddressENS_10StringViewE(host)) return {};
+    const auto domain = _ZN7WebCore28topPrivatelyControlledDomainERKN3WTF6StringE(&hostString);
+    return domain.impl && domain.impl->length ? Units(View(domain)) : units;
+}
+
+bool DomainMatches(std::u16string_view cookieDomain, std::u16string_view host) {
+    const auto index = host.find(cookieDomain);
+    if (index != std::u16string_view::npos && index + cookieDomain.size() == host.size() && (!index || host[index] == u'.')) return true;
+    return cookieDomain.starts_with(u'.') && cookieDomain.find(host) == 1;
+}
+
+bool PathMatchesRequest(std::u16string_view cookiePath, std::u16string_view requestPath) {
+    if (!requestPath.starts_with(cookiePath)) return false;
+    return cookiePath.size() == requestPath.size() || cookiePath.ends_with(u'/') || requestPath[cookiePath.size()] == u'/';
+}
+
+struct SessionJars {
+    std::mutex mutex;
+    std::unordered_map<const void*, SessionCookieJar> jars;
+};
+
+SessionJars& Sessions() {
+    static SessionJars sessions;
+    return sessions;
+}
+
+const void* CheckedSession(const void* session) {
+    if (!session) throw std::invalid_argument("NetworkStorageSession requires a session");
+    return session;
+}
+
 }  // namespace
 
 StringView View(const WtfAbi::String& string) {
@@ -96,11 +207,83 @@ bool IsExpired(const Cookie& cookie, double now) {
 }
 
 SessionCookieJar& SessionCookies(const void* session) {
-    if (!session) throw std::invalid_argument("NetworkStorageSession requires a session");
-    static std::mutex mutex;
-    static std::unordered_map<const void*, SessionCookieJar> jars;
-    std::lock_guard lock(mutex);
-    return jars.try_emplace(session).first->second;
+    auto& sessions = Sessions();
+    std::lock_guard lock(sessions.mutex);
+    return sessions.jars.try_emplace(CheckedSession(session)).first->second;
+}
+
+SessionCookieJar& CreateSessionCookies(const void* session) {
+    ForgetSessionCookies(session);
+    return SessionCookies(session);
+}
+
+void ForgetSessionCookies(const void* session) {
+    auto& sessions = Sessions();
+    std::lock_guard lock(sessions.mutex);
+    sessions.jars.erase(CheckedSession(session));
+}
+
+void SessionCookieJar::setCookie(const Cookie& cookie) {
+    constexpr double millisecondsPerSecond = 1000;
+    const double expires = cookie.expires.has ? cookie.expires.value : 0;
+    if (!cookie.session && expires / millisecondsPerSecond <= _ZN3WTF13MonotonicTime3nowEv().m_value) {
+        deleteCookie(cookie.name, cookie.domain, cookie.path);
+        return;
+    }
+    Cookie stored;
+    stored.name = cookie.name;
+    stored.value = cookie.value;
+    stored.domain = cookie.domain;
+    stored.path = cookie.path;
+    if (!cookie.session) stored.expires = {static_cast<double>(WholeMilliseconds(expires)), true};
+    stored.httpOnly = cookie.httpOnly;
+    stored.secure = cookie.secure;
+    stored.session = cookie.session;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::erase_if(m_cookies, [&](const Cookie& other) {
+        return SameText(other.name, stored.name) && SameText(other.domain, stored.domain) && SameText(other.path, stored.path);
+    });
+    m_cookies.push_back(std::move(stored));
+}
+
+void SessionCookieJar::deleteCookie(const WtfAbi::String& name, const WtfAbi::String& domain, const WtfAbi::String& path) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::erase_if(m_cookies, [&](const Cookie& stored) {
+        return SameText(stored.name, name) && SameText(stored.domain, domain) && (!View(path).length || SameText(stored.path, path));
+    });
+}
+
+CookieVector SessionCookieJar::storedCookies(CookieText text) const {
+    CookieVector cookies;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& stored : m_cookies) cookies.append(ReadBack(stored, text));
+    return cookies;
+}
+
+std::optional<CookieVector> SessionCookieJar::searchCookies(const WtfAbi::URL& url, bool includeHTTPOnly, bool includeSecure) const {
+    constexpr std::size_t maximumCookiesPerDomain = 80;
+    const StringView hostView = _ZNK3WTF3URL4hostEv(&url);
+    if (!hostView.length) return std::nullopt;
+    const auto host = LowercaseUnits(hostView);
+    auto path = Units(_ZNK3WTF3URL4pathEv(&url));
+    if (path.empty()) path = u"/";
+    const auto registrableDomain = RegistrableDomainForSearch(hostView);
+    const double now = static_cast<double>(WholeMilliseconds(NowMilliseconds()));
+    std::vector<const Cookie*> found;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& cookie : m_cookies) {
+        if (!cookie.session && cookie.expires.has && cookie.expires.value < now) continue;
+        if ((cookie.httpOnly && !includeHTTPOnly) || (cookie.secure && !includeSecure)) continue;
+        const auto domain = Units(View(cookie.domain));
+        if (domain != host && (registrableDomain.empty() || !domain.ends_with(u'.' + registrableDomain))) continue;
+        if (!DomainMatches(LowercaseUnits(View(cookie.domain)), host) || !PathMatchesRequest(Units(View(cookie.path)), path)) continue;
+        found.push_back(&cookie);
+    }
+    std::stable_sort(found.begin(), found.end(), [](const Cookie* left, const Cookie* right) { return View(left->path).length > View(right->path).length; });
+    if (found.size() > maximumCookiesPerDomain + 1) found.resize(maximumCookiesPerDomain + 1);
+    CookieVector cookies;
+    for (const auto* cookie : found) cookies.append(ReadBack(*cookie, CookieText::Wide));
+    return cookies;
 }
 
 void SessionCookieJar::addCookie(const Cookie& cookie, const WtfAbi::URL& url) {
@@ -125,11 +308,6 @@ void SessionCookieJar::addCookie(const Cookie& cookie, const WtfAbi::URL& url) {
     } else {
         m_cookies.push_back(std::move(stored));
     }
-}
-
-void SessionCookieJar::deleteCookie(const Cookie& cookie) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    std::erase_if(m_cookies, [&](const Cookie& stored) { return KeyEqual(stored, cookie); });
 }
 
 void SessionCookieJar::deleteAllCookies() {

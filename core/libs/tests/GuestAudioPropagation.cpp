@@ -21,7 +21,9 @@
 #include <limits>
 #include <string>
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <stdexcept>
 #include <typeinfo>
@@ -1420,6 +1422,94 @@ void TestMeasuredRenderExpanded() {
         Require(setAttr12(rig, 37, 3, 1, identity) == AudioPropagation::ErrorInvalidArgument, "expanded attr12 rejects oversized outer count");
         destroyRig(rig);
     }
+}
+
+class SystemStatePage {
+public:
+    SystemStatePage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "system state page allocation");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "system state page size");
+        pageSize = static_cast<std::size_t>(page);
+        void* mapping = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "system state page mapping");
+        base = static_cast<std::uint8_t*>(mapping);
+#endif
+    }
+
+    ~SystemStatePage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2);
+#endif
+    }
+
+    void SetProtection(bool writable, bool readable) {
+        SetPageProtection(base, writable, readable);
+    }
+
+    void SetSecondProtection(bool writable, bool readable) {
+        SetPageProtection(base + pageSize, writable, readable);
+    }
+
+    std::uint8_t* SecondPage() const { return base + pageSize; }
+
+    std::uint8_t* base = nullptr;
+
+private:
+    void SetPageProtection(std::uint8_t* address, bool writable, bool readable) {
+#ifdef _WIN32
+        const DWORD protection = !readable ? PAGE_NOACCESS : writable ? PAGE_READWRITE : PAGE_READONLY;
+        DWORD previous = 0;
+        Require(VirtualProtect(address, pageSize, protection, &previous) != 0, "system state page protection");
+#else
+        const int protection = !readable ? PROT_NONE : writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+        Require(mprotect(address, pageSize, protection) == 0, "system state page protection");
+#endif
+    }
+
+    std::size_t pageSize = 0;
+};
+
+void TestSystemStateMemory() {
+    using namespace AudioPropagation;
+    const SystemOptions options{{SystemOptionsId, SystemOptionsSize}, 1, 1, 6, 1, 256, 343.0f, 343.0f, 0, {}};
+    auto memory = Memory();
+    Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0, "guarded system query memory failed");
+    SystemStatePage page;
+    memory.p_cpu_mem = page.base;
+    AudioPropagationHandle system = 0;
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "guarded system create failed");
+    SystemInfo info{};
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == 0 && info.index == 0 && info.frameSamples == 256,
+            "guarded system query info failed");
+    page.SetProtection(false, true);
+    errno = 71;
+    Require(sceAudioPropagationSystemDestroy(system) == ErrorNullPointer && errno == 71, "read-only system state was cleared on destroy");
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == 0 && errno == 71, "read-only system state was not readable");
+    page.SetProtection(false, false);
+    errno = 71;
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == ErrorInvalidHandle && errno == 71,
+            "unreadable system state was queried");
+    errno = 71;
+    Require(sceAudioPropagationSystemDestroy(system) == ErrorInvalidHandle && errno == 71, "unreadable system state was destroyed");
+    page.SetProtection(true, true);
+    Require(sceAudioPropagationSystemDestroy(system) == 0, "guarded system destroy failed");
+    memory.p_cpu_mem = page.SecondPage() - sizeof(std::uint64_t);
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "boundary system create failed");
+    page.SetSecondProtection(false, false);
+    AudioPropagationHandle room = 0;
+    Require(sceAudioPropagationRoomCreate(system, &room) == 0 && room != 0, "a readable magic keeps the system live");
+    Require(sceAudioPropagationSystemQueryInfo(system, &info, sizeof(info)) == ErrorInvalidHandle,
+            "query info requires the full system state");
+    Require(sceAudioPropagationSystemDestroy(system) == 0, "destroy clears only the readable magic");
 }
 
 }
@@ -3102,6 +3192,31 @@ int main() {
             Require(std::fabs(outA[i] - faded) <= tonePeak * 0.01f, "a deactivated path fades out with its material filter");
         }
 
+        const auto dryPath = makeThreePoint(registerMat({}), 10.0f, 5.0f, 5.0f);
+        const auto shorterPath = makeThreePoint(filteredMat, 10.0f, 5.0f, 0.0f);
+        const auto renderPair = [&] {
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrTone, 1) == 0 && sceAudioPropagationSourceSetAttributes(srcB, &attrTone, 1) == 0, "paired tone input");
+            outA.fill(0.0f);
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0, "paired tone render");
+        };
+        for (const auto* temporary : {&dryPath, &shorterPath}) {
+            Require(sceAudioPropagationSourceSetAudioPath(pathA, &fracPath, 1.0f) == 0, "restore filtered path A");
+            Require(sceAudioPropagationSourceSetAudioPath(pathB, &fracPath, 1.0f) == 0, "restore filtered path B");
+            renderPair();
+            renderPair();
+            std::array<AudioPropagation::PathEntry, 2> changes{};
+            changes[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, pathA, temporary, 1.0f, 0};
+            changes[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, pathA, &fracPath, 0.0f, 0};
+            Require(sceAudioPropagationSourceSetAudioPaths(srcA, changes.data(), 2) == 0, "replace then silence the same path");
+            Require(sceAudioPropagationSourceSetAudioPath(pathB, &fracPath, 0.0f) == 0, "silence the reference path");
+            renderPair();
+            Require(std::any_of(outB.begin(), outB.end(), [](float v) { return std::fabs(v) > 0.0f; }), "the reference fade is audible");
+            for (std::size_t i = 0; i < outA.size(); ++i) {
+                Require(std::fabs(outA[i] - outB[i]) <= 1e-6f, "a superseded path update changed the fade");
+            }
+        }
+
         const auto nanPath = makeThreePoint(nanMat, 10.0f, 5.0f, 0.0f);
         Require(sceAudioPropagationSourceSetAudioPath(pathB, &nanPath, 1.0f) == 0, "nan material path");
         outB.fill(0.0f);
@@ -3134,6 +3249,7 @@ int main() {
     TestMeasuredGpuContracts();
     TestMeasuredRenderContracts();
     TestMeasuredRenderExpanded();
+    TestSystemStateMemory();
 
     std::puts("AudioPropagation tests passed");
     return 0;

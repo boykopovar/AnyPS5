@@ -28,7 +28,7 @@ constexpr std::uint32_t WaveSize = 64;
 constexpr std::uint32_t NoLocation = 0x280u;
 constexpr ShaderRecompiler::MeshConfiguration MeshConfig{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 
-alignas(4096) std::array<std::byte, Width * Height * 4> Pixels{};
+alignas(4096) std::array<std::byte, 65536> Pixels{};
 alignas(4096) std::array<std::uint32_t, 4096> Records{};
 
 alignas(256) constexpr std::array<std::uint32_t, 7> PixelCode{

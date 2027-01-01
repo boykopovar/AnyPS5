@@ -9,7 +9,58 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
+
+void Require(bool value);
+
+struct PartialParamBlock {
+    void* base = nullptr;
+    std::size_t pageSize = 0;
+    void* param = nullptr;
+};
+
+PartialParamBlock MakePartialParam() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr);
+    const std::uint64_t size = 0x18;
+    std::memcpy(base + pageSize - sizeof(size), &size, sizeof(size));
+    DWORD previous = 0;
+    Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+    return PartialParamBlock{base, pageSize, base + pageSize - sizeof(size)};
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(size);
+    auto* base = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+    const std::uint64_t paramSize = 0x18;
+    std::memcpy(base + pageSize - sizeof(paramSize), &paramSize, sizeof(paramSize));
+    Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+    return PartialParamBlock{base, pageSize, base + pageSize - sizeof(paramSize)};
+#endif
+}
+
+void FreePartialParam(PartialParamBlock& block) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(static_cast<std::uint8_t*>(block.base) + block.pageSize, block.pageSize, PAGE_READWRITE, &previous) != 0);
+    Require(VirtualFree(block.base, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(block.base, block.pageSize * 2) == 0);
+#endif
+    block = PartialParamBlock{};
+}
 
 void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = EACCES;
@@ -54,6 +105,12 @@ int main() {
         errno = EAGAIN;
         Require(Faults([] { static_cast<void>(sceVideoArbitrationInitialize(reinterpret_cast<const void*>(std::uintptr_t{1}))); }, "sceVideoArbitrationInitialize"));
         Require(errno == EAGAIN);
+        PartialParamBlock partial = MakePartialParam();
+        errno = EAGAIN;
+        Require(Faults([&] { static_cast<void>(sceVideoArbitrationInitialize(partial.param)); }, "sceVideoArbitrationInitialize"));
+        Require(errno == EAGAIN);
+        Require(sceVideoArbitrationEnable(0, &callbackTarget) == notInitialized);
+        FreePartialParam(partial);
         for (std::uint64_t size : std::array<std::uint64_t, 5>{std::uint64_t{0}, std::uint64_t{0x10}, std::uint64_t{0x17}, std::uint64_t{0x19},
                                    std::uint64_t{0x100000018}}) {
             ArbitrationParam param{size, 0x200, 1};

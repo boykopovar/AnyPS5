@@ -21,8 +21,10 @@
  */
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -91,13 +93,34 @@ void ClearMemory(std::uint8_t*& bytes, std::size_t& length) {
     length = 0;
 }
 
+bool CopyGuestString(const char* source, std::string& out) {
+    out.clear();
+    if (!source) return false;
+    constexpr std::size_t PageSize = 4096;
+    char chunk[PageSize];
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    while (true) {
+        const std::size_t step = PageSize - address % PageSize;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), step)) return false;
+        if (const void* end = std::memchr(chunk, 0, step)) {
+            out.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+            return true;
+        }
+        out.append(chunk, step);
+        address += step;
+    }
+}
+
 int SetMemory(std::uint8_t*& destination, std::size_t& destinationLength,
               const std::uint8_t* source, std::size_t length) {
     ClearMemory(destination, destinationLength);
     if (!source || !length) return 0;
     auto* copy = static_cast<std::uint8_t*>(std::malloc(length));
     if (!copy) return -1;
-    std::memcpy(copy, source, length);
+    if (!GuestCopyIn_nid_no_patch(copy, source, length)) {
+        std::free(copy);
+        GuestFault_nid_no_patch(__func__);
+    }
     destination = copy;
     destinationLength = length;
     return 0;
@@ -168,7 +191,10 @@ int SetKey(TlsConfig* config, const std::uint8_t* key, std::size_t length) {
         state.error = "out of memory";
         return -1;
     }
-    std::memcpy(copy, key, length);
+    if (!GuestCopyIn_nid_no_patch(copy, key, length)) {
+        std::free(copy);
+        GuestFault_nid_no_patch(__func__);
+    }
     state.key = copy;
     state.keyLength = length;
     return 0;
@@ -273,8 +299,14 @@ int APS5_VABI tls_config_set_protocols_nid_postfix(TlsConfig* config, std::uint3
 
 int APS5_VABI tls_config_set_ciphers_nid_postfix(TlsConfig* config, const char* ciphers) {
     if (!config) return -1;
-    const char* resolved = ResolveCiphers(ciphers);
     auto& state = *Storage(config);
+    std::string cipherCopy;
+    const char* input = nullptr;
+    if (ciphers) {
+        if (!CopyGuestString(ciphers, cipherCopy)) GuestFault_nid_no_patch(__func__);
+        input = cipherCopy.c_str();
+    }
+    const char* resolved = ResolveCiphers(input);
     if (!MatchesAnyCipher(resolved)) {
         state.errorText = std::string("no ciphers for '") + resolved + "'";
         state.error = state.errorText.c_str();
