@@ -7,3 +7,4 @@
 ## add Functional
 
 - A red-zone leaf without pushes or an allocation whose exits `--frame-red-zone` cannot widen is framed through its entry: the stub lowers RSP and calls the rest of the leaf, whose `ret` returns to the stub, which raises RSP and returns ([framer](../../../core/relinker/codegen/src/x86/RedZoneFramer.cpp)). Every RSP operand moves by the shift plus eight, the stub's return address, and no exit is patched. Such a leaf that jumps out of its FDE keeps its red zone, since the code it jumps to would find the stub's return address where the caller's stack arguments were.
+- `--frame-red-zone` frames a leaf with a frame pointer whose indirect jumps all read a jump table only when its pushes and each of its exits make five bytes on their own and its body neither pushes nor pops, since no case then starts inside a site ([framer](../../../core/relinker/codegen/src/x86/RedZoneFramer.cpp)).

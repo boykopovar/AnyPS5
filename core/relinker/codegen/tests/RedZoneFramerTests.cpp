@@ -2272,6 +2272,61 @@ void readsAWholeJumpTableWhenTheComparedIndexIsOverwritten() {
     }
 }
 
+void stopsAJumpTableWhereAnotherBegins() {
+    const std::vector<std::uint8_t> code{
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x53, 0x48, 0x89, 0x75, 0xe0, 0x48, 0x8d, 0x0d, 0x6e, 0x00, 0x00, 0x00, 0x89, 0xf8, 0x83, 0xe0, 0x01, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x48, 0x8b, 0x45, 0xe0, 0x5b, 0x41, 0x5f, 0x5d, 0xc3, 0x48, 0x89, 0xf0, 0x5b, 0x41, 0x5f, 0x5d, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x53, 0x48, 0x89, 0x75, 0xe0, 0x83, 0xff, 0x01, 0x77, 0x12, 0x48, 0x8d, 0x0d, 0x31, 0x00, 0x00, 0x00, 0x89, 0xf8, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8,
+        0xff, 0xe0, 0x48, 0x89, 0xf0, 0x5b, 0x41, 0x5f, 0x5d, 0xc3, 0x48, 0x8b, 0x45, 0xe0, 0x5b, 0x41, 0x5f, 0x5d, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+        0xa0, 0xff, 0xff, 0xff, 0xa9, 0xff, 0xff, 0xff, 0xe2, 0xff, 0xff, 0xff, 0xda, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 49}, {begin + 64, begin + 115}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.RedZoneFunctions == 2 && report.Framed == 2, "a leaf was refused because the jump table before its own was read into it");
+}
+
+std::vector<std::uint8_t> framePointerSwitch(const std::vector<std::uint8_t>& case0, const std::vector<std::uint8_t>& exit) {
+    std::vector<std::uint8_t> code = Prologue;
+    append(code, StoreBelowPushes);
+    append(code, {0x48, 0x8d, 0x0d, 0, 0, 0, 0, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0});
+    append(code, case0);
+    append(code, LoadBelowPushes);
+    append(code, exit);
+    return code;
+}
+
+void framesFramePointerLeavesWithSwitchesInPlace() {
+    const auto frame = [](const std::vector<std::uint8_t>& code, Codegen::RedZoneFrameReport& report) {
+        const auto input = image({code});
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        return Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    };
+    Codegen::RedZoneFrameReport framed;
+    const auto sites = frame(framePointerSwitch({}, Exit), framed);
+    require(framed.Framed == 1 && framed.Exits == 1 && sites.size() == 2, "a frame-pointer leaf with a switch was not framed between its pushes and pops");
+
+    Codegen::RedZoneFrameReport pushes;
+    require(frame(framePointerSwitch({0x50, 0x58}, Exit), pushes).empty() && pushes.Framed == 0, "a frame-pointer leaf with a switch was framed although it pushes in its body");
+
+    std::vector<std::uint8_t> shortLeaf{0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x89, 0x7d, 0xe8, 0x48, 0x8d, 0x0d, 0, 0, 0, 0, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0};
+    append(shortLeaf, LoadBelowPushes);
+    append(shortLeaf, {0x5b, 0x5d, 0xc3});
+    Codegen::RedZoneFrameReport widened;
+    require(frame(shortLeaf, widened).empty() && widened.Skipped.at("indirect jump") == 1, "an exit was widened over instructions a switch may enter");
+
+    std::vector<std::uint8_t> tail = Prologue;
+    append(tail, StoreBelowPushes);
+    append(tail, {0xff, 0xe0});
+    append(tail, LoadBelowPushes);
+    append(tail, Exit);
+    Codegen::RedZoneFrameReport pointer;
+    require(frame(tail, pointer).empty() && pointer.Skipped.at("indirect jump") == 1, "a jump through a pointer that no table read built was taken for a switch");
+}
+
 void readsPastAJumpTableEntryIntoAPartThatJumpsBack() {
     const std::vector<std::uint8_t> code{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x89, 0x54, 0x24, 0xe8, 0x48, 0x8d, 0x0d, 0x40, 0x00, 0x00, 0x00, 0x83, 0xe7, 0x03, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x48, 0x8b, 0x44,
@@ -3064,6 +3119,8 @@ int main() {
         keepsJumpsFromAnotherExecutableSegmentToANestedFdeOutOfPatches();
         skipsPartsOfSplitFunctionsThatAJumpTableEntersMidway();
         readsAWholeJumpTableWhenTheBoundComparesAnotherRegister();
+        stopsAJumpTableWhereAnotherBegins();
+        framesFramePointerLeavesWithSwitchesInPlace();
         readsPastAJumpTableEntryIntoAPartThatJumpsBack();
         readsAWholeJumpTableWhenTheComparedIndexIsOverwritten();
         guardsStoresWithAdjacentPackedJumpTablesAndHoistedLea();

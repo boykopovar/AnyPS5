@@ -699,6 +699,24 @@ std::vector<Leaf> hoistedPackedSwitchLeaves() {
     };
 }
 
+std::vector<Leaf> framePointerSwitchLeaves() {
+    const auto leaf = [](const std::uint8_t mask) {
+        return std::vector<std::uint8_t>{
+            0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x53,
+            0x48, 0x89, 0x75, 0xe0, 0x48, 0x89, 0x55, 0xd8, 0x83, 0xe2, mask, 0x48, 0x89, 0x55, 0xd0,
+            0x83, 0x7d, 0xd0, 0x01, 0x77, 0x22, 0x48, 0x8b, 0x45, 0xd0,
+            0x48, 0x8d, 0x0d, 0x1c, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0x48, 0x8b, 0x45, 0xe0, 0xeb, 0x08,
+            0x48, 0x8b, 0x45, 0xd8, 0x48, 0x03, 0x45, 0xe0,
+            0x5b, 0x41, 0x5f, 0x5d, 0xc3,
+        };
+    };
+    return {
+        {"frame-pointer leaf whose switch bound is spilled below rsp", leaf(0x01), kB + kC},
+        {"frame-pointer leaf taking the first case of its switch", leaf(0x00), kB},
+    };
+}
+
 std::vector<std::uintptr_t> storesOf(const std::vector<std::pair<std::size_t, std::size_t>>& ranges) {
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::uintptr_t> stores;
@@ -804,6 +822,8 @@ int main() {
         require(branching.Exits == 7, "the branching leaves were framed with " + std::to_string(branching.Exits) + " exits, not 7");
         const auto called = runLeaves(calledLeaves());
         require(called.FramedByCall == 2 && called.Exits == 0, "the leaves whose ret a branch targets were framed with " + std::to_string(called.FramedByCall) + " leaves framed through their entry and " + std::to_string(called.Exits) + " exits, not 2 and 0");
+        const auto framedSwitches = runLeaves(framePointerSwitchLeaves(), {0xed, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff});
+        require(framedSwitches.Exits == 2, "the leaves with a frame pointer and a switch were framed with " + std::to_string(framedSwitches.Exits) + " exits, not 2");
         verifySkippedLeaves(skippedDirectRspLeaves());
         const auto shrinkWrapped = runGuardedLeaves(shrinkWrappedLeaves());
         require(shrinkWrapped.GuardStubs == 1, "the shrink-wrapped leaf was guarded with " + std::to_string(shrinkWrapped.GuardStubs) + " stubs, not 1");
