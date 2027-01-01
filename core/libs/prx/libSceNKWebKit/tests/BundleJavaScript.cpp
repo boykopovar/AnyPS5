@@ -80,6 +80,33 @@ void TestData(const void* bundle, JSContextRef context) {
     RequireThrow<std::invalid_argument>([&] { WKBundleCreateWKDataFromUInt8Array(nullptr, context, array); });
 }
 
+JSValueRef APS5_VABI CopyWhileTheLimitIsPassed(JSContextRef context, JSObjectRef, JSObjectRef, std::size_t, const JSValueRef* arguments, JSValueRef*) {
+    auto bundle = Make<Bundle>();
+    JSObjectGetTypedArrayByteLength(context, JSValueToObject(context, arguments[0], nullptr), nullptr);
+    for (int copy = 0; copy < 12000; ++copy) {
+        const void* data = WKBundleCreateWKDataFromUInt8Array(bundle.Get(), context, arguments[0]);
+        Require(Cast<Data>(data, __func__)->bytes == std::vector<std::uint8_t>{2, 3});
+        WKRelease(data);
+    }
+    return JSValueMakeUndefined(context);
+}
+
+void TestDataUnderATimeLimit() {
+    JSContextGroupRef group = JSContextGroupCreate();
+    JSGlobalContextRef context = JSGlobalContextCreateInGroup(group, nullptr);
+    JSValueRef array = Evaluate(context, "var view = new Uint8Array([1, 2, 3]).subarray(1); view");
+    JSObjectRef copy = JSObjectMakeFunctionWithCallback(context, nullptr, &CopyWhileTheLimitIsPassed);
+    JSValueProtect(context, copy);
+    JSContextGroupSetExecutionTimeLimit(group, 0.0, nullptr, nullptr);
+    for (int shift = 0; shift < 3; ++shift) {
+        Require(JSObjectCallAsFunction(context, copy, nullptr, 1, &array, nullptr) != nullptr);
+    }
+    JSContextGroupClearExecutionTimeLimit(group);
+    JSValueUnprotect(context, copy);
+    JSGlobalContextRelease(context);
+    JSContextGroupRelease(group);
+}
+
 void TestCollection(const void* bundle, JSGlobalContextRef context) {
     JSClassDefinition definition = kJSClassDefinitionEmpty;
     definition.finalize = &CountFinalize;
@@ -125,6 +152,7 @@ int main() {
     auto bundle = Make<Bundle>();
     bundle->context = JSGlobalContextCreate(nullptr);
     TestData(bundle.Get(), bundle->context);
+    TestDataUnderATimeLimit();
     TestCollection(bundle.Get(), bundle->context);
     TestNodeHandle(bundle->context);
     return 0;

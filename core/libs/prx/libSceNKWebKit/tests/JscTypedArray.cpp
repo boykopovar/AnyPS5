@@ -142,6 +142,53 @@ void TestResizedBuffersGiveTheCurrentLength() {
     JSGlobalContextRelease(ctx);
 }
 
+JSValueRef APS5_VABI ReadWhileTheLimitIsPassed(JSContextRef ctx, JSObjectRef, JSObjectRef, std::size_t, const JSValueRef* arguments, JSValueRef*) {
+    JSObjectRef view = JSValueToObject(ctx, arguments[0], nullptr);
+    const auto* group = ctx->group;
+    for (int extra = static_cast<int>(JSValueToNumber(ctx, arguments[1], nullptr)); extra > 0; --extra) JSObjectGetTypedArrayByteLength(ctx, view, nullptr);
+    for (int read = 0; read < 8000; ++read) {
+        RequireView(ctx, view, 3, 6, 2);
+        Require(JSObjectGetTypedArrayBytesPtr(ctx, view, nullptr) != nullptr);
+        Require(group->deadlineArmed);
+    }
+    return JSValueMakeUndefined(ctx);
+}
+
+JSValueRef APS5_VABI ReadOnce(JSContextRef ctx, JSObjectRef, JSObjectRef, std::size_t, const JSValueRef* arguments, JSValueRef*) {
+    return JSValueMakeNumber(ctx, static_cast<double>(JSObjectGetTypedArrayByteLength(ctx, JSValueToObject(ctx, arguments[0], nullptr), nullptr)));
+}
+
+void TestATimeLimitStopsScriptsButNotReads() {
+    JSContextGroupRef group = JSContextGroupCreate();
+    JSGlobalContextRef ctx = JSGlobalContextCreateInGroup(group, nullptr);
+    JSObjectRef view = EvalObject(ctx, "var view = new Uint16Array([1, 2, 3, 4]).subarray(1); view");
+    JSValueProtect(ctx, view);
+    JSObjectRef readMany = JSObjectMakeFunctionWithCallback(ctx, nullptr, &ReadWhileTheLimitIsPassed);
+    JSValueProtect(ctx, readMany);
+    {
+        ScopedJsString name("readOnce");
+        JSObjectSetProperty(ctx, JSContextGetGlobalObject(ctx), name, JSObjectMakeFunctionWithCallback(ctx, nullptr, &ReadOnce), 0, nullptr);
+    }
+    JSContextGroupSetExecutionTimeLimit(group, 0.0, nullptr, nullptr);
+    for (int extra = 0; extra < 6; ++extra) {
+        const JSValueRef arguments[] = {view, JSValueMakeNumber(ctx, extra)};
+        JSValueRef exception = nullptr;
+        Require(JSObjectCallAsFunction(ctx, readMany, nullptr, 2, arguments, &exception) != nullptr && exception == nullptr);
+    }
+    for (const char* loop : {
+             "for (var i = 0; i < 1000000; i++) readOnce(view)",
+             "for (var i = 0; i < 1000000; i++) { readOnce(view); readOnce(view); }",
+             "for (var i = 0; i < 1000000; i++) { readOnce(view); readOnce(view); readOnce(view); }"}) {
+        ScopedJsString script(loop);
+        Require(JSEvaluateScript(ctx, script, nullptr, nullptr, 1, nullptr) == nullptr);
+    }
+    JSContextGroupClearExecutionTimeLimit(group);
+    JSValueUnprotect(ctx, readMany);
+    JSValueUnprotect(ctx, view);
+    JSGlobalContextRelease(ctx);
+    JSContextGroupRelease(group);
+}
+
 void TestBufferArgumentMessage() {
     JSGlobalContextRef ctx = JSGlobalContextCreate(nullptr);
     JSObjectRef plain = EvalObject(ctx, "({})");
@@ -273,6 +320,7 @@ void TestDetachedBuffersGiveNoException() {
 int main() {
     TestWholeBufferViewRoundsTheLengthDown();
     TestResizedBuffersGiveTheCurrentLength();
+    TestATimeLimitStopsScriptsButNotReads();
     TestBufferArgumentMessage();
     TestArrayBufferGettersDeclineQuietly();
     TestDataViewAnswersTheViewGetters();
