@@ -1065,6 +1065,7 @@ static void Patch(Ngs2Voice& voice, const Ngs2VoicePatchParam& patch) {
     auto& port = PortAt(voice, patch.port);
     auto* dest = PatchDest(voice, patch);
     if (port.dest != dest && voice.rack->system != nullptr) ++voice.rack->system->topologyGeneration;
+    if (PS4_LIBRARY && dest == nullptr) port.mixed = false;
     port.dest = dest;
     port.detachedDest = 0;
     port.destInput = patch.dest_input_id;
