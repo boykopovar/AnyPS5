@@ -1385,6 +1385,7 @@ static void CheckResolverInBackground() {
     while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async) == 0);
     while (blockedResolverEntries != entries + 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
     Require(sceNetResolverAbort(resolver, 0) == 0);
     const bool ended = synchronous.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     blockedResolverLookup = 0;

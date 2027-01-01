@@ -4498,7 +4498,7 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
 
 static const Resolver* UnreportedLookup(int eid, const EpollRegistrations::Entry& registration) {
     const auto resolver = g_resolvers.find(registration.first);
-    if (resolver == g_resolvers.end() || (registration.second->events & NET_EPOLLIN) == 0) return nullptr;
+    if (resolver == g_resolvers.end() || resolver->second.pending || (registration.second->events & NET_EPOLLIN) == 0) return nullptr;
     return g_epoll_resolvers_reported[eid][registration.first] == resolver->second.completions ? nullptr : &resolver->second;
 }
 
