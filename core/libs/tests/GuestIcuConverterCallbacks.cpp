@@ -181,6 +181,30 @@ void IgnoredPointers() {
     Require(status == 0, "TO SKIP accepts unused null conversion pointers");
 }
 
+template<class TCall>
+void RequireFault(TCall call, const char* message) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        Require(errno == 71, message);
+        return;
+    }
+    Require(false, message);
+}
+
+void InaccessiblePointers() {
+    const auto* badContext = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    auto* badError = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    std::int32_t status = 10;
+    RequireFault([&] { UCNV_FROM_U_CALLBACK_STOP_nid_postfix(nullptr, nullptr, nullptr, 0, 0xad, 0, badError); }, "FROM STOP faults on an unwritable error");
+    RequireFault([&] { UCNV_FROM_U_CALLBACK_SKIP_nid_postfix(nullptr, nullptr, nullptr, 0, 0x41, 1, badError); }, "FROM SKIP faults on an unwritable error");
+    RequireFault([&] { UCNV_TO_U_CALLBACK_SKIP_nid_postfix(nullptr, nullptr, nullptr, 0, 1, badError); }, "TO SKIP faults on an unwritable error");
+    RequireFault([&] { UCNV_FROM_U_CALLBACK_SKIP_nid_postfix(badContext, nullptr, nullptr, 0, 0x41, 1, &status); }, "FROM SKIP faults on an unreadable context");
+    RequireFault([&] { UCNV_TO_U_CALLBACK_SKIP_nid_postfix(badContext, nullptr, nullptr, 0, 1, &status); }, "TO SKIP faults on an unreadable context");
+    Require(status == 10, "an unreadable context leaves the error");
+}
+
 void InvalidReasons() {
     const auto* unused = reinterpret_cast<const void*>(std::uintptr_t{1});
     std::int32_t status = 10;
@@ -583,6 +607,7 @@ void SetterHostWrite() {
 int main() {
     PolicyMatrix();
     IgnoredPointers();
+    InaccessiblePointers();
     InvalidReasons();
     ReplacementCallbacks();
     SetterArguments();

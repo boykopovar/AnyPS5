@@ -496,6 +496,24 @@ bool replace_synced_memory_file(const std::filesystem::path& path, std::span<con
     return replaced;
 }
 
+bool memory_holds(std::fstream& memory, const std::vector<MemoryWrite>& writes) {
+    std::vector<char> stored;
+    for (const MemoryWrite& write : writes) {
+        stored.resize(write.size);
+        memory.seekg(static_cast<std::streamoff>(write.offset));
+        if (!memory.read(stored.data(), static_cast<std::streamsize>(write.size)) || std::memcmp(stored.data(), write.data, write.size) != 0) {
+            memory.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool param_file_holds(const std::string& path, std::span<const char> param) {
+    std::vector<char> stored;
+    return read_file_all(path, stored, param.size()) && std::ranges::equal(stored, param);
+}
+
 bool apply_memory_journal(std::fstream& memory, const std::string& path, const std::string& journal, const std::vector<MemoryWrite>& writes, std::span<const char> param) {
     for (const MemoryWrite& write : writes) {
         memory.seekp(static_cast<std::streamoff>(write.offset));
@@ -1386,10 +1404,42 @@ static void move_backup(const char* step, const std::string& from, const std::st
     flush_path(std::filesystem::path(from).parent_path().string(), true);
 }
 
+static bool out_of_space(const std::error_code& error) {
+#ifndef _WIN32
+    if (error.value() == EDQUOT) return true;
+#endif
+    return error == std::errc::no_space_on_device;
+}
+
+static void remove_whole_directory(const std::string& path) {
+    std::error_code error;
+    try {
+        const TransactionDirectory removed;
+        const std::filesystem::path to(removed.path + "/save");
+#ifdef _WIN32
+        for (int attempt = 0;; ++attempt) {
+            if (MoveFileExW(std::filesystem::path(path).c_str(), to.c_str(), 0)) return;
+            error.assign(static_cast<int>(GetLastError()), std::system_category());
+            if (attempt == 20 || (error.value() != ERROR_ACCESS_DENIED && error.value() != ERROR_SHARING_VIOLATION)) break;
+            Sleep(5);
+        }
+        if (error.value() == ERROR_NOT_SAME_DEVICE) error.clear();
+#else
+        std::filesystem::rename(path, to, error);
+        if (!error) return;
+        if (error == std::errc::cross_device_link) error.clear();
+#endif
+    } catch (const std::filesystem::filesystem_error& failure) {
+        if (!out_of_space(failure.code())) throw;
+    }
+    if (error) throw std::filesystem::filesystem_error("SaveData: cannot move the deleted directory", path, error);
+    RemoveTree(path);
+}
+
 static void remove_backup_copy(const char* step, const std::string& path) {
     if (plain_type(path) == std::filesystem::file_type::not_found) return;
     file_step(step, path);
-    RemoveTree(path);
+    remove_whole_directory(path);
     flush_path(std::filesystem::path(path).parent_path().string(), true);
 }
 
@@ -1495,25 +1545,6 @@ static void restoreSave(const std::string& dirName) {
     publish_prepared(publication, {save_root() + "/" + dirName});
 }
 
-static void remove_save_directory(const std::string& path) {
-#ifdef _WIN32
-    const TransactionDirectory removed;
-    const std::filesystem::path from(path);
-    const std::filesystem::path to(removed.path + "/save");
-    DWORD error = ERROR_SUCCESS;
-    for (int attempt = 0;; ++attempt) {
-        if (MoveFileExW(from.c_str(), to.c_str(), 0)) return;
-        error = GetLastError();
-        if (attempt == 20 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) break;
-        Sleep(5);
-    }
-    if (error != ERROR_NOT_SAME_DEVICE) {
-        throw std::filesystem::filesystem_error("SaveData: cannot move the deleted save", from, to, std::error_code(static_cast<int>(error), std::system_category()));
-    }
-#endif
-    RemoveTree(path);
-}
-
 static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
     SaveDataDelete localDel{};
     if (!readGuest(del, localDel) || localDel.dir_name == nullptr) {
@@ -1544,7 +1575,7 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
     try {
         require_plain_paths(dirName, {BACKUP_DIR, BACKUP_STAGING_DIR, BACKUP_OLD_DIR});
         if (path_is_directory(path)) {
-            remove_save_directory(path);
+            remove_whole_directory(path);
         }
         std::error_code ec;
         std::filesystem::remove(param_path(path), ec);
@@ -2400,7 +2431,8 @@ static int setSaveDataMemory2(const SaveDataMemorySet2* set_param, SetMemoryTrac
             return SAVE_DATA_ERROR_PARAMETER;
         }
     }
-    const auto paramBytes = localSet.param != nullptr
+    const std::string paramPath = mem_path(localSet.user_id, localSet.slot_id, "param");
+    auto paramBytes = localSet.param != nullptr
         ? std::span<const char>(reinterpret_cast<const char*>(&localParam), sizeof(localParam))
         : std::span<const char>{};
     const std::uint32_t n = localSet.data != nullptr ? (localSet.data_num != 0 ? localSet.data_num : 1u) : 0u;
@@ -2434,19 +2466,28 @@ static int setSaveDataMemory2(const SaveDataMemorySet2* set_param, SetMemoryTrac
                 writes.push_back({d.offset, d.buf_size, writeBuf.data()});
             }
         }
+        if (!paramBytes.empty() && param_file_holds(paramPath, paramBytes)) {
+            paramBytes = {};
+        }
+        std::fstream memory;
         if (!writes.empty()) {
-            std::fstream memory(path, std::ios::binary | std::ios::in | std::ios::out);
+            memory.open(path, std::ios::binary | std::ios::in | std::ios::out);
             if (!memory) {
                 errno = savedErrno;
                 return SAVE_DATA_ERROR_INTERNAL;
             }
+            if (memory_holds(memory, writes)) {
+                writes.clear();
+            }
+        }
+        if (!writes.empty()) {
             const std::string journal = mem_path(localSet.user_id, localSet.slot_id, "journal");
             const auto bytes = encode_memory_journal(writes, paramBytes);
             if (!replace_synced_memory_file(journal, bytes) || !apply_memory_journal(memory, path, journal, writes, paramBytes)) {
                 errno = savedErrno;
                 return SAVE_DATA_ERROR_INTERNAL;
             }
-        } else if (!paramBytes.empty() && !replace_synced_memory_file(mem_path(localSet.user_id, localSet.slot_id, "param"), paramBytes)) {
+        } else if (!paramBytes.empty() && !replace_synced_memory_file(paramPath, paramBytes)) {
             errno = savedErrno;
             return SAVE_DATA_ERROR_INTERNAL;
         }

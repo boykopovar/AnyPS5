@@ -40,6 +40,9 @@ inline constexpr std::uintptr_t MapperWindowStart = 0x0000080000000000ull + Gues
 #endif
 inline constexpr std::size_t MapperWindowBytes = std::size_t{512} << 30;
 
+enum class CollectEvidence : std::uint8_t { Stored, Untouched, Unknown };
+using CollectEvidenceHook = void (*)(std::uintptr_t begin, std::uintptr_t end, CollectEvidence evidence);
+
 #ifndef _WIN32
 using SharedBackingResolver = bool (*)(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset);
 using SharedBackingWriter = bool (*)(std::uintptr_t address, const void* source, std::size_t bytes);
@@ -118,6 +121,7 @@ void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, st
 void GuestArenaCollectWritesSkippingRefused_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
 void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
 void GuestArenaTakeUnreportedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
+void GuestArenaSetCollectEvidenceHook_nid_no_patch(CollectEvidenceHook hook);
 void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context);
 void GuestArenaForgetKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
@@ -160,7 +164,7 @@ void GuestArenaNoteStoreAnywhere_nid_no_patch();
 std::uint64_t GuestArenaWriteSerial_nid_no_patch();
 int GuestArenaWrittenOverSince_nid_no_patch(std::uint64_t since, std::uint64_t now, std::uintptr_t begin, std::uintptr_t end);
 bool GuestArenaWriteOpenOver_nid_no_patch(std::uintptr_t begin, std::uintptr_t end);
-void GuestArenaWriteLogCounts_nid_no_patch(std::uint64_t* hostWrites, std::uint64_t* hostWritesAnywhere, std::uint64_t* aliased);
+void GuestArenaWriteLogCounts_nid_no_patch(std::uint64_t* hostWrites, std::uint64_t* hostWritesAnywhere, std::uint64_t* aliased, std::uint64_t* reused);
 bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr);
 std::uint64_t GuestArenaAliasSerial_nid_no_patch();
 

@@ -33,11 +33,22 @@ void SetLanguage(const char* value) {
 
 int Language() {
     int value = -1;
+    errno = 71;
     Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_LANG, &value) == SYSTEM_SERVICE_OK);
+    Require(errno == 71);
     int sameValue = -1;
+    errno = 71;
     Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_400, &sameValue) == SYSTEM_SERVICE_OK);
+    Require(errno == 71);
     Require(sameValue == value);
     return value;
+}
+
+int HostLanguage() {
+    errno = 71;
+    const int language = SystemServiceHostLanguage();
+    Require(errno == 71);
+    return language;
 }
 
 bool ParameterRejected(int paramId) {
@@ -76,11 +87,14 @@ int main() {
         Require(value == -12345);
     }
     SetLanguage(nullptr);
-    Require(Language() == SystemServiceHostLanguage());
+    const int firstLanguage = Language();
+    Require(firstLanguage == HostLanguage());
     SetLanguage("");
-    Require(Language() == SystemServiceHostLanguage());
+    const int emptyLanguage = Language();
+    Require(emptyLanguage == HostLanguage());
     SetLanguage("auto");
-    Require(Language() == SystemServiceHostLanguage());
+    const int autoLanguage = Language();
+    Require(autoLanguage == HostLanguage());
     SetLanguage("21");
     Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ARABIC);
     SetLanguage("0");

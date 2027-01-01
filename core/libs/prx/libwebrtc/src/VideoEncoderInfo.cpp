@@ -43,7 +43,9 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +58,31 @@ constexpr std::uint8_t MaxFramerateFraction = 255;
 constexpr std::int32_t VideoFrameBufferTypeI420 = 1;
 constexpr char DefaultImplementationName[] = "unknown";
 constexpr std::uint64_t AllocatedBit = 1;
+
+void CopyIn(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (!source)
+        throw std::invalid_argument(message);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(message);
+}
+
+void CopyOut(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (!destination)
+        throw std::invalid_argument(message);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(message);
+}
+
+template<typename TValue>
+void WriteGuest(TValue* destination, const TValue& value, const char* message) {
+    CopyOut(destination, &value, sizeof(value), message);
+}
 
 template<std::size_t TInlineBytes>
 void InitInlined(WebRtcInlinedVector<TInlineBytes>& vector) {
@@ -104,62 +131,81 @@ void ValidateLimits(const WebRtcVideoEncoderInfo& info) {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc12VideoEncoder11EncoderInfoC1Ev_nid_postfix(WebRtcVideoEncoderInfo* info) {
+    constexpr const char* message = "EncoderInfo constructor requires a writable object";
     if (!info)
         throw std::invalid_argument("EncoderInfo constructor requires an object");
-    info->qpThresholdLow = 0;
-    info->qpThresholdHigh = 0;
-    info->hasQpThresholds = false;
-    info->minPixelsPerFrame = DefaultMinPixelsPerFrame;
-    info->requestedResolutionAlignment = 1;
-    info->applyAlignmentToAllSimulcastLayers = false;
-    info->supportsNativeHandle = false;
-    WebRtcGuestString& name = info->implementationName;
+    WriteGuest(&info->qpThresholdLow, std::int32_t{0}, message);
+    WriteGuest(&info->qpThresholdHigh, std::int32_t{0}, message);
+    WriteGuest(&info->hasQpThresholds, false, message);
+    WriteGuest(&info->minPixelsPerFrame, DefaultMinPixelsPerFrame, message);
+    WriteGuest(&info->requestedResolutionAlignment, std::uint32_t{1}, message);
+    WriteGuest(&info->applyAlignmentToAllSimulcastLayers, false, message);
+    WriteGuest(&info->supportsNativeHandle, false, message);
+    WebRtcGuestString name{};
     name.reserved = 0;
     std::memcpy(name.buffer, DefaultImplementationName, sizeof(DefaultImplementationName));
     name.size = sizeof(DefaultImplementationName) - 1;
     name.capacity = WebRtcGuestStringInlineCapacity;
-    info->hasTrustedRateController = false;
-    info->isHardwareAccelerated = true;
-    for (auto& fractions : info->fpsAllocation)
+    WriteGuest(&info->implementationName, name, message);
+    WriteGuest(&info->hasTrustedRateController, false, message);
+    WriteGuest(&info->isHardwareAccelerated, true, message);
+    for (std::size_t index = 0; index < WebRtcMaxSpatialLayers; ++index) {
+        std::remove_reference_t<decltype(info->fpsAllocation[0])> fractions;
         InitInlined(fractions);
-    info->fpsAllocation[0].metadata = 1 << 1;
-    info->fpsAllocation[0].inlined[0] = MaxFramerateFraction;
-    info->resolutionBitrateLimitsBegin = nullptr;
-    info->resolutionBitrateLimitsEnd = nullptr;
-    info->resolutionBitrateLimitsCapacity = nullptr;
-    info->supportsSimulcast = false;
-    InitInlined(info->preferredPixelFormats);
-    info->preferredPixelFormats.metadata = 1 << 1;
-    std::memcpy(info->preferredPixelFormats.inlined, &VideoFrameBufferTypeI420, sizeof(VideoFrameBufferTypeI420));
-    info->isQpTrusted = false;
-    info->hasIsQpTrusted = false;
-    info->minQp = 0;
-    info->hasMinQp = false;
+        if (index == 0) {
+            fractions.metadata = 1 << 1;
+            fractions.inlined[0] = MaxFramerateFraction;
+        }
+        WriteGuest(&info->fpsAllocation[index], fractions, message);
+    }
+    WebRtcResolutionBitrateLimits* nullLimit = nullptr;
+    WriteGuest(&info->resolutionBitrateLimitsBegin, nullLimit, message);
+    WriteGuest(&info->resolutionBitrateLimitsEnd, nullLimit, message);
+    WriteGuest(&info->resolutionBitrateLimitsCapacity, nullLimit, message);
+    WriteGuest(&info->supportsSimulcast, false, message);
+    std::remove_reference_t<decltype(info->preferredPixelFormats)> preferred;
+    InitInlined(preferred);
+    preferred.metadata = 1 << 1;
+    std::memcpy(preferred.inlined, &VideoFrameBufferTypeI420, sizeof(VideoFrameBufferTypeI420));
+    WriteGuest(&info->preferredPixelFormats, preferred, message);
+    WriteGuest(&info->isQpTrusted, false, message);
+    WriteGuest(&info->hasIsQpTrusted, false, message);
+    WriteGuest(&info->minQp, std::int32_t{0}, message);
+    WriteGuest(&info->hasMinQp, false, message);
 }
 
 void APS5_VABI _ZN6webrtc12VideoEncoder11EncoderInfoD1Ev_nid_postfix(WebRtcVideoEncoderInfo* info) {
+    constexpr const char* readMessage = "EncoderInfo destructor requires an object";
+    constexpr const char* writeMessage = "EncoderInfo destructor requires a writable object";
     if (!info)
-        throw std::invalid_argument("EncoderInfo destructor requires an object");
-    ValidateString(info->implementationName);
-    for (const auto& fractions : info->fpsAllocation)
+        throw std::invalid_argument(readMessage);
+    WebRtcVideoEncoderInfo snapshot;
+    CopyIn(&snapshot, info, sizeof(snapshot), readMessage);
+    ValidateString(snapshot.implementationName);
+    for (const auto& fractions : snapshot.fpsAllocation)
         ValidateInlined(fractions, sizeof(std::uint8_t), WebRtcFpsAllocationInlineCapacity);
-    ValidateLimits(*info);
-    ValidateInlined(info->preferredPixelFormats, sizeof(std::int32_t), WebRtcPreferredPixelFormatsInlineCapacity);
-    ReleaseInlined(info->preferredPixelFormats, sizeof(std::int32_t));
-    if (info->resolutionBitrateLimitsBegin)
-        GuestStringStorage::Deallocate(info->resolutionBitrateLimitsBegin,
-            static_cast<std::size_t>(info->resolutionBitrateLimitsCapacity - info->resolutionBitrateLimitsBegin) * sizeof(WebRtcResolutionBitrateLimits));
-    info->resolutionBitrateLimitsBegin = nullptr;
-    info->resolutionBitrateLimitsEnd = nullptr;
-    info->resolutionBitrateLimitsCapacity = nullptr;
-    for (std::size_t index = WebRtcMaxSpatialLayers; index-- > 0;)
-        ReleaseInlined(info->fpsAllocation[index], sizeof(std::uint8_t));
-    WebRtcGuestString& name = info->implementationName;
+    ValidateLimits(snapshot);
+    ValidateInlined(snapshot.preferredPixelFormats, sizeof(std::int32_t), WebRtcPreferredPixelFormatsInlineCapacity);
+    ReleaseInlined(snapshot.preferredPixelFormats, sizeof(std::int32_t));
+    WriteGuest(&info->preferredPixelFormats, snapshot.preferredPixelFormats, writeMessage);
+    if (snapshot.resolutionBitrateLimitsBegin)
+        GuestStringStorage::Deallocate(snapshot.resolutionBitrateLimitsBegin,
+            static_cast<std::size_t>(snapshot.resolutionBitrateLimitsCapacity - snapshot.resolutionBitrateLimitsBegin) * sizeof(WebRtcResolutionBitrateLimits));
+    WebRtcResolutionBitrateLimits* nullLimit = nullptr;
+    WriteGuest(&info->resolutionBitrateLimitsBegin, nullLimit, writeMessage);
+    WriteGuest(&info->resolutionBitrateLimitsEnd, nullLimit, writeMessage);
+    WriteGuest(&info->resolutionBitrateLimitsCapacity, nullLimit, writeMessage);
+    for (std::size_t index = WebRtcMaxSpatialLayers; index-- > 0;) {
+        ReleaseInlined(snapshot.fpsAllocation[index], sizeof(std::uint8_t));
+        WriteGuest(&info->fpsAllocation[index], snapshot.fpsAllocation[index], writeMessage);
+    }
+    WebRtcGuestString& name = snapshot.implementationName;
     if (name.capacity > WebRtcGuestStringInlineCapacity)
         GuestStringStorage::Deallocate(name.pointer, name.capacity + 1);
     name.buffer[0] = '\0';
     name.size = 0;
     name.capacity = WebRtcGuestStringInlineCapacity;
+    WriteGuest(&info->implementationName, name, writeMessage);
 }
 
 }

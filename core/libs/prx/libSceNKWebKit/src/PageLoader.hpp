@@ -454,7 +454,7 @@ private:
     bool lostPagedDocument = false;
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
-    std::uint64_t lastNavigationID = 0;
+    std::atomic<std::uint64_t> lastNavigationID = 0;
     mutable std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
