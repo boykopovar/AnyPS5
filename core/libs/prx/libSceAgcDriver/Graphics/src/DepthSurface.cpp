@@ -1442,7 +1442,7 @@ public:
 
     void RecordClearValue(VkImageAspectFlags aspects, float depth, std::uint8_t stencil, bool advanceOrder = true) {
         written = ++depthWrites;
-        if (advanceOrder) writeOrder = ++depthWriteOrder;
+        if (advanceOrder && (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) writeOrder = ++depthWriteOrder;
         auto* recorder = RecorderFor(context);
         std::unique_ptr<CommandBatch> batch;
         if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
@@ -1582,7 +1582,7 @@ public:
     }
 
     void NoteShaderClear(std::uint64_t note) {
-        const ShaderClearUndo before{note, pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT, depthFill, shaderCleared, shaderClearSettled, writtenSinceClear};
+        const ShaderClearUndo before{note, pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT, depthFill, shaderCleared, shaderClearSettled, writtenSinceClear, writeOrder};
         NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
         shaderCleared = true;
         if (note != 0u) shaderClearUndo = before;
@@ -1597,6 +1597,7 @@ public:
         shaderCleared = before.cleared;
         shaderClearSettled = before.settled;
         writtenSinceClear = before.written;
+        writeOrder = before.writeOrder;
     }
 
     void SettleShaderClear() {
@@ -1668,7 +1669,7 @@ public:
         const bool raised = (pendingClear & aspects) != aspects;
         ForgetClear(aspects);
         pendingClear |= aspects;
-        if (aspects != 0u) writeOrder = ++depthWriteOrder;
+        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) writeOrder = ++depthWriteOrder;
         if (raised) noteDepthProducer();
         if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) {
             NoteDepthWork();
@@ -1685,7 +1686,7 @@ public:
         const bool raised = (pendingClear & aspect) == 0u;
         replacementClear &= ~aspect;
         pendingClear |= aspect;
-        writeOrder = ++depthWriteOrder;
+        if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) writeOrder = ++depthWriteOrder;
         if (raised) noteDepthProducer();
         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
             depthFill = depth;
@@ -1953,6 +1954,7 @@ public:
         bool cleared;
         bool settled;
         bool written;
+        std::uint64_t writeOrder;
     };
     std::optional<ShaderClearUndo> shaderClearUndo;
     float clearDepth = 0.0f;
@@ -2064,7 +2066,7 @@ public:
                 if (stencil || !StoreOverwrite(candidate)) copyPlane(plane, plane.storage, stencil, false);
                 replacementClear &= ~(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
                 written = ++depthWrites;
-                writeOrder = ++depthWriteOrder;
+                if (!stencil) writeOrder = ++depthWriteOrder;
                 NoteHostWrite();
                 return true;
             }
@@ -2116,7 +2118,7 @@ public:
             ForgetClear(aspect);
             replacementClear &= ~aspect;
             written = ++depthWrites;
-            writeOrder = ++depthWriteOrder;
+            if (!stencil) writeOrder = ++depthWriteOrder;
             NoteHostWrite();
             return true;
         }
@@ -2157,7 +2159,6 @@ public:
         stencilTaken = storage;
         stencilTakenVersion = storage->Version();
         written = ++depthWrites;
-        writeOrder = ++depthWriteOrder;
         NoteHostWrite();
     }
 
@@ -4498,7 +4499,7 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) {
                 const bool raised = (surface.pendingClear & aspect) == 0u;
                 surface.pendingClear |= aspect;
-                surface.writeOrder = std::max(surface.writeOrder, owner->writeOrder);
+                if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.writeOrder = std::max(surface.writeOrder, owner->writeOrder);
                 if (raised) noteDepthProducer();
             }
         } else {
@@ -6666,7 +6667,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     auto* surface = drawnDepths.size() == 1u ? drawnDepths.front() : nullptr;
     if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || (depthWritten && surface->shaderClearSettled) || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
     surface->written = ++depthWrites;
-    surface->writeOrder = ++depthWriteOrder;
+    if (depthWritten) surface->writeOrder = ++depthWriteOrder;
     if (depthWritten && !mirrorable(target)) surface->depthUnstored = true;
     if (depthWritten && mirrorable(target)) {
         surface->NoteDepthWork();

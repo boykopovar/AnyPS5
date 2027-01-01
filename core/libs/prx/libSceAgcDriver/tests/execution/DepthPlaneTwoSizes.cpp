@@ -104,6 +104,13 @@ public:
         AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(htile), DepthFastClearHarness::HtileBytes, 0u);
     }
 
+    void FillStencil(std::size_t stencil) {
+        auto* const plane = stencils.at(stencil - 1);
+        std::memset(plane, 0, Units * Unit);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(plane), Units * Unit, 0u);
+    }
+
     const std::string& Name() const { return format.name; }
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(memory); }
     VkDevice Device() const { return device.Device(); }
@@ -290,6 +297,19 @@ void TestHtileClearWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFa
     plane.ExpectStored("after a clear and a draw into the smaller target while the larger one is displaced (" + order + ")" + suffix);
 }
 
+void TestStencilFillWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format, bool smallFirst) {
+    SharedPlane plane{device, shaders, format};
+    const auto large = plane.Blocks(2, 2);
+    const auto small = plane.Blocks(1, 1);
+    if (smallFirst) plane.Draw(small, All(small), Near, 1, true);
+    plane.Draw(large, All(large), Near, 1, true);
+    plane.Draw(small, All(small), Far, 1, true);
+    plane.ClearHtile();
+    plane.Draw(small, All(small), Between, 1, true);
+    plane.FillStencil(1);
+    plane.ExpectStored(std::string("after a clear, a draw into the smaller target and a fill of only the stencil plane while the larger one is displaced (") + (smallFirst ? "small-first" : "large-first") + ")");
+}
+
 void TestDisplacedExtentAndRelease(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
     SharedPlane plane{device, shaders, format};
     const auto large = plane.Blocks(2, 2);
@@ -335,6 +355,8 @@ int main() {
             TestHtileClearWhileDisplaced(*device, shaders, format, false, false, std::uint64_t{0u});
             TestHtileClearWhileDisplaced(*device, shaders, format, true, false, Unit);
             TestHtileClearWhileDisplaced(*device, shaders, format, false, false, Unit);
+            TestStencilFillWhileDisplaced(*device, shaders, format, false);
+            TestStencilFillWhileDisplaced(*device, shaders, format, true);
             TestDisplacedExtentAndRelease(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");
