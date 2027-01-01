@@ -235,14 +235,37 @@ std::vector<OriginAccessAllowlist>& OriginAccessMap() {
     return *originAccessMap;
 }
 
-SecurityOriginView CheckedOrigin(const SecurityOrigin* origin) {
-    if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return ViewSecurityOrigin(*origin);
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-const String& CheckedString(const String* string) {
+void CopyGuestInBytes(void* destination, const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(destination, source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+SecurityOriginView LoadOrigin(const SecurityOrigin* origin, unsigned char* storage, const char* caller) {
+    if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
+    const std::size_t size = NKWebKit::WebCoreAbi::WithSecurityOriginLayout([]<typename TOrigin>(std::type_identity<TOrigin>) { return sizeof(TOrigin); });
+    CopyGuestInBytes(storage, origin, size, caller);
+    return ViewSecurityOrigin(*reinterpret_cast<const SecurityOrigin*>(storage));
+}
+
+NKWebKit::WtfAbi::StringImpl* ReadStringImpl(const String* string, const char* caller) {
     if (!string) throw std::invalid_argument("null WTF::String");
-    return *string;
+    return ReadGuest(&string->impl, caller);
 }
 
 bool Equal(const String& a, const String& b) {
@@ -369,10 +392,19 @@ bool APS5_VABI _ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1
     return !urlIsSecureURL;
 }
 
+struct BorrowedString {
+    String value;
+    explicit BorrowedString(NKWebKit::WtfAbi::StringImpl* impl) { value.impl = impl; }
+    BorrowedString(const BorrowedString&) = delete;
+    BorrowedString& operator=(const BorrowedString&) = delete;
+    ~BorrowedString() { value.impl = nullptr; }
+};
+
 void APS5_VABI _ZN7WebCore14SecurityPolicy29addOriginAccessAllowlistEntryERKNS_14SecurityOriginERKN3WTF6StringES7_b(const SecurityOrigin* sourceOrigin, const String* destinationProtocol, const String* destinationDomain, bool allowDestinationSubdomains) {
-    const auto origin = CheckedOrigin(sourceOrigin);
-    const auto& protocol = CheckedString(destinationProtocol);
-    const auto& domain = CheckedString(destinationDomain);
+    alignas(SecurityOrigin) unsigned char originStorage[sizeof(SecurityOrigin)]{};
+    const auto origin = LoadOrigin(sourceOrigin, originStorage, __func__);
+    const BorrowedString protocol(ReadStringImpl(destinationProtocol, __func__));
+    const BorrowedString domain(ReadStringImpl(destinationDomain, __func__));
     if (origin.isUnique) return;
     std::lock_guard locker(originAccessMapLock);
     auto list = FindAllowlist(sourceOrigin);
@@ -380,18 +412,19 @@ void APS5_VABI _ZN7WebCore14SecurityPolicy29addOriginAccessAllowlistEntryERKNS_1
         const auto& data = origin.data;
         list = OriginAccessMap().insert(OriginAccessMap().end(), OriginAccessAllowlist{{data.protocol, data.host, data.port}, _ZNK7WebCore14SecurityOrigin8toStringEv(sourceOrigin), {}});
     }
-    list->entries.push_back(MakeOriginAccessEntry(protocol, domain, allowDestinationSubdomains));
+    list->entries.push_back(MakeOriginAccessEntry(protocol.value, domain.value, allowDestinationSubdomains));
 }
 
 void APS5_VABI _ZN7WebCore14SecurityPolicy32removeOriginAccessAllowlistEntryERKNS_14SecurityOriginERKN3WTF6StringES7_b(const SecurityOrigin* sourceOrigin, const String* destinationProtocol, const String* destinationDomain, bool allowDestinationSubdomains) {
-    const auto origin = CheckedOrigin(sourceOrigin);
-    const auto& protocol = CheckedString(destinationProtocol);
-    const auto& domain = CheckedString(destinationDomain);
+    alignas(SecurityOrigin) unsigned char originStorage[sizeof(SecurityOrigin)]{};
+    const auto origin = LoadOrigin(sourceOrigin, originStorage, __func__);
+    const BorrowedString protocol(ReadStringImpl(destinationProtocol, __func__));
+    const BorrowedString domain(ReadStringImpl(destinationDomain, __func__));
     if (origin.isUnique) return;
     std::lock_guard locker(originAccessMapLock);
     auto list = FindAllowlist(sourceOrigin);
     if (list == OriginAccessMap().end()) return;
-    const auto entry = MakeOriginAccessEntry(protocol, domain, allowDestinationSubdomains);
+    const auto entry = MakeOriginAccessEntry(protocol.value, domain.value, allowDestinationSubdomains);
     auto& entries = list->entries;
     const auto found = std::find(entries.begin(), entries.end(), entry);
     if (found == entries.end()) return;
