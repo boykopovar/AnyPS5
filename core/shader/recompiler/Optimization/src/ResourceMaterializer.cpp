@@ -1102,7 +1102,7 @@ private:
                 skip(NarrowSkip::NotBuffer);
                 return;
             }
-            const auto base = keyBuffer.Base48();
+            const auto base = ImageTableAbi::ScalarBufferBase(keyBuffer.Base48());
             const auto size = keyBuffer.GetSize();
             const std::uint64_t first = domain.offset & ~3u;
             const std::uint64_t positions = size >= first + 4u ? (size - first - 4u) / domain.stride + 1u : 0u;
@@ -1457,11 +1457,11 @@ private:
         const auto low = ImageTableAbi::ScalarBufferDword(chase.readOffset, chase.readImmediate, buffer.GetSize());
         const auto high = ImageTableAbi::ScalarBufferDword(chase.readOffset, chase.readHighImmediate, buffer.GetSize());
         if (!low.has_value() || !high.has_value()) return std::nullopt;
-        if (((buffer.Base48() + *low) & 3u) != 0u || ((buffer.Base48() + *high) & 3u) != 0u) return std::nullopt;
-        if (!AddressAccessible(buffer.Base48() + *low) || !AddressAccessible(buffer.Base48() + *high)) return std::nullopt;
-        tables.ranges.emplace_back(buffer.Base48() + *low, sizeof(std::uint32_t));
-        tables.ranges.emplace_back(buffer.Base48() + *high, sizeof(std::uint32_t));
-        return (static_cast<std::uint64_t>(Read(buffer.Base48() + *high)) << 32u) | Read(buffer.Base48() + *low);
+        const auto base = ImageTableAbi::ScalarBufferBase(buffer.Base48());
+        if (!AddressAccessible(base + *low) || !AddressAccessible(base + *high)) return std::nullopt;
+        tables.ranges.emplace_back(base + *low, sizeof(std::uint32_t));
+        tables.ranges.emplace_back(base + *high, sizeof(std::uint32_t));
+        return (static_cast<std::uint64_t>(Read(base + *high)) << 32u) | Read(base + *low);
     }
 
     template <typename ReadEntry>

@@ -6955,6 +6955,14 @@ void verifyImageTableBulkKeyScan() {
     const auto& snapshot = byRun->snapshot.tables.tables.at(0);
     const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
     require(snapshot.keys == 4u && snapshot.codes[0] == snapshot.codes[3] && snapshot.codes[0] != snapshot.codes[1] && snapshot.codes[2] == outside, "image table bulk key scan: the narrowed codes are wrong");
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        guest.srt[8] |= lowBits;
+        for (const bool bulk : {false, true}) {
+            CountingMemory reads{begin, begin + sizeof(guest.materials)};
+            require(capture(reads, bulk)->snapshot.tables == byWord->snapshot.tables, "image table bulk key scan: the keys of a buffer with an unaligned base were not read from the dword below");
+        }
+        guest.srt[8] &= ~3u;
+    }
 }
 
 void verifyGuardedTableOffset() {
