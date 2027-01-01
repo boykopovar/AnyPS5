@@ -116,4 +116,18 @@ inline void ServeFiles() {
     server->Serve("dir/b.css", {SheetOf("@import 'c.css'; @import '../a.css'; @import 'b.css#x';")});
 }
 
+inline void APS5_VABI TakeDomains(const void* domains, void* context) {
+    auto& text = *static_cast<std::string*>(context);
+    text = "domains";
+    for (std::size_t index = 0; index < WKArrayGetSize(domains); ++index) text += " " + TextOf(Owned(WKRetain(WKArrayGetItemAtIndex(domains, index))));
+}
+
+inline std::string DomainsOf(const NetworkScene& scene) {
+    std::string text;
+    WKPageLoadedSubresourceDomains(scene.page, &TakeDomains, &text);
+    Require(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 || text.empty());
+    WaitUntil([&] { return !text.empty(); }, __LINE__);
+    return text;
+}
+
 }  // namespace PageLoadFileScene

@@ -246,17 +246,38 @@ bool PassesResourcePolicy(const Dom::Document& document, const PageFile& file, c
     return Latin1Of(origin.data.protocol) != "http" || url.scheme != "https";
 }
 
+std::string AcceptedTypesOf(FileKind kind) {
+    if (kind == FileKind::Sheet) return "text/css,*/*;q=0.1";
+    if (kind != FileKind::Image) return "*/*";
+    return std::string(ProgramBuiltBefore(kSdkVersion500) ? "" : "image/webp,") + "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
+}
+
+const char* DestinationOf(FileKind kind) {
+    switch (kind) {
+    case FileKind::Image:
+        return "image";
+    case FileKind::Script:
+        return "script";
+    case FileKind::Font:
+        return "font";
+    case FileKind::Track:
+        return "track";
+    case FileKind::Raw:
+        return "empty";
+    default:
+        return "style";
+    }
+}
+
 std::vector<std::string> HeadersFor(const Page& page, const Dom::Document& document, const PageFile& file, const std::string& userAgent) {
     const auto version = ProgramWebKitVersion();
-    const bool isSheet = file.request.kind == FileKind::Sheet;
     const auto& url = file.request.url;
     std::vector<std::string> headers;
     if (file.request.crossOrigin != CrossOriginMode::None) headers.push_back("Origin: " + OriginOf(document, file));
-    if (isSheet) headers.emplace_back("Accept: text/css,*/*;q=0.1");
-    else headers.push_back(std::string("Accept: ") + (ProgramBuiltBefore(kSdkVersion500) ? "" : "image/webp,") + "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5");
+    headers.push_back("Accept: " + AcceptedTypesOf(file.request.kind));
     if (const auto referrer = Latin1Of(file.referrer); !referrer.empty()) headers.push_back("Referer: " + referrer);
     if (version == WebKitVersion::V616 && !file.hasLostMetadata && WebCoreAbi::IsPotentiallyTrustworthy(url)) {
-        headers.push_back(std::string("Sec-Fetch-Dest: ") + (isSheet ? "style" : "image"));
+        headers.push_back(std::string("Sec-Fetch-Dest: ") + DestinationOf(file.request.kind));
         headers.push_back(std::string("Sec-Fetch-Mode: ") + (file.request.crossOrigin == CrossOriginMode::None ? "no-cors" : "cors"));
         headers.push_back(std::string("Sec-Fetch-Site: ") + (file.isUpToOtherSites ? "cross-site" : file.isUpToOtherOrigins ? "same-site" : "same-origin"));
     }
@@ -291,7 +312,7 @@ std::string BoundaryOf(const HttpResponse& response) {
 
 ContentPolicy::Answer AnswerOfPolicies(Dom::Document& document, const DocumentFile& request, const ContentPolicy::Address& address) {
     const auto& policies = Dom::PolicyOf(document).policies;
-    const auto answer = request.kind == FileKind::Image ? policies.AllowsImage(address) : policies.AllowsStyleSheet(address, request.nonce);
+    const auto answer = AnswerForFile(policies, request.kind, address, request.nonce);
     if (answer == ContentPolicy::Answer::Unknown) Stop("a policy for the file " + TextOf(request.url));
     return answer;
 }
@@ -310,7 +331,8 @@ void PageLoader::webPageReadLinkHeader(DocumentLoad& load, Dom::Document& docume
     std::erase_if(files.namedInHeader, [&](DocumentFile& request) {
         const auto answer = AnswerOfPolicies(document, request, ContentPolicy::AddressOf(request.url));
         request.isDecided = true;
-        return answer == ContentPolicy::Answer::Blocked;
+        request.isRefused = answer == ContentPolicy::Answer::Blocked;
+        return request.isRefused && request.kind != FileKind::Raw;
     });
 }
 
@@ -346,7 +368,7 @@ bool PageLoader::webPageMayRequestFile(const Load& load, const DocumentFile& req
     const auto security = Dom::IsAddressSecure(document, url);
     if (security == ContentPolicy::Answer::Allowed) return true;
     if (security == ContentPolicy::Answer::Unknown) Stop("a file whose address may not be secure");
-    if (policies.BlocksMixedContent() || request.kind == FileKind::Sheet) return false;
+    if (policies.BlocksMixedContent() || request.kind != FileKind::Image) return false;
     post(&PageLoader::didDisplayInsecureContent);
     return true;
 }
@@ -402,7 +424,9 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
     }
     const auto address = ParseURL(TextOf(request.url));
     webPageAddDomain(load, request.url);
+    if (request.isRefused) return;
     const auto known = files.Find(WithoutFragment(address.text));
+    if (known && known->request.isPreload && request.isPreload) return;
     if (known && known->request.kind == request.kind && known->request.crossOrigin == request.crossOrigin) {
         if (request.isPreload) return;
         if (ProgramWebKitVersion() == WebKitVersion::V616) known->request.isInactive = request.isInactive;
@@ -468,7 +492,7 @@ void PageLoader::webPageQueueFile(const Load& load, const File& file) {
         file->ticket = queue.Move(file->ticket, std::move(connection), std::move(start));
         return;
     }
-    const bool canWait = ProgramWebKitVersion() != WebKitVersion::V610 && (file->request.kind == FileKind::Image || file->request.isInactive);
+    const bool canWait = ProgramWebKitVersion() != WebKitVersion::V610 && (file->request.kind == FileKind::Image || file->request.kind == FileKind::Track || file->request.isInactive);
     file->ticket = queue.Add({load.get(), address.host, std::move(connection), canWait, std::move(start)});
 }
 
@@ -523,10 +547,10 @@ void PageLoader::webPageReceiveFileResponse(const Load& load, const File& file, 
     const bool isSheet = file->request.kind == FileKind::Sheet;
     const bool usesAccessControl = file->request.crossOrigin != CrossOriginMode::None;
     const bool isRefused = file->isCrossOrigin && !(usesAccessControl ? PassesAccessCheck(document, *file, response) : PassesResourcePolicy(document, *file, response));
-    if (response.HasEmptyLocation() || isRefused || (isSheet && response.statusCode >= kFirstErrorStatus)) return webPageEndFile(load, file, true);
+    if (response.HasEmptyLocation() || isRefused || (FailsWithErrorStatus(file->request.kind) && response.statusCode >= kFirstErrorStatus)) return webPageEndFile(load, file, true);
     file->mimeType = response.MimeType();
     if (file->mimeType == "multipart/x-mixed-replace") {
-        if (isSheet) return webPageEndFile(load, file, true);
+        if (file->request.kind != FileKind::Image) return webPageEndFile(load, file, true);
         file->multipartEnd = BoundaryOf(response);
     }
     if (isSheet && !response.ContentEncoding().empty()) Stop("a sheet with the Content-Encoding \"" + response.ContentEncoding() + "\"");
@@ -569,10 +593,9 @@ void PageLoader::webPageReceiveFileData(const Load& load, const File& file, cons
     if (file->request.kind == FileKind::Sheet) file->bytes.insert(file->bytes.end(), bytes.begin(), bytes.end());
     const bool startsHold = !file->untoldBytes && !bytes.empty() && file->request.kind == FileKind::Image;
     file->untoldBytes += bytes.size();
-    if (!file->multipartEnd.empty()) {
-        webPageTellFileData(load, file);
-        return webPageReceiveMultipartData(load, file, bytes);
-    }
+    const bool isToldAtOnce = file->request.kind == FileKind::Raw || file->request.kind == FileKind::Track;
+    if (!file->multipartEnd.empty() || isToldAtOnce) webPageTellFileData(load, file);
+    if (!file->multipartEnd.empty()) return webPageReceiveMultipartData(load, file, bytes);
     if (!startsHold) return;
     FireTimerOnMainRunLoop([link = std::weak_ptr(link), waitingLoad = std::weak_ptr(load), waitingFile = std::weak_ptr(file)] {
         const auto target = link.lock();

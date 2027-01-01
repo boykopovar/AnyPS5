@@ -269,12 +269,29 @@ Answer PolicySet::AllowsStyleSheet(const Address& address, std::u16string_view n
 }
 
 Answer PolicySet::AllowsImage(const Address& address) const {
+    return allowsFile(address, Directive::ImageSource, {"data"});
+}
+
+Answer PolicySet::AllowsFont(const Address& address) const {
+    return allowsFile(address, Directive::FontSource, {});
+}
+
+Answer PolicySet::AllowsMedia(const Address& address) const {
+    return allowsFile(address, Directive::MediaSource, {"data", "blob"});
+}
+
+Answer PolicySet::AllowsConnection(const Address& address) const {
+    return allowsFile(address, Directive::ConnectSource, {});
+}
+
+Answer PolicySet::allowsFile(const Address& address, Directive directive, std::initializer_list<std::string_view> schemesOfStar) const {
     if (bypasses(address)) return Answer::Allowed;
     Answer result = Answer::Allowed;
+    const bool isOfStar = std::ranges::find(schemesOfStar, address.scheme) != schemesOfStar.end();
     for (const auto& policy : m_policies) {
         if (policy->type != HeaderType::Enforce) continue;
-        const SourceList* const list = FindList(*policy, {Directive::ImageSource, Directive::DefaultSource});
-        if (!list || (list->allowsStar && address.scheme == "data" && policy->sourceLists.contains(Directive::ImageSource))) continue;
+        const SourceList* const list = FindList(*policy, {directive, Directive::DefaultSource});
+        if (!list || (isOfStar && list->allowsStar && policy->sourceLists.contains(directive))) continue;
         const Answer answer = match(*list, address);
         if (answer == Answer::Blocked) return answer;
         if (answer == Answer::Unknown) result = answer;

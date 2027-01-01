@@ -33,7 +33,6 @@ constexpr std::u16string_view kSvgAttributesWithAddress[] = {u"clip-path", u"cur
 constexpr ElementName kShadowHosts[] = {ElementName::HTML_article, ElementName::HTML_aside, ElementName::HTML_blockquote, ElementName::HTML_body, ElementName::HTML_div, ElementName::HTML_footer,
     ElementName::HTML_h1, ElementName::HTML_h2, ElementName::HTML_h3, ElementName::HTML_h4, ElementName::HTML_h5, ElementName::HTML_h6, ElementName::HTML_header, ElementName::HTML_main,
     ElementName::HTML_nav, ElementName::HTML_p, ElementName::HTML_section, ElementName::HTML_span};
-constexpr std::u16string_view kOtherPreloads[] = {u"fetch", u"font", u"script", u"track"};
 constexpr std::u16string_view kAnimationValues[] = {u"by", u"from", u"to", u"values"};
 constexpr std::int32_t kWhiteSpaceNeutral = 9;
 
@@ -276,18 +275,9 @@ private:
         return std::ranges::any_of(ListedValues(values), [](std::u16string_view address) { return !Trimmed(address).empty() && !NamesOwnElement(address); });
     }
 
-    static bool isPreloadOfScript(const std::u16string& destination) {
-        return destination != u"font" && destination != u"image" && destination != u"style" && destination != u"track" && Lowered(destination) != u"fetch";
-    }
-
     void checkLink(const Element& element) const {
-        const auto relation = Lowered(valueOf(element, NodeName::relAttr));
-        const bool hasAddress = has(element, NodeName::hrefAttr);
-        const auto destination = valueOf(element, NodeName::asAttr);
-        const bool isPreload = relation == u"preload" && hasAddress && std::ranges::find(kOtherPreloads, Lowered(destination)) != std::end(kOtherPreloads);
-        const bool isPrefetch = relation == u"prefetch" && hasAddress && settings.isPrefetchEnabled;
-        const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616 && isPreloadOfScript(destination);
-        if (isPreload || isPrefetch || isModulePreload) stopAt(element);
+        const bool isPrefetch = Lowered(valueOf(element, NodeName::relAttr)) == u"prefetch" && has(element, NodeName::hrefAttr);
+        if (isPrefetch && settings.isPrefetchEnabled) stopAt(element);
     }
 
     void checkMeta(const Element& element) const {

@@ -1,0 +1,201 @@
+#include "prx/libSceNKWebKit/tests/PageLoadFileScene.hpp"
+
+namespace {
+
+using namespace PageLoadFileScene;
+using NKWebKit::ProgramWebKitVersion;
+using NKWebKit::WebKitVersion;
+
+constexpr std::string_view kPage = "Content-Type: text/html\r\n";
+
+bool Is616() { return ProgramWebKitVersion() == WebKitVersion::V616; }
+
+std::string Preload(const std::string& destination, const std::string& address, const std::string& attributes = "") {
+    return "<link rel=preload as='" + destination + "' href=" + address + " " + attributes + ">";
+}
+
+std::string Module(const std::string& address, const std::string& attributes = "") {
+    return "<link rel=modulepreload href=" + address + " " + attributes + ">";
+}
+
+void ServeOthers() {
+    for (const char* name : {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}) server->Serve(name, {PageOf("x", "Content-Type: text/plain\r\n")});
+}
+
+void TestKinds() {
+    ServeOthers();
+    RequireText(FilesOf(Preload("script", "a") + Preload("font", "b") + Preload("track", "c") + Preload("fetch", "d")), "a b c d");
+    RequireText(FilesOf(Preload("Script", "a") + Preload("FONT", "b") + Preload("Track", "c") + Preload("FETCH", "d")), Is616() ? "d" : "a b c d");
+    RequireText(FilesOf(Preload("worker", "a") + Preload("sharedworker", "b") + Preload("serviceworker", "c") + Preload("audioworklet", "d") + Preload("paintworklet", "e") + Preload("Worker", "f")), Is616() ? "a b c d e" : "");
+    RequireText(FilesOf(Preload("", "a") + Preload("document", "b") + Preload("audio", "c") + Preload("video", "d") + Preload("manifest", "e") + Preload("xslt", "f") + "<link rel=preload href=g>"), "");
+    RequireText(FilesOf("<link rel='preload stylesheet' as=font href=a><link rel='preload modulepreload' as=font href=b><link rel='modulepreload stylesheet' href=c>"), "a c");
+    RequireText(FilesOf("<p>x", std::string(kPage) + "Link: <a>; rel=preload; as=script, <b>; rel=preload; as=font, <c>; rel=preload; as=track, <d>; rel=preload; as=fetch, <e>; rel=modulepreload, <f>; rel=preload; as=worker, <g>; rel=prefetch; as=script\r\n"), Is616() ? "a b c d e f" : "a b c d");
+}
+
+void TestModules() {
+    ServeOthers();
+    RequireText(FilesOf(Module("a", "as=script") + Module("b", "as=worker") + Module("c", "as=font") + Module("d", "as=image") + Module("e", "as=other") + Module("f", "as=document") + Module("g", "as=fetch") + Module("h", "as=''") + Module("i", "as=track") + Module("j", "as=style") + Module("k")), Is616() ? "a b e f h k" : "");
+    RequireText(FilesOf(Module("a", "type=text/plain") + Module("b", "media=print") + Module("c") + Module("c")), Is616() ? "c" : "");
+}
+
+void TestTypes() {
+    ServeOthers();
+    RequireText(FilesOf(Preload("script", "a", "type=text/plain") + Preload("script", "b", "type=TEXT/JavaScript") + Preload("script", "c", "type=module") + Preload("script", "d", "type='text/javascript; charset=utf-8'")), "b");
+    RequireText(FilesOf(Preload("font", "a", "type=font/WOFF2") + Preload("font", "b", "type=font/otf") + Preload("font", "c", "type=application/x-font-ttf") + Preload("font", "d", "type=font/x") + Preload("font", "e", "type=text/css")), "a b");
+    RequireText(FilesOf(Preload("track", "a", "type=text/vtt") + Preload("track", "b", "type=text/plain") + Preload("fetch", "c", "type=x/y")), "a c");
+    RequireText(FilesOf(Preload("script", "a", "media=print") + Preload("font", "b", "media=screen")), "b");
+}
+
+void TestRepeatedAddresses() {
+    ServeOthers();
+    server->Serve("a.png", {ImageOf()});
+    RequireText(FilesOf(Preload("script", "a") + Preload("script", "a") + Preload("font", "a#x") + Preload("font", "a", "crossorigin")), "a");
+    RequireText(FilesOf(Preload("fetch", "a.png") + "<img src=a.png>"), "a.png a.png");
+    server->Serve("moved", {RedirectTo("/b")});
+    RequireText(FilesOf(Preload("script", "moved") + Preload("font", "c")), "b c moved");
+}
+
+void TestHeaders() {
+    ServeOthers();
+    const auto page = [](const std::string& body, const std::string& file, const std::string& name, const std::string& headers = {}) {
+        server->Serve("files.html", {PageOf(body, std::string(kPage) + headers)});
+        server->TakeRequests();
+        NetworkScene scene;
+        RequirePart(scene.RunURL("files.html"), "\nfinish");
+        WaitUntil([] { return NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+        return HeaderOf(server->TakeRequests(), file, name);
+    };
+    const auto own = server->root.substr(0, server->root.size() - 1);
+    struct Row {
+        const char* destination;
+        const char* kind;
+    };
+    for (const auto& [destination, kind] : {Row{"script", "script"}, Row{"font", "font"}, Row{"track", "track"}, Row{"fetch", "empty"}}) {
+        RequireText(page(Preload(destination, "a"), "a", "Accept"), "*/*");
+        RequireText(page(Preload(destination, "a"), "a", "Origin"), "none");
+        RequireText(page(Preload(destination, "a", "crossorigin"), "a", "Origin"), own);
+        RequireText(page(Preload(destination, "a"), "a", "Sec-Fetch-Dest"), Is616() ? kind : "none");
+    }
+    if (!Is616()) return;
+    RequireText(page(Module("a"), "a", "Origin"), own);
+    RequireText(page("<p>x", "a", "Origin", "Link: <a>; rel=modulepreload\r\n"), own);
+    RequireText(page(Module("a"), "a", "Sec-Fetch-Mode"), "cors");
+}
+
+void TestPolicies() {
+    ServeOthers();
+    const auto files = Preload("script", "a") + Preload("font", "b") + Preload("track", "c") + Preload("fetch", "d") + Preload("script", "e", "nonce=q") + Module("f", "nonce=q");
+    const std::string last = Is616() ? " f" : "";
+    const auto withPolicy = [&](const std::string& policy) { return FilesOf(files, std::string(kPage) + "Content-Security-Policy: " + policy + "\r\n"); };
+    RequireText(withPolicy("script-src 'none'"), "b c d");
+    RequireText(withPolicy("font-src 'none'"), "a c d e" + last);
+    RequireText(withPolicy("media-src 'none'"), "a b d e" + last);
+    RequireText(withPolicy("default-src 'none'"), "");
+    RequireText(withPolicy("default-src 'none'; font-src *; media-src 'self'; connect-src 'self'"), "b c d");
+    RequireText(withPolicy("connect-src 'none'; style-src 'none'; img-src 'none'"), "a b c e" + last);
+    RequireText(withPolicy("script-src 'nonce-q'"), Is616() ? "b c d e f" : "b c d");
+    RequireText(FilesOf("<p>x", std::string(kPage) + "Content-Security-Policy: font-src 'none'\r\nLink: <a>; rel=preload; as=script, <b>; rel=preload; as=font\r\n"), "a");
+}
+
+void TestInsecureFiles() {
+    ServeOthers();
+    server->TakeRequests();
+    NetworkScene scene;
+    std::string body = "<p>x";
+    for (const char* destination : {"script", "font", "track", "fetch"}) body += Preload(destination, server->root + "a");
+    const Owned text(WKStringCreateWithUTF8CString(body.c_str())), base(WKURLCreateWithUTF8CString("https://secure.test/x/"));
+    WKPageLoadHTMLString(scene.page, text.Get(), base.Get());
+    scene.RunUntil({"\nfinish"});
+    WaitUntil([] { return NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+    RequireText(Sorted(server->TakeRequests()), "");
+}
+
+void TestOrderBesideAnOpenSheet() {
+    for (const char* name : {"never.css", "a", "b", "c", "d"}) server->Serve(name, {Never()});
+    const auto openBeside = [](const std::string& destination) {
+        server->Serve("order.html", {PageOf("<!doctype html><meta charset=utf-8><link rel=stylesheet href=never.css>" + Preload(destination, "a") + Preload(destination, "b") + Preload(destination, "c") + Preload(destination, "d"))});
+        NetworkScene scene;
+        scene.LoadURL("order.html");
+        scene.RunUntil({"\nparsed"});
+        RunUntilIdle();
+        const auto count = std::to_string(NKWebKit::FileQueue::Shared().OpenConnections());
+        WKPageStopLoading(scene.page);
+        WaitUntil([] { return server->waitingAnswers == 0 && NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+        return count;
+    };
+    RequireText(openBeside("track"), ProgramWebKitVersion() == WebKitVersion::V610 ? "5" : "2");
+    for (const char* destination : {"font", "fetch", "script"}) RequireText(openBeside(destination), "5");
+}
+
+void TestDomainsOfRefusedFiles() {
+    ServeOthers();
+    const auto other = "http://localhost" + server->root.substr(server->root.rfind(':'));
+    const auto domainsOf = [&](const std::string& body, const std::string& headers) {
+        server->Serve("domains.html", {PageOf(body, std::string(kPage) + "Content-Security-Policy: connect-src 'none'; script-src 'none'\r\n" + headers)});
+        NetworkScene scene;
+        RequirePart(scene.RunURL("domains.html"), "\nfinish");
+        return DomainsOf(scene);
+    };
+    RequireText(domainsOf(Preload("fetch", other + "a"), ""), "domains localhost");
+    RequireText(domainsOf(Preload("script", other + "a"), ""), "domains");
+    RequireText(domainsOf("<p>x", "Link: <" + other + "a>; rel=preload; as=fetch\r\n"), "domains localhost");
+}
+
+void TestLayoutBesideOpenFonts() {
+    for (const char* name : {"one", "two", "picture.png"}) server->Serve(name, {Never()});
+    const auto openBeside = [](const std::string& text) {
+        server->Serve("fonts.html", {PageOf(Preload("font", "one") + Preload("font", "two") + "<p>" + text + "<img src=picture.png>")});
+        NetworkScene scene;
+        scene.LoadURL("fonts.html");
+        scene.RunUntil({"\nparsed"});
+        RunUntilIdle();
+        const auto count = std::to_string(NKWebKit::FileQueue::Shared().OpenConnections());
+        WKPageStopLoading(scene.page);
+        WaitUntil([] { return server->waitingAnswers == 0 && NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+        return count;
+    };
+    RequireText(openBeside("x"), ProgramWebKitVersion() == WebKitVersion::V610 ? "3" : "2");
+    RequireText(openBeside(std::string(300, 'a')), "3");
+}
+
+void WaitForRequests(std::size_t count) {
+    std::size_t seen = 0;
+    WaitUntil([&] { return (seen += server->TakeRequests().size()) >= count; }, __LINE__);
+}
+
+void TestProgressOfPreloads() {
+    const auto waitFor = [](std::chrono::milliseconds time) {
+        const auto end = std::chrono::steady_clock::now() + time;
+        WaitUntil([end] { return std::chrono::steady_clock::now() > end; }, __LINE__);
+    };
+    const std::string text(40000, 'a');
+    server->Serve("picture.png", {Never()});
+    for (const std::string destination : {"fetch", "track", "script"}) {
+        server->Serve("pieces", {{"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 80000\r\n\r\n" + text, false, text}});
+        server->Serve("moved", {Later(RedirectTo("/pieces"))});
+        server->TakeRequests();
+        server->Serve("progress.html", {PageOf("<p>" + std::string(300, 'a') + Preload(destination, "moved") + "<img src=picture.png>")});
+        NetworkScene scene;
+        scene.LoadURL("progress.html");
+        scene.RunUntil({"\nparsed"});
+        WaitForRequests(3);
+        waitFor(250ms);
+        server->Release();
+        WaitForRequests(1);
+        if (destination == "script") {
+            waitFor(300ms);
+            RequireText(WKPageGetEstimatedProgress(scene.page) > 0.5 ? "told" : "held", "held");
+        } else {
+            WaitUntil([&scene] { return WKPageGetEstimatedProgress(scene.page) > 0.5; }, __LINE__);
+        }
+        WKPageStopLoading(scene.page);
+        server->Release();
+        WaitUntil([] { return server->waitingAnswers == 0 && NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+    }
+}
+
+}  // namespace
+
+int main() {
+    RunFileTests({&TestKinds, &TestModules, &TestTypes, &TestRepeatedAddresses, &TestHeaders, &TestPolicies, &TestInsecureFiles, &TestDomainsOfRefusedFiles, &TestLayoutBesideOpenFonts, &TestOrderBesideAnOpenSheet, &TestProgressOfPreloads});
+}

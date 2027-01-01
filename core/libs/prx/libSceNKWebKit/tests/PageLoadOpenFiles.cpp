@@ -18,20 +18,6 @@ std::string EventNames(const std::string& events) {
     return names;
 }
 
-void APS5_VABI TakeDomains(const void* domains, void* context) {
-    auto& text = *static_cast<std::string*>(context);
-    text = "domains";
-    for (std::size_t index = 0; index < WKArrayGetSize(domains); ++index) text += " " + TextOf(Owned(WKRetain(WKArrayGetItemAtIndex(domains, index))));
-}
-
-std::string DomainsOf(const NetworkScene& scene) {
-    std::string text;
-    WKPageLoadedSubresourceDomains(scene.page, &TakeDomains, &text);
-    Require(ProgramWebKitVersion() == WebKitVersion::V610 || text.empty());
-    WaitUntil([&] { return !text.empty(); }, __LINE__);
-    return text;
-}
-
 void TestDomains() {
     ServeFiles();
     const auto port = server->root.substr(16);

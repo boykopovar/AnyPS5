@@ -158,8 +158,10 @@
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
+#include "prx/libSceNKWebKit/src/FileKind.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
+#include "prx/libSceNKWebKit/src/UnitText.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <memory>
@@ -339,8 +341,8 @@ void DecideLinkedSheet(Element& link) {
     if (policy.policies.IsEmpty() || !address || UnsupportedStateOf(document).isBaseUrlUnknown) return;
     const String trimmed = _ZN7WebCore33stripLeadingAndTrailingHTMLSpacesERKN3WTF6StringE(ValueOf(link, NodeName::hrefAttr).string);
     const Address request = RequestAddressOf(policy, CompleteUrl(document, trimmed, false));
-    const bool isImage = IsPreload(link) && WtfAbi::EqualsLettersIgnoringAsciiCase(AttributeValue(link, NodeName::asAttr), "image");
-    const Answer answer = isImage ? policy.policies.AllowsImage(request) : policy.policies.AllowsStyleSheet(request, NonceForLink(link));
+    const auto kind = KindOfPreload(Lowered(UnitsOf(AttributeValue(link, NodeName::relAttr))), UnitsOf(AttributeValue(link, NodeName::asAttr)));
+    const Answer answer = AnswerForFile(policy.policies, kind.value_or(FileKind::Sheet), request, NonceForLink(link));
     if (answer == Answer::Blocked) RefuseSheet(link);
     else AcceptSheet(link);
 }

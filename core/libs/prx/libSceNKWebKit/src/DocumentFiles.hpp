@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/DocumentAbi.hpp"
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
+#include "prx/libSceNKWebKit/src/FileKind.hpp"
 #include "prx/libSceNKWebKit/src/RequestReferrer.hpp"
 
 #include <cstdint>
@@ -13,7 +14,6 @@
 
 namespace NKWebKit {
 
-enum class FileKind : std::uint8_t { Sheet, StyleText, Image };
 enum class CrossOriginMode : std::uint8_t { None, Anonymous, UseCredentials };
 
 struct DocumentFile {
@@ -26,11 +26,13 @@ struct DocumentFile {
     std::u16string charset{};
     std::u16string integrity{};
     bool isPreload{};
+    bool isModule{};
     Dom::Ref<Dom::Element> owner{};
     bool isInactive{};
     bool isAlternate{};
     bool isUpgraded{};
     bool isDecided{};
+    bool isRefused{};
 };
 
 bool IsOtherMedium(std::u16string_view medium);
@@ -48,7 +50,7 @@ private:
     void readMeta(const Dom::Element& meta);
     void readImage(const Dom::Element& image);
     void readLink(const Dom::Element& link);
-    void readPreload(const Dom::Element& link);
+    void readPreload(const Dom::Element& link, FileKind kind, bool isModule);
     void readStyle(const Dom::Element& style);
     void readStyleAttribute(const Dom::Element& element);
     void addImage(const Dom::Element& element, std::u16string_view address);

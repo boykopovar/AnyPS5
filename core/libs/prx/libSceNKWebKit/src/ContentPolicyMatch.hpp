@@ -41,6 +41,9 @@ public:
     Answer AllowsScript(const Address& address, std::u16string_view nonce, std::span<const Digest> integrity) const;
     Answer AllowsStyleSheet(const Address& address, std::u16string_view nonce) const;
     Answer AllowsImage(const Address& address) const;
+    Answer AllowsFont(const Address& address) const;
+    Answer AllowsMedia(const Address& address) const;
+    Answer AllowsConnection(const Address& address) const;
     Answer AllowsBase(const Address& address) const;
     bool BlocksMixedContent() const;
 
@@ -52,6 +55,7 @@ private:
     bool allowsInlineBefore613(Directives directives, std::u16string_view nonce, std::string_view content) const;
     bool allowsNonce(Directives directives, std::u16string_view nonce) const;
     bool bypasses(const Address& address) const;
+    Answer allowsFile(const Address& address, Directive directive, std::initializer_list<std::string_view> schemesOfStar) const;
     Answer match(const SourceList& list, const Address& address) const;
     bool matchesSource(const Source& source, const Address& address, bool isOwn) const;
     bool matchesScheme(const Source& source, const Address& address, bool isOwn) const;

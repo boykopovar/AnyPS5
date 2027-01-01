@@ -54,7 +54,7 @@ void PageFiles::End(const File& file) {
     file->isDone = true;
     file->isTracked = false;
     file->transfer = nullptr;
-    const bool isKept = !file->hasFailed && (file->request.kind == FileKind::Image || file->response.statusCode < firstErrorStatus);
+    const bool isKept = !file->hasFailed && (!FailsWithErrorStatus(file->request.kind) || file->response.statusCode < firstErrorStatus);
     if (!isKept && Find(file->requestedAddress) == file) filesByAddress.erase(file->requestedAddress);
     std::erase(files, file);
     FileQueue::Shared().Remove(std::exchange(file->ticket, 0));
@@ -88,7 +88,7 @@ bool PageFiles::HoldsLayout(const Dom::Document& document, bool isReading) {
     if (shownText->IsPageHidden()) return true;
     if (shownText->IsReachedBefore(openSheets)) return false;
     const bool ignoresInactive = ProgramWebKitVersion() == WebKitVersion::V616;
-    return isReading || std::ranges::any_of(files, [&](const File& file) { return file->request.kind == FileKind::Sheet && !(ignoresInactive && file->request.isInactive); });
+    return isReading || std::ranges::any_of(files, [&](const File& file) { return (file->request.kind == FileKind::Sheet || file->request.kind == FileKind::Font) && !(ignoresInactive && file->request.isInactive); });
 }
 
 bool PageFiles::HasLoaded(const std::string& address) const {

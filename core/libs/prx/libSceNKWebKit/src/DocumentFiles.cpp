@@ -181,19 +181,6 @@ bool IsImageType(std::u16string_view mimeType) {
     return _ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE(type);
 }
 
-std::optional<FileKind> KindOfPreload(std::u16string_view destination, const std::string& caller) {
-    const auto name = ProgramWebKitVersion() == WebKitVersion::V616 ? std::u16string(destination) : Lowered(destination);
-    if (name == u"image") return FileKind::Image;
-    if (name == u"style") return FileKind::Sheet;
-    if (name == u"font" || name == u"script" || name == u"track" || Lowered(name) == u"fetch")
-        NotImplemented_nid_no_patch((caller + " with a preload of the kind " + EncodeUtf8(name)).c_str());
-    return std::nullopt;
-}
-
-bool IsPreloadTypeSupported(FileKind kind, std::u16string_view mimeType) {
-    return mimeType.empty() || (kind == FileKind::Image ? IsImageType(mimeType) : Lowered(mimeType) == u"text/css");
-}
-
 const WtfAbi::StringImpl* SvgAddressOf(const Element& image) {
     const auto* address = Dom::AttributeValue(image, NodeName::hrefAttr);
     return address ? address : Dom::AttributeValue(image, NodeName::XLink_hrefAttr);
@@ -223,12 +210,13 @@ std::vector<DocumentFile> DocumentFiles::ReadHeaders(Dom::Document& document, st
     upgrades = policy.upgradesRequests && !policy.upgradingMeta;
     std::vector<DocumentFile> files;
     for (const auto& link : ReadLinkHeader(links)) {
-        if (Lowered(link.relation) != u"preload") continue;
-        const auto kind = KindOfPreload(link.destination, caller);
+        const auto relation = Lowered(link.relation);
+        const auto kind = KindOfPreload(relation, link.destination);
         if (!kind || !IsPreloadTypeSupported(*kind, link.mimeType) || !matchesMedia(link.media, "a preload")) continue;
         DocumentFile file{*kind, Dom::CompleteFallbackUrl(document, WtfAbi::MakeString(link.address), false)};
         if (_ZN3WTF31equalIgnoringFragmentIdentifierERKNS_3URLES2_(&file.url, &document.url)) continue;
-        file.crossOrigin = ModeOf(link.isCrossOrigin, link.crossOrigin);
+        file.isModule = IsModulePreload(relation);
+        file.crossOrigin = ModeOf(link.isCrossOrigin || file.isModule, link.crossOrigin);
         file.referrerPolicy = PolicyFromWord(Lowered(link.referrerPolicy)).value_or(referrerPolicy);
         file.nonce = link.nonce;
         file.isPreload = true;
@@ -308,7 +296,7 @@ void DocumentFiles::readImage(const Element& image) {
 
 void DocumentFiles::readLink(const Element& link) {
     const auto relation = Lowered(TextOf(link, NodeName::relAttr));
-    if (relation == u"preload") return readPreload(link);
+    if (const auto kind = KindOfPreload(relation, TextOf(link, NodeName::asAttr))) return readPreload(link, *kind, IsModulePreload(relation));
     const auto [isSheet, isAlternate] = SheetWordsOf(relation);
     if (!isSheet || Has(link, NodeName::disabledAttr) || !IsSheetType(link)) return;
     DocumentFile file{FileKind::Sheet};
@@ -319,11 +307,11 @@ void DocumentFiles::readLink(const Element& link) {
     addLink(link, std::move(file));
 }
 
-void DocumentFiles::readPreload(const Element& link) {
-    const auto kind = KindOfPreload(TextOf(link, NodeName::asAttr), caller);
-    if (!kind || !IsPreloadTypeSupported(*kind, TextOf(link, NodeName::typeAttr)) || !matchesMedia(TextOf(link, NodeName::mediaAttr), "a preload")) return;
-    DocumentFile file{*kind};
+void DocumentFiles::readPreload(const Element& link, FileKind kind, bool isModule) {
+    if (!IsPreloadTypeSupported(kind, TextOf(link, NodeName::typeAttr)) || !matchesMedia(TextOf(link, NodeName::mediaAttr), "a preload")) return;
+    DocumentFile file{kind};
     file.isPreload = true;
+    file.isModule = isModule;
     addLink(link, std::move(file));
 }
 
@@ -356,7 +344,8 @@ void DocumentFiles::addImage(const Element& element, std::u16string_view address
 
 void DocumentFiles::addLink(const Element& link, DocumentFile file) {
     const auto address = TextOf(link, NodeName::hrefAttr);
-    if (Trimmed(address).empty() || Dom::IsStyleRefused(link, Dom::StyleSource::Element)) return;
+    file.isRefused = Dom::IsStyleRefused(link, Dom::StyleSource::Element);
+    if (Trimmed(address).empty() || (file.isRefused && file.kind != FileKind::Raw)) return;
     file.url = complete(link, address);
     file.nonce = Dom::NonceForLink(link);
     add(link, std::move(file));
@@ -369,7 +358,7 @@ void DocumentFiles::add(const Element& element, DocumentFile file) {
     const auto ownPolicy = hasPolicy ? PolicyFromWord(Lowered(TextOf(element, NodeName::referrerpolicyAttr))) : std::nullopt;
     file.referrerPolicy = ownPolicy.value_or(referrerPolicy);
     file.isDecided = name == ElementName::HTML_link;
-    file.crossOrigin = ModeOf(Has(element, NodeName::crossoriginAttr), TextOf(element, NodeName::crossoriginAttr));
+    file.crossOrigin = ModeOf(file.isModule || Has(element, NodeName::crossoriginAttr), TextOf(element, NodeName::crossoriginAttr));
     file.isUpgraded = upgrades;
     found.push_back(std::move(file));
 }
