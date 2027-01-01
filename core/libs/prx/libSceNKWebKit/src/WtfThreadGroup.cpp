@@ -53,6 +53,7 @@ T ReadGuest(const T* source, const char* caller) {
 
 void RequireReadable(const void* source, std::size_t size, const char* caller) {
     const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
     if (!GuestReadable_nid_no_patch(source, size))
         GuestFault_nid_no_patch(caller);
 }
