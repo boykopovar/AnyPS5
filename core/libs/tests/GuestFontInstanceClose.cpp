@@ -24,7 +24,7 @@ void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 bool g_closeDuringNextInstance = false;
-thread_local bool t_closeAtNextUnlock = false;
+thread_local void* t_openingInstance = nullptr;
 thread_local bool t_closingSource = false;
 FontHandle g_source = nullptr;
 std::thread g_closer;
@@ -42,11 +42,12 @@ void CloseSourceFromAnotherThread() {
 }
 
 void* APS5_VABI Allocate(void*, std::uint32_t size) {
+    void* pointer = std::malloc(size);
     if (g_closeDuringNextInstance) {
         g_closeDuringNextInstance = false;
-        t_closeAtNextUnlock = true;
+        t_openingInstance = pointer;
     }
-    return std::malloc(size);
+    return pointer;
 }
 
 void APS5_VABI Release(void*, void* pointer) {
@@ -64,8 +65,8 @@ extern "C" int clock_gettime(clockid_t clock, timespec* time) noexcept {
 extern "C" int pthread_mutex_unlock(pthread_mutex_t* mutex) noexcept {
     static const auto actual = reinterpret_cast<decltype(&pthread_mutex_unlock)>(dlsym(RTLD_NEXT, "pthread_mutex_unlock"));
     const int result = actual(mutex);
-    if (t_closeAtNextUnlock) {
-        t_closeAtNextUnlock = false;
+    if (t_openingInstance && reinterpret_cast<const Font::FontHandleNative*>(g_source)->prevFont == t_openingInstance) {
+        t_openingInstance = nullptr;
         CloseSourceFromAnotherThread();
     }
     return result;
