@@ -50,6 +50,7 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/CredentialStorageExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
@@ -57,6 +58,7 @@
 #include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
 #include "prx/libSceNKWebKit/src/NetworkStorageSessionAbi.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>
@@ -218,6 +220,15 @@ String CreateText(std::string_view text) {
 
 }  // namespace
 
+namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+}
+
 extern "C" {
 
 void APS5_VABI _ZN7WebCore17CredentialStorage3setERKN3WTF6StringERKNS_10CredentialERKNS_15ProtectionSpaceERKNS1_3URLE(void* self, const String* partition, const void* credential, const void* protectionSpace, const URL* url) {
@@ -298,7 +309,15 @@ void* APS5_VABI _ZN7WebCore17CredentialStorage24getFromPersistentStorageERKNS_15
 }
 
 void APS5_VABI _ZN7WebCore17CredentialStorage16clearCredentialsEv(void* self) {
-    WithProgramStorage(self, [](auto& storage) {
+    if (!self) throw std::invalid_argument("null WebCore::CredentialStorage");
+    const char* const caller = __func__;
+    NKWebKit::NetworkAbi::WithNetworkLayout<LegacyCredentialStorage, CredentialStorageSdk400, CredentialStorage, CredentialStorage616>([&]<typename Layout>(std::type_identity<Layout>) {
+        {
+            const ErrnoGuard saved;
+            if (!GuestWritable_nid_no_patch(self, sizeof(Layout)))
+                GuestFault_nid_no_patch(caller);
+        }
+        auto& storage = *static_cast<Layout*>(self);
         storage.protectionSpaceToCredential.Destroy();
         storage.originsWithCredentials.Destroy();
         storage.pathToDefaultProtectionSpace.Destroy();
@@ -307,7 +326,10 @@ void APS5_VABI _ZN7WebCore17CredentialStorage16clearCredentialsEv(void* self) {
 
 void** APS5_VABI _ZN7WebCore17CredentialStorage29originsWithSessionCredentialsEv(void** result) {
     if (!result) throw std::invalid_argument("null WebCore::CredentialStorage result");
-    *result = nullptr;
+    void* const nullResult = nullptr;
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(result, &nullResult, sizeof(nullResult)))
+        GuestFault_nid_no_patch(__func__);
     return result;
 }
 

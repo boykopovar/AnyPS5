@@ -878,6 +878,125 @@ static void UserEvents() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static void UserEventsFollowTriggerOrder() {
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    for (const std::uintptr_t ident : {1, 2, 3}) {
+        Require(Apply(kq, Change(ident, EvfiltUser, EvAdd)) == 0);
+    }
+    const KernelEvent triggers[] = {
+        Change(2, EvfiltUser, 0, NoteTrigger),
+        Change(1, EvfiltUser, 0, NoteTrigger),
+        Change(3, EvfiltUser, 0, NoteTrigger)
+    };
+    Require(kevent_nid_postfix(kq, triggers, 3, nullptr, 0, nullptr) == 0);
+    KernelEvent events[4]{};
+    for (int round = 0; round < 2; ++round) {
+        Require(Poll(kq, events, 4) == 3);
+        Require(events[0].ident == 2 && events[1].ident == 1 && events[2].ident == 3);
+    }
+
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger, 41)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger, 42)) == 0);
+    Require(Apply(kq, Change(3, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Poll(kq, events, 1) == 1 && events[0].ident == 2);
+    Require(Poll(kq, events, 1) == 1 && events[0].ident == 1 && events[0].data == 42);
+    Require(Poll(kq, events, 4) == 3);
+    Require(events[0].ident == 3 && events[1].ident == 2 && events[2].ident == 1);
+    Require(close_nid_postfix(kq) == 0);
+}
+
+static void UserEventsKeepTheirPlaceUntilScanned() {
+    KernelEvent events[2]{};
+    for (const bool watched : {false, true}) {
+        const int kq = kqueue_nid_postfix();
+        Require(kq >= 0);
+        for (const std::uintptr_t ident : {1, 2}) {
+            Require(Apply(kq, Change(ident, EvfiltUser, EvAdd)) == 0);
+            Require(Apply(kq, Change(ident, EvfiltUser, 0, NoteTrigger)) == 0);
+        }
+        Require(Apply(kq, Change(1, EvfiltUser, EvClear)) == 0);
+        int outer = -1;
+        if (watched) {
+            outer = kqueue_nid_postfix();
+            Require(outer >= 0 && Apply(outer, Change(static_cast<std::uintptr_t>(kq), EvfiltRead, EvAdd | EvClear)) == 0);
+            Require(Poll(outer, events, 2) == 1 && events[0].data == 2);
+        }
+        Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger, 42)) == 0);
+        if (watched) {
+            Require(Poll(outer, events, 2) == 0);
+            Require(close_nid_postfix(outer) == 0);
+        }
+        Require(Poll(kq, events, 2) == 2 && events[0].ident == 1 && events[0].data == 42 && events[1].ident == 2);
+        Require(Apply(kq, Change(1, EvfiltUser, EvDisable)) == 0);
+        Require(Apply(kq, Change(1, EvfiltUser, EvEnable)) == 0);
+        Require(Poll(kq, events, 2) == 2 && events[0].ident == 1 && events[1].ident == 2);
+        Require(Apply(kq, Change(1, EvfiltUser, EvClear)) == 0);
+        Require(Poll(kq, events, 2) == 1 && events[0].ident == 2);
+        Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+        Require(Poll(kq, events, 2) == 2 && events[0].ident == 2 && events[1].ident == 1);
+        Require(close_nid_postfix(kq) == 0);
+    }
+
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd | EvOneshot)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvClear)) == 0);
+    constexpr short readable = 0x01 | 0x40;
+    GuestPollDescriptor descriptorPoll{kq, readable, -1};
+    Require(poll_nid_postfix(&descriptorPoll, 1, 0) == 1 && descriptorPoll.revents == readable);
+    Require(Poll(kq, events, 2) == 1 && events[0].ident == 1 && events[0].flags == EvOneshot);
+    Require(poll_nid_postfix(&descriptorPoll, 1, 0) == 0 && descriptorPoll.revents == 0);
+    RequireFailure(Apply(kq, Change(1, EvfiltUser, EvDelete)), GuestEnoent);
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvForceoneshot)) == 0);
+    Require(Poll(kq, events, 2) == 2 && events[0].ident == 2 && events[1].ident == 1);
+    Require(Poll(kq, events, 2) == 1 && events[0].ident == 2);
+    RequireFailure(Apply(kq, Change(1, EvfiltUser, EvEnable)), GuestEnoent);
+    Require(close_nid_postfix(kq) == 0);
+
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "user queue order") == SceOk);
+    const int descriptor = static_cast<int>(static_cast<std::uint32_t>(eq));
+    for (const int id : {1, 2}) {
+        Require(sceKernelAddUserEvent(eq, id) == SceOk);
+        Require(sceKernelTriggerUserEvent(eq, id, nullptr) == SceOk);
+    }
+    Require(Apply(descriptor, Change(1, EvfiltUser, EvClear)) == 0);
+    Require(sceKernelTriggerUserEvent(eq, 1, nullptr) == SceOk);
+    Require(Poll(descriptor, events, 2) == 2 && events[0].ident == 1 && events[1].ident == 2);
+    Require(sceKernelDeleteEqueue(eq) == SceOk);
+}
+
+static void DisabledScanKeepsUserActivation() {
+    const int inner = kqueue_nid_postfix();
+    const int outer = kqueue_nid_postfix();
+    Require(inner >= 0 && outer >= 0);
+    Require(Apply(outer, Change(static_cast<std::uintptr_t>(inner), EvfiltRead, EvAdd)) == 0);
+    KernelEvent events[2]{};
+    Require(Apply(inner, Change(1, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(inner, Change(2, EvfiltUser, EvAdd | EvClear)) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, EvDisable)) == 0);
+    Require(Poll(inner, events, 2) == 0);
+    Require(Poll(outer, events, 2) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, EvEnable | EvClear)) == 0);
+    Require(Poll(outer, events, 2) == 1 && events[0].data == 1);
+    Require(Apply(inner, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Poll(inner, events, 2) == 2 && events[0].ident == 1 && events[1].ident == 2);
+    Require(Apply(inner, Change(1, EvfiltUser, EvClear)) == 0);
+    Require(Poll(inner, events, 2) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, EvDisable)) == 0);
+    Require(Apply(inner, Change(1, EvfiltUser, EvEnable)) == 0);
+    Require(Poll(outer, events, 2) == 0);
+    Require(close_nid_postfix(outer) == 0 && close_nid_postfix(inner) == 0);
+}
+
 static void ReenabledUserEventFollowsQueuedEvents() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0);
@@ -1673,6 +1792,45 @@ static void SocketWriteLowWaterBelowOne() {
     Require(Poll(kq, events, 4) == 1 && events[0].ident == datagram && events[0].filter == EvfiltWrite && events[0].data >= 0);
     Require(close_nid_postfix(udp) == 0);
     Require(close_nid_postfix(kq) == 0);
+}
+
+static void SocketWriteEofFollowsSendSide() {
+    unsigned char address[16]{16, Inet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t addressSize = sizeof(address);
+    const int listener = socket_nid_postfix(Inet, Stream, 0);
+    Require(bind_nid_postfix(listener, address, sizeof(address)) == 0 && listen_nid_postfix(listener, 4) == 0);
+    Require(getsockname_nid_postfix(listener, address, &addressSize) == 0);
+    for (const bool peerCloses : {false, true}) {
+        const int client = socket_nid_postfix(Inet, Stream, 0);
+        Require(connect_nid_postfix(client, address, sizeof(address)) == 0);
+        const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+        const int kq = kqueue_nid_postfix();
+        Require(accepted >= 0 && kq >= 0);
+        const auto reader = static_cast<std::uintptr_t>(accepted);
+        KernelEvent events[4]{};
+        Require((peerCloses ? close_nid_postfix(client) : shutdown_nid_postfix(client, 1)) == 0);
+        Require(Apply(kq, Change(reader, EvfiltRead, EvAdd)) == 0);
+        Require(Wait(kq, events, 4) == 1 && events[0].data == 0 && (events[0].flags & EvEof) != 0);
+        Require(Apply(kq, Change(reader, EvfiltRead, EvDelete)) == 0);
+        Require(Apply(kq, Change(reader, EvfiltWrite, EvAdd)) == 0);
+        Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite && (events[0].flags & EvEof) == 0);
+        Require(shutdown_nid_postfix(accepted, 1) == 0);
+        Require(Poll(kq, events, 4) == 1 && events[0].filter == EvfiltWrite && (events[0].flags & EvEof) != 0);
+        if (!peerCloses) Require(close_nid_postfix(client) == 0);
+        Require(close_nid_postfix(accepted) == 0 && close_nid_postfix(kq) == 0);
+    }
+    Require(close_nid_postfix(listener) == 0);
+    for (const int type : {1, 2}) {
+        int pair[2];
+        const int kq = kqueue_nid_postfix();
+        Require(kq >= 0 && socketpair_nid_postfix(Unix, type, 0, pair) == 0);
+        KernelEvent events[4]{};
+        Require(Apply(kq, Change(static_cast<std::uintptr_t>(pair[0]), EvfiltWrite, EvAdd)) == 0);
+        Require(Poll(kq, events, 4) == 1 && (events[0].flags & EvEof) == 0);
+        Require(shutdown_nid_postfix(pair[0], 1) == 0);
+        Require(Poll(kq, events, 4) == 1 && (events[0].flags & EvEof) != 0);
+        Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(kq) == 0);
+    }
 }
 
 static void SocketShutReadReportsEof() {
@@ -3273,12 +3431,16 @@ int main(int argc, char** argv) {
 #endif
     FilesystemEvents();
     UserEvents();
+    UserEventsFollowTriggerOrder();
+    UserEventsKeepTheirPlaceUntilScanned();
+    DisabledScanKeepsUserActivation();
     ReenabledUserEventFollowsQueuedEvents();
     UserEventWakesEveryWaiter();
     ProcessExitOnSelf();
     WatchKqueue();
     SocketPair();
     SocketShutReadReportsEof();
+    SocketWriteEofFollowsSendSide();
     EdgeTriggeredSocketRead();
     EdgeTriggeredPipeRead();
     EdgeTriggeredTcpWriteLowWater();

@@ -60,6 +60,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
@@ -89,12 +90,20 @@ const char* Data(const CString& representation) {
     return representation.buffer ? reinterpret_cast<const char*>(representation.buffer + 1) : nullptr;
 }
 
+}  // namespace
+
+namespace NKWebKit::WtfAbi {
+
 bool Status(const String& path, FileStat& status, bool followLinks) {
     const auto representation = FileSystemRepresentation(path);
     const char* data = Data(representation);
     if (!data) return false;
     return (followLinks ? stat_nid_postfix(data, &status) : lstat_nid_postfix(data, &status)) == 0;
 }
+
+}  // namespace NKWebKit::WtfAbi
+
+namespace {
 
 bool IsDirectory(const FileStat& status) {
     return GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeDirectory;

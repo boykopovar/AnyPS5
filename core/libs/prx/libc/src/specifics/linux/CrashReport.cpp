@@ -22,6 +22,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -255,19 +256,7 @@ const char* SignalName(int signal) {
     }
 }
 
-void ReportRegistersAndStack(ReportLine& line, const greg_t* registers) {
-    const auto rsp = static_cast<std::uint64_t>(registers[REG_RSP]);
-    auto rbp = static_cast<std::uint64_t>(registers[REG_RBP]);
-    static constexpr struct {
-        const char* name;
-        int index;
-    } Registers[] = {{"rax", REG_RAX}, {"rbx", REG_RBX}, {"rcx", REG_RCX}, {"rdx", REG_RDX}, {"rsi", REG_RSI}, {"rdi", REG_RDI}, {"rbp", REG_RBP}, {"rsp", REG_RSP},
-        {"r8", REG_R8}, {"r9", REG_R9}, {"r10", REG_R10}, {"r11", REG_R11}, {"r12", REG_R12}, {"r13", REG_R13}, {"r14", REG_R14}, {"r15", REG_R15}};
-    for (std::size_t index = 0; index < std::size(Registers); index += 4) {
-        line.Text(" ");
-        for (std::size_t column = index; column < index + 4; ++column) line.Text(" ").Text(Registers[column].name).Text(" ").Hex(static_cast<std::uint64_t>(registers[Registers[column].index]), 16);
-        line.Write();
-    }
+void ReportStack(ReportLine& line, std::uint64_t rsp, std::uint64_t rbp) {
     line.Text("  frame chain from rbp:").Write();
     for (int depth = 1; depth <= FrameLimit && rbp != 0 && rbp % 8 == 0; ++depth) {
         std::uint64_t next = 0;
@@ -290,6 +279,22 @@ void ReportRegistersAndStack(ReportLine& line, const greg_t* registers) {
         line.Write();
         ++candidates;
     }
+}
+
+void ReportRegistersAndStack(ReportLine& line, const greg_t* registers) {
+    const auto rsp = static_cast<std::uint64_t>(registers[REG_RSP]);
+    const auto rbp = static_cast<std::uint64_t>(registers[REG_RBP]);
+    static constexpr struct {
+        const char* name;
+        int index;
+    } Registers[] = {{"rax", REG_RAX}, {"rbx", REG_RBX}, {"rcx", REG_RCX}, {"rdx", REG_RDX}, {"rsi", REG_RSI}, {"rdi", REG_RDI}, {"rbp", REG_RBP}, {"rsp", REG_RSP},
+        {"r8", REG_R8}, {"r9", REG_R9}, {"r10", REG_R10}, {"r11", REG_R11}, {"r12", REG_R12}, {"r13", REG_R13}, {"r14", REG_R14}, {"r15", REG_R15}};
+    for (std::size_t index = 0; index < std::size(Registers); index += 4) {
+        line.Text(" ");
+        for (std::size_t column = index; column < index + 4; ++column) line.Text(" ").Text(Registers[column].name).Text(" ").Hex(static_cast<std::uint64_t>(registers[Registers[column].index]), 16);
+        line.Write();
+    }
+    ReportStack(line, rsp, rbp);
 }
 
 void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
@@ -663,6 +668,25 @@ const bool g_installed = [] {
     StartHangWatchdog();
     return true;
 }();
+
+}
+
+namespace LibcCrashReport {
+
+void TerminateStack() noexcept {
+    static thread_local bool reported = false;
+    if (reported || g_reporting.exchange(true, std::memory_order_acq_rel)) return;
+    reported = true;
+    char name[16]{};
+    syscall(SYS_prctl, PR_GET_NAME, name, 0, 0, 0);
+    ReportLine line;
+    line.Text("[libc] terminate in thread ").Text(name).Text(" (tid ").Decimal(static_cast<std::uint64_t>(syscall(SYS_gettid))).Text(")").Write();
+    ReadMappings();
+    if (g_mappingsTruncated) line.Text("  mappings truncated after ").Decimal(MappingCapacity).Text(" entries").Write();
+    const auto frame = reinterpret_cast<std::uint64_t>(__builtin_frame_address(0));
+    ReportStack(line, frame, frame);
+    g_reporting.store(false, std::memory_order_release);
+}
 
 }
 
