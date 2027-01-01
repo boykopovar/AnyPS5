@@ -11,7 +11,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include "SceTypes.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -849,18 +848,13 @@ const Value* ValueFor(const Value& value, const String& key) {
 }
 
 void AppendReal(String& out, double value) {
-    char buffer[512];
-    std::size_t length = 0;
-    if (std::isnan(value)) {
-        std::memcpy(buffer, "nan", 3);
-        length = 3;
-    } else {
-        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 6);
-        if (result.ec != std::errc()) throw std::runtime_error("sce::Json: real formatting failed");
-        length = static_cast<std::size_t>(result.ptr - buffer);
+    if (!std::isfinite(value)) {
+        if (std::isnan(value)) Append(out, "nan");
+        else Append(out, value < 0 ? "-inf" : "inf");
+        return;
     }
-    if (length > 255) length = 255;
-    buffer[length] = '\0';
+    char buffer[256];
+    if (snprintf_nid_postfix(buffer, sizeof(buffer), "%f", value) < 0) throw std::runtime_error("sce::Json: real formatting failed");
     char* point = std::strchr(buffer, '.');
     if (point != nullptr) {
         for (const char* digit = point + 1; *digit != '\0'; ++digit) {
@@ -2102,16 +2096,19 @@ const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc_nid_no_patch(const Value* self,
 APS5_EXPORT("HwDt5lD9Bfo", _ZNK3sce4Json5ValueixEPKc_nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch(InputStream* stream) {
+    if (!stream || !GuestWritable_nid_no_patch(stream, sizeof(*stream))) GuestFault_nid_no_patch(__func__);
     return ParseQuadHex(*stream);
 }
 APS5_EXPORT("hjDFaEWCV20", _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser14parseCodePointERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch(String* out, InputStream* stream) {
+    if (!out || !stream || !GuestWritable_nid_no_patch(out, sizeof(*out)) || !GuestWritable_nid_no_patch(stream, sizeof(*stream))) GuestFault_nid_no_patch(__func__);
     return ParseCodePoint(*out, *stream);
 }
 APS5_EXPORT("6mTvUfQJa1I", _ZN3sce4Json6Parser14parseCodePointERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser11parseStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch(String* out, InputStream* stream) {
+    if (!out || !stream || !GuestWritable_nid_no_patch(out, sizeof(*out)) || !GuestWritable_nid_no_patch(stream, sizeof(*stream))) GuestFault_nid_no_patch(__func__);
     return ParseString(*out, *stream);
 }
 APS5_EXPORT("QXUHGgXn4JA", _ZN3sce4Json6Parser11parseStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch);

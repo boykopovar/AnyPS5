@@ -1560,6 +1560,15 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
         owners.push_back(index);
     }
     if (descriptors.empty()) return 0;
+    const auto shut = [&](std::size_t index) {
+        const auto owner = static_cast<std::size_t>(owners[index]);
+        const unsigned flags = natives[owner]->shutdownFlags.load();
+        if ((flags & KernelSocketPoll::ReceiveShut) == 0) return short{0};
+        const short readable = static_cast<short>(entries[owner].events & KernelSocketPoll::Readable);
+        return static_cast<short>(readable | ((flags & KernelSocketPoll::SendShut) != 0 ? KernelSocketPoll::HangUp : 0));
+    };
+    for (std::size_t index = 0; index < descriptors.size(); ++index)
+        if (shut(index) != 0) timeoutMilliseconds = 0;
 #ifdef _WIN32
     const int result = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), timeoutMilliseconds);
 #elif defined(__APPLE__)
@@ -1595,7 +1604,7 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
     int ready = 0;
     for (std::size_t index = 0; index < descriptors.size(); ++index) {
         const short native = descriptors[index].revents;
-        short revents = 0;
+        short revents = shut(index);
         if (native & NativeReadable) revents |= KernelSocketPoll::Readable;
         if (native & NativeUrgent) revents |= KernelSocketPoll::Urgent;
         if (native & NativeWritable) revents |= KernelSocketPoll::Writable;
@@ -1908,6 +1917,17 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
     return fd;
 }
 
+static bool ClosesWithReset(const NativeSocketHandle& native) {
+    if (!native.stream) return false;
+    linger value{};
+#ifdef _WIN32
+    int length = sizeof(value);
+#else
+    socklen_t length = sizeof(value);
+#endif
+    return ::getsockopt(native.value, SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&value), &length) == 0 && value.l_onoff != 0 && value.l_linger == 0;
+}
+
 int APS5_VABI sceNetSocketClose(int s) {
     std::shared_ptr<NativeSocketHandle> native;
     bool found = false;
@@ -1926,7 +1946,7 @@ int APS5_VABI sceNetSocketClose(int s) {
         return close_nid_postfix(s) == 0 ? 0 : fail(*__error_nid_postfix());
     }
     KernelReleaseSocketNumber_nid_no_patch(s);
-    if (native) {
+    if (native && (native.use_count() != 1 || !ClosesWithReset(*native))) {
 #ifdef _WIN32
         ::shutdown(native->value, SD_BOTH);
 #else
@@ -3509,7 +3529,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         (level == NET_IPPROTO_TCP && optname != NET_TCP_NODELAY && optname != NET_TCP_MAXSEG &&
             optname != NET_TCP_KEEPIDLE && optname != NET_TCP_KEEPINTVL && optname != NET_TCP_KEEPCNT &&
             optname != NET_TCP_NOPUSH && optname != NET_TCP_NOOPT && optname != NET_TCP_OPTION_80) ||
-        (level == NET_IPPROTO_IPV6 && optname != 27) || level == NET_IPPROTO_UDP;
+        (level == NET_IPPROTO_IPV6 && optname != 27 && optname != 62) || level == NET_IPPROTO_UDP;
     if (huge && !unknown) return fail(NET_EINVAL);
     if (!huge && optval == nullptr && optlen != 0) return fail(NET_EFAULT);
     Sock socket;
@@ -3711,7 +3731,7 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         (level == NET_IPPROTO_TCP && optname != NET_TCP_NODELAY && optname != NET_TCP_MAXSEG &&
             optname != NET_TCP_KEEPIDLE && optname != NET_TCP_KEEPINTVL && optname != NET_TCP_KEEPCNT &&
             optname != NET_TCP_NOPUSH && optname != NET_TCP_NOOPT && optname != NET_TCP_OPTION_80) ||
-        (level == NET_IPPROTO_IPV6 && optname != 27) || level == NET_IPPROTO_UDP;
+        (level == NET_IPPROTO_IPV6 && optname != 27 && optname != 62) || level == NET_IPPROTO_UDP;
     if (static_cast<std::int32_t>(supplied) < 0 && !unknown) return fail(NET_EINVAL);
     const std::uint32_t capacity = optval == nullptr ? 0 : supplied;
     const auto writable = [&](std::size_t size) {
