@@ -395,24 +395,26 @@ void TestProxy() {
 }
 
 void TestTunnel() {
-    const std::string remote = "https://example.invalid/b.html";
+    const std::string remote = "https://example.invalid/b.html", plain = "http://example.invalid/b.html";
     const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
     SetProxy(priv, server->root.c_str(), nullptr);
     StoreScene scene(context, priv.Get());
-    server->ServeTarget("example.invalid:443", {PageOf("<title>No</title>", "Content-Type: text/html\r\n", "403 Forbidden")});
+    server->ServeTarget("example.invalid:443", {PageOf("<title>No</title>", "Content-Type: text/html\r\nSet-Cookie: refused=1\r\n", "403 Forbidden")});
+    server->ServeTarget(plain, {PageOf("")});
     server->TakeRequests();
     RequirePart(scene.RunURL(remote), IsNew() ? "\nfail CurlErrorDomain 56 " : "\nfail CurlErrorDomain 23 ");
     Require(server->TakeRequests().front().starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
+    Require(scene.CookiesFor(plain) == "-");
     scene.RunURL("https://far.invalid/");
     Require(server->TakeRequests().front().starts_with("CONNECT far.invalid:443 HTTP/1.1\r\n"));
-    server->ServeTarget("example.invalid:443", {PageOf("<title>Name?</title>", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"x\"\r\n", "407 Proxy Authentication Required")});
-    const auto events = scene.RunURL(remote);
-    if (IsOld()) RequirePart(events, "\nfail CurlErrorDomain 23 ");
-    else RequirePart(events, "\nresponse shown");
-    server->ServeTarget("example.invalid:443", {{"HTTP/1.1 200 Connection established\r\n\r\n"}});
+    server->ServeTarget("example.invalid:443", {PageOf("<title>Name?</title>", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"x\"\r\nSet-Cookie: asked=1\r\nSet-Cookie: hidden=1; Secure\r\n", "407 Proxy Authentication Required")});
+    RequirePart(scene.RunURL(remote), "\nresponse shown");
+    Require(scene.CookiesFor(plain) == "asked=1");
+    server->ServeTarget("example.invalid:443", {{"HTTP/1.1 200 Connection established\r\nSet-Cookie: later=1\r\n\r\n"}});
     const auto broken = scene.RunURL(remote);
     RequirePart(broken, "\nfail CurlErrorDomain 35 ");
     Require((broken.find("\nresponse not shown") == std::string::npos) == IsNew());
+    Require(scene.CookiesFor(plain) == (IsNew() ? "asked=1" : "asked=1; later=1"));
 }
 
 void TestListeners() {

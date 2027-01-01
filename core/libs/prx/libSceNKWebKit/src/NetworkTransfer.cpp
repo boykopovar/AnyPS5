@@ -55,6 +55,7 @@
 
 #include "common/DnsOverride.hpp"
 #include "prx/libSceNKWebKit/src/FirstError.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libcurl/libcurl.hpp"
@@ -216,8 +217,9 @@ std::int64_t KnownAuthentications() {
 
 bool RefusesConnection(std::int64_t status, std::int64_t connectCode) {
     if (connectCode == 0 || connectCode == kConnected) return false;
-    const auto version = ProgramWebKitVersion();
-    return version == WebKitVersion::V610 || (version == WebKitVersion::V613 && status == 0 && connectCode != kProxyWantsSignIn);
+    if (ProgramWebKitVersion() == WebKitVersion::V616) return false;
+    constexpr std::uint32_t sdk400 = 0x04000000;
+    return ProgramBuiltBefore(sdk400) || (status == 0 && connectCode != kProxyWantsSignIn);
 }
 
 std::optional<LoadError> ErrorOf(std::int32_t code) {
