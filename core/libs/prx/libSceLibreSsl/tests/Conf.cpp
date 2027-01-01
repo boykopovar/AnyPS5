@@ -79,9 +79,10 @@ struct HostDirectory {
     std::filesystem::path path;
 
     HostDirectory() {
-        path = std::filesystem::temp_directory_path() /
-            ("anyps5-libressl-conf-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        Require(std::filesystem::create_directory(path), "create the host directory");
+        do {
+            path = std::filesystem::temp_directory_path() /
+                ("anyps5-libressl-conf-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        } while (!std::filesystem::create_directory(path));
         std::ofstream(path / "plain") << "not a directory\n";
     }
 

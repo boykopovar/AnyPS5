@@ -481,9 +481,11 @@ void Allocator() {
 }
 
 void FileAndSocketBio() {
-    const auto tempRoot = std::filesystem::temp_directory_path() /
-        ("anyps5-libressl-bio-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directories(tempRoot), "create temp directory for BIO tests");
+    std::filesystem::path tempRoot;
+    do {
+        tempRoot = std::filesystem::temp_directory_path() /
+            ("anyps5-libressl-bio-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    } while (!std::filesystem::create_directory(tempRoot));
     AddPathAlias_nid_no_patch("/bio-test", tempRoot.string().c_str());
 
     const char* borrowedPath = "/bio-test/borrowed.txt";
