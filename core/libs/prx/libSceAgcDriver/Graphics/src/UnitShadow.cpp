@@ -217,6 +217,7 @@ struct Shadows {
     std::uint64_t retired = 0;
     struct KnownOverlays {
         std::array<std::uint64_t, 5> state{};
+        std::vector<GuestMemory::UnchangedQuery> ranges;
         std::vector<ShadowBdaOverlay> list;
     };
     std::map<std::tuple<VkDevice, std::uint64_t, std::uint64_t>, KnownOverlays> overlays;
@@ -1239,11 +1240,12 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
     if (reusable) {
         auto& registry = Registry();
         std::lock_guard lock(registry.mutex);
-        if (const auto known = registry.overlays.find(key); known != registry.overlays.end() && known->second.state == before) {
+        if (const auto known = registry.overlays.find(key); known != registry.overlays.end() && known->second.state == before && GuestMemory::UnchangedSinceAll(known->second.ranges)) {
             for (const auto& overlay : known->second.list) overlay.slab->lastUse = Recorder::Presents();
             return known->second.list;
         }
     }
+    const auto tracked = reusable ? GuestMemory::TrackerGeneration() : 0;
     struct LiveCandidate {
         std::shared_ptr<UnitShadow> shadow;
         std::uint64_t first = 0;
@@ -1508,7 +1510,10 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
         std::lock_guard lock(registry.mutex);
         if (state() == before) {
             if (registry.overlays.size() >= 64u) registry.overlays.clear();
-            registry.overlays.insert_or_assign(key, Shadows::KnownOverlays{before, overlays});
+            std::vector<GuestMemory::UnchangedQuery> ranges;
+            ranges.reserve(overlays.size());
+            for (const auto& overlay : overlays) ranges.push_back({overlay.begin, static_cast<std::size_t>(overlay.end - overlay.begin), tracked});
+            registry.overlays.insert_or_assign(key, Shadows::KnownOverlays{before, std::move(ranges), overlays});
         }
     }
     return overlays;
