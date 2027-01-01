@@ -137,7 +137,12 @@ class VerdictTests(Runs):
         self.assertEqual(self.verdict(self.job((1, "No tests were found!!!", junit())))[0], inside.FAILED)
 
     def test_a_missing_report_fails(self):
-        self.assertEqual(self.verdict(self.job((0, "", None)))[0], inside.FAILED)
+        self.assertEqual(self.verdict(self.job((1, "", None)))[0], inside.FAILED)
+
+    def test_a_killed_ctest_is_not_a_failed_commit(self):
+        for status in (-9, 137, 247):
+            with self.subTest(status):
+                self.assertEqual(self.verdict(self.job((status, "", None)))[0], inside.NOT_TESTED)
 
     def test_only_a_run_that_saves_writes_the_cache(self):
         self.assertEqual(self.job().environment["CCACHE_READONLY"], "1")
@@ -221,6 +226,8 @@ class WorkflowTests(unittest.TestCase):
         source = (ROOT / "tools" / "linux-job" / "inside.py").read_text(encoding="utf-8")
         for tool in set(re.findall(r"tools/\w+\.(?:py|sh)", WORKFLOW)) - {"tools/compile_slot.sh"}:
             self.assertIn(tool, source)
+        checks = re.findall(r"python3 (tools/check_\w+\.py)(.*)$", WORKFLOW, re.MULTILINE)
+        self.assertEqual(checks, [("tools/check_test_registration.py", " build"), ("tools/check_skips.py", " build/ctest.xml")])
 
 
 if __name__ == "__main__":

@@ -105,7 +105,8 @@ class Job:
                           "--output-log", str(log), "--output-junit", str(junit),
                           environment={**TEST_ENVIRONMENT, "CTEST_PARALLEL_LEVEL": str(parallel)})
         if not junit.exists():
-            raise Stop(FAILED, f"{name}: ctest wrote no report")
+            killed = status < 0 or status > 128
+            raise Stop(NOT_TESTED if killed else FAILED, f"{name}: ctest exited {status} and wrote no report")
         found = failures(log.read_text(encoding="utf-8", errors="replace"))
         if status and not found:
             raise Stop(FAILED, f"{name}: ctest exited {status} without naming a failed test")
