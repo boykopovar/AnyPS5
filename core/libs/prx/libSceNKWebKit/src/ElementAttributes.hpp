@@ -15,4 +15,7 @@ const WtfAbi::AtomString& ValueOf(const Attr& attribute);
 const WtfAbi::AtomString& ValueOf(const Element& element, NodeName attributeName);
 bool HasAttribute(const Element& element, NodeName attributeName);
 
+String CrossOriginOf(const Element& element);
+const WtfAbi::AtomString& ValidDirectionValue(const StringImpl* value);
+
 }

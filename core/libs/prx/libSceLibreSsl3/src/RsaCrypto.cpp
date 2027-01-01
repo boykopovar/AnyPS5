@@ -1748,16 +1748,22 @@ int RsaSign_nid_no_patch(int type, const unsigned char* message, unsigned int me
         encodedLength = static_cast<int>(digestInfo.size());
     }
     auto result = 0;
+    unsigned int written = 0;
     if (encodedLength > ModulusByteCount(rsa, function) - LibreSsl3RsaPkcs1PaddingSize) {
         QueueError(ReasonDigestTooBigForRsaKey);
     } else {
         const auto length = RsaPrivateEncrypt_nid_no_patch(encodedLength, encoded, signature, rsa, LibreSsl3RsaPaddingPkcs1);
         if (length > 0) {
-            *signatureLength = static_cast<unsigned int>(length);
+            written = static_cast<unsigned int>(length);
             result = 1;
         }
     }
     Wipe(digestInfo.data(), digestInfo.size());
+    if (result == 1) {
+        if (!signatureLength) GuestFault_nid_no_patch(function);
+        if (!GuestCopyOut_nid_no_patch(signatureLength, &written, sizeof(written)))
+            Reject(std::string(function) + ": unwritable signature length");
+    }
     return result;
 }
 

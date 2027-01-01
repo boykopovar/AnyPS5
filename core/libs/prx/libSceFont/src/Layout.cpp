@@ -101,6 +101,16 @@ FT_Error LoadUnhintedGlyph(FT_Face face, FT_UInt glyphIndex, FT_Int32 flags) {
     return FreeType::RoundsComponentOffsets(face, flags) ? FreeType::LoadRoundedComponents(face, glyphIndex, flags) : FT_Load_Glyph(face, glyphIndex, flags);
 }
 
+void FillVerticalMetrics(FT_Face face, FontGlyphMetrics& metrics, float ratioX, float ratioY) {
+    const bool vertical = FT_HAS_VERTICAL(face);
+    const FT_GlyphSlot slot = face->glyph;
+    const FT_Pos vertBearingX = vertical ? slot->metrics.vertBearingX : slot->metrics.horiBearingX - slot->metrics.horiAdvance / 2;
+    const FT_Pos vertBearingY = vertical ? slot->metrics.vertBearingY : (slot->metrics.vertAdvance - slot->metrics.height) / 2;
+    metrics.Vertical.bearingX = static_cast<float>(vertBearingX) / 64.0f * ratioX;
+    metrics.Vertical.bearingY = static_cast<float>(vertBearingY) / 64.0f * ratioY;
+    metrics.Vertical.advance = static_cast<float>(slot->metrics.vertAdvance) / 64.0f * ratioY;
+}
+
 void ApplyRenderSlant(FT_GlyphSlot slot, float slantRatio, FontGlyphMetrics& metrics, float scaleX) {
     if (slantRatio == 0.0f || slot->format != FT_GLYPH_FORMAT_OUTLINE || slot->outline.n_points == 0) return;
     const FT_Matrix transform{0x10000, TruncateFloatToInt(slantRatio * 65536.0f), 0, 0x10000};
@@ -220,6 +230,7 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
         localMetrics.Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f;
         localMetrics.Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f;
         localMetrics.Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f;
+        FillVerticalMetrics(face, localMetrics, 1.0f, 1.0f);
         ApplyRenderSlant(slot, slantRatio, localMetrics, 1.0f);
         if (slot->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Translate(&slot->outline, delta.x, delta.y);
         error = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
@@ -526,12 +537,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     localMetrics.Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f * ratioX;
     localMetrics.Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f * ratioY;
     localMetrics.Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f * ratioX;
-    const bool vertical = FT_HAS_VERTICAL(face);
-    const FT_Pos vertBearingX = vertical ? slot->metrics.vertBearingX : slot->metrics.horiBearingX - slot->metrics.horiAdvance / 2;
-    const FT_Pos vertBearingY = vertical ? slot->metrics.vertBearingY : (slot->metrics.vertAdvance - slot->metrics.height) / 2;
-    localMetrics.Vertical.bearingX = static_cast<float>(vertBearingX) / 64.0f * ratioX;
-    localMetrics.Vertical.bearingY = static_cast<float>(vertBearingY) / 64.0f * ratioY;
-    localMetrics.Vertical.advance = static_cast<float>(slot->metrics.vertAdvance) / 64.0f * ratioY;
+    FillVerticalMetrics(face, localMetrics, ratioX, ratioY);
     if (useCachedStyle) ApplyRenderSlant(slot, style->slant_ratio, localMetrics, ratioX);
     StoreGlyphMetrics(*state, key, localMetrics);
     if (!CopyOutGuest(metrics, localMetrics)) return finish(SCE_FONT_ERROR_INVALID_PARAMETER);

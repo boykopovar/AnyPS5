@@ -402,9 +402,9 @@ ChunkScan scanChunks(std::span<const std::uint8_t> png, bool padPalette = true) 
         }
         offset += CHUNK_HEADER_SIZE + chunk->length + CHUNK_CRC_SIZE;
     }
-    if (hasPalette && !padPalette) {
+    if (hasPalette) {
         const auto entries = std::min(paletteEntries, 1u << bitDepth);
-        palette.resize(entries * 3);
+        if (!padPalette) palette.resize(entries * 3);
         if (transparency.size() > entries) transparency.resize(entries);
     }
     if (hasPalette) appendChunk(scan.png, "PLTE", palette);
