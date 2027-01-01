@@ -987,5 +987,76 @@ int main() {
         return true;
     });
 
+    passed &= run("compressed FP16 and uncompressed F32 MRTs reject mismatched NaN payload widths", [] {
+        const auto runCase = [](bool compr, std::uint8_t mode, bool f16Source) {
+            Builder b;
+            ExportInfo exp{};
+            exp.kind = ExportTargetKind::Mrt;
+            exp.index = 0u;
+            exp.en = 0xfu;
+            exp.compr = compr;
+            b.program.Metadata().exportInfo.push_back(exp);
+            auto& repaired = f16Source
+                ? b.conditionalNanRule16(b.unknown(), b.unknown(), b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)}))
+                : b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.constant(0u), &b.constant(0u), &b.constant(0u)});
+            ExportFlags flags{0u, 0u};
+            std::uint64_t fbits = 0;
+            std::memcpy(&fbits, &flags, sizeof(flags));
+            auto& sa = b.program.CreateValue(IrOpcode::SetAttribute, IrType::Void, fbits);
+            sa.AddArgument(&vec);
+            sa.AddArgument(&b.constant(1u));
+            b.block->AppendInstruction(&sa);
+            ShaderPixelInputInfo pixel{};
+            pixel.targetOutputMode[0] = mode;
+            const auto stats = b.eliminate(&pixel);
+            return std::pair{stats.guardedPropagations, stats.removedSelects};
+        };
+        const auto f32IntoCompressed = runCase(true, 4u, false);
+        const auto f16IntoUncompressed = runCase(false, 9u, true);
+        const auto f32IntoUncompressed = runCase(false, 9u, false);
+        return f32IntoCompressed.first == 0u && f32IntoCompressed.second == 0u &&
+               f16IntoUncompressed.first == 0u && f16IntoUncompressed.second == 0u &&
+               f32IntoUncompressed.first == 1u;
+    });
+
+    passed &= run("through Recompile, a fragment shader guarded by ExportNanPayloadMask specializes out when its MRT bit is clear", [] {
+        const std::array<std::uint32_t, 6> code{
+            0x06020100u,
+            0xd5080002u, 0x00020301u,
+            0xf800080fu, 0x02020202u,
+            0xbf810000u,
+        };
+        const std::array<std::uint32_t, 4> caps{1u, 61u, spv::CapabilityDenormPreserve, spv::CapabilitySignedZeroInfNanPreserve};
+        const std::array<std::string_view, 1> exts{"SPV_KHR_storage_buffer_storage_class"};
+        const auto compileMask = [&](std::uint8_t mask) {
+            ShaderPixelStageInfo pixel{};
+            pixel.wave32 = true;
+            pixel.targetOutputMode[0] = 9u;
+            pixel.targetExportMapping.fill(0xe4u);
+            pixel.targetNanPayloadMask = mask;
+            RecompileRequest req{};
+            req.shader = {ShaderStage::Fragment, 0x40000u, code, 0, {}};
+            req.context.waveSize = 32;
+            req.context.floatMode = ShaderFloatMode{0xf0u, true, false, false};
+            req.context.pixel = pixel;
+            req.target.vulkanVersion = 0x00403000u;
+            req.target.spirvVersion = 0x00010600u;
+            req.target.subgroupSize = 32u;
+            req.target.float32DenormPreserve = true;
+            req.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+            req.target.supportedCapabilities = caps;
+            req.target.supportedExtensions = exts;
+            req.layout = {0, 0, 0, 128};
+            req.useCache = false;
+            return Recompile(req);
+        };
+        const auto withBit = compileMask(0xffu);
+        const auto withoutBit = compileMask(0xfeu);
+        const auto nanOn = NanTests(withBit.spirv.Words());
+        const auto nanOff = NanTests(withoutBit.spirv.Words());
+        return nanOn > 0u && nanOff == 0u && withoutBit.spirv.Words().size() < withBit.spirv.Words().size();
+    });
+
     return passed ? 0 : 1;
 }

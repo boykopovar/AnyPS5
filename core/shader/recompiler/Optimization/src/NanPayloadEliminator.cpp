@@ -702,7 +702,7 @@ public:
                     const bool floatMode = (exp.compr && mode == 4u) || (!exp.compr && (mode == 1u || mode == 2u || mode == 3u || mode == 9u));
                     if (floatMode) {
                         const Difference st = stateOf(user.Argument(0));
-                        const bool nanOnly = st == Difference::NanPayloadF32 || isNanPayloadF16(st);
+                        const bool nanOnly = exp.compr ? isNanPayloadF16(st) : st == Difference::NanPayloadF32;
                         if (nanOnly) {
                             if (mrtBit != nullptr) *mrtBit = static_cast<std::uint8_t>(1u << exp.index);
                             return 1u;
@@ -801,34 +801,38 @@ public:
                     if (sourceFlags.at(candidate.value->Id()) != 0u) result.push_back(candidate.value);
                 }
                 if (allowMrtBypass && guardedMasks != nullptr) {
-                    std::vector<const IrValue*> bfs;
-                    std::vector<std::uint32_t> bfsSeen;
-                    for (IrValue* cand : result) {
-                        std::uint8_t mask = 0u;
-                        bfs.clear();
-                        bfsSeen.clear();
-                        bfs.push_back(cand);
-                        seenFlags.at(cand->Id()) = 1u;
-                        bfsSeen.push_back(cand->Id());
-                        while (!bfs.empty()) {
-                            const IrValue* cur = bfs.back();
-                            bfs.pop_back();
-                            for (const IrUse& use : cur->OperandUses()) {
-                                const IrValue* u = use.user;
-                                if (const auto it = bypassedMrtBits.find(u); it != bypassedMrtBits.end() && use.operand == 0u) {
-                                    mask |= it->second;
-                                    continue;
-                                }
-                                if (u->Type() == IrType::Void || stateOf(u) == Difference::Equal) continue;
-                                if (seenFlags.at(u->Id()) == 0u) {
-                                    seenFlags.at(u->Id()) = 1u;
-                                    bfsSeen.push_back(u->Id());
-                                    bfs.push_back(u);
-                                }
+                    std::vector<std::uint8_t> downstreamMask(states.size(), 0u);
+                    std::vector<const IrValue*> backWork;
+                    for (const auto& [sink, bit] : bypassedMrtBits) {
+                        if (bit == 0u || sink->ArgumentCount() == 0u) continue;
+                        const IrValue* root = sink->Argument(0)->Resolve();
+                        if (root->HasImmediate() || root->Type() == IrType::Void || stateOf(root) == Difference::Equal) continue;
+                        std::uint8_t& slot = downstreamMask.at(root->Id());
+                        if ((slot & bit) != bit) {
+                            slot |= bit;
+                            backWork.push_back(root);
+                        }
+                    }
+                    while (!backWork.empty()) {
+                        const IrValue* cur = backWork.back();
+                        backWork.pop_back();
+                        const std::uint8_t m = downstreamMask.at(cur->Id());
+                        for (std::size_t a = 0u; a < cur->ArgumentCount(); ++a) {
+                            if (++steps > ExplorationBudget) {
+                                exhausted = true;
+                                return {};
+                            }
+                            const IrValue* arg = cur->Argument(a)->Resolve();
+                            if (arg->HasImmediate() || arg->Type() == IrType::Void || stateOf(arg) == Difference::Equal) continue;
+                            std::uint8_t& slot = downstreamMask.at(arg->Id());
+                            if ((slot & m) != m) {
+                                slot |= m;
+                                backWork.push_back(arg);
                             }
                         }
-                        for (const std::uint32_t id : bfsSeen) seenFlags[id] = 0u;
-                        guardedMasks->emplace_back(cand, mask);
+                    }
+                    for (IrValue* cand : result) {
+                        guardedMasks->emplace_back(cand, downstreamMask.at(cand->Id()));
                     }
                 }
                 return result;

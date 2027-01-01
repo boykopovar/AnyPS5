@@ -7513,6 +7513,24 @@ void AlphaToCoverageTests() {
     queue.context[0x8e] = targetMask;
     queue.context[0x1c5] = exportFormat;
     AlphaToCoverageTargetTests(queue);
+    {
+        AgcDriver::Graphics::State maskState{};
+        AgcDriver::Graphics::ColorTarget unorm{};
+        unorm.exportIndex = 0u;
+        unorm.format = VK_FORMAT_R8G8B8A8_UNORM;
+        AgcDriver::Graphics::ColorTarget fp16{};
+        fp16.exportIndex = 1u;
+        fp16.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        AgcDriver::Graphics::ColorTarget uintTarget{};
+        uintTarget.exportIndex = 2u;
+        uintTarget.format = VK_FORMAT_R32_UINT;
+        AgcDriver::Graphics::ColorTarget packedUnorm{};
+        packedUnorm.exportIndex = 3u;
+        packedUnorm.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        packedUnorm.packing = ShaderRecompiler::ColorExportPacking::Unorm10_11_11;
+        maskState.colors = {unorm, fp16, uintTarget, packedUnorm};
+        Require(AgcDriver::Graphics::ExportNanPayloadMask(maskState) == ((1u << 1u) | (1u << 2u)), "ExportNanPayloadMask did not clear UNORM/packed-UNORM bits and keep float/UINT bits");
+    }
 }
 
 void InitialContextTests() {

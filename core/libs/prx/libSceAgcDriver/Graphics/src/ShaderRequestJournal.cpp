@@ -142,11 +142,12 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
+constexpr std::uint32_t FlagTargetNanPayloadMask = 1u << 13u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation;
+    FlagInstanceStepRate | FlagMeshLayerLocation | FlagTargetNanPayloadMask;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -503,7 +504,6 @@ void encodePixel(Writer& writer, const ShaderRecompiler::ShaderPixelStageInfo& p
     for (const auto value : pixel.targetOutputMode) writer.U8(value);
     for (const auto value : pixel.targetExportMapping) writer.U8(value);
     for (const auto value : pixel.targetExportPacking) writer.U8(static_cast<std::uint8_t>(value));
-    writer.U8(pixel.targetNanPayloadMask);
     writer.Bool(pixel.dualSourceBlend);
     writer.Bool(pixel.alphaToCoverage);
     writer.Bool(pixel.stencilRefExportEnable);
@@ -592,7 +592,6 @@ void decodePixel(Reader& reader, ShaderRecompiler::ShaderPixelStageInfo& pixel) 
         }
         value = static_cast<ShaderRecompiler::ColorExportPacking>(raw);
     }
-    pixel.targetNanPayloadMask = reader.U8();
     pixel.dualSourceBlend = reader.Bool();
     pixel.alphaToCoverage = reader.Bool();
     pixel.stencilRefExportEnable = reader.Bool();
@@ -878,7 +877,10 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
 
     std::uint32_t flags = 0u;
     if (request.context.compute) flags |= FlagHasCompute;
-    if (request.context.pixel) flags |= FlagHasPixel;
+    if (request.context.pixel) {
+        flags |= FlagHasPixel;
+        if (request.context.pixel->targetNanPayloadMask != 0xffu) flags |= FlagTargetNanPayloadMask;
+    }
     if (request.context.vertex) {
         flags |= FlagHasVertex;
         if (request.context.vertex->instanceStepRate != DefaultInstanceStepRate) flags |= FlagInstanceStepRate;
@@ -925,6 +927,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
+    if ((flags & FlagTargetNanPayloadMask) != 0u) writer.U8(request.context.pixel->targetNanPayloadMask);
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1050,6 +1053,11 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (!out.graphics) return false;
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
+    }
+    if ((flags & FlagTargetNanPayloadMask) != 0u) {
+        if (!out.pixel) return false;
+        out.pixel->targetNanPayloadMask = reader.U8();
+        if (out.pixel->targetNanPayloadMask == 0xffu) return false;
     }
     return reader.Done();
 }
