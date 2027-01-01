@@ -118,6 +118,8 @@ void Archive(const std::filesystem::path& root) {
         const auto suffix = std::string(1, static_cast<char>('a' + index / 10)) + static_cast<char>('0' + index % 10);
         files.emplace("sce_sys/Concurrent/" + suffix, std::vector<char>{static_cast<char>(index)});
     }
+    const std::string params = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"kernel":{"flexibleMemorySize":16777216}})";
+    files.emplace("sce_sys/param.json", std::vector<char>(params.begin(), params.end()));
     AppArchiveFixture::WriteArchive(root / "app0.zar", files, {"EmptyArchive"});
     std::ofstream eboot(root / "app0" / "eboot.bin", std::ios::binary);
     eboot << "disk";
@@ -375,6 +377,17 @@ void ArchivedDirectoryStream() {
     Check(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream);
     errno = 0;
     Check(fgetc_nid_postfix(stream) == 'd' && ferror_nid_postfix(stream) == 0);
+    {
+        FileStream alias(stream->GetHandle());
+        Check(freopen_nid_postfix("/app0/Data", "r", stream) == stream);
+        for (FileStream* const reader : {stream, &alias}) {
+            errno = 0;
+            Check(fgetc_nid_postfix(reader) == EOF);
+            Check(errno == 21 && ferror_nid_postfix(reader) != 0 && feof_nid_postfix(reader) == 0);
+        }
+        Check(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream);
+        Check(fgetc_nid_postfix(&alias) == 'd' && ferror_nid_postfix(&alias) == 0);
+    }
     Check(fclose_nid_postfix(stream) == 0);
 }
 
@@ -1573,6 +1586,9 @@ int main(int argc, char** argv) {
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
     if (mode == "archive") {
         Archive(root);
+        std::size_t configured = 0;
+        Check(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured == 16777216);
+        Check(!std::filesystem::exists(root / "app0/sce_sys/param.json"));
         ArchivedDirectoryDescriptorResolution();
         FileNumbers();
         ConcurrentArchiveDirectoryEntries();

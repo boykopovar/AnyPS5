@@ -419,14 +419,16 @@ int main(int argc, char** argv) {
         target.supportedCapabilities = capabilities;
         target.supportedExtensions = extensions;
         if (mc) {
-            Require(argc == 5 || argc == 6, "invalid MC test arguments");
+            Require(argc >= 5 && argc <= 7, "invalid MC test arguments");
             const auto clamp = static_cast<std::uint32_t>(std::stoul(argv[2]));
-            const bool oneD = argc == 6 && std::string_view(argv[5]) == "1d";
+            const bool oneD = argc >= 6 && std::string_view(argv[5]) == "1d";
             Require(argc == 5 || oneD || std::string_view(argv[5]) == "2d", "invalid MC image dimension");
             const std::string_view filter(argv[3]);
             const bool minified = filter == "min-point" || filter == "min-linear";
             const bool linear = filter == "linear" || filter == "min-linear";
             const bool trunc = std::string_view(argv[4]) == "1";
+            const auto reduction = argc == 7 ? static_cast<std::uint32_t>(std::stoul(argv[6])) : 0u;
+            Require(reduction <= 2u, "invalid MC reduction mode");
             Require((clamp <= 3u || clamp == 6u) && (linear || minified || filter == "point") && (trunc || std::string_view(argv[4]) == "0"), "invalid MC test mode");
             alignas(256) std::array<std::uint8_t, 16384> texels{};
             for (std::uint32_t y = 0; y < 4u; ++y) {
@@ -434,13 +436,13 @@ int main(int argc, char** argv) {
                     const auto offset = (y * 64u + x) * 4u;
                     texels[offset] = static_cast<std::uint8_t>(x * 4u);
                     texels[offset + 1u] = static_cast<std::uint8_t>(y * 80u);
-                    texels[offset + 2u] = static_cast<std::uint8_t>((x * 37u + y * 53u + 11u) & 255u);
-                    texels[offset + 3u] = 255u;
+                    texels[offset + 2u] = static_cast<std::uint8_t>(((x * 37u + y * 53u + 11u) & 63u) * 4u);
+                    texels[offset + 3u] = 252u;
                 }
             }
             const auto address = reinterpret_cast<std::uintptr_t>(texels.data());
             std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (56u << 20u) | (3u << 30u), 15u | (3u << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
-            const std::array<std::uint32_t, 4> sampler{clamp | (clamp << 3u) | (2u << 6u) | (1u << 15u) | (1u << 19u) | (trunc ? 1u << 27u : 0u), minified ? 0x100100u : 0u, minified ? (linear ? 0x400000u : 0x100000u) : linear ? 0x500000u : 0u, 0u};
+            const std::array<std::uint32_t, 4> sampler{clamp | (clamp << 3u) | (2u << 6u) | (1u << 15u) | (1u << 19u) | (trunc ? 1u << 27u : 0u) | (reduction << 29u), minified ? 0x100100u : 0u, minified ? (linear ? 0x400000u : 0x100000u) : linear ? 0x500000u : 0u, 0u};
             constexpr std::array<float, 8> xs{-0.25f, 0.5f - 1.0f / 1024.0f, 0.5f, 1.0f - 1.0f / 65536.0f, 1.0f + 1.0f / 512.0f, 31.75f, 63.75f, 64.25f};
             constexpr std::array<float, 8> ys{-0.25f, 0.5f - 1.0f / 1024.0f, 0.5f, 1.0f - 1.0f / 65536.0f, 1.0f + 1.0f / 512.0f, 2.75f, 3.75f, 4.25f};
             std::vector<Coordinate> coordinates;
@@ -450,6 +452,12 @@ int main(int argc, char** argv) {
             for (const auto x : mirrorXs) for (const auto y : mirrorYs) coordinates.push_back({x, y});
             constexpr std::array<float, 4> precisionBoundaries{1.0f - 3.0f / 1024.0f, 0.5f - 3.0f / 1024.0f, 1.0f - 3.0f / 2048.0f, 0.5f - 3.0f / 2048.0f};
             for (const auto value : precisionBoundaries) coordinates.push_back({value, value});
+            constexpr std::array<float, 8> centerXs{0.5f, 1.5f, 2.5f, 5.5f, 6.5f, 7.5f, 8.5f, 63.5f};
+            constexpr std::array<float, 8> centerYs{0.5f, 1.5f, 2.5f, 3.5f, -0.5f, -1.5f, -2.5f, 4.5f};
+            for (const auto x : centerXs) for (const auto y : centerYs) coordinates.push_back({x, y});
+            constexpr std::array<float, 8> transitionXs{6.25f, 6.5f - 1.0f / 65536.0f, 6.5f, 6.5f + 1.0f / 65536.0f, 6.75f, 7.25f, 7.5f, 7.75f};
+            constexpr std::array<float, 8> transitionYs{0.25f, 0.5f - 1.0f / 65536.0f, 0.5f, 0.5f + 1.0f / 65536.0f, 0.75f, 1.25f, 1.5f, 1.75f};
+            for (const auto x : transitionXs) for (const auto y : transitionYs) coordinates.push_back({x, y});
             auto program = LevelZero;
             alignas(256) std::array<std::uint32_t, 18> oneDCode = LevelZeroCode;
             if (oneD) {
@@ -484,7 +492,16 @@ int main(int argc, char** argv) {
                 const auto i = std::floor(x), j = std::floor(y);
                 const auto a = linear ? x - i : 0.0, b = linear && !oneD ? y - j : 0.0;
                 for (std::uint32_t component = 0; component < 4u; ++component) {
-                    const auto expected = (1.0 - a) * (1.0 - b) * fetch(i, j, component) + a * (1.0 - b) * fetch(i + 1.0, j, component) + (1.0 - a) * b * fetch(i, j + 1.0, component) + a * b * fetch(i + 1.0, j + 1.0, component);
+                    const std::array<double, 4> values{fetch(i, j, component), fetch(i + 1.0, j, component), fetch(i, j + 1.0, component), fetch(i + 1.0, j + 1.0, component)};
+                    const std::array<double, 4> weights{(1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b};
+                    auto expected = 0.0;
+                    for (std::size_t tap = 0; tap < values.size(); ++tap) expected += values[tap] * weights[tap];
+                    if (reduction != 0u) {
+                        expected = values[0];
+                        for (std::size_t tap = 1; tap < values.size(); ++tap) {
+                            if (weights[tap] > 0.0) expected = reduction == 1u ? std::min(expected, values[tap]) : std::max(expected, values[tap]);
+                        }
+                    }
                     const auto actual = std::bit_cast<float>(samples[lane][component]);
                     Require(std::isfinite(actual) && std::fabs(static_cast<double>(actual) - expected) <= 1e-4, "MC sampler differs from the native gfx1032 model at lane " + std::to_string(lane) + " component " + std::to_string(component) + ": got " + std::to_string(actual) + ", expected " + std::to_string(expected));
                 }
@@ -635,6 +652,10 @@ int main(int argc, char** argv) {
         }
         return finish(coverage);
     } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("does not support min/max filtering") != std::string_view::npos) {
+            std::puts("skipped, the device does not support min/max filtering for the texture format the test samples");
+            return VulkanTestSkipped;
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }
