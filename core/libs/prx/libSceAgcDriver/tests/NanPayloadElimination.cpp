@@ -174,8 +174,8 @@ struct Builder {
         static_cast<void>(emit(IrOpcode::ReferenceU32, IrType::Void, {&value}));
     }
 
-    NanPayloadEliminationStats eliminate() {
-        return NanPayloadEliminator{}.Eliminate(program);
+    NanPayloadEliminationStats eliminate(const ShaderPixelInputInfo* pixel = nullptr) {
+        return NanPayloadEliminator{}.Eliminate(program, pixel);
     }
 };
 
@@ -872,6 +872,119 @@ int main() {
             return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
         };
         return permuted(0u) && permuted(4u) && !permuted(1u) && !permuted(2u);
+    });
+
+    passed &= run("SetAttribute to Null, en==0, or mode==0 unconditionally drops NanPropagateF32", [] {
+        const auto drops = [](ExportTargetKind kind, std::uint32_t en, std::uint8_t mode) {
+            Builder b;
+            ExportInfo exp{};
+            exp.kind = kind;
+            exp.index = 0u;
+            exp.en = en;
+            b.program.Metadata().exportInfo.push_back(exp);
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.constant(0u), &b.constant(0u), &b.constant(0u)});
+            ExportFlags flags{0u, 0u};
+            std::uint64_t fbits = 0;
+            std::memcpy(&fbits, &flags, sizeof(flags));
+            auto& sa = b.program.CreateValue(IrOpcode::SetAttribute, IrType::Void, fbits);
+            sa.AddArgument(&vec);
+            sa.AddArgument(&b.constant(1u));
+            b.block->AppendInstruction(&sa);
+            ShaderPixelInputInfo pixel{};
+            pixel.targetOutputMode[0] = mode;
+            const auto stats = b.eliminate(&pixel);
+            return stats.removedSelects >= 1u && stats.guardedPropagations == 0u && repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+        };
+        return drops(ExportTargetKind::Null, 0xfu, 9u) && drops(ExportTargetKind::Mrt, 0u, 9u) && drops(ExportTargetKind::Mrt, 0xfu, 0u);
+    });
+
+    passed &= run("mixed Arbitrary and NanPayloadF32 into one float MRT tags only the innocent NanPropagateF32", [] {
+        Builder b;
+        ExportInfo exp{};
+        exp.kind = ExportTargetKind::Mrt;
+        exp.index = 1u;
+        exp.en = 0xfu;
+        exp.compr = false;
+        b.program.Metadata().exportInfo.push_back(exp);
+        auto& innocent = b.conditionalNanRule(b.unknown(), b.unknown());
+        auto& culprit = b.conditionalNanRule(b.unknown(), b.unknown());
+        auto& culpritBits = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&culprit, &b.constant(0x0000ffffu)});
+        auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&innocent, &culpritBits, &b.constant(0u), &b.constant(0u)});
+        ExportFlags flags{0u, 0u};
+        std::uint64_t fbits = 0;
+        std::memcpy(&fbits, &flags, sizeof(flags));
+        auto& sa = b.program.CreateValue(IrOpcode::SetAttribute, IrType::Void, fbits);
+        sa.AddArgument(&vec);
+        sa.AddArgument(&b.constant(1u));
+        b.block->AppendInstruction(&sa);
+        ShaderPixelInputInfo pixel{};
+        pixel.targetOutputMode[1] = 9u;
+        const auto stats = b.eliminate(&pixel);
+        const auto innocentFlags = innocent.Argument(0)->Argument(1)->Resolve()->ImmediateU32();
+        const auto culpritFlags = culprit.Argument(0)->Argument(1)->Resolve()->ImmediateU32();
+        return stats.guardedPropagations == 1u && (innocentFlags & 0xff00u) == 0x0200u && (culpritFlags & 0xff00u) == 0u;
+    });
+
+    passed &= run("FPExp2, flushTinyProduct, BitFieldUExtract exponent, UMax32/UMin32, and BpermuteU32 drop unused NaN payloads", [] {
+        {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& exp2 = b.bits(b.emit(IrOpcode::FPExp2, IrType::F32, {&b.f32(repaired)}));
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&repaired, &b.constant(0x7fffffffu)});
+            auto& guard = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7f800000u)});
+            auto& guarded = b.select(guard, repaired, exp2);
+            b.keep(b.saturate(guarded));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& lhs = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& rhs = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& prod = b.bits(b.emit(IrOpcode::FPMul32, IrType::F32, {&b.f32(lhs), &b.f32(rhs)}));
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&prod, &b.constant(0x7fffffffu)});
+            auto& shifted = b.emit(IrOpcode::ISub32, IrType::U32, {&mag, &b.constant(1u)});
+            auto& tiny = b.emit(IrOpcode::ULessThan32, IrType::Bool, {&shifted, &b.constant(0x207fffffu)});
+            auto& signXor = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&b.emit(IrOpcode::BitwiseXor32, IrType::U32, {&lhs, &rhs}), &b.constant(0x80000000u)});
+            auto& flushed = b.select(tiny, signXor, prod);
+            b.keep(b.saturate(flushed));
+            b.eliminate();
+            if (lhs.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 || rhs.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& exponent = b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&repaired, &b.constant(23u), &b.constant(8u)});
+            auto& isInfNan = b.emit(IrOpcode::IEqual32, IrType::Bool, {&exponent, &b.constant(0xffu)});
+            auto& selected = b.select(isInfNan, repaired, b.constant(0u));
+            b.keep(b.saturate(selected));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& maxVal = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& clampedMax = b.emit(IrOpcode::UMax32, IrType::U32, {&maxVal, &b.constant(0x00800000u)});
+            b.keep(b.saturate(clampedMax));
+            auto& minVal = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& clampedMin = b.emit(IrOpcode::UMin32, IrType::U32, {&minVal, &b.constant(0x00800000u)});
+            b.keep(clampedMin);
+            b.eliminate();
+            if (maxVal.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 || minVal.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& data = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& index = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& active = b.program.CreateValue(IrOpcode::Void, IrType::U1);
+            active.SetImmediateBool(true);
+            auto& perm = b.emit(IrOpcode::BpermuteU32, IrType::U32, {&data, &index, &active});
+            b.keep(b.saturate(perm));
+            b.eliminate();
+            if (data.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 || index.Argument(0)->Opcode() != IrOpcode::NanPropagateF32) return false;
+        }
+        return true;
     });
 
     return passed ? 0 : 1;

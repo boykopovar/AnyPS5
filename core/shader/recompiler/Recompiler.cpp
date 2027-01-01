@@ -573,7 +573,7 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
     static const bool nanPayloadElimination = std::getenv("APS5_NO_NAN_PAYLOAD_ELIMINATION") == nullptr;
     if (nanPayloadElimination && ExactF32Arithmetic()) {
         constexpr NanPayloadEliminator nanPayloadEliminator;
-        if (nanPayloadEliminator.Eliminate(program).removedSelects != 0u) deadCodeEliminator.Eliminate(program);
+        if (nanPayloadEliminator.Eliminate(program, inputInfo.pixel).removedSelects != 0u) deadCodeEliminator.Eliminate(program);
     }
 
     if (inputInfo.vertex != nullptr) {
@@ -2035,7 +2035,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {BufferBase, "buffer", false}, {ImageBase, "image", false}, {VertexBase, "vertex", false}, {PushDataOffset, "push-data-offset", true}, {ExportBase, "export", false},
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
-        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SampleCounterBase, "sample-counter", false}, {HeapCountBase, "heap-count", false},
+        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SampleCounterBase, "sample-counter", false}, {ExportNanPayloadMask, "export-nan-payload-mask", true}, {HeapCountBase, "heap-count", false},
         {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {StoreChannelsBase, "store-channels", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
@@ -2275,6 +2275,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (!artifact.stencilReferences.empty()) moduleKey.push_back(request.layout.pushConstantOffsetBytes / 4u + artifact.stencilReferenceDword);
     if (request.context.pixel) {
         for (const auto packing : request.context.pixel->targetExportPacking) moduleKey.push_back(static_cast<std::uint32_t>(packing));
+        moduleKey.push_back(request.context.pixel->targetNanPayloadMask);
         moduleKey.push_back(request.context.pixel->dualSourceBlend ? 1u : 0u);
         moduleKey.push_back(request.context.pixel->reversedBlend);
         if (variant.info.info.rasterPrimitive) moduleKey.push_back(static_cast<std::uint32_t>(request.context.pixel->rasterPrimitive));
@@ -2340,6 +2341,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             if (!artifact.stencilReferences.empty()) constants.push_back({PipelineSpecialization::StencilReferenceOffset, moduleKey[index++]});
             if (request.context.pixel) {
                 for (std::uint32_t target = 0; target < request.context.pixel->targetExportPacking.size(); ++target) constants.push_back({PipelineSpecialization::ExportPackingBase + target, moduleKey[index++]});
+                constants.push_back({PipelineSpecialization::ExportNanPayloadMask, moduleKey[index++]});
                 constants.push_back({PipelineSpecialization::DualSourceBlend, moduleKey[index++]});
                 constants.push_back({PipelineSpecialization::ReversedBlend, moduleKey[index++]});
                 if (variant.info.info.rasterPrimitive) constants.push_back({PipelineSpecialization::RasterPrimitive, moduleKey[index++]});
@@ -3324,6 +3326,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         for (const auto mapping : request.context.pixel->targetExportMapping) mix(mapping);
         if (const auto mask = request.context.pixel->RuntimeQuadPixelMask()) mix(*mask);
         for (const auto packing : request.context.pixel->targetExportPacking) mix(static_cast<std::uint64_t>(packing));
+        mix(request.context.pixel->targetNanPayloadMask);
         mix(request.context.pixel->dualSourceBlend);
         mix(request.context.pixel->reversedBlend);
         mix(static_cast<std::uint64_t>(request.context.pixel->rasterPrimitive));

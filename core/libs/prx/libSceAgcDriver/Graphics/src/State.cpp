@@ -2618,6 +2618,60 @@ std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& 
     return packings;
 }
 
+namespace {
+
+bool IsNormalizedFixedPointColorFormat(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsNormalizedColorExportPacking(ShaderRecompiler::ColorExportPacking packing) {
+    return packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 ||
+           packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated ||
+           packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ||
+           packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated ||
+           packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 ||
+           (packing >= ShaderRecompiler::ColorExportPacking::UnormTruncated8 && packing <= ShaderRecompiler::ColorExportPacking::UnormTruncated5_5_5_1);
+}
+
+}
+
+std::uint8_t ExportNanPayloadMask(const State& state) {
+    std::uint8_t mask = 0u;
+    for (const auto& color : state.colors) {
+        if (color.exportIndex >= 8u) continue;
+        if (IsNormalizedFixedPointColorFormat(color.format) || IsNormalizedColorExportPacking(color.packing)) continue;
+        mask |= static_cast<std::uint8_t>(1u << color.exportIndex);
+    }
+    return mask;
+}
+
 std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t exportedMask) {
     return PackedWriteMask(ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4, componentMapping, exportedMask);
 }

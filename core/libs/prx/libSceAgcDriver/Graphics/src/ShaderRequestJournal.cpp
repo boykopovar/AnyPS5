@@ -92,7 +92,7 @@ static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "Shade
 static_assert(fieldCount<ShaderRecompiler::ShaderComputeStageInfo>() == 9, "ShaderComputeStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TargetBlend>() == 10, "TargetBlend changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TargetMerge>() == 12, "TargetMerge changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 45, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 46, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() == 4, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 13, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
@@ -503,6 +503,7 @@ void encodePixel(Writer& writer, const ShaderRecompiler::ShaderPixelStageInfo& p
     for (const auto value : pixel.targetOutputMode) writer.U8(value);
     for (const auto value : pixel.targetExportMapping) writer.U8(value);
     for (const auto value : pixel.targetExportPacking) writer.U8(static_cast<std::uint8_t>(value));
+    writer.U8(pixel.targetNanPayloadMask);
     writer.Bool(pixel.dualSourceBlend);
     writer.Bool(pixel.alphaToCoverage);
     writer.Bool(pixel.stencilRefExportEnable);
@@ -591,6 +592,7 @@ void decodePixel(Reader& reader, ShaderRecompiler::ShaderPixelStageInfo& pixel) 
         }
         value = static_cast<ShaderRecompiler::ColorExportPacking>(raw);
     }
+    pixel.targetNanPayloadMask = reader.U8();
     pixel.dualSourceBlend = reader.Bool();
     pixel.alphaToCoverage = reader.Bool();
     pixel.stencilRefExportEnable = reader.Bool();
