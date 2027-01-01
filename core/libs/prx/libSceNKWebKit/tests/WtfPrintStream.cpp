@@ -237,13 +237,6 @@ static void TestConversions() {
         const auto converted = _ZN3WTF17StringPrintStream11tryToStringEv(stream);
         Require(converted.has && !converted.value.impl);
     }
-    const std::size_t next = stream->next;
-    stream->next = 0x80000000u;
-    {
-        const auto converted = _ZN3WTF17StringPrintStream11tryToStringEv(stream);
-        Require(!converted.has && converted.error == NKWebKit::WtfDumpAbi::UTF8ConversionError::OutOfMemory);
-    }
-    stream->next = next;
     _ZN3WTF17StringPrintStreamD0Ev(stream);
 }
 

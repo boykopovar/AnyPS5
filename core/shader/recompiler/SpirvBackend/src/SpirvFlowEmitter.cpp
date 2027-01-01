@@ -460,7 +460,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::RealtimeClock: return Invoke(EmitRealtimeClock, ctx, inst);
         case IrOpcode::MeshDrawParameter: return Invoke(EmitMeshDrawParameter, ctx, inst);
         case IrOpcode::MeshArgument: return Invoke(EmitMeshArgument, ctx, inst);
-        case IrOpcode::MeshRestartStart: return Invoke(EmitMeshRestartStart, ctx, inst);
+        case IrOpcode::MeshRestartWord: return Invoke(EmitMeshRestartWord, ctx, inst);
         case IrOpcode::MeshCapturedWord: return Invoke(EmitMeshCapturedWord, ctx, inst);
         case IrOpcode::MeshAllocate: return Invoke(EmitMeshAllocate, ctx, inst);
         case IrOpcode::TessellationBase: return Invoke(EmitTessellationBase, ctx, inst);
@@ -1452,7 +1452,9 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     // and a read from the next write. The block may be entered right after a write.
     bool ldsWritten = true;
     bool ldsRead = false;
-    for (const IrValue* inst : block->Instructions()) {
+    const auto& instructions = block->Instructions();
+    for (auto iter = instructions.begin(); iter != instructions.end(); ++iter) {
+        const IrValue* inst = *iter;
         if (selected.deferred.contains(inst)) continue;
         if (!selected.outputs.empty() && inst == selected.outputs.front()) {
             const NestedRegion nested(state);
@@ -1497,6 +1499,17 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
                 }
                 ldsWritten |= writes;
                 ldsRead |= access != SharedAccess::Write;
+            }
+        }
+        if (auto nextIter = std::next(iter); nextIter != instructions.end()) {
+            const IrValue* nextInst = *nextIter;
+            if (!selected.deferred.contains(nextInst) && !grouped.contains(nextInst) && !regions.contains(nextInst) && IsOrderedWriteExchangePair(state, *inst, *nextInst)) {
+                EmitOrderedWriteExchangePair(ctx, *inst, *nextInst);
+                ldsWritten = true;
+                ldsRead = true;
+                state.bindlessBlockProbes.clear();
+                iter = nextIter;
+                continue;
             }
         }
         const bool shared = state.laneCount == 2u && inst->Type() != IrType::Void && !IrOpcodeHasSideEffects(inst->Opcode()) && state.sharedLaneValues.contains(inst);

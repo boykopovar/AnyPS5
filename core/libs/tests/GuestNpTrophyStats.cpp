@@ -1,3 +1,4 @@
+#include "tests/AppArchiveFixture.hpp"
 #include "prx/libSceNpUniversalDataSystem/include/Api.hpp"
 #include "prx/libSceNpTrophy2/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -11,7 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <random>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <string>
 #include <utility>
 #include <vector>
@@ -484,13 +487,27 @@ static void ClearLatestEnumSet() {
     Require(Read(path) == "10 0\n20 6\n30 6\n", "an empty colors array did not clear only the latest enum set");
 }
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+    const auto previous = std::filesystem::current_path();
+#ifdef _WIN32
+    if (argc == 1) {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto directory = AppArchiveFixture::EnterFreshRoot("anyps5-trophy-stats");
+        const wchar_t* arguments[] = {L"GuestNpTrophyStats", L"--archive", nullptr};
+        const auto status = _wspawnv(_P_WAIT, executable.c_str(), arguments);
+        std::filesystem::current_path(previous);
+        std::filesystem::remove_all(directory);
+        return status == 0 ? 0 : 1;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--archive") != 0) return 2;
+    const auto root = previous / "fixture";
+    if (!std::filesystem::create_directory(root)) return 2;
+    std::filesystem::current_path(root);
+#else
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-trophy-stats");
+#endif
     const NpUniversalDataSystemInitParam udsInit{sizeof(NpUniversalDataSystemInitParam), 0x10000};
     Require(sceNpUniversalDataSystemInitialize(&udsInit) == 0, "UDS was not initialized");
-    const auto previous = std::filesystem::current_path();
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-stats-" + std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(root);
-    std::filesystem::current_path(root);
     Write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     const auto trophies = Ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMeta}});
     const auto rules = Ucp({{"stats_definition.json", StatsDefinition}, {"stats_extraction.json", StatsExtraction}});
@@ -509,6 +526,21 @@ int main() {
     Write("app0/sce_sys/uds/uds08.ucp", Ucp({{"enum_definition.json", ColorEnums}, {"stats_definition.json", ColorDefinition}, {"stats_extraction.json", ColorExtraction}}));
     Write("_trophy/268435456_0.stats.txt", "40 2\n");
 
+    AppArchiveFixture::WriteArchive("app0.zar", {
+        {"sce_sys/trophy2/trophy04.ucp", {trophies.begin(), trophies.end()}},
+        {"sce_sys/uds/uds04.ucp", {rules.begin(), rules.end()}},
+        {"sce_sys/trophy2/trophy00.ucp", {'x'}},
+        {"sce_sys/uds/uds00.ucp", {'x'}},
+    });
+    const auto archived = TrophyContext(4);
+    NpTrophy2Details details{};
+    Require(!Trophy(archived, 5, &details).unlocked && details.target.value == 5, "archived trophy target was lost");
+    const auto uds = OpenUds(4);
+    Post(uds, "COLLECT", [](NpUniversalDataSystemEventPropertyObject* properties) {
+        Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "counter", 10) == 0, "counter was not set");
+    });
+    Require(Trophy(archived, 1).unlocked && !Trophy(archived, 2).unlocked, "archived stat rules did not unlock the matching trophy");
+
     Unlocks unlocks;
     const auto listener = NpTrophy2AddUnlockListener_nid_no_patch(Remember, &unlocks);
     const auto context = TrophyContext(0);
@@ -521,8 +553,10 @@ int main() {
     ClearLatestEnumSet();
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
 
+#ifndef _WIN32
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
+#endif
     std::puts("Trophy stat tests passed");
     return 0;
 }

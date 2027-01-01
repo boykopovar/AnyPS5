@@ -1,16 +1,20 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -131,6 +135,33 @@ ShaderRecompiler::DescriptorImageShape ShapeOf(ShaderRecompiler::RdnaImageDimens
     throw std::runtime_error("AGC graphics: a bindless image mode has no descriptor image shape");
 }
 
+bool MetadataMayBeHtile(const GuestTextureResource& resource) {
+    const auto format = ResolveTextureFormat(resource.format);
+    return format == VK_FORMAT_R32_SFLOAT || format == VK_FORMAT_R16_UNORM;
+}
+
+std::uint64_t SettledKeyGeneration(const Context& context, const Prepared& state) {
+    const auto& resource = state.resource;
+    const auto bytes = static_cast<std::size_t>(state.guestBytes);
+    const auto keyBytes = DccKeyBytes(state.guestBytes);
+    if (resource.dccAddress == 0u || keyBytes == 0u || RuntimeSwitches::Set(RuntimeSwitch::NoBindlessDccKeep)) return 0u;
+    if (MetadataMayBeHtile(resource) || ShaderRecompiler::DepthBitsTextureWidth(state.words[1], state.words[3]) != 0u) return 0u;
+    if (Recorder::SnapshotWriteOverlaps(resource.dccAddress, keyBytes) || Recorder::SnapshotWriteOverlaps(resource.baseAddress, bytes)) return 0u;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> ranges{{{resource.baseAddress, resource.baseAddress + bytes}, {resource.dccAddress, resource.dccAddress + keyBytes}}};
+    if (StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return 0u;
+    if (std::ranges::any_of(ranges, [&](const auto& range) { return DepthSurfaceOverlaps(context.device, range.first, static_cast<std::size_t>(range.second - range.first)) || MultisampleColorTargetOverlaps(range.first, range.second - range.first); })) return 0u;
+    return GuestMemory::CollectWrites(resource.dccAddress, keyBytes);
+}
+
+bool HoldsGuestContent(const Texture& texture, const Prepared& state) {
+    const auto* source = texture.StorageSource();
+    if (source == nullptr) return true;
+    const auto& own = source->Descriptor();
+    const auto& resource = state.resource;
+    if (own.baseAddress != resource.baseAddress || own.dccAddress != resource.dccAddress || source->GuestBytes() != state.guestBytes || MetadataMayBeHtile(own)) return false;
+    return source->ProvedKeys() == source->UploadedKeys() && GuestMemory::UnchangedSince(resource.baseAddress, static_cast<std::size_t>(state.guestBytes), source->GenerationFor(resource.baseAddress, state.guestBytes));
+}
+
 }
 
 bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> words) {
@@ -161,6 +192,10 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
 
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
+}
+
+bool GuestBindlessMemory::WritePending(std::uint64_t address, std::size_t bytes) {
+    return Recorder::SnapshotWriteOverlaps(address, bytes);
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
@@ -265,6 +300,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         return resolution;
     }
     const auto state = std::static_pointer_cast<Prepared>(prepared.state);
+    const auto lookupSerial = LookupSerial();
+    const auto keyGeneration = SettledKeyGeneration(context, *state);
     auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare);
     Require(texture != nullptr, "the texture cache returned no texture for a bindless entry");
     BindlessResolution resolution;
@@ -276,8 +313,17 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
+    if (const auto* source = texture->StorageSource()) resolution.storageImage = source->Image();
+    resolution.externalImage = texture->ViewsExternalImage();
     resolution.dcc = state->resource.dccAddress != 0u;
-    resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
+    const bool copied = texture->IsDepthCopy() || texture->RefreshedPerUse();
+    resolution.perUse = copied || resolution.dcc;
+    if (!copied && keyGeneration != 0u && HoldsGuestContent(*texture, *state)) {
+        resolution.keyAddress = state->resource.dccAddress;
+        resolution.keyBytes = DccKeyBytes(state->guestBytes);
+        resolution.keyGeneration = keyGeneration;
+        resolution.lookupSerial = *lookupSerial;
+    }
     if (state->samplerClass == Heap::TableImageKeyClass) {
         namespace Variant = Heap::SamplerVariant;
         const bool integerView = IntegerFormat(texture->ViewFormat());
@@ -368,6 +414,21 @@ std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
     return texture == nullptr || !texture->Released();
+}
+
+std::optional<std::uint64_t> DriverBindlessResolver::LookupSerial() {
+    return StorageTexture::PendingSerial() + DepthSurfacesSerial() + MultisampleClaimSerial();
+}
+
+bool DriverBindlessResolver::Reuse(const BindlessResolution& resolution) {
+    const auto* texture = static_cast<const Texture*>(resolution.owner.get());
+    if (texture == nullptr || texture->Released()) return false;
+    if (const auto* source = texture->StorageSource(); source != nullptr) {
+        if (!source->Cached()) return false;
+        source->NoteProved();
+    }
+    texture->NoteKept();
+    return true;
 }
 
 }

@@ -27,6 +27,7 @@
 #include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfUtf8Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -36,10 +37,10 @@
 
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::UTF8ConversionError;
 using NKWebKit::WtfDumpAbi::ExpectedString;
 using NKWebKit::WtfDumpAbi::PrintStream;
 using NKWebKit::WtfDumpAbi::StringPrintStream;
-using NKWebKit::WtfDumpAbi::UTF8ConversionError;
 
 namespace {
 
@@ -157,7 +158,7 @@ CString APS5_VABI _ZN3WTF17StringPrintStream9toCStringEv(StringPrintStream* self
 
 ExpectedString APS5_VABI _ZN3WTF17StringPrintStream11tryToStringEv(StringPrintStream* self) {
     const StringPrintStream& stream = Require(self, __func__);
-    if (stream.next > MaxStringLength) return ExpectedString(UTF8ConversionError::OutOfMemory);
+    if (stream.next > MaxStringLength) return ExpectedString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     return ExpectedString(stream.ToString());
 }
 

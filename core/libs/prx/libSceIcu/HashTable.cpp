@@ -28,6 +28,9 @@
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -68,6 +71,35 @@ template <typename T>
 T* Required(T* pointer) {
     if (!pointer) APS5_INVALID_ARG_EX;
     return pointer;
+}
+
+template <typename T>
+T CopyGuestValue(const T* source, const char* caller) {
+    T value{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template <typename T>
+void StoreGuestValue(T* destination, const T& value, const char* caller) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+}
+
+void RequireGuestWritable(void* destination, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(caller);
 }
 
 std::int32_t HashOf(const UHashtable* hash, UHashTok key) {
@@ -152,6 +184,23 @@ UHashtable* Create(UHashFunction keyHash, UKeyComparator keyComp, UValueComparat
         return nullptr;
     }
     return result;
+}
+
+template <typename TOperation>
+UHashtable* WithStatus(std::int32_t* status, const char* caller, TOperation operation) {
+    Icu::RequireStatus(status);
+    const auto incoming = CopyGuestValue(status, caller);
+    auto outgoing = incoming;
+    auto* const result = operation(&outgoing);
+    if (outgoing != incoming) StoreGuestValue(status, outgoing, caller);
+    return result;
+}
+
+UHashtable* InitCallerTable(UHashtable* result, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t primeIndex, std::int32_t* status, const char* caller) {
+    return WithStatus(status, caller, [&](std::int32_t* local) {
+        if (*local <= 0) RequireGuestWritable(Required(result), sizeof(*result), caller);
+        return Init(result, keyHash, keyComp, valueComp, primeIndex, local);
+    });
 }
 
 std::int32_t PrimeIndexFor(std::int32_t size) {
@@ -277,19 +326,19 @@ std::int8_t CompareStrings(UHashTok key1, UHashTok key2, Equal equal) {
 extern "C" {
 
 UHashtable* APS5_VABI uhash_open_nid_postfix(UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status) {
-    return Create(keyHash, keyComp, valueComp, DefaultPrimeIndex, status);
+    return WithStatus(status, __func__, [&](std::int32_t* local) { return Create(keyHash, keyComp, valueComp, DefaultPrimeIndex, local); });
 }
 
 UHashtable* APS5_VABI uhash_openSize_nid_postfix(UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t size, std::int32_t* status) {
-    return Create(keyHash, keyComp, valueComp, PrimeIndexFor(size), status);
+    return WithStatus(status, __func__, [&](std::int32_t* local) { return Create(keyHash, keyComp, valueComp, PrimeIndexFor(size), local); });
 }
 
 UHashtable* APS5_VABI uhash_init_nid_postfix(UHashtable* fillinResult, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status) {
-    return Init(fillinResult, keyHash, keyComp, valueComp, DefaultPrimeIndex, status);
+    return InitCallerTable(fillinResult, keyHash, keyComp, valueComp, DefaultPrimeIndex, status, __func__);
 }
 
 UHashtable* APS5_VABI uhash_initSize_nid_postfix(UHashtable* fillinResult, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t size, std::int32_t* status) {
-    return Init(fillinResult, keyHash, keyComp, valueComp, PrimeIndexFor(size), status);
+    return InitCallerTable(fillinResult, keyHash, keyComp, valueComp, PrimeIndexFor(size), status, __func__);
 }
 
 void APS5_VABI uhash_close_nid_postfix(UHashtable* hash) {
@@ -306,38 +355,57 @@ void APS5_VABI uhash_close_nid_postfix(UHashtable* hash) {
 }
 
 UHashFunction APS5_VABI uhash_setKeyHasher_nid_postfix(UHashtable* hash, UHashFunction function) {
-    UHashFunction result = Required(hash)->keyHasher;
-    hash->keyHasher = function;
+    Required(hash);
+    UHashtable local = CopyGuestValue(hash, __func__);
+    const UHashFunction result = local.keyHasher;
+    local.keyHasher = function;
+    StoreGuestValue(hash, local, __func__);
     return result;
 }
 
 UKeyComparator APS5_VABI uhash_setKeyComparator_nid_postfix(UHashtable* hash, UKeyComparator function) {
-    UKeyComparator result = Required(hash)->keyComparator;
-    hash->keyComparator = function;
+    Required(hash);
+    UHashtable local = CopyGuestValue(hash, __func__);
+    const UKeyComparator result = local.keyComparator;
+    local.keyComparator = function;
+    StoreGuestValue(hash, local, __func__);
     return result;
 }
 
 UValueComparator APS5_VABI uhash_setValueComparator_nid_postfix(UHashtable* hash, UValueComparator function) {
-    UValueComparator result = Required(hash)->valueComparator;
-    hash->valueComparator = function;
+    Required(hash);
+    UHashtable local = CopyGuestValue(hash, __func__);
+    const UValueComparator result = local.valueComparator;
+    local.valueComparator = function;
+    StoreGuestValue(hash, local, __func__);
     return result;
 }
 
 GuestUObjectDeleter APS5_VABI uhash_setKeyDeleter_nid_postfix(UHashtable* hash, GuestUObjectDeleter function) {
-    GuestUObjectDeleter result = Required(hash)->keyDeleter;
-    hash->keyDeleter = function;
+    Required(hash);
+    UHashtable local = CopyGuestValue(hash, __func__);
+    const GuestUObjectDeleter result = local.keyDeleter;
+    local.keyDeleter = function;
+    StoreGuestValue(hash, local, __func__);
     return result;
 }
 
 GuestUObjectDeleter APS5_VABI uhash_setValueDeleter_nid_postfix(UHashtable* hash, GuestUObjectDeleter function) {
-    GuestUObjectDeleter result = Required(hash)->valueDeleter;
-    hash->valueDeleter = function;
+    Required(hash);
+    UHashtable local = CopyGuestValue(hash, __func__);
+    const GuestUObjectDeleter result = local.valueDeleter;
+    local.valueDeleter = function;
+    StoreGuestValue(hash, local, __func__);
     return result;
 }
 
 void APS5_VABI uhash_setResizePolicy_nid_postfix(UHashtable* hash, std::int32_t policy) {
     std::int32_t status = 0;
-    SetResizePolicy(Required(hash), policy);
+    Required(hash);
+    if (policy < 0 || policy > 2) APS5_INVALID_ARG_EX;
+    static_cast<void>(CopyGuestValue(hash, __func__));
+    RequireGuestWritable(hash, sizeof(*hash), __func__);
+    SetResizePolicy(hash, policy);
     hash->lowWaterMark = static_cast<std::int32_t>(static_cast<float>(hash->length) * hash->lowWaterRatio);
     hash->highWaterMark = static_cast<std::int32_t>(static_cast<float>(hash->length) * hash->highWaterRatio);
     Rehash(hash, &status);
@@ -408,9 +476,11 @@ const UHashElement* APS5_VABI uhash_find_nid_postfix(const UHashtable* hash, con
 
 const UHashElement* APS5_VABI uhash_nextElement_nid_postfix(const UHashtable* hash, std::int32_t* position) {
     Required(hash);
-    for (std::int32_t index = *Required(position) + 1; index < hash->length; ++index) {
-        if (EmptyOrDeleted(hash->elements[index].hashcode)) continue;
-        *position = index;
+    Required(position);
+    const UHashtable local = CopyGuestValue(hash, __func__);
+    for (std::int32_t index = CopyGuestValue(position, __func__) + 1; index < local.length; ++index) {
+        if (EmptyOrDeleted(local.elements[index].hashcode)) continue;
+        StoreGuestValue(position, index, __func__);
         return &hash->elements[index];
     }
     return nullptr;

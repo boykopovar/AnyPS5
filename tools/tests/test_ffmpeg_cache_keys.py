@@ -29,7 +29,7 @@ class FfmpegCacheKeyTests(unittest.TestCase):
         self.assertEqual(save_path[1], restore_path[1])
         self.assertEqual(save_key[1], f"${{{{ steps.{restore_id[1]}.outputs.cache-primary-key }}}}")
         missed = f"steps.{restore_id[1]}.outputs.cache-hit != 'true'"
-        self.assertIn(save_condition[1], (missed, f"{missed} && (github.event_name == 'push' || github.event_name == 'pull_request')"))
+        self.assertIn(save_condition[1], (missed, f"{missed} && github.event_name == 'push'"))
 
     def keys(self, name):
         text = (REPOSITORY / ".github/workflows" / name).read_text(encoding="utf-8")

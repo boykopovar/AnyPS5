@@ -5,6 +5,13 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_resident_ranges_large PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_driver_resident_ranges_large APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RESIDENT_DEFER=unset:")
+    add_test(NAME agc_driver_resident_ranges_large_defer COMMAND agc_driver_resident_ranges_tests --large)
+    set_tests_properties(agc_driver_resident_ranges_large_defer PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RESIDENT_DEFER=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_driver_resident_ranges_large_defer PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     foreach(residentBlocks IN ITEMS 1 4 5)
         math(EXPR residentBudget "${residentBlocks} * 64")
         if(residentBlocks EQUAL 4)

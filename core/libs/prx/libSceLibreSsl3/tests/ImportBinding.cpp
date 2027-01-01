@@ -11,6 +11,7 @@ struct SharedExport {
 
 static const SharedExport SharedExports[] = {
     {"RSA_new", "kADEz2eAE7c"},
+    {"RSA_generate_key_ex", "NOsUmPti3g4"},
     {"RSA_free", "5zpup0URQoc"},
     {"RSA_size", "UukOy6kz+VM"},
     {"EVP_CIPHER_CTX_init", "t3HY010u9lI"},
@@ -19,6 +20,7 @@ static const SharedExport SharedExports[] = {
     {"RSA_public_encrypt", "VcKj43HAQDk"},
     {"RSA_public_decrypt", "X-ncAvI14sg"},
     {"RSA_private_encrypt", "bR0UooC+SX8"},
+    {"ASN1_INTEGER_get", "LxB5h8w0zVI"},
     {"RSA_private_decrypt", "zYLz0S-xya0"},
     {"RSA_sign", "HohNCzDzBW0"},
     {"RSA_verify", "kPVQ5FK0f24"},

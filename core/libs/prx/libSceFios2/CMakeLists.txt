@@ -1,4 +1,4 @@
-add_library(libSceFios2 SHARED EXCLUDE_FROM_ALL Export.cpp src/Runtime.cpp src/Archive.cpp src/Control.cpp src/PathQueries.cpp src/PathOperations.cpp src/FileHandles.cpp src/DirectoryHandles.cpp src/Time.cpp src/Diagnostics.cpp ../libkernel/Time/TimedWait.cpp)
+add_library(libSceFios2 SHARED EXCLUDE_FROM_ALL Export.cpp src/Runtime.cpp src/Archive.cpp src/Control.cpp src/PathQueries.cpp src/PathOperations.cpp src/FileHandles.cpp src/DirectoryHandles.cpp src/Time.cpp src/Diagnostics.cpp)
 target_include_directories(libSceFios2 PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libSceFios2 PRIVATE zlibstatic)
 configure_windows_unwind(libSceFios2)
@@ -136,6 +136,19 @@ if(BUILD_TESTING)
         set_tests_properties(guest_fios2_queue_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
+
+    add_test_executable(guest_fios2_pending_operations_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2PendingOperations.cpp)
+    target_include_directories(guest_fios2_pending_operations_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fios2_pending_operations_tests PRIVATE libSceFios2 libkernel libc)
+    configure_windows_unwind(guest_fios2_pending_operations_tests)
+    foreach(operation IN ITEMS poll endless sync-callback delete cancel mutual)
+        add_test(NAME guest_fios2_pending_operations_${operation} COMMAND guest_fios2_pending_operations_tests ${operation})
+        set_tests_properties(guest_fios2_pending_operations_${operation} PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(guest_fios2_pending_operations_${operation} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
+        endif()
+    endforeach()
 
     add_test_executable(guest_fios2_init_queue_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2InitQueueBounds.cpp)
     target_include_directories(guest_fios2_init_queue_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})

@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -119,12 +118,12 @@ void CheckAddressSize32WrapsHighInstructionToLowCallback() {
         MakeLoadHeader(highDecoy, 0x300, 0x20),
     };
 
-    std::set<Domain::VirtualAddress> entryRoots;
+    std::vector<Domain::VirtualAddress> entryRoots;
     const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots);
     const std::vector<Domain::VirtualAddress> expected{lowCallback, lowCallback + 5, highCaller, highCaller + 8};
     Require(instructions == expected, "67h LEA failed to wrap effective address to 32-bit low callback");
-    Require(entryRoots.contains(lowCallback), "67h LEA low callback root missing from entryRoots");
-    Require(!entryRoots.contains(highDecoy), "67h LEA falsely added unmasked 64-bit decoy to entryRoots");
+    Require(std::binary_search(entryRoots.begin(), entryRoots.end(), lowCallback), "67h LEA low callback root missing from entryRoots");
+    Require(!std::binary_search(entryRoots.begin(), entryRoots.end(), highDecoy), "67h LEA falsely added unmasked 64-bit decoy to entryRoots");
 }
 
 void CheckOrdinary64BitLeaPreservesHighBits() {
@@ -146,12 +145,12 @@ void CheckOrdinary64BitLeaPreservesHighBits() {
         MakeLoadHeader(highCallback, 0x300, 0x20),
     };
 
-    std::set<Domain::VirtualAddress> entryRoots;
+    std::vector<Domain::VirtualAddress> entryRoots;
     const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots);
     const std::vector<Domain::VirtualAddress> expected{highCaller, highCaller + 7, highCallback, highCallback + 5};
     Require(instructions == expected, "64-bit LEA failed to preserve upper 32 bits");
-    Require(entryRoots.contains(highCallback), "64-bit LEA high callback root missing from entryRoots");
-    Require(!entryRoots.contains(lowDecoy), "64-bit LEA falsely wrapped to low decoy");
+    Require(std::binary_search(entryRoots.begin(), entryRoots.end(), highCallback), "64-bit LEA high callback root missing from entryRoots");
+    Require(!std::binary_search(entryRoots.begin(), entryRoots.end(), lowDecoy), "64-bit LEA falsely wrapped to low decoy");
 }
 
 void CheckNegativeDisplacementAnd32BitWrap() {
@@ -252,11 +251,11 @@ void CheckEhFrameAndSceBranchesHonorAddressSize32() {
             MakeEhFrameHeader(unwindVaddr, 0x400, 32),
         };
 
-        std::set<Domain::VirtualAddress> entryRoots;
+        std::vector<Domain::VirtualAddress> entryRoots;
         const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots);
         const std::vector<Domain::VirtualAddress> expected{lowTarget, lowTarget + 5, highCaller, highCaller + 8, highCaller + 11};
         Require(instructions == expected, "67h LEA in unwind function failed to follow wrapped callback");
-        Require(entryRoots.contains(lowTarget) && !entryRoots.contains(highDecoy), "67h LEA in unwind function recorded wrong root");
+        Require(std::binary_search(entryRoots.begin(), entryRoots.end(), lowTarget) && !std::binary_search(entryRoots.begin(), entryRoots.end(), highDecoy), "67h LEA in unwind function recorded wrong root");
     }
 
     {
@@ -277,11 +276,11 @@ void CheckEhFrameAndSceBranchesHonorAddressSize32() {
             MakeEhFrameHeader(unwindVaddr, 0x400, 32),
         };
 
-        std::set<Domain::VirtualAddress> entryRoots;
+        std::vector<Domain::VirtualAddress> entryRoots;
         const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots);
         const std::vector<Domain::VirtualAddress> expected{highCaller, highCaller + 8, highCaller + 10};
         Require(instructions == expected, "67h LEA data target was wrongly decoded as code");
-        Require(entryRoots.contains(lowTarget) && !entryRoots.contains(highDecoy), "67h LEA data target failed to protect wrapped address");
+        Require(std::binary_search(entryRoots.begin(), entryRoots.end(), lowTarget) && !std::binary_search(entryRoots.begin(), entryRoots.end(), highDecoy), "67h LEA data target failed to protect wrapped address");
     }
 
     {
@@ -303,10 +302,10 @@ void CheckEhFrameAndSceBranchesHonorAddressSize32() {
         };
 
         std::string messages;
-        std::set<Domain::VirtualAddress> entryRoots;
+        std::vector<Domain::VirtualAddress> entryRoots;
         const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots, [&](std::string_view text) { messages.append(text); });
         Require(ContainsAddress(instructions, lowTarget + 3), "Low unwind function instruction missing");
-        Require(entryRoots.contains(lowTarget + 3), "67h LEA into known low function failed to record code root");
+        Require(std::binary_search(entryRoots.begin(), entryRoots.end(), lowTarget + 3), "67h LEA into known low function failed to record code root");
         Require(messages.empty(), "67h LEA into known low function was misclassified as data");
     }
 
@@ -334,12 +333,43 @@ void CheckEhFrameAndSceBranchesHonorAddressSize32() {
             sceHeader,
         };
 
-        std::set<Domain::VirtualAddress> entryRoots;
+        std::vector<Domain::VirtualAddress> entryRoots;
         const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots);
         const std::vector<Domain::VirtualAddress> expected{lowTarget, lowTarget + 9, highCaller, highCaller + 8};
         Require(instructions == expected, "67h LEA in SCE image failed to follow wrapped gap TLS stub");
-        Require(entryRoots.contains(lowTarget) && !entryRoots.contains(highDecoy), "67h LEA in SCE image recorded wrong root");
+        Require(std::binary_search(entryRoots.begin(), entryRoots.end(), lowTarget) && !std::binary_search(entryRoots.begin(), entryRoots.end(), highDecoy), "67h LEA in SCE image recorded wrong root");
     }
+}
+
+void CheckRootsFoundInLaterRoundsAcrossSegments() {
+    std::vector<std::uint8_t> image(0x400, 0xcc);
+    std::fill_n(image.begin(), 64, std::uint8_t{0});
+    constexpr Domain::VirtualAddress firstSegment = 0x1000;
+    constexpr Domain::VirtualAddress secondSegment = 0x2000;
+    constexpr Domain::VirtualAddress entry = secondSegment;
+    Io::WriteU64(image, 24, entry);
+    const auto writeLea = [&](const std::size_t offset, const Domain::VirtualAddress address, const Domain::VirtualAddress target) {
+        WriteBytes(image, offset, {0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3});
+        WriteDisp32(image, offset + 3, address + 7, target);
+    };
+    writeLea(0x200, entry, firstSegment + 0x20);
+    writeLea(0x120, firstSegment + 0x20, secondSegment + 0x10);
+    writeLea(0x210, secondSegment + 0x10, firstSegment);
+    WriteBytes(image, 0x100, {0x90, 0xc3});
+
+    const std::vector<Domain::ProgramHeader> headers{
+        MakeLoadHeader(firstSegment, 0x100, 0x40),
+        MakeLoadHeader(secondSegment, 0x200, 0x40),
+    };
+    std::vector<Domain::VirtualAddress> entryRoots{0x5000};
+    const auto instructions = Relinker::CodeInstructionCollector().Collect(image, headers, {}, &entryRoots);
+    const std::vector<Domain::VirtualAddress> expected{
+        firstSegment, firstSegment + 1, firstSegment + 0x20, firstSegment + 0x27,
+        entry, entry + 7, secondSegment + 0x10, secondSegment + 0x17,
+    };
+    Require(instructions == expected, "a root found in a later round was not followed");
+    const std::vector<Domain::VirtualAddress> expectedRoots{firstSegment, firstSegment + 0x20, entry, secondSegment + 0x10};
+    Require(entryRoots == expectedRoots, "entry roots are not the sorted set of followed roots");
 }
 
 }
@@ -350,6 +380,7 @@ int main() {
         CheckOrdinary64BitLeaPreservesHighBits();
         CheckNegativeDisplacementAnd32BitWrap();
         CheckEhFrameAndSceBranchesHonorAddressSize32();
+        CheckRootsFoundInLaterRoundsAcrossSegments();
         std::cout << "CodeInstructionCollector address-size override tests passed\n";
         return 0;
     } catch (const std::exception& error) {

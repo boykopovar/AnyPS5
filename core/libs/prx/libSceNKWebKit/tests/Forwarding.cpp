@@ -122,6 +122,19 @@ static void TestImplementedDestructors() {
     Require(text.impl->refCount == references + 2);
     reinterpret_cast<Release>(&_ZN7WebCore12ISOWebVTTCueD1Ev)(cue);
     Require(text.impl->refCount == references);
+
+    using NKWebKit::MimeTypeCacheAbi::MimeTypeCache;
+    alignas(MimeTypeCache) std::byte cacheStorage[sizeof(MimeTypeCache)];
+    auto* const cache = reinterpret_cast<MimeTypeCache*>(cacheStorage);
+    _ZN7WebCore13MIMETypeCacheC1Ev(cache);
+    {
+        NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> types;
+        types.append(text);
+        _ZN7WebCore13MIMETypeCache17addSupportedTypesERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(cache, types);
+    }
+    Require(text.impl->refCount == references + 2);
+    reinterpret_cast<Release>(&_ZN7WebCore13MIMETypeCacheD1Ev)(cache);
+    Require(text.impl->refCount == references);
 }
 
 static int FinishAllocationResults(const AllocationResult* results, std::size_t count) {
@@ -159,14 +172,10 @@ int main() {
     RequireStub(&_ZN3JSC22FullGCActivityCallbackD2Ev);
     RequireStub(&_ZN3JSC6JSLock12DropAllLocksC1ERNS_2VME);
     RequireStub(&_ZN3JSC6JSLock12DropAllLocksC2ERNS_2VME);
-    RequireStub(&_ZN7WebCore13MIMETypeCacheD1Ev);
     RequireStub(&_ZN7WebCore16HTMLMediaElement15clearMediaCacheERKN3WTF6StringENS1_8WallTimeE);
     RequireStub(&_ZN7WebCore26ISOProtectionSchemeInfoBoxD1Ev);
     RequireStub(&_ZN7WebCore30InspectorInstrumentationWebKit16interceptRequestERNS_14ResourceLoaderEON3WTF8FunctionIFvRKNS_15ResourceRequestEEEE);
     RequireStub(&_ZN7WebCore36ISOProtectionSystemSpecificHeaderBoxC1ERKS0_);
-    RequireStub(&_ZN9Inspector20InjectedScriptModuleD1Ev);
-    RequireStub(&_ZN9Inspector20InjectedScriptModuleD2Ev);
-    RequireStub(&_ZNK9Inspector15ScriptCallFrameeqERKS0_);
 
     auto* object = static_cast<std::uint8_t*>(reinterpret_cast<Allocate>(&_ZN3JSC19HeapSnapshotBuildernwEm)(128));
     Require(object != nullptr);

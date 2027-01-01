@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
-#include <set>
 #include <sstream>
 #include <string>
 
@@ -28,7 +27,7 @@ ReferencedTail ScanReferencedTail(ISyscallScanner& scanner, Domain::IProgress& p
     if (std::none_of(headers.begin(), headers.end(), [](const auto& header) { return header.Type == Elfpatcher::PT_SCE_DYNLIBDATA; })) return result;
     result.Continuations.emplace();
     if (!scanner.Scans()) return result;
-    std::set<VirtualAddress> anchors;
+    std::vector<VirtualAddress> anchors;
     std::vector<CodeRange> ranges;
     std::vector<VirtualAddress> instructions;
     std::vector<std::string> messages;
@@ -64,7 +63,7 @@ ReferencedTail ScanReferencedTail(ISyscallScanner& scanner, Domain::IProgress& p
                     trap(stub.StubOffset + 10);
                     continue;
                 }
-                if (const auto inside = anchors.upper_bound(address); inside != anchors.end() && *inside < address + stub.StubLength)
+                if (const auto inside = std::upper_bound(anchors.begin(), anchors.end(), address); inside != anchors.end() && *inside < address + stub.StubLength)
                     throw RelinkerException("Syscall route would overwrite an interior reference", *inside);
                 const auto distance = std::bit_cast<std::int64_t>(*slot - (address + 6));
                 if (distance < std::numeric_limits<std::int32_t>::min() || distance > std::numeric_limits<std::int32_t>::max())

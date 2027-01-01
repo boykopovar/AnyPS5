@@ -103,7 +103,7 @@ std::vector<std::uint32_t> ComputeCode() {
 
 std::vector<std::uint32_t> PixelCode(Opcode opcode, const std::optional<Offset>& offset, float bias, bool array, float shift) {
     Assembler code;
-    code.words.insert(code.words.end(), {0x100a0010u, 0x100c0210u, 0x060a0affu, std::bit_cast<std::uint32_t>(shift)});
+    code.words.insert(code.words.end(), {0xbefe0a7eu, 0x100a0010u, 0x100c0210u, 0x060a0affu, std::bit_cast<std::uint32_t>(shift)});
     if (offset) code.Move(4u, Packed(*offset));
     else code.words.insert(code.words.end(), {0x7e081100u, 0x36080881u, 0x4a080887u});
     if (opcode == SampleBO) {
@@ -385,9 +385,9 @@ void RunPixel(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
         {SampleBO, "image_sample_b_o", 1.0f / Size, 0.0f, 0u},
         {SampleBO, "image_sample_b_o", 2.0f / Size, 0.0f, 1u},
         {SampleBO, "image_sample_b_o bias 2 magnified", 0.125f / Size, 2.0f, 0u},
-        {SampleBO, "image_sample_b_o bias -2 minified", 8.0f / Size, -2.0f, 1u},
-        {SampleBO, "image_sample_b_o bias -2 minified max LOD 1", 8.0f / Size, -2.0f, 1u, 0.0f, false, 0x100u},
-        {SampleBO, "image_sample_b_o computed bias -2 minified max LOD 1", 8.0f / Size, -2.0f, 1u, 0.0f, true, 0x100u},
+        {SampleBO, "image_sample_b_o bias -2 minified", 10.0f / Size, -2.0f, 1u},
+        {SampleBO, "image_sample_b_o bias -2 minified max LOD 1", 10.0f / Size, -2.0f, 1u, 0.0f, false, 0x100u},
+        {SampleBO, "image_sample_b_o computed bias -2 minified max LOD 1", 10.0f / Size, -2.0f, 1u, 0.0f, true, 0x100u},
         {SampleO, "image_sample_o sampler bias 16", 1.0f / (32768.0f * Size), 0.0f, 1u, 16.0f},
         {SampleBO, "image_sample_b_o sampler bias 16", 1.0f / (32768.0f * Size), 0.0f, 1u, 16.0f},
         {SampleO, "image_sample_o computed", 1.0f / Size, 0.0f, 0u, 0.0f, true},
@@ -427,8 +427,11 @@ void RunCases(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string mode = argc == 2 ? argv[1] : "";
+        Require(argc == 1 || mode == "--wrapped" || mode == "--mirrored" || mode == "--border", "expected no argument or --wrapped, --mirrored or --border");
+        const auto clamp = mode == "--wrapped" ? Wrapped : mode == "--mirrored" ? Mirrored : mode == "--border" ? Border : LastTexel;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityImageGatherExtended) || !device->Target().nonConstantImageOffsets) {
@@ -440,21 +443,21 @@ int main() {
         narrow.texelOffsetLimits = {-8, 7, -8, 7};
         auto wide = device->Target();
         wide.texelOffsetLimits = {};
-        std::vector<std::uint32_t> wideSpirv;
-        std::vector<std::uint32_t> narrowSpirv;
-        RunCompute(*device, narrow, LastTexel, "cached narrow:", &narrowSpirv);
-        RunCompute(*device, wide, LastTexel, "cached wide:", &wideSpirv);
-        Require(wideSpirv != narrowSpirv, "image sample offset range: the cache returned the narrow module for a wide target");
-        for (const auto& [target, name] : {std::pair{device->Target(), std::string("device limits")}, std::pair{narrow, std::string("-8..7 limits")}}) {
-            for (const auto clamp : {LastTexel, Wrapped, Mirrored, Border}) {
-                const auto label = name + ", clamp mode " + std::to_string(clamp) + ":";
-                RunCompute(*device, target, clamp, label);
-                RunPixel(*device, target, clamp, label);
-                for (const float bias : {-16.0f, -1.0f}) RunCompute(*device, target, clamp, label + " sampler bias " + std::to_string(bias), nullptr, bias);
-                RunCompute(*device, target, clamp, label + " sampler max LOD 1", nullptr, 0.0f, 2.0f);
-            }
+        if (clamp == LastTexel) {
+            std::vector<std::uint32_t> wideSpirv;
+            std::vector<std::uint32_t> narrowSpirv;
+            RunCompute(*device, narrow, LastTexel, "cached narrow:", &narrowSpirv);
+            RunCompute(*device, wide, LastTexel, "cached wide:", &wideSpirv);
+            Require(wideSpirv != narrowSpirv, "image sample offset range: the cache returned the narrow module for a wide target");
         }
-        RunBiasClamp(*device, narrow);
+        for (const auto& [target, name] : {std::pair{device->Target(), std::string("device limits")}, std::pair{narrow, std::string("-8..7 limits")}}) {
+            const auto label = name + ", clamp mode " + std::to_string(clamp) + ":";
+            RunCompute(*device, target, clamp, label);
+            RunPixel(*device, target, clamp, label);
+            for (const float bias : {-16.0f, -1.0f}) RunCompute(*device, target, clamp, label + " sampler bias " + std::to_string(bias), nullptr, bias);
+            RunCompute(*device, target, clamp, label + " sampler max LOD 1", nullptr, 0.0f, 2.0f);
+        }
+        if (clamp == LastTexel) RunBiasClamp(*device, narrow);
         std::puts("image sample offset range tests passed");
         return 0;
     } catch (const std::exception& error) {

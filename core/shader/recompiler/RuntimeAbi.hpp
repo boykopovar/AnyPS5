@@ -53,9 +53,10 @@ inline constexpr std::uint32_t StateVertexSelectors = 0u;
 inline constexpr std::uint32_t VertexSelectorsPerDword = 2u;
 inline constexpr std::uint32_t ImageModeMask = 0xffu;
 inline constexpr std::uint32_t CompareStateShift = 9u;
-inline constexpr std::uint32_t CompareStateMask = 0x1fffu;
+inline constexpr std::uint32_t CompareStateMask = 0x3ffffu;
 
 inline constexpr std::uint32_t SampledImageComponentShift = 12u;
+inline constexpr std::uint32_t SampledImageFormatShift = 22u;
 
 struct ResourceMetadata {
     std::uint32_t binding;

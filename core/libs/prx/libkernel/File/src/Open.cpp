@@ -85,6 +85,8 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
     const DWORD attributes = (requested & _S_IWRITE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, (nativeFlags & _O_NOINHERIT) == 0};
     bool created = false;
+    const bool truncatesForReading = access == _O_RDONLY && (nativeFlags & _O_TRUNC) != 0;
+    if (truncatesForReading) nativeFlags &= ~_O_TRUNC;
     const auto handle = File::RetryWhileHeld([&] { return OpenNativeHandle(p, nativeFlags, desired, security, attributes, created); },
         [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
@@ -100,7 +102,15 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
         }
     }
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags & (_O_APPEND | _O_RDONLY | _O_BINARY | _O_NOINHERIT));
-    if (descriptor < 0) CloseHandle(handle);
+    if (descriptor < 0) {
+        CloseHandle(handle);
+    } else if (truncatesForReading && !created) {
+        if (const int error = File::TruncateOpenedFile(descriptor); error != 0) {
+            ::_close(descriptor);
+            errno = error;
+            return -1;
+        }
+    }
     return descriptor;
 }
 static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {

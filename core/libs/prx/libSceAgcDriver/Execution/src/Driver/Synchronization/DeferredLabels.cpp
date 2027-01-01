@@ -160,6 +160,14 @@ bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
     return true;
 }
 
+bool Driver::submitStrandedWork(VulkanDevice& localDevice) {
+    if (!localDevice.OpenCompletionPending() || runningWorkers.load(std::memory_order_acquire) != 0) return false;
+    if (DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || localDevice.SubmittedWorkRunning()) return false;
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(false);
+    return true;
+}
+
 std::uint64_t Driver::batchIdleCap() {
     static const std::uint64_t value = [] {
         const char* text = std::getenv("APS5_BATCH_IDLE_CAP");
@@ -200,17 +208,17 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
         const auto stamp = ++eventSerial;
         const auto kind = label.completion ? LabelWriteKind::Completion : LabelWriteKind::Store;
-        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first, kind) : 4;
+        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, label.width, stamp, queue, first, kind) : 4;
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            FrameRecorder::StoreGpuBytes(label.address, bytes, 4);
+            FrameRecorder::StoreGpuLabels(label.address, bytes, label.width);
             KernelWakeSleepers_nid_no_patch();
         } else {
             FrameRecorder::NoteGpuStore(label.address, bytes);
         }
-        noteLabelStore(label.address, bytes, stamp, queue);
+        noteLabelStore(label.address, bytes, stamp, queue, true, label.issued);
     }
     if (localDevice != nullptr) {
         localDevice->ReapAfterEarlyLabel(queue);

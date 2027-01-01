@@ -203,25 +203,39 @@ Int Load(const Bignum* bn) {
 }
 
 bool Store(Bignum* bn, const Mag& m, bool neg) {
+    Bignum local{};
+    if (!GuestCopyIn_nid_no_patch(&local, bn, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (m.empty()) {
-        bn->top = 0;
-        bn->neg = 0;
+        local.top = 0;
+        local.neg = 0;
+        if (!GuestCopyOut_nid_no_patch(bn, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
         return true;
     }
     const std::size_t count = m.size();
-    if (!bn->d || static_cast<std::size_t>(bn->dmax) < count) {
-        if (bn->flags & FlagStaticData) return false;
+    std::uint64_t* previous = nullptr;
+    std::uint64_t* allocated = nullptr;
+    if (!local.d || static_cast<std::size_t>(local.dmax) < count) {
+        if (local.flags & FlagStaticData) return false;
         if (count > 0x7FFFFFFF) return false;
-        auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(count, sizeof(std::uint64_t)));
-        if (!grown) return false;
-        if (bn->d) free_nid_postfix(bn->d);
-        bn->d = grown;
-        bn->dmax = static_cast<int>(count);
+        allocated = static_cast<std::uint64_t*>(calloc_nid_postfix(count, sizeof(std::uint64_t)));
+        if (!allocated) return false;
+        previous = local.d;
+        local.d = allocated;
+        local.dmax = static_cast<int>(count);
     }
-    for (std::size_t i = 0; i < count; i++) bn->d[i] = m[i];
-    for (std::size_t i = count; i < static_cast<std::size_t>(bn->dmax); i++) bn->d[i] = 0;
-    bn->top = static_cast<int>(count);
-    bn->neg = neg ? 1 : 0;
+    std::vector<std::uint64_t> limbs(static_cast<std::size_t>(local.dmax), 0);
+    for (std::size_t i = 0; i < count; i++) limbs[i] = m[i];
+    if (!limbs.empty() && !GuestCopyOut_nid_no_patch(local.d, limbs.data(), limbs.size() * sizeof(std::uint64_t))) {
+        if (allocated) free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
+    local.top = static_cast<int>(count);
+    local.neg = neg ? 1 : 0;
+    if (!GuestCopyOut_nid_no_patch(bn, &local, sizeof(local))) {
+        if (allocated) free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (previous) free_nid_postfix(previous);
     return true;
 }
 

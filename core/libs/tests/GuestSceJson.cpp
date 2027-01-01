@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace SceJson;
@@ -32,8 +34,15 @@ constexpr int ErrorAlreadyInitialized = static_cast<int>(0x80848111);
 static long liveAllocations = 0;
 static int failAllocation = 0;
 static bool throwOnFailAllocation = false;
+static std::function<void()> onAllocate;
+static std::function<void()> onDeallocate;
+
+static void RunOnce(std::function<void()>& callback) {
+    if (callback) std::exchange(callback, nullptr)();
+}
 
 static void* APS5_VABI TestAllocate(MemAllocator*, std::size_t size, void* userData) {
+    RunOnce(onAllocate);
     Require(userData == &liveAllocations);
     if (failAllocation != 0 && --failAllocation == 0) {
         if (throwOnFailAllocation) throw std::runtime_error("allocator failed");
@@ -44,6 +53,7 @@ static void* APS5_VABI TestAllocate(MemAllocator*, std::size_t size, void* userD
 }
 
 static void APS5_VABI TestDeallocate(MemAllocator*, void* pointer, void* userData) {
+    RunOnce(onDeallocate);
     Require(userData == &liveAllocations);
     if (pointer != nullptr) --liveAllocations;
     std::free(pointer);
@@ -521,6 +531,19 @@ static void AllocationFailures() {
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
         Require(liveAllocations == baseline);
     }
+    {
+        Value parent {};
+        Value child {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parent);
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&child);
+        _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(&child, &parent);
+        _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(&child, nullptr);
+        Require(child.root != nullptr && child.root->nullValue != nullptr);
+        Require(_ZNK3sce4Json5Value7getRootEv_nid_no_patch(child.root->nullValue) == &child);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&child);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parent);
+        Require(liveAllocations == baseline);
+    }
     for (int failAt = 1; failAt <= 8; ++failAt) {
         Value value {};
         _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
@@ -539,6 +562,52 @@ static void AllocationFailures() {
         "{\"k\":\"a value text longer than sixteen bytes\"}");
 }
 
+static void AllocatorChangesValue() {
+    Value other {};
+    const auto check = [&](std::function<void()>& callback, const char* text, void (*change)(Value*), ValueType type) {
+        Value value {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
+        Require(Parse(value, text) == 0);
+        value.parent = nullptr;
+        callback = [&] { value.parent = &other; };
+        change(&value);
+        Require(!callback && value.parent == &other && value.type == type);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
+    };
+    const char* text = "\"a string that is longer than fifteen\"";
+    check(onDeallocate, text, [](Value* value) { _ZN3sce4Json5Value5clearEv_nid_no_patch(value); }, TypeNull);
+    check(onDeallocate, text, [](Value* value) { _ZN3sce4Json5Value3setEb_nid_no_patch(value, true); }, TypeBoolean);
+    check(onDeallocate, text, [](Value* value) { _ZN3sce4Json5Value3setEl_nid_no_patch(value, -9); }, TypeInteger);
+    check(onDeallocate, text, [](Value* value) { _ZN3sce4Json5Value3setEm_nid_no_patch(value, 9); }, TypeUInteger);
+    check(onDeallocate, text, [](Value* value) { _ZN3sce4Json5Value3setEd_nid_no_patch(value, 1.5); }, TypeReal);
+    check(onAllocate, "null", [](Value* value) { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(value, TypeString); }, TypeString);
+}
+
+static InitParameter changingParameter {};
+static std::vector<void*> changingUserData;
+
+static void* APS5_VABI ChangingAllocate(MemAllocator*, std::size_t size, void* userData) {
+    changingUserData.push_back(userData);
+    changingParameter.userData = &changingUserData;
+    return std::malloc(size);
+}
+
+static void APS5_VABI ChangingDeallocate(MemAllocator*, void* pointer, void*) {
+    std::free(pointer);
+}
+
+static void AllocatorChangesParameter() {
+    static void* const vtable[] = {nullptr, nullptr, reinterpret_cast<void*>(&ChangingAllocate), reinterpret_cast<void*>(&ChangingDeallocate)};
+    MemAllocator changing {vtable};
+    changingParameter = {&changing, nullptr, 0};
+    Initializer initializer {};
+    _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&initializer);
+    Require(_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch(&initializer, &changingParameter) == 0);
+    Require(changingUserData.size() > 1 && changingUserData[0] == nullptr);
+    for (std::size_t index = 1; index < changingUserData.size(); ++index) Require(changingUserData[index] == &changingUserData);
+    Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0);
+}
+
 static void Dirty(Value& value) {
     std::memset(&value, 0x5a, sizeof(value));
 }
@@ -551,7 +620,7 @@ static void ScalarConstructors() {
             Dirty(value);
             if (complete) _ZN3sce4Json5ValueC1Eb_nid_no_patch(&value, flag);
             else _ZN3sce4Json5ValueC2Eb_nid_no_patch(&value, flag);
-            Require(value.parent == nullptr && value.root == nullptr);
+            Require(value.parent == nullptr && value.root == nullptr && value.reserved == 0x5a5a5a5au);
             Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeBoolean);
             Require(value.payload.uinteger == (flag ? 1u : 0u));
             Require(_ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(&value) == &value.payload.boolean);
@@ -567,7 +636,7 @@ static void ScalarConstructors() {
             Dirty(value);
             if (complete) _ZN3sce4Json5ValueC1Em_nid_no_patch(&value, number);
             else _ZN3sce4Json5ValueC2Em_nid_no_patch(&value, number);
-            Require(value.parent == nullptr && value.root == nullptr);
+            Require(value.parent == nullptr && value.root == nullptr && value.reserved == 0x5a5a5a5au);
             Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeUInteger);
             Require(_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == &value.payload.uinteger);
             Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == number);
@@ -583,7 +652,7 @@ static void ScalarConstructors() {
             Dirty(value);
             if (complete) _ZN3sce4Json5ValueC1Ed_nid_no_patch(&value, real.number);
             else _ZN3sce4Json5ValueC2Ed_nid_no_patch(&value, real.number);
-            Require(value.parent == nullptr && value.root == nullptr);
+            Require(value.parent == nullptr && value.root == nullptr && value.reserved == 0x5a5a5a5au);
             Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeReal);
             Require(_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == &value.payload.real);
             Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == real.number);
@@ -645,6 +714,7 @@ static void ScalarReferences() {
 
 int main() {
     Uninitialized();
+    AllocatorChangesParameter();
     Initializer initializer {};
     _ZN3sce4Json11InitializerC1Ev_nid_no_patch(&initializer);
     InitParameter parameter {&allocator, &liveAllocations, 0};
@@ -665,6 +735,7 @@ int main() {
     Tree();
     Descendants();
     AllocationFailures();
+    AllocatorChangesValue();
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0);
     Require(liveAllocations == 0);
     parameter.fileBufferSize = 4;

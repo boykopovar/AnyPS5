@@ -1438,6 +1438,62 @@ int VerifyVersion56Compatibility() {
     return 0;
 }
 
+void VerifyMeshLayerLocationField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const auto [heap, gcn] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        for (const auto [atomics, coupled] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+            for (const auto [barycentrics, split] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+                for (const bool lifted : {false, true}) {
+                    RecompileRequest request{};
+                    static constexpr std::array<std::uint32_t, 6> state{1u, 2u, 3u, 4u, 5u, 6u};
+                    static constexpr std::array<std::uint32_t, 2> liftedWords{7u, 9u};
+                    if (split) request.context.splitState = state;
+                    if (lifted) request.context.liftedOffsets = liftedWords;
+                    request.target.bindlessImages = heap;
+                    request.target.sharedInt64Atomics = atomics;
+                    request.target.coupledF16F64Denorms = coupled;
+                    request.graphics.emplace();
+                    request.graphics->meshLayerLocation = 5u;
+                    request.graphics->emulateBarycentrics = barycentrics;
+                    if (gcn) request.gcnGuestShaders = true;
+                    const auto encoded = serializer.Serialize(request);
+                    Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+                    const auto replay = serializer.Deserialize(encoded);
+                    Require(replay.request.graphics.has_value() && replay.request.graphics->meshLayerLocation == 5u && replay.request.graphics->emulateBarycentrics == barycentrics);
+                    Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
+                    Require(replay.request.target.bindlessImages == heap && replay.request.target.sharedInt64Atomics == atomics && replay.request.target.coupledF16F64Denorms == coupled);
+                    Require(std::ranges::equal(replay.splitState, request.context.splitState));
+                    Require(std::ranges::equal(replay.liftedOffsets, request.context.liftedOffsets));
+                    Require(serializer.Serialize(replay.request) == encoded);
+                }
+            }
+        }
+    }
+    {
+        RecompileRequest layered{};
+        layered.graphics.emplace();
+        layered.graphics->meshLayerLocation = 5u;
+        const auto bytes = DecodeBase64(serializer.Serialize(layered));
+        for (const std::uint8_t version : {84u, 85u, 96u}) {
+            auto other = bytes;
+            other[4] = version;
+            bool rejected = false;
+            try {
+                static_cast<void>(serializer.Deserialize(EncodeBase64(other)));
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            Require(rejected);
+        }
+    }
+    RecompileRequest unset{};
+    unset.graphics.emplace();
+    const auto encoded = serializer.Serialize(unset);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(DecodeBase64(encoded)[4] != FieldListRequestVersion && replay.request.graphics->meshLayerLocation == 0xffffffffu);
+}
+
 void VerifySingleSampleVersion63() {
     const ShaderRecompiler::RequestSerializer serializer;
     ShaderRecompiler::RecompileRequest request{};
@@ -1525,6 +1581,19 @@ void VerifySingleSampleVersion63() {
         }
         Require(rejected);
     }
+}
+
+void VerifyCoherentLoopLoadBarriers() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    const auto without = serializer.Serialize(request);
+    Require(!serializer.Deserialize(without).request.target.coherentLoopLoadBarriers);
+    request.target.coherentLoopLoadBarriers = true;
+    const auto encoded = serializer.Serialize(request);
+    Require(encoded != without);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.coherentLoopLoadBarriers);
+    Require(serializer.Serialize(replay.request) == encoded);
 }
 
 void VerifySplitState() {
@@ -1625,6 +1694,26 @@ void VerifyBindlessTargetFlags() {
     const auto replay = serializer.Deserialize(encoded);
     Require(replay.request.target.bindlessImages && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
     Require(serializer.Serialize(replay.request) == encoded);
+}
+
+void VerifyFmaFloatField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool half : {false, true}) {
+        for (const bool single : {false, true}) {
+            for (const bool heap : {false, true}) {
+                RecompileRequest request{};
+                request.target.fmaFloat16 = half;
+                request.target.fmaFloat32 = single;
+                request.target.bindlessImages = heap;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (half || single));
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.fmaFloat16 == half && replay.request.target.fmaFloat32 == single && replay.request.target.bindlessImages == heap);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
 }
 
 void VerifyGcnGuestShadersOption() {
@@ -2298,11 +2387,14 @@ int main(int argc, char** argv) {
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
+    VerifyMeshLayerLocationField();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
+    VerifyFmaFloatField();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
+    VerifyCoherentLoopLoadBarriers();
     VerifySplitState();
     VerifyTexelOffsetLimits();
     VerifySampleContexts();

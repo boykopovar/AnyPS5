@@ -13,6 +13,18 @@ void Require(bool condition, const char* message) {
     std::exit(1);
 }
 
+void ParseMicrophoneMute() {
+    for (const std::size_t state : {std::size_t{1}, std::size_t{2}}) {
+        std::array<std::uint8_t, 78> report{};
+        report[0] = state == 1 ? 0x01 : 0x31;
+        DualSenseStatus::TriggerStatus status;
+        report[state + 53] = 0x04;
+        Require(DualSenseStatus::Parse(report.data(), report.size(), status) && status.microphoneMuted, "the microphone mute bit is read");
+        report[state + 53] = 0xFB;
+        Require(DualSenseStatus::Parse(report.data(), report.size(), status) && !status.microphoneMuted, "the other bits are not the microphone mute");
+    }
+}
+
 void ParseUsb() {
     std::array<std::uint8_t, 64> report{};
     report[0] = 0x01;
@@ -81,6 +93,7 @@ void RejectOtherReports() {
 }
 
 int main() {
+    ParseMicrophoneMute();
     ParseUsb();
     ParseBluetooth();
     ReleasedTriggers();

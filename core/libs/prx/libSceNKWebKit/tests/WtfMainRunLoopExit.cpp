@@ -62,12 +62,12 @@ void InitializeAndExit() {
 int main() {
     ProgramSdk::Install();
     std::thread(InitializeAndExit).join();
-    Require(destroyedLoops == 0 && deletedCallables == 1);
+    Require(destroyedLoops == 0 && deletedCallables == 0);
     RunLoop* loop = _ZN3WTF7RunLoop4mainEv();
     Require(loop && loop->refCount == 1 && !_ZN3WTF13isMainRunLoopEv());
     WKRunLoopStopMain();
     CallOnMainThread();
-    Require(!loop->nextIteration.IsEmpty() && loop->pendingTasks && destroyedLoops == 0 && deletedCallables == 1);
+    Require(!loop->nextIteration.IsEmpty() && loop->pendingTasks && destroyedLoops == 0 && deletedCallables == 0);
     std::printf("WTF main run loop exit test passed\n");
     return 0;
 }

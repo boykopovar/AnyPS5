@@ -81,21 +81,9 @@ std::uint32_t APS5_VABI WKFrameGetFrameLoadState(const void* frame) {
     return f->loadState;
 }
 
-const void* APS5_VABI WKFrameGetMainResourceData(const void* frame) {
-    const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
-    if (f->hasWebPage) NotImplemented_nid_no_patch(__func__);
-    return f->mainResourceData ? f->mainResourceData.Get() : nullptr;
-}
-
 const void* APS5_VABI WKFrameGetPage(const void* frame) {
     const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
     return f->page;
-}
-
-const void* APS5_VABI WKFrameGetWebArchive(const void* frame) {
-    const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
-    if (f->hasWebPage) NotImplemented_nid_no_patch(__func__);
-    return f->webArchive ? f->webArchive.Get() : nullptr;
 }
 
 void APS5_VABI WKFrameStopLoading(const void* frame) {

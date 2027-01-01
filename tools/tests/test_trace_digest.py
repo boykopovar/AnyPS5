@@ -2184,6 +2184,20 @@ class IntervalSchemaTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
 
+    def test_interval_drop_details(self):
+        for details in ({"trace_dropped_threads": {"worker": {"events_lost": 7}}},
+                        {"trace_dropped_threads": {"gpu": {"totals_full": True}}},
+                        {"owned_draw_counts": {"OwnedDraw.unbound": 2}},
+                        {"owned_storage_counts": {"OwnedStorage.unbound": 1}}):
+            with self.subTest(details=details):
+                record = interval_line(0, 1, 20, 1, trace_dropped=False, **details)
+                self.write(record)
+                with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4: .*disagrees? with trace_dropped"):
+                    trace_digest.load_intervals(self.path)
+                record["trace_dropped"] = True
+                self.write(record)
+                self.assertEqual(trace_digest.load_intervals(self.path), [record])
+
     def test_invalid_submits_and_gpu_write_waits_are_rejected(self):
         baseline = interval_line(0, 1, 20, 1)
         changes = [("submits_per_present", value) for value in ([], {}, {"other": 1.0}, {"total": -1.0}, {"total": True}, {"total": "2"})]

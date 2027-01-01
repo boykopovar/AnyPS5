@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/AdaptiveStaging.hpp"
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -114,6 +116,29 @@ void CheckSmallElementIsNotProbed() {
     Require(!smallInPlace, "a 64 KiB element next to a 202 MiB one was probed in place");
 }
 
+void CheckMovedElementsAreForgotten() {
+    AdaptiveStaging policy;
+    std::uint64_t frames = 0;
+    double busyMs = 0;
+    std::int64_t nowMs = 1;
+    constexpr std::uint64_t MovedBytes = 0x80000;
+    constexpr std::uint64_t MovedBegin = 0x400000000;
+    std::size_t most = 0;
+    bool kept = false;
+    for (std::uint64_t frame = 0; frame < 3000; ++frame) {
+        kept = policy.InPlace(Begin, End, true, frames, busyMs, nowMs);
+        const auto moved = MovedBegin + frame * MovedBytes;
+        static_cast<void>(policy.InPlace(moved, moved + MovedBytes, true, frames, busyMs, nowMs));
+        most = std::max(most, policy.Tracked());
+        busyMs += kept ? 73.0 : 91.0;
+        ++frames;
+        nowMs += FrameMs;
+    }
+    constexpr auto WindowFrames = static_cast<std::size_t>(AdaptiveStaging::ShareWindowMs / FrameMs);
+    Require(most <= 2 * WindowFrames + 2, "an element that moves every frame left " + std::to_string(most) + " entries behind");
+    Require(kept, "forgetting moved elements lost the answer of the element that stayed");
+}
+
 }
 
 int main() {
@@ -124,6 +149,7 @@ int main() {
         CheckBackOffGrowsToTheCap();
         CheckSceneChangeProbesAgain();
         CheckSmallElementIsNotProbed();
+        CheckMovedElementsAreForgotten();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

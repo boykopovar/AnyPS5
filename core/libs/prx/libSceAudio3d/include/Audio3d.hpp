@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include <semaphore>
 
 struct Audio3dPcm {
     std::uint32_t format;
@@ -35,6 +36,11 @@ struct Audio3dSpeakerArrayParameters {
     void* memory;
     std::size_t memorySize;
 };
+
+namespace GuestAudio3dTest {
+using SubmissionHook = void (*)(int handle, void* data);
+void SetSubmissionHook_nid_no_patch(SubmissionHook hook, void* data);
+}
 
 extern "C" {
 
@@ -71,4 +77,13 @@ int APS5_VABI sceAudio3dDeleteSpeakerArray(AudioOut2SpeakerArrayHandle handle);
 int APS5_VABI sceAudio3dGetSpeakerArrayMixCoefficients(AudioOut2SpeakerArrayHandle handle, AudioOut2Position pos, float spread, float* coefficients, uint32_t numCoefficients);
 int APS5_VABI sceAudio3dGetSpeakerArrayMixCoefficients2(AudioOut2SpeakerArrayHandle handle, AudioOut2Position pos, float spread, float* coefficients, uint32_t numCoefficients, uint8_t heightAware, float downmixSpreadRadius);
 
+}
+
+namespace GuestAudio3dTest {
+struct FlushGate {
+    std::binary_semaphore snapshot{0};
+    std::binary_semaphore advance{0};
+};
+
+void SetFlushGate_nid_no_patch(FlushGate* gate);
 }
