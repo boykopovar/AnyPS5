@@ -80,6 +80,7 @@
 
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cstdarg>
@@ -105,6 +106,7 @@ struct ErrnoGuard {
 void RequireReadable(const void* source, std::size_t size, const char* caller) {
     if (!size) return;
     const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
     if (!GuestReadable_nid_no_patch(source, size))
         GuestFault_nid_no_patch(caller);
 }
