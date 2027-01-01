@@ -2,6 +2,7 @@
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
 #include "prx/libSceMouse/include/mouse_structs.h"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SDL.h"
 #include "SDL_events.h"
@@ -135,6 +136,44 @@ void OpenDialog() {
     request.message = u"Choose";
     request.buttons = {u"Yes", u"No"};
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
+}
+
+void IgnoreText(ImeHostInputKind, const char16_t*, std::size_t) {
+}
+
+void IdleDialogCapture(MouseInput& input, std::int32_t handle, bool ime) {
+    static_cast<void>(Drain(handle));
+    ModalDialogSetPresenter_nid_postfix(true);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_RIGHT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_RIGHT, false), 3);
+    Require(Drain(handle).buttons == 1, "the title did not receive the held left button");
+    if (ime) ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    else OpenDialog();
+    input.UpdateDialogCapture();
+    const auto released = Drain(handle);
+    Require(released.count == 1 && released.buttons == 0, "a held mouse button survived idle dialog capture");
+    input.UpdateDialogCapture();
+    input.HandleEvent(Button(3, SDL_BUTTON_MIDDLE, true), 3);
+    Require(Drain(handle).count == 0, "dialog capture repeated the mouse reset");
+    if (ime) ImeSetHostTextSink_nid_no_patch(nullptr);
+    else ModalDialogReset_nid_postfix();
+    input.UpdateDialogCapture();
+    input.HandleEvent(Motion(3, 1, 1), 3);
+    const auto motion = Drain(handle);
+    Require(motion.count == 1 && motion.buttons == 0, "motion restored a held button after the dialog closed");
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, false), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_RIGHT, true), 3);
+    Require(Drain(handle).buttons == 2, "the title did not regain its mouse after capture");
+    Require(sceMouseClose(handle) == 0, "close failed with a held button");
+    Require(sceMouseOpen(255, 0, 0, nullptr) == handle, "reopen failed");
+    static_cast<void>(Drain(handle));
+    OpenDialog();
+    input.UpdateDialogCapture();
+    Require(Drain(handle).count == 0, "capture published a mouse reset with no held buttons");
+    ModalDialogReset_nid_postfix();
+    input.UpdateDialogCapture();
+    ModalDialogSetPresenter_nid_postfix(false);
 }
 
 void DialogButtonPress(MouseInput& input, std::int32_t handle) {
@@ -316,6 +355,8 @@ int main(int argc, char**) {
         Require(data.buttons == 0, "middle mouse button up should clear guest mouse bit 2");
     }
 
+    IdleDialogCapture(input, handle, false);
+    IdleDialogCapture(input, handle, true);
     DialogMotionAndWheel(input, handle);
     DialogButtonPress(input, handle);
     DialogButtonRelease(input, handle);

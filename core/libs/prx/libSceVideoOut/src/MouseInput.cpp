@@ -18,6 +18,17 @@ bool DialogCapturesInput() {
 
 }
 
+void MouseInput::UpdateDialogCapture() {
+    if (!focused || HostInputIgnored()) return;
+    const bool active = DialogCapturesInput();
+    if (active && !suspended) {
+        MouseInputEvent release{};
+        release.resetButtonsIfHeld = true;
+        MousePublishInput_nid_no_patch(release);
+    }
+    suspended = active;
+}
+
 void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     if (event.type != SDL_WINDOWEVENT && HostInputIgnored()) return;
     MouseInputEvent input{};
@@ -33,13 +44,8 @@ void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_MOUSEBUTTONUP:
             if (event.button.windowID != windowId || !focused) return;
             if (padOwnsMouse && event.type == SDL_MOUSEBUTTONDOWN) return;
-            if (DialogCapturesInput()) {
-                if (suspended) return;
-                suspended = true;
-                input.resetButtons = true;
-                break;
-            }
-            suspended = false;
+            UpdateDialogCapture();
+            if (suspended) return;
             switch (event.button.button) {
                 case SDL_BUTTON_LEFT: input.button = 1; break;
                 case SDL_BUTTON_RIGHT: input.button = 2; break;
