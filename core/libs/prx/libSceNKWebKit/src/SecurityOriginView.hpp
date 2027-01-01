@@ -57,6 +57,8 @@ inline SecurityOriginDataView ViewSecurityOriginData(const SecurityOriginData& d
     });
 }
 
+bool IsPotentiallyTrustworthy(const WtfAbi::URL& url);
+
 inline SecurityOriginView ViewSecurityOrigin(const SecurityOrigin& object) {
     return WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) -> SecurityOriginView {
         const auto& origin = reinterpret_cast<const TOrigin&>(object);

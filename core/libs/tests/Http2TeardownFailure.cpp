@@ -81,6 +81,10 @@ struct Tree {
         }
     }
 
+    void Send() const {
+        for (const int id : requests) Require(sceHttp2SendRequest(id, nullptr, 0) < 0, "a request was sent without a network");
+    }
+
     int Delete(Operation operation) const {
         switch (operation) {
         case Operation::None: break;
@@ -100,11 +104,11 @@ static bool ContextExists(int context) {
     return true;
 }
 
-static bool CheckTree(const Tree& tree, Operation operation) {
+static bool CheckTree(const Tree& tree, Operation operation, bool sent = false) {
     bool correct = true;
     for (std::size_t index = 0; index < tree.requests.size(); ++index) {
         const bool removed = operation == Operation::Context || (operation == Operation::Template ? index < 3 : operation == Operation::Request && index == 0);
-        const int status = sceHttp2SslEnableOption(tree.requests[index], 0);
+        const int status = sent ? sceHttp2AbortRequest(tree.requests[index]) : sceHttp2SslEnableOption(tree.requests[index], 0);
         if (status != (removed ? InvalidId : 0)) correct = false;
     }
     if (ContextExists(tree.context) != (operation != Operation::Context)) correct = false;
@@ -146,6 +150,28 @@ static unsigned AllocationFailureCases(int ssl, Operation operation) {
     return failures;
 }
 
+static unsigned SentRequestCases(int ssl, Operation operation) {
+    unsigned failures = 0;
+    for (int budget = 0; budget < 16; ++budget) {
+        const Tree tree(ssl);
+        tree.Send();
+        bool threw = false;
+        int result = -1;
+        allocationBudget = budget;
+        try { result = tree.Delete(operation); }
+        catch (const std::bad_alloc&) { threw = true; }
+        allocationBudget = -1;
+        const bool kept = !threw || CheckTree(tree, Operation::None, true);
+        if (threw) result = tree.Delete(operation);
+        if (!kept || result != 0 || !CheckTree(tree, operation, true)) {
+            std::fprintf(stderr, "%s of sent requests, budget=%d threw=%d kept=%d result=%d\n", Name(operation), budget, threw, kept, result);
+            ++failures;
+        }
+        if (ContextExists(tree.context)) Require(sceHttp2Term(tree.context) == 0, "context cleanup failed");
+    }
+    return failures;
+}
+
 static void ConcurrentCreationCases(int ssl, Operation operation) {
     for (int iteration = 0; iteration < 64; ++iteration) {
         Tree tree(ssl);
@@ -179,6 +205,12 @@ int main() {
     const int ssl = sceSslInit_nid_postfix(0x80000);
     Require(ssl > 0, "SSL context creation failed");
     unsigned failures = 0;
+    if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) {
+        for (const auto operation : {Operation::Request, Operation::Template, Operation::Context}) failures += SentRequestCases(ssl, operation);
+        Require(sceSslTerm_nid_postfix(ssl) == 0, "SSL context cleanup failed");
+        std::printf("48 allocation-pressure lifecycles of sent requests, %u failures\n", failures);
+        return failures == 0 ? 0 : 1;
+    }
     for (const auto operation : {Operation::Request, Operation::Template, Operation::Context}) {
         failures += AllocationFailureCases(ssl, operation);
         ConcurrentCreationCases(ssl, operation);
