@@ -1313,7 +1313,7 @@ Sock* stream_that_may_lose_reset(int s, const Sock& socket) {
 
 bool lost_reset(int s, const Sock& socket) {
     std::lock_guard lk(g_mutex);
-    return stream_that_may_lose_reset(s, socket) != nullptr && GuestSockets::StreamWasReset(socket.native->value);
+    return GuestSockets::StreamWasReset(socket.native->value) && stream_that_may_lose_reset(s, socket) != nullptr;
 }
 
 int unreported_error(int s, const Sock& socket, int error, bool reports) {
