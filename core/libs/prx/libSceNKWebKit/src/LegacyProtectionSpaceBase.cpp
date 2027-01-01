@@ -43,9 +43,28 @@ using NKWebKit::WtfAbi::StringImpl;
 constexpr std::uint32_t ServerHTTP = 1;
 constexpr std::uint32_t AuthenticationSchemeDefault = 1;
 
-const LegacyProtectionSpaceBase& Checked(const LegacyProtectionSpaceBase* self) {
+const LegacyProtectionSpaceBase* RequireSpace(const LegacyProtectionSpaceBase* self) {
     if (!self) throw std::invalid_argument("null WebCore::ProtectionSpaceBase");
-    return *self;
+    return self;
+}
+
+template <typename T>
+T CopyInField(const T* source, const char* function) {
+    T value{};
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(value));
+    const bool copied = GuestReadable_nid_no_patch(source, sizeof(value)) && GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+void RequireReadableField(const void* source, std::size_t size, const char* function) {
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    const bool readable = GuestReadable_nid_no_patch(source, size);
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(function);
 }
 
 StringImpl* CopyInString(const String* string, const char* function) {
@@ -159,23 +178,27 @@ void APS5_VABI _ZN7WebCore19ProtectionSpaceBaseC2ERKN3WTF6StringEiNS_25Protectio
 }
 
 const String& APS5_VABI _ZNK7WebCore19ProtectionSpaceBase4hostEv(const LegacyProtectionSpaceBase* self) {
-    return Checked(self).host;
+    const LegacyProtectionSpaceBase* space = RequireSpace(self);
+    RequireReadableField(&space->host, sizeof(space->host), __func__);
+    return space->host;
 }
 
 std::int32_t APS5_VABI _ZNK7WebCore19ProtectionSpaceBase4portEv(const LegacyProtectionSpaceBase* self) {
-    return Checked(self).port;
+    return CopyInField(&RequireSpace(self)->port, __func__);
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore19ProtectionSpaceBase10serverTypeEv(const LegacyProtectionSpaceBase* self) {
-    return Checked(self).serverType;
+    return CopyInField(&RequireSpace(self)->serverType, __func__);
 }
 
 const String& APS5_VABI _ZNK7WebCore19ProtectionSpaceBase5realmEv(const LegacyProtectionSpaceBase* self) {
-    return Checked(self).realm;
+    const LegacyProtectionSpaceBase* space = RequireSpace(self);
+    RequireReadableField(&space->realm, sizeof(space->realm), __func__);
+    return space->realm;
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore19ProtectionSpaceBase20authenticationSchemeEv(const LegacyProtectionSpaceBase* self) {
-    return Checked(self).authenticationScheme;
+    return CopyInField(&RequireSpace(self)->authenticationScheme, __func__);
 }
 
 }
