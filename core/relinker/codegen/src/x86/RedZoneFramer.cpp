@@ -1721,7 +1721,7 @@ void frameSegment(
                 addSite(exit.Begin, exit.End, std::move(code), std::move(relocations));
             }
             for (auto& stub : stubs) addSite(stub.Begin, stub.End, std::move(stub.Body), std::move(stub.Relocations));
-            for (auto& [k, move] : moves) displacements.push_back({ph.Offset + move.first, std::move(move.second)});
+            for (auto& [k, move] : moves) displacements.push_back({ph.Offset + move.first, ph.MappedAddress + move.first, std::move(move.second)});
             ++report.Framed;
             if (callMode) ++report.FramedByCall;
             if (!rbpPrologue) ++report.FramedWithoutFramePointer;
@@ -2535,7 +2535,7 @@ void frameSegment(
                 addSite(*g.Island, *g.Island + kJumpBytes, std::move(stub.first), std::move(stub.second));
                 if (g.Moved) take(body[g.Moved->first].Offset, body[g.Moved->second - 1].Offset + body[g.Moved->second - 1].Length - body[g.Moved->first].Offset);
                 take(g.Begin, g.End - g.Begin);
-                displacements.push_back({ph.Offset + g.Begin, {0xeb, static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin + 2)))}});
+                displacements.push_back({ph.Offset + g.Begin, ph.MappedAddress + g.Begin, {0xeb, static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin + 2)))}});
                 ++report.IslandStubs;
             }
             for (auto& [begin, block] : moved) {
