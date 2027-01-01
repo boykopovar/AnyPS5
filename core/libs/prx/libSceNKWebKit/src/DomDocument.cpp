@@ -329,6 +329,7 @@ void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_
 void DestroyDocumentMembers(Document& document) {
     DocumentsMap& documents = AllDocumentsMap();
     documents.Remove(documents.Find(document.context.identifier));
+    document.ranges.Destroy();
     if (document.templateDocument) ReleaseWeakImpl(std::exchange(document.templateDocument->templateDocumentHost, nullptr));
     ReleaseConsoleMessageListener(std::exchange(document.consoleMessageListener, nullptr));
     ReleaseWeakImpl(std::exchange(document.templateDocumentHost, nullptr));
