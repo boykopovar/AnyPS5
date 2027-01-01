@@ -417,7 +417,7 @@ IsoWeek isoWeek(const GuestTm& time) {
 }
 
 template<typename TChar, typename TFormat>
-void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& time);
+void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& time, bool localePattern = false);
 
 struct ConversionFormats {
     std::string dateTime;
@@ -471,11 +471,11 @@ bool addConversion(FormatBuffer<TChar>& buffer, TFormatChar conversion, const Gu
     case 'b':
     case 'h': addText(buffer, tableName(time.tm_mon, MONTH_NAMES, MONTH_NAMES, 12)); return true;
     case 'B': addText(buffer, tableName(time.tm_mon, MONTH_FULL_NAMES, MONTH_NAMES, 12)); return true;
-    case 'c': formatTime(buffer, conversionFormats().dateTime.c_str(), time); return true;
+    case 'c': formatTime(buffer, conversionFormats().dateTime.c_str(), time, true); return true;
     case 'C': addNumber(buffer, time.tm_year / 100 + YEAR_BASE / 100, 100, "%02d"); return true;
     case 'd': addNumber(buffer, time.tm_mday, 100, "%02d"); return true;
     case 'D': formatTime(buffer, "%m/%d/%y", time); return true;
-    case 'x': formatTime(buffer, conversionFormats().date.c_str(), time); return true;
+    case 'x': formatTime(buffer, conversionFormats().date.c_str(), time, true); return true;
     case 'e': addNumber(buffer, time.tm_mday, 100, "%2d"); return true;
     case 'F': formatTime(buffer, "%Y-%m-%d", time); return true;
     case 'g': addNumber(buffer, twoDigitYear(isoWeek(time).year), 100, "%02d"); return true;
@@ -492,7 +492,7 @@ bool addConversion(FormatBuffer<TChar>& buffer, TFormatChar conversion, const Gu
     case 'S': addNumber(buffer, time.tm_sec, 100, "%02d"); return true;
     case 't': addText(buffer, "\t"); return true;
     case 'T': formatTime(buffer, "%H:%M:%S", time); return true;
-    case 'X': formatTime(buffer, conversionFormats().clock.c_str(), time); return true;
+    case 'X': formatTime(buffer, conversionFormats().clock.c_str(), time, true); return true;
     case 'u': addNumber(buffer, time.tm_wday == 0 ? 7 : time.tm_wday, 10, "%d"); return true;
     case 'U': addNumber(buffer, weekOfYear(time, 7), 100, "%02d"); return true;
     case 'V': addNumber(buffer, isoWeek(time).week, 100, "%02d"); return true;
@@ -528,7 +528,7 @@ bool addWideConversion(FormatBuffer<std::uint16_t>& buffer, TFormatChar conversi
 }
 
 template<typename TChar, typename TFormat>
-void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& time) {
+void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& time, bool localePattern) {
     using TFormatChar = std::remove_cvref_t<decltype(format[0])>;
     for (std::size_t index = 0; !buffer.full && !buffer.failed && format[index] != '\0'; ++index) {
         if (format[index] != '%' || format[index + 1] == '\0') {
@@ -537,6 +537,18 @@ void formatTime(FormatBuffer<TChar>& buffer, TFormat&& format, const GuestTm& ti
             continue;
         }
         ++index;
+        if (localePattern) {
+            if (format[index] == '-' && (format[index + 1] == 'd' || format[index + 1] == 'e' || format[index + 1] == 'm')) {
+                const auto field = format[++index] == 'm' ? static_cast<std::int64_t>(time.tm_mon) + 1 : time.tm_mday;
+                addNumber(buffer, field, 100, "%d");
+                continue;
+            }
+            if (format[index] == 'k' || format[index] == 'l') {
+                const auto hour = format[index] == 'k' ? time.tm_hour : (static_cast<std::int64_t>(time.tm_hour) + 11) % 12 + 1;
+                addNumber(buffer, hour, 100, "%2d");
+                continue;
+            }
+        }
         if (format[index] == 'E' || format[index] == 'O') {
             if (format[index + 1] == '\0') {
                 if constexpr (std::is_same_v<TFormatChar, char>) GuestFault_nid_no_patch("strftime");

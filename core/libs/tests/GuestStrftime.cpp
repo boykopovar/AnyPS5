@@ -128,18 +128,28 @@ void CheckHostDateConversions(const GuestTm& time) {
     const std::string clock = nl_langinfo_l(T_FMT, host);
     freelocale(host);
     setenv("ANYPS5_TIME_FORMAT", "host", 1);
-    if (Render("%c", time) != Render(dateTime.c_str(), time)) {
-        std::fprintf(stderr, "host %%c: expected the host D_T_FMT rendering\n");
-        correct = false;
-    }
-    if (Render("%x", time) != Render(date.c_str(), time)) {
-        std::fprintf(stderr, "host %%x: expected the host D_FMT rendering\n");
-        correct = false;
-    }
-    if (Render("%X", time) != Render(clock.c_str(), time)) {
-        std::fprintf(stderr, "host %%X: expected the host T_FMT rendering\n");
-        correct = false;
-    }
+    Check("guest flags in host mode", time, "%-d|%-e|%-m|%k|%l", "%-d|%-e|%-m|%k|%l");
+    const auto checkPatterns = [&](const GuestTm& value, const char* day, const char* month, const char* hour, const char* hour12) {
+        const auto expected = [&](std::string pattern) {
+            for (std::size_t i = 0; (i = pattern.find('%', i)) != std::string::npos; ++i) {
+                if (pattern.compare(i, 3, "%-d") == 0 || pattern.compare(i, 3, "%-e") == 0) pattern.replace(i, 3, day);
+                else if (pattern.compare(i, 3, "%-m") == 0) pattern.replace(i, 3, month);
+                else if (pattern.compare(i, 2, "%k") == 0) pattern.replace(i, 2, hour);
+                else if (pattern.compare(i, 2, "%l") == 0) pattern.replace(i, 2, hour12);
+                else if (pattern.compare(i, 2, "%%") == 0) ++i;
+            }
+            return Render(pattern.c_str(), value);
+        };
+        Check("host date and time", value, "%c", expected(dateTime).c_str());
+        Check("host date", value, "%x", expected(date).c_str());
+        Check("host clock", value, "%X", expected(clock).c_str());
+    };
+    checkPatterns(time, "2", "10", "13", " 1");
+    GuestTm early = time;
+    early.tm_mon = 1;
+    early.tm_mday = 19;
+    early.tm_hour = 0;
+    checkPatterns(early, "19", "2", " 0", "12");
     if (Render("%D", time) != "10/02/26") {
         std::fprintf(stderr, "host %%D: must stay %%m/%%d/%%y\n");
         correct = false;
@@ -166,7 +176,19 @@ void CheckAsctime(const char* name, const GuestTm& time, const char* expected) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "--host-fields") == 0) {
+        setenv("ANYPS5_TIME_FORMAT", "host", 1);
+        GuestTm time = MakeTime();
+        Check("host afternoon", time, "%c|%x|%X", "2|13| 1|%-d|%k|2.10.2026|13:05:09| 1:05:09 PM");
+        time.tm_mon = 1;
+        time.tm_mday = 19;
+        time.tm_hour = 0;
+        Check("host midnight", time, "%c|%x|%X", "19| 0|12|%-d|%k|19.2.2026| 0:05:09|12:05:09 AM");
+        return correct ? 0 : 1;
+    }
+#endif
     if (setenv_nid_postfix("TZ", "UTC+3", 1) != 0) return 1;
     tzset_nid_postfix();
     const GuestTm base = MakeTime();

@@ -1,0 +1,11 @@
+LC_TIME
+abday "Sun";"Mon";"Tue";"Wed";"Thu";"Fri";"Sat"
+day "Sunday";"Monday";"Tuesday";"Wednesday";"Thursday";"Friday";"Saturday"
+abmon "Jan";"Feb";"Mar";"Apr";"May";"Jun";"Jul";"Aug";"Sep";"Oct";"Nov";"Dec"
+mon "January";"February";"March";"April";"May";"June";"July";"August";"September";"October";"November";"December"
+am_pm "AM";"PM"
+d_t_fmt "%-e|%k|%l|%%-d|%%k"
+d_fmt "%-d.%-m.%Y"
+t_fmt "%k:%M:%S|%l:%M:%S %p"
+t_fmt_ampm "%I:%M:%S %p"
+END LC_TIME
