@@ -168,6 +168,46 @@ class AccessTests(unittest.TestCase):
         )
         self.assertEqual(findings(source), [])
 
+    def test_an_address_only_callee_does_not_report_its_addressed_argument(self):
+        source = (
+            "int APS5_VABI sceExampleLookup(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleValue(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMixed(Info* info) { return info->size + (FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 1 : 0); }\n"
+            "int APS5_VABI sceExampleOther(Info* info) { return SomeChecker(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMemberCall(Info* info) { return info->checker(&info->bitmap); }\n"
+            "int APS5_VABI sceExampleSpace(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch (&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleNewline(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch\n (&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleComment(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch/*gap*/(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleValue", "info", ["member"]),
+            ("sceExampleMixed", "info", ["member"]),
+            ("sceExampleOther", "info", ["member"]),
+            ("sceExampleMemberCall", "info", ["member"]),
+        ])
+
+    def test_a_shadowed_address_only_name_keeps_the_exemption_off(self):
+        source = (
+            "int APS5_VABI sceExampleLambda(Info* info) { auto FreeTypeIsRegisteredBitmap_nid_no_patch = [](void*) { return 1; };\n"
+            "  return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap); }\n"
+            "int APS5_VABI sceExampleParameter(Info* info, bool (*FreeTypeIsRegisteredBitmap_nid_no_patch)(const void*)) {\n"
+            "  return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleLambda", "info", ["member"]),
+            ("sceExampleParameter", "info", ["member"]),
+        ])
+
+    def test_an_address_only_name_from_a_macro_keeps_the_exemption_off(self):
+        text = guest_pointer_audit.source_code(
+            "#define FreeTypeIsRegisteredBitmap_nid_no_patch(p) (*(p))\n"
+            "int APS5_VABI sceExampleMacro(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+        )
+        helpers = guest_pointer_audit.Helpers([], macros=("FreeTypeIsRegisteredBitmap_nid_no_patch",))
+        entries = [(entry["function"], entry["parameter"], entry["kinds"])
+                   for entry in guest_pointer_audit.audit_text(text, helpers, "Export.cpp")]
+        self.assertEqual(entries, [("sceExampleMacro", "info", ["member"])])
+
     def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
         source = (
             "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
@@ -556,6 +596,40 @@ class SafeCopyWrapperTests(unittest.TestCase):
             with mock.patch.object(guest_pointer_audit, "ROOT", root), mock.patch.object(guest_pointer_audit, "PRX", root / "core" / "libs" / "prx"):
                 return [(entry["function"], entry["parameter"], entry["kinds"])
                         for entry in guest_pointer_audit.audit([root / "core" / "libs" / "prx" / "libSceExample"], follow_helpers=follow_helpers)]
+
+    def test_a_template_qualified_address_only_name_keeps_the_exemption_off(self):
+        source = (
+            "int APS5_VABI sceExampleMemberTemplate(Info* info) { Checker checker{}; return checker.template FreeTypeIsRegisteredBitmap_nid_no_patch<int>(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMemberTemplatePlain(Info* info) { Checker checker{}; return checker.template FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleMemberTemplateArrow(Info* info) { Checker* checker = nullptr; return checker->template FreeTypeIsRegisteredBitmap_nid_no_patch<int>(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleTemplateCall(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch<int>(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleMemberTemplate", "info", ["member"]),
+            ("sceExampleMemberTemplatePlain", "info", ["member"]),
+            ("sceExampleMemberTemplateArrow", "info", ["member"]),
+            ("sceExampleTemplateCall", "info", ["member"]),
+        ])
+
+    def test_a_namespace_qualified_address_only_name_keeps_the_exemption_off(self):
+        source = (
+            "int APS5_VABI sceExampleQualified(Info* info) { return Other::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleGlobal(Info* info) { return ::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleNested(Info* info) { return Other::Inner::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleQualified", "info", ["member"]),
+            ("sceExampleNested", "info", ["member"]),
+        ])
+
+    def test_an_object_like_macro_named_like_an_address_only_callee_is_not_exempt(self):
+        files = {
+            "libSceExample/Export.cpp": (
+                "#define FreeTypeIsRegisteredBitmap_nid_no_patch Reader\n"
+                "int APS5_VABI sceExampleMacro(Info* info) { return FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            ),
+        }
+        self.assertEqual(self.audit_files(files), [("sceExampleMacro", "info", ["member"])])
 
     def test_safe_wrapper_addressed_field_and_index_are_not_reported(self):
         files = {
