@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/src/DomTree.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <string>
@@ -14,6 +15,6 @@ struct SheetFiles {
 };
 
 SheetFiles FilesOfSheet(const WtfAbi::String& text);
-bool MayChangeStyle(const WtfAbi::String& text);
+bool MayChangeStyle(const WtfAbi::String& text, Dom::Document& document);
 
 }  // namespace NKWebKit

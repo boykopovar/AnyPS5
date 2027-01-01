@@ -31,12 +31,14 @@
 #include "prx/libSceNKWebKit/src/SheetImports.hpp"
 
 #include "prx/libSceNKWebKit/src/CssSelectorParser.hpp"
+#include "prx/libSceNKWebKit/src/CssSelectorQuery.hpp"
 #include "prx/libSceNKWebKit/src/CssTokenizer.hpp"
 #include "prx/libSceNKWebKit/src/DocumentFiles.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/UnitText.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
@@ -135,34 +137,78 @@ bool HasDeclaration(TokenRange block) {
     return false;
 }
 
-bool MayChangeStyle(TokenRange range, bool applies, int depth) {
-    constexpr int kDeepestMedia = 64;
-    if (depth > kDeepestMedia) return true;
-    while (!range.AtEnd()) {
-        const auto type = range.Peek().Type();
-        if (type == TokenType::Whitespace || type == TokenType::CommentOpen || type == TokenType::CommentClose) {
-            range.Consume();
-            continue;
-        }
-        const bool isAtRule = type == TokenType::AtKeyword;
-        const auto name = isAtRule ? range.ConsumeIncludingWhitespace().Value() : Css::TextView();
-        const auto* start = range.Begin();
-        while (!range.AtEnd() && range.Peek().Type() != TokenType::LeftBrace && !(isAtRule && range.Peek().Type() == TokenType::Semicolon)) range.ConsumeComponentValue();
-        const TokenRange prelude(start, range.Begin());
-        if (range.AtEnd()) return false;
-        if (range.Peek().Type() == TokenType::Semicolon) {
-            range.Consume();
-            continue;
-        }
-        const auto block = range.ConsumeBlock();
-        if (isAtRule && EqualsIgnoringAsciiCase(name, "media")) {
-            if (MayChangeStyle(block, applies && MayApply(prelude), depth + 1)) return true;
-        } else if (isAtRule ? IsStyledByBlockRule(name, prelude) : applies && HasDeclaration(block) && Css::SelectorParser::Parse(prelude, {}).First()) {
-            return true;
+bool IsNamePart(const Css::Selector& part) {
+    return part.Match() == Css::MatchType::Tag || part.Match() == Css::MatchType::Id || part.Match() == Css::MatchType::Class;
+}
+
+bool HasOnlyNames(const Css::SelectorList& list) {
+    for (const auto* selector = list.First(); selector; selector = Css::SelectorList::NextInList(selector)) {
+        for (const auto* part = selector; part; part = part->Next()) {
+            if (!IsNamePart(*part)) return false;
         }
     }
-    return false;
+    return true;
 }
+
+class StyleChange {
+public:
+    explicit StyleChange(Dom::Document& document) : document(document) {
+        context.isQuirky = Dom::InQuirksMode(document);
+        for (const auto* node = Dom::FirstChild(document); node; node = Dom::NextInTree(*node, nullptr)) ++nodes;
+    }
+
+    bool IsMadeBy(TokenRange range, bool applies, int depth) {
+        constexpr int kDeepestMedia = 64;
+        if (depth > kDeepestMedia) return true;
+        bool mayNameLayers = depth == 0;
+        while (!range.AtEnd()) {
+            const auto type = range.Peek().Type();
+            if (type == TokenType::Whitespace || type == TokenType::CommentOpen || type == TokenType::CommentClose) {
+                range.Consume();
+                continue;
+            }
+            const bool isAtRule = type == TokenType::AtKeyword;
+            const auto name = isAtRule ? range.ConsumeIncludingWhitespace().Value() : Css::TextView();
+            const auto* start = range.Begin();
+            while (!range.AtEnd() && range.Peek().Type() != TokenType::LeftBrace && !(isAtRule && range.Peek().Type() == TokenType::Semicolon)) range.ConsumeComponentValue();
+            const TokenRange prelude(start, range.Begin());
+            if (range.AtEnd() || range.Peek().Type() == TokenType::Semicolon) {
+                range.Consume();
+                if (isAtRule && EqualsIgnoringAsciiCase(name, "layer") && IsLayerList(prelude) && !mayNameLayers && ProgramWebKitVersion() != WebKitVersion::V610) return true;
+                if (isAtRule && endsLayerNames(name, prelude)) mayNameLayers = false;
+                continue;
+            }
+            const auto block = range.ConsumeBlock();
+            if (isAtRule && EqualsIgnoringAsciiCase(name, "media")) {
+                if (IsMadeBy(block, applies && MayApply(prelude), depth + 1)) return true;
+                mayNameLayers = false;
+            } else if (isAtRule) {
+                if (IsStyledByBlockRule(name, prelude)) return true;
+            } else if (const auto selectors = Css::SelectorParser::Parse(prelude, context); !selectors.IsEmpty()) {
+                if (applies && HasDeclaration(block) && mayMatchElement(selectors)) return true;
+                mayNameLayers = false;
+            }
+        }
+        return false;
+    }
+
+private:
+    static bool endsLayerNames(const Css::TextView& name, TokenRange prelude) {
+        return EqualsIgnoringAsciiCase(name, "import") ? ConsumeStringOrAddress(prelude).has_value() : EqualsIgnoringAsciiCase(name, "namespace") && IsNamespace(prelude);
+    }
+
+    bool mayMatchElement(const Css::SelectorList& selectors) {
+        constexpr std::size_t kMostSteps = 2000000;
+        if (!HasOnlyNames(selectors) || steps > kMostSteps) return true;
+        steps += nodes;
+        return !Css::FindElements(document, selectors, true).empty();
+    }
+
+    Dom::Document& document;
+    Css::SelectorContext context;
+    std::size_t nodes{};
+    std::size_t steps{};
+};
 
 class RuleReader {
 public:
@@ -262,9 +308,9 @@ SheetFiles FilesOfSheet(const WtfAbi::String& text) {
     return files;
 }
 
-bool MayChangeStyle(const WtfAbi::String& text) {
+bool MayChangeStyle(const WtfAbi::String& text, Dom::Document& document) {
     const Css::Tokenizer tokenizer(text);
-    return MayChangeStyle(tokenizer.Range(), true, 0);
+    return StyleChange(document).IsMadeBy(tokenizer.Range(), true, 0);
 }
 
 }  // namespace NKWebKit

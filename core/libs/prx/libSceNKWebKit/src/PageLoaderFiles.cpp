@@ -615,10 +615,10 @@ void PageLoader::webPageEndFile(const Load& load, const File& file, bool hasFail
     auto uses = std::exchange(file->uses, {});
     load->files->End(file);
     for (auto& use : uses) {
-        const bool isAlternate = use.isAlternate, isInactive = use.isInactive;
+        const bool isInactive = use.isInactive;
         const auto mayChangeStyle = use.mayChangeStyle;
         if (!hasFailed) webPageReadSheet(load, *file, std::move(use));
-        if (!isAlternate && (!isInactive || *mayChangeStyle)) load->files->hasNewStyle = true;
+        if (!isInactive || *mayChangeStyle) load->files->hasNewStyle = true;
     }
     if (wasTracked) webPageTellNetworkRequests();
     webPageCheckFiles(load);
@@ -645,7 +645,7 @@ void PageLoader::webPageReadSheet(const Load& load, const PageFile& file, SheetU
 void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& text, const WtfAbi::URL& base, const std::u16string& charset, const SheetUse& use) {
     const auto sheet = WtfAbi::MakeString(text);
     const auto named = FilesOfSheet(sheet);
-    if (use.isInactive && !use.isAlternate && MayChangeStyle(sheet)) *use.mayChangeStyle = true;
+    if (use.isInactive && !use.isAlternate && MayChangeStyle(sheet, load->content->Document())) *use.mayChangeStyle = true;
     if (named.mayImportMore) Stop("a sheet whose @import follows a rule that may not be valid");
     const auto* const encoding = QueryEncodingOf(charset);
     for (const auto& address : named.imports) {
