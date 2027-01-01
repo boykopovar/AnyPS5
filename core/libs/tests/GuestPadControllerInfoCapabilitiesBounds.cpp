@@ -122,14 +122,8 @@ int main() {
     Require(threwExtensionReport);
 
     Require(scePadGetCapability(0, nullptr) == errorInvalidArg);
-    bool threwCapability = false;
-    try {
-        std::uint32_t c = 0;
-        scePadGetCapability(0, &c);
-    } catch (const std::runtime_error&) {
-        threwCapability = true;
-    }
-    Require(threwCapability);
+    std::uint32_t capability = 7;
+    Require(scePadGetCapability(0, &capability) == static_cast<int>(0x803b0003) && capability == 7);
 
     bool threwLicense = false;
     try {

@@ -56,6 +56,9 @@ int main() {
     Require(scePadTrackerReadState(1, nullptr) == kErrInvalidArg);
     Require(scePadTrackerReadState(1, state.data()) == kErrHandleNotFound);
     Require(state[0] == 0x5a && state[0x17] == 0x5a);
+    Require(scePadTrackerReadState(0, state.data()) == 0);
+    for (const std::uint8_t value : state) Require(value == 0);
+    Require(scePadTrackerReadState(0, reinterpret_cast<void*>(0x10)) == kErrInvalidArg);
     Require(scePadTrackerTerm() == 0);
     Require(scePadTrackerTerm() == kErrNotInitialized);
     Require(scePadTrackerInit(memoryA, memoryB, 0, 0) == 0);

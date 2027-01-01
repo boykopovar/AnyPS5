@@ -1,0 +1,27 @@
+# libScePad
+
+## change [scePadGetIdleCount, scePadGetControllerIdleCount]
+
+- [scePadGetIdleCount, scePadGetControllerIdleCount](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - measured in a payload process on a PS5 (firmware 13.60) with one DualSense: `GetIdleCount` answers microseconds and rises by one second per second while the controller rests, with the same clock for an unknown user id, and `GetControllerIdleCount` takes a device id and answers 0x803b0004 for a DualSense, 0x803b0003 for an unknown id, output untouched. Which inputs reset the clock is not measured: here it is a button, a trigger, a touch or a stick more than 13 from its centre on any port, a held one keeps it at 0, scripted and command-file input is checked only when the title reads (a press that starts and ends between two reads does not count, and a hold counts until the read after its end), motion does not count, and it starts with the process
+
+## change [scePadGetCapability, scePadGetDeviceId, scePadGetDeviceInfo, scePadGetActiveTime]
+
+- [Pad device ids](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - a PS5 (firmware 13.60, payload process) gave a DualSense ids such as 0x30300 and 0x70301, and the 13.60 module keeps the id the driver reports for a handle and passes it to the same request as `scePadGetDeviceInfo`. Here the controller of port n is 0x10300 + n while it is connected, and the number does not change on a reconnection as it does on the console. `scePadGetDeviceId` answers it for a handle with a connected controller, `PAD_OK` with -1 for a valid handle without one, and `INVALID_HANDLE` with -1 for an unknown handle. The module updates a handle on reads, so its answer before the first read may differ
+
+## change [scePadGetDeviceInfo, GetCapability, GetVersionInfo,
+
+- [scePadGetDeviceInfo, GetCapability, GetVersionInfo, GetIdleCount, GetControllerIdleCount, GetActiveTime, SetPS4BcVibrationMode, GetInfoByPortType, GetExtensionUnitInfo, ReadHistory and OpenExt2](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - checks and their order follow @BunnyFl's [13.42 disassembly](https://github.com/boykopovar/AnyPS5/issues/15087#issuecomment-6580925450) of `libScePad.sprx`, not a console. Past them the last five ask the driver, so they throw; a closed device fd counts as uninitialised. `GetInfoByPortType` checks a null output, then initialisation, then the type (0 or 2). `GetIdleCount` returns 0 before `scePadInit`, and `GetActiveTime` clears its output first. `ReadHistory`'s third argument is a byte size (0x960), and `OpenExt2(int32 userId, int32, const void*)` requires 0x10 in its unexplained middle argument. `GetExtensionUnitInfo`'s second-flag check (0x80920101) isn't modelled.
+
+## change [libScePad feature toggles]
+
+- [libScePad feature toggles](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - undocumented family, so the ladder is inferred. `scePadDisableActiveProfileChange` and its device-id variant, the controller and profile indicators, the tracking-LED battery saver, transport buttons, auto detect, USB connection and play/pause emulation validate initialization (unmeasured) and the handle where one is taken, and then throw when the call requests the change, treating the restore-to-default direction as a no-op; the indicators have no no-change direction and always throw. `scePadDisableDataConversion` and `scePadEnablePs4CompatibleMode` follow the `scePadSetAngularVelocityBiasCorrectionState` precedent the same way. For `scePadEnableSpecificDeviceClass`, firmware 13.42's libScePad.sprx (disassembly, not a console) accepts only class 9: every other class gets INVALID_ARG, and class 9 returns `PAD_OK` without effect: its flag matters only for `054c:0bb2`, never reported here
+
+## change [libScePad internal data and device control]
+
+- [libScePad internal data and device control](../../../core/libs/prx/libScePad/Export.cpp) - kernel-owned telemetry, Lotus-button and update payload fields remain unresolved. Lotus-button parameter units and the three blinking byte meanings are unknown. Port information occupies 152 bytes; history records occupy 72 bytes; Leonardo unique data occupies 24 bytes. Their complete field semantics remain unresolved.
+
+## add Unknown function info
+
+- [Answers for a DualSense device id](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - `scePadGetDeviceInfo`, `GetVersionInfo`, `GetCapability`, `GetUsbDetectionState`, `GetAstonModel`, `GetActiveTime`, `GetControllerTypeLeonardo` and `GetProfileInfo` answer as a PS5 (firmware 13.60, payload process) did for a DualSense on Bluetooth, with this library's placeholder address, whatever the host controller is. Over USB the console gives USB state 3, bus 0 and bytes 0x16 to 0x1a of the information 3, 2, 2, 2, 2. An unknown id gets 0x803b0003, or `DEVICE_NOT_CONNECTED` from the USB state and the profile, output untouched. `GetActiveTime` answers 0 for any id; types above 3 and profiles above 3 are not measured. The meaning of the capability bits and the reserved bytes is unknown. Closes when: an Edge or Access controller is measured
+
+- [scePadVrControllerGetPhysicalUsbConnectionStatus](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - answers `PAD_OK` and four zero bytes, as a PS5 (firmware 13.60, payload process) without PS VR2 controllers did. The meaning of the bytes and the answer with one on a cable are not measured

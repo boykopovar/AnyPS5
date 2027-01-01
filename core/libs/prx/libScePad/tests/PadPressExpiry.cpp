@@ -273,6 +273,60 @@ void CheckPhysicalCapacity(int capacity) {
     }
 }
 
+void ExpectIdle(const char* name, std::uint64_t expected) {
+    const auto idle = Pad::IdleTime();
+    if (idle == expected) return;
+    ++failures;
+    std::fprintf(stderr, "%s: expected idle time %llu, got %llu\n", name, static_cast<unsigned long long>(expected), static_cast<unsigned long long>(idle));
+}
+
+void CheckScriptIdleTime() {
+    const auto origin = nowUs;
+    const auto read = [&](std::uint64_t ms) {
+        nowUs = origin + ms * 1000;
+        Pad::ReadState();
+    };
+    read(0);
+    read(150);
+    ExpectIdle("scripted press", 0);
+    nowUs += 1000000;
+    ExpectIdle("scripted hold between reads", 0);
+    read(5050);
+    ExpectIdle("scripted hold", 0);
+    read(5200);
+    ExpectIdle("scripted release", 0);
+    read(5700);
+    ExpectIdle("after the release", 500000);
+    read(6500);
+    ExpectIdle("scripted stick", 0);
+    read(7100);
+    read(8500);
+    ExpectIdle("scripted stick near its centre", 1400000);
+    Publish(0, 0, 0, true);
+    read(9500);
+    ExpectIdle("scripted press during captured input", 2400000);
+    Publish(0);
+    read(10500);
+    read(11100);
+    ExpectIdle("scripted press after captured input", 0);
+    Publish(0, 0, 0, true);
+    nowUs += 500000;
+    ExpectIdle("scripted hold when input is captured, without a read", 500000);
+    Publish(0);
+    read(12500);
+    read(13100);
+    ExpectIdle("scripted press before a disconnection", 0);
+    PadSetPortConnected_nid_postfix(0, false);
+    nowUs += 500000;
+    ExpectIdle("scripted hold after a disconnection, without a read", 500000);
+    PadSetPortConnected_nid_postfix(1, true);
+    Publish(Cross, 0, 0, false, 1);
+    nowUs += 500000;
+    PadSetPortConnected_nid_postfix(1, false);
+    nowUs += 200000;
+    ExpectIdle("held button at a disconnection", 200000);
+}
+
 void CheckCommandTimestamps() {
     constexpr auto path = "pad-cmd-times.commands";
     auto* file = std::fopen(path, "w");
@@ -624,6 +678,10 @@ int main(int argc, char** argv) {
     Pad::Initialize();
     if (argc == 2 && std::string_view(argv[1]) == "commands") {
         CheckCommandTimestamps();
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "idle") {
+        CheckScriptIdleTime();
         return failures == 0 ? 0 : 1;
     }
     if (argc == 4) { CheckPhysicalTimeline(); return failures == 0 ? 0 : 1; }

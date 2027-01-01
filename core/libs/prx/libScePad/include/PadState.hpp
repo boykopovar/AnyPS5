@@ -104,6 +104,7 @@ void SetAngularVelocityBiasCorrection(int port, bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
 PadConnection Connection(int port);
+std::uint64_t IdleTime();
 bool IsPortOpen(int port);
 bool OpenPort(int port);
 void ClosePort(int port);
