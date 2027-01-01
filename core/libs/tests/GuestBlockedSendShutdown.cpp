@@ -106,6 +106,24 @@ static void CheckShutdown(Call call, int how) {
     Require(close_nid_postfix(connection.socket) == 0);
 }
 
+static void CheckEmpty() {
+    const auto connection = ConnectFull();
+    std::atomic<bool> returned{false};
+    std::thread closing([&] {
+        for (int slice = 0; slice < 300 && !returned.load(); ++slice) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        Require(close_nid_postfix(connection.peer) == 0);
+    });
+    const auto started = Clock::now();
+    const auto sent = send_nid_postfix(connection.socket, Block().data(), 0, 0);
+    const auto sentTo = sendto_nid_postfix(connection.socket, Block().data(), 0, 0, nullptr, 0);
+    const auto waited = Clock::now() - started;
+    returned.store(true);
+    closing.join();
+    Require(sent == 0 && sentTo == 0);
+    Require(waited < std::chrono::seconds(2));
+    Require(close_nid_postfix(connection.socket) == 0);
+}
+
 static void CheckDrained(Call call) {
     const auto connection = ConnectFull();
     const auto expected = connection.queued + static_cast<std::int64_t>(Block().size());
@@ -134,5 +152,7 @@ int main() {
         CheckShutdown(call, 2);
         CheckDrained(call);
     }
+    g_call = "an empty send";
+    CheckEmpty();
     return 0;
 }
