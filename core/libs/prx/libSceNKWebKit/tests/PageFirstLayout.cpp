@@ -44,6 +44,7 @@ const std::string kPrint = "rel=stylesheet media=print";
 std::vector<Row> Rows() {
     const auto print = Sheets(kPrint), active = Sheets("rel=stylesheet"), other = Sheets("rel='alternate stylesheet' title=x");
     const auto little = "<p>" + Letters(kLittleText), much = "<p>" + Letters(kLittleText + 1);
+    const std::string policy = "<meta http-equiv=Content-Security-Policy content='style-src http:'>";
     return {
         {print + little, false, true, false},
         {print + much, true, true, true},
@@ -80,6 +81,9 @@ std::vector<Row> Rows() {
         {"<body>" + active + "<frameset></frameset>", false, false, false},
         {print + "<body style='color: red; Opacity : 0.0 !important'>" + much, false, false, false},
         {print + "<body style=opacity:0%>" + much, false, false, false},
+        {policy + print + "<body style=opacity:0>" + much, true, true, true},
+        {policy + print + little + "<p style=display:none>" + Letters(50), true, true, true},
+        {policy + print + little + "<p hidden style=display:block>" + Letters(50), false, true, false},
         {print + "<body style='fill-opacity: 0; opacity: 0; opacity: .5'>" + much, true, true, true},
         {print + "<body style='fill-opacity: 0'>" + much, true, true, true},
         {"<head hidden>" + active + "</head>" + much, false, false, false},
@@ -117,7 +121,7 @@ void TestManyComments() {
     std::string page = "<!doctype html>" + Sheets(kPrint) + "<body style='";
     for (int count = 0; count < 2000000; ++count) page += "/**/";
     page += "opacity:0'><p>" + Letters(kLittleText + 1);
-    DocumentReader reader({{}, {}, Dom::ParseUrl({}, WtfAbi::MakeString(u"http://a.test/")), true, u"text/html"}, {{}, false, true}, nullptr, "First layout tests");
+    DocumentReader reader({{}, {}, Dom::ParseUrl({}, WtfAbi::MakeString(u"http://a.test/")), true, u"text/html"}, {{}, false, true, true}, nullptr, "First layout tests");
     reader.Read(std::vector<std::uint8_t>(page.begin(), page.end()), true);
     PageFiles files("First layout tests", 1);
     AddSheets(files, files.finder.FindNew(reader.TakePlacedElements()));
@@ -130,7 +134,7 @@ void TestFirstLayout() {
         const std::string page = "<!doctype html>" + row.body;
         const std::vector<std::uint8_t> bytes(page.begin(), page.end());
         for (const bool isReading : {false, true}) {
-            DocumentReader reader({{}, {}, Dom::ParseUrl({}, WtfAbi::MakeString(u"http://a.test/")), true, u"text/html"}, {{}, false, true}, nullptr, "First layout tests");
+            DocumentReader reader({{}, {}, Dom::ParseUrl({}, WtfAbi::MakeString(u"http://a.test/")), true, u"text/html"}, {{}, false, true, true}, nullptr, "First layout tests");
             reader.Read(bytes, true);
             PageFiles files("First layout tests", 1);
             AddSheets(files, files.finder.FindNew(reader.TakePlacedElements()));

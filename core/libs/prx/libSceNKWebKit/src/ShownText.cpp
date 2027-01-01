@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/src/ShownText.hpp"
 
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/UnitText.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -62,6 +63,7 @@ std::u16string WithoutComments(std::u16string_view text) {
 }
 
 std::optional<std::u16string> ValueInStyle(const Element& element, std::u16string_view property, bool (*isValid)(std::u16string_view)) {
+    if (Dom::IsStyleRefused(element, Dom::StyleSource::Attribute)) return std::nullopt;
     const auto style = WithoutComments(Lowered(ValueOf(element, NodeName::styleAttr)));
     bool isImportant = false;
     std::optional<std::u16string> value;
