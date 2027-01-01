@@ -17,7 +17,9 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -203,6 +205,7 @@ void NKWebKit::WtfAbi::AppendQuotedJSONString(StringBuilder& builder, const Stri
 
 void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& argument) {
     if (!self) throw std::invalid_argument("null WTF::StringBuilder");
+    static_cast<void>(ReadGuest(reinterpret_cast<const std::array<std::byte, sizeof(StringBuilder)>*>(self), __func__));
     NKWebKit::WtfAbi::StringBuilderScope scope(*self);
     AppendQuotedJSONStringChecked(scope.builder, &argument == &self->string ? scope.builder.string : argument, __func__);
 }
