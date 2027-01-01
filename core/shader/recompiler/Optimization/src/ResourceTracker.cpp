@@ -2796,12 +2796,41 @@ private:
         }
         std::array<bool, 2> split {};
         const auto phis = CollectHandlePhis(handles, handleCount, split, foldedImage);
-        if (phis.empty()) {
+        bool laneChoice = false;
+        for (std::uint32_t slot = foldedImage ? 1u : 0u; slot < handleCount; slot++) {
+            if (!split[slot] && RefusedLaneChoice(inst, *handles[slot])) {
+                split[slot] = true;
+                laneChoice = true;
+            }
+        }
+        if (!laneChoice && phis.empty()) {
             return;
         }
-        if (!SplitDescriptorEdges(inst, handles, split, handleCount, phis)) {
-            SplitDescriptorWeb(inst, handles, split, handleCount, foldedImage);
+        if (laneChoice || !SplitDescriptorEdges(inst, handles, split, handleCount, phis)) {
+            SplitDescriptorWeb(inst, handles, split, handleCount, foldedImage, laneChoice);
         }
+    }
+
+    bool RefusedLaneChoice(const IrValue& inst, const IrValue& handle) {
+        if (std::ranges::none_of(handle.Arguments(), [](const IrValue* dword) { return SelectsPerLane(*dword->Resolve(), true); })) {
+            return false;
+        }
+        const bool sampler = handle.Opcode() == IrOpcode::GetSamplerResource;
+        const auto index = inst.Flags<MemoryFlags>().index;
+        const auto& memoryInfo = m_program.Resources().memoryInfo;
+        const bool sampleAdjust = index < memoryInfo.size() && (memoryInfo[index].imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u;
+        DescriptorSource descriptor;
+        MakeSource(handle, sampler ? 4u : 8u, sampler, sampler && sampleAdjust, descriptor);
+        std::uint32_t badDword = 0;
+        return !ValidateSource(descriptor, badDword);
+    }
+
+    static bool ReadsLane(const IrValue& value, bool laneChoice) {
+        return value.Opcode() == IrOpcode::ReadFirstLane || (laneChoice && LaneRead(value));
+    }
+
+    static bool SelectsPerLane(const IrValue& value, bool laneChoice) {
+        return value.Opcode() == IrOpcode::SelectU32 || ReadsLane(value, laneChoice);
     }
 
     bool SplitDescriptorEdges(IrValue& inst, const std::array<IrValue*, 2>& handles, const std::array<bool, 2>& split, std::uint32_t handleCount, const std::vector<IrValue*>& phis, FirstLane lane = {}) {
@@ -2957,6 +2986,7 @@ private:
         static constexpr std::size_t maxArms = 64u;
         static constexpr std::uint32_t foldedArm = 0xffffffffu;
         std::string failure;
+        bool laneChoice = false;
         bool foldedValue = false;
         std::vector<std::vector<IrValue*>> arms;
         std::map<std::pair<std::vector<IrValue*>, WebLanes>, IrValue*> selectors;
@@ -3046,7 +3076,7 @@ private:
         IrValue* lane = nullptr;
         std::size_t laneOrder = 0;
         for (IrValue* value : tuple) {
-            if (value->Opcode() != IrOpcode::SelectU32 && value->Opcode() != IrOpcode::ReadFirstLane) {
+            if (!SelectsPerLane(*value, web.laneChoice)) {
                 continue;
             }
             const auto found = web.order.find(value->Parent());
@@ -3069,7 +3099,7 @@ private:
         }
         if (phi == tuple.end()) {
             if (std::ranges::any_of(tuple, [](IrValue* value) { return Detail::HoldsFoldableValue(value, phiSearchDepth); })) {
-                if (StrictDescriptorWebs()) {
+                if (web.laneChoice || StrictDescriptorWebs()) {
                     return GiveUp(web, "a descriptor dword depends on the program counter, EXEC, a lane mask, the lane index or texels");
                 }
                 web.foldedValue = true;
@@ -3077,7 +3107,7 @@ private:
             }
             for (IrValue* value : tuple) {
                 if (Rematerialize(value, position, false, descriptorDwordDepth) == nullptr) {
-                    if (StrictDescriptorWebs()) {
+                    if (web.laneChoice || StrictDescriptorWebs()) {
                         return GiveUp(web, "a descriptor dword is not rebuilt from user data, the SRT and uniform operations before the read (" + RebuildBlocker(value, phiSearchDepth) + ")");
                     }
                     web.foldedValue = true;
@@ -3195,7 +3225,7 @@ private:
                 } else {
                     armLanes.varying[index] = true;
                 }
-            } else if (value->HasImmediate() || LaneInvariantDword(*value) || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || (EarlierPhi(*value, block, web) && (sameLanes || !lanes.varying[index]))) {
+            } else if (value->HasImmediate() || LaneInvariantDword(*value) || (select && !value->IsPhi() && !ReadsLane(*value, web.laneChoice)) || (EarlierPhi(*value, block, web) && (sameLanes || !lanes.varying[index]))) {
                 left.push_back(value);
                 if (select) {
                     right.push_back(value);
@@ -3243,7 +3273,7 @@ private:
         return &node;
     }
 
-    void SplitDescriptorWeb(IrValue& inst, const std::array<IrValue*, 2>& handles, const std::array<bool, 2>& split, std::uint32_t handleCount, bool foldedImage) {
+    void SplitDescriptorWeb(IrValue& inst, const std::array<IrValue*, 2>& handles, const std::array<bool, 2>& split, std::uint32_t handleCount, bool foldedImage, bool laneChoice) {
         std::vector<IrValue*> tuple;
         std::array<std::size_t, 2> offsets {};
         for (std::uint32_t slot = 0; slot < handleCount; slot++) {
@@ -3253,8 +3283,9 @@ private:
             }
         }
         DescriptorWeb web;
+        web.laneChoice = laneChoice;
         IrValue* selector = WebSelector(tuple, {nullptr, std::vector<bool>(tuple.size(), false)}, web, inst);
-        const bool firstLane = (selector == nullptr || web.arms.empty() || web.foldedValue) && SplitFirstLaneEdges(inst, handles, split, handleCount, foldedImage);
+        const bool firstLane = !laneChoice && (selector == nullptr || web.arms.empty() || web.foldedValue) && SplitFirstLaneEdges(inst, handles, split, handleCount, foldedImage);
         const bool select = !firstLane && selector != nullptr && !web.arms.empty() && (web.arms.size() > 1u || web.foldedValue);
         if (select) {
             for (const auto& [block, phi] : web.phis) {

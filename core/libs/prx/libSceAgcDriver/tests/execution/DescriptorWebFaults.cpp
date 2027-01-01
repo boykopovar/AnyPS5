@@ -300,6 +300,24 @@ alignas(256) constexpr std::array<std::uint32_t, 35> NestedReadOtherExecLaterBlo
     0x7e16021du, 0x020e1609u, 0x7d8a0080u, 0x7e14021cu, 0x02041408u, 0xbf068010u, 0xbf850001u, 0x7e04021cu, 0xbf068010u, 0xbf850001u, 0xbf800000u, 0xbea43c6au,
     0x7e4c0507u, 0xbefe0324u, 0x7e060226u, 0x7e100502u, 0x7e120503u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
 
+alignas(256) constexpr std::array<std::uint32_t, 43> LaneChoiceCode{
+    0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xf40c0800u, 0xfa000060u, 0xbf8cc07fu, 0x36140081u,
+    0x7d881410u, 0x7e040220u, 0x02040408u, 0x7e060221u, 0x02060609u, 0x7e080222u, 0x0208080au, 0x7e0a0223u, 0x020a0a0bu, 0x7e0c0224u, 0x020c0c0cu, 0x7e0e0225u,
+    0x020e0e0du, 0x7e100226u, 0x0210100eu, 0x7e120227u, 0x0212120fu, 0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u,
+    0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 52> NumberedLaneChoiceCode{
+    0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xf40c0800u, 0xfa000060u, 0xbf8cc07fu, 0x36140081u,
+    0x7d881410u, 0x7e040220u, 0x02040408u, 0x7e060221u, 0x02060609u, 0x7e080222u, 0x0208080au, 0x7e0a0223u, 0x020a0a0bu, 0x7e0c0224u, 0x020c0c0cu, 0x7e0e0225u,
+    0x020e0e0du, 0x7e100226u, 0x0210100eu, 0x7e120227u, 0x0212120fu, 0xbe91137eu, 0xd7600008u, 0x00002302u, 0xd7600009u, 0x00002303u, 0xd760000au, 0x00002304u,
+    0xd760000bu, 0x00002305u, 0xd760000cu, 0x00002306u, 0xd760000du, 0x00002307u, 0xd760000eu, 0x00002308u, 0xd760000fu, 0x00002309u, 0xf09c0f08u, 0x00a20000u,
+    0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
+alignas(256) constexpr std::array<std::uint32_t, 32> SamplerLaneChoiceCode{
+    0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xbf8cc07fu, 0x36140081u, 0x7d881410u, 0x7e040286u,
+    0x02040414u, 0x7e060280u, 0x02060615u, 0x7e080280u, 0x02080816u, 0x7e0a0280u, 0x020a0a17u, 0x7e0002ffu, 0x3fc00000u, 0x7e020280u, 0x7e280502u, 0x7e2a0503u,
+    0x7e2c0504u, 0x7e2e0505u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+
 template <std::size_t CodeWords>
 void RequireTexels(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t first, std::uint32_t second, const std::string& name) {
     for (const auto& [selector, texel] : {std::pair{0u, first}, std::pair{1u, second}}) {
@@ -395,6 +413,9 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     RequireTexels(device, NestedReadSameExecCode, FirstTexel, SecondTexel, "a lane read of a per-lane dword beside a lane read under the same EXEC");
     RequireRefused(device, NestedReadOtherExecCode, "a lane read of a per-lane dword beside a lane read under another EXEC");
     RequireRefused(device, NestedReadOtherExecLaterBlockCode, "a lane read of a per-lane dword of an earlier block beside a lane read under another EXEC");
+    RequireTexels(device, LaneChoiceCode, FirstTexel, SecondTexel, "a T# that each lane picks with no branch, read from the first lane,");
+    RequireTexels(device, NumberedLaneChoiceCode, FirstTexel, SecondTexel, "a T# that each lane picks with no branch, read from a numbered lane,");
+    RequireTexels(device, SamplerLaneChoiceCode, FirstTexel, 0u, "an S# that each lane picks with no branch");
 }
 
 }

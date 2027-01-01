@@ -3572,31 +3572,69 @@ void verifyDescriptorWebSelectOrder() {
     CompileDescriptorWeb(code, 0x25000u, "descriptor web select order: per-lane T# selects in two blocks were not split into arms");
 }
 
-void verifyDescriptorWebLaneReadBesidePhi() {
+void RequireDescriptorArms(const std::vector<std::uint32_t>& code, std::uint32_t address, bool fault, std::size_t images, std::size_t samplers, const char* message) {
     using namespace ShaderRecompiler;
-    const auto split = [](const std::vector<std::uint32_t>& code, std::uint32_t address, bool fault, std::size_t images, std::size_t samplers, const char* message) {
-        WithDescriptorWebRequest(code, address, [&](RecompileRequest& request) {
-            const auto plan = GetResourcePlan(request);
-            require(plan->info.usesFaultBuffer == fault && plan->info.images.size() == images && plan->info.samplers.size() == samplers, message);
-            AgcDriver::ShaderMemory memory({});
-            const auto capture = memory.Capture(request);
-            const auto memoryRegions = memory.Regions();
-            request.context.memory = memoryRegions;
-            static_cast<void>(Recompile(request, *capture));
-        });
-    };
-    split({
+    WithDescriptorWebRequest(code, address, [&](RecompileRequest& request) {
+        const auto plan = GetResourcePlan(request);
+        require(plan->info.usesFaultBuffer == fault && plan->info.images.size() == images && plan->info.samplers.size() == samplers, message);
+        AgcDriver::ShaderMemory memory({});
+        const auto capture = memory.Capture(request);
+        const auto memoryRegions = memory.Regions();
+        request.context.memory = memoryRegions;
+        static_cast<void>(Recompile(request, *capture));
+    });
+}
+
+void verifyDescriptorWebLaneReadBesidePhi() {
+    RequireDescriptorArms({
         0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0xbf078010u,
         0xbf840001u, 0x7daa0080u, 0x7e0e0280u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e0281u, 0xbefe0324u, 0xbf078010u, 0xbf840001u, 0xbe950380u,
         0x7e2c0507u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x5b000u, false, 1u, 4u, "descriptor web lane read beside phi: an S# dword read from a lane where another dword's paths join was not split into arms");
-    split({
+    RequireDescriptorArms({
         0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u,
         0xbf8cc07fu, 0xbf078010u, 0xbf840001u, 0x7daa0080u, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e021cu, 0xbefe0324u, 0xbf078010u,
         0xbf840001u, 0xbe89031du, 0x7e100507u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x5c000u, true, 6u, 1u, "descriptor web lane read beside phi: a T# dword read from a lane where another dword's paths join was not split into arms");
-    split({
+    RequireDescriptorArms({
         0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u,
         0xbf8cc07fu, 0xbf078010u, 0xbf840001u, 0x7daa0080u, 0xbf078010u, 0xbf840001u, 0xbe89031du, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au,
         0x7e0e021cu, 0xbefe0324u, 0x7e100507u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x5d000u, true, 6u, 1u, "descriptor web lane select beside phi: a T# dword selected per lane where another dword's paths join was not split into arms");
+}
+
+void verifyDescriptorWebLaneChoice() {
+    RequireDescriptorArms({
+        0xf40c0200u, 0xfa000000u, 0xf40c0800u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u,
+        0xbf8c0000u, 0x7d880010u, 0x7e040220u, 0x02040408u, 0x7e060221u, 0x02060609u, 0x7e080222u, 0x0208080au, 0x7e0a0223u, 0x020a0a0bu,
+        0x7e0c0224u, 0x020c0c0cu, 0x7e0e0225u, 0x020e0e0du, 0x7e100226u, 0x0210100eu, 0x7e120227u, 0x0212120fu, 0x7e100502u, 0x7e120503u,
+        0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u,
+        0x80060000u, 0xbf810000u}, 0x5e000u, true, 2u, 1u, "descriptor web lane choice: a T# that each lane picks with no branch, read from the first lane, was not split into the two T#s");
+    RequireDescriptorArms({
+        0xf40c0200u, 0xfa000000u, 0xf40c0800u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u,
+        0xbf8c0000u, 0x7d880010u, 0x7e040220u, 0x02040408u, 0x7e060221u, 0x02060609u, 0x7e080222u, 0x0208080au, 0x7e0a0223u, 0x020a0a0bu,
+        0x7e0c0224u, 0x020c0c0cu, 0x7e0e0225u, 0x020e0e0du, 0x7e100226u, 0x0210100eu, 0x7e120227u, 0x0212120fu, 0xbe91137eu, 0xd7600008u,
+        0x00002302u, 0xd7600009u, 0x00002303u, 0xd760000au, 0x00002304u, 0xd760000bu, 0x00002305u, 0xd760000cu, 0x00002306u, 0xd760000du,
+        0x00002307u, 0xd760000eu, 0x00002308u, 0xd760000fu, 0x00002309u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u,
+        0xbf810000u}, 0x5f000u, true, 2u, 1u, "descriptor web lane choice: a T# that each lane picks with no branch, read from a numbered lane, was not split into the two T#s");
+    RequireDescriptorArms({
+        0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xbf8c0000u, 0x7d880010u,
+        0x7e040286u, 0x02040414u, 0x7e060280u, 0x02060615u, 0x7e080280u, 0x02080816u, 0x7e0a0280u, 0x020a0a17u, 0x7e0002ffu, 0x3fc00000u,
+        0x7e0202f0u, 0x7e280502u, 0x7e2a0503u, 0x7e2c0504u, 0x7e2e0505u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u,
+        0xbf810000u}, 0x60000u, false, 1u, 2u, "descriptor web lane choice: an S# that each lane picks with no branch was not split into the two S#s");
+    RequireDescriptorArms({
+        0xf40c0200u, 0xfa000000u, 0xf40c0800u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u,
+        0xbf8c0000u, 0xbf078010u, 0x85080820u, 0x85090921u, 0x850a0a22u, 0x850b0b23u, 0x850c0c24u, 0x850d0d25u, 0x850e0e26u, 0x850f0f27u,
+        0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x63000u, false, 1u, 1u, "descriptor web lane choice: a T# picked by a condition from user data was not kept as one T#");
+    RefuseDescriptorWeb({
+        0xf40c0200u, 0xfa000000u, 0xf40c0800u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u,
+        0xbf8c0000u, 0x7d880010u, 0x7e040220u, 0x02040408u, 0x7e060221u, 0x02060609u, 0x7e080222u, 0x0208080au, 0x7e0a0223u, 0x020a0a0bu,
+        0x7e0c0224u, 0x020c0c0cu, 0x7e0e0225u, 0x020e0e0du, 0x7e100226u, 0x0210100eu, 0x7e120227u, 0x0212120fu, 0x7e100502u, 0x7e120503u,
+        0x7e140504u, 0x7e160505u, 0x7da20083u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u,
+        0xe0700000u, 0x80060000u, 0xbf810000u}, 0x61000u, "a per-lane descriptor selection mixes dwords selected differently", "descriptor web lane choice: a T# whose halves were read from the first lanes of two EXECs was not refused");
+    RefuseDescriptorWeb({
+        0xf40c0200u, 0xfa000000u, 0xf40c0800u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u,
+        0xbf8c0000u, 0x7d880010u, 0x7e040220u, 0x02040408u, 0x7e060221u, 0x02060609u, 0x7e080222u, 0x0208080au, 0x7e0a0223u, 0x020a0a0bu,
+        0x7e0c0224u, 0x020c0c0cu, 0x7e0e0225u, 0x020e0e0du, 0x7e100226u, 0x0210100eu, 0x7e120227u, 0x0212120fu, 0xd7600008u, 0x00010102u,
+        0xd7600009u, 0x00010103u, 0xd760000au, 0x00010104u, 0xd760000bu, 0x00010105u, 0xd760000cu, 0x00010b06u, 0xd760000du, 0x00010b07u,
+        0xd760000eu, 0x00010b08u, 0xd760000fu, 0x00010b09u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x62000u, "a per-lane descriptor selection mixes dwords selected differently", "descriptor web lane choice: a T# whose halves were read from two numbered lanes was not refused");
 }
 
 void verifyDescriptorWebStateCap() {
@@ -19892,6 +19930,7 @@ int main(int argc, char** argv) {
         verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
         verifyDescriptorWebLaneReadBesidePhi();
+        verifyDescriptorWebLaneChoice();
         verifyDescriptorWebStateCap();
         verifyDescriptorWebNestedSelectCap();
         verifyDescriptorWebFirstLane();
