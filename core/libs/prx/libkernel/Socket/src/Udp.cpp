@@ -1548,6 +1548,11 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
         if (const int unconnected = AwaitConnection(socket, flags, started)) return unconnected;
         if (ReceiveEnded(socket)) return 0;
     }
+#elif defined(__APPLE__)
+    if (!send && !remainder && socket.type == 1) {
+        std::lock_guard lock(socket.modeMutex);
+        if (!socket.connectStarted) return 0;
+    }
 #endif
     if (!remainder && (flags & GuestDontWait) != 0) {
 #ifdef _WIN32
