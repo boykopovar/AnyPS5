@@ -4506,7 +4506,7 @@ bool ownsPlane(const DepthSurface& surface) {
     return owns(depthOwners()) || owns(stencilOwners());
 }
 
-bool takePlanes(DepthSurface& surface, bool created, VkImageAspectFlags clearAspects) {
+VkImageAspectFlags takePlanes(DepthSurface& surface, bool created, VkImageAspectFlags clearAspects) {
     std::array<DepthSurface*, 2> displaced{};
     const auto previous = [&](PlaneOwners& owners, std::uint64_t address) {
         const auto found = owners.find({surface.context.device, address});
@@ -4514,14 +4514,14 @@ bool takePlanes(DepthSurface& surface, bool created, VkImageAspectFlags clearAsp
     };
     displaced[0] = previous(depthOwners(), surface.target.address);
     if (surface.target.stencilAddress != 0) displaced[1] = previous(stencilOwners(), surface.target.stencilAddress);
-    const bool depthSupplied = takePlane(surface, depthOwners(), surface.target.address, VK_IMAGE_ASPECT_DEPTH_BIT, created, clearAspects);
-    if (surface.target.stencilAddress != 0) takePlane(surface, stencilOwners(), surface.target.stencilAddress, VK_IMAGE_ASPECT_STENCIL_BIT, created, clearAspects);
+    VkImageAspectFlags supplied = takePlane(surface, depthOwners(), surface.target.address, VK_IMAGE_ASPECT_DEPTH_BIT, created, clearAspects) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u;
+    if (surface.target.stencilAddress != 0 && takePlane(surface, stencilOwners(), surface.target.stencilAddress, VK_IMAGE_ASPECT_STENCIL_BIT, created, clearAspects)) supplied |= VK_IMAGE_ASPECT_STENCIL_BIT;
     for (std::size_t index = 0; index < displaced.size(); ++index) {
         auto* owner = displaced[index];
         if (owner == nullptr || (index == 1 && owner == displaced[0]) || owner->retired || owner->target.samples != 1u || ownsPlane(*owner)) continue;
         retireStoringStale(*owner);
     }
-    return depthSupplied;
+    return supplied;
 }
 
 DepthSurface* planeSurface(VkDevice device, std::uint64_t address) {
@@ -6792,23 +6792,30 @@ void bindHtile(DepthSurface& surface, const DepthTarget& target) {
     bound = target;
 }
 
-bool startsFromMemory(const Context& context, const DepthTarget& target) {
-    if (context.detiler == nullptr || !mirrorable(target) || aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT) != 2u) return false;
-    const auto bytes = static_cast<std::size_t>(DepthPlaneBytes(target, 2u));
-    if (MultisampleColorTargetOverlaps(target.address, bytes) || GuestMemory::CommittedRanges(target.address, bytes, true).empty()) return false;
-    if (target.htileAddress != 0u) {
-        const auto htileBytes = static_cast<std::size_t>(DepthHtileBytes(target));
-        const auto* recorder = RecorderFor(context);
-        if ((recorder != nullptr && recorder->PendingWriteOverlaps(target.htileAddress, htileBytes)) || !resident(target.htileAddress, htileBytes)) return false;
-        std::vector<std::uint32_t> words(htileBytes / sizeof(std::uint32_t));
-        GuestMemory::ReadCommittedUnsynced(target.htileAddress, std::as_writable_bytes(std::span(words)));
-        if (!std::ranges::all_of(words, [](std::uint32_t word) { return (word & 0xfu) == 0xfu; })) return false;
-    }
-    return true;
+VkImageAspectFlags startsFromMemory(const Context& context, const DepthTarget& target) {
+    if (context.detiler == nullptr || !mirrorable(target)) return 0;
+    const auto depthBytes = aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (depthBytes != 2u && (target.htileAddress == 0u || target.gcnTileMode.has_value() || !context.depthRangeUnrestricted)) return 0;
+    const auto usable = [&](std::uint64_t address, std::uint32_t texelBytes) {
+        const auto bytes = static_cast<std::size_t>(DepthPlaneBytes(target, texelBytes));
+        return !MultisampleColorTargetOverlaps(address, bytes) && !GuestMemory::CommittedRanges(address, bytes, true).empty();
+    };
+    if (!usable(target.address, depthBytes)) return 0;
+    if (target.htileAddress == 0u) return VK_IMAGE_ASPECT_DEPTH_BIT;
+    const auto htileBytes = static_cast<std::size_t>(DepthHtileBytes(target));
+    if (!resident(target.htileAddress, htileBytes)) return 0;
+    std::vector<std::uint32_t> words(htileBytes / sizeof(std::uint32_t));
+    GuestMemory::FlushGpuWrites(target.htileAddress, htileBytes);
+    GuestMemory::ReadCommittedUnsynced(target.htileAddress, std::as_writable_bytes(std::span(words)));
+    auto expanded = ~std::uint32_t{0};
+    for (const auto word : words) expanded &= word;
+    if ((expanded & 0xfu) != 0xfu) return 0;
+    const bool stencil = stencilMirrorable(target) && (!target.htileStencil || (expanded & 0x300u) == 0x300u) && usable(target.stencilAddress, 1u);
+    return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
 }
 
 void storeResultsOverPlane(const DepthTarget& target) {
-    const auto bytes = static_cast<std::size_t>(DepthPlaneBytes(target, 2u));
+    const auto bytes = static_cast<std::size_t>(DepthPlaneBytes(target, aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT)));
     static_cast<void>(FlushDepthPlanes(target.address, bytes));
     GuestMemory::FlushGpuWrites(target.address, bytes);
     GuestMemory::CollectWritesUncached(target.address, bytes);
@@ -6835,7 +6842,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     const bool stencilResized = stencilRebound && stencilOwner != stencilOwners().end() && (stencilOwner->second.surface->target.extent.width != target.extent.width || stencilOwner->second.surface->target.extent.height != target.extent.height);
-    const bool depthSupplied = takePlanes(*surface, created, clearAspects);
+    const auto supplied = takePlanes(*surface, created, clearAspects);
     if (takesClear && depthWritten) endShaderClears(*surface, target);
     if (cleared || htileCleared != 0u) surface->expanded = false;
     retiled = retiled && !surface->AnyStale();
@@ -6849,9 +6856,11 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     settleUntouchedPages(*surface);
     const bool depthCleared = created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     const bool unorm16 = aspectCopyBytes(target.format, VK_IMAGE_ASPECT_DEPTH_BIT) == 2u;
-    if (created && (retiled || (!depthSupplied && !depthCleared && startsFromMemory(context, target)))) surface->unloadedPlanes |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    const auto fromMemory = created && !depthCleared && (supplied & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u ? startsFromMemory(context, target) & ~(supplied | clearAspects) : 0u;
+    surface->unloadedPlanes |= fromMemory;
+    if (created && retiled) surface->unloadedPlanes |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (mirrorable(target)) {
-        if (unorm16 && (surface->unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) storeResultsOverPlane(target);
+        if ((fromMemory & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u || (unorm16 && (surface->unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u)) storeResultsOverPlane(target);
         surface->SyncForDraw(mirrorResource(target), depthCleared);
     }
     const bool stencilCleared = created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
