@@ -170,7 +170,7 @@ void Check(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Case& 
     target.bytes = Side * Side * 4u;
     target.samples = test.samples;
     Range color{target.address, test.keys || !test.read ? 0u : Block, 0u};
-    Range dcc{place(Shared::Dcc, 1), 0u, 0xc0c0c0c0u};
+    Range dcc{place(Shared::Dcc, 1)};
     Range cmask{place(Shared::Cmask, 2), 0u, 0xccccccccu};
     Range fmask{place(test.shared == Shared::EqaaFmask ? Shared::EqaaFmask : Shared::Fmask, 3), 0u, 0u};
     if (test.shared == Shared::EqaaFmask) {
@@ -196,7 +196,7 @@ void Check(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Case& 
     const auto& shared = test.shared == Shared::Color ? color : test.shared == Shared::Dcc ? dcc : test.shared == Shared::Cmask ? cmask : fmask;
 
     const Surface depth{base, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, XorSwizzleMode(TextureTileMode::kZ64KBX)};
-    const auto round = [&](float value, const std::string& when) {
+    const auto round = [&](float value, std::uint32_t keys, const std::string& when) {
         const std::string what = std::string(test.name) + " over a drawn depth plane, " + when;
         const DrawOptions write{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value};
         Require(Draw(device, shaders, depth, write, PlaneExtent, Colors) == PlaneTexels, what + ": the depth draw did not cover the plane");
@@ -205,6 +205,7 @@ void Check(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Case& 
             device.WaitIdle();
             RequireUnit(plane, 0, value, what + ": after a read of the plane's first unit");
         }
+        dcc.pattern = keys;
         for (const auto* range : {&color, &dcc, &cmask, &fmask}) range->Fill();
         if (test.read) Require(FlushDepthPlanes(base, 64u).empty(), what + ": the plane's first unit is still stale after it was stored");
         Require(DepthPlanesStale(), what + ": no unit of the plane is stale before the target takes the memory");
@@ -228,15 +229,15 @@ void Check(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Case& 
         const auto refused = Refusal([&] { RequireNoMultisampleColorTarget(shared.address, 64u, "a CPU read"); });
         Require(refused.find("multisampled color target") != std::string::npos || refused.find("EQAA color target") != std::string::npos, what + ": the target no longer guards the memory it took: " + refused);
     };
-    round(0.5f, "a new target");
-    if (test.reused) round(0.25f, "a target drawn before");
+    round(0.5f, 0xc0c0c0c0u, "a new target");
+    if (test.reused) round(0.25f, 0x80808080u, "a target drawn before");
     std::printf("%s over a drawn depth plane: passed\n", test.name);
 }
 
 }
 
 int main() {
-    int failures = 0;
+    std::string failed;
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -248,12 +249,14 @@ int main() {
                 Check(*device, shaders, test);
             } catch (const std::exception& error) {
                 std::cerr << error.what() << '\n';
-                ++failures;
+                failed += std::string(failed.empty() ? "failed over a drawn depth plane: " : "; ") + test.name;
             }
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
     }
-    return failures == 0 ? 0 : 1;
+    if (failed.empty()) return 0;
+    std::puts(failed.c_str());
+    return 1;
 }
