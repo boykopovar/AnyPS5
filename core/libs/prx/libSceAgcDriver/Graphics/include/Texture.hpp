@@ -364,6 +364,8 @@ public:
     // with a pending unit inside the range are stored (APS5_NO_FLUSH_PRETEST=1 lists every
     // overlapping pending image, as before).
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
+    static std::shared_ptr<StorageTexture> StoreForQueuedReads(const GuestTextureResource& used, std::uint64_t usedBytes);
+    void StoreAfterQueuedReads(std::uint64_t written) const;
     static bool FlushPendingForGpuAccess(std::uint64_t address, std::size_t bytes, const char* reason);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static bool FlushAllPendingUntil(const char* reason, const std::function<bool()>& stop, VkDevice device = VK_NULL_HANDLE);

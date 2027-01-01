@@ -916,6 +916,22 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, std::uint
     return false;
 }
 
+void DrawPipeline::AwaitReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition) {
+    auto& pipeline = Queue0();
+    std::unique_lock lock(pipeline.mutex);
+    auto position = pipeline.retiredItems.load(std::memory_order_relaxed);
+    auto retirement = position;
+    for (const auto& item : pipeline.items) {
+        if (++position > writePosition) break;
+        if (std::ranges::any_of(item.reads, [&](const Range& read) { return address < read.second && read.first < address + bytes; })) retirement = position;
+    }
+    while (pipeline.retiredItems.load(std::memory_order_acquire) < retirement) {
+        pipeline.retirementAwaited = std::min(pipeline.retirementAwaited, retirement);
+        pipeline.drainWaits.fetch_add(1, std::memory_order_release);
+        pipeline.idle.wait(lock);
+    }
+}
+
 std::uint64_t DrawPipeline::HeldReadQueries() {
     return heldReadQueries.Sum();
 }
@@ -1081,6 +1097,15 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
         if (overlaps(retired[index].writes)) return true;
     }
     return false;
+}
+
+bool DrawPipeline::RetirementAwaited() {
+    std::lock_guard lock(mutex);
+    return retirementAwaited != std::numeric_limits<std::uint64_t>::max();
+}
+
+bool DrawPipeline::OnCommitter() const {
+    return committerPipeline == this;
 }
 
 bool DrawPipeline::Busy() const {

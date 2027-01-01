@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -45,6 +47,8 @@ constexpr std::uint32_t SamplerOffset = 0x320;
 constexpr std::uint32_t TextureWidth = 64;
 constexpr std::uint32_t SampledOne = 0x3f800000u;
 constexpr std::uint32_t SampledRounds = 6;
+constexpr std::uint32_t SampledFormat = 30;
+constexpr std::array<std::uint32_t, 4> PointSampler{0x00000092u, 0x00fff000u, 0u, 0u};
 constexpr std::uint32_t MaxCalls = 8;
 constexpr std::uint32_t SetShReg = 0x76u;
 constexpr std::uint32_t DispatchDirect = 0x15u;
@@ -431,18 +435,20 @@ void RunTwoQueues() {
     Require(heldBuilds.load() >= Callees().size(), "split table call driver: the held queue built fewer pipelines than its table has callees");
 }
 
+std::array<std::uint32_t, 8> LinearTexture(std::uint64_t address, std::uint32_t format) {
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((TextureWidth - 1u) & 3u) << 30u), (TextureWidth - 1u) >> 2u, 0x3acu | (9u << 28u), 0u, 0u, 0u, 0u};
+}
+
 void RunSampledQueues() {
     constexpr std::uint32_t firstQueue = 0x20;
     constexpr std::uint32_t secondQueue = 0x21;
     auto* texels = NewBlock();
     std::memset(texels, 0xff, TextureWidth * sizeof(std::uint32_t));
-    const auto address = Address(texels);
-    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (30u << 20u) | (((TextureWidth - 1u) & 3u) << 30u), (TextureWidth - 1u) >> 2u, 0x3acu | (9u << 28u), 0u, 0u, 0u, 0u};
-    constexpr std::array<std::uint32_t, 4> sampler{0x00000092u, 0x00fff000u, 0u, 0u};
+    const auto texture = LinearTexture(Address(texels), SampledFormat);
     for (std::uint32_t round = 0; round < SampledRounds; ++round) {
         const auto first = PlaceQueuedCall(Callees(), SampledCaller());
         std::memcpy(first.block + UserBlockOffset + TextureOffset, texture.data(), sizeof(texture));
-        std::memcpy(first.block + UserBlockOffset + SamplerOffset, sampler.data(), sizeof(sampler));
+        std::memcpy(first.block + UserBlockOffset + SamplerOffset, PointSampler.data(), sizeof(PointSampler));
         auto second = first;
         auto* block = NewBlock();
         second.output = reinterpret_cast<std::array<std::uint32_t, Lanes * Groups>*>(block + OutputOffset);
@@ -458,6 +464,48 @@ void RunSampledQueues() {
         CheckQueued(firstQueue, first, &Served, SampledOne);
         CheckQueued(secondQueue, second, &Served, SampledOne);
     }
+}
+
+void SampleHeldImage() {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr std::uint32_t storeQueue = 0x20;
+    constexpr std::uint32_t sampleQueue = 0x21;
+    constexpr std::size_t bytes = TextureWidth * sizeof(std::uint32_t);
+    alignas(256) static constexpr std::array<std::uint32_t, 7> storeCode{0x7e040300u, 0x7e060280u, 0x7e0202ffu, 0xffffffffu, 0xf0200108u, 0x00020102u, 0xbf810000u};
+    const auto address = Address(NewBlock());
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto image = LinearTexture(address, 20u);
+    std::copy(image.begin(), image.end(), userData.begin() + 8);
+    std::vector<std::uint32_t> store;
+    AppendDispatch(store, Address(storeCode.data()), userData);
+    const auto call = PlaceQueuedCall(Callees(), SampledCaller());
+    const auto texture = LinearTexture(address, SampledFormat);
+    std::memcpy(call.block + UserBlockOffset + TextureOffset, texture.data(), sizeof(texture));
+    std::memcpy(call.block + UserBlockOffset + SamplerOffset, PointSampler.data(), sizeof(PointSampler));
+    std::atomic<bool> released{false};
+    struct Release {
+        std::atomic<bool>& flag;
+        ~Release() {
+            flag.store(true, std::memory_order_release);
+            try { DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush); } catch (...) {}
+            AgcDriverWaitIdle_nid_postfix();
+        }
+    } release{released};
+    const auto until = [](const auto& ready) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return ready();
+    };
+    DrawPipeline::Queue0().Enqueue([&released] { while (!released.load(std::memory_order_acquire)) std::this_thread::yield(); }, {}, 0, {}, {{address, address + bytes}});
+    Packet submission{store.data(), static_cast<std::uint32_t>(store.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(storeQueue, &submission) == 0, "split table call driver: the image store's submission failed");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
+    Require(until([&] { return AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range); }), "split table call driver: the image was not stored behind the queued read");
+    SubmitQueued(sampleQueue, call, 1);
+    Require(until([] { return DrawPipeline::Queue0().RetirementAwaited(); }), "split table call driver: a dispatch that samples another image over a held one did not wait for the queued read");
+    released.store(true, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    CheckQueued(sampleQueue, call, &Served, SampledOne);
 }
 
 }
@@ -507,8 +555,10 @@ int main(int argc, char** argv) {
             driver = probe->DriverId();
         }
         if (twoQueues || sampledQueues) {
-            if (sampledQueues) RunSampledQueues();
-            else RunTwoQueues();
+            if (sampledQueues) {
+                RunSampledQueues();
+                SampleHeldImage();
+            } else RunTwoQueues();
             AgcDriverShutdown_nid_postfix();
             std::puts("split table call driver test passed");
             return 0;
