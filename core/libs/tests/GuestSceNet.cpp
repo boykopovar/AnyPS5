@@ -82,11 +82,15 @@ static bool FailResolverLookup(const char* hostname, int family, std::vector<std
 }
 
 static std::atomic<int> blockedResolverLookup{0};
+static std::atomic<int> blockedResolverEntries{0};
+static std::atomic<int> blockedResolverExits{0};
 
 static bool LoopbackResolverLookup(const char* hostname, int family, std::vector<std::array<std::uint8_t, 16>>& addresses) {
     if (hostname != nullptr && std::strcmp(hostname, "guest-sce-net.resolver-blocked") == 0) {
         blockedResolverLookup = 1;
+        ++blockedResolverEntries;
         while (blockedResolverLookup == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ++blockedResolverExits;
     } else if (hostname == nullptr || (std::strcmp(hostname, "guest-sce-net.resolver-epoll") != 0 && std::strcmp(hostname, "127.0.0.1") != 0) || family != AF_INET) {
         return false;
     }
@@ -1373,16 +1377,20 @@ static void CheckResolverInBackground() {
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", reinterpret_cast<void*>(0x10), 0, 0, async) == 0);
     Require(WaitForLookup(resolver, address) == static_cast<int>(0x8041010Eu));
     other = 0;
+    const int entries = blockedResolverEntries;
+    const int exits = blockedResolverExits;
     auto synchronous = std::async(std::launch::async, [resolver, &other] {
         return sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &other, 0, 0, 0);
     });
     while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async) == 0);
+    while (blockedResolverEntries != entries + 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(sceNetResolverAbort(resolver, 0) == 0);
     const bool ended = synchronous.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     blockedResolverLookup = 0;
     Require(ended && synchronous.get() == static_cast<int>(0x80410104u));
     Require(sceNetResolverGetError(resolver, &status) == 0 && status == static_cast<int>(0x80410104u));
+    while (blockedResolverExits != exits + 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(address == 0 && other == 0);
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1);
 
