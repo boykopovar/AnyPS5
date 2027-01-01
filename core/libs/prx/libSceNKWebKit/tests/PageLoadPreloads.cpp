@@ -56,6 +56,8 @@ void TestRepeatedAddresses() {
     RequireText(FilesOf(Preload("script", "a", crossOrigin) + Preload("script", "a") + Preload("script", "a", withSignIn)), "a a");
     RequireText(FilesOf(Preload("font", "a") + Preload("script", "a", crossOrigin)), "a");
     RequireText(FilesOf(Preload("script", "a", crossOrigin), std::string(kPage) + "Link: <a>; rel=preload; as=script\r\n"), "a a");
+    server->Serve("twice", {PageOf("x"), RedirectTo(AddressOnLocalhost("b"), "Access-Control-Allow-Origin: *\r\n")});
+    RequireText(FilesOf(Preload("script", "twice") + Preload("image", "twice", crossOrigin), std::string(kPage) + "Content-Security-Policy: img-src 'self'\r\n"), "b twice twice");
     server->Serve("b.css", {SheetOf("p{}")});
     const auto sheet = [](const std::string& attributes) { return "<link rel=stylesheet href=b.css " + attributes + ">"; };
     RequireText(FilesOf(sheet("") + Preload("style", "b.css") + Preload("script", "b.css")), "b.css");
