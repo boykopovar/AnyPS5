@@ -217,6 +217,8 @@ void Draw(AgcDriver::VulkanDevice& device, Generated generated) {
     Require(ShaderRecompiler::StereoGeometryRoute(vertex, target, device.GeometryLimits()), "the stereo vertex program has no geometry route");
     Require(!ShaderRecompiler::StereoGeometryRoute(RecompileVertex(target, 1u << 21u), target, device.GeometryLimits()), "a vertex program without the stereo export has a geometry route");
     Require(!ShaderRecompiler::StereoGeometryRoute(RecompileVertex(target, StereoExport | CullDistanceExport, CullDistanceVertexCode), target, device.GeometryLimits()), "a vertex program that writes cull distances has a geometry route");
+    const auto shared = ShaderRecompiler::SharedStereoGeometryShader(vertex, 1u, target, device.GeometryLimits());
+    Require(shared != nullptr && shared->PipelineVariantId() != 0u && shared == ShaderRecompiler::SharedStereoGeometryShader(vertex, 1u, target, device.GeometryLimits()), "draws of one vertex program do not share a stereo geometry stage with a variant id");
     const auto vertexPush = static_cast<std::uint32_t>(vertex.pushConstants.size());
     const auto pixel = RecompilePixel(target, vertexPush, stereo ? std::span<const std::uint32_t>(PixelCode) : std::span<const std::uint32_t>(BarycentricPixelCode));
     Require(pixel.barycentricEmulation.active != stereo, "the pixel program does not take the expected barycentric route");

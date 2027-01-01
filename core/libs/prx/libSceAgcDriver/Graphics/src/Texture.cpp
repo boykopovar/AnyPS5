@@ -6079,7 +6079,7 @@ bool StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     const std::uint64_t unit = !blockUnits ? 16u : byPage ? GuestMemory::DigestPageBytes : trackedLayerBytes;
     const auto base = descriptor.baseAddress;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guarded;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> written, unproven;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written, unproven, aliased;
     std::vector<std::byte> now;
     std::uint64_t exact = 0, paged = 0;
     const auto guard = [&](std::uint64_t from, std::uint64_t to) {
@@ -6123,6 +6123,12 @@ bool StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 }
                 at = stop;
             }
+        }
+        aliased.clear();
+        GuestMemory::AliasWrittenRanges(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, aliased);
+        for (const auto& [begin, end] : aliased) {
+            guard(begin, end);
+            paged += end - begin;
         }
     });
     if (guarded.empty()) return false;
@@ -10347,6 +10353,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers, std::pair<
 }
 
 void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks) {
+    const GuestMemory::ImageSaveScope saving;
     // Whatever the outcome, the registration follows the pending flags (a throw leaves the
     // layers pending).
     struct Reconcile {
