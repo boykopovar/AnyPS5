@@ -409,9 +409,9 @@ OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8For
     return ParseUrl(document.baseURL, url, encoding);
 }
 
-OwnedUrl CompleteFallbackUrl(const Document& document, const String& url) {
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url, bool isUtf8Forced) {
     RequireNoFrame(document, "WebCore::Document::fallbackBaseURL");
-    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, UrlEncodingOf(document));
+    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, isUtf8Forced ? nullptr : UrlEncodingOf(document));
 }
 
 SecurityOrigin& SecurityOriginOf(const Document& document) {

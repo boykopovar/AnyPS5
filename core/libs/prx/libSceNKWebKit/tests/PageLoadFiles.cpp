@@ -52,6 +52,9 @@ void TestAnswers() {
     server->Serve("sheet.css", {SheetOf("@charset \"utf-8\"; @import '\xc3\xa9.css';")});
     RequireText(FilesOf("<link rel=stylesheet href=sheet.css>", latinPage), "%C3%A9.css sheet.css");
 
+    const std::string svgImage = "<svg><image href='\xc3\xa9.png?\xc3\xa9' /></svg>";
+    RequireText(FilesOf(svgImage + "<base href=dir/>" + svgImage, latinPage), "%C3%83%C2%A9.png?%C3%83%C2%A9 dir/%C3%83%C2%A9.png?%C3%83%C2%A9");
+
     server->Serve("moved.css", {RedirectTo("/dir/moved.css")});
     server->Serve("dir/moved.css", {SheetOf("@import 'c.css'; @import '/moved.css';")});
     RequireText(FilesOf("<link rel=stylesheet href=moved.css>"), "dir/c.css dir/moved.css moved.css");

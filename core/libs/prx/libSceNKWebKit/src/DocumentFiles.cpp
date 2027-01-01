@@ -226,7 +226,7 @@ std::vector<DocumentFile> DocumentFiles::ReadHeaders(Dom::Document& document, st
         if (Lowered(link.relation) != u"preload") continue;
         const auto kind = KindOfPreload(link.destination, caller);
         if (!kind || !IsPreloadTypeSupported(*kind, link.mimeType) || !matchesMedia(link.media, "a preload")) continue;
-        DocumentFile file{*kind, Dom::CompleteFallbackUrl(document, WtfAbi::MakeString(link.address))};
+        DocumentFile file{*kind, Dom::CompleteFallbackUrl(document, WtfAbi::MakeString(link.address), false)};
         if (_ZN3WTF31equalIgnoringFragmentIdentifierERKNS_3URLES2_(&file.url, &document.url)) continue;
         file.crossOrigin = ModeOf(link.isCrossOrigin, link.crossOrigin);
         file.referrerPolicy = PolicyFromWord(Lowered(link.referrerPolicy)).value_or(referrerPolicy);
@@ -384,7 +384,7 @@ WebCoreAbi::OwnedUrl DocumentFiles::complete(const Element& element, std::u16str
     const auto& document = Dom::DocumentOf(element);
     const auto text = WtfAbi::MakeString(Trimmed(address));
     const bool isSvg = Dom::HasElementName(element, ElementName::SVG_image);
-    return hasBase || isSvg ? Dom::CompleteUrl(document, text, isSvg) : Dom::CompleteFallbackUrl(document, text);
+    return hasBase ? Dom::CompleteUrl(document, text, isSvg) : Dom::CompleteFallbackUrl(document, text, isSvg);
 }
 
 std::optional<std::u16string> DocumentFiles::addressFromPicture(const Element& image) {

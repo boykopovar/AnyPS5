@@ -53,7 +53,7 @@ void UpdateBaseUrl(Document& document);
 void SetBaseElementUrl(Document& document, const String& href);
 WebCoreAbi::OwnedUrl ParseUrl(const WtfAbi::URL& base, const WtfAbi::String& relative, const void* queryEncoding = nullptr);
 OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8Forced);
-OwnedUrl CompleteFallbackUrl(const Document& document, const String& url);
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url, bool isUtf8Forced);
 WebCoreAbi::SecurityOrigin& SecurityOriginOf(const Document& document);
 void EnforceSandbox(Document& document, std::uint32_t flags);
 String CreateUniqueOriginIdentifier();
