@@ -162,6 +162,7 @@ static void CheckOneTimeout() {
     const auto start = std::chrono::steady_clock::now();
     Require(ReceiveFails(held.pending, 0, WouldBlock));
     const auto waited = std::chrono::steady_clock::now() - start;
+    Require(ConnectEnds(held.pending, 0));
     server.join();
     Require(waited >= std::chrono::milliseconds(1400) && waited < std::chrono::milliseconds(1750));
     for (const int socket : accepted) Close(socket);
