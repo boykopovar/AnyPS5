@@ -202,6 +202,7 @@ enum class LegacyAccessibilityRole : std::int32_t {
 
 extern "C" {
 
+void APS5_VABI _ZN7WebCore13AXObjectCache37setEnhancedUserInterfaceAccessibilityEb(bool enabled);
 bool APS5_VABI _ZN7WebCore19AccessibilityObject11isARIAInputENS_17AccessibilityRoleE(NKWebKit::WebCoreAbi::LegacyAccessibilityRole ariaRole);
 bool APS5_VABI _ZN7WebCore19AccessibilityObject13isARIAControlENS_17AccessibilityRoleE(NKWebKit::WebCoreAbi::AccessibilityRole ariaRole);
 NKWebKit::WebCoreAbi::AccessibilityRole APS5_VABI _ZN7WebCore19AccessibilityObject21ariaRoleToWebCoreRoleERKN3WTF6StringE(const NKWebKit::WtfAbi::String* value);

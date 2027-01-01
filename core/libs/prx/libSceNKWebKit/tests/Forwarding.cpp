@@ -158,7 +158,10 @@ static int FinishAllocationResults(const AllocationResult* results, std::size_t 
 }
 
 int main() {
-    RequireStub(&WKAccessibilityEnableEnhancedAccessibility);
+    WKAccessibilityEnableEnhancedAccessibility(true);
+    Require(WKAccessibilityEnhancedAccessibilityEnabled());
+    WKAccessibilityEnableEnhancedAccessibility(false);
+    Require(!WKAccessibilityEnhancedAccessibilityEnabled());
     Require(WKContextGetApplicationCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
     Require(WKContextGetKeyValueStorageManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
     Require(WKContextGetResourceCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());

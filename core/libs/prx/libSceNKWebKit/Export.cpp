@@ -7160,19 +7160,11 @@ int APS5_VABI WKAXObjectPage() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKAccessibilityEnhancedAccessibilityEnabled() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKAccessibilityFocusedObject() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI WKAccessibilityRootObject() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundleCreateWKDataFromUInt8Array() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -7246,14 +7238,6 @@ int APS5_VABI WKBundleFrameStopLoading() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKBundleGarbageCollectJavaScriptObjectsOnAlternateThreadForDebugging() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundleGarbageCollectJavaScriptObjects() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKBundleGetApplicationConnection() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7264,35 +7248,7 @@ int APS5_VABI WKBundleNodeHandleCopySnapshotWithOptions() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKBundleNodeHandleCreate() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutoFillButtonBounds() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundleNodeHandleGetRenderRect() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundlePageAddUserScript() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundlePageAddUserScriptInWorld() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundlePageAddUserStyleSheet() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKBundlePageCallAfterTasksAndTimers() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKBundlePageCanHandleRequest() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -11702,10 +11658,6 @@ int APS5_VABI _ZN7WebCore13AXObjectCache19enableAccessibilityEv() {
 }
 
 int APS5_VABI _ZN7WebCore13AXObjectCache20disableAccessibilityEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore13AXObjectCache37setEnhancedUserInterfaceAccessibilityEb() {
     NotImplemented_nid_no_patch(__func__);
 }
 

@@ -52,5 +52,14 @@ int main() {
     const void* frameRef = frame.Get();
     RequireInvalidArgument([&] { WKBundleNodeHandleGetElementBounds(frameRef); });
 
+    for (const void* value : {handleRef, static_cast<const void*>(nullptr)}) {
+        bool isReplaced = true;
+        for (const auto& rect : {WKBundleNodeHandleGetRenderRect(value, &isReplaced), WKBundleNodeHandleGetRenderRect(value, nullptr), WKBundleNodeHandleGetHTMLInputElementAutoFillButtonBounds(value)}) {
+            Require(rect.origin.x == 0.0 && rect.origin.y == 0.0);
+            Require(rect.size.width == 0.0 && rect.size.height == 0.0);
+        }
+        Require(isReplaced);
+    }
+
     return 0;
 }

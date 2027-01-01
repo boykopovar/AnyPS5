@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 
 #include <cstdio>
@@ -25,6 +27,10 @@ void RequireInvalidArgument(Function function) {
         threw = true;
     }
     Require(threw);
+}
+
+bool CanHandle(const char* address) {
+    return WKBundlePageCanHandleRequest(NKWebKit::Make<NKWebKit::URLRequest>(NKWebKit::Make<NKWebKit::URL>(address)).Get());
 }
 
 }
@@ -61,6 +67,24 @@ int main() {
     auto frame = NKWebKit::Make<NKWebKit::BundleFrame>();
     RequireInvalidArgument([&] { WKBundlePageCanShowMIMEType(frame.Get(), testMime); });
     WKRelease(testMime);
+
+    Require(CanHandle("about:blank"));
+    Require(CanHandle("ABOUT:blank"));
+    Require(CanHandle("blob:https://example.com/1"));
+    Require(!CanHandle("https://example.com/"));
+    Require(!CanHandle("file:///app0/index.html"));
+    Require(!CanHandle("data:text/plain,about"));
+    Require(!CanHandle("about"));
+    Require(!CanHandle(""));
+    Require(!CanHandle("game-page:start"));
+    NKWebKit::WtfAbi::String scheme;
+    _ZN3WTF6StringC1EPKDsj(&scheme, u"game-page", 9);
+    _ZN7WebCore20LegacySchemeRegistry32registerURLSchemeAsEmptyDocumentERKN3WTF6StringE(scheme);
+    Require(CanHandle("game-page:start"));
+    Require(!CanHandle("game-pages:start"));
+    Require(!WKBundlePageCanHandleRequest(nullptr));
+    Require(!WKBundlePageCanHandleRequest(NKWebKit::Make<NKWebKit::URLRequest>().Get()));
+    RequireInvalidArgument([&] { WKBundlePageCanHandleRequest(pageRef); });
 
     return 0;
 }
