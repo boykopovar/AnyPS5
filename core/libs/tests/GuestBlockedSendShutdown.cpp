@@ -26,6 +26,7 @@ static constexpr int NoSigpipeOption = 0x800;
 static constexpr int DontWait = 0x80;
 static constexpr int WouldBlock = 35;
 static constexpr int BrokenPipe = 32;
+static constexpr int InvalidArgument = 22;
 
 using Address = std::array<unsigned char, 16>;
 using Clock = std::chrono::steady_clock;
@@ -106,7 +107,7 @@ static void CheckShutdown(Call call, int how) {
     Require(close_nid_postfix(connection.socket) == 0);
 }
 
-static void CheckEmpty() {
+static void CheckNoWait() {
     const auto connection = ConnectFull();
     std::atomic<bool> returned{false};
     std::thread closing([&] {
@@ -116,10 +117,11 @@ static void CheckEmpty() {
     const auto started = Clock::now();
     const auto sent = send_nid_postfix(connection.socket, Block().data(), 0, 0);
     const auto sentTo = sendto_nid_postfix(connection.socket, Block().data(), 0, 0, nullptr, 0);
+    const bool refused = sendto_nid_postfix(connection.socket, Block().data(), Block().size(), 0, nullptr, 16) == -1 && *__error_nid_postfix() == InvalidArgument;
     const auto waited = Clock::now() - started;
     returned.store(true);
     closing.join();
-    Require(sent == 0 && sentTo == 0);
+    Require(sent == 0 && sentTo == 0 && refused);
     Require(waited < std::chrono::seconds(2));
     Require(close_nid_postfix(connection.socket) == 0);
 }
@@ -152,7 +154,7 @@ int main() {
         CheckShutdown(call, 2);
         CheckDrained(call);
     }
-    g_call = "an empty send";
-    CheckEmpty();
+    g_call = "an empty or refused send";
+    CheckNoWait();
     return 0;
 }

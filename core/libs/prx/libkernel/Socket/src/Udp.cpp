@@ -3547,6 +3547,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     }
     const bool paired = address && socket->family == GuestUnix && (socket->type != 2 || sendShut || !socket->peer.expired());
     if (paired && socket->type == 2 && !sendShut) return Fail(56);
+    if (!address && addressLength != 0) return Fail(22);
 #ifdef _WIN32
     if (const int refused = SequencedRoom(*socket, length, flags)) return Fail(refused);
 #endif
@@ -3554,7 +3555,6 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     if (const int waited = sendsNothing ? 0 : WaitForTransfer(*socket, true, flags)) return Fail(waited);
     int result;
     if (!address || paired || (socket->type == 1 && PeerConnected(*socket))) {
-        if (!address && addressLength != 0) return Fail(22);
 #ifdef _WIN32
         if (SourceFaults(buffer, length)) return Fail(14);
         result = LedgerSend(*socket, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags), flags);
