@@ -24,6 +24,8 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/DOMCacheEngineExports.hpp"
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
@@ -32,6 +34,8 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <stdexcept>
 #include <type_traits>
 
@@ -51,9 +55,39 @@ using NKWebKit::WtfAbi::StringPair;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
 template<typename T>
-const T& Checked(const T* object, const char* message) {
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename T>
+const T& Checked(const T* object, const char* message, const char* caller) {
     if (!object) throw std::invalid_argument(message);
+    RequireReadable(object, sizeof(*object), caller);
     return *object;
 }
 
@@ -62,11 +96,14 @@ bool IsHTTPSpace(char16_t character) {
 }
 
 struct OwnedURL {
-    URL url;
+    URL url{};
 
-    explicit OwnedURL(const URL& source)
-        : url(source) {
-        if (url.impl) url.impl->refCount += 2;
+    OwnedURL(const URL& source, const char* caller)
+        : url(ReadGuest(&source, caller)) {
+        if (url.impl) {
+            static_cast<void>(ReadGuest(&url.impl->refCount, caller));
+            url.impl->refCount += 2;
+        }
     }
 
     ~OwnedURL() {
@@ -78,16 +115,19 @@ struct OwnedURL {
 };
 
 template<typename TRequest>
-void UpdateResourceRequest(const TRequest& request) {
-    if (!request.resourceRequestUpdated) request.resourceRequestUpdated = true;
+void UpdateResourceRequest(const TRequest& request, const char* caller) {
+    if (!request.resourceRequestUpdated) {
+        RequireWritable(const_cast<TRequest*>(&request), sizeof(request), caller);
+        request.resourceRequestUpdated = true;
+    }
 }
 
 template<typename TRequest>
-bool MatchURLs(const TRequest& request, const URL& cachedURL, const CacheQueryOptions& options) {
-    UpdateResourceRequest(request);
-    OwnedURL requestURL(request.url);
-    OwnedURL cachedRequestURL(cachedURL);
-    if (options.ignoreSearch) {
+bool MatchURLs(const TRequest& request, const URL& cachedURL, const CacheQueryOptions& options, const char* caller) {
+    UpdateResourceRequest(request, caller);
+    OwnedURL requestURL(request.url, caller);
+    OwnedURL cachedRequestURL(cachedURL, caller);
+    if (ReadGuest(&options.ignoreSearch, caller)) {
         _ZN3WTF3URL8setQueryENS_10StringViewE(&requestURL.url, StringView{nullptr, 0, true});
         _ZN3WTF3URL8setQueryENS_10StringViewE(&cachedRequestURL.url, StringView{nullptr, 0, true});
     }
@@ -111,10 +151,10 @@ String Copy(const StringView& view, unsigned start, unsigned end) {
 }
 
 template<typename TRequest>
-bool MatchRequests(const TRequest& current, const TRequest& cached, const ResourceResponseBase* cachedResponse, const CacheQueryOptions& query) {
-    UpdateResourceRequest(cached);
-    if (!MatchURLs(current, cached.url, query)) return false;
-    if (query.ignoreVary) return true;
+bool MatchRequests(const TRequest& current, const TRequest& cached, const ResourceResponseBase* cachedResponse, const CacheQueryOptions& query, const char* caller) {
+    UpdateResourceRequest(cached, caller);
+    if (!MatchURLs(current, cached.url, query, caller)) return false;
+    if (ReadGuest(&query.ignoreVary, caller)) return true;
     const String varyValue = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(cachedResponse, HTTPHeaderName::Vary);
     if (!varyValue.impl) return true;
     const StringView view = NKWebKit::WtfAbi::ViewOf(varyValue.impl);
@@ -143,27 +183,30 @@ extern "C" {
 
 bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestES3_RKNS_16ResourceResponseERKNS_17CacheQueryOptionsE(
     const void* request, const void* cachedRequest, const ResourceResponseBase* cachedResponse, const CacheQueryOptions* options) {
+    const char* const caller = __func__;
     return NKWebKit::WithProgramLayout<LegacyResourceRequestBase, LegacyResourceRequestBase, ResourceRequestBase>([&]<typename Request>(std::type_identity<Request>) {
-        const Request& current = Checked(static_cast<const Request*>(request), "WebCore::DOMCacheEngine::queryCacheMatch: null request");
-        const Request& cached = Checked(static_cast<const Request*>(cachedRequest), "WebCore::DOMCacheEngine::queryCacheMatch: null cached request");
-        Checked(cachedResponse, "WebCore::DOMCacheEngine::queryCacheMatch: null cached response");
-        const CacheQueryOptions& query = Checked(options, "WebCore::DOMCacheEngine::queryCacheMatch: null options");
-        return MatchRequests(current, cached, cachedResponse, query);
+        const Request& current = Checked(static_cast<const Request*>(request), "WebCore::DOMCacheEngine::queryCacheMatch: null request", caller);
+        const Request& cached = Checked(static_cast<const Request*>(cachedRequest), "WebCore::DOMCacheEngine::queryCacheMatch: null cached request", caller);
+        Checked(cachedResponse, "WebCore::DOMCacheEngine::queryCacheMatch: null cached response", caller);
+        const CacheQueryOptions& query = Checked(options, "WebCore::DOMCacheEngine::queryCacheMatch: null options", caller);
+        return MatchRequests(current, cached, cachedResponse, query, caller);
     });
 }
 
 bool APS5_VABI _ZN7WebCore14DOMCacheEngine15queryCacheMatchERKNS_15ResourceRequestERKN3WTF3URLEbRKNS4_7HashMapINS4_6StringES9_NS4_11DefaultHashIS9_EENS4_10HashTraitsIS9_EESD_EERKNS_17CacheQueryOptionsE(
     const LegacyResourceRequestBase* request, const URL* url, bool hasVaryStar, const StringHashMap* varyHeaders, const CacheQueryOptions* options) {
-    const LegacyResourceRequestBase& current = Checked(request, "WebCore::DOMCacheEngine::queryCacheMatch: null request");
-    const URL& cachedURL = Checked(url, "WebCore::DOMCacheEngine::queryCacheMatch: null URL");
-    const StringHashMap& headers = Checked(varyHeaders, "WebCore::DOMCacheEngine::queryCacheMatch: null vary headers");
-    const CacheQueryOptions& query = Checked(options, "WebCore::DOMCacheEngine::queryCacheMatch: null options");
-    if (!MatchURLs(current, cachedURL, query)) return false;
-    if (query.ignoreVary) return true;
+    const char* const caller = __func__;
+    const LegacyResourceRequestBase& current = Checked(request, "WebCore::DOMCacheEngine::queryCacheMatch: null request", caller);
+    const URL& cachedURL = Checked(url, "WebCore::DOMCacheEngine::queryCacheMatch: null URL", caller);
+    const StringHashMap& headers = Checked(varyHeaders, "WebCore::DOMCacheEngine::queryCacheMatch: null vary headers", caller);
+    const CacheQueryOptions& query = Checked(options, "WebCore::DOMCacheEngine::queryCacheMatch: null options", caller);
+    if (!MatchURLs(current, cachedURL, query, caller)) return false;
+    if (ReadGuest(&query.ignoreVary, caller)) return true;
     if (hasVaryStar) return false;
     const StringHashMapIterator end = NKWebKit::WtfAbi::StringHashMapEnd(headers);
     for (StringHashMapIterator iterator = NKWebKit::WtfAbi::StringHashMapBegin(headers); iterator.position != end.position; NKWebKit::WtfAbi::StringHashMapAdvance(iterator)) {
-        const StringPair& pair = *iterator.position;
+        const StringPair pair = ReadGuest(iterator.position, caller);
+        static_cast<void>(ReadGuest(&pair.key->refCount, caller));
         pair.key->refCount += 2;
         const String name(pair.key);
         const String currentValue = HeaderField(current, name);

@@ -151,6 +151,7 @@ struct AudioOut2Context {
     bool deviceBacked = false;
     bool destroyed = false;
     std::atomic<std::uint32_t> publishedQueueLevel{0};
+    std::atomic<std::uint32_t> fullAnswers{0};
     std::optional<std::chrono::steady_clock::time_point> clockForTest;
 };
 

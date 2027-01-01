@@ -192,7 +192,7 @@ bool KernelEqueuePrivate::ReportsOnceQueued(KernelEqueueEvent& event) {
         return false;
     }
     if ((event.event.flags & EV_ONESHOT) == 0) return false;
-    if (event.event.filter == EVFILT_READ && !event.filter.watched && !event.filter.repoll && !GuestSockets::IsOpen(static_cast<int>(event.event.ident))) {
+    if (event.event.filter == EVFILT_READ && !event.filter.watched && !event.filter.repoll && !GuestSockets::IsSocket(static_cast<int>(event.event.ident))) {
         event.event.data = 0;
     }
     event.triggered = true;
@@ -1209,7 +1209,7 @@ int APS5_VABI sceKernelDeleteAmprSystemEvent(KernelEqueue eq, int id) {
 }
 
 static int AddDescriptorEvent(KernelEqueue eq, int fd, std::size_t size, void* udata, int16_t filter) {
-    const bool isSocket = GuestSockets::IsOpen(fd);
+    const bool isSocket = GuestSockets::IsSocket(fd);
     std::int64_t available = 0;
     bool eof = false;
     bool writable = false;

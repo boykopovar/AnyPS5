@@ -4005,10 +4005,16 @@ private:
             Require(mbedtls_net_accept(&listener.socket, &client, nullptr, 0, nullptr) == 0, "script accept");
             std::string request;
             std::array<unsigned char, 1024> buffer{};
-            while (request.find("\r\n\r\n") == std::string::npos) {
+            std::size_t size = 0;
+            while (size == 0 || request.size() < size) {
                 const int count = mbedtls_net_recv_timeout(&client, buffer.data(), buffer.size(), 5000);
                 Require(count > 0, "script request");
                 request.append(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(count));
+                const auto end = request.find("\r\n\r\n");
+                if (size != 0 || end == std::string::npos) continue;
+                const std::string name = "\r\nContent-Length: ";
+                const auto length = request.find(name);
+                size = end + 4 + (length < end ? std::stoul(request.substr(length + name.size())) : 0);
             }
             {
                 std::lock_guard lock(mutex);

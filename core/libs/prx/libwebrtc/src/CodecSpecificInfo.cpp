@@ -43,7 +43,9 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 
@@ -79,9 +81,34 @@ void Release(WebRtcGenericFrameInfo& info) {
     Release(info.frameDependency);
 }
 
+void CopyIn(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (!source) throw std::invalid_argument(message);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) throw std::invalid_argument(message);
+}
+
+void CopyOut(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (!destination) throw std::invalid_argument(message);
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) throw std::invalid_argument(message);
+}
+
+template<typename TValue>
+void WriteField(TValue* destination, const TValue& value, const char* message) {
+    CopyOut(destination, &value, sizeof(value), message);
+}
+
 void Release(WebRtcFrameDependencyStructure& structure, std::size_t count) {
-    for (std::size_t i = 0; i < count; ++i)
-        Release(structure.templatesBegin[i]);
+    for (std::size_t i = 0; i < count; ++i) {
+        WebRtcFrameDependencyTemplate entry{};
+        CopyIn(&entry, structure.templatesBegin + i, sizeof(entry),
+            "CodecSpecificInfo destructor requires a readable template entry");
+        Release(entry);
+    }
     if (structure.templatesBegin)
         _ZdlPv_nid_postfix(structure.templatesBegin);
     Release(structure.resolutions);
@@ -103,27 +130,32 @@ bool HoldsData(const WebRtcFrameInstrumentationVariant& variant) {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc17CodecSpecificInfoC1Ev_nid_postfix(WebRtcCodecSpecificInfo* info) {
-    if (!info) throw std::invalid_argument("CodecSpecificInfo requires an object");
-    info->codecType = 0;
-    std::memset(info->codecSpecific, 0, sizeof(info->codecSpecific));
-    info->endOfPicture = true;
-    info->hasGenericFrameInfo = false;
-    info->hasTemplateStructure = false;
-    info->hasScalabilityMode = false;
-    info->hasFrameInstrumentationData = false;
+    constexpr const char* message = "CodecSpecificInfo requires an object";
+    if (!info) throw std::invalid_argument(message);
+    std::uint8_t zeroCodecSpecific[sizeof(info->codecSpecific)]{};
+    WriteField(&info->codecType, std::int32_t{0}, message);
+    CopyOut(info->codecSpecific, zeroCodecSpecific, sizeof(zeroCodecSpecific), message);
+    WriteField(&info->endOfPicture, true, message);
+    WriteField(&info->hasGenericFrameInfo, false, message);
+    WriteField(&info->hasTemplateStructure, false, message);
+    WriteField(&info->hasScalabilityMode, false, message);
+    WriteField(&info->hasFrameInstrumentationData, false, message);
 }
 
 void APS5_VABI _ZN6webrtc17CodecSpecificInfoD1Ev_nid_postfix(WebRtcCodecSpecificInfo* info) {
-    if (!info) throw std::invalid_argument("CodecSpecificInfo destructor requires an object");
-    const bool holdsData = info->hasFrameInstrumentationData && HoldsData(info->frameInstrumentationData);
-    const auto& structure = info->templateStructure;
-    const auto templates = info->hasTemplateStructure ? Count(structure.templatesBegin, structure.templatesEnd, structure.templatesCapacity) : 0;
-    if (holdsData && info->frameInstrumentationData.data.sampleValuesBegin)
-        _ZdlPv_nid_postfix(info->frameInstrumentationData.data.sampleValuesBegin);
-    if (info->hasTemplateStructure)
-        Release(info->templateStructure, templates);
-    if (info->hasGenericFrameInfo)
-        Release(info->genericFrameInfo);
+    constexpr const char* message = "CodecSpecificInfo destructor requires an object";
+    if (!info) throw std::invalid_argument(message);
+    WebRtcCodecSpecificInfo snapshot{};
+    CopyIn(&snapshot, info, sizeof(snapshot), message);
+    const bool holdsData = snapshot.hasFrameInstrumentationData && HoldsData(snapshot.frameInstrumentationData);
+    const auto& structure = snapshot.templateStructure;
+    const auto templates = snapshot.hasTemplateStructure ? Count(structure.templatesBegin, structure.templatesEnd, structure.templatesCapacity) : 0;
+    if (holdsData && snapshot.frameInstrumentationData.data.sampleValuesBegin)
+        _ZdlPv_nid_postfix(snapshot.frameInstrumentationData.data.sampleValuesBegin);
+    if (snapshot.hasTemplateStructure)
+        Release(snapshot.templateStructure, templates);
+    if (snapshot.hasGenericFrameInfo)
+        Release(snapshot.genericFrameInfo);
 }
 
 }
