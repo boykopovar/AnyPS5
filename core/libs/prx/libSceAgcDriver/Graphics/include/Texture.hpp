@@ -384,6 +384,7 @@ public:
     static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE, bool completionLabel = false);
     static std::size_t StoreDrawnLinear(const char* reason);
     static void NoteFlip();
+    static void ReleaseStoredReadTraps(const Recorder& recorder, std::uint64_t first, std::uint64_t last) noexcept;
     static std::uint64_t FlipSerial();
     static std::size_t StoreDrawnLinearTouching(const char* reason, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all);
     static bool AnyPending();
@@ -784,6 +785,17 @@ private:
         std::size_t bytes;
         mutable std::atomic<bool> released{false};
     };
+
+    struct StoredReadTrap {
+        std::shared_ptr<const SharedReadTrap> trap;
+        const Recorder* recorder;
+        std::uint64_t serial;
+    };
+
+    static std::vector<StoredReadTrap>& StoredReadTraps();
+    static void WaitForStoredReadTraps(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& runs);
+    void adoptStoredReadTrap() const;
+    void keepReadTrapsUntilStored() noexcept;
 
     void releaseOwnReadTrap(bool shared = false) const;
     void takeReadTraps(const StorageTexture& source, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& superseded) const;
