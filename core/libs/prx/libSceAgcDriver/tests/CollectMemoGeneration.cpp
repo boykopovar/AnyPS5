@@ -108,6 +108,10 @@ bool GuestWriteWatchCollectReporting_nid_postfix(std::uintptr_t address, std::si
     return true;
 }
 
+bool GuestWriteWatchCollectOwnStore_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void (*unreached)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
+    return GuestWriteWatchCollectReporting_nid_postfix(address, bytes, written, unreached, context);
+}
+
 bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
     return GuestWriteWatchCollectReporting_nid_postfix(address, bytes, written, nullptr, context);
 }
