@@ -396,6 +396,44 @@ void testWithoutOutput() {
     check(sceVdecswTrySyncDecodeInput(session.decoder, &result) == InputQueueEmpty, "a reset decoder kept its inputs");
 }
 
+void testResetWithPendingOutput() {
+    Session session;
+    const auto units = accessUnits(false);
+    std::vector<std::uint8_t> originalBuffer(session.memory.maxFrameBufferSize, 0xa5);
+    const FrameBuffer originalFrame{sizeof(FrameBuffer), originalBuffer.data(), originalBuffer.size()};
+    check(sceVdecswSetDecodeOutput(session.decoder, &originalFrame) == 0, "the original output buffer was rejected");
+    const SceVideodec2::InputData originalInput{sizeof(SceVideodec2::InputData), units[0].data(), units[0].size(), 1000, 0, 0xa0};
+    check(sceVdecswSetDecodeInput(session.decoder, &originalInput) == 0, "the original input was rejected");
+    OutputInfo output{sizeof(OutputInfo)};
+    check(sceVdecswTrySyncDecodeOutput(session.decoder, &output) == OutputPending,
+          "the only picture of an open sequence was not left pending");
+
+    check(sceVdecswResetDecoder(session.decoder) == 0, "reset with a pending output failed");
+    check(std::all_of(originalBuffer.begin(), originalBuffer.end(), [](std::uint8_t byte) { return byte == 0xa5; }),
+          "reset wrote to the discarded output buffer");
+    InputResult consumed{sizeof(InputResult)};
+    check(sceVdecswTrySyncDecodeInput(session.decoder, &consumed) == InputQueueEmpty && consumed.decodedAu == nullptr,
+          "reset retained the unread input completion");
+
+    std::vector<std::uint8_t> nextBuffer(session.memory.maxFrameBufferSize, 0x5a);
+    const FrameBuffer nextFrame{sizeof(FrameBuffer), nextBuffer.data(), nextBuffer.size()};
+    check(sceVdecswSetDecodeOutput(session.decoder, &nextFrame) == 0, "the next output buffer was rejected");
+    const SceVideodec2::InputData nextInput{sizeof(SceVideodec2::InputData), units[0].data(), units[0].size(), 2025, 17, 0xb7};
+    check(sceVdecswSetDecodeInput(session.decoder, &nextInput) == 0, "the next sequence input was rejected");
+    consumed = {sizeof(InputResult)};
+    check(sceVdecswTrySyncDecodeInput(session.decoder, &consumed) == 0 && consumed.decodedAu == units[0].data(),
+          "the next sequence input was not consumed");
+    check(sceVdecswFinalizeDecodeSequence(session.decoder) == 0, "the next sequence finalize failed");
+    output = {sizeof(OutputInfo)};
+    check(sceVdecswTrySyncDecodeOutput(session.decoder, &output) == 0 && output.isValid && output.isLastFrame &&
+              output.frameBuffer == nextBuffer.data(),
+          "the next sequence did not deliver its frame to the new output buffer");
+    AvcPictureInfo info{sizeof(AvcPictureInfo)};
+    check(sceVdecswGetAvcPictureInfo(&output, &info, nullptr) == 0 && info.ptsData == nextInput.ptsData &&
+              info.dtsData == nextInput.dtsData && info.attachedData == nextInput.attachedData,
+          "the next sequence returned stale frame timestamps");
+}
+
 template <typename T>
 T* unmapped() {
     return reinterpret_cast<T*>(static_cast<std::uintptr_t>(0x10));
@@ -847,6 +885,7 @@ int main() {
         testHevcCrop(HevcCropped444Stream, {2, 4, 6, 8});
         testHevcMain10();
         testWithoutOutput();
+        testResetWithPendingOutput();
         testUnmappedSyncAndPictureInfo();
         testUnwritableFrameBuffer();
         testRejectedUnitDoesNotBlockQueue();

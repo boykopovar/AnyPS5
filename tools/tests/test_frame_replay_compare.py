@@ -70,6 +70,18 @@ ANYPS5_HOST_REPORT: 1
 """
 
 
+class RecipeLoadTests(unittest.TestCase):
+    def test_bad_recipe_json_names_the_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recipe.json"
+            path.write_bytes(b"{not json")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                code = runner.main(["validate", str(path)])
+            self.assertEqual(code, 2)
+            self.assertIn(str(path), errors.getvalue())
+
+
 class ReplayFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -77,6 +89,8 @@ class ReplayFixture(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         (self.root / "capture").mkdir()
         (self.root / "capture" / "capture.bin").write_bytes(b"captured bytes")
+        (self.root / "capture" / "calls.bin").write_bytes(b"calls stream")
+        (self.root / "capture" / "memory.bin").write_bytes(b"memory stream")
         (self.root / "capture" / "capture.json").write_text(json.dumps({
             "magic": "aps5-frame-capture 1", "frames": 3, "unreadable_bytes": 0,
             "host_only_sample_bytes": 0, "warnings": [],
@@ -209,9 +223,7 @@ class RecipeTests(ReplayFixture):
 class PreflightTests(ReplayFixture):
     def setUp(self):
         super().setUp()
-        capture = self.root / "capture"
-        (capture / "capture.bin").rename(capture / "calls.bin")
-        (capture / "memory.bin").write_bytes(b"memory stream")
+        (self.root / "capture" / "capture.bin").unlink()
         self.recipe_path = self.root / "recipe.json"
         self.recipe_path.write_text(json.dumps(self.recipe), encoding="utf-8")
 
@@ -554,6 +566,28 @@ class RunnerTests(ReplayFixture):
         report = self.run_comparison(self.root / "repeated-warning")
         self.assertEqual(report["issues"].count("capture warning: unverified host memory"), 1)
         self.assertEqual(runner._offline_report(self.root / "repeated-warning")["issues"], report["issues"])
+
+    def test_invalid_inputs_are_refused_before_output_or_staging(self):
+        cases = (("capture/calls.bin", "capture: missing or empty calls.bin"),
+                 ("candidate/inspect.exe", "candidate: missing or empty inspect.exe"))
+        for relative, message in cases:
+            path = self.root / relative
+            contents = path.read_bytes()
+            if relative.endswith(".exe"):
+                path.write_bytes(b"")
+            else:
+                path.unlink()
+            output = self.root / ("refused-" + path.name)
+            with self.subTest(input=relative):
+                with mock.patch.object(runner, "stage_replay_runtime") as stage, \
+                        mock.patch.object(runner.shutil, "copy2") as copy_file:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.run_comparison(output)
+                stage.assert_not_called()
+                copy_file.assert_not_called()
+                self.assertEqual(self.commands, [])
+                self.assertFalse(output.exists())
+            path.write_bytes(contents)
 
     def test_low_disk_during_copy_retains_incomplete_report(self):
         space = [mock.Mock(free=1024 ** 3), mock.Mock(free=1)]

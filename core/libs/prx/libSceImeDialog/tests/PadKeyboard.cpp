@@ -280,6 +280,26 @@ void navigation() {
     check(stick.SelectedLabel() == u"h", "the stick moves once past the threshold");
     for (int i = 0; i < 20; ++i) stick.Step(0, 255, 128);
     check(stick.SelectedLabel() != u"h", "a held stick repeats");
+    for (bool useStick : {false, true}) {
+        Driver held;
+        held.Step(0);
+        held.state.cursorColumn = 1;
+        const auto left = [&](double seconds) {
+            held.Step(useStick ? 0 : PadButtonLeft, useStick ? 0 : 128, 128, 0, seconds);
+        };
+        left(0.016);
+        left(0.32);
+        check(held.SelectedLabel() == u"a", "the first repeat waits at the left edge");
+        left(0.51);
+        check(held.SelectedLabel() == u"'", "the held direction wraps after the delay");
+        for (int i = 0; i < 9; ++i) left(0.125);
+        check(held.SelectedLabel() == u"a", "holding left crosses the row again");
+        left(0.125);
+        check(held.SelectedLabel() == u"a", "a continuous hold waits again at the next edge");
+        held.Step(0);
+        left(0.016);
+        check(held.SelectedLabel() == u"'", "pressing left again during the delay wraps immediately");
+    }
     Driver symbolsRight;
     symbolsRight.Step(0);
     symbolsRight.state.cursorRow = 4;

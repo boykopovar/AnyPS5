@@ -113,6 +113,15 @@ def encode(texts, run):
 
 
 def regenerate(text, names, source, run, added=()):
+    annotations = {}
+    for match in ENTRY.finditer(text):
+        instruction = match.group(3).replace('\\"', '"')
+        annotation = match.group(4) or ""
+        line_number = text.count("\n", 0, match.start()) + 1
+        previous = annotations.get(instruction)
+        if previous is not None and previous[0] != annotation:
+            raise TableError(f"conflicting ignored fields for '{instruction}' on lines {previous[1]} and {line_number}")
+        annotations[instruction] = (annotation, line_number)
     ignored = {line: words for _, _, line, words in parse(text)}
     texts = sorted({*ignored, *added}, key=lambda line: (line.split(" ")[0], line))
     return render(text, source, [(opcode_name(line.split(" ")[0], names), words, line, ignored.get(line, "")) for line, words in zip(texts, encode(texts, run))])

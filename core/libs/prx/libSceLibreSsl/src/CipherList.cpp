@@ -1348,7 +1348,23 @@ int LibreSslSetCipherList_nid_no_patch(LibreSslCtx* ctx, const char* rules, bool
 }
 
 int APS5_VABI SSL_CTX_set_cipher_list_nid_postfix(LibreSslCtx* ctx, const char* rules) {
-    return LibreSslSetCipherList_nid_no_patch(ctx, rules, false, __func__);
+    std::string localRules;
+    if (rules) {
+        constexpr std::size_t pageSize = 4096;
+        char chunk[pageSize];
+        auto address = reinterpret_cast<std::uintptr_t>(rules);
+        while (true) {
+            const std::size_t step = pageSize - address % pageSize;
+            if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), step)) GuestFault_nid_no_patch(__func__);
+            if (const void* end = std::memchr(chunk, 0, step)) {
+                localRules.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+                break;
+            }
+            localRules.append(chunk, step);
+            address += step;
+        }
+    }
+    return LibreSslSetCipherList_nid_no_patch(ctx, rules ? localRules.c_str() : nullptr, false, __func__);
 }
 
 }

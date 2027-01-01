@@ -16,6 +16,7 @@
 #include <limits>
 #include <list>
 #include <mutex>
+#include <numeric>
 #include <iomanip>
 #include <span>
 #include <sstream>
@@ -100,18 +101,18 @@ bool sameRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& left, const 
 // A 64-bit mix of the table's words: a table is ~1200 ranges of four words, and comparing the bytes
 // against every held table would cost as much as building it.
 std::uint64_t hashRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& ranges) {
-    static_assert(sizeof(ShaderRecompiler::BdaAbi::Range) % sizeof(std::uint64_t) == 0);
-    std::uint64_t hash = 0x9e3779b97f4a7c15ull ^ ranges.size();
+    using Words = std::array<std::uint64_t, 4>;
+    static_assert(sizeof(ShaderRecompiler::BdaAbi::Range) == sizeof(Words));
+    const auto mix = [](std::uint64_t hash, std::uint64_t word) {
+        hash = (hash ^ word) * 0xff51afd7ed558ccdull;
+        return hash ^ (hash >> 33u);
+    };
+    Words lanes{0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
     for (const auto& range : ranges) {
-        std::uint64_t words[sizeof(range) / sizeof(std::uint64_t)];
-        std::memcpy(words, &range, sizeof(range));
-        for (const auto word : words) {
-            hash ^= word;
-            hash *= 0xff51afd7ed558ccdull;
-            hash ^= hash >> 33u;
-        }
+        const auto words = std::bit_cast<Words>(range);
+        for (std::size_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = mix(lanes[lane], words[lane]);
     }
-    return hash;
+    return std::accumulate(lanes.begin(), lanes.end(), static_cast<std::uint64_t>(ranges.size()), mix);
 }
 
 }

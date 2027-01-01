@@ -20,6 +20,12 @@
 #include <utility>
 #include "ProcessParametersFixture.hpp"
 #include "prx/libSceNpEntitlementAccess/EntitlementsIni.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int ErrorParameter = static_cast<int>(0x80D90002);
 static constexpr int ErrorBusy = static_cast<int>(0x80D90003);
@@ -90,6 +96,153 @@ static void WriteBinaryFile(const std::filesystem::path& path, const std::string
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
     out.close();
     Require(static_cast<bool>(out));
+}
+
+static std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+struct GuardSpan {
+    std::byte* base = nullptr;
+    std::size_t pageSize = PageSize();
+
+    GuardSpan() {
+#ifdef _WIN32
+        void* region = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(region != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(static_cast<std::byte*>(region) + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+        base = static_cast<std::byte*>(region);
+#else
+        void* region = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(region != MAP_FAILED);
+        Require(mprotect(static_cast<std::byte*>(region) + pageSize, pageSize, PROT_NONE) == 0);
+        base = static_cast<std::byte*>(region);
+#endif
+    }
+
+    ~GuardSpan() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2);
+#endif
+    }
+
+    GuardSpan(const GuardSpan&) = delete;
+    GuardSpan& operator=(const GuardSpan&) = delete;
+};
+
+struct ReadOnlyPage {
+    std::byte* base = nullptr;
+    std::size_t pageSize = PageSize();
+    std::uint8_t fill = 0xA5;
+
+    explicit ReadOnlyPage(std::uint8_t byteFill = 0xA5) : fill(byteFill) {
+#ifdef _WIN32
+        void* region = VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(region != nullptr);
+        base = static_cast<std::byte*>(region);
+#else
+        void* region = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(region != MAP_FAILED);
+        base = static_cast<std::byte*>(region);
+#endif
+        std::memset(base, fill, pageSize);
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize);
+#endif
+    }
+
+    bool IsFilled(std::size_t bytes) const {
+        for (std::size_t i = 0; i < bytes; ++i) {
+            if (static_cast<std::uint8_t>(base[i]) != fill) return false;
+        }
+        return true;
+    }
+
+    ReadOnlyPage(const ReadOnlyPage&) = delete;
+    ReadOnlyPage& operator=(const ReadOnlyPage&) = delete;
+};
+
+static bool BytesEqual(const void* data, std::uint8_t expected, std::size_t bytes) {
+    const auto* cursor = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        if (cursor[i] != expected) return false;
+    }
+    return true;
+}
+
+static void CheckAddcontInfoListOutputs() {
+    constexpr std::uint8_t Sentinel = 0xA5;
+    GuardSpan span;
+    ReadOnlyPage ro(Sentinel);
+    Require(sizeof(AppContentAddcontInfo) * 2 < span.pageSize);
+    Require(sizeof(std::uint32_t) > 1);
+
+    AppContentAddcontInfo sentinelList[3]{};
+    std::memset(sentinelList, Sentinel, sizeof(sentinelList));
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoList(0, sentinelList, 3, reinterpret_cast<std::uint32_t*>(ro.base)) == ErrorParameter);
+    Require(errno == EBUSY);
+    Require(BytesEqual(sentinelList, Sentinel, sizeof(sentinelList)));
+    Require(ro.IsFilled(sizeof(std::uint32_t)));
+
+    std::memset(sentinelList, Sentinel, sizeof(sentinelList));
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoList(0, sentinelList, 0, reinterpret_cast<std::uint32_t*>(ro.base)) == ErrorParameter);
+    Require(errno == EBUSY);
+    Require(BytesEqual(sentinelList, Sentinel, sizeof(sentinelList)));
+    Require(ro.IsFilled(sizeof(std::uint32_t)));
+
+    auto* straddleHitNum = reinterpret_cast<std::uint32_t*>(span.base + span.pageSize - 1);
+    std::memset(straddleHitNum, Sentinel, 1);
+    std::memset(sentinelList, Sentinel, sizeof(sentinelList));
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoList(0, sentinelList, 3, straddleHitNum) == ErrorParameter);
+    Require(errno == EBUSY);
+    Require(BytesEqual(sentinelList, Sentinel, sizeof(sentinelList)));
+    Require(BytesEqual(straddleHitNum, Sentinel, 1));
+
+    const std::size_t listPrefixBytes = sizeof(AppContentAddcontInfo) + 1;
+    auto* straddleList = reinterpret_cast<AppContentAddcontInfo*>(span.base + span.pageSize - listPrefixBytes);
+    std::memset(straddleList, Sentinel, listPrefixBytes);
+    std::uint32_t hitNum = 0x5a5a5a5au;
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoList(0, straddleList, 2, &hitNum) == ErrorParameter);
+    Require(errno == EBUSY);
+    Require(hitNum == 0x5a5a5a5au);
+    Require(BytesEqual(straddleList, Sentinel, listPrefixBytes));
+
+    auto* exactList = reinterpret_cast<AppContentAddcontInfo*>(span.base + span.pageSize - sizeof(AppContentAddcontInfo) * 2);
+    std::memset(exactList, 0, sizeof(AppContentAddcontInfo) * 2);
+    hitNum = 0;
+    Require(sceAppContentGetAddcontInfoList(0, exactList, 2, &hitNum) == 0);
+    Require(hitNum == 2);
+    Require(std::strcmp(exactList[0].entitlement_label.data, "ADDON00000000001") == 0);
+    Require(exactList[0].status == 4);
+    Require(std::strcmp(exactList[1].entitlement_label.data, "ADDON00000000002") == 0);
+    Require(exactList[1].status == 4);
 }
 
 static void CheckEntitlementsIni() {
@@ -300,6 +453,7 @@ int main(int argc, char** argv) {
     Require(hitNum == 0x5a5a5a5au && errno == EBUSY);
     Require(sceAppContentGetAddcontInfoList(0, nullptr, 0, reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10})) == ErrorParameter);
     Require(errno == EBUSY);
+    CheckAddcontInfoListOutputs();
 
     NpUnifiedEntitlementLabel label0{};
     std::memcpy(label0.data, "ADDON00000000001", 16);
@@ -361,7 +515,54 @@ int main(int argc, char** argv) {
     Require(access_nid_postfix("/custom_dlc1/sample1.txt", 0) == -1);
     Require(sceAppContentAddcontUnmount(&mountPoint1) == ErrorNotFound);
 
+    AppContentMountPoint idMount{};
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", &idMount) == 0);
+    Require(std::strcmp(idMount.data, "/addcont0") == 0);
+    Require(access_nid_postfix("/addcont0/sample.txt", 0) == 0);
+    Require(sceAppContentAddcontMount(0, &label0, &busyMount) == ErrorBusy);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", &busyMount) == ErrorBusy);
+    Require(sceAppContentAddcontUnmount(&idMount) == 0);
+    Require(access_nid_postfix("/addcont0/sample.txt", 0) == -1);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDONNODIR000001", &idMount) == ErrorNotFound);
+    Require(sceAppContentAddcontMountByEntitlemetId("UNLISTED00000001", &idMount) == ErrorNotFound);
+    errno = EBUSY;
+    Require(sceAppContentAddcontMountByEntitlemetId(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &idMount) == ErrorParameter);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", reinterpret_cast<AppContentMountPoint*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
+    std::uint32_t playable = 9;
+    Require(sceAppContentGetPlayableStatus(0, &label1, &playable) == 0);
+    Require(playable == 1);
+    playable = 9;
+    Require(sceAppContentGetPlayableStatus(0, &unlisted, &playable) == ErrorNotFound);
+    Require(playable == 9);
+    errno = EBUSY;
+    Require(sceAppContentGetPlayableStatus(0, &label1, reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
+    std::uint64_t progress[2]{};
+    Require(sceAppContentGetAddcontDownloadProgress(0, &label1, progress) == 0);
+    Require(progress[0] == 1 && progress[1] == 1);
+    progress[0] = 7;
+    progress[1] = 3;
+    Require(sceAppContentGetAddcontDownloadProgress(0, &unlisted, progress) == ErrorNotFound);
+    Require(progress[0] == 7 && progress[1] == 3);
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontDownloadProgress(0, &label1, reinterpret_cast<void*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
     Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-PPSA00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
+
+    AppContentAddcontInfo byId{};
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002", &byId) == 0);
+    Require(std::strcmp(byId.entitlement_label.data, "ADDON00000000002") == 0);
+    Require(byId.status == 4);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("UNLISTED00000001", &byId) == ErrorDrmNoEntitlement);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002X", &byId) == ErrorDrmNoEntitlement);
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoByEntitlementId(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &byId) == ErrorParameter);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002", reinterpret_cast<AppContentAddcontInfo*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
     uint32_t iroHits = 0x5a5a5a5a;
     Require(sceAppContentGetAddcontInfoListByIroTag(1, nullptr, 0, &iroHits) == 0);
     Require(iroHits == 0);

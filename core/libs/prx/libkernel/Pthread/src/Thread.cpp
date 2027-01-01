@@ -18,7 +18,9 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
@@ -76,6 +78,7 @@ static constexpr std::size_t GUEST_THREAD_NAME_CAPACITY = 32;
 static constexpr int GUEST_EINVAL = 22;
 
 static constexpr std::size_t HOST_STACK_MARGIN = 1u << 20;
+static constexpr std::size_t MIN_STACK_SIZE = 16384;
 static constexpr int DETACH_DETACHED = 1;
 static constexpr std::size_t THREAD_NAME_CAPACITY = 32;
 static constexpr std::uint16_t GUEST_THREAD_FPU_CONTROL = 0x037f;
@@ -157,6 +160,7 @@ static std::atomic<std::uintptr_t> guestMainStackHigh{0};
 
 #if defined(__linux__)
 static constexpr std::size_t GUEST_STACK_GUARD = PS5_PAGE_SIZE;
+static constexpr std::size_t GUEST_STACK_TOP_MARGIN = 0x10000;
 
 struct RetiredStack {
     void* address;
@@ -190,19 +194,8 @@ static void ReleaseFinishedStack(const FinishedStack& stack) {
     DoMunmap(stack.address, stack.bytes);
 }
 
-static bool DiscardFinishedStackPages(const FinishedStack& stack) {
-    auto* usable = static_cast<std::byte*>(stack.address) + GUEST_STACK_GUARD;
-    const auto bytes = stack.bytes - GUEST_STACK_GUARD;
-    return madvise(usable, bytes, MADV_DONTNEED) == 0;
-}
-
 static void CollectFinishedStack(void* address, std::size_t bytes) {
     UnregisterGuestStackMapping(address);
-    const FinishedStack finished{address, bytes};
-    if (!DiscardFinishedStackPages(finished)) {
-        ReleaseFinishedStack(finished);
-        return;
-    }
     std::vector<FinishedStack> release;
     {
         std::lock_guard lock(retiredStacksLock);
@@ -277,16 +270,17 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
     const std::uintptr_t top = GuestArena::GuestAddressOffset + GUEST_MAIN_STACK_TOP;
     const std::size_t bytes = GuestMainStackBytes() + GUEST_STACK_GUARD;
-    if (top - bytes < arenaBase || top > arenaBase + arenaBytes)
+    const std::size_t mappedBytes = bytes + GUEST_STACK_TOP_MARGIN;
+    if (top - bytes < arenaBase || top > arenaBase + arenaBytes || arenaBase + arenaBytes - top < GUEST_STACK_TOP_MARGIN)
         throw std::runtime_error("EnterGuestMainStack: the guest arena does not cover the console's main stack range");
     void* mapping = reinterpret_cast<void*>(top - bytes);
-    const int mapped = DoMapAnon(&mapping, bytes, 3, GUEST_MAP_FIXED, PS5_PAGE_SIZE, true);
+    const int mapped = DoMapAnon(&mapping, mappedBytes, 3, GUEST_MAP_FIXED, PS5_PAGE_SIZE, true);
     if (mapped == SCE_KERNEL_ERROR_ENOMEM) {
         char message[160];
-        std::snprintf(message, sizeof(message), "EnterGuestMainStack: the guest main stack [%#zx, %#zx) overlaps a guest mapping", static_cast<std::size_t>(top - bytes), static_cast<std::size_t>(top));
+        std::snprintf(message, sizeof(message), "EnterGuestMainStack: the guest main stack [%#zx, %#zx) overlaps a guest mapping", static_cast<std::size_t>(top - bytes), static_cast<std::size_t>(top + GUEST_STACK_TOP_MARGIN));
         throw std::runtime_error(message);
     }
-    if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) + bytes != top)
+    if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) != top - bytes)
         throw std::runtime_error("EnterGuestMainStack: cannot map the guest main stack");
     if (DoMprotect(mapping, GUEST_STACK_GUARD, 0) != 0) throw std::runtime_error("EnterGuestMainStack: cannot protect the guest main stack guard");
     guestMainStackHigh.store(top, std::memory_order_release);
@@ -301,7 +295,7 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
 }
 
 static void AllocateGuestStack(PthreadPrivate* thread, std::size_t usableBytes) {
-    const std::size_t bytes = (usableBytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE + GUEST_STACK_GUARD;
+    const std::size_t bytes = (usableBytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE + GUEST_STACK_GUARD + GUEST_STACK_TOP_MARGIN;
     FinishedStack spare{};
     if (TakeSpareStack(bytes, &spare)) {
         if (DoMprotect(spare.address, spare.bytes, 3) == 0 && DoMprotect(spare.address, GUEST_STACK_GUARD, 0) == 0) {
@@ -1153,9 +1147,87 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 }
 
 #ifdef _WIN32
+static void ReleaseThread(PthreadPrivate* thread);
+
 static void HoldStackUntilCollected(PthreadPrivate* self) {
     std::unique_lock<std::mutex> lk(self->_join_mtx);
     self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
+}
+
+struct EndedStack {
+    void* guestStart;
+    std::size_t guestBytes;
+    void* allocation = nullptr;
+};
+
+static constexpr std::size_t ENDED_STACK_LIMIT = 64u << 20;
+static TimedWait::QueueLock endedStacksLock;
+static std::array<EndedStack, ENDED_STACK_LIMIT / MIN_STACK_SIZE + 1> endedStacks{};
+static std::size_t oldestEndedStack = 0;
+static std::size_t endedStackCount = 0;
+static std::size_t endedStackBytes = 0;
+
+static void ReportEndedStackFailure(const char* call, const void* stack, DWORD error) {
+    std::fprintf(stderr, "[thread] %s failed for the stack of an ended thread at %p, error %lu\n", call, stack, error);
+}
+
+static void ReleaseEndedStacks(std::unique_lock<TimedWait::QueueLock>& lock, std::size_t keptBytes) {
+    while (endedStackBytes > keptBytes) {
+        const auto stack = endedStacks[oldestEndedStack];
+        const bool released = VirtualFree(stack.allocation, 0, MEM_RELEASE);
+        const auto error = GetLastError();
+        endedStackBytes -= stack.guestBytes;
+        oldestEndedStack = (oldestEndedStack + 1) % endedStacks.size();
+        --endedStackCount;
+        if (released) continue;
+        lock.unlock();
+        ReportEndedStackFailure("VirtualFree", stack.allocation, error);
+        lock.lock();
+    }
+}
+
+static void ReleaseAllEndedStacks() {
+    std::unique_lock lock(endedStacksLock);
+    ReleaseEndedStacks(lock, 0);
+}
+
+static void KeepEndedStack(EndedStack stack) {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(stack.guestStart, &memory, sizeof(memory)) != sizeof(memory)) {
+        ReportEndedStackFailure("VirtualQuery", stack.guestStart, GetLastError());
+        return;
+    }
+    stack.allocation = memory.AllocationBase;
+    const auto margin = reinterpret_cast<std::uintptr_t>(stack.guestStart) - reinterpret_cast<std::uintptr_t>(stack.allocation);
+    const auto unusedBytes = margin / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
+    if (unusedBytes != 0 && !VirtualFree(stack.allocation, unusedBytes, MEM_DECOMMIT)) ReportEndedStackFailure("VirtualFree", stack.allocation, GetLastError());
+    std::unique_lock lock(endedStacksLock);
+    endedStacks[(oldestEndedStack + endedStackCount) % endedStacks.size()] = stack;
+    endedStackBytes += stack.guestBytes;
+    ++endedStackCount;
+    ReleaseEndedStacks(lock, ENDED_STACK_LIMIT);
+}
+
+static void APS5_VABI EndHostThread(void* opaque) {
+    const auto& stack = *static_cast<const EndedStack*>(opaque);
+    if (!GuestArena::GuestArenaContains_nid_postfix(stack.guestStart, stack.guestBytes)) KeepEndedStack(stack);
+    _endthreadex(0);
+}
+
+static void* AllocateExitStack() {
+    return VirtualAlloc(nullptr, HOST_STACK_MARGIN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+[[noreturn]] static void LeaveHostThread(PthreadPrivate* self) {
+    EndedStack stack{self->stackAddress, self->stackSize};
+    void* exitStack = AllocateExitStack();
+    if (exitStack == nullptr) {
+        ReleaseAllEndedStacks();
+        exitStack = AllocateExitStack();
+    }
+    ReleaseThread(self);
+    if (exitStack != nullptr) GuestStacks::EnterHostStack_nid_no_patch(exitStack, HOST_STACK_MARGIN, &stack, &EndHostThread);
+    _endthreadex(0);
 }
 #endif
 
@@ -1592,8 +1664,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     HoldStackUntilCollected(self);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
-    ReleaseThread(self);
-    return 0;
+    LeaveHostThread(self);
 }
 #else
 static void* StartNativeThread(void* opaque) {
@@ -1662,7 +1733,10 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
         const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, nameCopy);
         if (error != 0) {
             *thread = nullptr;
-            if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            if (error == 63) {
+                *__error_nid_postfix() = error;
+                return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            }
             if (error == 12) return SCE_KERNEL_ERROR_ENOMEM;
             return SCE_KERNEL_ERROR_EFAULT;
         }
@@ -1698,12 +1772,16 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 #ifdef _WIN32
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
-    if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
+    if (p->stackSize < MIN_STACK_SIZE || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
         throw std::runtime_error("scePthreadCreate: invalid Windows stack size");
     const std::size_t nativeStack = (p->stackSize + HOST_STACK_MARGIN + system.dwPageSize - 1) / system.dwPageSize * system.dwPageSize;
     auto native = std::make_unique<NativeThreadArgs>(NativeThreadArgs{std::move(args), start.get_future(), {}});
     auto initialized = native->initialized.get_future();
-    const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    if (handle == 0) {
+        ReleaseAllEndedStacks();
+        handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    }
     if (handle == 0)
         throw std::system_error(errno, std::generic_category(), "Creating guest thread");
     {
@@ -1730,7 +1808,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 #else
     const auto reserve = HostStackReserve();
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<std::size_t>::max() - reserve - HOST_STACK_MARGIN - page)
+    if (p->stackSize < MIN_STACK_SIZE || p->stackSize > std::numeric_limits<std::size_t>::max() - reserve - HOST_STACK_MARGIN - page)
         throw std::runtime_error("scePthreadCreate: invalid stack size");
     const std::size_t nativeStack = (p->stackSize + reserve + HOST_STACK_MARGIN + page - 1) / page * page;
     sigset_t creatorMask;
@@ -1748,7 +1826,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
         throw std::system_error(result, std::generic_category(), "Creating guest thread");
     }
 #if defined(__linux__)
-    int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD);
+    int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD - GUEST_STACK_TOP_MARGIN);
 #else
     int created = pthread_attr_setstacksize(&nativeAttr, nativeStack);
 #endif
@@ -1792,12 +1870,43 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     return SCE_OK;
 }
 
+struct JoinWaitExit {
+    Pthread thread;
+    std::unique_lock<std::mutex>* lock;
+};
+
+static void ReleaseJoinWaitOnThreadExit(void* raw) {
+    auto* context = static_cast<JoinWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
+    const std::lock_guard lock(context->thread->_join_mtx);
+    context->thread->_joining = false;
+}
+
+static const auto ReleaseJoinTargetOnThreadExit = [](void* argument) APS5_VABI {
+    static_cast<GuestThreadReference*>(argument)->Reset();
+};
+
+class JoinTargetGuard {
+public:
+    explicit JoinTargetGuard(GuestThreadReference& target) : target(target) {
+        __pthread_cleanup_push_imp_nid_postfix(ReleaseJoinTargetOnThreadExit, &target, &handler);
+    }
+    ~JoinTargetGuard() { __pthread_cleanup_pop_imp_nid_postfix(0); }
+    JoinTargetGuard(const JoinTargetGuard&) = delete;
+    JoinTargetGuard& operator=(const JoinTargetGuard&) = delete;
+
+private:
+    GuestThreadReference& target;
+    CleanupHandler handler{};
+};
+
 int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const KernelTimespec* abstime) {
     if (!thread) return SCE_KERNEL_ERROR_EINVAL;
     GuestThreadReference reference;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
+    JoinTargetGuard targetGuard(reference);
     if (thread == CurrentGuestState().current) return SCE_KERNEL_ERROR_EDEADLK;
     if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
@@ -1809,6 +1918,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     }
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+    std::optional<TimedWait::DeliveryDeferral> joinDelivery;
     {
         std::unique_lock lock(thread->_join_mtx);
         if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
@@ -1816,6 +1926,9 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         if (thread->_joining) return SCE_KERNEL_ERROR_EOPNOTSUPP;
         thread->_joining = true;
         registered.unlock();
+        JoinWaitExit exitContext{thread, &lock};
+        TimedWait::ThreadExitCleanup exitCleanup;
+        exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
         while (!thread->_finished.load()) {
             std::optional<std::uint64_t> deadline;
             if (abstime != nullptr) {
@@ -1835,15 +1948,22 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             ThreadCancel::Wait(thread->_join_cv, lock, deadline);
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
+                exitCleanup.Unregister();
                 lock.unlock();
                 reference.Reset();
                 ThreadCancel::Check();
                 lock.lock();
                 thread->_joining = true;
+                exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
             }
         }
         thread->_joining = false;
-        if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
+        joinDelivery.emplace();
+        if (thread->_joined.exchange(true, std::memory_order_acq_rel)) {
+            joinDelivery.reset();
+            TimedWait::DeliverDeferred();
+            return SCE_KERNEL_ERROR_ESRCH;
+        }
     }
 #ifdef _WIN32
     thread->_collected_cv.notify_all();
@@ -1857,6 +1977,8 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     void* const returned = thread->_retval;
     const bool stored = !retval || GuestCopyOut_nid_no_patch(retval, &returned, sizeof(returned));
     RetainJoinedThread(thread);
+    joinDelivery.reset();
+    TimedWait::DeliverDeferred();
     return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
@@ -1913,8 +2035,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
     HoldStackUntilCollected(self);
-    ReleaseThread(self);
-    _endthreadex(0);
+    LeaveHostThread(self);
 #else
     if (threadExitJump)
         _longjmp(*threadExitJump, 1);
@@ -2010,7 +2131,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             std::lock_guard lock(thread->cancelLock);
             if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
-            if (thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
+            if (thread == CurrentGuestState().current || thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
         scePthreadYield();
     }
@@ -2024,7 +2145,7 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
             else thread->cancelWait->NotifyAll();
         }
         TimedWait::DeliverDeferred();
-        if (done) return SCE_OK;
+        if (done || thread == CurrentGuestState().current) return SCE_OK;
         scePthreadYield();
     }
 #endif

@@ -4,6 +4,7 @@
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/HostStreams.hpp"
@@ -22,6 +23,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 static constexpr std::uint64_t FileRepollNs = 1000000;
 
@@ -81,6 +83,7 @@ KernelEqueueEvent EqueueFileEvent(int descriptor, int16_t filter, uint16_t flags
 
 static std::mutex g_equeueMutex;
 static std::uint32_t g_nextEqueueId = 1;
+static std::atomic<std::size_t> g_watchedKqueues{0};
 
 struct KernelEqueuePrivate::WaitSet {
     std::vector<GuestSockets::Interest> interests;
@@ -119,6 +122,9 @@ void KernelEqueuePrivate::Close() {
         }
     }
     m_events.clear();
+    if (m_watched.exchange(false)) {
+        g_watchedKqueues.fetch_sub(1);
+    }
     m_cond.NotifyAll();
     WakePollers();
 }
@@ -134,7 +140,7 @@ void KernelEqueuePrivate::TriggerExpiredTimers(uint64_t nowNs) {
                 ev.event.data += static_cast<intptr_t>(count);
                 ev.deadlineNs += count * ev.intervalNs;
             }
-            if (ev.enabled && !ev.triggered) ++m_activations;
+            if (ev.enabled && !ev.triggered) NoteActivated(ev);
             ev.triggered = true;
         }
     }
@@ -156,23 +162,82 @@ bool KernelEqueuePrivate::NextTimerWaitMicros(uint64_t nowNs, uint32_t* out) con
     return true;
 }
 
-bool KernelEqueuePrivate::PollEvents() {
+bool KernelEqueuePrivate::PollEvents(std::optional<std::uintptr_t> only) {
     bool polled = false;
     for (auto& ev : m_events) {
-        if (ev.enabled && ev.filter.pollFunc != nullptr) {
+        if (ev.enabled && ev.filter.pollFunc != nullptr && (!only || ev.event.ident == *only)) {
             const bool was = ev.triggered;
             ev.triggered = ev.filter.pollFunc(&ev);
-            if (!was && ev.triggered) ++m_activations;
+            if (!was && ev.triggered) NoteActivated(ev);
             polled = true;
         }
     }
     return polled;
 }
 
-void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock) {
+void KernelEqueuePrivate::NoteActivated(KernelEqueueEvent& event) {
+    if (event.event.filter == EVFILT_USER || m_watched.load()) {
+        if (event.queued) {
+            return;
+        }
+        event.queued = true;
+    }
+    ++m_activations;
+}
+
+bool KernelEqueuePrivate::ReportsOnceQueued(KernelEqueueEvent& event) {
+    if (!std::exchange(event.queued, false)) return false;
+    if (!event.enabled) {
+        if (event.event.filter == EVFILT_USER) event.userActiveWhileDisabled = true;
+        return false;
+    }
+    if ((event.event.flags & EV_ONESHOT) == 0) return false;
+    if (event.event.filter == EVFILT_READ && !event.filter.watched && !event.filter.repoll && !GuestSockets::IsOpen(static_cast<int>(event.event.ident))) {
+        event.event.data = 0;
+    }
+    event.triggered = true;
+    return true;
+}
+
+void KernelEqueuePrivate::KeepQueuedAfterReport(KernelEqueueEvent& event) {
+    const bool level = event.filter.pollFunc != nullptr && (event.event.flags & EV_CLEAR) == 0;
+    event.queued = event.queued && event.enabled && (event.triggered || level);
+}
+
+bool KernelEqueuePrivate::AnyWatched() {
+    return g_watchedKqueues.load() != 0;
+}
+
+void KernelEqueuePrivate::MarkWatched() {
+    std::lock_guard lock(m_mutex);
+    if (m_closed || m_watched.exchange(true)) {
+        return;
+    }
+    g_watchedKqueues.fetch_add(1);
+    for (auto& event : m_events) {
+        if (event.event.filter != EVFILT_USER) event.queued = event.enabled && event.triggered;
+    }
+}
+
+void KernelEqueuePrivate::QueueReadyNotes(std::uintptr_t ident) {
+    std::unique_lock lock(m_mutex);
+    const auto before = m_activations;
+    MeasureFiles(lock, ident);
+    if (m_closed) {
+        return;
+    }
+    TriggerExpiredTimers(MonotonicNs());
+    PollEvents(ident);
+    if (m_activations != before) {
+        m_cond.NotifyAll();
+        WakePollers();
+    }
+}
+
+void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock, std::optional<std::uintptr_t> only) {
     std::vector<std::pair<int, std::shared_ptr<void>>> files;
     for (const auto& e : m_events) {
-        if (e.enabled && e.filter.repoll && e.event.filter == EVFILT_READ) {
+        if (e.enabled && e.filter.repoll && e.event.filter == EVFILT_READ && (!only || e.event.ident == *only)) {
             files.emplace_back(static_cast<int>(e.event.ident), e.filter.owner);
         }
     }
@@ -334,7 +399,7 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
     std::list<KernelEqueueEvent> requeued;
     for (auto it = m_events.begin(); it != m_events.end() && ret < num;) {
         auto& e = *it;
-        if (!e.triggered || !e.enabled) {
+        if ((!e.triggered || !e.enabled) && !ReportsOnceQueued(e)) {
             ++it;
             continue;
         }
@@ -366,8 +431,9 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
             e.event = e.pendingEvents.front();
             e.pendingEvents.pop_front();
             e.triggered = true;
-            ++m_activations;
+            NoteActivated(e);
         }
+        KeepQueuedAfterReport(e);
         const auto next = std::next(it);
         if (erase) {
             m_events.erase(it);
@@ -385,7 +451,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
     std::list<KernelEqueueEvent> requeued;
     for (auto it = m_events.begin(); it != m_events.end() && ret < num;) {
         auto& e = *it;
-        if (!e.triggered || !e.enabled) {
+        if ((!e.triggered || !e.enabled) && !ReportsOnceQueued(e)) {
             ++it;
             continue;
         }
@@ -407,6 +473,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
             e.event.fflags = 0;
             e.event.data = 0;
         }
+        KeepQueuedAfterReport(e);
         const auto next = std::next(it);
         requeued.splice(requeued.end(), m_events, it);
         it = next;
@@ -434,17 +501,7 @@ bool KernelEqueuePrivate::HasTriggeredEvents() {
 }
 
 std::size_t KernelEqueuePrivate::CountTriggeredEvents() {
-    std::unique_lock lock(m_mutex);
-    if (m_closed) {
-        return 0;
-    }
-    MeasureFiles(lock);
-    if (m_closed) {
-        return 0;
-    }
-    TriggerExpiredTimers(MonotonicNs());
-    PollEvents();
-    return static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; }));
+    return SnapshotTriggered().count;
 }
 
 KernelEqueuePrivate::TriggeredSnapshot KernelEqueuePrivate::SnapshotTriggered() {
@@ -458,7 +515,10 @@ KernelEqueuePrivate::TriggeredSnapshot KernelEqueuePrivate::SnapshotTriggered() 
     }
     TriggerExpiredTimers(MonotonicNs());
     PollEvents();
-    const auto count = static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; }));
+    const auto count = static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [watched = m_watched.load()](const KernelEqueueEvent& event) {
+        if (watched || event.event.filter == EVFILT_USER) return event.queued;
+        return event.enabled && event.triggered;
+    }));
     return {count, m_activations};
 }
 
@@ -586,10 +646,10 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event, bool onlyNew) 
         truncated.filter = event.filter;
         truncated.pendingEvents.assign(event.pendingEvents.end() - static_cast<std::deque<KernelEvent>::difference_type>(kMaxPendingEvents), event.pendingEvents.end());
         m_events.push_back(std::move(truncated));
-        if (event.triggered) ++m_activations;
+        if (event.triggered) NoteActivated(m_events.back());
     } else {
         m_events.push_back(event);
-        if (event.triggered) ++m_activations;
+        if (event.triggered) NoteActivated(m_events.back());
     }
     m_cond.NotifyAll();
     WakePollers();
@@ -620,8 +680,8 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
         it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
     }
     if (!was && it->triggered && it->enabled) {
-        ++m_activations;
-        if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
+        if (filter == EVFILT_USER && !it->queued) m_events.splice(m_events.end(), m_events, it);
+        NoteActivated(*it);
     }
     m_cond.NotifyAll();
     WakePollers();
@@ -657,11 +717,13 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
         bool wasEnabled;
         bool wasTriggered;
         ~Activation() {
-            if (event->enabled && event->triggered && !(wasEnabled && wasTriggered)) {
-                ++queue.m_activations;
-                if (!wasEnabled && event->event.filter == EVFILT_USER) {
+            if (!event->enabled) return;
+            const bool reactivate = !wasEnabled && std::exchange(event->userActiveWhileDisabled, false);
+            if (reactivate || (event->triggered && !(wasEnabled && wasTriggered))) {
+                if (event->event.filter == EVFILT_USER && !event->queued) {
                     queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
                 }
+                queue.NoteActivated(*event);
             }
         }
     } activation{*this, it, it->enabled, it->triggered};
@@ -762,7 +824,11 @@ int APS5_VABI sceKernelCreateEqueue(KernelEqueue* eq, const char* name) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     std::string nameCopy;
-    if (const int error = CopyGuestString_nid_no_patch(name, 32, nameCopy)) return SceKernelError(error);
+    if (const int error = CopyGuestString_nid_no_patch(name, 32, nameCopy)) {
+        const int result = SceKernelError(error);
+        if (result == SCE_KERNEL_ERROR_ENAMETOOLONG) *__error_nid_postfix() = error;
+        return result;
+    }
     std::unique_lock lock(g_equeueMutex);
     if (g_nextEqueueId > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::runtime_error("equeue handle space exhausted");
@@ -801,6 +867,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
             GuestCopyOut_nid_no_patch(out, &zero, sizeof(zero));
             errno = savedErrno;
         }
+        if (error != SCE_KERNEL_ERROR_EINVAL) *__error_nid_postfix() = error & 0xffff;
         return error;
     };
     if (num < 1) {

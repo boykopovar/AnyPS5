@@ -1,9 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/MemoryTypes.hpp"
 #include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <algorithm>
@@ -74,6 +76,14 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
     outputs.erase(it);
 }
 
+bool Driver::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents) {
+    CheckFailure();
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    const auto current = device.Load();
+    return current != nullptr && current->HmdBlit(buffer, eyes, extents);
+}
+
 bool Driver::VideoOutputRegistered(std::uint32_t handle) {
     std::lock_guard lock(mutex);
     return outputs.contains(handle);
@@ -97,10 +107,12 @@ void Driver::AttachWindow(const PresentationWindow& window) {
 }
 
 void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
+    MemoryTypes::ReportPeriodically();
     if (PerformanceTrace::Configured()) PerformanceTrace::Present(width, height, device.Load().get());
 }
 
 void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buffer, const DisplayBuffer* plane, bool opaque, void (*gpuReady)(void*), void* context) {
+    MemoryTypes::ReportPeriodically();
     PerformanceContext timingContext(window.timing.get());
     PerformanceTimer timing("Driver.Present");
     static thread_local bool pinned = false;
@@ -155,6 +167,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
         }
         use.unlock();
 
+        if (presentable && buffer != nullptr) presenting->PrepareDisplayRead(*buffer);
         if (presentable && !syncFlip) {
             if (inFlight != 0) {
 
@@ -279,8 +292,12 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 }
 
 void Driver::ReleaseWindow(void* window) {
+    if (const auto current = device.Load(); current != nullptr && current->Window() == window) current->EndHeadsetSession();
     std::lock_guard lock(GuestMemory::GpuMutex());
-    if (device && device->Window() == window) device.Reset();
+    if (!device || device->Window() != window) return;
+    device->CloseHandoverRequests();
+    AwaitLibraryPrebuilds();
+    device.Reset();
 }
 
 void Driver::checkShaderHotReload() {

@@ -322,6 +322,8 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::DsAddRtnF32:
     case RdnaOpcode::VMinF32:
     case RdnaOpcode::VMaxF32:
+    case RdnaOpcode::VMinLegacyF32:
+    case RdnaOpcode::VMaxLegacyF32:
     case RdnaOpcode::VMin3F32:
     case RdnaOpcode::VMax3F32:
     case RdnaOpcode::VMed3F32:

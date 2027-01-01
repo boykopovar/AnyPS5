@@ -1,4 +1,5 @@
 #include "prx/libSceIpmi/include/Api.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include "SceTypes.hpp"
@@ -157,7 +158,11 @@ std::size_t APS5_VABI _ZN4IPMI7Session6Config25estimateSessionMemorySizeEv(void*
     return 0;
 }
 std::size_t APS5_VABI _ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(const void* self) {
-    const auto* values = static_cast<const std::uint64_t*>(self);
+    std::uint64_t values[2]{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(values, self, sizeof(values));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     const std::uint64_t fromFirst = values[0] + 0x100;
     const std::uint64_t fromSecond = values[1] + 0x100;
     return fromFirst >= fromSecond ? fromFirst : fromSecond;

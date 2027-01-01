@@ -24,6 +24,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - run: git commit-graph write --reachable
+        continue-on-error: true
       - uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/overlap-state.json

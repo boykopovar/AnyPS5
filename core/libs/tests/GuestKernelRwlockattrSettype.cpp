@@ -29,7 +29,7 @@ void TestValidTypes() {
     Require(attr != nullptr);
 
     int type = -1;
-    Require(pthread_rwlockattr_gettype_np_nid_postfix(&attr, &type) == 0 && type == 0);
+    Require(pthread_rwlockattr_gettype_np_nid_postfix(&attr, &type) == 0 && type == 1);
 
     for (const int validType : {1, 2}) {
         Require(pthread_rwlockattr_settype_np_nid_postfix(&attr, validType) == 0);

@@ -1,3 +1,5 @@
+#include <cmath>
+#include <algorithm>
 #include "prx/libSceHmd2/include/LegacyExports.hpp"
 #include "prx/libSceHmd2/include/Api.hpp"
 #include "prx/libSceHmd2/Hmd2.hpp"
@@ -9,6 +11,8 @@
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "SceTypes.hpp"
 
 #include <array>
@@ -95,6 +99,13 @@ std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
     return answer;
 }
 
+bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+    const auto preserved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = preserved;
+    return ok;
+}
+
 bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
     bool ok = false;
@@ -115,6 +126,14 @@ std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
         return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? Hmd2::NotInitialized : Hmd2::ParameterNull;
     }
     localInfo.status = Hmd2::DeviceStatus::NotDetected;
+    if (AgcDriverOpenXrSessionActive_nid_no_patch()) {
+        localInfo.status = Hmd2::DeviceStatus::Ready;
+        localInfo.hmuMount = 1;
+        float poses[21];
+        float millimeters = 63.0f;
+        if (AgcDriverHmdHeadPoses_nid_no_patch(poses)) millimeters = 1000.0f * std::hypot(poses[7] - poses[14], poses[8] - poses[15], poses[9] - poses[16]);
+        localInfo.lensSeparationDistance = static_cast<std::uint8_t>(std::clamp(millimeters, 50.0f, 75.0f));
+    }
     if (ApplicationCompiledSdkVersion() < Hmd2::UserIdSdkVersion) localInfo.userId = -1;
     localInfo.panelWidth = 4000;
     localInfo.panelHeight = 2040;
@@ -132,10 +151,12 @@ int APS5_VABI sceHmd2ReprojectionGetStatus(Hmd2::ReprojectionStatus* status) {
     std::lock_guard lock(reprojectionMutex);
     if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if (status == nullptr) return Hmd2::ParameterNull;
+    Hmd2::ReprojectionState localState{};
+    if (!CopyGuestIn(&localState, reprojectionState, sizeof(localState))) return Hmd2::ParameterNull;
     std::array<std::byte, 0x68> localBytes{};
     auto* bytes = localBytes.data();
     const std::uint64_t now = sceKernelGetProcessTime();
-    const std::uint64_t step = reprojectionState->timingUs != 0 ? reprojectionState->timingUs : Hmd2::ReprojectionTimingDefault;
+    const std::uint64_t step = localState.timingUs != 0 ? localState.timingUs : Hmd2::ReprojectionTimingDefault;
     for (std::size_t index = 0; index < 4; ++index) {
         const std::uint64_t timestamp = now + index * step;
         std::memcpy(bytes + 0x28 + index * 8, &timestamp, sizeof(timestamp));
@@ -148,8 +169,12 @@ Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionQuerySeeThroughBufferSizeAlign() {
 }
 
 std::int32_t APS5_VABI sceHmd2Initialize(const void* param) {
-    (void)param;
-    return Hmd::UnsupportedFeature;
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) return Hmd::UnsupportedFeature;
+    std::lock_guard lock(stateMutex);
+    if (initialized) return Hmd2::AlreadyInitialized;
+    if (!param) return Hmd2::ParameterNull;
+    initialized = true;
+    return 0;
 }
 
 std::int32_t APS5_VABI sceHmd2GetFieldOfView(std::int32_t handle, Hmd2::FieldOfView* fieldOfView) {
@@ -181,9 +206,8 @@ std::int32_t APS5_VABI sceHmd2Close(std::int32_t handle) {
     return 0;
 }
 
-static std::int32_t Hmd2GazeHandle(const Hmd2::GazeResultParameter* param, const void* result, std::uint32_t resultSize, const char* name) {
+static std::int32_t Hmd2GazeCheck(const Hmd2::GazeResultParameter* param, const void* result, std::uint32_t resultSize, Hmd2::GazeResultParameter& localParam) {
     if (!param || !result) return Hmd2::ParameterNull;
-    Hmd2::GazeResultParameter localParam{};
     std::uint32_t size = 0;
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam)) &&
@@ -192,8 +216,7 @@ static std::int32_t Hmd2GazeHandle(const Hmd2::GazeResultParameter* param, const
     if (!copied) return Hmd2::ParameterNull;
     if (localParam.size != sizeof(Hmd2::GazeResultParameter) || size != resultSize) return Hmd2::ParameterInvalid;
     std::lock_guard lock(stateMutex);
-    if (openHandle == 0 || localParam.handle != openHandle) return Hmd2::InvalidHandle;
-    NotImplemented_nid_no_patch(name);
+    if (!initialized || openHandle == 0 || localParam.handle != openHandle) return Hmd2::InvalidHandle;
     return 0;
 }
 
@@ -209,15 +232,34 @@ static bool Hmd2StoreInvalidGaze(std::byte* result, std::size_t offset, std::siz
 }
 
 int APS5_VABI sceHmd2GazeGetResult(const Hmd2::GazeResultParameter* param, Hmd2::GazeResult* result) {
-    const std::int32_t status = Hmd2GazeHandle(param, result, 0x38, __func__);
-    if (status != Hmd2::InvalidHandle) return status;
-    return Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 0x14, 0x38 - 4) ? status : Hmd2::ParameterNull;
+    Hmd2::GazeResultParameter localParam{};
+    const std::int32_t status = Hmd2GazeCheck(param, result, 0x38, localParam);
+    if (status != 0 && status != Hmd2::InvalidHandle) return status;
+    auto* bytes = reinterpret_cast<std::byte*>(result);
+    float direction[3];
+    if (status == 0 && AgcDriverHmdGaze_nid_no_patch(direction)) {
+        std::array<std::byte, 0x38 - 4> image{};
+        const std::uint32_t valid = 1;
+        std::memcpy(image.data() + 4, localParam.reserved, sizeof(localParam.reserved));
+        std::memcpy(image.data() + 0xc, &valid, sizeof(valid));
+        std::memcpy(image.data() + 0x10, direction, sizeof(direction));
+        return CopyGuestOut(bytes + 4, image.data(), image.size()) ? 0 : Hmd2::ParameterNull;
+    }
+    return Hmd2StoreInvalidGaze(bytes, 0x14, 0x38 - 4) ? status : Hmd2::ParameterNull;
 }
 
 int APS5_VABI sceHmd2GazeGetResultForFoveatedRendering(const Hmd2::GazeResultParameter* param, Hmd2::FoveatedRenderingResult* result) {
-    const std::int32_t status = Hmd2GazeHandle(param, result, 0x18, __func__);
-    if (status != Hmd2::InvalidHandle) return status;
-    return Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 8, 0x18 - 8) ? status : Hmd2::ParameterNull;
+    Hmd2::GazeResultParameter localParam{};
+    const std::int32_t status = Hmd2GazeCheck(param, result, 0x18, localParam);
+    if (status != 0 && status != Hmd2::InvalidHandle) return status;
+    auto* bytes = reinterpret_cast<std::byte*>(result);
+    float direction[3];
+    if (status == 0 && AgcDriverHmdGaze_nid_no_patch(direction)) {
+        std::array<std::byte, 0x14 - 4> image{};
+        std::memcpy(image.data() + 4, direction, sizeof(direction));
+        return CopyGuestOut(bytes + 4, image.data(), image.size()) ? 0 : Hmd2::ParameterNull;
+    }
+    return Hmd2StoreInvalidGaze(bytes, 8, 0x18 - 8) ? status : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2GetDeviceInformation(Hmd2::DeviceInformation* info) {
@@ -250,7 +292,7 @@ int APS5_VABI sceHmd2ReprojectionBeginFrame(std::uint64_t frameId) {
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -259,16 +301,15 @@ int APS5_VABI sceHmd2ReprojectionDisableMirroring() {
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceHmd2ReprojectionDisableVrMode() {
-    {
-        std::lock_guard lock(reprojectionMutex);
-        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    }
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(reprojectionMutex);
+    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
+    AgcDriverHmdSetVrMode_nid_no_patch(false);
     return 0;
 }
 
@@ -277,7 +318,7 @@ int APS5_VABI sceHmd2ReprojectionEnableMirroring(const Hmd2::MirroringParameter*
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -287,7 +328,9 @@ int APS5_VABI sceHmd2ReprojectionEnableVrMode(std::uint64_t mode) {
     if (mode != Hmd2::OutputMode89_91Hz && mode != Hmd2::OutputMode119_88Hz) {
         return Hmd2::VideoOutInvalidValue;
     }
-    return Hmd2::VideoOutNoDevice;
+    if (!AgcDriverOpenXrSessionActive_nid_no_patch()) return Hmd2::VideoOutNoDevice;
+    AgcDriverHmdSetVrMode_nid_no_patch(true);
+    return 0;
 }
 
 Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionGetMirroringDisplayBufferSizeAlign() {
@@ -320,12 +363,10 @@ int APS5_VABI sceHmd2ReprojectionInitialize(const Hmd2::ReprojectionInitializePa
     if (localParam.auxiliaryMemory != nullptr) {
         throw std::runtime_error("sceHmd2ReprojectionInitialize: auxiliary memory not supported");
     }
-    auto* state = static_cast<Hmd2::ReprojectionState*>(localParam.workMemory);
-    state->outputMode = 0;
-    state->timingUs = localParam.timingInterval != 0
-                          ? localParam.timingInterval
-                          : Hmd2::ReprojectionTimingDefault;
-    reprojectionState = state;
+    const Hmd2::ReprojectionState initialState{0,
+        localParam.timingInterval != 0 ? localParam.timingInterval : Hmd2::ReprojectionTimingDefault};
+    if (!CopyGuestOut(localParam.workMemory, &initialState, sizeof(initialState))) return Hmd2::ParameterNull;
+    reprojectionState = static_cast<Hmd2::ReprojectionState*>(localParam.workMemory);
     return 0;
 }
 
@@ -356,16 +397,15 @@ int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption*
         std::lock_guard lock(reprojectionMutex);
         if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     }
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParam(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionParameter* parameter, std::uint64_t reserved) {
-    (void)bufferSetId;
     (void)frameId;
     (void)reserved;
     if (parameter == nullptr) return Hmd2::VideoOutInvalidAddress;
-    return Hmd2::VideoOutInvalidIndex;
+    return AgcDriverHmdSubmit_nid_no_patch(bufferSetId) ? 0 : Hmd2::VideoOutInvalidIndex;
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParamWithBuffer(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionBufferedParameter* parameter, std::uint64_t reserved) {
@@ -379,12 +419,11 @@ int APS5_VABI sceHmd2ReprojectionSetParamWithBuffer(std::uint32_t bufferSetId, s
 }
 
 int APS5_VABI sceHmd2ReprojectionSetRenderConfig(std::uint64_t flags, std::uint64_t reserved, std::uint64_t reserved2) {
-    {
-        std::lock_guard lock(reprojectionMutex);
-        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    }
+    std::lock_guard lock(reprojectionMutex);
+    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if ((flags & ~(1ull | (1ull << 32))) != 0 || reserved != 0 || reserved2 != 0) return Hmd2::ParameterInvalid;
-    NotImplemented_nid_no_patch(__func__);
+    if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
+    AgcDriverHmdSetMonoscopic_nid_no_patch((flags & 1ull) != 0);
     return 0;
 }
 
@@ -395,14 +434,19 @@ int APS5_VABI sceHmd2ReprojectionSetTiming(std::int32_t timing) {
         return Hmd2::ParameterInvalid;
     }
     const auto rounded = static_cast<std::uint32_t>((timing + 99) / 100 * 100);
-    if (rounded == reprojectionState->timingUs) return 0;
-    reprojectionState->timingUs = rounded;
+    Hmd2::ReprojectionState localState{};
+    if (!CopyGuestIn(&localState, reprojectionState, sizeof(localState))) return Hmd2::ParameterNull;
+    if (rounded == localState.timingUs) return 0;
+    localState.timingUs = rounded;
+    if (!CopyGuestOut(reprojectionState, &localState, sizeof(localState))) return Hmd2::ParameterNull;
     return 0;
 }
 
 int APS5_VABI sceHmd2ReprojectionTerminate() {
     std::lock_guard lock(reprojectionMutex);
     reprojectionState = nullptr;
+    AgcDriverHmdSetVrMode_nid_no_patch(false);
+    AgcDriverHmdSetMonoscopic_nid_no_patch(false);
     return 0;
 }
 

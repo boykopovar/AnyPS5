@@ -50,6 +50,7 @@ struct State {
     std::string unsupported;
     std::optional<std::uint8_t> preferredTransfer;
     std::string transferUnsupported;
+    std::optional<unsigned> activeSps;
     bool hadPicture = false;
     bool afterEnd = false;
 };

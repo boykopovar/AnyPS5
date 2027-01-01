@@ -1,3 +1,4 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
@@ -82,9 +83,35 @@ static void WaitWithRecursiveMutex(int (*wait)(Context&)) {
     Require(scePthreadMutexDestroy(&context.mutex) == SCE_OK);
 }
 
+static void TimedwaitNullMutexFaults() {
+    PthreadCond cond = nullptr;
+    PthreadMutex mutex = nullptr;
+    Require(scePthreadCondInit(&cond, nullptr, nullptr) == SCE_OK);
+    Require(scePthreadMutexInit(&mutex, nullptr, nullptr) == SCE_OK);
+
+    bool faulted = false;
+    try {
+        static_cast<void>(scePthreadCondTimedwait(&cond, nullptr, 1000));
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted);
+
+    Require(scePthreadCondTimedwait(&cond, &mutex, 1000) == SCE_KERNEL_ERROR_EPERM);
+
+    Require(scePthreadMutexLock(&mutex) == SCE_OK);
+    Require(scePthreadCondTimedwait(&cond, &mutex, 1000) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    Require(scePthreadMutexUnlock(&mutex) == SCE_OK);
+
+    Require(scePthreadCondDestroy(&cond) == SCE_OK);
+    Require(scePthreadMutexDestroy(&mutex) == SCE_OK);
+    Require(scePthreadCondTimedwait(&cond, nullptr, 1000) == SCE_KERNEL_ERROR_EINVAL);
+}
+
 int main() {
     WaitWithRecursiveMutex(SceWait);
     WaitWithRecursiveMutex(SceTimedwait);
     WaitWithRecursiveMutex(PosixWait);
     WaitWithRecursiveMutex(PosixTimedwait);
+    TimedwaitNullMutexFaults();
 }

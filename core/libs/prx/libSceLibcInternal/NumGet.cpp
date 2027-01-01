@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -959,9 +960,51 @@ const GuestLocale::NumGetVtable g_charNumGetVtable{
     _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix,
     CharNumGetPointer};
 
-void InitCharNumGetFacet(GuestLocale::Facet* self, std::size_t refs, const char* function) {
+const GuestLocale::NumGetVtable g_wideNumGetVtable{
+    {DestroyNumGetFacet, DeleteNumGetFacet, RetainNumGetFacet, ReleaseNumGetFacet},
+    NumGetBool<std::uint16_t>,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERt_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERj_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERl_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERm_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERx_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERy_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERf_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERd_nid_postfix,
+    _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix,
+    WcharNumGetPointer};
+
+std::size_t NumGetCategory(GuestLocale::Facet** facet, const GuestLocale::NumGetVtable& table, const char* name) {
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = nullptr;
+        if (!CopyIn(facet, existing)) throw std::invalid_argument(std::string(name) + "::_Getcat: unreadable facet pointer");
+        if (existing == nullptr) {
+            const GuestWriteScope facetWrite(facet, sizeof(*facet));
+            if (!facetWrite.ok) throw std::invalid_argument(std::string(name) + "::_Getcat: unwritable facet pointer");
+            struct FacetGuard {
+                void* ptr;
+                ~FacetGuard() noexcept {
+                    if (ptr != nullptr) {
+                        try {
+                            _ZdlPv_nid_no_patch(ptr);
+                        } catch (...) {
+                        }
+                    }
+                }
+            } guard{_Znwm_nid_no_patch(sizeof(GuestLocale::Facet))};
+            const GuestLocale::Facet value{&table.facet, 0, 0};
+            if (!CopyOut(guard.ptr, value)) throw std::invalid_argument(std::string(name) + "::_Getcat: unwritable facet object");
+            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
+            if (!CopyOut(facet, object)) throw std::invalid_argument(std::string(name) + "::_Getcat: unwritable facet pointer");
+            guard.ptr = nullptr;
+        }
+    }
+    return 4;
+}
+
+void InitNumGetFacet(GuestLocale::Facet* self, std::size_t refs, const GuestLocale::NumGetVtable& table, const char* function) {
     if (self == nullptr) GuestFault_nid_no_patch(function);
-    const GuestLocale::Facet value{&g_charNumGetVtable.facet, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
+    const GuestLocale::Facet value{&table.facet, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
     if (!CopyOut(self, value)) GuestFault_nid_no_patch(function);
 }
 
@@ -1195,49 +1238,51 @@ int APS5_VABI _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE9_Get
 }
 
 std::size_t APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
-    if (facet != nullptr) {
-        GuestLocale::Facet* existing = nullptr;
-        if (!CopyIn(facet, existing)) throw std::invalid_argument("num_get<char>::_Getcat: unreadable facet pointer");
-        if (existing == nullptr) {
-            const GuestWriteScope facetWrite(facet, sizeof(*facet));
-            if (!facetWrite.ok) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet pointer");
-            struct FacetGuard {
-                void* ptr;
-                ~FacetGuard() noexcept {
-                    if (ptr != nullptr) {
-                        try {
-                            _ZdlPv_nid_no_patch(ptr);
-                        } catch (...) {
-                        }
-                    }
-                }
-            } guard{_Znwm_nid_no_patch(sizeof(GuestLocale::Facet))};
-            const GuestLocale::Facet value{&g_charNumGetVtable.facet, 0, 0};
-            if (!CopyOut(guard.ptr, value)) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet object");
-            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
-            if (!CopyOut(facet, object)) throw std::invalid_argument("num_get<char>::_Getcat: unwritable facet pointer");
-            guard.ptr = nullptr;
-        }
-    }
-    return 4;
+    return NumGetCategory(facet, g_charNumGetVtable, "num_get<char>");
+}
+
+std::size_t APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+    return NumGetCategory(facet, g_wideNumGetVtable, "num_get<wchar_t>");
 }
 
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    InitCharNumGetFacet(self, refs, __func__);
+    InitNumGetFacet(self, refs, g_charNumGetVtable, __func__);
 }
 
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    InitCharNumGetFacet(self, refs, __func__);
+    InitNumGetFacet(self, refs, g_charNumGetVtable, __func__);
 }
 
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
     if (info == nullptr) GuestFault_nid_no_patch(__func__);
-    InitCharNumGetFacet(self, refs, __func__);
+    InitNumGetFacet(self, refs, g_charNumGetVtable, __func__);
 }
 
 void APS5_VABI _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
     if (info == nullptr) GuestFault_nid_no_patch(__func__);
-    InitCharNumGetFacet(self, refs, __func__);
+    InitNumGetFacet(self, refs, g_charNumGetVtable, __func__);
 }
+
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (info == nullptr) GuestFault_nid_no_patch(__func__);
+    InitNumGetFacet(self, refs, g_wideNumGetVtable, __func__);
+}
+APS5_EXPORT("0UPU3kvxWb0", _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch);
+
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_no_patch(GuestLocale::Facet* self, std::size_t refs) {
+    InitNumGetFacet(self, refs, g_wideNumGetVtable, __func__);
+}
+APS5_EXPORT("18rLbEV-NQs", _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_no_patch);
+
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_no_patch(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (info == nullptr) GuestFault_nid_no_patch(__func__);
+    InitNumGetFacet(self, refs, g_wideNumGetVtable, __func__);
+}
+APS5_EXPORT("e3shgCIZxRc", _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_no_patch);
+
+void APS5_VABI _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_no_patch(GuestLocale::Facet* self, std::size_t refs) {
+    InitNumGetFacet(self, refs, g_wideNumGetVtable, __func__);
+}
+APS5_EXPORT("-+RKa3As0gE", _ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_no_patch);
 
 }

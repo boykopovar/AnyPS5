@@ -580,6 +580,33 @@ class AnnotateModuleTests(unittest.TestCase):
             self.assertEqual(int(line.split(":")[0], 16), address)
             self.assertIn("nop", line)
 
+    def test_listing_restarts_at_exported_functions_after_data(self):
+        first, second = CODE_ADDRESS + 9, CODE_ADDRESS + 18
+        code = b"\xe8" + struct.pack("<i", second - CODE_ADDRESS - 5) + b"\xc3\x48\xb8\x01\xb8\x01\x00\x00\x00\xc3\x48\xb8\x01\x90\xc3"
+        for kind in (0x12, 0x1a):
+            with self.subTest(kind=kind):
+                symbols = [(EXPORT_NAME, 1, kind, first), (SECOND_IMPORT_NAME, 1, 0x12, second)]
+                self.annotate(build_module(code=code, symbols=symbols, relocations=()))
+                listing = self.read(".asm").splitlines()
+                for name, address, mnemonic in ((EXPORT_NAME, first, "mov"), (SECOND_IMPORT_NAME, second, "nop")):
+                    line = listing[listing.index("; ===== export " + name) + 1]
+                    self.assertEqual(int(line.split(":")[0], 16), address)
+                    self.assertIn(mnemonic, line)
+                self.assertTrue(instruction(listing, "call").endswith("; -> " + SECOND_IMPORT_NAME), listing)
+
+    def test_exported_data_does_not_restart_the_listing(self):
+        code = b"\xb8\x01\x00\x00\x00\xc3"
+        self.annotate(build_module(code=code, symbols=[(EXPORT_NAME, 1, 0x11, CODE_ADDRESS + 2)], relocations=()))
+        listing = self.read(".asm").splitlines()
+        addresses = [int(match.group(1), 16) for line in listing if (match := annotate_module.LINE_ADDRESS.match(line))]
+        self.assertEqual(addresses, [CODE_ADDRESS, CODE_ADDRESS + 5])
+
+    def test_aligned_exported_functions_need_one_disassembly_per_segment(self):
+        symbols = [(EXPORT_NAME, 1, 0x12, CODE_ADDRESS + 1), (SECOND_IMPORT_NAME, 1, 0x12, CODE_ADDRESS + 2)]
+        with mock.patch.object(annotate_module, "disassemble", wraps=annotate_module.disassemble) as disassemble:
+            self.annotate(build_module(code=b"\xc3\x90\xc3", symbols=symbols, relocations=()))
+        disassemble.assert_called_once()
+
     def test_listing_labels_tlsdesc_and_only_executable_preinit_arrays(self):
         image = build_module(code=b"\x90\xc3", symbols=(), relocations=())
         image = bytearray(append_dynamic_tags(image, [(annotate_module.DT_TLSDESC_PLT, CODE_ADDRESS),

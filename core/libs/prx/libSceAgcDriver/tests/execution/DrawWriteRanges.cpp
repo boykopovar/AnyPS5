@@ -138,6 +138,30 @@ int main() {
         gds.bindings.push_back(gdsBinding);
         const auto gdsRanges = AgcDriver::DriverDetail::DispatchWriteRanges(gds, bounded);
         Require(bounded && Contains(gdsRanges, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsAddress() + AgcDriver::Pm4::GdsBytes), "a GDS dispatch is unbounded or misses the GDS range");
+        struct Buffer {
+            std::uint64_t base;
+            std::uint32_t bytes;
+            Range whole;
+        };
+        constexpr std::uint64_t stored = 0x600000000ull;
+        for (const auto& buffer : {Buffer{stored, 5u, {stored, stored + 8u}}, Buffer{stored + 2u, 5u, {stored, stored + 8u}}, Buffer{stored + 4u, 8u, {stored + 4u, stored + 12u}}}) {
+            const auto name = std::to_string(buffer.bytes) + " bytes at +" + std::to_string(buffer.base - stored);
+            ShaderRecompiler::DescriptorBinding bufferBinding;
+            bufferBinding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+            bufferBinding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+            bufferBinding.count = 1;
+            bufferBinding.guestDescriptor = {static_cast<std::uint32_t>(buffer.base), static_cast<std::uint32_t>(buffer.base >> 32u), buffer.bytes, 0u};
+            bufferBinding.bufferWritten = {true};
+            ShaderRecompiler::RecompileResult buffers;
+            buffers.bindings.push_back(bufferBinding);
+            const std::array<AgcDriver::Graphics::CompiledShader, 1> users{{{ShaderRecompiler::ShaderStage::Fragment, &buffers, 0}}};
+            const Ranges expected{buffer.whole};
+            Require(DrawWriteRanges(state, users, true) == expected, "a draw storing to a buffer of " + name + " does not write its whole DWORDs");
+            Require(AgcDriver::DriverDetail::DispatchWriteRanges(buffers, bounded) == expected && bounded, "a dispatch storing to a buffer of " + name + " does not write its whole DWORDs");
+            buffers.bindings[0].bufferWritten = {false};
+            Require(DrawWriteRanges(state, users, true).empty(), "a draw reading a buffer of " + name + " writes it");
+            Require(AgcDriver::DriverDetail::QueuedDrawReadRanges({}, users) == expected, "a queued draw reading a buffer of " + name + " does not read its whole DWORDs");
+        }
         AgcDriver::Graphics::State targets{};
         targets.hasColorTarget = true;
         auto& color = targets.color;
@@ -213,6 +237,21 @@ int main() {
         const auto layeredEnd = layered.address + 2u * chainBytes + layered.bytes;
         const auto layeredExact = DrawWriteRanges(layeredTargets, none, true);
         Require(chainBytes > layered.bytes && Contains(layeredExact, layered.address, layeredEnd) && !Touches(layeredExact, layeredEnd, layeredEnd + 1), "the exact color range of a layered view of a mipmapped array does not step layers by the whole mip chain");
+        const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes(depth.extent);
+        for (const std::uint32_t layers : {1u, 4u}) {
+            for (const std::uint64_t slicePitch : {std::uint64_t{0}, htileBytes * 2u}) {
+                auto depthTargets = targets;
+                auto& compressed = *depthTargets.depth;
+                compressed.htileAddress = 0x500000000ull;
+                compressed.htileSlicePitch = slicePitch;
+                compressed.lastSlice = layers - 1u;
+                compressed.layers = layers;
+                const auto htileEnd = compressed.htileAddress + (layers - 1u) * std::max(slicePitch, htileBytes) + htileBytes;
+                const auto htileExact = DrawWriteRanges(depthTargets, none, true);
+                Require(Contains(htileExact, compressed.htileAddress, htileEnd) && !Touches(htileExact, htileEnd, htileEnd + 1), "the exact HTILE range of a draw into " + std::to_string(layers) + " slices is not the metadata of every slice");
+                Require(Contains(DrawWriteRanges(depthTargets, none, false), compressed.htileAddress, htileEnd), "the estimated HTILE range of a draw into " + std::to_string(layers) + " slices is not the metadata of every slice");
+            }
+        }
         const auto drawRanges = [&](const ShaderRecompiler::RecompileResult& result, bool exactWrites) {
             const std::array<AgcDriver::Graphics::CompiledShader, 1> only{{{ShaderRecompiler::ShaderStage::Fragment, &result, 0}}};
             return DrawWriteRanges(state, only, exactWrites);

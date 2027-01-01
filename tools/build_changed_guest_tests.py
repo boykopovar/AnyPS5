@@ -23,6 +23,9 @@ BROAD_CHANGES = {
 LIBRARY_LOAD_TEST = "patched_libraries_tests"
 PUBLIC_HEADER_TESTS = re.compile(r"^public_headers(_compile_\d+)?$")
 NID_TESTS = re.compile(r"^nid_")
+LIBRARY_ORACLE_REPLAY = "library_oracle_replay"
+LIBRARY_ORACLE_INPUTS = "tools/library-oracle/"
+LIBRARY_ORACLE_TESTS = re.compile(r"^library_oracle(_|$)")
 PUBLIC_HEADER_INPUTS = {"core/libs/tests/test_public_headers.py", "tools/nid_names.py"}
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
 
@@ -130,8 +133,8 @@ def script_test_indices(build_dir, patterns, changed_wrappers=()):
     indices = {
         index for index, test in enumerate(tests, 1)
         if changed_wrappers and any(
-            Path(part).suffix == ".py" and Path(part).is_absolute() and Path(part).resolve() in changed_wrappers
-            for part in test.get("command", [])[1:]
+            Path(part).suffix == ".py" and Path(part).resolve() in changed_wrappers
+            for part in paths(test.get("command", [])[1:])
         )
     }
     for pattern in patterns:
@@ -151,11 +154,13 @@ def registered_test_commands(build_dir):
     return commands
 
 
-def scheduled_test_owners(build_dir, selection, targets_by_name):
+def scheduled_test_owners(build_dir, selection, targets_by_name, required_inputs=None):
     tests = ctest_tests(build_dir, "-I", selection)
     registered = registered_test_commands(build_dir)
     owners = set()
     for test in tests:
+        if required_inputs:
+            owners.update(required_inputs.get(test["name"], ()))
         for command in (test.get("command", []), registered.get(test["name"], [])):
             references = {
                 target for part in paths(command[1:])
@@ -208,19 +213,26 @@ def library_build_plan(source_root, targets, changed_paths):
 def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
     changed = {Path(path).as_posix() for path in changed_paths or () if path}
     broad = changed_paths is None or broad_guest_change(changed)
-    if not broad and not any(host_only.is_core_libs_test_source(source_root / path, source_root / "core/libs") for path in changed):
-        return set(), set()
+    changed_sources = {path for path in changed if path.startswith("core/libs/")}
+    if not broad and not changed_sources:
+        return {}
     libraries = set()
     for target in targets.values():
         if target.get("type") not in {"SHARED_LIBRARY", "MODULE_LIBRARY"}:
             continue
         for source in target.get("sources", []):
+            if source.get("isGenerated"):
+                continue
             path = source_root / source["path"]
-            if not source.get("isGenerated") and (broad or host_only.source_relative_path(source_root, path) in changed):
-                if host_only.is_core_libs_test_source(path, source_root / "core/libs"):
-                    libraries.add(target["name"])
-                    break
-    cases, required = set(), set()
+            modified = host_only.source_relative_path(source_root, path) in changed_sources
+            if not broad and not modified:
+                continue
+            if host_only.is_core_libs_test_source(path, source_root / "core/libs") or (
+                modified and host_only.is_product_library(target, source_root)
+            ):
+                libraries.add(target["name"])
+                break
+    required = {}
     if libraries:
         root = build_dir.resolve()
         artifacts = {Path(real_path(str(root / artifact["path"]))): target["name"]
@@ -229,9 +241,8 @@ def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
             inputs = {artifacts.get(Path(real_path(part))) for part in paths(command)}
             inputs.discard(None)
             if libraries & inputs:
-                cases.add(name)
-                required.update(inputs)
-    return cases, required
+                required[name] = inputs
+    return required
 
 
 def guest_test_targets(source_root, targets, changed_paths=None):
@@ -263,6 +274,19 @@ def guest_test_targets(source_root, targets, changed_paths=None):
         target["name"] for target in selected
         if changed & host_only.target_reached_sources(target, targets, source_root, include_product_libraries=True)
     ] + load_test
+
+
+def library_oracle_patterns(source_root, targets, changed_paths=None):
+    replay = next((target for target in targets.values() if target.get("name") == LIBRARY_ORACLE_REPLAY), None)
+    if replay is None:
+        return []
+    if changed_paths is not None:
+        changed = {Path(path).as_posix() for path in changed_paths if path}
+        rebuilds_all_libraries, _ = library_build_plan(source_root, targets, changed_paths)
+        if (not rebuilds_all_libraries and not any(path.startswith(LIBRARY_ORACLE_INPUTS) for path in changed)
+                and not changed & host_only.target_reached_sources(replay, targets, source_root, include_product_libraries=True)):
+            return []
+    return [LIBRARY_ORACLE_TESTS]
 
 
 def core_lib_test_targets(source_root, targets, changed_paths=None):
@@ -322,7 +346,7 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
         command = [str(part) for part in test.get("command", [])]
         owner = test_owner(command, targets_by_name)
         references = {
-            targets_by_name.get(Path(part).stem.casefold()) for part in command
+            target_from_argument(part, targets_by_name) for part in command
             if not part.startswith("-") and ("/" in part or "\\" in part or Path(part).suffix.casefold() == ".exe")
         }
         if owner is not None and (selected is None or owner in selected or references & selected):
@@ -333,7 +357,7 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
     return resolutions
 
 
-def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=(), library_build=None):
+def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=None, library_build=None):
     total = time.perf_counter()
     build_libs, changed_libraries = library_build if library_build is not None else (True, set())
     if build_libs:
@@ -385,8 +409,8 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
         return
     with ctest_index_file("0,0,0," + ",".join(map(str, sorted(indices)))) as selection:
         started = phase_start("scheduled test owner discovery")
-        owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name)
-        additional = (owners | set(required_inputs)) - selected_names
+        owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name, required_inputs)
+        additional = owners - selected_names
         phase_report("scheduled test owner discovery", started,
                      f"owner_targets={len(owners)}, additional_owner_targets={len(additional)}")
         if additional:
@@ -425,7 +449,8 @@ def main(argv=None):
         source_root, targets = host_only.read_reply(Path(os.path.realpath(args.build_dir)))
         verdict_tests = changed_verdict_test_names(args.build_dir, source_root, changed_paths)
         selected = [] if verdict_tests else core_lib_test_targets(source_root, targets, changed_paths)
-        library_tests, required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
+        required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
+        library_tests = () if verdict_tests else required_inputs.keys()
         changed_wrappers = changed_python_wrappers(source_root, changed_paths or [])
         if not selected and not library_tests and not changed_wrappers and not verdict_tests:
             print("No core/libs test sources changed")
@@ -446,6 +471,8 @@ def main(argv=None):
         if verdict_tests:
             script_tests.extend(re.compile(re.escape(name) + r"\Z") for name in sorted(verdict_tests))
             print("CTest verdict selection: " + ", ".join(sorted(verdict_tests)))
+        else:
+            script_tests.extend(library_oracle_patterns(source_root, targets, changed_paths))
         run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs,
             library_build_plan(source_root, targets, changed_paths))
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

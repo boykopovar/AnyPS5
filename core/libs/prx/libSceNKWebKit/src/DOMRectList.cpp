@@ -26,6 +26,7 @@
 
 #include "prx/libSceNKWebKit/include/DOMRectListExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/FloatGeometry.hpp"
 
 #include <new>
 #include <stdexcept>
@@ -55,13 +56,13 @@ DOMRect* CreateDOMRect(double x, double y, double width, double height) {
     return rect;
 }
 
-DOMRect* CreateBoundingBox(const WebCore::FloatQuad& quad) {
-    WebCore::FloatRect box = _ZNK7WebCore9FloatQuad11boundingBoxEv(&quad);
-    return CreateDOMRect(box.m_location.m_x, box.m_location.m_y, box.m_size.m_width, box.m_size.m_height);
+template<typename TRect>
+DOMRect* CreateFromRect(const TRect& rect) {
+    return CreateDOMRect(rect.m_location.m_x, rect.m_location.m_y, rect.m_size.m_width, rect.m_size.m_height);
 }
 
-DOMRect* CreateFromRect(const WebCore::FloatRect& rect) {
-    return CreateDOMRect(rect.m_location.m_x, rect.m_location.m_y, rect.m_size.m_width, rect.m_size.m_height);
+DOMRect* CreateBoundingBox(const WebCore::FloatQuad& quad) {
+    return CreateFromRect(WebCore::BoundingBox(quad));
 }
 
 void ReleaseDOMRect(DOMRect* rect) {
@@ -87,6 +88,11 @@ void Construct(DOMRectList* self, const Vector<T>* source, DOMRect* (*createItem
     }
 }
 
+void ConstructFromRects(DOMRectList* self, const Vector<WebCore::FloatRect>* rects) {
+    if (WebCore::ProgramUsesFloats613()) Construct(self, reinterpret_cast<const Vector<WebCore::FloatRect613>*>(rects), CreateFromRect<WebCore::FloatRect613>);
+    else Construct(self, rects, CreateFromRect<WebCore::FloatRect>);
+}
+
 void Destroy(DOMRectList* self) {
     auto* list = Checked(self);
     for (unsigned index = 0; index < list->items.size; ++index) {
@@ -104,7 +110,7 @@ void APS5_VABI _ZN7WebCore11DOMRectListC1ERKN3WTF6VectorINS_9FloatQuadELm0ENS1_1
 }
 
 void APS5_VABI _ZN7WebCore11DOMRectListC1ERKN3WTF6VectorINS_9FloatRectELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(DOMRectList* self, const Vector<WebCore::FloatRect>* rects) {
-    Construct(self, rects, CreateFromRect);
+    ConstructFromRects(self, rects);
 }
 
 void APS5_VABI _ZN7WebCore11DOMRectListC2ERKN3WTF6VectorINS_9FloatQuadELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(DOMRectList* self, const Vector<WebCore::FloatQuad>* quads) {
@@ -112,7 +118,7 @@ void APS5_VABI _ZN7WebCore11DOMRectListC2ERKN3WTF6VectorINS_9FloatQuadELm0ENS1_1
 }
 
 void APS5_VABI _ZN7WebCore11DOMRectListC2ERKN3WTF6VectorINS_9FloatRectELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(DOMRectList* self, const Vector<WebCore::FloatRect>* rects) {
-    Construct(self, rects, CreateFromRect);
+    ConstructFromRects(self, rects);
 }
 
 void APS5_VABI _ZN7WebCore11DOMRectListD1Ev(DOMRectList* self) {

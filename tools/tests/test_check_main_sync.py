@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,15 +23,18 @@ IDENTITY = {
 
 
 class Repo:
-    def __init__(self, path):
+    def __init__(self, path, template=None):
         self.path = path
+        if template is not None:
+            shutil.copytree(template, path, symlinks=True, dirs_exist_ok=True)
+            return
         self.git("init", "-q", "-b", "main")
         self.write("shared.txt", "one\ntwo\nthree\n")
         self.write("other.txt", "x\n")
         self.commit("initial")
 
     def git(self, *args):
-        subprocess.run(["git", "-c", "tag.gpgsign=false", "-C", str(self.path), *args], check=True, capture_output=True, env={**os.environ, **IDENTITY})
+        subprocess.run(["git", "-c", "tag.gpgsign=false", "-c", "maintenance.auto=false", "-C", str(self.path), *args], check=True, capture_output=True, env={**os.environ, **IDENTITY})
 
     def write(self, name, text):
         (self.path / name).write_text(text, encoding="utf-8")
@@ -53,9 +57,15 @@ def run_tool(path, *args):
 
 
 class CheckMainSyncFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Repo(Path(directory.name)).path
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.repo = Repo(Path(self.directory.name))
+        self.repo = Repo(Path(self.directory.name), self.template)
 
 
     def tearDown(self):
@@ -230,6 +240,36 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
 
     def test_conflicting_squash_merge_names_the_pull_request(self):
         self.check_squash_merge(True)
+
+
+    def test_squash_subjects_with_unicode_separators_keep_pr_attribution(self):
+        self.branch("feature")
+        self.repo.write("shared.txt", "feature change\n")
+        self.repo.commit("feature change")
+        self.repo.git("checkout", "-q", "main")
+        expected = {}
+        for number, separator in zip((2424, 2425, 2426), ("\u2028", "\u0085", "\u2029")):
+            branch = f"theirs-{number}"
+            self.repo.git("checkout", "-q", "-b", branch)
+            self.repo.write("shared.txt", f"upstream change {number}\n")
+            self.repo.commit(f"change {number}")
+            self.repo.git("checkout", "-q", "main")
+            self.repo.git("merge", "--squash", "-q", branch)
+            self.repo.commit(f"first{separator}second (#{number})")
+            expected[number] = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+
+        self.repo.write("other.txt", "unrelated commit\n")
+        self.repo.commit("unrelated commit")
+        self.repo.git("checkout", "-q", "-b", "conventional")
+        self.repo.write("shared.txt", "conventional change\n")
+        self.repo.commit("conventional change")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.merge_pull(2427, "conventional")
+        expected[2427] = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+
+        mergebase = check_main_sync.git(self.repo.path, "merge-base", "main", "feature").stdout.strip()
+        found = check_main_sync.merged_pull_requests(self.repo.path, mergebase, "main", ["shared.txt"])
+        self.assertEqual(found, expected)
 
 
     def test_squash_numbers_must_end_the_subject_and_touch_shared_paths(self):

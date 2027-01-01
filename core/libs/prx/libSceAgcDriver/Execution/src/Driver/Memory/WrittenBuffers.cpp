@@ -27,9 +27,9 @@ void visitWrittenBuffers(const ShaderRecompiler::RecompileResult& compiled, TVis
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4);
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto base = descriptor.Base48();
-            const auto size = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.GetSize();
+            const auto size = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.BoundBytes();
             if (base == 0 || size == 0) continue;
-            visit(element, base, base + size, element < binding.bufferAtomic.size() && binding.bufferAtomic[element]);
+            visit(element, base & ~std::uint64_t{3}, (base + size + 3) & ~std::uint64_t{3}, element < binding.bufferAtomic.size() && binding.bufferAtomic[element]);
         }
     }
 }
@@ -147,6 +147,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
     for (const auto& color : graphics.colors) addColor(color);
     if (graphics.depth) {
         const auto& depth = *graphics.depth;
+        const auto htileBytes = Graphics::HtileMetadataBytes(depth.extent);
+        add(depth.htileAddress, std::max(depth.htileSlicePitch, htileBytes) * (depth.layers - 1u) + htileBytes);
         if (exact && depth.extent.width != 0 && depth.extent.height != 0) {
             const bool d16 = depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT;
             const auto addPlane = [&](std::uint64_t address, std::uint32_t bytesPerTexel, std::uint64_t slicePitch) {
@@ -176,7 +178,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
         if (begin == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - begin) return;
         ranges.emplace_back(begin, begin + bytes);
     };
-    if (draw.indexed && draw.indexSize != 0 && draw.indexCount != 0) add(draw.indexAddress, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize);
+    if (draw.indexed && draw.indexSize != 0 && draw.indexCount != 0) add(draw.indexAddress, static_cast<std::uint64_t>(draw.GuestIndexCount()) * draw.indexSize);
     if (draw.indirect) {
         add(draw.indirect->arguments, std::max<std::uint64_t>(draw.indirect->RangeBytes(), draw.indirect->recordBytes));
         if (draw.indirect->countIndirect) add(draw.indirect->countAddress, 4);
@@ -189,7 +191,9 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
-                add(descriptor.Base48(), Graphics::ShaderResources::GuestBufferBytes(binding, element));
+                const auto base = descriptor.Base48();
+                const auto bytes = Graphics::ShaderResources::GuestBufferBytes(binding, element);
+                if (bytes != 0) add(base & ~std::uint64_t{3}, (base % 4 + bytes + 3) & ~std::uint64_t{3});
             }
         }
     }

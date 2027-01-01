@@ -9,19 +9,17 @@
 #include "prx/libc/include/General.hpp"
 
 namespace {
-constexpr int BUTTON_ID_OK = 1;
-
 std::mutex g_mutex;
 int g_status = COMMON_DIALOG_STATUS_NONE;
 bool g_presented = false;
-int g_buttonId = BUTTON_ID_OK;
+MsgDialog::Choice g_choice;
 
 void Refresh() {
     if (g_status != COMMON_DIALOG_STATUS_RUNNING || !g_presented) return;
     std::size_t chosen = 0;
     const ModalDialogState state = ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog);
     if (state == ModalDialogState::Showing) return;
-    if (state == ModalDialogState::Answered) g_buttonId = MsgDialog::ButtonIdOf(chosen);
+    if (state == ModalDialogState::Answered) g_choice.index = chosen;
     g_presented = false;
     g_status = COMMON_DIALOG_STATUS_FINISHED;
 }
@@ -32,10 +30,10 @@ int Status() {
     return g_status;
 }
 
-int MsgDialogResultStatus(int& buttonId) {
+int MsgDialogResultStatus(MsgDialog::Choice& choice) {
     std::lock_guard lock(g_mutex);
     Refresh();
-    buttonId = g_buttonId;
+    choice = g_choice;
     return g_status;
 }
 }
@@ -53,13 +51,13 @@ int APS5_VABI sceMsgDialogClose(void) {
         std::size_t chosen = 0;
         const ModalDialogState state = ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog);
         g_presented = false;
-        g_status = COMMON_DIALOG_STATUS_FINISHED;
         if (state == ModalDialogState::Answered) {
-            g_buttonId = MsgDialog::ButtonIdOf(chosen);
+            g_choice.index = chosen;
+            g_status = COMMON_DIALOG_STATUS_FINISHED;
             return COMMON_DIALOG_ERROR_NOT_RUNNING;
         }
-        return 0;
     }
+    g_choice.index = ModalDialogNoButton;
     g_status = COMMON_DIALOG_STATUS_FINISHED;
     return 0;
 }
@@ -69,7 +67,7 @@ int APS5_VABI sceMsgDialogInitialize(void) {
     if (g_status != COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
     g_status = COMMON_DIALOG_STATUS_INITIALIZED;
     g_presented = false;
-    g_buttonId = BUTTON_ID_OK;
+    g_choice = {};
     return 0;
 }
 
@@ -79,10 +77,11 @@ int APS5_VABI sceMsgDialogOpen(const void* param) {
     if (param == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
     if (g_presented) ModalDialogClose_nid_postfix(ModalDialogOwnerMsgDialog);
     ModalDialogRequest request;
-    bool presented = MsgDialog::BuildRequest(MsgDialog::ParseParam(param), request);
+    const auto parsed = MsgDialog::ParseParam(param);
+    bool presented = MsgDialog::BuildRequest(parsed, request);
     request.owner = ModalDialogOwnerMsgDialog;
     presented = presented && ModalDialogOpen_nid_postfix(request);
-    g_buttonId = BUTTON_ID_OK;
+    g_choice = {parsed.buttonType, MsgDialog::InitialFocus(parsed.buttonType)};
     g_presented = presented;
     g_status = presented ? COMMON_DIALOG_STATUS_RUNNING : COMMON_DIALOG_STATUS_FINISHED;
     return 0;
@@ -93,7 +92,7 @@ int APS5_VABI sceMsgDialogTerminate(void) {
     if (g_status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
     g_status = COMMON_DIALOG_STATUS_NONE;
     g_presented = false;
-    g_buttonId = BUTTON_ID_OK;
+    g_choice = {};
     ModalDialogReset_nid_postfix(ModalDialogOwnerMsgDialog);
     return 0;
 }

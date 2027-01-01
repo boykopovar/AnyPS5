@@ -1,27 +1,56 @@
-#include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfRunLoopExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
+#include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include <atomic>
 #include <exception>
 #include <future>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
 using NKWebKit::WtfAbi::VoidCallableWrapper;
 using NKWebKit::WtfAbi::VoidFunction;
 
-std::once_flag s_initializeOnce;
 std::atomic<bool> s_mainThreadInitialized{false};
+
+#ifdef _WIN32
+DWORD MainThreadSlot() {
+    static const DWORD slot = TlsAlloc();
+    return slot;
+}
+
+void MarkMainThread() {
+    if (MainThreadSlot() == TLS_OUT_OF_INDEXES || !TlsSetValue(MainThreadSlot(), &s_mainThreadInitialized)) {
+        throw std::runtime_error("WTF::initializeMainThread: the main thread could not be recorded");
+    }
+}
+
+bool IsMarkedMainThread() {
+    return TlsGetValue(MainThreadSlot()) != nullptr;
+}
+#else
 std::thread::id s_mainThreadId;
+
+void MarkMainThread() {
+    s_mainThreadId = std::this_thread::get_id();
+}
+
+bool IsMarkedMainThread() {
+    return std::this_thread::get_id() == s_mainThreadId;
+}
+#endif
 
 struct MainTask {
     VoidCallableWrapper* callableWrapper = nullptr;
-    std::optional<std::promise<void>> completion;
+    std::promise<void> completion;
 
     MainTask() = default;
     MainTask(const MainTask&) = delete;
@@ -54,36 +83,24 @@ VoidCallableWrapper* TakeCallable(VoidFunction* function) {
     return callableWrapper;
 }
 
-void APS5_VABI RunMainTask(void* context) {
-    std::unique_ptr<MainTask> task(static_cast<MainTask*>(context));
-    if (!task->completion) {
-        task->callableWrapper->vtable->call(task->callableWrapper);
-        return;
-    }
+void RunMainTask(MainTask& task) {
     std::exception_ptr failure;
     try {
-        task->callableWrapper->vtable->call(task->callableWrapper);
+        task.callableWrapper->vtable->call(task.callableWrapper);
     } catch (...) {
         failure = std::current_exception();
     }
-    task->DestroyCallable();
+    task.DestroyCallable();
     if (failure) {
-        task->completion->set_exception(failure);
+        task.completion.set_exception(failure);
     } else {
-        task->completion->set_value();
+        task.completion.set_value();
     }
-}
-
-void PostToMain(std::unique_ptr<MainTask> task) {
-    WKRunLoopCallOnMainThread(RunMainTask, task.get());
-    task.release();
 }
 
 void DispatchToMain(VoidFunction* function) {
     RequireCallable(function);
-    auto task = std::make_unique<MainTask>();
-    task->callableWrapper = TakeCallable(function);
-    PostToMain(std::move(task));
+    _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(_ZN3WTF7RunLoop4mainEv(), function);
 }
 
 void CallOnMainAndWait(VoidFunction* function, bool isMain) {
@@ -93,10 +110,10 @@ void CallOnMainAndWait(VoidFunction* function, bool isMain) {
         return;
     }
     RequireCallable(function);
-    auto task = std::make_unique<MainTask>();
-    std::future<void> finished = task->completion.emplace().get_future();
+    auto task = std::make_shared<MainTask>();
+    std::future<void> finished = task->completion.get_future();
     task->callableWrapper = TakeCallable(function);
-    PostToMain(std::move(task));
+    NKWebKit::DispatchOnMainRunLoop([task = std::move(task)] { RunMainTask(*task); });
     finished.get();
 }
 
@@ -105,25 +122,27 @@ void CallOnMainAndWait(VoidFunction* function, bool isMain) {
 extern "C" {
 
 void APS5_VABI _ZN3WTF20initializeMainThreadEv() {
-    std::call_once(s_initializeOnce, []() {
-        s_mainThreadId = std::this_thread::get_id();
+    [[maybe_unused]] static const bool initialized = [] {
+        NKWebKit::WtfAbi::InitializeMainRunLoop();
+        MarkMainThread();
         s_mainThreadInitialized.store(true, std::memory_order_release);
-    });
+        return true;
+    }();
 }
 
 bool APS5_VABI _ZN3WTF12isMainThreadEv() {
     if (!s_mainThreadInitialized.load(std::memory_order_acquire)) {
         return false;
     }
-    return std::this_thread::get_id() == s_mainThreadId;
+    return IsMarkedMainThread();
 }
 
 bool APS5_VABI _ZN3WTF13isMainRunLoopEv() {
-    return _ZN3WTF12isMainThreadEv();
+    return NKWebKit::WtfAbi::IsMainRunLoop();
 }
 
 bool APS5_VABI _ZN3WTF22isMainThreadOrGCThreadEv() {
-    return _ZN3WTF12isMainThreadEv();
+    return _ZN3WTF6Thread13mayBeGCThreadEv() || _ZN3WTF12isMainThreadEv();
 }
 
 void APS5_VABI _ZN3WTF16callOnMainThreadEONS_8FunctionIFvvEEE(VoidFunction* function) {

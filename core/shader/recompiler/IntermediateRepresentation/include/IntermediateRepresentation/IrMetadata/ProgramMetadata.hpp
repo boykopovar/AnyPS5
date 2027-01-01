@@ -36,6 +36,8 @@ struct IrProgramMetadata {
     std::uint32_t pixelPerspectiveInputs = 0;
     std::uint32_t pixelVertexOrderInputs = 0;
     std::uint32_t pixelFirstVertexInputs = 0;
+    std::uint32_t pixelCenterInputs = 0;
+    std::uint32_t pixelSampleInputs = 0;
     bool directedF32Interpolation = false;
     bool pixelIteratesSamples = false;
     bool barycentricEmulation = false;
@@ -66,6 +68,7 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowIndexedReadSlot = 0;
     std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
+    bool computeSamplesBaseLevel = false;
     std::vector<std::uint32_t> liftedOffsets;
     std::vector<std::uint32_t> liftedOffsetValues;
     bool wholeWaveWorkgroup = false;

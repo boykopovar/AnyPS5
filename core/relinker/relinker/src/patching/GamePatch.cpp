@@ -591,6 +591,12 @@ PatchedTarget PatchTarget(std::vector<std::uint8_t>& bytes, const std::string& t
     return patched;
 }
 
+std::vector<Domain::CodeRange> PatchedCode(const std::vector<PatchedRange>& patched) {
+    std::vector<Domain::CodeRange> ranges;
+    for (const auto& range : patched) ranges.push_back({range.VirtualAddress, range.VirtualAddress + range.Length});
+    return ranges;
+}
+
 void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& patched, const WriterSites& writers) {
     if (patched.empty()) return;
     std::vector<WriterRange> sites;

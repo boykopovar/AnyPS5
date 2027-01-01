@@ -309,6 +309,38 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
         self.assertEqual(result["warmup"]["exit_code"], 9)
         console.__exit__.assert_called_once()
 
+    def test_timeline_preserves_inherited_replay_before_warmup(self):
+        command = self.work / "pad-input.txt"
+        original = b"APS5_PAD_RECORDING 1\n0 10 128 128 128 128 0 0\n"
+        command.write_bytes(original)
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with mock.patch.dict(self.runner.os.environ, {"APS5_PAD_REPLAY": command.name}, clear=True), \
+                mock.patch.object(self.runner, "performance_phase", side_effect=AssertionError("unexpected launch")), \
+                self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*pad-input.txt"):
+            self.runner.run_performance_title(self.executable, self.work, self.root / "run", 5, {},
+                                              "frames", (2, 5), "owned scene", 2, "PPSA00001", pad=pad, console=self.console)
+        self.assertEqual(command.read_bytes(), original)
+
+    def test_timeline_checks_warmup_recording_before_capture(self):
+        run = self.root / "run"
+        replay = run / "warmup" / "pad-record.txt"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with mock.patch.dict(self.runner.os.environ, {"APS5_PAD_REPLAY": str(replay)}, clear=True), \
+                mock.patch.object(self.runner, "performance_phase", side_effect=AssertionError("unexpected launch")), \
+                self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.runner.run_performance_title(self.executable, self.work, run, 5, {},
+                                              "frames", (2, 5), "owned scene", 2, "PPSA00001", pad=pad, console=self.console)
+        self.assertFalse(run.exists())
+
+    def test_ambient_replay_does_not_override_catalog_pad(self):
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        for timeline, expected in ((pad, None), (None, "ambient.txt")):
+            with self.subTest(pad=timeline), mock.patch.dict(self.runner.os.environ, {"APS5_PAD_REPLAY": "ambient.txt"}, clear=True), \
+                    mock.patch.object(self.runner, "performance_phase", side_effect=[{"state": "completed"}, {"state": "complete"}]) as phase:
+                self.runner.run_performance_title(self.executable, self.work, self.root / str(bool(timeline)), 5, {},
+                                                  "frames", (2, 5), "owned scene", 2, "PPSA00001", pad=timeline, console=self.console)
+            self.assertEqual([call.args[2].get("APS5_PAD_REPLAY") for call in phase.call_args_list], [expected, expected])
+
     def test_window_settings_are_clean_before_launch(self):
         console = mock.MagicMock()
         console.__enter__.return_value = self.console

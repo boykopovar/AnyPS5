@@ -276,7 +276,7 @@ def parse_bundle_junit(raw):
     try:
         parser.feed(raw)
         root = parser.close()
-    except (ET.ParseError, RecursionError) as error:
+    except (ET.ParseError, LookupError, RecursionError) as error:
         raise ValueError(f"malformed JUnit: {error}") from error
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit testsuite or testsuites root")
@@ -426,7 +426,7 @@ def ctest_bundle_context(baseline, candidate):
               "runner.arch", "runner.image_os", "runner.image_version", "toolchain.python",
               "toolchain.winlibs_release", "toolchain.winlibs_zip", "toolchain.winlibs_sha256",
               "toolchain.winlibs_identifiers_are_configured", "test.selection", "test.repeat",
-              "test.require_vulkan")
+              "test.build_directory", "test.require_vulkan")
     manifests = [baseline["manifest"], candidate["manifest"]]
     differences, unknowns = [], []
     for field in fields:

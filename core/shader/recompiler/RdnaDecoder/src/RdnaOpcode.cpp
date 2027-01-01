@@ -196,6 +196,12 @@ bool IsVectorAluOpcode(RdnaOpcode opcode) {
         case RdnaOpcode::VRcpF32:
         case RdnaOpcode::VRsqF32:
         case RdnaOpcode::VRsqClampF32:
+        case RdnaOpcode::VMinLegacyF32:
+        case RdnaOpcode::VMaxLegacyF32:
+        case RdnaOpcode::VRcpClampF32:
+        case RdnaOpcode::VRcpLegacyF32:
+        case RdnaOpcode::VRsqLegacyF32:
+        case RdnaOpcode::VLogClampF32:
         case RdnaOpcode::VSqrtF32:
         case RdnaOpcode::VExpF32:
         case RdnaOpcode::VLogF32:

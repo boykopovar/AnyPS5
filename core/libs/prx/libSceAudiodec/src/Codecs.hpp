@@ -52,16 +52,18 @@ public:
     virtual ~Decoder() = default;
     virtual DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) = 0;
     virtual std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const = 0;
+    virtual bool HasFrameHeader() const { return false; }
     virtual void Reset() = 0;
 };
 
 class CapacityRetry {
 public:
-    DecodeResult Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
     void Clear();
-    void ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize);
+    DecodeResult DecodeReplacing(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
 
 private:
+    DecodeResult Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
+
     std::vector<std::uint8_t> pendingAu;
     std::vector<std::uint8_t> pendingPcm;
     DecodeResult pendingResult{};

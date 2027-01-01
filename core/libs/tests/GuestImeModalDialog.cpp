@@ -41,6 +41,38 @@ std::size_t Chosen(ModalDialogState expected) {
     return chosen;
 }
 
+void PreserveAnswerAcrossOwners() {
+    ModalDialogRequest first = YesNo(0, 1);
+    first.owner = ModalDialogOwnerMsgDialog;
+    ModalDialogRequest second;
+    second.owner = ModalDialogOwnerErrorDialog;
+    second.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(first), "message refused");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(ModalDialogOpen_nid_postfix(second), "answer blocked another owner");
+    Require(!ModalDialogOpen_nid_postfix(first), "message replaced a showing dialog");
+    std::size_t chosen = 0;
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Answered && chosen == 1, "another open lost the answer");
+    Require(Chosen(ModalDialogState::Showing) == ModalDialogNoButton, "wildcard saw the previous answer");
+    ModalDialogReset_nid_postfix(first.owner);
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Idle && chosen == ModalDialogNoButton, "reset retained an answer");
+    Require(ModalDialogPoll_nid_postfix(chosen, second.owner) == ModalDialogState::Showing, "reset removed another dialog");
+
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(ModalDialogOpen_nid_postfix(first), "message reopen refused");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
+    Require(ModalDialogOpen_nid_postfix(second), "error reopen refused");
+    ModalDialogClose_nid_postfix(second.owner);
+    Require(ModalDialogOpen_nid_postfix(first), "reopen after close refused");
+    Require(ModalDialogPoll_nid_postfix(chosen, second.owner) == ModalDialogState::Idle && chosen == ModalDialogNoButton, "reopen revived a previous answer");
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Showing && chosen == ModalDialogNoButton, "message inherited an answer");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(ModalDialogOpen_nid_postfix(second), "error refused before reset");
+    ModalDialogReset_nid_postfix();
+    Require(ModalDialogPoll_nid_postfix(chosen, first.owner) == ModalDialogState::Idle && chosen == ModalDialogNoButton, "wildcard reset retained an answer");
+}
+
 }
 
 int main() {
@@ -157,6 +189,8 @@ int main() {
     Require(Chosen(ModalDialogState::Answered) == 0, "a drawn dialog could not be answered after the timeout");
     ModalDialogReset_nid_postfix();
     ModalDialogSetShowTimeout_nid_postfix(ModalDialogShowTimeoutMilliseconds);
+
+    PreserveAnswerAcrossOwners();
 
     ModalDialogRequest owned = YesNo(0, 1);
     owned.owner = ModalDialogOwnerMsgDialog;

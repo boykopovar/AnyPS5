@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "SceShaders.hpp"
 #include "VulkanTestDevice.hpp"
@@ -84,6 +85,7 @@ int main(int argc, char** argv) {
         if (maxWords) {
             KeptOutput.fill(Untouched);
             Dispatch(Kept, KeptOutput, StoredFormat);
+            Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DispatchSkipped) == 1u, "the dispatch of a shader above APS5_MAX_COMPUTE_SPIRV_WORDS was not counted once as a warning");
             Require(AgcDriver::DriverDetail::RefusedDispatch(reinterpret_cast<std::uintptr_t>(Kept.data())), "a compute shader above APS5_MAX_COMPUTE_SPIRV_WORDS was not refused");
             for (std::size_t i = 0; i < KeptOutput.size(); ++i) Require(KeptOutput[i] == Untouched, "the dispatch of a shader above APS5_MAX_COMPUTE_SPIRV_WORDS stored dword " + std::to_string(i));
             AgcDriverShutdown_nid_postfix();
@@ -110,6 +112,8 @@ int main(int argc, char** argv) {
         Dispatch(Refused, RefusedOutput, UnsupportedFormat);
         Dispatch(Refused, RefusedOutput, UnsupportedFormat);
         Dispatch(Kept, KeptOutput, StoredFormat);
+        const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DispatchSkipped);
+        Require(warned == 2u, "two dispatches of the refused shader were counted " + std::to_string(warned) + " times as warnings");
         Require(AgcDriver::DriverDetail::RefusedDispatch(reinterpret_cast<std::uintptr_t>(Refused.data())), "the refused shader is not remembered");
         Require(!AgcDriver::DriverDetail::RefusedDispatch(reinterpret_cast<std::uintptr_t>(Kept.data())), "the kept shader is remembered as refused");
         Require(AgcDriver::DriverDetail::RefusedShaderCount() == std::optional<std::size_t>(1), "the refused shader is not counted once");

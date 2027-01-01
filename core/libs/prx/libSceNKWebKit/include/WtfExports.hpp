@@ -126,7 +126,7 @@ void APS5_VABI _ZN3WTF13StringBuilder16appendCharactersEPKhj(NKWebKit::WtfAbi::S
 void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(NKWebKit::WtfAbi::StringBuilder* self, const NKWebKit::WtfAbi::String& string);
 NKWebKit::WtfAbi::ProcessPrivileges APS5_VABI _ZN3WTF13allPrivilegesEv();
 bool APS5_VABI _ZN3WTF13isMainRunLoopEv();
-NKWebKit::WtfAbi::StringViewWithUnderlyingString APS5_VABI _ZN3WTF13normalizedNFCENS_10StringViewE(NKWebKit::WtfAbi::StringView string);
+void* APS5_VABI _ZN3WTF13normalizedNFCENS_10StringViewE(void* result, NKWebKit::WtfAbi::StringView string);
 NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF13normalizedNFCERKNS_6StringE(const NKWebKit::WtfAbi::String* string);
 void APS5_VABI _ZN3WTF16callOnMainThreadEONS_8FunctionIFvvEEE(NKWebKit::WtfAbi::VoidFunction* function);
 void APS5_VABI _ZN3WTF17callOnMainRunLoopEONS_8FunctionIFvvEEE(NKWebKit::WtfAbi::VoidFunction* function);

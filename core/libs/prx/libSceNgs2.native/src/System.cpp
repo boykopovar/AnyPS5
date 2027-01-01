@@ -180,14 +180,14 @@ Ngs2System* Ngs2FindSystem(Ngs2Handle handle) {
     return found == systems.end() || (*found)->destroying ? nullptr : *found;
 }
 
-std::vector<Ngs2Rack*>& Ngs2DetachedRacks() {
-    static auto* const racks = new std::vector<Ngs2Rack*>();
+std::vector<Ngs2DetachedRack>& Ngs2DetachedRacks() {
+    static auto* const racks = new std::vector<Ngs2DetachedRack>();
     return *racks;
 }
 
 Ngs2Rack* Ngs2FindRack(Ngs2Handle handle) {
-    for (auto* rack : Ngs2DetachedRacks())
-        if (!rack->destroying && reinterpret_cast<Ngs2Handle>(rack) == handle) return rack;
+    for (const auto& detached : Ngs2DetachedRacks())
+        if (reinterpret_cast<Ngs2Handle>(detached.rack) == handle) return detached.rack;
     for (auto* system : Systems()) {
         if (system->destroying) continue;
         for (auto* rack : system->racks) {
@@ -198,11 +198,9 @@ Ngs2Rack* Ngs2FindRack(Ngs2Handle handle) {
 }
 
 Ngs2Voice* Ngs2FindVoice(Ngs2Handle handle) {
-    for (auto* rack : Ngs2DetachedRacks()) {
-        if (rack->destroying) continue;
-        for (auto& voice : rack->voices)
+    for (const auto& detached : Ngs2DetachedRacks())
+        for (auto& voice : detached.voices)
             if (reinterpret_cast<Ngs2Handle>(&voice) == handle) return &voice;
-    }
     for (auto* system : Systems()) {
         if (system->destroying) continue;
         for (auto* rack : system->racks) {
@@ -232,6 +230,12 @@ void* Ngs2Place(const Ngs2ContextBufferInfo* bufferInfo, std::size_t size, std::
     if (reinterpret_cast<std::uintptr_t>(bufferInfo->host_buffer) % alignment != 0) {
         throw std::invalid_argument("NGS2: the context buffer is not aligned to " + std::to_string(alignment) + " bytes");
     }
+    const auto first = reinterpret_cast<std::uintptr_t>(bufferInfo->host_buffer);
+    const Ngs2Lock lock;
+    std::erase_if(Ngs2DetachedRacks(), [&](const Ngs2DetachedRack& detached) {
+        const auto rack = reinterpret_cast<std::uintptr_t>(detached.rack);
+        return rack < first + size && first < rack + sizeof(Ngs2Rack);
+    });
     return bufferInfo->host_buffer;
 }
 
@@ -353,12 +357,25 @@ static int CreateSystem(const Ngs2SystemOption& option, const Ngs2ContextBufferI
     system->option = option;
     system->bufferInfo = bufferInfo;
     system->allocator = allocator;
+    const auto value = reinterpret_cast<Ngs2Handle>(system);
+    auto& systems = Systems();
+    if (systems.size() == systems.capacity()) {
+        systems.reserve(std::max<std::size_t>(1, systems.capacity() * 2));
+    }
+    auto& lockMutex = SystemLockMutex();
+    (void)SystemLockReleased();
+    auto& locks = SystemLocks();
+    std::map<Ngs2Handle, SystemLockState> pendingLock;
+    pendingLock.emplace(value, SystemLockState{});
+    auto lockNode = pendingLock.extract(value);
+    std::lock_guard lock(lockMutex);
+    if (!GuestWritable_nid_no_patch(handle, sizeof(*handle)) || !WriteGuest(handle, value)) {
+        return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
     system->uid = nextUid++;
-    Systems().push_back(system);
-    *handle = reinterpret_cast<Ngs2Handle>(system);
+    systems.push_back(system);
     cleanup.system = nullptr;
-    std::lock_guard lock(SystemLockMutex());
-    SystemLocks()[*handle] = {};
+    locks.insert(std::move(lockNode));
     return SCE_NGS2_OK;
 }
 
@@ -453,7 +470,7 @@ int APS5_VABI sceNgs2SystemDestroy(uintptr_t system_handle, Ngs2ContextBufferInf
             }
         }
         rack->system = nullptr;
-        detached.push_back(rack);
+        detached.push_back({rack, rack->voices});
     }
     system->racks.clear();
     Ngs2NotifyWaiters();
@@ -705,13 +722,21 @@ int APS5_VABI sceNgs2ParseWaveformUser(std::uintptr_t handler, std::uintptr_t us
     const auto read = reinterpret_cast<Ngs2ParseReadHandler>(handler);
     std::uint8_t header[12] = {};
     if (read(user_data, 0, header, sizeof(header)) < 0) return invalid_handler;
-    if (std::memcmp(header, "RIFF", 4) != 0 || std::memcmp(header + 8, "WAVE", 4) != 0)
-        return SCE_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
-    const std::uint32_t riff_size = static_cast<std::uint32_t>(header[4]) | static_cast<std::uint32_t>(header[5]) << 8 |
-                                    static_cast<std::uint32_t>(header[6]) << 16 | static_cast<std::uint32_t>(header[7]) << 24;
-    const std::uint64_t riff_end = 8ull + riff_size;
-    if (riff_end < 12 || riff_end > max_waveform_bytes) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(riff_end));
+    std::uint64_t waveform_end = 0;
+    if (std::memcmp(header, "VAGp", 4) == 0) {
+        std::uint8_t data_size[4] = {};
+        if (read(user_data, 12, data_size, sizeof(data_size)) < 0) return invalid_handler;
+        waveform_end = 0x30ull + (static_cast<std::uint32_t>(data_size[0]) << 24 | static_cast<std::uint32_t>(data_size[1]) << 16 |
+                                  static_cast<std::uint32_t>(data_size[2]) << 8 | static_cast<std::uint32_t>(data_size[3]));
+    } else {
+        if (std::memcmp(header, "RIFF", 4) != 0 || std::memcmp(header + 8, "WAVE", 4) != 0)
+            return SCE_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
+        const std::uint32_t riff_size = static_cast<std::uint32_t>(header[4]) | static_cast<std::uint32_t>(header[5]) << 8 |
+                                        static_cast<std::uint32_t>(header[6]) << 16 | static_cast<std::uint32_t>(header[7]) << 24;
+        waveform_end = 8ull + riff_size;
+    }
+    if (waveform_end < 12 || waveform_end > max_waveform_bytes) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(waveform_end));
     if (read(user_data, 0, bytes.data(), bytes.size()) < 0) return invalid_handler;
     return sceNgs2ParseWaveformData(bytes.data(), bytes.size(), out_info);
 }

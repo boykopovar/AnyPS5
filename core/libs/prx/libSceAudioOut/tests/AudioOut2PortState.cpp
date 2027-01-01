@@ -16,7 +16,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 namespace {
 
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
 constexpr std::uint16_t outputMain = 0x0001;
 constexpr std::uint16_t outputPad = 0x0004;
 constexpr std::int16_t volumeMax = 127;
