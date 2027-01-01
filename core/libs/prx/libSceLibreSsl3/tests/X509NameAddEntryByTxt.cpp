@@ -3,6 +3,8 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <array>
 #include <cstddef>
@@ -214,6 +216,57 @@ void RejectsOversizedArc() {
     Require(allocations.empty());
 }
 
+void InaccessibleTextFaults() {
+    LibreSslX509Name* name = MakeName();
+    const auto faults = [&name](const char* field, int type, const unsigned char* bytes, int length) {
+        try {
+            X509_NAME_add_entry_by_txt_nid_postfix(name, field, type, bytes, length, -1, -1);
+        } catch (const GuestFaultError&) {
+            return name->entries->num == 0 && name->modified == 0;
+        }
+        return false;
+    };
+    const auto* text = reinterpret_cast<const unsigned char*>("x");
+    const auto* unmapped = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    Require(faults(reinterpret_cast<const char*>(unmapped), MbstringUtf8, text, 1));
+    for (const int type : {MbstringUtf8, Asn1Utf8String}) {
+        Require(faults("CN", type, unmapped, 4));
+        Require(faults("CN", type, unmapped, -1));
+        Require(faults("1.2.3", type, unmapped, 4));
+    }
+    Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "bogus", MbstringUtf8, unmapped, 4, -1, -1) == 0);
+    ERR_clear_error_nid_postfix();
+
+    GuardedBuffer pages;
+    auto* const edge = pages.At<unsigned char>(3);
+    std::memcpy(edge, "CN", 3);
+    for (const int type : {MbstringUtf8, Asn1Utf8String}) {
+        Require(faults("CN", type, edge, 4));
+        Require(X509_NAME_add_entry_by_txt_nid_postfix(name, reinterpret_cast<const char*>(edge), type, edge, -1, -1, -1) == 1);
+        Require(SameBytes(ValueOf(name, 0), "CN", 2));
+        FreeName(name);
+        name = MakeName();
+        edge[2] = 'x';
+        const auto unterminated = [&](const char* field) {
+            try {
+                X509_NAME_add_entry_by_txt_nid_postfix(name, field, type, edge, -1, -1, -1);
+            } catch (const GuestFaultError&) {
+                return name->entries->num == 0;
+            }
+            return false;
+        };
+        Require(unterminated("CN"));
+        Require(unterminated(reinterpret_cast<const char*>(edge)));
+        Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", type, edge, 3, -1, -1) == 1);
+        Require(SameBytes(ValueOf(name, 0), "CNx", 3));
+        FreeName(name);
+        name = MakeName();
+        edge[2] = 0;
+    }
+    FreeName(name);
+    Require(allocations.empty());
+}
+
 void SetIncrementIsFailureAtomic() {
     LibreSslX509Name* name = MakeName();
     Require(Add(name, "CN", MbstringUtf8, "a", -1, 0) == 1);
@@ -345,6 +398,7 @@ int main() {
         reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch), reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
+    InaccessibleTextFaults();
     SetIncrementIsFailureAtomic();
     FirstArcTwoAcceptsAnySecondArc();
     RegisteredFieldKeepsOwnedObject();

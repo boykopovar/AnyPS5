@@ -29,10 +29,11 @@ inline std::uint8_t VrStickAxis(float value) {
 inline void FillVrController(PadVrControllerData& state, bool left, const AgcDriverHmdController& controller, const AgcDriverHmdController& other) {
     using namespace AgcDriver::Hmd;
     const auto button = [&](std::uint32_t mask, std::uint32_t value) { return (controller.buttons & mask) != 0 ? value : 0u; };
+    const std::uint32_t both = controller.buttons | other.buttons;
     state.buttons = left
-        ? button(ControllerPrimary, VrSquare) | button(ControllerSecondary, VrTriangle) | button(ControllerStickClick, VrL3) | button(ControllerGripHeld, VrL1) | button(ControllerTriggerHeld, VrL2)
+        ? button(ControllerPrimary, VrSquare) | button(ControllerSecondary, VrTriangle) | ((both & ControllerFaceDown) != 0 ? VrSquare : 0u) | ((both & ControllerFaceUp) != 0 ? VrTriangle : 0u) | button(ControllerStickClick, VrL3) | button(ControllerGripHeld, VrL1) | button(ControllerTriggerHeld, VrL2)
         : button(ControllerPrimary, VrCross) | button(ControllerSecondary, VrCircle) | button(ControllerStickClick, VrR3) | button(ControllerGripHeld, VrR1) | button(ControllerTriggerHeld, VrR2)
-            | (((controller.buttons | other.buttons) & ControllerMenu) != 0 ? VrOptions : 0u);
+            | ((both & ControllerMenu) != 0 ? VrOptions : 0u);
     state.stick[0] = VrStickAxis(controller.stick[0]);
     state.stick[1] = VrStickAxis(-controller.stick[1]);
     state.triggers[left ? 0 : 1] = static_cast<std::uint8_t>(std::clamp(controller.trigger * 255.0f, 0.0f, 255.0f));
