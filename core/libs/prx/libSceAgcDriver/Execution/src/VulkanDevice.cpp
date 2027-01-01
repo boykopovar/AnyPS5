@@ -8622,7 +8622,7 @@ static std::shared_ptr<Graphics::StorageTexture> storeForQueuedReads(const Shade
 
 bool VulkanDevice::AwaitHeldStore(const ShaderRecompiler::RecompileResult& shader, std::unique_lock<GuestMemory::GpuMutexType>& gpuLock) {
     const auto held = storeForQueuedReads(shader);
-    if (held == nullptr) return false;
+    if (held == nullptr || GuestMemory::GpuMutex().DepthOnThisThread() != 1u) return false;
     const auto written = held->WritePosition();
     gpuLock.unlock();
     held->StoreAfterQueuedReads(written);

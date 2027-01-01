@@ -1394,6 +1394,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         try {
             awaited = VulkanDevice::AwaitHeldStore(compiled, gpuLock);
         } catch (const std::exception& error) {
+            if (gpuLock.owns_lock()) gpuLock.unlock();
             if (rethrow(error)) return;
         }
         if (awaited) {
@@ -1438,6 +1439,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 localDevice->Dispatch(compiled, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() ? nullptr : (attachTo != nullptr ? &builtRecipe : nullptr), htileClearCompletion, registeredViews, borderColorTable);
             }
         } catch (const std::exception& error) {
+            gpuLock.unlock();
             if (rethrow(error)) return;
         }
         if (keysRecorder != nullptr && keysRecorder == Graphics::Recorder::Active()) {
