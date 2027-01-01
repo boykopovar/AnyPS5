@@ -354,7 +354,8 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         try {
             auto prepared = localDevice->PrepareDispatch(compiled, partSnapshots[part], dispatchThreads, address, std::nullopt, views, borderColorTable);
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
-            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            std::unique_lock gpuLock(GuestMemory::GpuMutex());
+            while (VulkanDevice::AwaitHeldStore(compiled, gpuLock)) gpuLock.lock();
             recordLabelsForPacket(localDevice.get(), submission.queue);
             auto current = base;
             current.groupBase = static_cast<std::uint32_t>(slice * sliceGroups);
@@ -1389,6 +1390,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
         std::unique_lock gpuLock(GuestMemory::GpuMutex());
         phaseTiming.Phase(PhaseLockWait);
+        if (VulkanDevice::AwaitHeldStore(compiled, gpuLock)) {
+            captureChecked = fromAhead;
+            continue;
+        }
         if (!captureChecked) {
             captureChecked = true;
             runCaptureCheckHook();

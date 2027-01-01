@@ -8302,6 +8302,21 @@ std::vector<std::shared_ptr<StorageTexture>> StorageTexture::overlappingPending(
     return overlapping;
 }
 
+std::shared_ptr<StorageTexture> StorageTexture::StoreForQueuedReads(const GuestTextureResource& used) {
+    for (const auto& image : overlappingPending(used.baseAddress, static_cast<std::size_t>(SurfaceGuestBytes(used)))) {
+        const auto& own = image->descriptor;
+        const bool same = own.baseAddress == used.baseAddress && own.width == used.width && own.height == used.height && own.depthOrLastArray == used.depthOrLastArray && own.baseArray == used.baseArray && own.mipCount == used.mipCount && own.tileMode == used.tileMode && own.dimension == used.dimension && own.format == used.format;
+        const auto bytes = static_cast<std::size_t>(image->guestBytes);
+        if (!same && AgcDriver::DriverDetail::DrawPipeline::HeldReads(own.baseAddress, bytes, image->writePosition)) return image;
+    }
+    return nullptr;
+}
+
+void StorageTexture::StoreAfterQueuedReads(std::uint64_t written) const {
+    AgcDriver::DriverDetail::DrawPipeline::AwaitReads(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), written);
+    static_cast<void>(FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), nullptr, "a storage image behind a queued read"));
+}
+
 bool StorageTexture::blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes) {
     // The stamps are read outside the registry mutex (the tracker lock is never taken under it);
     // per pending layer, as the keep decision of writeBackLayers reads them.

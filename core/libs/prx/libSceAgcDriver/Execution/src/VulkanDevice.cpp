@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
@@ -8592,6 +8593,29 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
         return finish(nullptr, std::current_exception());
     }
     return finish(std::move(objects), nullptr);
+}
+
+static std::shared_ptr<Graphics::StorageTexture> storeForQueuedReads(const ShaderRecompiler::RecompileResult& shader) {
+    const auto& queue = DriverDetail::DrawPipeline::Queue0();
+    if (!queue.Busy() || queue.OnCommitter()) return nullptr;
+    for (const auto& binding : shader.bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages) continue;
+        for (std::size_t at = 0; at + 8u <= binding.guestDescriptor.size(); at += 8u) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(at, 8u);
+            if (Graphics::IsNullTextureResource(words)) continue;
+            if (auto held = Graphics::StorageTexture::StoreForQueuedReads(Graphics::DecodeTextureResource(words))) return held;
+        }
+    }
+    return nullptr;
+}
+
+bool VulkanDevice::AwaitHeldStore(const ShaderRecompiler::RecompileResult& shader, std::unique_lock<GuestMemory::GpuMutexType>& gpuLock) {
+    const auto held = storeForQueuedReads(shader);
+    if (held == nullptr) return false;
+    const auto written = held->WritePosition();
+    gpuLock.unlock();
+    held->StoreAfterQueuedReads(written);
+    return true;
 }
 
 VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::RecompileResult& shader, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint64_t arguments, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::uint64_t programAddress, std::shared_ptr<PreparedDispatch> prepared, std::shared_ptr<const Recipe>* recipeOut, const std::array<std::uint32_t, 3>& threadGroup, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews, std::optional<std::uint64_t> borderColorTable) {
