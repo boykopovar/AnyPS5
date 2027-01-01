@@ -57,7 +57,8 @@ void PageFiles::End(const File& file) {
     file->isDone = true;
     file->isTracked = false;
     file->transfer = nullptr;
-    const bool isKept = !file->hasFailed && (!FailsWithErrorStatus(file->request.kind) || file->response.statusCode < firstErrorStatus);
+    const bool hasErrorStatus = FailsWithErrorStatus(file->request.kind) && file->response.statusCode >= firstErrorStatus;
+    const bool isKept = !file->hasFailed || (file->isPreloaded && !file->isCancelled) || hasErrorStatus;
     if (!isKept && Find(file->requestedAddress) == file) filesByAddress.erase(file->requestedAddress);
     std::erase(files, file);
     FileQueue::Shared().Remove(std::exchange(file->ticket, 0));
@@ -96,7 +97,7 @@ bool PageFiles::HoldsLayout(const Dom::Document& document, bool isReading) {
 
 bool PageFiles::HasLoaded(const std::string& address) const {
     const auto file = Find(address.substr(0, address.find('#')));
-    return file && file->isDone;
+    return file && file->isDone && !file->hasFailed;
 }
 
 bool PageFiles::HasTrackedFile() const {

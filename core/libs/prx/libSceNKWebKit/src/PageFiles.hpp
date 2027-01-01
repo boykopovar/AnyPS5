@@ -54,6 +54,7 @@ struct PageFile {
     bool isPreloaded{};
     bool isDone{};
     bool hasFailed{};
+    bool isCancelled{};
 
     bool HasFirstPart() const { return multipartEnds > 1; }
 };

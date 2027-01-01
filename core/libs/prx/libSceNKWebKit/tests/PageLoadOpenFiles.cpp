@@ -284,7 +284,7 @@ void APS5_VABI CountData(const void* data, const void*, void* context) {
 
 void TestDataOfFiles() {
     ServeFiles();
-    server->Serve("data.html", {PageOf("<img src=a.png><link rel=stylesheet href=b.css><img src=missing.png>")});
+    server->Serve("data.html", {PageOf("<img src=a.png><link rel=stylesheet href=b.css><link rel=stylesheet href=missing.css><img src=missing.png>")});
     NetworkScene scene;
     RequirePart(scene.RunURL("data.html"), "\nfinish");
     std::string sizes;
@@ -293,8 +293,8 @@ void TestDataOfFiles() {
         WKFrameGetResourceData(WKPageGetMainFrame(scene.page), addressRef.Get(), &CountData, &sizes);
         return Stopped(&RunUntilIdle);
     };
-    RequireText(ask("other.png") + "|" + ask("data.html"), "no error|no error");
-    RequireText(sizes, "data 0 data 0 ");
+    RequireText(ask("other.png") + "|" + ask("data.html") + "|" + ask("missing.css"), "no error|no error|no error");
+    RequireText(sizes, "data 0 data 0 data 0 ");
     for (const char* name : {"a.png", "a.png#x", "b.css"}) RequireText(ask(name), "WKFrameGetResourceData: the content of a style sheet or an image not implemented");
 }
 

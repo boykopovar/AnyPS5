@@ -47,6 +47,21 @@ void TestTypes() {
     RequireText(FilesOf("<p>x", std::string(kPage) + "Link: <a>; rel=preload; as=script; type=text/plain, <b>; rel=preload; as=script; type=text/javascript, <files.html>; rel=preload; as=fetch, <files.html#x>; rel=preload; as=script\r\n"), "b");
 }
 
+std::vector<std::string> RequestsAfter(const std::string& first, const std::string& rest, const std::string& headers = "") {
+    const auto start = "<!doctype html><meta charset=utf-8><title>T</title>" + first;
+    server->Serve("parts.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n" + headers + "Content-Length: " + std::to_string(start.size() + rest.size()) + "\r\n\r\n" + start, false, rest}});
+    server->TakeRequests();
+    NetworkScene scene;
+    scene.LoadURL("parts.html");
+    WaitForRequests(2);
+    WaitUntil([] { return OpenConnections() == 0; }, __LINE__);
+    server->TakeRequests();
+    server->Release();
+    scene.RunUntil({"\nfinish"});
+    WaitUntil([] { return OpenConnections() == 0; }, __LINE__);
+    return server->TakeRequests();
+}
+
 void TestRepeatedAddresses() {
     ServeOthers();
     server->Serve("a.png", {ImageOf()});
@@ -64,25 +79,73 @@ void TestRepeatedAddresses() {
     RequireText(FilesOf(Preload("style", "b.css", crossOrigin) + sheet(withSignIn)), "b.css");
     RequireText(FilesOf(Preload("style", "b.css") + sheet(crossOrigin) + sheet("")), "b.css b.css");
     RequireText(FilesOf(sheet("") + sheet(crossOrigin) + sheet(crossOrigin)), "b.css b.css");
-    for (const std::string destination : {"script", "fetch"}) {
-        const auto rest = Preload("image", "a", crossOrigin);
-        const auto start = "<!doctype html><meta charset=utf-8><title>T</title>" + Preload(destination, "a");
-        server->Serve("parts.html", {{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(start.size() + rest.size()) + "\r\n\r\n" + start, false, rest}});
-        server->TakeRequests();
-        NetworkScene scene;
-        scene.LoadURL("parts.html");
-        WaitForRequests(2);
-        WaitUntil([] { return NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
-        server->Release();
-        scene.RunUntil({"\nfinish"});
-        WaitUntil([] { return NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
-        const auto later = server->TakeRequests();
-        RequireText(Sorted(later), destination == "fetch" ? "a" : "");
-        if (!later.empty()) RequirePart(HeaderOf(later, "a", "Accept"), "image/png");
-    }
+    RequireText(FilesOf(sheet("") + sheet(withSignIn) + sheet("")), "b.css b.css");
+    RequireText(Sorted(RequestsAfter(Preload("script", "a"), Preload("image", "a", crossOrigin))), "");
+    RequirePart(HeaderOf(RequestsAfter(Preload("fetch", "a"), Preload("image", "a", crossOrigin)), "a", "Accept"), "image/png");
     RequireText(FilesOf(Preload("fetch", "a.png") + "<img src=a.png>"), "a.png a.png");
     server->Serve("moved", {RedirectTo("/b")});
     RequireText(FilesOf(Preload("script", "moved") + Preload("font", "c")), "b c moved");
+}
+
+void TestFailedFiles() {
+    struct RepeatedFile {
+        std::string name;
+        Reply reply;
+        std::string first;
+        std::string rest;
+        bool isAskedAgain{};
+    };
+    const auto sheet = [](const std::string& name, const std::string& attributes = "") { return "<link rel=stylesheet href=" + name + " " + attributes + ">"; };
+    const auto error = PageOf("p{}", "Content-Type: text/css\r\n", "404 Not Found");
+    const std::string shortened = "Content-Type: text/css\r\nContent-Length: 100\r\n\r\n@import 'unread';p{}";
+    const Reply cut{"HTTP/1.1 200 OK\r\n" + shortened};
+    const std::string crossOrigin = "crossorigin";
+    const auto script = [](const std::string& name, const std::string& attributes = "") { return Preload("script", name, attributes); };
+    const auto redirected = [&script](const std::string& name, const std::string& target, const std::string& attributes, bool isAskedAgain) {
+        return RepeatedFile{name, RedirectTo(target), script(name, attributes), script(name, attributes), isAskedAgain};
+    };
+    const auto signIn = "http://name:word@" + AddressOnLocalhost("b").substr(7);
+    const std::string data = "data:text/plain,a";
+    const std::vector<RepeatedFile> repeated{
+        {"error1", error, script("error1"), Preload("font", "error1"), false},
+        {"error2", error, script("error2"), Preload("image", "error2", crossOrigin), true},
+        {"error3", error, Preload("style", "error3"), sheet("error3"), false},
+        {"error4", error, sheet("error4"), sheet("error4") + Preload("style", "error4"), false},
+        {"error5", error, sheet("error5"), sheet("error5", crossOrigin), true},
+        {"cut1", cut, script("cut1"), Preload("track", "cut1"), false},
+        {"cut2", cut, Preload("style", "cut2"), sheet("cut2"), false},
+        {"cut3", cut, sheet("cut3"), sheet("cut3"), true},
+        redirected("port", "http://127.0.0.1:1/", "", ProgramWebKitVersion() != WebKitVersion::V610),
+        redirected("invalid", "http://[/", "", true),
+        redirected("loop", "/loop", "", false),
+        redirected("data1", data, "", false),
+        redirected("data2", data, crossOrigin, true),
+        redirected("name", signIn, crossOrigin, true),
+        redirected("other", AddressOnLocalhost("b"), crossOrigin, false),
+        redirected("far1", AddressOnLocalhost("unshared"), crossOrigin, false),
+        redirected("far2", AddressOnLocalhost("toData"), crossOrigin, false),
+        redirected("far3", AddressOnLocalhost("toName"), crossOrigin, false),
+    };
+    const std::string forAll = "Access-Control-Allow-Origin: *\r\n";
+    server->Serve("b", {SheetOf("p{}")});
+    server->Serve("unshared", {RedirectTo(AddressOnLocalhost("b"))});
+    server->Serve("toData", {RedirectTo(data, forAll)});
+    server->Serve("toName", {RedirectTo(signIn, forAll)});
+    std::string first, rest, asked;
+    std::set<std::string> names;
+    for (const auto& file : repeated) {
+        server->Serve(file.name, {file.reply});
+        first += file.first;
+        rest += file.rest;
+        if (file.isAskedAgain) names.insert(file.name);
+    }
+    for (const auto& name : names) asked += (asked.empty() ? "" : " ") + name;
+    RequireText(Sorted(RequestsAfter(first, rest)), asked);
+    RequireText(FilesOf(script("far1", crossOrigin)), "far1 unshared");
+    RequireText(Sorted(RequestsAfter(script("other"), script("other"), "Content-Security-Policy: script-src 'self'\r\n")), "other");
+
+    server->Serve("picture", {{"HTTP/1.1 404 Not Found\r\n" + shortened}});
+    RequireText(Sorted(RequestsAfter("<img src=picture>", "<img src=picture>")), "picture");
 }
 
 void TestHeaders() {
@@ -223,5 +286,5 @@ void TestProgressOfPreloads() {
 }  // namespace
 
 int main() {
-    RunFileTests({&TestKinds, &TestModules, &TestTypes, &TestRepeatedAddresses, &TestHeaders, &TestPolicies, &TestInsecureFiles, &TestDomainsOfRefusedFiles, &TestLayoutBesideOpenFonts, &TestOrderBesideAnOpenSheet, &TestProgressOfPreloads});
+    RunFileTests({&TestKinds, &TestModules, &TestTypes, &TestRepeatedAddresses, &TestFailedFiles, &TestHeaders, &TestPolicies, &TestInsecureFiles, &TestDomainsOfRefusedFiles, &TestLayoutBesideOpenFonts, &TestOrderBesideAnOpenSheet, &TestProgressOfPreloads});
 }

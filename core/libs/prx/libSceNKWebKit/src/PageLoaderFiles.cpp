@@ -440,7 +440,7 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
         webPageUseFile(load, known, std::move(use));
         return;
     }
-    if (hasOtherMode && request.isPreload && known->isDone && known->request.kind != FileKind::Raw) return;
+    if (hasOtherMode && request.isPreload && known->isDone && !known->hasFailed && known->request.kind != FileKind::Raw) return;
     if (request.kind == FileKind::Image && !static_cast<const Preferences&>(*page.preferences).GetBool(u"LoadsImagesAutomatically")) return;
     const bool isData = address.scheme == "data";
     if (!isData && !IsOfNetwork(address) && !IsLocalFile(request.url)) return;
@@ -455,7 +455,7 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
 
 void PageLoader::webPageUseFile(const Load& load, const File& file, SheetUse use) {
     file->holdsLoad = !file->isDone && !file->HasFirstPart();
-    if (file->request.kind != FileKind::Sheet) return;
+    if (file->request.kind != FileKind::Sheet || file->hasFailed) return;
     if (file->isDone) webPageReadSheet(load, *file, std::move(use));
     else file->uses.push_back(std::move(use));
 }
@@ -555,7 +555,11 @@ void PageLoader::webPageReceiveFileResponse(const Load& load, const File& file, 
     const bool isSheet = file->request.kind == FileKind::Sheet;
     const bool usesAccessControl = file->request.crossOrigin != CrossOriginMode::None;
     const bool isRefused = file->isCrossOrigin && !(usesAccessControl ? PassesAccessCheck(document, *file, response) : PassesResourcePolicy(document, *file, response));
-    if (response.HasEmptyLocation() || isRefused || (FailsWithErrorStatus(file->request.kind) && response.statusCode >= kFirstErrorStatus)) return webPageEndFile(load, file, true);
+    if (response.HasEmptyLocation() || isRefused) return webPageEndFile(load, file, true);
+    if (FailsWithErrorStatus(file->request.kind) && response.statusCode >= kFirstErrorStatus) {
+        file->response = std::move(response);
+        return webPageEndFile(load, file, true);
+    }
     file->mimeType = response.MimeType();
     if (file->mimeType == "multipart/x-mixed-replace") {
         if (file->request.kind != FileKind::Image) return webPageEndFile(load, file, true);
@@ -576,19 +580,22 @@ void PageLoader::webPageRedirectFile(const Load& load, const File& file, const H
         ContentPolicy::UpgradeScheme(target.url);
         target = ParseURL(TextOf(target.url));
     }
-    const bool isAllowed = ++file->redirects <= kMaximumRedirects && target.isValid && IsOfNetwork(target) && webPageMayRequestFile(load, file->request, target.url, true) && IsAllowedPort(target.url);
-    if (!isAllowed) return webPageEndFile(load, file, true);
-
     const bool wasCrossOrigin = file->isCrossOrigin;
+    const bool usesAccessControl = file->request.crossOrigin != CrossOriginMode::None;
+    const bool isUnsafeWithAccessControl = usesAccessControl && (!IsOfNetwork(target) || WithoutSignIn(target.text) != target.text);
+    const bool failsAccessCheck = wasCrossOrigin && usesAccessControl && (isUnsafeWithAccessControl || !PassesAccessCheck(document, *file, response));
+    if (failsAccessCheck || ++file->redirects > kMaximumRedirects) return webPageEndFile(load, file, true);
+
     const bool isNextCrossOrigin = file->hasOpaqueOrigin || !IsOwn(document, target.url);
+    const bool isBlocked = !IsAllowedPort(target.url);
+    file->isCancelled = !target.isValid || !webPageMayRequestFile(load, file->request, target.url, true) || (isNextCrossOrigin && isUnsafeWithAccessControl) ||
+                        (isBlocked && ProgramWebKitVersion() != WebKitVersion::V610);
+    if (file->isCancelled || isBlocked || !IsOfNetwork(target)) return webPageEndFile(load, file, true);
+
     file->isCrossOrigin = wasCrossOrigin || isNextCrossOrigin;
-    if (file->request.crossOrigin != CrossOriginMode::None) {
-        const bool hasSignIn = WithoutSignIn(target.text) != target.text;
-        if ((file->isCrossOrigin && hasSignIn) || (wasCrossOrigin && !PassesAccessCheck(document, *file, response))) return webPageEndFile(load, file, true);
-    }
     const bool isSameServer = previous.scheme == target.scheme && previous.host == target.host && previous.port == target.port;
     if (wasCrossOrigin && !isSameServer) file->hasOpaqueOrigin = true;
-    if (file->request.crossOrigin != CrossOriginMode::None && file->isCrossOrigin && (!wasCrossOrigin || !isSameServer)) file->hasLostMetadata = true;
+    if (usesAccessControl && file->isCrossOrigin && (!wasCrossOrigin || !isSameServer)) file->hasLostMetadata = true;
     if (isNextCrossOrigin) file->isUpToOtherOrigins = true;
     if (isNextCrossOrigin && !IsOfSameSite(document, target)) file->isUpToOtherSites = true;
     if (const auto policy = RequestReferrerPolicyOf(response.Header("referrer-policy"))) file->request.referrerPolicy = *policy;
