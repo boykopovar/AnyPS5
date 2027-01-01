@@ -6755,7 +6755,7 @@ void DepthSurface::ForgetOverwrittenClears() {
         const bool filled = Filled(stencil);
         if (!filled && !htileExpanded(htileTarget, stencil ? 0x300u : 0xfu)) continue;
         ForgetClear(aspect);
-        if (filled) unloadedPlanes |= aspect;
+        if (filled || stencil) unloadedPlanes |= aspect;
     }
 }
 

@@ -265,19 +265,21 @@ public:
         Require(wrong == 0u, std::to_string(wrong) + " of " + std::to_string(Texels) + " stencils in the memory of the " + Name() + " are wrong " + when);
     }
 
-    void Sample(bool stencil, std::uint32_t slices = 1) const {
+    void Sample(bool stencil, std::uint32_t slices = 1, bool narrower = false) const {
         if (stencil && !kind.Stencil()) return;
-        const std::array<std::uint32_t, 8> words{0, 0, 0, 0, Extent.width, Extent.height, stencil ? 1u : kind.TexelBytes(), 0};
+        const auto width = narrower ? Extent.width / 2u : Extent.width;
+        const std::array<std::uint32_t, 8> words{0, 0, 0, 0, width, Extent.height, stencil ? 1u : kind.TexelBytes(), 0};
         AgcDriver::Graphics::GuestTextureResource resource{};
         resource.baseAddress = Address(stencil ? planes.stencil : planes.depth);
-        resource.width = Extent.width;
+        resource.width = width;
         resource.height = Extent.height;
         resource.mipCount = 1;
         resource.dimension = slices > 1 ? AgcDriver::Graphics::TextureDimension::k2DArray : AgcDriver::Graphics::TextureDimension::k2D;
         resource.depthOrLastArray = slices - 1u;
         resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
         resource.format = stencil ? 5u : kind.TexelBytes() == 2u ? 7u : 22u;
-        Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, resource, {}) != nullptr, "the " + Name() + " was not sampled as a depth surface");
+        const auto texture = AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, resource, {});
+        Require((texture == nullptr) == narrower, "the " + Name() + (narrower ? " was sampled as a depth surface through a narrower texture" : " was not sampled as a depth surface"));
     }
 
     void BindLayers() {
@@ -469,6 +471,17 @@ void TestStoredByCpu(AgcDriver::VulkanDevice& device, const Shaders& shaders, co
     scene.target.StorePlanes(scene.source);
     scene.target.StoreHtile(kind.Expanded());
     scene.target.Expect("after the CPU stored a surface over its clear");
+}
+
+void TestStencilOverHtileClear(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Kind& kind, bool sampled) {
+    Scene scene(device, shaders, kind, Before::Stored);
+    scene.target.FillHtile(0u);
+    device.WaitIdle();
+    if (!scene.target.Watched()) return;
+    scene.target.StorePlanes(scene.source);
+    if (sampled) scene.target.Sample(true, 1, true);
+    scene.target.StoreHtile(kind.Expanded());
+    scene.target.Expect(sampled ? "after the CPU stored a surface over an HTILE clear of both planes and its stencil was read through a narrower texture" : "after the CPU stored a surface over an HTILE clear of both planes");
 }
 
 void TestStoredBeforeClear(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Kind& kind) {
@@ -676,6 +689,7 @@ void Run(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Kind& ki
         }
     }
     for (const bool copied : {false, true}) Check([&] { TestLayers(device, shaders, kind, copied); });
+    if (kind.htileStencil) for (const bool sampled : {false, true}) Check([&] { TestStencilOverHtileClear(device, shaders, kind, sampled); });
     for (const Test test : std::initializer_list<Test>{TestStoredByCpu, TestStoredBeforeClear, TestSampledLayers, TestOtherStencil, TestOtherDepth, TestHtileExpandedAlone, TestFilledAgain, TestRestored, TestFinishedDepthFill, TestUnmarkedDepthFill, TestNeverLoaded, TestDroppedShaderClear, TestPlaneWithoutHtile, TestPartlyExpanded, TestStencilAlone}) Check([&] { test(device, shaders, kind); });
 }
 
