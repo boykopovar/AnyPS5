@@ -17,7 +17,6 @@
 #include <initializer_list>
 #include <set>
 #include <barrier>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <thread>
@@ -35,6 +34,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 namespace {
@@ -1543,9 +1544,12 @@ struct TrackerGuard {
     TrackerGuard& operator=(const TrackerGuard&) = delete;
 };
 #else
-std::mutex trackerMutex;
+pthread_mutex_t trackerMutex = PTHREAD_MUTEX_INITIALIZER;
 struct TrackerGuard {
-    std::lock_guard<std::mutex> lock{trackerMutex};
+    TrackerGuard() noexcept { pthread_mutex_lock(&trackerMutex); }
+    ~TrackerGuard() noexcept { pthread_mutex_unlock(&trackerMutex); }
+    TrackerGuard(const TrackerGuard&) = delete;
+    TrackerGuard& operator=(const TrackerGuard&) = delete;
 };
 #endif
 int failAt = 0;
