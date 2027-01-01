@@ -36,11 +36,11 @@ _YAML_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v
                  "e": "\x1b", " ": " ", "\t": "\t", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0",
                  "L": "\u2028", "P": "\u2029"}
 _HASH_COMMENT = re.compile(r"\s#")
-_SHELL_WORD = r'''(?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^\s;&|()<>"'\\])+'''
+_SHELL_WORD = r'''(?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^ \t\n;&|()<>"'\\])+'''
 _SHELL_BOUNDARY = re.compile(
-    r'''\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|'''
-    rf"(?P<redirection>(?:(?:(?<![\w./-])\d+)?(?:>>?|<)[&|]?|&>>?)\s*{_SHELL_WORD})"
-    r"|(?P<separator>[;&|()\n]+)|(?P<comment>(?<!\S)#[^\n]*)")
+    r"\\\n|"
+    rf"(?P<redirection>(?:(?:(?<![\w./-])\d+)?(?:>>?|<)[&|]?|&>>?)[ \t]*{_SHELL_WORD})"
+    rf"|(?P<separator>[;&|()\n]+)|(?P<comment>#[^\n]*)|{_SHELL_WORD}")
 _TEST_SCRIPT_NAME = re.compile(r"^test_\w+\.py$")
 
 KNOWN_UNRUN = set()
@@ -969,14 +969,26 @@ def _unselected_classes_from(root, files, invocations):
             filters = []
             for argument in arguments:
                 if argument == "-k":
-                    pattern = next(arguments, "")
-                    filters.append(pattern if "*" in pattern else f"*{pattern}*")
+                    filters.append(next(arguments, ""))
                 else:
                     selectors.append(argument)
             scoped = any(argument.partition(".")[0] in classes for argument in selectors)
             if filters:
                 if runner == "pytest":
+                    keyword = filters[-1].strip().lower()
+                    if keyword and (not re.fullmatch(r"\w+", keyword) or keyword in {"and", "or", "not"}):
+                        continue
+                    for cls, methods in classes.items():
+                        class_match = not keyword or keyword in base.lower() or keyword in cls.lower()
+                        if (not scoped or cls in selectors) and class_match:
+                            selected.add(cls)
+                        for method in methods or ():
+                            selector = f"{cls}.{method}"
+                            if (not scoped or cls in selectors or selector in selectors) and (
+                                    class_match or keyword in method.lower()):
+                                selected.add(selector)
                     continue
+                filters = [pattern if "*" in pattern else f"*{pattern}*" for pattern in filters]
                 module = path.removesuffix(".py").replace("/", ".") if runner == "unittest" else "__main__"
                 for cls, methods in classes.items():
                     if (not scoped or cls in selectors) and any(
@@ -984,7 +996,7 @@ def _unselected_classes_from(root, files, invocations):
                         selected.add(cls)
                     for method in methods or ():
                         selector = f"{cls}.{method}"
-                        if (not scoped or cls in selectors or selector in selectors) and any(
+                        if selector in selectors or (not scoped or cls in selectors) and any(
                                 fnmatch.fnmatchcase(f"{module}.{selector}", pattern) for pattern in filters):
                             selected.add(selector)
             elif not scoped:
