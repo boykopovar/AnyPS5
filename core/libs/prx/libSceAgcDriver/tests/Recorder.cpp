@@ -12234,16 +12234,13 @@ bool untrackedForgetTests(const Device& device, Recorder& recorder) {
     constexpr std::uint32_t side = 256;
     constexpr std::size_t surfaceBytes = side * side * 4;
     constexpr std::size_t otherBytes = 65536;
-    const auto allocate = [](std::size_t bytes) -> void* {
 #ifdef _WIN32
-        return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* block = VirtualAlloc(nullptr, surfaceBytes + otherBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-        return std::aligned_alloc(65536, bytes);
+    void* block = std::aligned_alloc(65536, surfaceBytes + otherBytes);
 #endif
-    };
-    void* block = allocate(surfaceBytes);
-    void* other = allocate(otherBytes);
-    Require(block != nullptr && other != nullptr, "cannot allocate the untracked comparison blocks");
+    Require(block != nullptr, "cannot allocate the untracked comparison blocks");
+    void* other = static_cast<std::uint8_t*>(block) + surfaceBytes;
     std::memset(block, 0x55, surfaceBytes);
     std::memset(other, 0x11, otherBytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
@@ -12310,9 +12307,6 @@ bool untrackedForgetTests(const Device& device, Recorder& recorder) {
         image->Refresh();
         Require(StorageTexture::UntrackedCompares() == compares + 1, "forgetting the surface's own memory left its comparison memo standing");
     }
-#ifdef _WIN32
-    VirtualFree(other, 0, MEM_RELEASE);
-#endif
     std::cout << "untracked comparison memo: ok\n";
     return true;
 }

@@ -972,9 +972,12 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     set_target_properties(${agcExecutionTest} PROPERTIES CXX_EXTENSIONS OFF)
     configure_windows_unwind(${agcExecutionTest})
     target_compile_definitions(${agcExecutionTest} PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+    set(agcExecutionTestEnvironment)
     if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(${agcExecutionTest} PRIVATE
-                -include ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        set(agcExecutionTestEnvironment ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        if(agcExecutionTestObjects OR CMAKE_DISABLE_PRECOMPILE_HEADERS)
+            target_compile_options(${agcExecutionTest} PRIVATE -include ${agcExecutionTestEnvironment})
+        endif()
     endif()
     if(NOT agcExecutionTestObjects)
         target_link_libraries(${agcExecutionTest} PRIVATE libSceAgcDriver SDL2-static libc)
@@ -983,6 +986,7 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
         else()
             set(agcExecutionPchTarget ${agcExecutionTest})
             target_precompile_headers(${agcExecutionTest} PRIVATE
+                    ${agcExecutionTestEnvironment}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/VulkanTestDevice.hpp
                     <array> <iostream> <span> <string> <vector>)
         endif()
@@ -1075,6 +1079,12 @@ foreach(agcExecutionTestName IN LISTS ANYPS5_AGC_EXECUTION_TESTS)
     endif()
 endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
+
+add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
+        tests/AllocationFailure.cpp
+)
+target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
 
 if(BUILD_TESTING)
     if(MINGW)
@@ -1568,4 +1578,4 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(agc_driver_scattered_runs_tests PRIVATE tests/AllocationFailure.cpp)
+target_sources(agc_driver_scattered_runs_tests PRIVATE $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)
