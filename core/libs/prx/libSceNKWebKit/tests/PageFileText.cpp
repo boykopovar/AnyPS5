@@ -200,18 +200,41 @@ void TestSheetsThatChangeStyle() {
         {u"@media print, screen{p{color:red}}", true, true, true}, {u"@media print{@media screen{@font-face{}}}", true, true, true},
         {u"@font-face{}", true, true, true}, {u"@PAGE{}", true, true, true}, {u"@keyframes a{}", true, true, true}, {u"@-webkit-keyframes a{}", true, true, true}, {u"@supports (x:y){}", true, true, true},
         {u"@layer a{}", false, true, true}, {u"@font-palette-values --a{}", false, true, true}, {u"@container (width>1px){}", false, false, true}, {u"p{&{color:red}}", false, false, true}, {u"p{&{}color:red}", false, false, true}, {u"p{&{};color:red}", true, true, true}, {u"@property --a{}", false, false, true},
+        {u"*{color:red}", true, true, true}, {u"body#a.b>P{color:red}", true, true, true}, {u".c,.b{color:red}", true, true, true}, {u".c{color:red}", false, false, false}, {u"#c,i{color:red}", false, false, false}, {u"p body{color:red}", false, false, false}, {u".c{color:red}p{color:red}", true, true, true}, {u".c:hover{color:red}", true, true, true},
+        {u"p{}@layer a;", false, true, true}, {u"p{}@layer a", false, true, true}, {u".c{}@layer a, b;", false, true, true}, {u"@import 'a';@layer a;", false, true, true}, {u"@namespace 'a';@layer a;", false, true, true}, {u"@media print{}@layer a;", false, true, true}, {u"@media print{@layer a;}", false, true, true},
+        {u"@charset 'x';@layer a;@layer b;", false, false, false}, {u"p!{}@layer a;", false, false, false}, {u"@import;@layer a;", false, false, false}, {u"@namespace;@layer a;", false, false, false}, {u"@font-face x{}@layer a;", false, false, false}, {u"p{}@layer 1;", false, false, false}, {u"p{}@foo a;", false, false, false},
         {u"", false, false, false}, {u" /* p{color:red} */ ", false, false, false}, {u"p", false, false, false}, {u"p{", false, false, false}, {u"p{}", false, false, false}, {u"p{color}", false, false, false}, {u"p{color:}", false, false, false}, {u"p{color: ;}", false, false, false}, {u":x(y){color:red}", false, false, false},
         {u"@import 'a';", false, false, false}, {u"@charset 'x';", false, false, false}, {u"@namespace 'a';", false, false, false}, {u"@layer a;", false, false, false}, {u"@font-face x{}", false, false, false}, {u"@foo{}", false, false, false}, {u"@media print{}", false, false, false},
         {u"@media print{p{color:red}}", false, false, false}, {u"@media TV , print{p{color:red}}", false, false, false}, {u"@media print{@media screen{p{color:red}}}", false, false, false},
     };
+    const std::string_view page = "<!doctype html><body id=a class=b><p>x</p>";
+    DocumentReader reader({{}, {}, {}, true, u"text/html"}, {}, nullptr, "Page file tests");
+    reader.Read(std::vector<std::uint8_t>(page.begin(), page.end()), true);
+    auto& document = reader.Document();
     for (const auto& row : rows) {
         const auto version = ProgramWebKitVersion();
         const bool expected = version == WebKitVersion::V610 ? row.in610 : version == WebKitVersion::V613 ? row.in613 : row.in616;
-        Expect(MayChangeStyle(WtfAbi::MakeString(row.text)) ? "yes" : "no", expected ? "yes" : "no", EncodeUtf8(row.text));
+        Expect(MayChangeStyle(WtfAbi::MakeString(row.text), document) ? "yes" : "no", expected ? "yes" : "no", EncodeUtf8(row.text));
+    }
+    const std::string_view quirky = "<body id=a>";
+    DocumentReader quirkyReader({{}, {}, {}, true, u"text/html"}, {}, nullptr, "Page file tests");
+    quirkyReader.Read(std::vector<std::uint8_t>(quirky.begin(), quirky.end()), true);
+    const auto upper = WtfAbi::MakeString(u"#A{color:red}");
+    Expect(MayChangeStyle(upper, document) ? "yes" : "no", "no", "a name in another case");
+    Expect(MayChangeStyle(upper, quirkyReader.Document()) ? "yes" : "no", "yes", "a name in another case in quirks mode");
+    std::string many = "<!doctype html><body>";
+    for (int index = 0; index < 20000; ++index) many += "<p>";
+    DocumentReader manyReader({{}, {}, {}, true, u"text/html"}, {}, nullptr, "Page file tests");
+    manyReader.Read(std::vector<std::uint8_t>(many.begin(), many.end()), true);
+    std::u16string sheet;
+    for (const auto& [rules, expected] : {std::pair{90, "no"}, {110, "yes"}}) {
+        sheet.clear();
+        for (int index = 0; index < rules; ++index) sheet += u".c{color:red}";
+        Expect(MayChangeStyle(WtfAbi::MakeString(sheet), manyReader.Document()) ? "yes" : "no", expected, "many selectors for many elements");
     }
     std::u16string deep;
     for (int index = 0; index < 20000; ++index) deep += u"@media{";
-    MayChangeStyle(WtfAbi::MakeString(deep));
+    MayChangeStyle(WtfAbi::MakeString(deep), document);
 }
 
 void TestDataAddresses() {
@@ -385,6 +408,16 @@ void TestStepsOfQueue() {
     }
 }
 
+void TestKeptText() {
+    const std::string text = "<!doctype html><body>" + std::string(300, 'a'), empty = "<!doctype html><body>";
+    DocumentReader full({{}, {}, {}, true, u"text/html"}, {}, nullptr, "Page file tests"), other({{}, {}, {}, true, u"text/html"}, {}, nullptr, "Page file tests");
+    full.Read(std::vector<std::uint8_t>(text.begin(), text.end()), true);
+    other.Read(std::vector<std::uint8_t>(empty.begin(), empty.end()), true);
+    PageFiles files("Page file tests", 1);
+    Expect(files.HoldsLayout(full.Document(), true) ? "held" : "free", "free", "a page with much text");
+    Expect(files.HoldsLayout(other.Document(), true) ? "held" : "free", "free", "a page that was read before");
+}
+
 void TestStepsOfShownText() {
     constexpr std::size_t kElements = 20000, kStepsPerElement = 3;
     const auto many = [] {
@@ -419,6 +452,7 @@ int main() {
     TestQueue();
     TestMovedFiles();
     TestStepsOfQueue();
+    TestKeptText();
     TestStepsOfShownText();
     return 0;
 }

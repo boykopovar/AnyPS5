@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <set>
 
 namespace PageLoadFileScene {
@@ -12,6 +13,9 @@ namespace PageLoadFileScene {
 using namespace PageLoadServer;
 
 constexpr std::string_view kPicture = "not a picture";
+constexpr std::string_view kDeclared = "<!doctype html><meta charset=utf-8>";
+constexpr std::string_view kUndeclared = "<!doctype html>";
+constexpr std::size_t kLittleText = 200;
 
 inline Reply SheetOf(std::string_view text, std::string_view headers = "") {
     return PageOf(text, "Content-Type: text/css\r\n" + std::string(headers));
@@ -52,8 +56,38 @@ inline void WaitUntil(const std::function<bool()>& isReached, int line) {
     while (!isReached()) {
         Check(std::chrono::steady_clock::now() < end, line);
         RunUntilIdle();
-        std::this_thread::yield();
+        std::this_thread::sleep_for(1ms);
     }
+}
+
+inline std::size_t OpenConnections() { return NKWebKit::FileQueue::Shared().OpenConnections(); }
+
+inline std::string Letters(std::size_t count) {
+    std::string text;
+    for (std::size_t index = 0; index < count; ++index) text += index % 5 ? "a" : " a";
+    return text;
+}
+
+inline std::string Sheets(std::string_view attributes) {
+    std::string text;
+    for (const char* name : {"one.css", "two.css"}) text += "<link " + std::string(attributes) + " href=" + name + ">";
+    return text;
+}
+
+inline void WaitForRequests(std::size_t count) {
+    std::size_t seen = 0;
+    WaitUntil([&] { return (seen += server->TakeRequests().size()) >= count; }, __LINE__);
+}
+
+inline std::unique_ptr<NetworkScene> OpenPage(const std::string& body, const Reply& image) {
+    for (const char* name : {"one.css", "two.css", "import.css"}) server->Serve(name, {Later(SheetOf("p{}"))});
+    server->Serve("picture.png", {image});
+    server->Serve("layout.html", {PageOf(body)});
+    auto scene = std::make_unique<NetworkScene>();
+    server->TakeRequests();
+    scene->LoadURL("layout.html");
+    scene->RunUntil({"\nparsed"});
+    return scene;
 }
 
 inline std::string FilesOf(std::string_view body, std::string_view headers = "Content-Type: text/html\r\n") {
