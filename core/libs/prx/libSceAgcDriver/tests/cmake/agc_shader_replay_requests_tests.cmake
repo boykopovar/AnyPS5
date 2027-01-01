@@ -13,6 +13,9 @@ if(BUILD_TESTING)
     add_test(NAME agc_shader_replay_tool COMMAND ${CMAKE_COMMAND} -DTOOL=$<TARGET_FILE:agc_shader_replay> "-DCAPTURE=${agcShaderReplayCapture}"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ShaderReplayTool.cmake)
     set_tests_properties(agc_shader_replay_tool PROPERTIES FIXTURES_REQUIRED agc_shader_replay_capture TIMEOUT 30)
+    if(ANYPS5_ENABLE_ASAN)
+        set_tests_properties(agc_shader_replay_tool PROPERTIES TIMEOUT 120)
+    endif()
     set_tests_properties(agc_shader_replay_requests agc_shader_replay_graphics_fields_request agc_shader_replay_graphics_fields_all_request agc_shader_replay_tool PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
     if(WIN32)
         set_tests_properties(agc_shader_replay_requests agc_shader_replay_graphics_fields_request agc_shader_replay_graphics_fields_all_request agc_shader_replay_tool PROPERTIES ENVIRONMENT_MODIFICATION
