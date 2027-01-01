@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
@@ -28,6 +29,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <new>
@@ -71,11 +73,13 @@ void NotePipelineReady(std::uint64_t address) {
 }
 
 bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader) {
+    const auto total = 2 * AsyncComputeWait();
+    if (device.ComputePipelineWaitSpent(shader, total)) return false;
     auto& budget = ComputePipelineWaitBudget();
     const auto start = std::chrono::steady_clock::now();
     const auto grant = budget.Take(start);
     if (grant.allowed <= std::chrono::steady_clock::duration{}) return false;
-    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed);
+    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed, total);
     budget.Finish(grant, std::chrono::steady_clock::now());
     return settled;
 }
@@ -259,7 +263,10 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                     throw;
                 }
             }
-            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) buildingWords = std::max(buildingWords, result->spirv.size());
+            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) {
+                buildingWords = std::max(buildingWords, result->spirv.size());
+                NoteSplitTableCallPartBuilding(split, part);
+            }
         }
         ForEachSplitTableCallPart(now.size(), [&](std::size_t index) {
             try {
@@ -268,12 +275,25 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             }
         });
     };
+    const auto prepare = [&](std::span<const std::size_t> which, bool skippable) {
+        if (skippable) {
+            const auto first = SplitTableCallPartsToTryFirst(split, which);
+            if (!first.empty()) {
+                compile(first, true);
+                if (buildingWords != 0) return;
+                NoteSplitTableCallPartBuilding(split, std::nullopt);
+            }
+        }
+        std::vector<std::size_t> rest;
+        std::ranges::copy_if(which, std::back_inserter(rest), [&](std::size_t part) { return parts[part].result == nullptr; });
+        if (!rest.empty()) compile(rest, skippable);
+    };
     const auto repeat = SplitTableCallRepeatPart(split);
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
         if (part == 0 || part + 1u == partCount || part == repeat) first.push_back(part);
     }
-    compile(first, ahead);
+    prepare(first, ahead);
     if (buildingWords != 0) {
         NotePipelineSkip(address, buildingWords);
         return;
@@ -318,6 +338,8 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     const std::uint64_t rangeWords = localDevice->StorageBufferRangeLimit() / sizeof(std::uint32_t);
     if (!cpuRounds && rangeWords > listWords && (rangeWords - listWords) / sliceGroups > VulkanDevice::SplitSelectMaxTargets) base.listTargets = VulkanDevice::SplitSelectMaxTargets;
     base.lanesPerGroup = lanesPerGroup;
+    static std::atomic<std::uint64_t> guestDispatches{0};
+    base.guestDispatch = guestDispatches.fetch_add(1, std::memory_order_relaxed) + 1u;
     const std::uint64_t dispatchThreads = indirectArguments != 0 ? 0 : totalGroups * compute.numThreads[0] * compute.numThreads[1] * compute.numThreads[2];
     const auto borderColorTable = Graphics::BorderColorTableBase(queue.userConfig, Graphics::ComputeBorderColorBase);
     using GroupRuns = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
@@ -327,9 +349,15 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         if (!runs.empty() && runs.back().first + runs.back().second == group) runs.back().second++;
         else if (runs.empty() || runs.back().first + runs.back().second < group) runs.emplace_back(group, 1u);
     };
+    static const std::chrono::microseconds idleSubmitAfter{[] {
+        const char* text = std::getenv("APS5_SPLIT_IDLE_SUBMIT_US");
+        return text != nullptr ? std::strtoul(text, nullptr, 0) : 500ul;
+    }()};
+    std::optional<std::chrono::steady_clock::time_point> recordingSince;
     const auto run = [&](std::size_t part, std::uint64_t slice, bool readTargets, const GroupRuns* runs = nullptr, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
         const auto& compiled = *parts[part].result;
         const auto* views = &parts[part].capture->snapshot.registeredImages;
+        if (!recordingSince) recordingSince = std::chrono::steady_clock::now();
         try {
             auto prepared = localDevice->PrepareDispatch(compiled, partSnapshots[part], dispatchThreads, address, std::nullopt, views, borderColorTable);
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
@@ -356,8 +384,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                 throw;
             }
             localDevice->SetSplitSlice(std::nullopt);
-            if (!readTargets) return std::vector<std::uint64_t>{};
+            if (!readTargets) {
+                if (std::chrono::steady_clock::now() - *recordingSince >= idleSubmitAfter && !localDevice->SubmittedWorkRunning()) {
+                    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+                    localDevice->SubmitRecorded(false);
+                    recordingSince.reset();
+                }
+                return std::vector<std::uint64_t>{};
+            }
             localDevice->WaitIdle();
+            recordingSince.reset();
             const auto words = localDevice->SplitTargets();
             constexpr auto header = ShaderRecompiler::SplitStateAbi::HeaderDwords;
             constexpr auto counts = ShaderRecompiler::SplitStateAbi::GroupCountDword;
@@ -415,7 +451,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (const auto part : served) {
                 if (parts[part].result == nullptr) missing.push_back(part);
             }
-            if (!missing.empty()) compile(missing, skippable);
+            if (!missing.empty()) prepare(missing, skippable);
             if (buildingWords != 0) {
                 NotePipelineSkip(address, buildingWords);
                 return;

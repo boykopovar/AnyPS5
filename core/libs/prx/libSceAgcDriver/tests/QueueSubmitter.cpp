@@ -205,14 +205,14 @@ void failureReachesItsJob() {
     const auto device = Fake<VkDevice>(0xc000);
     const auto queue = Fake<VkQueue>(0xd000);
     auto& submitter = QueueSubmitter::For(device, queue, FailingSubmit);
-    Require(!QueueSubmitter::FailedThrough(device, 100), "a device without a failed submit reports one");
+    Require(QueueSubmitter::FailureThrough(device, 100) == VK_SUCCESS, "a device without a failed submit reports one");
     VkResult result = VK_SUCCESS;
     submitter.WaitSubmitReturned(submitter.Enqueue(JobFor(1, &result, 5)));
     Require(result == VK_ERROR_OUT_OF_DEVICE_MEMORY, "a failed submit did not reach its job");
     Require(QueueSubmitter::FailedSubmits(device) == 1, "a failed submit was not counted for its device");
     Require(QueueSubmitter::FailedSubmits(Fake<VkDevice>(0xe000)) == 0, "a failed submit was counted for another device");
-    Require(QueueSubmitter::FailedThrough(device, 5) && QueueSubmitter::FailedThrough(device, 6), "a wait at or past a failed serial does not see the failure");
-    Require(!QueueSubmitter::FailedThrough(device, 4), "a wait before a failed serial sees the failure");
+    Require(QueueSubmitter::FailureThrough(device, 5) == VK_ERROR_OUT_OF_DEVICE_MEMORY && QueueSubmitter::FailureThrough(device, 6) == VK_ERROR_OUT_OF_DEVICE_MEMORY, "a wait at or past a failed serial does not see the failure");
+    Require(QueueSubmitter::FailureThrough(device, 4) == VK_SUCCESS, "a wait before a failed serial sees the failure");
     VkResult next = VK_ERROR_UNKNOWN;
     submitter.WaitSubmitReturned(submitter.Enqueue(JobFor(2, &next, 6)));
     Require(next == VK_ERROR_OUT_OF_DEVICE_MEMORY, "a job after a failed submit did not take the failure");
@@ -247,7 +247,7 @@ void nothingQueuedAfterAFailedSubmit() {
     const std::uint64_t jobs = 1 + behind.size() + Later;
     Require(failingCalls.load(std::memory_order_relaxed) == callsBefore + 1, "the submitter submitted again after a failed submit");
     Require(QueueSubmitter::FailedSubmits(device) == jobs, "a job that took the failure was not counted as failed");
-    Require(QueueSubmitter::FailedThrough(device, 30) && !QueueSubmitter::FailedThrough(device, 29), "the later jobs moved the first failed serial");
+    Require(QueueSubmitter::FailureThrough(device, 30) == VK_ERROR_OUT_OF_DEVICE_MEMORY && QueueSubmitter::FailureThrough(device, 29) == VK_SUCCESS, "the later jobs moved the first failed serial");
     submitter.Drain();
     Require(submitter.Submitted() == jobs, "the submitter does not count the jobs that took the failure");
     {

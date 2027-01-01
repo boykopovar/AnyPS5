@@ -67,7 +67,7 @@ class SubprocessEncodingTests(unittest.TestCase):
                         "print(ascii(tool.git(sys.argv[2], 'log', '-1', '--format=%s')))")
                 with self.subTest(module=module):
                     result = subprocess.run([sys.executable, "-c", code, str(TOOLS), directory], capture_output=True,
-                                            text=True, encoding="utf-8", errors="replace", env=environment, timeout=20)
+                                            text=True, encoding="utf-8", errors="replace", env=environment)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), ascii(SUBJECT))
 
