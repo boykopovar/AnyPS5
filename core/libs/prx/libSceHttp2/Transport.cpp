@@ -19,6 +19,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <nghttp2/nghttp2.h>
 #include <algorithm>
@@ -79,12 +80,6 @@ void Require(bool condition, const char* message) {
 
 struct RequestFailure {
     int code;
-};
-
-struct CallbackLockGuard {
-    std::unique_lock<std::mutex>*& slot;
-    CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
-    ~CallbackLockGuard() { slot = nullptr; }
 };
 
 struct Limit {
@@ -271,7 +266,7 @@ struct Lookup {
     std::string host;
     std::uint16_t port;
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     bool complete = false;
     int error = 0;
     std::vector<Address> addresses;
@@ -353,7 +348,7 @@ private:
                 std::lock_guard lock(job->mutex);
                 job->complete = true;
             }
-            job->changed.notify_all();
+            job->changed.NotifyAll();
         }
     }
     std::mutex mutex;
@@ -412,6 +407,37 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
     return 0;
 }
 
+class OwnedMutex {
+public:
+    void lock() {
+        mutex.lock();
+        owner.store(std::this_thread::get_id());
+    }
+
+    bool try_lock() {
+        if (!mutex.try_lock()) return false;
+        owner.store(std::this_thread::get_id());
+        return true;
+    }
+
+    void unlock() {
+        owner.store({});
+        mutex.unlock();
+    }
+
+    bool HeldByThisThread() const { return owner.load() == std::this_thread::get_id(); }
+
+private:
+    std::mutex mutex;
+    std::atomic<std::thread::id> owner{};
+};
+
+struct CallbackLockGuard {
+    std::unique_lock<OwnedMutex>*& slot;
+    CallbackLockGuard(std::unique_lock<OwnedMutex>*& slot, std::unique_lock<OwnedMutex>& lock) : slot(slot) { slot = &lock; }
+    ~CallbackLockGuard() { slot = nullptr; }
+};
+
 enum class Outcome { Pending, Failed, Answered, Threw };
 
 struct Request::State {
@@ -425,7 +451,7 @@ struct Request::State {
     bool acquired = false;
     Settings settings;
     std::string method;
-    std::mutex mutex;
+    OwnedMutex mutex;
     std::atomic<bool> cancelled{false};
     std::atomic<bool> stopped{false};
     std::atomic<bool> deleted{false};
@@ -435,7 +461,7 @@ struct Request::State {
     std::atomic<bool> callbackActive{false};
     bool inParser = false;
     bool closeSession = false;
-    std::unique_lock<std::mutex>* callbackLock = nullptr;
+    std::unique_lock<OwnedMutex>* callbackLock = nullptr;
     bool ready = false;
     bool ended = false;
     int status = 0;
@@ -503,7 +529,8 @@ struct Request::State {
     void Acquire() {
         Require(capacity->maximum > 0, "sceHttp2: a context with a negative request maximum is not implemented");
         const auto deadline = Deadline(settings.connectionWaitTimeout, 0);
-        while (!capacity->Acquire(std::min(deadline.at, Clock::now() + std::chrono::milliseconds(5)))) Check(deadline);
+        const auto slice = [&] { return std::clamp<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(deadline.at - Clock::now()).count(), 0, 5000); };
+        while (!capacity->Acquire(TimedWait::DeadlineNanos(static_cast<std::uint64_t>(slice())))) Check(deadline);
         acquired = true;
     }
 
@@ -533,7 +560,7 @@ struct Request::State {
     }
 
     template<class TCallback>
-    int InvokeCallback(std::unique_lock<std::mutex>& lock, TCallback callback) {
+    int InvokeCallback(std::unique_lock<OwnedMutex>& lock, TCallback callback) {
         callbackActive = true;
         lock.unlock();
         try {
@@ -586,7 +613,7 @@ struct Request::State {
         return headers;
     }
 
-    void AskCredentials(std::unique_lock<std::mutex>& lock, const Challenge& challenge) {
+    void AskCredentials(std::unique_lock<OwnedMutex>& lock, const Challenge& challenge) {
         std::array<char, 1024> username{}, password{};
         std::uint8_t* entity = nullptr;
         std::size_t entitySize = 0;
@@ -600,7 +627,7 @@ struct Request::State {
         if (save != 0 && settings.authCache) settings.authCache->Store(Origin(), challenge.realm, *credentials);
     }
 
-    bool Authenticate(std::unique_lock<std::mutex>& lock, std::size_t payloadSize) {
+    bool Authenticate(std::unique_lock<OwnedMutex>& lock, std::size_t payloadSize) {
         if (status != 401 || !settings.auth || !settings.authInfoCallback) return false;
         const auto challenge = SelectChallenge(challenges);
         if (credentials && (!challenge || !challenge->stale || challenge->realm != credentialsRealm)) {
@@ -692,6 +719,7 @@ struct Request::State {
             }
             Require(result >= 0, "sceHttp2: host poll failed");
             if (result > 0) { Check(deadline); return; }
+            KernelReapRaisedDeliveries_nid_no_patch();
         }
     }
 
@@ -784,7 +812,7 @@ struct Request::State {
             std::unique_lock lock(job->mutex);
             while (!job->complete) {
                 Check(deadline);
-                job->changed.wait_for(lock, std::chrono::milliseconds(5));
+                job->changed.WaitUntil(lock, TimedWait::DeadlineNanos(5000));
             }
             Check(deadline);
             if (!job->failure && !job->error) break;
@@ -1352,7 +1380,7 @@ struct Request::State {
         }
     }
 
-    std::unique_lock<std::mutex> Lock() {
+    std::unique_lock<OwnedMutex> Lock() {
         std::unique_lock lock(mutex, std::try_to_lock);
         Require(lock.owns_lock(), "sceHttp2: concurrent operation on one request is not implemented");
         Require(!callbackActive, "sceHttp2: operation during request callback is not implemented");
@@ -1646,7 +1674,9 @@ void Request::Stop(bool terminated) {
     state->stopped.store(terminated);
     state->deleted.store(true);
     Cancel();
-    std::lock_guard lock(state->mutex);
+    if (state->mutex.HeldByThisThread()) return;
+    std::unique_lock lock(state->mutex, std::defer_lock);
+    while (!lock.try_lock()) TimedWait::SleepNanos(1000000);
     state->Close();
 }
 

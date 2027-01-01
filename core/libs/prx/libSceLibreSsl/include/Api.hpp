@@ -1008,7 +1008,8 @@ const char* APS5_VABI OCSP_response_status_str_nid_postfix(std::int64_t status);
 int APS5_VABI OCSP_single_get0_status_nid_postfix(const LibreSslOcspSingleResponse* single, int* reason, Asn1String** revocationTime, Asn1String** thisUpdate, Asn1String** nextUpdate);
 void APS5_VABI OPENSSL_add_all_algorithms_noconf_nid_postfix(void);
 void APS5_VABI OPENSSL_load_builtin_modules_nid_postfix(void);
-int APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(void);
+LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, LibreSslStack* list,
+                                                              LibreSslPemPasswordCallback callback, void* userData);
 LibreSslRsa* APS5_VABI PEM_read_RSAPrivateKey_nid_postfix(void* stream, LibreSslRsa** rsa,
                                                     LibreSslPemPasswordCallback passwordCallback, void* userData);
 LibreSslX509* APS5_VABI PEM_read_X509_nid_postfix(void* stream, LibreSslX509** certificate,
@@ -1066,7 +1067,7 @@ void* APS5_VABI SSL_CTX_get_ex_data_nid_postfix(const LibreSslCtx* ctx, int inde
 int APS5_VABI SSL_CTX_get_ex_new_index_nid_postfix(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
 int APS5_VABI SSL_CTX_get_verify_mode_nid_postfix(LibreSslCtx* ctx);
 int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const char* file, const char* path);
-int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(void);
+int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(LibreSslCtx* ctx, void* buffer, int length);
 LibreSslCtx* APS5_VABI SSL_CTX_new_nid_postfix(const LibreSslMethod* method);
 void* LibreSslNewContext_nid_no_patch(const void* method);
 void APS5_VABI SSL_CTX_sess_set_new_cb_nid_postfix(LibreSslCtx* ctx, void* callback);
@@ -1264,7 +1265,7 @@ void APS5_VABI CRYPTO_free_nid_postfix(void* pointer);
 int APS5_VABI CRYPTO_set_mem_functions_nid_postfix(void*, void*, void*);
 
 void* APS5_VABI NCONF_new_nid_no_patch(const void* method);
-int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, long* eline);
+int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, std::int64_t* eline);
 void APS5_VABI NCONF_free_nid_no_patch(void* conf);
 void* APS5_VABI NCONF_get_section_nid_no_patch(void* conf, const char* section);
 const char* APS5_VABI NCONF_get_string_nid_no_patch(const void* conf, const char* section, const char* name);

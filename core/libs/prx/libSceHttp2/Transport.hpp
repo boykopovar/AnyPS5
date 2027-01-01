@@ -2,10 +2,9 @@
 
 #include "Authentication.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -90,9 +89,9 @@ struct Settings {
 class Capacity {
 public:
     explicit Capacity(int maximum) : maximum(maximum) {}
-    bool Acquire(std::chrono::steady_clock::time_point until) {
+    bool Acquire(std::uint64_t deadlineNanos) {
         std::unique_lock lock(mutex);
-        if (active >= maximum && (!changed.wait_until(lock, until, [&] { return active < maximum; }) || std::chrono::steady_clock::now() >= until)) return false;
+        if (active >= maximum && (!changed.WaitUntil(lock, deadlineNanos, [&] { return active < maximum; }) || TimedWait::NowNanos() >= deadlineNanos)) return false;
         ++active;
         return true;
     }
@@ -101,12 +100,12 @@ public:
             std::lock_guard lock(mutex);
             --active;
         }
-        changed.notify_one();
+        changed.NotifyOne();
     }
     const int maximum;
 private:
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     int active = 0;
 };
 

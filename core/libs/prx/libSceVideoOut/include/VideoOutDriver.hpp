@@ -201,13 +201,29 @@ struct VideoOutConfig {
 
     bool Closed() const { return !opened || closing; }
 
+    std::uint64_t OutputModeRefreshRate() const {
+        return !Closed() && busType == VIDEO_OUT_BUS_TYPE_MAIN && outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ
+            ? VIDEO_OUT_REFRESH_RATE_119_88HZ
+            : VIDEO_OUT_REFRESH_RATE_59_94HZ;
+    }
+
     bool FlipModeMatchesLink(int mode) const {
         return (flipMaster != nullptr) == (mode == VIDEO_OUT_FLIP_MODE_SLAVE) && (flipSlaves != 0) == (mode == VIDEO_OUT_FLIP_MODE_MASTER);
     }
 
+    void CheckShutdown() const {
+        if (shutdownToken.stop_requested()) throw ProcessShutdown{};
+    }
+
     void CheckAlive() const {
         if (failure) std::rethrow_exception(failure);
-        if (shutdownToken.stop_requested()) throw ProcessShutdown{};
+        CheckShutdown();
+    }
+
+    std::uint64_t QueryOutputModeRefreshRate() const {
+        if (Closed()) CheckShutdown();
+        else CheckAlive();
+        return OutputModeRefreshRate();
     }
 
     void Check() const {

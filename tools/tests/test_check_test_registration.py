@@ -128,6 +128,27 @@ class CheckTestRegistrationTests(unittest.TestCase):
         command = "python3 'test_\\\na.py'"
         self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [])
 
+    def test_workflow_redirections_use_bash_whitespace(self):
+        for character in ("\r", "\v", "\f", "\x85", "\xa0", "\u2028", "\u2029"):
+            for command, expected in ((f"python3 >out{character} test_a.py", [["test_a.py"]]),
+                                      (f"python3 >{character} test_a.py", [["test_a.py"]]),
+                                      (f"python3 >out{character}test_a.py", []),
+                                      (f"python3 >out {character}test_a.py", [])):
+                with self.subTest(command=command):
+                    self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), expected)
+
+    def test_workflow_continuations_preserve_shell_comment_boundaries(self):
+        for command, expected in (("echo x\\\n# note; python3 test_a.py", [["test_a.py"]]),
+                                  ("echo x\\\n # note; python3 test_a.py", []),
+                                  ("echo \\\n# note; python3 test_a.py", []),
+                                  ("# note\\\npython3 test_a.py", [["test_a.py"]]),
+                                  ("echo x # note\\\npython3 test_a.py", [["test_a.py"]]),
+                                  ("echo 'x\\\n# note; python3 test_a.py'", []),
+                                  ('echo "x\\\n# note; python3 test_a.py"', []),
+                                  ("echo x\\\r\n# note; python3 test_a.py", [])):
+            with self.subTest(command=command):
+                self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), expected)
+
     def test_workflow_run_lines_joins_bash_line_continuations_within_a_step(self):
         content = (
             "jobs:\n  build:\n    steps:\n"

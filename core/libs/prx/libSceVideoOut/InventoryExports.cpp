@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceVideoOut/include/InventoryExports.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
 namespace {
@@ -18,6 +20,27 @@ constexpr int VideoOutErrorDeviceFailure = static_cast<int>(0x802900FFu);
 constexpr int VideoOutErrorNoDevice = static_cast<int>(0x80290018u);
 constexpr int VideoOutErrorNoMemory = static_cast<int>(0x8029100Cu);
 constexpr int VideoOutErrorPortUnsupported = static_cast<int>(0x8029001Bu);
+constexpr std::uint64_t VideoOutMainOutputBus = 0x7000;
+constexpr std::uint8_t VideoOutOutputModeEncodingRgb = 1;
+constexpr std::uint8_t VideoOutOutputModeRangeLimited = 1;
+constexpr std::uint8_t VideoOutOutputModeColorimetryBt709 = 1;
+constexpr std::uint8_t VideoOutOutputModeColorimetryBt2020Pq = 12;
+constexpr std::uint8_t VideoOutOutputModeDepth8 = 0x18;
+constexpr std::uint8_t VideoOutOutputModeDepth10 = 0x1e;
+constexpr std::uint64_t VideoOutOutputModeResolution1080p = 0x0b;
+constexpr std::uint64_t VideoOutOutputModeResolution2160p = 0x0c;
+
+struct VideoOutCurrentOutputMode {
+    std::uint32_t size;
+    std::uint8_t encoding;
+    std::uint8_t range;
+    std::uint8_t colorimetry;
+    std::uint8_t depth;
+    std::uint64_t refreshRate;
+    std::uint64_t resolution;
+    std::uint64_t reserved;
+};
+static_assert(sizeof(VideoOutCurrentOutputMode) == 0x20);
 
 bool OpenPort(int handle) {
     return VideoOutDriver::Get().HasConfig(handle) && VideoOutDriver::Get().IsOpen(handle);
@@ -27,6 +50,30 @@ std::uint32_t ModeFlags(const void* mode) {
     std::uint32_t flags = 0;
     if (mode == nullptr || !GuestBytes(static_cast<const std::uint8_t*>(mode) + 0x20).CopyIn(&flags, sizeof(flags))) return 0;
     return flags;
+}
+
+int CurrentOutputMode(std::uint64_t bus, VideoOutCurrentOutputMode& record) {
+    if (bus != VideoOutMainOutputBus) return VideoOutErrorNoDevice;
+    auto& driver = VideoOutDriver::Get();
+    std::uint64_t refreshRate = VIDEO_OUT_REFRESH_RATE_59_94HZ;
+    const int mainHandle = VIDEO_OUT_BUS_TYPE_MAIN + 1;
+    if (auto cfg = driver.FindConfig(mainHandle)) {
+        std::lock_guard lock(cfg->mutex);
+        refreshRate = cfg->QueryOutputModeRefreshRate();
+    }
+    const bool hdr = AgcDriver::CurrentHostHdr().available;
+    const bool uhd = driver.GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
+    record = VideoOutCurrentOutputMode{
+        static_cast<std::uint32_t>(sizeof(VideoOutCurrentOutputMode)),
+        VideoOutOutputModeEncodingRgb,
+        VideoOutOutputModeRangeLimited,
+        static_cast<std::uint8_t>(hdr ? VideoOutOutputModeColorimetryBt2020Pq : VideoOutOutputModeColorimetryBt709),
+        static_cast<std::uint8_t>(hdr ? VideoOutOutputModeDepth10 : VideoOutOutputModeDepth8),
+        refreshRate,
+        uhd ? VideoOutOutputModeResolution2160p : VideoOutOutputModeResolution1080p,
+        std::numeric_limits<std::uint64_t>::max(),
+    };
+    return 0;
 }
 }
 
@@ -224,12 +271,14 @@ int APS5_VABI sceVideoOutGetCoredumpOutputMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetCurrentOutputMode_(std::uint64_t bus, void* mode) {
+int APS5_VABI sceVideoOutGetCurrentOutputMode_(std::uint64_t bus, void* mode) try {
     if (mode == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    if (bus <= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) && VideoOutDriver::Get().IsOpen(static_cast<int>(bus))) {
-        return VideoOutErrorNoDevice;
-    }
-    NotImplemented_nid_no_patch(__func__);
+    VideoOutCurrentOutputMode record{};
+    if (const int result = CurrentOutputMode(bus, record); result != 0) return result;
+    if (!GuestBytes(mode).CopyOut(&record, sizeof(record))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutGetDeviceInfoExOts_() {
