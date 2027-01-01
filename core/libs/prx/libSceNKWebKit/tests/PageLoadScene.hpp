@@ -364,6 +364,12 @@ public:
         Require(output.good());
     }
 
+    std::string HostAddressOf(const std::filesystem::path& name) const {
+        const auto path = (root / name).generic_u8string();
+        const std::string text(path.begin(), path.end());
+        return "file://" + std::string(text.starts_with('/') ? "" : "/") + text;
+    }
+
 private:
     std::filesystem::path root;
 };
