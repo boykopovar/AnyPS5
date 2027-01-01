@@ -73,6 +73,7 @@ void WriteGuest(T* destination, const T& value, const char* caller) {
 void RequireReadable(const void* source, std::size_t size, const char* caller) {
     if (!size) return;
     const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
     if (!GuestReadable_nid_no_patch(source, size))
         GuestFault_nid_no_patch(caller);
 }
@@ -96,6 +97,7 @@ decltype(auto) WithAtomicWrite(T* target, const char* caller, Operation operatio
 template<typename T, typename Operation>
 decltype(auto) WithAtomicRead(const T* target, const char* caller, Operation operation) {
     const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(target, sizeof(T));
     if (!GuestReadable_nid_no_patch(target, sizeof(T)))
         GuestFault_nid_no_patch(caller);
     return operation(std::atomic_ref<T>(*const_cast<T*>(target)));
