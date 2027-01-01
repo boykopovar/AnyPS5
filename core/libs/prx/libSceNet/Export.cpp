@@ -975,7 +975,6 @@ int set_kernel_timeout(int descriptor, int optname, const void* value, std::uint
 }
 
 void finish_async_lookup(Resolver& resolver, int error) {
-    resolver.pending.reset();
     resolver.error = error;
     resolver.hangup = error == (NET_ERROR_BASE | NET_EINTR);
     ++resolver.completions;
@@ -983,8 +982,8 @@ void finish_async_lookup(Resolver& resolver, int error) {
 }
 
 void deliver_async_lookup(Resolver& resolver) {
-    if (!resolver.pending || resolver.pending->found.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    const auto pending = resolver.pending;
+    if (!resolver.pending || !resolver.pending->found.valid() || resolver.pending->found.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    const auto pending = std::move(resolver.pending);
     const auto lookup = pending->found.get();
     int error = 0;
     if (lookup.result != 0 || lookup.addresses.empty()) error = NET_ERROR_RESOLVER_ENODNS;
@@ -4901,19 +4900,24 @@ bool is_address_literal(const char* hostname) {
 }
 
 static int start_async_ntoa(int rid, const std::string& hostname, void* address) {
-    LookupGeneration generation;
-    if (const int error = begin_lookup(rid, &Resolver::abort_ntoa, generation)) return complete_async_lookup(rid, generation, error);
+    const auto reserved = std::make_shared<PendingLookup>();
+    reserved->address = address;
+    {
+        std::lock_guard lk(g_mutex);
+        const auto resolver = g_resolvers.find(rid);
+        if (resolver == g_resolvers.end()) return fail(NET_EBADF);
+        deliver_async_lookup(resolver->second);
+        if (resolver->second.pending) return fail(NET_RESOLVER_EBUSY);
+        if (std::exchange(resolver->second.abort_ntoa, false)) {
+            finish_async_lookup(resolver->second, NET_ERROR_BASE | NET_EINTR);
+            return 0;
+        }
+        resolver->second.error = 0;
+        resolver->second.pending = reserved;
+    }
     auto found = start_lookup([hostname] { return resolve_host(hostname, AF_INET); });
     std::lock_guard lk(g_mutex);
-    const auto resolver = g_resolvers.find(rid);
-    if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return 0;
-    --resolver->second.running;
-    if (generation.Aborted()) {
-        finish_async_lookup(resolver->second, NET_ERROR_BASE | NET_EINTR);
-        return 0;
-    }
-    resolver->second.error = 0;
-    resolver->second.pending = std::make_shared<PendingLookup>(PendingLookup{std::move(found), address});
+    reserved->found = std::move(found);
     return 0;
 }
 
@@ -5053,6 +5057,7 @@ int APS5_VABI sceNetResolverAbort(int rid, int flags) {
     if ((flags & ~preservation) != 0) throw std::runtime_error("sceNetResolverAbort: flags " + std::to_string(flags) + " are not supported");
     deliver_async_lookup(resolver->second);
     if (resolver->second.pending) {
+        resolver->second.pending.reset();
         finish_async_lookup(resolver->second, NET_ERROR_BASE | NET_EINTR);
         return 0;
     }
