@@ -379,6 +379,7 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
     translateOptions.inputInfo = inputInfo;
     translateOptions.float32DenormPreserve = request.target.float32DenormPreserve;
+    translateOptions.inlineNanRepairs = request.target.inlineNanRepairs;
     translateOptions.float64 = supports(spv::CapabilityFloat64);
 
     constexpr InstructionTranslator translator;

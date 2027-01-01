@@ -419,6 +419,21 @@ IrValue* TranslationContext::nanResultF32(std::initializer_list<IrValue*> source
         IrValue& invalid = invalidProduct != nullptr && count == 3u ? *invalidProduct : ir.ConstantBool(false);
         return &ir.Emit(IrOpcode::NanPropagateF32, IrType::F32, {result, &ir.Constant(flags), &invalid, operands[0], operands[1], operands[2]});
     }
+    if (!inlineNanRepairs) {
+        const auto isNan = [&](IrValue& value) -> IrValue& { return ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {&value}); };
+        IrValue* candidate = nullptr;
+        for (auto source = sources.end(); source != sources.begin();) {
+            --source;
+            IrValue& sourceBits = ir.BitCastU32(**source);
+            if (candidate == nullptr) {
+                candidate = invalidProduct != nullptr && sources.size() == 3u ? &ir.Select(*invalidProduct, ir.Constant(0u), sourceBits) : &sourceBits;
+                continue;
+            }
+            candidate = &ir.Select(isNan(**source), sourceBits, *candidate);
+        }
+        IrValue& fallback = ir.BitCastU32(*result);
+        return &ir.BitCastF32(ir.Select(isNan(ir.BitCastF32(*candidate)), quietNan32(IrU32(*candidate)).Value(), fallback));
+    }
     std::array<IrValue*, 3> operands{};
     std::uint32_t count = 0u;
     for (IrValue* source : sources) {
@@ -439,6 +454,17 @@ IrValue* TranslationContext::propagatedNanResultF32(std::initializer_list<IrValu
         return result;
     }
     ++program.Metadata().nanSpeculationRepairedOps;
+    if (!inlineNanRepairs) {
+        const auto isNan = [&](IrValue& bits) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
+        IrValue* nan = &ir.Constant(0xffc00000u);
+        for (auto source = sources.end(); source != sources.begin();) {
+            --source;
+            IrValue& sourceBits = ir.BitCastU32(**source);
+            nan = &ir.Select(isNan(sourceBits), quietNan32(IrU32(sourceBits)).Value(), *nan);
+        }
+        IrValue& bits = ir.BitCastU32(*result);
+        return &ir.BitCastF32(ir.Select(isNan(bits), *nan, bits));
+    }
     bool anyFinite = false;
     std::array<IrValue*, 3> kept{};
     std::uint32_t count = 0u;

@@ -235,6 +235,7 @@ std::size_t NanTests(std::span<const std::uint32_t> words, std::uint32_t thresho
         if (count == 0 || count > words.size() - offset) throw std::runtime_error("the recompiler returned a malformed SPIR-V instruction");
         const auto opcode = words[offset] & spv::OpCodeMask;
         if (opcode == spv::OpConstant && count == 4 && words[offset + 3] == threshold) infinities.insert(words[offset + 2]);
+        if (opcode == spv::OpFUnordNotEqual && count == 5 && words[offset + 3] == words[offset + 4]) ++tests;
         if (opcode == spv::OpUGreaterThan && count == 5 && infinities.contains(words[offset + 4])) ++tests;
         offset += count;
     }
@@ -1046,6 +1047,7 @@ int main() {
             req.target.spirvVersion = 0x00010600u;
             req.target.subgroupSize = 32u;
             req.target.float32DenormPreserve = true;
+            req.target.inlineNanRepairs = true;
             req.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
             req.target.supportedCapabilities = caps;
             req.target.supportedExtensions = exts;
