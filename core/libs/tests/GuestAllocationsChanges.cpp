@@ -354,6 +354,52 @@ void ReleasedPart(const Region& region) {
     GuestAllocations::Mutation().Remove(region.base);
 }
 
+void ReplacedWaits(const Region& region) {
+    constexpr std::size_t Bytes = 0x4000;
+    constexpr std::size_t First = 0;
+    constexpr std::size_t Second = 0x8000;
+    constexpr std::size_t Third = 0x10000;
+    constexpr std::size_t Fourth = 0x18000;
+    {
+        GuestAllocations::Mutation mutation;
+        for (const auto offset : {First, Second, Third, Fourth}) mutation.Add(region.base + offset, Bytes, true, true, false);
+    }
+    const auto before = Generation();
+    auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    const auto reported = [&](const std::vector<std::size_t>& offsets) {
+        Spans spans;
+        Spans retiring;
+        std::uint64_t current = 0;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring)) return false;
+        Spans expected;
+        for (const auto offset : offsets) expected.emplace_back(region.At(offset), region.At(offset + Bytes));
+        std::sort(retiring.begin(), retiring.end());
+        return retiring == expected;
+    };
+    {
+        GuestAllocations::Mutation mutation;
+        const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+        const auto wait = [&](const std::vector<std::size_t>& offsets) {
+            GuestAllocations::Spans spans;
+            for (const auto offset : offsets) spans.emplace_back(region.At(offset), Bytes);
+            Require(mutation.WaitedForPins(spans, deadline), "a mutation did not wait for leased ranges");
+        };
+        wait({First, Second, Third});
+        Require(reported({First, Second, Third}), "the ranges a mutation waits for are not each reported once");
+        wait({First, Second, Third});
+        Require(reported({First, Second, Third}), "a second wait for the same ranges changes what is reported");
+        wait({First, Third, Fourth});
+        Require(reported({First, Third, Fourth}), "a range that replaces a waiting one is not reported in its place");
+        wait({Second, Fourth});
+        Require(reported({Second, Fourth}), "a range that waits again is not reported again");
+        wait({First, Second, Third, Fourth});
+        Require(reported({First, Second, Third, Fourth}), "ranges added to a waiting one are not each reported once");
+    }
+    Require(reported({}), "a range is still reported as retiring after its mutation ended");
+    lease.clear();
+    for (const auto offset : {First, Second, Third, Fourth}) GuestAllocations::Mutation().Remove(region.base + offset);
+}
+
 void Untracked() {
     Spans spans;
     std::uint64_t current = 0;
@@ -379,6 +425,7 @@ int main() {
     ChangedSpanRetiring(region);
     Waiting(region);
     ReleasedPart(region);
+    ReplacedWaits(region);
     Untracked();
     return 0;
 }
