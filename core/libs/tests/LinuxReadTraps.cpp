@@ -243,6 +243,123 @@ void CheckHostWriteEqual() {
     Require(kept == 0, "a host write stayed registered after equal writes on two threads ended");
 }
 
+void RequireHostWriteResolves(const Region& region, const char* message) {
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    GuestWriteWatchBeginHostWrite_nid_postfix(region.base, 16);
+    Require(Protection(region.base) == (PROT_READ | PROT_WRITE), message);
+    GuestWriteWatchEndHostWrite_nid_postfix(region.base, 16);
+}
+
+void CheckHostWriteAgain() {
+    Region region(2);
+    RequireHostWriteResolves(region, "a host write did not resolve the first trap");
+    RequireHostWriteResolves(region, "a host write did not resolve a trap set after a resolved one");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    GuestWriteWatchReleaseReads_nid_postfix(region.Address(), region.page);
+    RequireHostWriteResolves(region, "a host write did not resolve a trap set after a released one");
+    GuestWriteWatchBeginHostWrite_nid_postfix(region.base, 16);
+    Require(!GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a page under a host write was trapped");
+    GuestWriteWatchEndHostWrite_nid_postfix(region.base, 16);
+    RequireHostWriteResolves(region, "a host write did not resolve a trap set after a refused one");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    void* remapped = mmap(region.base, region.page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    Require(remapped == region.base, "cannot map a new page over the trapped one");
+    GuestWriteWatchRegister_nid_postfix(region.base, region.page);
+    RequireHostWriteResolves(region, "a host write did not resolve a trap set after a new mapping");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    GuestWriteWatchUnregister_nid_postfix(region.base, region.bytes);
+    GuestWriteWatchRegister_nid_postfix(region.base, region.bytes);
+    RequireHostWriteResolves(region, "a host write did not resolve a trap set after the region was unregistered");
+}
+
+void CheckHostWriteBlocks() {
+    constexpr std::size_t Block = 65536;
+    const auto page = static_cast<std::size_t>(::getpagesize());
+    const auto pages = 4 * Block / page;
+    Region region(pages);
+    const auto last = pages - 1;
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(last), page), "a read-write page was not trapped");
+    GuestWriteWatchBeginHostWrite_nid_postfix(region.base, region.bytes);
+    Require(Protection(region.base + last * page) == (PROT_READ | PROT_WRITE), "a long host write did not resolve a trap near its end");
+    Require(!GuestWriteWatchTrapReads_nid_postfix(region.Address(last), page), "a page near the end of a long host write was trapped");
+    GuestWriteWatchEndHostWrite_nid_postfix(region.base, region.bytes);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.bytes), "a read-write range was not trapped");
+    GuestWriteWatchBeginHostWrite_nid_postfix(region.base + last * page, 16);
+    Require(Protection(region.base + last * page) == (PROT_READ | PROT_WRITE), "a host write near the end of a long trap did not resolve it");
+    GuestWriteWatchEndHostWrite_nid_postfix(region.base + last * page, 16);
+}
+
+void CheckHostWriteRace() {
+    constexpr unsigned Rounds = 200000;
+    constexpr unsigned Offsets = 2048;
+    constexpr unsigned SpinsBeforeYield = 4096;
+    Region region(1);
+    std::atomic<unsigned> started{0};
+    std::atomic<unsigned> opened{0};
+    std::atomic<bool> stop{false};
+    const auto await = [&](const std::atomic<unsigned>& reached, unsigned round) {
+        for (unsigned spin = 0; reached.load() != round && !stop.load(); ++spin)
+            if (spin >= SpinsBeforeYield) std::this_thread::yield();
+    };
+    std::thread writer([&] {
+        for (unsigned round = 1;; ++round) {
+            await(started, round);
+            if (stop.load()) return;
+            for (unsigned spin = round * 7 % Offsets; spin > 0; --spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+            GuestWriteWatchBeginHostWrite_nid_postfix(region.base, 16);
+            opened.store(round);
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool trapped = false;
+    for (unsigned round = 1; round <= Rounds && !trapped && std::chrono::steady_clock::now() < deadline; ++round) {
+        started.store(round);
+        GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page);
+        await(opened, round);
+        trapped = GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page);
+        GuestWriteWatchEndHostWrite_nid_postfix(region.base, 16);
+        GuestWriteWatchReleaseReads_nid_postfix(region.Address(), region.page);
+    }
+    stop.store(true);
+    writer.join();
+    Require(!trapped, "a page stayed trapped under a host write that began at the same time");
+}
+
+std::atomic<bool> resolverEntered{false};
+std::atomic<bool> resolverAllowed{false};
+std::atomic<bool> resolverStored{false};
+
+void ResolveWhenAllowed(std::uintptr_t begin, std::uintptr_t end) {
+    resolverEntered.store(true);
+    while (!resolverAllowed.load()) std::this_thread::yield();
+    Resolve(begin, end);
+    resolverStored.store(true);
+}
+
+void CheckHostWriteResolving() {
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveWhenAllowed), "cannot set the read trap resolver");
+    Region region(1);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    std::thread reader([&] { static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[1]); });
+    while (!resolverEntered.load()) std::this_thread::yield();
+    std::atomic<bool> beginning{false};
+    bool early = false;
+    std::thread writer([&] {
+        beginning.store(true);
+        GuestWriteWatchBeginHostWrite_nid_postfix(region.base, 16);
+        early = !resolverStored.load();
+        region.base[0] = 0x33;
+        GuestWriteWatchEndHostWrite_nid_postfix(region.base, 16);
+    });
+    while (!beginning.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    resolverAllowed.store(true);
+    writer.join();
+    reader.join();
+    Require(!early, "a host write began while a resolver was still storing its page");
+    Require(region.base[0] == 0x33, "the resolver overwrote a host write");
+}
+
 std::mutex holderLock;
 std::atomic<bool> resolving{false};
 thread_local bool holding = false;
@@ -786,7 +903,7 @@ extern "C" int sched_yield() noexcept {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, host-first, host-threads, host-equal, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
+        Require(argc == 2, "expected trap, release, protect, host, host-first, host-threads, host-equal, host-again, host-blocks, host-race, host-resolving, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -833,6 +950,10 @@ int main(int argc, char** argv) {
         else if (mode == "host-first") CheckHostWriteFirst();
         else if (mode == "host-threads") CheckHostWriteThreads();
         else if (mode == "host-equal") CheckHostWriteEqual();
+        else if (mode == "host-again") CheckHostWriteAgain();
+        else if (mode == "host-blocks") CheckHostWriteBlocks();
+        else if (mode == "host-race") CheckHostWriteRace();
+        else if (mode == "host-resolving") CheckHostWriteResolving();
         else if (mode == "unknown") CheckUnknown();
         else if (mode == "unregister") CheckUnregister();
         else if (mode == "threads") CheckThreads();
