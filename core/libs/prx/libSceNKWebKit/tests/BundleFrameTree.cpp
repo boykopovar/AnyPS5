@@ -59,23 +59,46 @@ NKWebKit::Retained<NKWebKit::BundleFrame> AddChild(NKWebKit::BundleFrame& parent
     return child;
 }
 
-void TestDetachedFrame() {
-    auto frame = NKWebKit::Make<NKWebKit::BundleFrame>();
-    const void* children = WKBundleFrameCopyChildFrames(frame.Get());
-    Require(children && WKArrayGetSize(children) == 0);
+void RequireDetached(const NKWebKit::BundleFrame& frame, std::source_location location = std::source_location::current()) {
+    const void* children = WKBundleFrameCopyChildFrames(&frame);
+    Require(children && WKArrayGetSize(children) == 0, location);
     WKRelease(children);
-    const void* name = WKBundleFrameCopyName(frame.Get());
-    Require(name && WKStringIsEqualToUTF8CString(name, ""));
+    const void* name = WKBundleFrameCopyName(&frame);
+    Require(name && WKStringIsEqualToUTF8CString(name, ""), location);
     WKRelease(name);
-    Require(!WKBundleFrameCopyURL(frame.Get()));
-    Require(!WKBundleFrameCopyProvisionalURL(frame.Get()));
-    Require(!WKBundleFrameCopySecurityOrigin(frame.Get()));
-    Require(!WKBundleFrameGetPage(frame.Get()));
-    Require(!WKBundleFrameGetParentFrame(frame.Get()));
-    Require(!WKBundleFrameIsMainFrame(frame.Get()));
-    Require(WKBundleFrameGetFrameLoadState(frame.Get()) == 2);
-    Require(WKBundleFrameGetPendingUnloadCount(frame.Get()) == 0);
-    WKBundleFrameStopLoading(frame.Get());
+    Require(!WKBundleFrameCopyURL(&frame), location);
+    Require(!WKBundleFrameCopyProvisionalURL(&frame), location);
+    Require(!WKBundleFrameCopySecurityOrigin(&frame), location);
+    Require(!WKBundleFrameGetPage(&frame), location);
+    Require(!WKBundleFrameGetParentFrame(&frame), location);
+    Require(!WKBundleFrameIsMainFrame(&frame), location);
+    Require(WKBundleFrameGetFrameLoadState(&frame) == 2, location);
+    Require(WKBundleFrameGetPendingUnloadCount(&frame) == 0, location);
+    WKBundleFrameStopLoading(&frame);
+}
+
+void TestDetachedFrame() {
+    RequireDetached(*NKWebKit::Make<NKWebKit::BundleFrame>());
+}
+
+void TestSubtreeOutlivesItsParent() {
+    auto page = NKWebKit::Make<NKWebKit::BundlePage>();
+    auto main = NKWebKit::Make<NKWebKit::BundleFrame>();
+    main->page = page.Get();
+    auto child = AddChild(*main);
+    auto nested = AddChild(*child);
+    for (auto* frame : {child.Get(), nested.Get()}) {
+        frame->name = u"frame";
+        frame->loadState = 1;
+        frame->pendingUnloadCount = 2;
+        frame->url = NKWebKit::Make<NKWebKit::URL>("https://example.com/a");
+        frame->provisionalURL = NKWebKit::Make<NKWebKit::URL>("https://example.com/b");
+        frame->securityOrigin = NKWebKit::Retained<NKWebKit::SecurityOrigin>::Adopt(const_cast<NKWebKit::SecurityOrigin*>(
+            static_cast<const NKWebKit::SecurityOrigin*>(WKSecurityOriginCreateFromString(WKStringCreateWithUTF8CString("https://example.com")))));
+    }
+    main = nullptr;
+    RequireDetached(*child);
+    RequireDetached(*nested);
 }
 
 void TestTree() {
@@ -100,14 +123,18 @@ void TestTree() {
     Require(WKArrayGetItemAtIndex(children, 0) == first.Get());
     Require(WKArrayGetItemAtIndex(children, 1) == second.Get());
     main->childFrames.pop_back();
+    second->Detach();
     Require(WKArrayGetSize(children) == 2);
     const void* fewer = WKBundleFrameCopyChildFrames(main.Get());
     Require(WKArrayGetSize(fewer) == 1);
     WKRelease(fewer);
 
+    RequireDetached(*second);
+    RequireDetached(*nested);
+    Require(WKBundleFrameGetPage(first.Get()) == page.Get());
+
     main = nullptr;
-    Require(!WKBundleFrameGetParentFrame(first.Get()));
-    Require(WKBundleFrameGetParentFrame(nested.Get()) == second.Get());
+    RequireDetached(*first);
     first = nullptr;
     Require(WKGetTypeID(WKArrayGetItemAtIndex(children, 0)) == WKBundleFrameGetTypeID());
     WKRelease(children);
@@ -184,6 +211,7 @@ void TestInvalidFrames() {
 int main() {
     TestDetachedFrame();
     TestTree();
+    TestSubtreeOutlivesItsParent();
     TestProperties();
     TestLoadState();
     TestJavaScriptContext();

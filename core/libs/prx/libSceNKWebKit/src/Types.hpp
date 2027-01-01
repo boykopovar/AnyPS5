@@ -214,6 +214,7 @@ public:
 class BundleFrame final : public ObjectOf<ObjectType::BundleFrame> {
 public:
     ~BundleFrame() override;
+    void Detach();
 
     RectValue contentBounds{{0.0, 0.0}, {0.0, 0.0}};
     RectValue visibleContentBounds{{0.0, 0.0}, {0.0, 0.0}};

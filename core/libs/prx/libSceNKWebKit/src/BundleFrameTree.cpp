@@ -20,7 +20,19 @@ bool IsLoading(const NKWebKit::BundleFrame& frame) {
 namespace NKWebKit {
 
 BundleFrame::~BundleFrame() {
-    for (const auto& child : childFrames) child->parentFrame = nullptr;
+    for (const auto& child : childFrames) child->Detach();
+}
+
+void BundleFrame::Detach() {
+    for (const auto& child : std::exchange(childFrames, {})) child->Detach();
+    parentFrame = nullptr;
+    page = nullptr;
+    name.clear();
+    loadState = loadStateFinished;
+    pendingUnloadCount = 0;
+    url = nullptr;
+    provisionalURL = nullptr;
+    securityOrigin = nullptr;
 }
 
 }  // namespace NKWebKit
