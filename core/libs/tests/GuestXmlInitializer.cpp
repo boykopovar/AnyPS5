@@ -1,4 +1,5 @@
 #include "prx/libSceXml/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cerrno>
 #include <condition_variable>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -87,13 +89,17 @@ void TestMemAllocatorBase() {
     Require(allocator.vtable->allocate != nullptr && allocator.vtable->deallocate != nullptr, "the base vtable fills the allocation slots");
     allocator.vtable->destroy(&allocator);
     _ZN3sce3Xml12MemAllocatorD1Ev(&allocator);
-    bool threw = false;
-    try {
-        _ZN3sce3Xml12MemAllocatorD0Ev(&allocator);
-    } catch (const std::logic_error&) {
-        threw = true;
+    const auto missing = NotImplementedCalls_nid_no_patch();
+    for (auto destroy : {_ZN3sce3Xml12MemAllocatorD0Ev, allocator.vtable->deleteObject}) {
+        bool faulted = false;
+        try {
+            destroy(&allocator);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string_view(error.what()).starts_with("_ZN3sce3Xml12MemAllocatorD0Ev ");
+        }
+        Require(faulted, "the base deleting destructor raises a guest fault through both entry points");
     }
-    Require(threw, "the base deleting destructor does not return");
+    Require(NotImplementedCalls_nid_no_patch() == missing, "the deleting destructor is not a missing export");
 }
 
 void TestInitializer() {
@@ -585,20 +591,27 @@ void APS5_VABI FaultingDeallocate(XmlMemAllocator* self, void* pointer, void* us
 const XmlMemAllocatorVtable g_faultingVtable{TestDestroy, TestDestroy, FaultingAllocate, FaultingDeallocate};
 
 void TestInitializerAllocatorFault() {
-    FaultingAllocator faulting{};
-    faulting.base.vtable = &g_faultingVtable;
-    faulting.userData = reinterpret_cast<void*>(0x1234);
-    faulting.throwAllocateAt = 1;
-    const XmlInitParameter faultingParameter{&faulting.base, faulting.userData, {0x10000, 0x7777}};
-    XmlHandle failed{nullptr};
-    bool threwAllocate = false;
-    try {
-        Initialize(&failed, &faultingParameter);
-    } catch (const std::runtime_error&) {
-        threwAllocate = true;
-    }
-    Require(threwAllocate, "an allocator fault propagates out of initialize");
-    Require(faulting.allocations == 1 && faulting.blocks.empty() && failed.impl == nullptr, "the faulting initialize leaves the handle clear");
+    const auto checkThrow = [](std::size_t attempt, const char* expected) {
+        FaultingAllocator faulting{};
+        faulting.base.vtable = &g_faultingVtable;
+        faulting.userData = reinterpret_cast<void*>(0x1234);
+        faulting.throwAllocateAt = attempt;
+        const XmlInitParameter parameter{&faulting.base, faulting.userData, {0x10000, 0x7777}};
+        XmlHandle failed{};
+        bool threw = false;
+        try {
+            Initialize(&failed, &parameter);
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()) == "guest allocator fault";
+        }
+        Require(threw, "the original allocator exception propagates out of initialize");
+        Require(failed.impl == nullptr && faulting.log == expected, "initialize releases acquired blocks and clears the handle");
+        for (void* block : faulting.blocks) Require(block == nullptr, "no block remains after the allocation exception");
+        Require(Terminate(&failed, &parameter) == static_cast<int>(0x80850002), "the failed initializer cannot release a second time");
+    };
+    checkThrow(1, "a32 ");
+    checkThrow(2, "a32 a16 f0 ");
+    checkThrow(3, "a32 a16 a200 f1 f0 ");
 
     TestAllocator allocator{};
     allocator.base.vtable = &g_testVtable;
@@ -630,6 +643,7 @@ void TestInitializerAllocatorFault() {
     Require(threwDeallocate, "a deallocator fault propagates out of terminate");
     Require(stuck.impl == nullptr, "a throwing terminate retires the initializer handle");
     Require(terminating.log == "a32 a16 a200 f2 ", "the throwing terminate attempts to release only the engine block it reached");
+    checkThrow(3, "a32 a16 a200 f1 f0 ");
 
     TestAllocator afterAllocator{};
     afterAllocator.base.vtable = &g_testVtable;

@@ -17,6 +17,7 @@
 #include <deque>
 #include <mutex>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -583,6 +584,7 @@ public:
     void RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const std::byte> bytes, std::uint64_t address);
     bool HasQueuedStores() const { return open != nullptr && !open->run.queued.empty(); }
     bool QueuedStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
+    bool QueuedStoreMayOverlap(std::uint64_t address, std::size_t bytes) const;
     // Whether `overlaps(begin, end)` holds for a queued store's guest range.
     bool AnyQueuedStore(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     void FlushStores();
@@ -706,7 +708,7 @@ public:
     // range since; the plain store of a label the GPU has no view of always runs. An unconditional
     // completion store would land on memory the game may have reused by then (a stale label value
     // over a fresh command buffer). Debug aid: APS5_LABEL_STORE_ALWAYS=1 stores unconditionally.
-    void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
+    void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::size_t labelWidth, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
     bool AfterRecordedWork(std::function<void()> action);
     // A CPU store of GPU results into guest memory (GuestBufferMemory::WriteBack): recorded so a
     // completion label store can tell whether its bytes were overwritten. Under GuestMemory::
@@ -757,6 +759,8 @@ public:
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
+    void NoteDeviceLost() const noexcept { deviceLost.store(true, std::memory_order_relaxed); }
+    bool DeviceLost() const noexcept { return deviceLost.load(std::memory_order_relaxed); }
     static bool CanReadWithoutFlush(std::uint64_t address, std::size_t bytes);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
@@ -920,6 +924,8 @@ public:
     std::size_t UnsignaledBatches() const;
     static bool FlipReadCheck();
 
+    friend struct RecorderTestAccess;
+
 private:
     struct Batch;
     struct WideLabel {
@@ -940,6 +946,12 @@ private:
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
     struct Batch {
+        ~Batch() {
+            while (parked != nullptr) {
+                auto current = std::move(parked);
+                parked = std::move(current->parked);
+            }
+        }
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
         VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -948,9 +960,14 @@ private:
         VkResult submitResult = VK_SUCCESS;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
+        bool fenceUnconfirmed = false;
         std::vector<std::shared_ptr<void>> kept;
+        std::vector<std::shared_ptr<void>> keptPastFence;
         std::size_t keptBytes = 0;
+        std::unique_ptr<Batch> parked;
+        std::size_t parkedBytes = 0;
         std::unordered_map<const void*, std::size_t> keptOwners;
+        Batch* nextFinishing = nullptr;
         std::array<std::shared_ptr<DeviceBuffer>, static_cast<std::size_t>(UploadScratch::Count)> uploadScratch;
         std::shared_ptr<Buffer> dispatchArguments;
         VkDeviceSize dispatchArgumentsUsed = 0;
@@ -1223,7 +1240,11 @@ private:
     TFunction function(TFunction resolved, FunctionName name) const {
         return resolved != nullptr ? resolved : context.Function<TFunction>(name);
     }
-    VkResult fenceStatus(VkFence fence) const { return function(getFenceStatus, "vkGetFenceStatus")(context.device, fence); }
+    VkResult fenceStatus(VkFence fence) const { return noteLoss(function(getFenceStatus, "vkGetFenceStatus")(context.device, fence)); }
+    VkResult noteLoss(VkResult result) const {
+        if (result == VK_ERROR_DEVICE_LOST) deviceLost.store(true, std::memory_order_relaxed);
+        return result;
+    }
     bool gpuDone(const Batch& batch) const;
     VkFence takeFence();
     std::uint64_t readTimeline() const;
@@ -1239,6 +1260,7 @@ private:
     // Per-batch runs: records the queued stores with their barriers (`atSubmit`: the batch-end
     // form, toward the host only); returns whether the batch's host-read barrier was included.
     bool closeStoreRun(bool atSubmit = false);
+    void noteQueuedStore(std::uint64_t address, std::uint64_t end);
     // Ends the render pass a draw left open (vkCmdEndRenderPass, the pass's trailing barrier).
     void endOpenRenderPass(PassBreak by, bool barrier = true);
     // Records the queued key stores as one run (`forWriter`: before a command writing, reading or
@@ -1250,10 +1272,18 @@ private:
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
     bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
     // `source` is the CountSync source the wait is attributed to.
-    void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
+    VkResult awaitBatch(Batch& batch, int source, const char*& failedWait);
+    VkResult idleDevice() const;
+    void idleAfterLostSubmit() const;
+    VkResult awaitSubmit(const Batch& batch) const;
+    VkResult awaitFenceAfterIdle(Batch& batch);
+    void finish(bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
     void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;
+    static void runDiscards(Batch& batch) noexcept;
+    static void skipCompletions(Batch& batch, bool skipped) noexcept;
+    void park(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;
     static bool overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end);
@@ -1299,6 +1329,8 @@ private:
     VkSemaphore timeline = VK_NULL_HANDLE;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
+    mutable std::atomic<bool> deviceLost{false};
+    bool tearingDown = false;
     VkSemaphore submitHold = VK_NULL_HANDLE;
     std::uint64_t submitHoldValue = 0;
     std::uint64_t heldSerial = 0;
@@ -1325,6 +1357,8 @@ private:
     // table is empty (most of the time between label groups).
     std::atomic<std::size_t> recordedLabels{0};
     std::unique_ptr<Batch> open;
+    std::atomic<std::uint64_t> queuedStoreBegin{std::numeric_limits<std::uint64_t>::max()};
+    std::atomic<std::uint64_t> queuedStoreEnd{0};
     struct RetentionSlot {
         const void* object = nullptr;
         std::uint64_t epoch = 0;
@@ -1347,7 +1381,7 @@ private:
     bool storageReclaimRequested = false;
     // Batches popped from inFlight whose completions have not run yet: their writes stay in the
     // snapshot (a rebuild from inside a completion must not drop them) until finish returns.
-    std::vector<const Batch*> finishing;
+    Batch* finishing = nullptr;
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
     std::size_t inFlightKeptBytes = 0;

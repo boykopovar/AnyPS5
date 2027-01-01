@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -141,6 +144,29 @@ static void CheckTypographicLineMetrics(FontLibrary library, int selection, floa
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
 
+static void CheckDrawnVerticalMetrics(FontLibrary library, FontRenderer renderer, bool vertical, float slant) {
+    const std::vector<unsigned char> data = FontFixture::RoundedComponentFont(false, vertical ? std::map<std::string, std::vector<unsigned char>>{
+        {"vhea", Words({1, 0, 880, -120, 0, 1000, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1})}, {"vmtx", Words({1000, 50, 60, 70})}} :
+        std::map<std::string, std::vector<unsigned char>>{});
+    const FontHandle font = Open(library, data, 18.0f);
+    Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
+    Require(sceFontSetupRenderEffectSlant(font, slant) == SCE_FONT_OK);
+    FontGlyphMetrics measured{};
+    Require(sceFontGetRenderCharGlyphMetrics(font, 'A', &measured) == SCE_FONT_OK);
+    Require(Pixels64(measured.Vertical.bearingX, -308) && Pixels64(measured.Vertical.bearingY, vertical ? 73 : 13) && Pixels64(measured.Vertical.advance, 1152));
+    std::vector<std::uint8_t> pixels(64 * 64);
+    FontRenderSurface surface{};
+    sceFontRenderSurfaceInit(&surface, pixels.data(), 64, 1, 64, 64);
+    for (int draw = 0; draw < 2; ++draw) {
+        FontGlyphMetrics drawn{};
+        FontRenderOutput output{};
+        Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &surface, 10.0f, 40.0f, &drawn, &output) == SCE_FONT_OK);
+        Require(std::memcmp(&drawn, &measured, sizeof(drawn)) == 0);
+    }
+    Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+}
+
 int main() {
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
     FontMemory memory{};
@@ -157,6 +183,9 @@ int main() {
     CheckComponents(&memory, library, renderer);
     CheckTypographicLineMetrics(library, 0, 100.0f);
     CheckTypographicLineMetrics(library, 0x80, 100.0f);
+    CheckDrawnVerticalMetrics(library, renderer, false, 0.0f);
+    CheckDrawnVerticalMetrics(library, renderer, true, 0.0f);
+    CheckDrawnVerticalMetrics(library, renderer, true, 0.25f);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);

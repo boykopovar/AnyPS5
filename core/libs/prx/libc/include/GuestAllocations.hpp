@@ -168,6 +168,7 @@ std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_postfix(std::uint64_t ad
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next);
 std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::shared_ptr<const Range> GuestAllocationsReadablePart_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestAllocationsTryContains_nid_no_patch(std::uintptr_t address);
 bool GuestAllocationsRetiring_nid_no_patch();
 std::uint64_t GuestAllocationsRetiringLapsesForTest_nid_no_patch();
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges);
