@@ -426,6 +426,7 @@ private:
         append(key, value.pixelFunctionStorageDwords);
         append(key, value.deviceScopeLdsMemoryBarriers);
         append(key, value.ldsLockFences);
+        append(key, value.laneOrderedLdsAtomics);
         append(key, value.deviceAtomicWorkgroupMemoryBarriers);
         append(key, value.coherentLoopLoadBarriers);
         append(key, value.meshWindowBuffer);

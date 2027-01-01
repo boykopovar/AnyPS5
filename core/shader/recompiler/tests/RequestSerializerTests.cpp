@@ -2521,11 +2521,31 @@ void VerifyTargetOptionsField() {
     }
 }
 
+void VerifyLaneOrderedLdsAtomicsField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const auto plain = serializer.Serialize(RecompileRequest{});
+    for (const bool ordered : {false, true}) {
+        for (const bool wave32 : {false, true}) {
+            RecompileRequest request{};
+            request.target.laneOrderedLdsAtomics = ordered;
+            request.target.pixelWave32Subgroups = wave32;
+            const auto encoded = serializer.Serialize(request);
+            Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == (ordered || wave32));
+            Require((encoded == plain) == (!ordered && !wave32));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.laneOrderedLdsAtomics == ordered && replay.request.target.pixelWave32Subgroups == wave32);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     VerifyOnChipTessellation();
     VerifyTargetOptionsField();
+    VerifyLaneOrderedLdsAtomicsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyVersion74Tessellation();
