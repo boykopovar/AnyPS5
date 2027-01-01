@@ -19,9 +19,10 @@ namespace {
 constexpr int StatusRunning = 2;
 constexpr int StatusFinished = 3;
 constexpr int ErrNotInitialized = static_cast<int>(0x80B80003u);
+constexpr int ErrAlreadyInitialized = static_cast<int>(0x80B80004u);
 constexpr int ErrNotFinished = static_cast<int>(0x80B80005u);
 constexpr int ErrInvalidState = static_cast<int>(0x80B80006u);
-constexpr int ErrParam = static_cast<int>(0x80B80001u);
+constexpr int ErrParam = static_cast<int>(0x80B8000Au);
 constexpr int ErrNotRunning = static_cast<int>(0x80B8000Bu);
 constexpr int ErrArgNull = static_cast<int>(0x80B8000Du);
 
@@ -69,6 +70,7 @@ void Results() {
     MsgDialogResult result{};
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result before initialize");
     Require(sceMsgDialogInitialize() == 0, "initialize");
+    Require(sceMsgDialogInitialize() == ErrAlreadyInitialized, "a second initialize was accepted");
     Require(sceMsgDialogGetResult(&result) == ErrNotFinished, "a result before any dialog");
     Require(sceMsgDialogGetResult(nullptr) == ErrArgNull, "a null result pointer");
     UserMessage focusNo{7, 0, "Delete?"};

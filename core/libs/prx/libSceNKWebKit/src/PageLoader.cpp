@@ -772,7 +772,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     assumeReadAccess(baseURL);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({lastNavigationID, std::move(baseURL)});
+    pageLoadState.SetPendingAPIRequest({load->navigation->navigationID, std::move(baseURL)});
     postToWebPage([load](PageLoader& loader) { loader.webPageLoad(load); });
 }
 
@@ -817,7 +817,7 @@ void PageLoader::LoadURL(const std::string& address, ExternalAddresses externalA
     if (load->readsFile) assumeReadAccessForFile(load->url);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({lastNavigationID, load->url});
+    pageLoadState.SetPendingAPIRequest({load->navigation->navigationID, load->url});
     postToWebPage([load](PageLoader& loader) { loader.webPageLoad(load); });
 }
 
@@ -838,7 +838,7 @@ void PageLoader::LoadFile(const std::string& address, const std::optional<std::s
     assumeReadAccess(directory.text);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    pageLoadState.SetPendingAPIRequest({lastNavigationID, address}, directory.text);
+    pageLoadState.SetPendingAPIRequest({load->navigation->navigationID, address}, directory.text);
     postToWebPage([load](PageLoader& loader) { loader.webPageLoad(load); });
 }
 
@@ -1450,7 +1450,7 @@ void PageLoader::receivedPolicyDecision(const PolicyQuestion& question, const Fr
     if (use && isOnMainRunLoop) requireNoProcessSwap(question);
 
     const PageLoadState::Transaction transaction(pageLoadState);
-    if (!use && question.navigationID == pageLoadState.PendingAPIRequestID()) pageLoadState.ClearPendingAPIRequest();
+    if (!use) pageLoadState.ClearPendingAPIRequestOf(question.navigationID);
     const auto userAgentFor = use && question.needsUserAgent ? userAgentOfPage() : nullptr;
     const auto answer = [question, use, isOnMainRunLoop, userAgentFor](PageLoader& loader) {
         if (use && !isOnMainRunLoop) loader.requireNoProcessSwap(question);
@@ -1469,7 +1469,7 @@ void PageLoader::receivedResponsePolicyDecision(const PolicyQuestion& question, 
 
     const bool use = listener.decision == Decision::Use;
     const PageLoadState::Transaction transaction(pageLoadState);
-    if (!use && question.navigationID == pageLoadState.PendingAPIRequestID()) pageLoadState.ClearPendingAPIRequest();
+    if (!use) pageLoadState.ClearPendingAPIRequestOf(question.navigationID);
     postToWebPage([load = question.load, use](PageLoader& loader) { loader.webPageReceivedResponsePolicyDecision(load, use); });
 }
 
@@ -1515,7 +1515,7 @@ void PageLoader::didCreateMainFrame(bool isFocused, const std::u16string& defaul
 
 void PageLoader::decidePolicyForNavigationAction(const Load& load) {
     const PageLoadState::Transaction transaction(pageLoadState);
-    if (load->navigation && load->CurrentURL() != pageLoadState.PendingAPIRequestURL()) pageLoadState.ClearPendingAPIRequest();
+    if (load->navigation) pageLoadState.ClearPendingAPIRequestUnlessFor(load->CurrentURL());
     if (!mayLoad(load->CurrentURL())) return postToWebPage([load](PageLoader& loader) { loader.webPageReceivedPolicyDecision(load, false); });
     if (!load->navigation) load->navigation = Make<Navigation>(++lastNavigationID);
 

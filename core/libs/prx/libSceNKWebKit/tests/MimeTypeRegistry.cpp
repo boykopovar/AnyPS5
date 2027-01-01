@@ -303,6 +303,21 @@ void TestNonImageSet(std::uint32_t sdkVersion) {
     freeSlot = nullptr;
     --count;
     Require(!supports(upper) && !canShow(upper));
+
+    if (legacy) {
+        const auto apng = MakeString("image/apng");
+        const auto query = _ZN3WTF10StringImpl6createEPKDsj(u"ImAgE/ApNg", 10);
+        auto& slot = table[findSlot("image/apng")];
+        Require(!slot && !supports(query) && !canShow(query));
+        slot = apng.impl;
+        ++count;
+        Require(supports(query) && canShow(query));
+        Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(query));
+        Require(!_ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE(query));
+        slot = nullptr;
+        --count;
+        Require(!supports(query) && !canShow(query));
+    }
 }
 
 void TestLegacyMimeTypes() {
@@ -434,7 +449,67 @@ void TestNonImageGuestReads() {
     Require(supports(html) && canShow(html));
 }
 
+void TestEarlyMimeLists() {
+    struct Slot {
+        unsigned index;
+        std::string_view text;
+    };
+    const auto expect = [](ListFunction getter, unsigned capacity, std::initializer_list<Slot> expected) {
+        ProgramSdkVersion::Set(0x03000000);
+        const void* const later = getter(nullptr);
+        ProgramSdkVersion::Set(0x01000000);
+        const void* const early = getter(nullptr);
+        Require(early && later && early != later);
+        for (auto version : {0x01000000u, 0x02000000u, 0x02200000u, 0x02300000u, 0x02ffffffu}) {
+            ProgramSdkVersion::Set(version);
+            std::uint64_t untouched = 0xA5A5A5A5A5A5A5A5ull;
+            Require(getter(&untouched) == early && untouched == 0xA5A5A5A5A5A5A5A5ull);
+            const auto* set = static_cast<const NKWebKit::WtfAbi::CaseInsensitiveStringSet608*>(early);
+            Require(set->keys.table && set->size == capacity && set->mask == capacity - 1);
+            Require(set->count == expected.size() && set->deleted == 0);
+            auto next = expected.begin();
+            for (unsigned slot = 0; slot < capacity; ++slot) {
+                const auto* key = set->keys.table[slot];
+                if (!key) continue;
+                Require(next != expected.end() && next->index == slot);
+                Require((key->hashAndFlags & 4) && std::string_view(static_cast<const char*>(key->data), key->length) == next->text);
+                ++next;
+            }
+            Require(next == expected.end());
+        }
+        ProgramSdkVersion::Set(0x03000000);
+        Require(getter(nullptr) == later);
+    };
+    expect(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv, 8, {{0, "application/pdf"}, {5, "text/pdf"}});
+    expect(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv, 16, {
+        {2, "image/x-icon"}, {3, "image/gif"}, {4, "image/x-xbitmap"}, {7, "image/jpeg"},
+        {11, "image/bmp"}, {12, "image/png"}, {14, "image/vnd.microsoft.icon"}
+    });
+    expect(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv, 32, {
+        {0, "text/x-qif"}, {2, "text/x-calendar"}, {4, "text/rtf"}, {12, "text/qif"}, {13, "text/vcard"},
+        {15, "text/vcalendar"}, {19, "text/x-vcf"}, {20, "text/ldif"}, {21, "text/x-vcard"}, {22, "text/calendar"},
+        {27, "text/x-csv"}, {30, "text/x-vcalendar"}, {31, "text/directory"}
+    });
+    const auto apng = _ZN3WTF10StringImpl6createEPKDsj(u"ImAgE/ApNg", 10);
+    const auto png = MakeString("image/png");
+    const auto svg = MakeString("IMAGE/SVG+XML");
+    const auto video = MakeString("video/mp4");
+    auto& supportsImageVideoOrSVG = _ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE;
+    for (auto version : {0x01000000u, 0x02ffffffu, 0x03000000u, 0x06000000u, 0x09000000u, 0u}) {
+        ProgramSdkVersion::Set(version);
+        const bool expected = !version || version >= 0x03000000;
+        Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(apng) == expected);
+        Require(supportsImageVideoOrSVG(apng) == expected);
+        Require(supportsImageVideoOrSVG(png));
+        Require(supportsImageVideoOrSVG(svg));
+        if (version && version < 0x03000000) Require(!supportsImageVideoOrSVG(video));
+        Require(_ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(apng) == expected);
+        Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(png));
+    }
+}
+
 void TestLists() {
+    TestEarlyMimeLists();
     for (const auto sdkVersion : {0x01000000u, 0x02300000u, 0x02ffffffu}) {
         ProgramSdkVersion::Set(sdkVersion);
         TestNonImageSet(sdkVersion);
