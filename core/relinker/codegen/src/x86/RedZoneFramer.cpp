@@ -2396,7 +2396,7 @@ void frameSegment(
             };
             if (!tables)
                 for (const auto& [from, to] : deadNops)
-                    if (from >= start && to <= fdeEnd && !targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && !caseInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
+                    if (from >= start && to <= fdeEnd && startsInstruction(from) && !targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && !caseInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
             spare.insert(spare.end(), padding.begin(), padding.end());
             std::size_t stores = 0;
             const auto reached = [&](const std::size_t offset) { return targets.contains(offset) || cases.contains(offset); };
@@ -2442,7 +2442,7 @@ void frameSegment(
                         const auto j = g.First - 1;
                         const auto& prior = body[j];
                         const bool branch = prior.Info.FlowKind == ControlFlowKind::ConditionalBranch && terminal(j);
-                        if (prior.Offset + prior.Length != g.Begin || reached(g.Begin) || !(plain(j) || branch) || overlapsExisting(prior.Offset, g.Begin)) break;
+                        if (prior.Offset + prior.Length != g.Begin || reached(g.Begin) || !(plain(j) || branch) || !free(prior.Offset, g.Begin)) break;
                         if (!guards.empty() && prior.Offset < guards.back().End) break;
                         g.Begin = prior.Offset;
                         g.First = j;
@@ -2458,7 +2458,7 @@ void frameSegment(
                         for (const auto& [begin, end] : spare) {
                             if (end < low + kJumpBytes || begin > from + 127) continue;
                             for (auto candidate = std::max(begin, low); candidate + kJumpBytes <= end && candidate <= from + 127 && !slot; ++candidate)
-                                if (!overlapsExisting(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && entries.lower_bound(candidate) == entries.lower_bound(candidate + kJumpBytes) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return candidate < range.second && range.first < candidate + kJumpBytes; }))
+                                if (free(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && entries.lower_bound(candidate) == entries.lower_bound(candidate + kJumpBytes))
                                     slot = candidate;
                             if (slot) break;
                         }
