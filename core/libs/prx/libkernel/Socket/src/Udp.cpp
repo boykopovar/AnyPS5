@@ -169,6 +169,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool listenerShut = false;
     bool localAddressCleared = false;
     bool connectStarted = false;
+    bool passedOn = false;
 #if defined(_WIN32) || defined(__APPLE__)
     std::mutex acceptMutex;
 #endif
@@ -1868,7 +1869,7 @@ bool ResetAlreadyReported(Socket& socket, int flags) {
 }
 #endif
 bool MayLoseReset(const Socket& socket) {
-    return socket.type == 1 && socket.family != GuestUnix && !socket.sendShut;
+    return socket.type == 1 && socket.family != GuestUnix && !socket.passedOn && !socket.sendShut;
 }
 #ifndef _WIN32
 bool FailsWithKeptError(Socket& socket, int flags) {
@@ -1898,6 +1899,17 @@ std::int64_t ReportReset(Socket& socket, int flags, std::int64_t received) {
     return -1;
 }
 #endif
+std::int64_t WithReportedEnd(Socket& socket, int flags, std::int64_t received) {
+#ifdef _WIN32
+    return received < 0 && ResetAlreadyReported(socket, flags) ? 0 : received;
+#elif defined(__linux__)
+    return ReportReset(socket, flags, received);
+#else
+    static_cast<void>(socket);
+    static_cast<void>(flags);
+    return received;
+#endif
+}
 bool AtUrgentMark(const Socket& socket) {
 #ifdef _WIN32
     static_cast<void>(socket);
@@ -1933,13 +1945,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         }
         received = ReceiveEnded(socket) ? 0 : attempt();
     }
-#ifdef _WIN32
-    if (received < 0 && ResetAlreadyReported(socket, flags)) return 0;
-#endif
-#ifdef __linux__
-    received = ReportReset(socket, flags, received);
-#endif
-    return received;
+    return WithReportedEnd(socket, flags, received);
 }
 bool HungUp(const Socket& socket) {
     NativePollDescriptor entry{};
@@ -3675,10 +3681,26 @@ int GuestFromHostSocket(int domain) {
 int GuestFromHostSocketType(int type) {
     return type == SOCK_STREAM ? 1 : type == SOCK_DGRAM ? 2 : type == SOCK_SEQPACKET ? 5 : -1;
 }
+#ifdef __linux__
+std::shared_ptr<Socket> OpenSocketOf(const struct stat& wanted) {
+    std::lock_guard lock(socketsMutex);
+    for (const auto& [descriptor, socket] : sockets) {
+        struct stat own{};
+        if (::fstat(socket->value, &own) == 0 && own.st_ino == wanted.st_ino && own.st_dev == wanted.st_dev) return socket;
+    }
+    return nullptr;
+}
+#endif
 std::shared_ptr<Socket> PassedSocket(int native) {
     struct stat status{};
     if (::fstat(native, &status) != 0) throw std::runtime_error("recvmsg: a received descriptor cannot be queried, errno " + std::to_string(errno));
     if (!S_ISSOCK(status.st_mode)) return nullptr;
+#ifdef __linux__
+    if (auto open = OpenSocketOf(status)) {
+        ::close(native);
+        return open;
+    }
+#endif
     sockaddr_storage address{};
     socklen_t addressLength = sizeof(address);
     int type = 0;
@@ -3693,6 +3715,7 @@ std::shared_ptr<Socket> PassedSocket(int native) {
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
     socket->connectStarted = guestType != 1 || ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    socket->passedOn = true;
     return socket;
 }
 class ReceivedRights {
@@ -3976,10 +3999,10 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
         shut = ReceiveEnded(*socket);
         if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
             char next = 0;
-            std::int64_t pending = ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type));
-#ifdef __linux__
-            pending = ReportReset(*socket, flags, pending);
+#ifndef _WIN32
+            if (FailsWithKeptError(*socket, flags)) return Fail(NativeError());
 #endif
+            const auto pending = WithReportedEnd(*socket, flags, ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type)));
             if (pending < 0) return Fail(NativeError());
             if (pending > 0) return Fail(14);
         }
