@@ -183,8 +183,21 @@ def linked_operations(rows):
         while current is not None:
             path.append(current)
             current = previous.get(current)
-    return dict(operations=rows, links=links, external=external, critical_path=path[::-1],
-                path_work_us=max(costs.values(), default=0))
+    path.reverse()
+    if path:
+        path_elapsed = rows[path[-1]]["end_us"] - rows[path[0]]["start_us"]
+        path_gap = sum(rows[target]["start_us"] - rows[source]["end_us"]
+                       for source, target in zip(path, path[1:]))
+        if not math.isfinite(path_elapsed):
+            raise ValueError("critical path has a nonfinite elapsed span")
+        if not math.isfinite(path_gap):
+            raise ValueError("critical path has a nonfinite accumulated gap")
+    else:
+        path_elapsed = 0
+        path_gap = 0
+    return dict(operations=rows, links=links, external=external, critical_path=path,
+                path_work_us=max(costs.values(), default=0), path_elapsed_us=path_elapsed,
+                path_gap_us=path_gap)
 
 
 def dot(result):
@@ -197,6 +210,15 @@ def dot(result):
         lines.append(f"  op{i} [label={label},color={colour}];")
     for edge in graph.get("links", []):
         lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"], ensure_ascii=False)}];')
+    external_nodes = {}
+    for edge in graph.get("external", []):
+        token = edge["token"]
+        if token not in external_nodes:
+            node = f"ext{len(external_nodes)}"
+            external_nodes[token] = node
+            label = json.dumps("external " + token, ensure_ascii=False)
+            lines.append(f"  {node} [label={label},shape=box,style=dashed];")
+        lines.append(f'  {external_nodes[token]} -> op{edge["waiter"]} [style=dashed];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
         lines.append(f'  b{i} [label={json.dumps(label, ensure_ascii=False)}];')
@@ -270,8 +292,12 @@ def main():
                 result["hotspots"] = hotspots(source)
         serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.dot:
-            with args.dot.open("x", encoding="utf-8") as dot_output:
-                dot_output.write(dot(result))
+            try:
+                dot_bytes = dot(result).encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(f"{args.dot}: DOT output cannot be encoded as UTF-8: {error}") from error
+            with args.dot.open("xb") as dot_output:
+                dot_output.write(dot_bytes)
         write_stdout(serialized)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))

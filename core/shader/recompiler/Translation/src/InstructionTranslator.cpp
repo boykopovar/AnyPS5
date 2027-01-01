@@ -425,8 +425,11 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         const bool restartable = mesh.inputPrimitive == kLineStripPrimitiveType || strip || fan;
         IrValue& stripPosition = entryIr.IAdd(entryIr.IAdd(firstPrimitive, local), firstIndex);
         IrValue& restartTable = entryIr.INotEqual(entryIr.BitwiseAnd(indexWord, u32(MeshIndexRestartTable)), u32(0u));
+        const auto restartWord = [&](IrValue& position, std::uint32_t column) -> IrValue& {
+            return entryIr.Emit(IrOpcode::MeshRestartWord, IrOpcodeType(IrOpcode::MeshRestartWord), {&position, &restartTable, &u32(column)});
+        };
         const auto restartStart = [&](IrValue& position) -> IrValue& {
-            return entryIr.Emit(IrOpcode::MeshRestartStart, IrOpcodeType(IrOpcode::MeshRestartStart), {&position, &restartTable});
+            return restartWord(position, MeshRestartPositionColumn);
         };
         const auto atLeastFirstIndex = [&](IrValue& position) -> IrValue& {
             return entryIr.Emit(IrOpcode::UMax32, IrOpcodeType(IrOpcode::UMax32), {&position, &firstIndex});
@@ -451,7 +454,8 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& third = fan ? (last ? fanThird : fanCenterSlot) : size == 3u ? unlessRestarted(entryIr.IMul(last ? entryIr.IAdd(vertex, u32(2u)) : entryIr.ISub(entryIr.IAdd(vertex, u32(2u)), parity), item)) : u32(0u);
         setVector(static_cast<VectorReg>(0), entryIr.BitwiseOr(entryIr.BitwiseAnd(first, u32(0xffffu)), entryIr.ShiftLeftLogical(second, u32(16u))));
         setVector(static_cast<VectorReg>(1), entryIr.BitwiseAnd(third, u32(0xffffu)));
-        setVector(static_cast<VectorReg>(2), entryIr.IAdd(firstPrimitive, local));
+        IrValue& primitivePosition = entryIr.IAdd(firstPrimitive, local);
+        setVector(static_cast<VectorReg>(2), restartable ? entryIr.Select(restartTable, entryIr.ISub(restartWord(stripPosition, MeshRestartPrimitiveColumn), restartWord(firstIndex, MeshRestartPrimitiveColumn)), primitivePosition) : primitivePosition);
         setVector(static_cast<VectorReg>(3), u32(0u));
         setVector(static_cast<VectorReg>(4), u32(0u));
         if (options.userDataBaseRegister != 0u || options.userDataCount < 8u) {
@@ -477,10 +481,12 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             setVector(static_cast<VectorReg>(8), builtin(StageInputKind::WorkgroupId, 1u));
             return;
         }
-        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), entryIr.IAdd(firstVertex, local)) : entryIr.IAdd(firstVertex, local);
+        IrValue& groupVertex = entryIr.IAdd(firstVertex, local);
+        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), groupVertex) : restartable ? groupVertex : entryIr.Select(restartTable, restartWord(groupVertex, MeshRestartPositionColumn), groupVertex);
         IrValue& indexBytes = entryIr.BitwiseAnd(indexWord, u32(0xffu));
         IrValue& indexed = entryIr.INotEqual(indexBytes, u32(0u));
-        IrValue& byteOffset = entryIr.IMul(entryIr.IAdd(inputVertex, firstIndex), indexBytes);
+        IrValue& startByte = entryIr.BitwiseAnd(entryIr.ShiftRightLogical(indexWord, u32(MeshIndexStartByteShift)), u32(3u));
+        IrValue& byteOffset = entryIr.IAdd(entryIr.IMul(entryIr.IAdd(inputVertex, firstIndex), indexBytes), startByte);
         IrValue& indexResource = entryIr.Emit(IrOpcode::GetBufferResource, IrOpcodeType(IrOpcode::GetBufferResource), {&entryIr.GetUserData(static_cast<ScalarReg>(4)), &entryIr.GetUserData(static_cast<ScalarReg>(5)), &entryIr.GetUserData(static_cast<ScalarReg>(6)), &entryIr.GetUserData(static_cast<ScalarReg>(7))});
         const std::uint32_t memoryIndex = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
         program.Resources().memoryInfo.push_back(MemoryInfo{.kind = ResourceKind::Buffer, .resource = 1u, .offen = true});
@@ -495,6 +501,23 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         setVector(static_cast<VectorReg>(6), u32(0u));
         setVector(static_cast<VectorReg>(7), u32(0u));
         setVector(static_cast<VectorReg>(8), entryIr.IAdd(draw(2u), builtin(StageInputKind::WorkgroupId, 1u)));
+    } else if (options.stage == ShaderStageKind::Local && options.gcnLegacyVertexInputs) {
+        setVector(static_cast<VectorReg>(0), drawIndex(StageInputKind::VertexIndex));
+        setVector(static_cast<VectorReg>(1), tessellationBase(TessellationBaseKind::RelativeIndex));
+        setVector(static_cast<VectorReg>(2), drawIndex(StageInputKind::InstanceIndex));
+        setVector(static_cast<VectorReg>(3), drawIndex(StageInputKind::InstanceIndex));
+    } else if (options.stage == ShaderStageKind::TessellationControl && options.gcnLegacyVertexInputs) {
+        auto reg = options.userDataBaseRegister + options.userDataCount;
+        if (!options.inputInfo.vertex->tess.onChip) entryIr.SetScalarReg(static_cast<ScalarReg>(reg++), tessellationBase(TessellationBaseKind::OffChip));
+        entryIr.SetScalarReg(static_cast<ScalarReg>(reg), tessellationBase(TessellationBaseKind::Factor));
+        setVector(static_cast<VectorReg>(0), builtin(StageInputKind::PrimitiveId));
+        setVector(static_cast<VectorReg>(1), entryIr.BitwiseOr(entryIr.ShiftLeftLogical(builtin(StageInputKind::InvocationId), entryIr.Constant(8u)), tessellationBase(TessellationBaseKind::RelativeIndex)));
+    } else if (options.stage == ShaderStageKind::TessellationEvaluation && options.gcnLegacyVertexInputs) {
+        if (!options.inputInfo.vertex->tess.onChip) entryIr.SetScalarReg(static_cast<ScalarReg>(options.userDataBaseRegister + options.userDataCount), tessellationBase(TessellationBaseKind::OffChip));
+        setVector(static_cast<VectorReg>(0), builtin(StageInputKind::TessCoord, 0u));
+        setVector(static_cast<VectorReg>(1), builtin(StageInputKind::TessCoord, 1u));
+        setVector(static_cast<VectorReg>(2), tessellationBase(TessellationBaseKind::RelativeIndex));
+        setVector(static_cast<VectorReg>(3), builtin(StageInputKind::PrimitiveId));
     } else if (options.stage == ShaderStageKind::Local) {
         entryIr.SetScalarReg(static_cast<ScalarReg>(3), entryIr.Constant(64u));
         setVector(static_cast<VectorReg>(2), drawIndex(StageInputKind::VertexIndex));

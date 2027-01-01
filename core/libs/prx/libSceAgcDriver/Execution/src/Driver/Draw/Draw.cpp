@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "PipelineSpecialization.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
@@ -14,7 +15,6 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BarycentricGeometryCache.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -440,7 +440,7 @@ void DecodeStageVertexInfo(DrawTail& tail, std::size_t i) {
     if (program.binary.stage == Stage::Fragment || tail.decode->roles[i] == Role::GeometryBack) return;
     const auto& graphics = tail.decode->state;
     auto& info = tail.vertexInfos[i];
-    info = DecodeOrderedVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, tail.decodeReads[i], 8u - program.firstUserSgpr);
+    info = DecodeOrderedVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, tail.decodeReads[i], program.hiddenUserWords);
     if (!info) return;
     info->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
     info->depthRemapMode = graphics.depthRemap.mode;
@@ -1148,7 +1148,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         if (location == 0x280u) return std::nullopt;
         for (std::size_t i = 0; i < programs.size(); ++i) {
             if (roles[i] == Role::Fragment || roles[i] == Role::GeometryBack || location < programs[i].userDataBase) continue;
-            const auto word = location - programs[i].userDataBase + (8u - programs[i].firstUserSgpr);
+            const auto word = location - programs[i].userDataBase + programs[i].hiddenUserWords;
             if (word < programs[i].userData.size()) return std::make_pair(i, static_cast<std::size_t>(word));
         }
         return std::nullopt;
@@ -1157,7 +1157,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& program = programs[i];
         if (program.binary.stage == Stage::Fragment || roles[i] == Role::GeometryBack) return;
         decodeReads[i].clear();
-        vertexInfos[i] = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, &decodeReads[i], false, 8u - program.firstUserSgpr);
+        vertexInfos[i] = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, &decodeReads[i], false, program.hiddenUserWords);
         if (vertexInfos[i]) {
             vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
@@ -1769,18 +1769,29 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     require(recordCursor <= Graphics::PushBlockBytes(fixedSlots), "stage push constant offset exceeds the pipeline push constant block");
                     const auto pushBudget = Graphics::StagePushBudget(Graphics::StagePushLimit(graphics.stages, recordCursor, graphics.depthRemap.mode != 0u), recordCursor, stageKind, fixedSlots, hasFragment);
                     pushOffsets[programIndex] = recordCursor;
-                    auto& result = results[resultIndex[programIndex]];
+                    auto& programResult = programResults[programIndex];
+                    const auto* previousResult = programResult;
                     const bool tessellation = stageKind == Stage::TessellationControl || stageKind == Stage::TessellationEvaluation;
-                    const auto rebuiltState = stageGraphics(programIndex);
-                    result = *materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
-                    if (!rejected.empty()) return DrawVerdict::Rejected;
-                    require(result.pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
-                    for (auto& stage : stages) {
-                        if (stage.program != &result) continue;
-                        stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
-                        stage.pushConstantOffset = result.pushConstants.empty() ? 0u : recordCursor;
+                    if (stageKind == Stage::Fragment) {
+                        for (auto previous = programIndex; previous-- > 0;) {
+                            if (programResults[previous] == nullptr) continue;
+                            pixel = Graphics::DefaultUnexportedInputs(decode->pixel, programResults[previous]->parameterExports);
+                            break;
+                        }
                     }
-                    recordCursor += static_cast<std::uint32_t>(result.pushConstants.size());
+                    const auto rebuiltState = stageGraphics(programIndex);
+                    const auto materialized = materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation, forcedBarycentrics);
+                    if (!rejected.empty()) return DrawVerdict::Rejected;
+                    require(materialized->pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
+                    if (captureInputs) programResult = materialized.get();
+                    else results[resultIndex[programIndex]] = *materialized;
+                    for (auto& stage : stages) {
+                        if (stage.program != previousResult) continue;
+                        stage.program = programResult;
+                        stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
+                        stage.pushConstantOffset = programResult->pushConstants.empty() ? 0u : recordCursor;
+                    }
+                    recordCursor += static_cast<std::uint32_t>(programResult->pushConstants.size());
                 }
                 {
                     std::lock_guard cacheLock(drawCacheMutex);

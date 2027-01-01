@@ -106,11 +106,22 @@ Word ResolveStub(Word personality) {
     std::memcpy(&target, reinterpret_cast<const void*>(slot), sizeof(target));
     return target ? target : personality;
 }
+
+static _Unwind_Reason_Code CallHostCxxPersonality(_Unwind_Action actions, _Unwind_Exception* exception, _Unwind_Context* context) {
+    const auto result = __gxx_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
+    if (result == _URC_INSTALL_CONTEXT && (actions & _UA_HANDLER_FRAME) && LibcException::Native(exception->exception_class))
+        context->registers[0] = reinterpret_cast<Word>(LibcException::RecordHostCatch(LibcException::FromUnwind(exception)));
+    return result;
+}
 #endif
 
 _Unwind_Reason_Code CallPersonality(Word personality, _Unwind_Action actions, _Unwind_Exception* exception, _Unwind_Context* context) {
 #ifdef _WIN32
     personality = ResolveImport(personality);
+#endif
+#ifdef __APPLE__
+    if (personality == reinterpret_cast<Word>(__gxx_personality_v0))
+        return CallHostCxxPersonality(actions, exception, context);
 #endif
     if (personality == reinterpret_cast<Word>(__gxx_personality_v0_nid_postfix) || personality == reinterpret_cast<Word>(__gxx_personality_v0))
         return __gxx_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
@@ -124,7 +135,9 @@ _Unwind_Reason_Code CallPersonality(Word personality, _Unwind_Action actions, _U
     }
     personality = ResolveStub(personality);
     if (personality == 0) return (actions & _UA_SEARCH_PHASE) ? _URC_FATAL_PHASE1_ERROR : _URC_FATAL_PHASE2_ERROR;
-    if (personality == reinterpret_cast<Word>(__gxx_personality_v0_nid_postfix) || personality == reinterpret_cast<Word>(__gxx_personality_v0))
+    if (personality == reinterpret_cast<Word>(__gxx_personality_v0))
+        return CallHostCxxPersonality(actions, exception, context);
+    if (personality == reinterpret_cast<Word>(__gxx_personality_v0_nid_postfix))
         return __gxx_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
     if (personality == reinterpret_cast<Word>(__gcc_personality_v0_nid_postfix) || personality == reinterpret_cast<Word>(__gcc_personality_v0))
         return __gcc_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
@@ -133,7 +146,7 @@ _Unwind_Reason_Code CallPersonality(Word personality, _Unwind_Action actions, _U
     if (dladdr(reinterpret_cast<void*>(personality), &info)) name = info.dli_sname;
     const auto kind = MatchCompactPersonality(name);
     if (kind == CompactPersonality::Gxx)
-        return __gxx_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
+        return CallHostCxxPersonality(actions, exception, context);
     if (kind == CompactPersonality::Gcc)
         return __gcc_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
     return (actions & _UA_SEARCH_PHASE) ? _URC_FATAL_PHASE1_ERROR : _URC_FATAL_PHASE2_ERROR;
@@ -704,16 +717,40 @@ RegisteredFrames& Registry() {
     return frames;
 }
 
+template<class T>
+T ReadRegistered(const void* address) {
+    T value;
+    if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch("__register_frame");
+    return value;
+}
+
+bool RegisteredRecordsReadable(const Byte* fde) {
+    constexpr std::uint32_t FieldSize = sizeof(std::uint32_t);
+    constexpr std::uint32_t ExtendedLength = 0xffffffff;
+    const auto length = ReadRegistered<std::uint32_t>(fde);
+    if (length < FieldSize || length == ExtendedLength) return false;
+    const Byte* const ciePointer = fde + FieldSize;
+    const auto cieOffset = ReadRegistered<std::uint32_t>(ciePointer);
+    if (cieOffset < FieldSize * 2 || Word(ciePointer) < cieOffset) return false;
+    if (!GuestReadable_nid_no_patch(fde, std::size_t{length} + FieldSize)) GuestFault_nid_no_patch("__register_frame");
+    const Byte* const cie = ciePointer - cieOffset;
+    const auto cieLength = ReadRegistered<std::uint32_t>(cie);
+    if (cieLength < FieldSize || cieLength > cieOffset - FieldSize * 2) return false;
+    if (!GuestReadable_nid_no_patch(cie, std::size_t{cieLength} + FieldSize)) GuestFault_nid_no_patch("__register_frame");
+    return true;
+}
+
 void RegisterFrame(const Byte* fde) {
-    Byte header[8];
-    if (!GuestCopyIn_nid_no_patch(header, fde, sizeof(header))) GuestFault_nid_no_patch("__register_frame");
+    if (!RegisteredRecordsReadable(fde)) return;
     Lookup query {};
     query.fde = fde;
     Frame frame;
     const Byte* augmentationData;
     const char* augmentation;
     Byte lsdaEncoding;
-    if (!DecodeRange(frame, query, augmentationData, augmentation, lsdaEncoding)) return;
+    if (!DecodeRange(frame, query, augmentationData, augmentation, lsdaEncoding, false)) return;
+    if (!DecodeFdeAugmentation(frame, query, augmentationData, augmentation, lsdaEncoding, false)) return;
+    if ((frame.pointerEncoding & 128) && frame.start) frame.start = ReadRegistered<Word>(reinterpret_cast<const void*>(frame.start));
     auto& frames = Registry();
     std::lock_guard lock(frames.mutex);
     frames.entries.push_back({frame.start, frame.start + frame.length, fde});
@@ -1320,8 +1357,8 @@ _Unwind_Ptr APS5_VABI _Unwind_GetRegionStart_nid_postfix(_Unwind_Context*) { std
 _Unwind_Ptr APS5_VABI _Unwind_GetDataRelBase_nid_postfix(_Unwind_Context*) { std::abort(); }
 _Unwind_Ptr APS5_VABI _Unwind_GetTextRelBase_nid_postfix(_Unwind_Context*) { std::abort(); }
 _Unwind_Ptr APS5_VABI _Unwind_FindEnclosingFunction_nid_postfix(void*) { std::abort(); }
-void APS5_VABI __register_frame_nid_postfix(const void*) { std::abort(); }
-void APS5_VABI __deregister_frame_nid_postfix(const void*) { std::abort(); }
+void APS5_VABI __register_frame_nid_postfix(const void*) { NotImplemented_nid_no_patch(__func__); }
+void APS5_VABI __deregister_frame_nid_postfix(const void*) { NotImplemented_nid_no_patch(__func__); }
 _Unwind_Reason_Code APS5_VABI _Unwind_ForcedUnwind_nid_postfix(_Unwind_Exception*, _Unwind_Stop_Fn, void*) { std::abort(); }
 _Unwind_Reason_Code APS5_VABI _Unwind_Backtrace_nid_postfix(_Unwind_Trace_Fn, void*) { std::abort(); }
 }

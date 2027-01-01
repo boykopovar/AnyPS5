@@ -1,8 +1,10 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/src/SessionHistoryEncoding.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -17,13 +19,30 @@ struct WebProcess;
 class BackForwardListItem final : public ObjectOf<ObjectType::BackForwardListItem> {
 public:
     BackForwardListItem() = default;
-    BackForwardListItem(std::optional<std::string> url, Retained<String> title, std::optional<std::string> originalURL)
-        : title(std::move(title)), url(std::move(url)), originalURL(std::move(originalURL)) {}
+    explicit BackForwardListItem(SessionItem state) : state(std::move(state)) {}
+    BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL);
 
-    Retained<String> title;
-    std::optional<std::string> url;
-    std::optional<std::string> originalURL;
+    static bool AnyOf(const std::function<bool(const std::string& url)>& isWanted);
+
+    std::optional<std::string> Address() const;
+    std::optional<std::string> OriginalAddress() const;
+
+    SessionItem state;
     std::weak_ptr<WebProcess> processWithCachedPage;
+
+private:
+    class Registration {
+    public:
+        explicit Registration(const BackForwardListItem& item);
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+        ~Registration();
+
+    private:
+        const BackForwardListItem& item;
+    };
+
+    const Registration registration{*this};
 };
 
 class BackForwardList final : public ObjectOf<ObjectType::BackForwardList> {
@@ -39,6 +58,7 @@ public:
     void AddItem(Retained<BackForwardListItem> item);
     void GoToItem(const Retained<BackForwardListItem>& item);
     void Clear();
+    void Restore(std::vector<SessionItem> items, std::size_t index);
     void Detach();
 
     std::vector<Retained<BackForwardListItem>> entries;
