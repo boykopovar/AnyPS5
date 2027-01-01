@@ -413,8 +413,9 @@ void TestTunnel() {
     server->ServeTarget("example.invalid:443", {{"HTTP/1.1 200 Connection established\r\nSet-Cookie: later=1\r\n\r\n"}});
     const auto broken = scene.RunURL(remote);
     RequirePart(broken, "\nfail CurlErrorDomain 35 ");
-    Require((broken.find("\nresponse not shown") == std::string::npos) == IsNew());
-    Require(scene.CookiesFor(plain) == (IsNew() ? "asked=1" : "asked=1; later=1"));
+    const bool tellsResponse = Program() == ProgramSdk::Sdk800;
+    Require((broken.find("\nresponse ") != std::string::npos) == tellsResponse);
+    Require(scene.CookiesFor(plain) == (tellsResponse ? "asked=1; later=1" : "asked=1"));
 }
 
 void TestListeners() {

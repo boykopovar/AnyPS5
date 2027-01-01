@@ -120,6 +120,7 @@ constexpr std::int32_t kErrorReceive = 56;
 constexpr std::int32_t kErrorCertificate = 60;
 constexpr std::int64_t kConnected = 200;
 constexpr std::int64_t kProxyWantsSignIn = 407;
+constexpr std::uint32_t kSdk400 = 0x04000000;
 constexpr std::int64_t kBasicAndDigest = 3;
 constexpr int kReadOnly = 0;
 constexpr unsigned kCopiesBlob = 1;
@@ -218,8 +219,7 @@ std::int64_t KnownAuthentications() {
 bool RefusesConnection(std::int64_t status, std::int64_t connectCode) {
     if (connectCode == 0 || connectCode == kConnected) return false;
     if (ProgramWebKitVersion() == WebKitVersion::V616) return false;
-    constexpr std::uint32_t sdk400 = 0x04000000;
-    return ProgramBuiltBefore(sdk400) || (status == 0 && connectCode != kProxyWantsSignIn);
+    return ProgramBuiltBefore(kSdk400) || (status == 0 && connectCode != kProxyWantsSignIn);
 }
 
 std::optional<LoadError> ErrorOf(std::int32_t code) {
@@ -272,6 +272,7 @@ struct Transfer {
     bool receiveHeader(std::string_view line);
     bool receiveData(std::string_view data);
     bool giveResponse();
+    bool tellsResponseOfFailure(std::int32_t code) const;
 
     NetworkRequest request;
     NetworkTransfer::Client client;
@@ -284,6 +285,7 @@ struct Transfer {
 
     CURL* handle = nullptr;
     HttpResponse response;
+    std::int64_t status = 0;
     std::int64_t connectCode = 0;
     bool responseIsComplete = false;
     bool hasGivenResponse = false;
@@ -330,8 +332,15 @@ std::int32_t Transfer::perform() {
 
     const auto code = curl_easy_perform_nid_postfix(handle);
     if (error || isCancelled || !responseIsComplete || hasGivenResponse) return code;
-    if (code == 0 || (code == kErrorReceive && connectCode == kProxyWantsSignIn) || ProgramWebKitVersion() != WebKitVersion::V616) giveResponse();
+    if (code == 0 || tellsResponseOfFailure(code)) giveResponse();
     return code;
+}
+
+bool Transfer::tellsResponseOfFailure(std::int32_t code) const {
+    const auto version = ProgramWebKitVersion();
+    if (version == WebKitVersion::V616) return code == kErrorReceive && connectCode == kProxyWantsSignIn;
+    if (version == WebKitVersion::V613 || ProgramBuiltBefore(kSdk400)) return true;
+    return !request.address.starts_with("https:") || status != 0 || connectCode != kConnected;
 }
 
 bool Transfer::receiveHeader(std::string_view line) {
@@ -341,7 +350,7 @@ bool Transfer::receiveHeader(std::string_view line) {
         response.headers.emplace_back(line);
         return true;
     }
-    const auto status = Information(handle, kInfoResponseCode, std::int64_t{0});
+    status = Information(handle, kInfoResponseCode, std::int64_t{0});
     connectCode = Information(handle, kInfoConnectCode, std::int64_t{0});
     if (request.address.starts_with("https:") && RefusesConnection(status, connectCode)) return false;
     response.statusCode = static_cast<std::int32_t>(status ? status : connectCode);

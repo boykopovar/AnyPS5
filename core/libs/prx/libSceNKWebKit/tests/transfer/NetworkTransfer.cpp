@@ -286,7 +286,7 @@ void TestTunnels() {
         std::int32_t given[4];
     };
     const auto before = information;
-    for (const auto& [status, connectCode, code, given] : {Row{0, 403, 56, {0, 0, 0, 0}}, Row{0, 407, 56, {0, 407, 407, 407}}, Row{0, 407, 7, {0, 407, 407, 0}}, Row{0, 200, 56, {200, 200, 200, 0}}, Row{200, 200, 0, {200, 200, 200, 200}}, Row{404, 403, 0, {0, 404, 404, 404}},
+    for (const auto& [status, connectCode, code, given] : {Row{0, 403, 56, {0, 0, 0, 0}}, Row{0, 407, 56, {0, 407, 407, 407}}, Row{0, 407, 7, {0, 407, 407, 0}}, Row{0, 200, 56, {200, 0, 200, 0}}, Row{200, 200, 18, {200, 200, 200, 0}}, Row{200, 200, 0, {200, 200, 200, 200}}, Row{404, 403, 0, {0, 404, 404, 404}},
              Row{404, 0, 0, {404, 404, 404, 404}}}) {
         information = {{kInfoResponseCode, status}, {kInfoConnectCode, connectCode}, {kInfoProxyAuthentication, 9}};
         transfer = [code](const Handle& handle) {
@@ -298,7 +298,7 @@ void TestTunnels() {
             const auto told = Run("https://127.0.0.1/a");
             Require(told.responses.size() == (given[program] ? 1u : 0u));
             for (const auto& response : told.responses) Require(response.statusCode == given[program] && response.proxyAuthentication == (program == 3 ? 1 : 9));
-            const bool isRefused = !given[program] && program != 3;
+            const bool isRefused = !given[program] && program != 3 && connectCode != 200;
             Require((told.error ? told.error->code : 0) == (isRefused ? kErrorWrite : code));
             Require(Run("http://127.0.0.1/a").responses.size() == (program != 3 || code == 0 || connectCode == 407 && code == 56 ? 1u : 0u));
         }
