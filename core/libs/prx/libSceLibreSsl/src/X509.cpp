@@ -2312,6 +2312,10 @@ Value ExtensionDecode(const LibreSslX509Extension* extension) {
     return nullptr;
 }
 
+void StoreInteger(int* destination, int value, const char* function) {
+    if (destination && !GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+}
+
 LibreSslX509CertInfo CertInfo(const LibreSslX509* certificate, const char* function) {
     if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
     void* infoPtr = nullptr;
@@ -2451,22 +2455,18 @@ void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, in
     const auto copyIn = [function](auto& dst, const auto* src) {
         if (!src || !GuestCopyIn_nid_no_patch(&dst, src, sizeof(dst))) GuestFault_nid_no_patch(function);
     };
-    const auto copyOut = [function](auto* dst, const auto& val) {
-        if (!GuestCopyOut_nid_no_patch(dst, &val, sizeof(val))) GuestFault_nid_no_patch(function);
-    };
     if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
     const LibreSslX509CertInfo info = CertInfo(certificate, function);
     if (!info.extensions) {
-        const int missing = -1;
-        if (index) copyOut(index, missing);
-        if (critical) copyOut(critical, missing);
+        StoreInteger(index, -1, function);
+        StoreInteger(critical, -1, function);
         return nullptr;
     }
     LibreSslStack extensions{};
     copyIn(extensions, info.extensions);
-    int requestedIndex = 0;
-    if (index) copyIn(requestedIndex, index);
-    const std::int64_t start = index ? static_cast<std::int64_t>(requestedIndex) + 1 : 0;
+    int previous = -1;
+    if (index) copyIn(previous, index);
+    const std::int64_t start = static_cast<std::int64_t>(previous) + 1;
     bool hasFound = false;
     LibreSslX509Extension found{};
     std::int64_t foundPosition = -1;
@@ -2486,29 +2486,20 @@ void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, in
             break;
         }
         if (hasFound) {
-            const int duplicate = -2;
-            if (critical) copyOut(critical, duplicate);
+            StoreInteger(critical, -2, function);
             return nullptr;
         }
         found = extension;
         hasFound = true;
     }
     if (!hasFound) {
-        const int missing = -1;
-        if (index) copyOut(index, missing);
-        if (critical) copyOut(critical, missing);
+        StoreInteger(index, -1, function);
+        StoreInteger(critical, -1, function);
         return nullptr;
     }
-    void* value = ExtensionDecode(&found);
-    if (index) {
-        const int outIndex = static_cast<int>(foundPosition);
-        copyOut(index, outIndex);
-    }
-    if (critical) {
-        const int outCritical = found.critical > 0 ? 1 : 0;
-        copyOut(critical, outCritical);
-    }
-    return value;
+    StoreInteger(index, static_cast<int>(foundPosition), function);
+    StoreInteger(critical, found.critical > 0 ? 1 : 0, function);
+    return ExtensionDecode(&found);
 }
 
 void* APS5_VABI X509_get_issuer_name_nid_postfix(const LibreSslX509* certificate) {

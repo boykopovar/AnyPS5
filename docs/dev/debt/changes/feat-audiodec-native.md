@@ -2,7 +2,7 @@
 
 ## add Compatibility
 
-- [Native MP3 and AAC decode retries](../../../core/libs/prx/libSceAudiodec.native/Export.cpp) (libSceAudiodec.native) - when the next decoded access unit exceeds available PCM space, the host retains that unit and its PCM until the caller retries the same input or clears the decoder context. The behavior for a different access unit after an incomplete output is unverified on firmware 13.42. Closes when: measured on a PS5.
+- [Native MP3 and AAC decode retries](../../../core/libs/prx/libSceAudiodec.native/Export.cpp) (libSceAudiodec.native) - when the next decoded access unit exceeds available PCM space, the host retains that unit and its PCM until the caller retries the same input or clears the decoder context. A different access unit drops the retained PCM and is decoded, as in libSceAudiodec; this behavior is unverified on firmware 13.42. Closes when: measured on a PS5.
 
 - [Decode2 input and context lifetime](../../../core/libs/prx/libSceAudiodec.native/Export.cpp) (libSceAudiodec.native) - firmware limits on Decode2 input and the result of creating a decoder on a stale context are unverified. Decode2 throws above 1 MiB to bound its host input copy while allowing 128 maximum-size ADTS frames per call. Native decoder creation requires an active AudioDec context and returns the AJM invalid-context error once termination starts. Closes when: limits and context error behavior are measured on a PS5.
 

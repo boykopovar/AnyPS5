@@ -78,7 +78,9 @@ void APS5_VABI _ZN6webrtc21EchoCanceller3FactoryC1ERKNS_20EchoCanceller3ConfigE_
         throw std::invalid_argument("EchoCanceller3Factory constructor requires a factory");
     if (!config)
         throw std::invalid_argument("EchoCanceller3Factory constructor requires a config");
-    factory->vtable = FactoryVtable + 2;
+    void* const* vtable = FactoryVtable + 2;
+    if (!GuestCopyOut_nid_no_patch(&factory->vtable, &vtable, sizeof(vtable)))
+        GuestFault_nid_no_patch("EchoCanceller3Factory constructor requires a writable factory");
     _ZN6webrtc20EchoCanceller3ConfigC1ERKS0__nid_postfix(&factory->config, config);
 }
 

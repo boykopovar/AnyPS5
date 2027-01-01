@@ -446,12 +446,37 @@ static void TestErrors() {
     for (std::uint32_t i = 0; i < Grain; i++) Require(output[i] == (i >= 3 && i - 3 < FrameSamples ? 1 : 0));
 }
 
+static std::int32_t APS5_VABI ReadUserVag(std::uintptr_t user_data, std::uint32_t offset, void* data, std::size_t size) {
+    const auto& file = *reinterpret_cast<const std::vector<std::uint8_t>*>(user_data);
+    if (offset > file.size() || size > file.size() - offset) return -1;
+    std::memcpy(data, file.data() + offset, size);
+    return static_cast<std::int32_t>(size);
+}
+
+static void TestParseUser() {
+    auto data = Vag(2, 3);
+    Unit(data, 2, 1, 0)[1] = 2;
+    const auto read = reinterpret_cast<std::uintptr_t>(&ReadUserVag);
+    const auto user = reinterpret_cast<std::uintptr_t>(&data);
+    Ngs2WaveformInfo expected{};
+    Ngs2WaveformInfo actual{};
+    Require(sceNgs2ParseWaveformData(data.data(), data.size(), &expected) == SCE_NGS2_OK);
+    Require(sceNgs2ParseWaveformUser(read, user, &actual) == SCE_NGS2_OK);
+    Require(std::memcmp(&expected, &actual, sizeof(expected)) == 0);
+
+    data.resize(data.size() - 1);
+    Require(sceNgs2ParseWaveformUser(read, user, &actual) == static_cast<int>(0x804A0408u));
+    PutBe32(data, 0x0c, 0xffffffffu);
+    Require(sceNgs2ParseWaveformUser(read, user, &actual) == SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA);
+}
+
 int main() {
     TestParseHeader();
     TestParsePartialFinalFrame();
     TestParseManyFrames();
     TestParseLoop();
     TestParseFile();
+    TestParseUser();
     TestPlayback();
     TestHistory();
     for (const std::uint32_t channels : {1u, 2u}) {

@@ -335,6 +335,24 @@ bool PushExData(LibreSslStack* stack, void* value, const char* function) {
     return true;
 }
 
+template <typename T>
+T ReadGuest(const T* source, const char* function) {
+    T value{};
+    const int savedErrno = errno;
+    const bool ok = source && GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+template <typename T>
+void WriteGuest(T* destination, const T& value, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = destination && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
 }
 
 extern "C" {
@@ -522,30 +540,38 @@ std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::
 }
 
 int APS5_VABI SSL_set_ex_data_nid_postfix(LibreSslSsl* ssl, int index, void* value) {
-    LibreSslSslInternal& internal = Internal(ssl, __func__);
-    auto* stack = static_cast<LibreSslStack*>(internal.exData.stack);
+    LibreSslSslInternal* const internal = GuestInternalPointer(ssl, __func__);
+    auto* const stackSlot = reinterpret_cast<void**>(reinterpret_cast<std::byte*>(internal) + offsetof(LibreSslSslInternal, exData) + offsetof(LibreSslExData, stack));
+    auto* stack = static_cast<LibreSslStack*>(ReadGuest(stackSlot, __func__));
     if (!stack) {
         stack = NewExDataStack();
         if (!stack) {
             LibreSslPutError_nid_no_patch(CryptoLibrary, AnyFunction, MallocFailure);
             return 0;
         }
-        internal.exData.stack = stack;
+        void* const stackPtr = stack;
+        WriteGuest(stackSlot, stackPtr, __func__);
     } else {
         ValidateExDataStack(stack, __func__);
     }
-    while (stack->num <= index) {
+    while (ReadGuest(&stack->num, __func__) <= index) {
         if (!PushExData(stack, nullptr, __func__)) {
             LibreSslPutError_nid_no_patch(CryptoLibrary, AnyFunction, MallocFailure);
             return 0;
         }
     }
-    if (index >= 0 && index < stack->num) stack->data[index] = static_cast<char*>(value);
+    if (index >= 0 && index < ReadGuest(&stack->num, __func__)) {
+        char** const data = ReadGuest(&stack->data, __func__);
+        char* const entry = static_cast<char*>(value);
+        WriteGuest(data + index, entry, __func__);
+    }
     return 1;
 }
 
 void* APS5_VABI SSL_get_ex_data_nid_postfix(const LibreSslSsl* ssl, int index) {
-    const auto* const stack = static_cast<const LibreSslStack*>(Internal(ssl, __func__).exData.stack);
+    const LibreSslSslInternal* const internal = GuestInternalPointer(ssl, __func__);
+    const auto* const stackSlot = reinterpret_cast<void* const*>(reinterpret_cast<const std::byte*>(internal) + offsetof(LibreSslSslInternal, exData) + offsetof(LibreSslExData, stack));
+    const auto* const stack = static_cast<const LibreSslStack*>(ReadGuest(stackSlot, __func__));
     if (!stack || index >= sk_num_nid_postfix(stack)) return nullptr;
     return sk_value_nid_postfix(stack, index);
 }

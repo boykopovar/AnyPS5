@@ -23,7 +23,7 @@ SHADER_SERIES = (
     ("legacy", "Legacy shader opcode names", "#d29922"),
 )
 SHADER_METRICS = {"decoded", "legacy"}
-WIDTH, LEFT, RIGHT, TITLE, PANEL, GAP, AXIS = 900, 56, 190, 34, 150, 16, 32
+WIDTH, LEFT, RIGHT, TITLE, PANEL, GAP, AXIS = 930, 56, 220, 34, 150, 16, 32
 MAX_DOTS = 45
 BACKGROUND, GRID, TEXT, MUTED = "#0d1117", "#30363d", "#c9d1d9", "#8b949e"
 THEME = (

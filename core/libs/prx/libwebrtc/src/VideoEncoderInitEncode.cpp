@@ -41,20 +41,22 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
-#include <cstring>
 #include <stdexcept>
 
 extern "C" {
 
 int APS5_VABI _ZN6webrtc12VideoEncoder10InitEncodeEPKNS_10VideoCodecEim_nid_postfix(WebRtcVideoEncoder* encoder, const WebRtcVideoCodec* codecSettings, int numberOfCores, std::size_t maxPayloadSize) {
     if (!encoder) throw std::invalid_argument("null VideoEncoder");
-    const unsigned char* vtable;
-    std::memcpy(&vtable, encoder, sizeof(vtable));
+    const unsigned char* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, encoder, sizeof(vtable)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoEncoder");
     if (!vtable) throw std::invalid_argument("null VideoEncoder vtable");
     using InitEncode = int (APS5_VABI *)(WebRtcVideoEncoder*, const WebRtcVideoCodec*, const WebRtcVideoEncoderSettings*);
-    InitEncode callback;
-    std::memcpy(&callback, vtable + 4 * sizeof(callback), sizeof(callback));
+    InitEncode callback = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&callback, vtable + 4 * sizeof(callback), sizeof(callback)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoEncoder vtable");
     if (!callback) throw std::invalid_argument("null VideoEncoder InitEncode");
     const WebRtcVideoEncoderSettings settings{false, numberOfCores, maxPayloadSize, {}, false};
     return callback(encoder, codecSettings, &settings);

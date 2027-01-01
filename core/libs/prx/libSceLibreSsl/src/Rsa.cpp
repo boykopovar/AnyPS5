@@ -1976,7 +1976,11 @@ int VerifyPss(EvpMdContext& context, const LibreSslRsa* rsa, const unsigned char
     int length = RSA_size_nid_postfix(rsa);
     const int topBits = (Bits(*static_cast<const LibreSslBignum*>(rsa->n)) - 1) & 0x7;
     if (!em) throw std::invalid_argument(std::string(function) + ": null EM");
-    if (em[0] & (0xFF << topBits)) return Fail(FirstOctetInvalid);
+    std::vector<unsigned char> message(static_cast<std::size_t>(std::max(length, 1)));
+    if (!GuestCopyIn_nid_no_patch(message.data(), em, 1)) GuestFault_nid_no_patch(function);
+    if (message[0] & (0xFF << topBits)) return Fail(FirstOctetInvalid);
+    const unsigned char* const source = em;
+    em = message.data();
     if (!topBits) {
         ++em;
         --length;
@@ -1984,6 +1988,7 @@ int VerifyPss(EvpMdContext& context, const LibreSslRsa* rsa, const unsigned char
     RequireLengthSum(digestLength, saltLength, function);
     if (length < digestLength + saltLength + 2) return Fail(DataTooLarge);
     if (!length && topBits) throw std::invalid_argument(std::string(function) + ": a 0-bit modulus reads the byte before EM");
+    if (!GuestCopyIn_nid_no_patch(message.data(), source, message.size())) GuestFault_nid_no_patch(function);
     if (em[length - 1] != PssTrailer) return Fail(LastOctetInvalid);
     const int maskedLength = length - digestLength - 1;
     if (maskedLength < 0) return Fail(MallocFailure);
@@ -2017,7 +2022,9 @@ int AddPss(EvpMdContext& context, const LibreSslRsa* rsa, unsigned char* em, con
     const int topBits = (Bits(*static_cast<const LibreSslBignum*>(rsa->n)) - 1) & 0x7;
     if (!topBits) {
         if (!em) throw std::invalid_argument(std::string(function) + ": null EM");
-        *em++ = 0;
+        constexpr unsigned char leading = 0;
+        if (!GuestCopyOut_nid_no_patch(em, &leading, sizeof(leading))) GuestFault_nid_no_patch(function);
+        ++em;
         --length;
     }
     if (saltLength == PssLongestSalt) {
@@ -2037,14 +2044,16 @@ int AddPss(EvpMdContext& context, const LibreSslRsa* rsa, unsigned char* em, con
     if (!salt.empty() && !EVP_DigestUpdate_nid_postfix(&context, salt.data(), salt.size())) return 0;
     if (!em) throw std::invalid_argument(std::string(function) + ": null EM");
     const int maskedLength = length - digestLength - 1;
-    unsigned char* digest = em + maskedLength;
+    std::vector<unsigned char> message(static_cast<std::size_t>(length));
+    unsigned char* digest = message.data() + maskedLength;
     if (!EVP_DigestFinal_ex_nid_postfix(&context, digest, nullptr)) return 0;
-    if (Mgf1(em, maskedLength, digest, digestLength, hash, function)) return 0;
-    unsigned char* position = em + (length - saltLength - digestLength - 2);
+    if (Mgf1(message.data(), maskedLength, digest, digestLength, hash, function)) return 0;
+    unsigned char* position = message.data() + (length - saltLength - digestLength - 2);
     *position++ ^= 0x01;
     for (unsigned char value : salt) *position++ ^= value;
-    if (topBits) em[0] &= static_cast<unsigned char>(0xFF >> (8 - topBits));
-    em[length - 1] = PssTrailer;
+    if (topBits) message[0] &= static_cast<unsigned char>(0xFF >> (8 - topBits));
+    message.back() = PssTrailer;
+    if (!GuestCopyOut_nid_no_patch(em, message.data(), message.size())) GuestFault_nid_no_patch(function);
     return 1;
 }
 

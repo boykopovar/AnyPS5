@@ -599,6 +599,17 @@ int main(int argc, char** argv) {
             "the capacity-limited retry produces identical AAC samples");
     pcm.p_pcm_addr = pcmOut.data();
 
+    recreateDecoder();
+    pcm.ui_pcm_size = 6144;
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0 && au.ui_au_size == firstAuBytes,
+            "Decode2Ex leaves the second AAC frame pending");
+    au.ui_au_size = sizeof(AAC_ADTS);
+    pcm.ui_pcm_size = static_cast<std::uint32_t>(pcmOut.size() * sizeof(std::int16_t));
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0,
+            "Decode2Ex decodes a restarted stream while a frame is pending");
+    Require(au.ui_au_size == sizeof(AAC_ADTS) && pcm.ui_pcm_size == expectedBytes,
+            "the restarted stream is consumed and produced in full");
+
     Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == 0, "DeleteDecoderEx succeeds");
     Require(sceAudiodecDeleteDecoderEx(liveCtx, static_cast<std::uint32_t>(handle)) == ErrorInvalidHandle, "Double DeleteDecoderEx fails");
     Require(sceAudiodecUnregisterCodec(liveCtx, 3) == 0, "Unregister M4AAC");
