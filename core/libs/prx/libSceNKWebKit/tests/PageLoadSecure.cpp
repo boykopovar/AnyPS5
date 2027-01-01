@@ -356,6 +356,25 @@ void TestSecureCookies() {
     Require(requests.size() == 2 && LineOf(requests[0], "Cookie") == "two=2; one=secret" && LineOf(requests[1], "Cookie") == "one=1; two=2");
 }
 
+void TestReloadsWithAdditionalRoot() {
+    SecureServer secure(ServerPem, ServerKey);
+    const CertificateList trusted(ClientPem);
+    const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    const auto use = [&dataStore](const char* text) { WKWebsiteDataStoreSetAdditionalRootCA(dataStore.Get(), Owned(WKStringCreateWithUTF8CString(text)).Get()); };
+    use(RootPem);
+    NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+    RequirePart(scene.RunURL(secure.AddressAt("localhost")), "\nresponse shown");
+    RequirePart(scene.Reload(), "\nresponse shown");
+    use(ClientPem);
+    RequirePart(scene.Reload(), "\nfail CurlErrorDomain 1024 ");
+    use(RootPem);
+    WKPageTerminate(scene.page);
+    RequirePart(scene.Reload(), "\nresponse shown");
+    use(ClientPem);
+    RequirePart(scene.Reload(), "\nfail CurlErrorDomain 1024 ");
+    Require(secure.Close().size() == 3);
+}
+
 void TestSignIn() {
     for (const std::string status : {"401 Unauthorized", "407 Proxy Authentication Required"}) {
         server->Serve("private", {PageOf("<title>Private</title>", "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"x\"\r\n", status)});
@@ -394,5 +413,5 @@ void TestProxy() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestUpgradeHeader, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestReloadsWithAdditionalRoot, &TestUpgradeHeader, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
 }

@@ -408,6 +408,65 @@ void TestProxy() {
     }
 }
 
+std::string ReloadedRequest(StoreScene& scene, void (APS5_VABI* reload)(const void*) = &WKPageReload) {
+    server->TakeRequests();
+    reload(scene.page);
+    RequirePart(scene.Wait(), "\nfinish");
+    const auto requests = server->TakeRequests();
+    Require(requests.size() == 1);
+    return requests.front();
+}
+
+void TestReloadsOfStores() {
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    StoreScene common(context, nullptr), shown(context, priv.Get());
+    const auto partsOf = [](const std::string& request) { return LineOf(request, "Cookie") + " | " + LineOf(request, "Cache-Control"); };
+    Require(common.CookiesFor("set1") == "-" && shown.CookiesFor("set2") == "-");
+    RequireText(partsOf(ReloadedRequest(shown)), "two=2 | -");
+    RequireText(partsOf(ReloadedRequest(common)), "one=1 | -");
+    RequireText(partsOf(shown.RequestsFor("set2").front()), "two=2 | max-age=0");
+    RequireText(partsOf(ReloadedRequest(shown)), "two=2 | max-age=0");
+    WKPageTerminate(shown.page);
+    RequireText(LineOf(ReloadedRequest(shown), "Cookie"), "two=2");
+    WKHTTPCookieStoreSetHTTPCookieAcceptPolicy(CookieStoreOf(priv), kNever, nullptr, nullptr);
+    RunUntilIdle();
+    RequireText(LineOf(ReloadedRequest(shown), "Cookie"), "-");
+    Forget(priv.Get());
+    Forget(WKWebsiteDataStoreGetDefaultDataStore());
+}
+
+void TestReloadsInPrimaryStore() {
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore()), later(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    WKContextSetPrimaryWebsiteDataStore(context.Get(), priv.Get());
+    StoreScene scene(context, nullptr);
+    Require(scene.CookiesFor("set1") == "-");
+    WKContextSetPrimaryWebsiteDataStore(context.Get(), later.Get());
+    for (const bool hasEnded : {false, true}) {
+        if (hasEnded) WKPageTerminate(scene.page);
+        RequireText(LineOf(ReloadedRequest(scene), "Cookie"), "one=1");
+    }
+    Forget(IsOld() ? priv.Get() : WKWebsiteDataStoreGetDefaultDataStore());
+    RequireText(LineOf(ReloadedRequest(scene), "Cookie"), "-");
+    Forget(IsOld() ? priv.Get() : WKWebsiteDataStoreGetDefaultDataStore());
+}
+
+void TestReloadsThroughProxy() {
+    const std::string remote = "http://example.invalid/b.html", line = "GET " + remote + " HTTP/1.1\r\n";
+    server->ServeTarget(remote, {PageOf("<title>Far</title>", "Content-Type: text/html\r\nSet-Cookie: far=1\r\n")});
+    const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    SetProxy(priv, server->root.c_str(), nullptr);
+    StoreScene scene(context, priv.Get());
+    const auto partsOf = [&line](const std::string& request) { return (request.starts_with(line) ? "proxy " : "direct ") + LineOf(request, "Cookie") + " " + LineOf(request, "Cache-Control") + " " + LineOf(request, "Pragma"); };
+    RequireText(partsOf(scene.RequestsFor(remote).front()), "proxy - - -");
+    RequireText(partsOf(ReloadedRequest(scene, &WKPageReloadFromOrigin)), IsNew() ? "proxy far=1 no-cache no-cache" : "proxy far=1 - -");
+    RequireText(partsOf(scene.RequestsFor(remote).front()), "proxy far=1 no-cache no-cache");
+    WKPageTerminate(scene.page);
+    Require(ReloadedRequest(scene, &WKPageReloadFromOrigin).starts_with(line) && TitleOf(scene) == "Far");
+    WKWebsiteDataStoreDisableNetworkProxySettings(priv.Get());
+    WKPageReloadFromOrigin(scene.page);
+    RequirePart(scene.Wait(), "\nfail CurlErrorDomain 6 ");
+}
+
 void TestTunnel() {
     const std::string remote = "https://example.invalid/b.html";
     const Owned context(WKContextCreate()), priv(WKWebsiteDataStoreCreateNonPersistentDataStore());
@@ -635,5 +694,5 @@ void TestFreesOnMainThread() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "far.invalid=127.0.0.1,proxy.invalid=127.0.0.1");
-    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestSingleWebProcess, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestCookiesWithoutName, &TestCookieForAnotherHost, &TestProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
+    RunNetworkTests({&ServeCookies, &TestObjects, &TestStores, &TestSingleWebProcess, &TestAnswers, &TestAcceptPolicy, &TestCookiesOfProgram, &TestMaximumAge, &TestCookiesWithoutName, &TestCookieForAnotherHost, &TestProxy, &TestReloadsOfStores, &TestReloadsInPrimaryStore, &TestReloadsThroughProxy, &TestTunnel, &TestListeners, &TestPrimaryStore, &TestCallsOfAnotherThread, &TestLateAnswers, &TestCookiesOfLateAnswers, &TestBusyThreads, &TestFreesOnMainThread});
 }
