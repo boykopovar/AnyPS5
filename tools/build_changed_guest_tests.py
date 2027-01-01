@@ -4,6 +4,7 @@ from heapq import nlargest
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_mingw_host_only_tests as host_only
 from check_test_registration import testfile_commands
-from select_tests import changed_verdict_test_names, chunks, ctest_index_file, ctest_tests, fixture_consumers, paths, real_path
+from select_tests import changed_verdict_test_names, chunks, ctest_index_file, ctest_listing, ctest_tests, fixture_consumers, inside, paths, real_path
 
 BROAD_CHANGES = {
     "CMakeLists.txt",
@@ -28,6 +29,9 @@ LIBRARY_ORACLE_INPUTS = "tools/library-oracle/"
 LIBRARY_ORACLE_TESTS = re.compile(r"^library_oracle(_|$)")
 PUBLIC_HEADER_INPUTS = {"core/libs/tests/test_public_headers.py", "tools/nid_names.py"}
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
+SOURCE_SUFFIXES = (".cpp", ".cc", ".c")
+UNBUILT_SUFFIXES = (".md", ".py", ".js")
+FOLDER_BUILD_FILE = re.compile(r"core/libs/prx/.+/CMakeLists\.txt|core/libs/.+/tests/cmake/[^/]+\.cmake")
 
 
 def phase_start(label, detail=""):
@@ -175,6 +179,171 @@ def scheduled_test_owners(build_dir, selection, targets_by_name, required_inputs
     return owners, len(tests)
 
 
+def test_registrations(build_dir, source_root, targets_by_name, commands):
+    listing = ctest_listing(["ctest", "--test-dir", str(build_dir)])
+    graph = listing["backtraceGraph"]
+    files = [host_only.source_relative_path(source_root, Path(real_path(file))) or "" for file in graph["files"]]
+    for test in listing["tests"]:
+        registered, node = set(), test.get("backtrace")
+        while node is not None:
+            registered.add(files[graph["nodes"][node]["file"]])
+            node = graph["nodes"][node].get("parent")
+        command = commands[test["name"]]
+        inputs = {target_from_argument(part, targets_by_name) for part in paths(command)} - {None}
+        yield inputs or {part for part in command[:1] if inside(part, str(build_dir))}, registered
+
+
+def declared_targets(targets, path):
+    folder = path.removesuffix("/CMakeLists.txt")
+    return {identifier for identifier, target in targets.items()
+            if folder in target["folders"] or path in target.get("backtraceGraph", {}).get("files", ())}
+
+
+def cmake_file_targets(targets, tests, path):
+    folder = path.removesuffix("CMakeLists.txt")
+    used = set().union(*(inputs for inputs, files in tests if any(file.startswith(folder) for file in files)))
+    if not used <= {target["name"] for target in targets.values()}:
+        return None
+    return {identifier for identifier, target in targets.items() if target["name"] in used} | declared_targets(targets, path)
+
+
+def git_grep(source_root, *arguments, patterns=""):
+    listing = subprocess.run(["git", "grep", "--no-index", "-z", "-I", *arguments], cwd=source_root, input=patterns, capture_output=True,
+                             text=True, encoding="utf-8", errors="replace")
+    if listing.returncode > 1:
+        raise ValueError(f"git grep failed: {listing.stderr}")
+    return listing.stdout
+
+
+def searched_folders(build_dir, source_root, targets):
+    folders = {source["path"].split("/")[0] for target in targets.values() for source in target.get("sources", []) if not source.get("isGenerated")}
+    return sorted(folder for folder in folders - {"3rdparty"} if (source_root / folder).is_dir() and not inside(f"{build_dir}/", str(source_root / folder)))
+
+
+def header_users(source_root, folders):
+    users = {}
+    headers, sources = ("|".join(suffix[1:] for suffix in suffixes) for suffixes in (HEADER_SUFFIXES, SOURCE_SUFFIXES))
+    spelled = re.compile(rf'([\w./\\+-]+\.(?:{headers}))\b|include\s*["<]([^">]+\.(?:{sources}))[">]')
+    for line in git_grep(source_root, "-E", rf"\.({headers})\b|include.*\.({sources})\b", "--", *folders,
+                         *(f":!*{name}" for name in (*UNBUILT_SUFFIXES, ".cmake", "CMakeLists.txt"))).split("\n")[:-1]:
+        file, _, text = line.partition("\0")
+        for name in spelled.finditer(re.sub(r"(^|\s)//.*", "", text)):
+            path = re.sub(r"^(\.{0,2}/)+", "", posixpath.normpath((name[1] or name[2]).replace("\\", "/")))
+            users.setdefault(posixpath.basename(path), set()).add((path, file))
+    return users
+
+
+def file_targets(source_root, targets, searched, users, changed):
+    found, pending = {changed}, [changed]
+    while pending:
+        included = pending.pop()
+        fresh = {file for path, file in users.get(posixpath.basename(included), ())
+                 if f"/{included}".endswith(f"/{path}") or f"/{path}".endswith(f"/{included}")} - found
+        found |= fresh
+        pending += fresh
+    reached = {identifier for identifier, target in targets.items() if any(source["path"] in found for source in target.get("sources", []))}
+    if changed.endswith(HEADER_SUFFIXES):
+        if any(not path.endswith(HEADER_SUFFIXES + SOURCE_SUFFIXES) for path in found):
+            return None
+        names = {posixpath.basename(path) for path in found if path.endswith(HEADER_SUFFIXES)}
+        for path in git_grep(source_root, "-l", "-w", "-F", "-f", "-", "--", "core/*CMakeLists.txt", "core/*.cmake", "core/*.py", "core/*.in", "cmake",
+                             patterns="\n".join(sorted(names))).split("\0")[:-1]:
+            if not FOLDER_BUILD_FILE.fullmatch(path):
+                return None
+            reached |= declared_targets(targets, path)
+        parents = {parent.as_posix() for header in found for parent in Path(header).parents} - {".", "core", "core/libs"}
+        for identifier, target in targets.items():
+            flags = " ".join(text for group in target.get("compileGroups", []) for text in [
+                *(fragment["fragment"] for fragment in group.get("compileCommandFragments", [])), *(define["define"] for define in group.get("defines", []))])
+            foreign = {source.get("compileGroupIndex") for source in target.get("sources", [])
+                       if source["path"].split("/")[0] not in searched}
+            if not names.isdisjoint(re.findall(r"[\w.+-]+", flags)) or any(
+                    index in foreign and parents & {host_only.source_relative_path(source_root, Path(include)) for include in includes}
+                    for index, includes in enumerate(host_only.compile_group_includes(target))):
+                reached.add(identifier)
+    return reached if reached or any(path.endswith(SOURCE_SUFFIXES + UNBUILT_SUFFIXES) for path in found) else None
+
+
+def source_readers(source_root, targets_by_name, commands, changed):
+    read = {(host_only.source_relative_path(source_root, Path(real_path(part))), test_owner(command, targets_by_name))
+            for command in commands.values() for part in paths(command[1:])}
+    return {owner for folder, owner in read if folder is not None and any(f"{path}/".startswith(f"{folder}/") for path in changed)}
+
+
+def stand_in_sources(targets, identifiers, targets_by_name, commands):
+    users, owners, named = {}, Counter(), {target["name"]: identifier for identifier, target in targets.items()}
+    sources = {identifier: {source["path"] for source in target.get("sources", []) if not source.get("isGenerated")
+                            and not broad_guest_change({source["path"]})} for identifier, target in targets.items()}
+    for identifier, target in targets.items():
+        owners.update(sources[identifier])
+        for dependency in target.get("dependencies", []):
+            users.setdefault(dependency["id"], []).append(identifier)
+    for command in commands.values():
+        owner = named.get(test_owner(command, targets_by_name))
+        if owner and targets[owner]["paths"]["source"].startswith("core/libs"):
+            for name in {target_from_argument(part, targets_by_name) for part in paths(command[1:])} - {None}:
+                users.setdefault(named[name], []).append(owner)
+    found, pending = set(identifiers), list(identifiers)
+    while pending:
+        fresh = set(users.get(pending.pop(), ())) - found
+        found |= fresh
+        pending += fresh
+    chosen = set()
+    for identifier in found:
+        kind = targets[identifier]["type"]
+        if kind in {"UTILITY", "INTERFACE_LIBRARY"} or targets[identifier]["paths"]["source"].startswith("3rdparty/") or kind == "EXECUTABLE" and all(
+                path.startswith("core/libs/") and "/tests/" not in path for path in sources[identifier]):
+            continue
+        if not sources[identifier]:
+            return None
+        chosen.add(min(sources[identifier], key=lambda path: (owners[path], "/tests/" not in path, path)))
+    return chosen
+
+
+def changed_targets(build_dir, source_root, targets, targets_by_name, changed, commands):
+    broad = {path for path in changed if broad_guest_change({path})}
+    cmake_files = {path for path in broad if FOLDER_BUILD_FILE.fullmatch(path)}
+    if any(path not in cmake_files and not (path.startswith("core/libs/") and path.endswith(HEADER_SUFFIXES)) for path in broad):
+        return None
+    tests = list(test_registrations(build_dir, source_root, targets_by_name, commands)) if cmake_files else []
+    searched, reached = searched_folders(build_dir, source_root, targets), set()
+    users = header_users(source_root, searched) if broad else {}
+    for path in changed:
+        if not path.startswith("core/") or not broad and path.endswith(HEADER_SUFFIXES):
+            continue
+        if not (source_root / path).is_file() and not path.endswith(UNBUILT_SUFFIXES):
+            found = None
+        elif path in cmake_files:
+            found = cmake_file_targets(targets, tests, path) or None
+        else:
+            found = file_targets(source_root, targets, searched, users, path)
+        if found is None:
+            print(f"{path} can change every core/libs test")
+            return None
+        reached |= found
+    return reached
+
+
+def narrowed_changes(build_dir, source_root, targets, targets_by_name, changed_paths):
+    if changed_paths is None:
+        return None
+    changed = [Path(path).as_posix() for path in changed_paths if path]
+    if not broad_guest_change(set(changed)):
+        return changed_paths
+    try:
+        commands = registered_test_commands(build_dir)
+        reached = changed_targets(build_dir, source_root, targets, targets_by_name, changed, commands)
+        if reached is not None:
+            readers = source_readers(source_root, targets_by_name, commands, changed)
+            sources = stand_in_sources(targets, reached | {identifier for identifier, target in targets.items() if target["name"] in readers}, targets_by_name, commands)
+            if sources is not None:
+                return sorted({path for path in changed if not broad_guest_change({path})} | sources)
+    except (OSError, LookupError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"The selection failed: {error!r}")
+    print("Every core/libs test is selected")
+    return sorted({*changed, "CMakeLists.txt"})
+
+
 def broad_guest_change(changed):
     return any(path in BROAD_CHANGES or path.startswith(host_only.BUILD_WIDE_PREFIXES) or path.startswith("core/libs/") and (
         path.endswith(HEADER_SUFFIXES + (".cmake",)) or Path(path).name == "CMakeLists.txt"
@@ -232,17 +401,13 @@ def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
             ):
                 libraries.add(target["name"])
                 break
-    required = {}
-    if libraries:
-        root = build_dir.resolve()
-        artifacts = {Path(real_path(str(root / artifact["path"]))): target["name"]
-                     for target in targets.values() for artifact in target.get("artifacts", [])}
-        for name, command in registered_test_commands(root).items():
-            inputs = {artifacts.get(Path(real_path(part))) for part in paths(command)}
-            inputs.discard(None)
-            if libraries & inputs:
-                required[name] = inputs
-    return required
+    return {name: inputs for name, inputs in test_inputs(build_dir, targets).items() if libraries & inputs} if libraries else {}
+
+
+def test_inputs(build_dir, targets):
+    root = build_dir.resolve()
+    artifacts = {Path(real_path(str(root / artifact["path"]))): target["name"] for target in targets.values() for artifact in target.get("artifacts", [])}
+    return {name: {artifacts.get(Path(real_path(part))) for part in paths(command)} - {None} for name, command in registered_test_commands(root).items()}
 
 
 def guest_test_targets(source_root, targets, changed_paths=None):
@@ -452,9 +617,16 @@ def main(argv=None):
                 print("No changed core/libs tests require a run")
                 return 0
         source_root, targets = host_only.read_reply(Path(os.path.realpath(args.build_dir)))
+        by_name = {target.get("name"): target for target in targets.values()}
+        targets_by_name = {}
+        for name, target in by_name.items():
+            if target.get("type") == "EXECUTABLE":
+                targets_by_name.update(target_artifact_names(target))
+                targets_by_name[name.casefold()] = name
         verdict_tests = changed_verdict_test_names(args.build_dir, source_root, changed_paths)
-        selected = [] if verdict_tests else core_lib_test_targets(source_root, targets, changed_paths)
-        required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
+        reached_paths = changed_paths if verdict_tests else narrowed_changes(args.build_dir, source_root, targets, targets_by_name, changed_paths)
+        selected = [] if verdict_tests else core_lib_test_targets(source_root, targets, reached_paths)
+        required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, reached_paths)
         library_tests = () if verdict_tests else required_inputs.keys()
         changed_wrappers = changed_python_wrappers(source_root, changed_paths or [])
         if not selected and not library_tests and not changed_wrappers and not verdict_tests:
@@ -465,22 +637,16 @@ def main(argv=None):
         if library_tests:
             print("Tests using changed shared libraries:")
             print("\n".join(sorted(library_tests)))
-        by_name = {target.get("name"): target for target in targets.values()}
-        targets_by_name = {}
-        for name, target in by_name.items():
-            if target.get("type") == "EXECUTABLE":
-                targets_by_name.update(target_artifact_names(target))
-                targets_by_name[name.casefold()] = name
         script_tests = script_test_patterns(changed_paths) if changed_paths is not None else []
         script_tests.extend(re.compile(rf"^{re.escape(name)}$") for name in sorted(library_tests))
         if verdict_tests:
             script_tests.extend(re.compile(re.escape(name) + r"\Z") for name in sorted(verdict_tests))
             print("CTest verdict selection: " + ", ".join(sorted(verdict_tests)))
         else:
-            script_tests.extend(library_oracle_patterns(source_root, targets, changed_paths))
-        run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs,
-            library_build_plan(source_root, targets, changed_paths))
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
+            script_tests.extend(library_oracle_patterns(source_root, targets, reached_paths))
+        run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, test_inputs(args.build_dir, targets),
+            library_build_plan(source_root, targets, reached_paths))
+    except (OSError, LookupError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
     return 0

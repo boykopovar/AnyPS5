@@ -325,6 +325,277 @@ class ChangedCTestVerdicts(unittest.TestCase):
                     self.assertFalse(select_tests.verdict_test_names(Path("build"), {"unrelated"}))
 
 
+class NarrowedChanges(unittest.TestCase):
+    run_process = staticmethod(subprocess.run)
+    library = "core/libs/prx/libSceOne/CMakeLists.txt"
+    fragment = "core/libs/prx/libSceOne/tests/cmake/one_state_tests.cmake"
+    registration = (
+        "add_test_executable(one_state_tests tests/State.cpp)\n"
+        "target_link_libraries(one_state_tests PRIVATE libSceOne)\n"
+        "add_test(NAME one_state COMMAND one_state_tests)\n"
+    )
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        folder = "core/libs/prx/libSceOne"
+        self.targets = [
+            self.target("libSceOne", folder, f"{folder}/Export.cpp", kind="SHARED_LIBRARY"),
+            self.target("one_tests", folder, f"{folder}/tests/One.cpp", uses=["libSceOne"]),
+            self.target("one_state_tests", folder, f"{folder}/tests/State.cpp", uses=["libSceOne"], declared=[self.fragment, self.library]),
+            self.target("one_packed", folder, None, kind="UTILITY", uses=["libSceOne"]),
+            self.target("one_packed_tests", "core/libs", "core/libs/tests/Packed.cpp", uses=["one_packed"]),
+            self.target("libSceTwo", "core/libs/prx/libSceTwo", "core/libs/prx/libSceTwo/Export.cpp", kind="SHARED_LIBRARY"),
+            self.target("two_tests", "core/libs/prx/libSceTwo", "core/libs/tests/Two.cpp", uses=["libSceTwo"]),
+        ]
+        self.tests = [("one", "one_tests", [self.library]), ("one_state", "one_state_tests", [self.fragment, self.library]),
+                      ("one_state_again", "one_state_tests", [self.library]), ("two", "two_tests", ["core/libs/prx/libSceTwo/CMakeLists.txt"])]
+        self.commands, self.listing_error = {}, None
+        self.files = {"CMakeLists.txt": "project(x)\n", "core/libs/CMakeLists.txt": "", self.library: "add_library(libSceOne SHARED Export.cpp)\n", self.fragment: self.registration}
+        for target in self.targets:
+            self.files.update({source["path"]: "" for source in target["sources"]})
+
+    def target(self, name, folder, source, kind="EXECUTABLE", uses=(), declared=()):
+        return {"id": name, "name": name, "type": kind, "paths": {"build": folder, "source": folder}, "artifacts": [{"path": f"tests/{name}.exe"}],
+                "sources": [{"path": source, "compileGroupIndex": 0}] if source else [], "compileGroups": [{"includes": []}],
+                "dependencies": [{"id": use} for use in uses], "backtraceGraph": {"files": list(declared)},
+                "folders": [folder, "core/libs", "."]}
+
+    def program(self, name):
+        return f'"{(self.root / "build" / name).as_posix()}.exe"'
+
+    def write(self, files):
+        for path, text in files.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text, encoding="utf-8", newline="\n")
+
+    def reached(self, changes, fails=False):
+        for folder in ("core", "cmake", "3rdparty", "tools"):
+            shutil.rmtree(self.root / folder, ignore_errors=True)
+        self.write({path: text for path, text in (self.files | changes).items() if text is not None})
+        files = sorted({file for _, _, registered in self.tests for file in registered})
+        nodes, listed = [], []
+        for name, owner, registered in self.tests:
+            for file in reversed(registered):
+                nodes.append({"file": files.index(file)} | ({"parent": len(nodes) - 1} if file != registered[-1] else {}))
+            listed.append({"name": name, "backtrace": len(nodes) - 1})
+        listing = {"backtraceGraph": {"files": [str(self.root / file) for file in files], "nodes": nodes}, "tests": listed}
+        build = self.root / "build"
+        self.write({"build/CTestTestfile.cmake": "".join(
+            f'add_test({name} {self.commands.get(name, self.program(owner))})\n' for name, owner, _ in self.tests)})
+        changed = list(changes)
+        names = {target["name"]: target["name"] for target in self.targets if target["type"] == "EXECUTABLE"}
+        with (mock.patch.object(build_changed_guest_tests, "ctest_listing", return_value=listing, side_effect=self.listing_error),
+              mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=self.run_process),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            found = build_changed_guest_tests.narrowed_changes(
+                build, self.root, {target["id"]: target for target in self.targets}, names, changed)
+        self.assertEqual("The selection failed" in output.getvalue(), fails)
+        if build_changed_guest_tests.broad_guest_change(set(found)):
+            return None
+        return {target["name"] for target in self.targets for source in target["sources"] if source["path"] in found}
+
+    def test_a_fragment_reaches_the_targets_and_tests_it_declares(self):
+        longer = self.registration + "set_tests_properties(one_state PROPERTIES TIMEOUT 20)\n"
+        self.assertEqual(self.reached({self.fragment: longer}), {"one_state_tests"})
+        block = self.registration + "if(WIN32)\n    set_tests_properties(one_state PROPERTIES TIMEOUT 20)\nendif()\n"
+        self.assertEqual(self.reached({self.fragment: block}), {"one_state_tests"})
+        new = self.fragment.replace("state", "late")
+        self.targets.append(self.target("one_late_tests", "core/libs/prx/libSceOne", "core/libs/tests/Late.cpp", declared=[new, self.library]))
+        self.assertEqual(self.reached({new: self.registration.replace("state", "late"), "core/libs/tests/Late.cpp": ""}), {"one_late_tests"})
+        self.tests.append(("one_again", "one_tests", [self.fragment, self.library]))
+        self.assertEqual(self.reached({self.fragment: longer}), {"one_state_tests", "one_tests"})
+
+    def test_a_library_file_reaches_its_folder_and_what_uses_it(self):
+        folder = {"libSceOne", "one_tests", "one_state_tests", "one_packed_tests"}
+        self.assertEqual(self.reached({self.library: "add_library(libSceOne SHARED Export.cpp Two.cpp)\n"}), folder)
+        self.targets.append(self.target("two", "3rdparty/two", "3rdparty/two/two.c", kind="STATIC_LIBRARY"))
+        self.targets[-1]["folders"] = ["3rdparty/two", "core/libs/prx/libSceOne", "core/libs", "."]
+        self.targets[-2]["dependencies"].append({"id": "two"})
+        self.assertEqual(self.reached({self.library: ""}), folder | {"two_tests"})
+        del self.targets[-1], self.targets[-1]["dependencies"][-1]
+        self.assertEqual(self.reached({self.library: ""}), folder)
+        self.targets[-1]["backtraceGraph"]["files"] = [self.library]
+        self.assertEqual(self.reached({self.library: ""}), folder | {"two_tests"})
+        self.targets[-1]["backtraceGraph"]["files"] = []
+        self.tests.append(("two_again", "two_tests", ["core/libs/prx/libSceOne/tests/CMakeLists.txt"]))
+        self.assertEqual(self.reached({self.library: ""}), folder | {"two_tests"})
+
+    def test_an_included_source_reaches_its_user(self):
+        self.files["core/libs/prx/libSceOne/tests/Shared.cpp"] = '#include "tests/Wait.hpp"\n'
+        header = "core/libs/tests/Wait.hpp"
+        self.files[header] = ""
+        for text, expected in (('#include "Shared.cpp"\n', {"one_state_tests"}), ('one.include("a"), read("Shared.cpp");\n', set())):
+            with self.subTest(text=text):
+                self.files["core/libs/prx/libSceOne/tests/State.cpp"] = text
+                self.assertEqual(self.reached({header: "int changed;\n"}), expected)
+
+    def test_build_files_outside_a_library_folder_select_everything(self):
+        for path in ("CMakeLists.txt", "core/libs/CMakeLists.txt", "cmake/Opus.cmake", "core/libs/prx/libSceOne/Library.cmake", "3rdparty/ZArchive"):
+            with self.subTest(path=path):
+                self.assertIsNone(self.reached({path: "add_test(NAME one_more COMMAND one_tests)\n", self.fragment: self.registration + "\n"}))
+
+    def test_a_target_is_represented_by_a_source_of_its_own(self):
+        self.targets[1]["sources"].insert(0, {"path": "core/libs/prx/libSceTwo/Export.cpp", "compileGroupIndex": 0})
+        self.assertEqual(self.reached({self.library: self.files[self.library] + "set(oneMore on)\n"}),
+                         {"libSceOne", "one_tests", "one_state_tests", "one_packed_tests"})
+        self.targets.append(self.target("one_tool", "core/libs/prx/libSceOne", "core/libs/prx/libSceOne/tools/Tool.cpp"))
+        self.assertNotIn("one_tool", self.reached({self.library: self.files[self.library] + "set(oneMore on)\n"}))
+        self.targets[0]["sources"] = [{"path": "core/libs/prx/libSceOne/Generated.cpp", "compileGroupIndex": 0, "isGenerated": True}]
+        self.assertIsNone(self.reached({self.library: self.files[self.library] + "set(oneMore on)\n"}))
+
+    def test_a_header_reaches_the_sources_that_include_it(self):
+        header = "core/libs/tests/Wait.hpp"
+        self.files.update({
+            header: "", "core/libs/prx/libSceOne/tests/Chain.hpp": '#include "../../../tests/Wait.hpp"\n',
+            "core/libs/prx/libSceOne/tests/State.cpp": '  #  include "Chain.hpp"\n', "core/libs/tests/Two.cpp": '#include "other/Wait.hpp"\n',
+        })
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"one_state_tests"})
+        self.assertIsNone(self.reached({"core/libs/tests/Unused.hpp": "int added;\n"}))
+        self.files["core/libs/prx/libSceOne/Export.cpp"] = "#include <tests/Wait.hpp>\n"
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"libSceOne", "one_tests", "one_state_tests", "one_packed_tests"})
+
+    def test_a_header_named_by_a_macro_reaches_its_users(self):
+        header = "core/libs/tests/Wait.hpp"
+        self.files.update({header: "", "core/libs/tests/Names.hpp": '#define WAIT_HEADER "tests/Wait.hpp"\n',
+                           "core/libs/tests/Two.cpp": '#include "Names.hpp"\n#include WAIT_HEADER\n'})
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"two_tests"})
+
+    def test_any_spelling_of_a_header_reaches_its_user(self):
+        header = "core/libs/tests/Wait.hpp"
+        self.files.update({header: "", "core/libs/tests/Two.cpp": '#include "Wait.hpp"\n', "tools/check.py": 'NAME = "Wait.hpp"\n', "tools/check.js": 'read("Wait.hpp")\n', "core/libs/tests/Notes.md": "Wait.hpp\n"})
+        self.targets.append(self.target("one_tool", "tools", "tools/Tool.cpp"))
+        state = "core/libs/prx/libSceOne/tests/State.cpp"
+        for text in ('# include \\\n    "Wait.hpp"\n', '#\\\ninclude "Wait.hpp"\n', '\ufeff#include "Wait.hpp"\n', '#include /* one */ "Wait.hpp"\n', '/* one */ #include "Wait.hpp"\n',
+                     '#include "tests//Wait.hpp"\n', '#define WAIT \\\n    "Wait.hpp"\n#include WAIT\n', '#define WAIT /* one */ "Wait.hpp"\n#include WAIT\n', '#if __has_include(<Other.hpp>) || __has_include(<tests/Wait.hpp>)\n',
+                     f'#include "{(self.root / header).as_posix()}"\n', '#include "..\\\\..\\\\tests\\\\Wait.hpp"\n', '#include "./Wait.hpp"\r\n'):
+            with self.subTest(text=text):
+                self.files[state] = text
+                self.assertEqual(self.reached({header: "int changed;\n"}), {"one_state_tests", "two_tests"})
+        for text in ('// Wait.hpp\n', 'int one; // "Wait.hpp"\n', '#include "other/Wait.hpp"\n', '#include "LongWait.hpp"\n', '#include "Wait.hpp2"\n'):
+            with self.subTest(text=text):
+                self.files[state] = text
+                self.assertEqual(self.reached({header: "int changed;\n"}), {"two_tests"})
+
+    def test_a_header_in_a_folder_that_third_party_sources_search_reaches_them(self):
+        self.targets[-1]["compileGroups"][0]["includes"] = [{"path": str(self.root / "core/libs")}, {"path": str(self.root / "core/libs/tests/port")}]
+        for path in ({"path": "3rdparty/lib/lib.c"}, {"path": "build/patched/lib.c"}, {"path": "build/made.c", "isGenerated": True}):
+            with self.subTest(path=path):
+                self.targets[-1]["sources"][1:] = [path | {"compileGroupIndex": 0}]
+                self.assertEqual(self.reached({"core/libs/tests/port/syslog.h": "int changed;\n"}), {"two_tests"})
+                self.assertEqual(build_changed_guest_tests.searched_folders(self.root / "build", self.root, {"two": self.targets[-1]}), ["core"])
+        self.assertIsNone(self.reached({"core/libs/tests/syslog.h": "int changed;\n"}))
+
+    def test_a_header_that_something_else_reads_selects_everything(self):
+        header = "core/libs/tests/Wait.hpp"
+        for path, text in (
+            ("core/libs/CMakeLists.txt", "target_compile_options(libSceOne PRIVATE -include tests/Wait.hpp)\n"),
+            ("core/libs/prx/libSceOne/Probe.cmake", "file(SHA256 tests/Wait.hpp digest)\n"), ("core/libs/tests/generate.py", "print('Wait.hpp')\n"),
+            ("cmake/Probe.cmake", "file(SHA256 tests/Wait.hpp digest)\n"), ("core/libs/tests/Shader.comp", '#include "Wait.hpp"\n'),
+        ):
+            with self.subTest(path=path):
+                self.files = {"core/libs/tests/Two.cpp": '#include "Wait.hpp"\n', header: "", self.library: "", path: text}
+                self.assertIsNone(self.reached({header: "int changed;\n"}))
+
+    def test_a_header_that_a_library_or_fragment_names_reaches_what_these_declare(self):
+        header = "core/libs/tests/Wait.hpp"
+        option = "target_compile_options(one_state_tests PRIVATE -include ${LIBS_INCLUDE_DIR}/tests/Wait.hpp)\n"
+        self.files.update({header: "", self.fragment: self.registration + option})
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"one_state_tests"})
+        self.files.update({self.library: self.files[self.library] + option, "core/libs/tests/Two.cpp": '#include "Wait.hpp"\n'})
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"libSceOne", "one_tests", "one_state_tests", "one_packed_tests", "two_tests"})
+
+    def test_a_header_in_the_compile_flags_reaches_the_target(self):
+        header = "core/libs/tests/Wait.hpp"
+        self.files[header] = ""
+        for group in ({"compileCommandFragments": [{"fragment": f"-O3 -include {self.root.as_posix()}/{header}"}]},
+                      {"defines": [{"define": f'WAIT_HEADER=\\"{self.root.as_posix()}/{header}\\"'}]}):
+            with self.subTest(group=group):
+                self.targets[-1]["compileGroups"] = [group]
+                self.assertEqual(self.reached({header: "int changed;\n"}), {"two_tests"})
+
+    def test_a_header_outside_the_libraries_counts_beside_one_of_them(self):
+        header = "core/shader/Key.hpp"
+        beside = "core/libs/tests/Wait.hpp"
+        self.files.update({header: "", beside: "", "core/libs/tests/Two.cpp": '#include "shader/Key.hpp"\n', "core/libs/prx/libSceOne/tests/State.cpp": '#include "Wait.hpp"\n'})
+        both = {header: "int changed;\n", beside: "int changed;\n"}
+        self.assertEqual(self.reached({header: "int changed;\n"}), set())
+        self.assertEqual(self.reached(both), {"one_state_tests", "two_tests"})
+        self.files["core/shader/CMakeLists.txt"] = "file(SHA256 Key.hpp digest)\n"
+        self.assertEqual(self.reached({header: "int changed;\n"}), set())
+        self.assertIsNone(self.reached(both))
+
+    def test_a_header_selects_everything_when_git_cannot_search(self):
+        for option in ("-E", "-F"):
+            with self.subTest(option=option):
+                self.run_process = lambda command, **options: mock.Mock(returncode=128 if option in command else 1, stdout="", stderr="")
+                self.files["core/libs/tests/Two.cpp"] = '#include "Wait.hpp"\n'
+                self.assertIsNone(self.reached({"core/libs/tests/Wait.hpp": "int added;\n"}, fails=True))
+
+    def test_a_header_and_a_build_file_together(self):
+        self.files["core/libs/tests/Two.cpp"] = '#include "Wait.hpp"\n'
+        header, text = "core/libs/tests/Wait.hpp", self.registration + "set_tests_properties(one_state PROPERTIES TIMEOUT 9)\n"
+        self.assertEqual(self.reached({header: "int added;\n", self.fragment: text}), {"two_tests", "one_state_tests"})
+        self.assertIsNone(self.reached({header: "int added;\n", self.fragment: text, "core/libs/CMakeLists.txt": "option(EVERYTHING text ON)\n"}))
+
+    def test_a_path_that_leads_to_no_target_selects_everything(self):
+        header, source = "core/libs/tests/Wait.hpp", "core/libs/prx/libSceOne/src/Gone.cpp"
+        self.files.update({header: "", source: '#include "tests/Wait.hpp"\n'})
+        for changes in ({header: None, source: None}, {self.fragment: None}, {self.fragment.replace("state", "note"): "# text\n"}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.reached(changes))
+
+    def test_a_file_that_this_build_does_not_compile_selects_nothing(self):
+        header, source = "core/libs/tests/Wait.hpp", "core/libs/tests/OnlyElsewhere.cpp"
+        self.files.update({header: "", source: '#include "Wait.hpp"\n'})
+        for changes in ({header: "int changed;\n"}, {header: "int changed;\n", "core/libs/tests/check.py": None, "core/libs/README.md": ""}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.reached(changes), set())
+
+    def test_a_registration_without_a_known_program_selects_everything(self):
+        change = {self.fragment: self.registration + "set_tests_properties(one_state PROPERTIES TIMEOUT 9)\n"}
+        self.tests.append(("one_script", "", [self.fragment, self.library]))
+        self.commands["one_script"] = f'"cmake" "-DPROGRAM={self.root.as_posix()}/build/one_tests.exe" "-P" "Script.cmake"'
+        self.assertEqual(self.reached(change), {"one_state_tests", "one_tests"})
+        self.commands["one_script"] = f'{self.program("two_tests")} {self.program("one_tests")}'
+        self.assertEqual(self.reached(change), {"one_state_tests", "one_tests", "two_tests"})
+        self.commands["one_script"] = '"python" "check.py"'
+        self.assertEqual(self.reached(change), {"one_state_tests"})
+        self.commands["one_script"] = self.program("one_unknown_tests")
+        self.assertIsNone(self.reached(change))
+        self.tests[-1] = ("one_script", "", [self.library])
+        self.assertEqual(self.reached(change), {"one_state_tests"})
+
+    def test_a_header_reaches_the_tests_that_read_its_folder(self):
+        header = "core/libs/prx/libSceOne/tests/Wait.hpp"
+        self.files.update({header: "", "core/libs/prx/libSceOne/tests/State.cpp": '#include "Wait.hpp"\n'})
+        for folder, expected in (("libSceOne", {"one_state_tests", "two_tests"}), ("libSceOne/tests/Wait.hpp", {"one_state_tests", "two_tests"}),
+                                 ("libSceOn", {"one_state_tests"}), ("libSceTwo", {"one_state_tests"})):
+            with self.subTest(folder=folder):
+                self.commands["two"] = f'{self.program("two_tests")} "{self.root.as_posix()}/core/libs/prx/{folder}"'
+                self.assertEqual(self.reached({header: "int changed;\n"}), expected)
+
+    def test_a_header_reaches_a_program_outside_core(self):
+        header = "core/libs/tests/Wait.hpp"
+        self.targets += [self.target("replay", "tools", "tools/oracle/replay.cpp"),
+                         self.target("one_tool", "core/libs/prx/libSceOne", "core/libs/prx/libSceOne/tools/Tool.cpp")]
+        self.files.update({header: "", "tools/oracle/replay.cpp": '#include "tests/Wait.hpp"\n', "core/libs/prx/libSceOne/tools/Tool.cpp": '#include "tests/Wait.hpp"\n'})
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"replay"})
+
+    def test_a_failure_selects_everything(self):
+        for error in (KeyError("one"), IndexError("one"), subprocess.CalledProcessError(8, "ctest")):
+            with self.subTest(error=error):
+                self.listing_error = error
+                self.assertIsNone(self.reached({self.fragment: self.registration}, fails=True))
+
+    def test_a_reply_that_cannot_be_read_ends_the_run(self):
+        for error in (KeyError("one"), IndexError("one")):
+            with (self.subTest(error=error), mock.patch.object(build_changed_guest_tests.host_only, "read_reply", side_effect=error),
+                  contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(build_changed_guest_tests.main([str(self.root)]), 1)
+
+
 class PhaseReport(unittest.TestCase):
     def report(self, label, seconds, detail=""):
         with mock.patch.object(build_changed_guest_tests.time, "perf_counter", return_value=10.0 + seconds):
@@ -489,8 +760,32 @@ class Main(unittest.TestCase):
 
     def main(self, build, changed_lines):
         changed = Path(self.temporary.name) / "changed.txt"
+        for path in map(Path(self.temporary.name).joinpath, changed_lines):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
         changed.write_text("\n".join(changed_lines), encoding="utf-8")
         return build_changed_guest_tests.main([str(build), str(changed)])
+
+    def test_the_narrowed_paths_choose_what_is_built_and_run(self):
+        fixture = self.target("fixture", "SHARED_LIBRARY")
+        fixture["artifacts"] = [{"path": "modules/fixture.prx"}]
+        build = self.fixture([
+            self.target("guest_a_tests", source="core/libs/tests/GuestA.cpp", fragment="libc.prx"), fixture,
+            self.target("guest_b_tests", source="core/libs/tests/GuestB.cpp", fragment="libc.prx"), self.target("library_oracle_replay")])
+        (build / "CTestTestfile.cmake").write_text(f'add_test(uses_fixture "program" "{(build / "modules/fixture.prx").as_posix()}")\n', encoding="utf-8")
+        header = "core/libs/prx/libSceXml/include/Xml.hpp"
+        header_tests, uses_fixture = build_changed_guest_tests.PUBLIC_HEADER_TESTS, build_changed_guest_tests.re.compile("^uses_fixture$")
+        for narrowed, selected, patterns, libraries in (
+            ([header], ["guest_a_tests", "guest_b_tests", "library_oracle_replay"],
+             [header_tests, uses_fixture, build_changed_guest_tests.LIBRARY_ORACLE_TESTS], True),
+            (["core/libs/tests/GuestA.cpp"], ["guest_a_tests"], [header_tests], False),
+        ):
+            with (self.subTest(narrowed=narrowed), mock.patch.object(build_changed_guest_tests, "run") as run,
+                  mock.patch.object(build_changed_guest_tests, "narrowed_changes", return_value=narrowed),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(self.main(build, [header]), 0)
+                self.assertEqual(run.call_args.args[1], selected)
+                self.assertEqual(run.call_args.args[4:], (patterns, set(), {"uses_fixture": {"fixture"}}, (libraries, set())))
 
     def test_both_windows_steps_use_the_verdict_selection(self):
         fixture = self.target("fixture", "SHARED_LIBRARY")
