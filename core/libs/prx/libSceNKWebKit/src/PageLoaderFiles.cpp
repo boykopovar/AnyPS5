@@ -405,6 +405,7 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
     const auto known = files.Find(WithoutFragment(address.text));
     if (known && known->request.kind == request.kind && known->request.crossOrigin == request.crossOrigin) {
         if (request.isPreload) return;
+        if (ProgramWebKitVersion() == WebKitVersion::V616) known->request.isInactive = request.isInactive;
         webPageUseFile(load, known, std::move(use));
         return;
     }
