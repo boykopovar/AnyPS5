@@ -141,6 +141,12 @@ bool IsNamePart(const Css::Selector& part) {
     return part.Match() == Css::MatchType::Tag || part.Match() == Css::MatchType::Id || part.Match() == Css::MatchType::Class;
 }
 
+std::size_t CountOf(const Css::SelectorList& list) {
+    std::size_t count = 0;
+    for (const auto* selector = list.First(); selector; selector = Css::SelectorList::NextInList(selector)) ++count;
+    return count;
+}
+
 bool HasOnlyNames(const Css::SelectorList& list) {
     for (const auto* selector = list.First(); selector; selector = Css::SelectorList::NextInList(selector)) {
         for (const auto* part = selector; part; part = part->Next()) {
@@ -199,8 +205,9 @@ private:
 
     bool mayMatchElement(const Css::SelectorList& selectors) {
         constexpr std::size_t kMostSteps = 2000000;
-        if (!HasOnlyNames(selectors) || steps > kMostSteps) return true;
-        steps += nodes;
+        const std::size_t cost = nodes * CountOf(selectors);
+        if (!HasOnlyNames(selectors) || cost > kMostSteps - steps) return true;
+        steps += cost;
         return !Css::FindElements(document, selectors, true).empty();
     }
 

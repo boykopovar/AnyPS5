@@ -232,6 +232,12 @@ void TestSheetsThatChangeStyle() {
         for (int index = 0; index < rules; ++index) sheet += u".c{color:red}";
         Expect(MayChangeStyle(WtfAbi::MakeString(sheet), manyReader.Document()) ? "yes" : "no", expected, "many selectors for many elements");
     }
+    for (const auto& [selectors, expected] : {std::pair{90, "no"}, {110, "yes"}}) {
+        sheet = u".c";
+        for (int index = 1; index < selectors; ++index) sheet += u",.c";
+        sheet += u"{color:red}";
+        Expect(MayChangeStyle(WtfAbi::MakeString(sheet), manyReader.Document()) ? "yes" : "no", expected, "a long list of selectors for many elements");
+    }
     std::u16string deep;
     for (int index = 0; index < 20000; ++index) deep += u"@media{";
     MayChangeStyle(WtfAbi::MakeString(deep), document);
