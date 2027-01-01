@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "AppArchiveFixture.hpp"
@@ -257,6 +258,21 @@ void Directories() {
 
     const int fd = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(fd >= 0);
+    char linkBuffer[32] = "unchanged";
+    const std::string longName(256, 'n');
+    Check(pathconf_nid_postfix(("/app0/Data/" + longName).c_str(), 4) == -1 && *__error_nid_postfix() == 63);
+    Check(pathconf_nid_postfix(("/app0/Data/Missing/" + longName).c_str(), 4) == -1 && *__error_nid_postfix() == 2);
+    Check(pathconf_nid_postfix("/app0/data/SMALL.txt", 4) == 255);
+    Check(pathconf_nid_postfix("/app0/Data/", 5) == 1024);
+    Check(pathconf_nid_postfix("/app0/Data", -1) == -1 && *__error_nid_postfix() == 22);
+    Check(pathconf_nid_postfix("/app0/Data/Missing", 4) == -1 && *__error_nid_postfix() == 2);
+    Check(pathconf_nid_postfix("/app0/Data/Small.txt/child", 4) == -1 && *__error_nid_postfix() == 20);
+    Check(readlink_nid_postfix("/app0/Data/Small.txt", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 22);
+    Check(readlink_nid_postfix("/app0/Data", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 22);
+    Check(readlinkat_nid_postfix(fd, "Small.txt", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 22);
+    Check(readlinkat_nid_postfix(fd, "Missing", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 2);
+    Check(readlinkat_nid_postfix(fd, "Small.txt/child", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 20);
+    Check(std::strcmp(linkBuffer, "unchanged") == 0);
     FileStat pathStatus{};
     FileStat descriptorStatus{};
     Check(sceKernelStat("/app0/Data", &pathStatus) == 0 && sceKernelFstat(fd, &descriptorStatus) == 0);

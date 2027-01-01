@@ -900,7 +900,9 @@ const LoadedPage* LoadedPageOf(const Document& document) {
 }
 
 void LeavePage(Document& document) {
-    static_cast<DocumentStorage&>(RequireDocument(document)).environment.page->mimeType = String();
+    LoadedPage& page = *static_cast<DocumentStorage&>(RequireDocument(document)).environment.page;
+    page.mimeType = String();
+    page.lastModified.clear();
 }
 
 UnsupportedState& UnsupportedStateOf(Document& document) {
