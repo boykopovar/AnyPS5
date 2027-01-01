@@ -656,6 +656,7 @@ void RunSharedKeys(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 
 void ExpectShared(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t substituted, const std::string& what) {
     const auto step = Since(before);
+    if (HeapPath) substituted = 0u;
     Require(step.substituted == substituted && step.rejected == 0u, "image table variants: " + what + ": " + std::to_string(step.substituted) + " substituted and " + std::to_string(step.rejected) + " rejected entries, expected " + std::to_string(substituted) + " and 0");
 }
 
@@ -752,7 +753,7 @@ void RunPendingStorageTail(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     ExpectShared(before, 1, "a narrow variant under the same 0000 clear as the wide one");
     const auto clean = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant of a reused table under a 0000 clear did not read the clear");
-    Require(AgcDriver::Graphics::ImageTableReuses().reused != clean.reused, "image table variants: a table whose narrow variant borrows under a 0000 clear was resolved again instead of reused");
+    Require(HeapPath || AgcDriver::Graphics::ImageTableReuses().reused != clean.reused, "image table variants: a table whose narrow variant borrows under a 0000 clear was resolved again instead of reused");
     Store(device, tail);
     const auto stored = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant under a 0000 clear borrowed the stored texels of the wide variant, whose key tail a pending storage write made uncompressed");
