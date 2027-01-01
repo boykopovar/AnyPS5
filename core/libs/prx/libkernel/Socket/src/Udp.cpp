@@ -1496,8 +1496,9 @@ bool ReceiveWouldBlock(const Socket& socket) {
 }
 #endif
 bool NeverWaits(Socket& socket, int flags) {
+    if ((flags & GuestDontWait) != 0) return true;
     std::lock_guard lock(socket.modeMutex);
-    return socket.options.nonblocking || (flags & GuestDontWait) != 0;
+    return socket.options.nonblocking;
 }
 #ifdef _WIN32
 int AwaitConnection(Socket& socket, int flags, std::chrono::steady_clock::time_point started) {
