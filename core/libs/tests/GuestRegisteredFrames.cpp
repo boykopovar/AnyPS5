@@ -122,6 +122,10 @@ void TestRecordBounds() {
     *augmentationSize = 0x7f;
     __register_frame_nid_postfix(records + fde);
     Require(FunctionAt(code.data()) == 0);
+    __register_frame_nid_postfix(section.Fde());
+    Require(FunctionAt(code.data()) == start);
+    __deregister_frame_nid_postfix(section.Fde());
+    Require(FunctionAt(code.data()) == 0);
 
     GuardedBuffer cut;
     auto* const partial = cut.At(size - 8);

@@ -536,11 +536,6 @@ void* APS5_VABI X509_EXTENSION_get_object_nid_postfix(const void* extension) {
     return ReadExtensionField<void*>(extension, offsetof(X509Extension, object), __func__);
 }
 
-int APS5_VABI X509_get_ext_d2i_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI X509_load_crl_file_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;

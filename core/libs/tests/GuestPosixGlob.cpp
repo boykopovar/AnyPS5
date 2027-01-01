@@ -30,6 +30,8 @@ constexpr int GlobMark = 0x0008;
 constexpr int GlobNocheck = 0x0010;
 constexpr int GlobNosort = 0x0020;
 constexpr int GlobBrace = 0x0080;
+constexpr int GlobQuote = 0x0400;
+constexpr int GlobNoescape = 0x2000;
 constexpr int GlobNomatch = -3;
 constexpr int GlobAborted = -2;
 
@@ -214,6 +216,20 @@ void TestNosortKeepsAllMatches() {
     globfree_nid_postfix(&glob);
 }
 
+void TestQuote() {
+    TestGlob glob{};
+    const char* pattern = "/anyps5-glob-test/a\\1.txt";
+    Require(glob_nid_postfix(pattern, GlobQuote, nullptr, &glob) == 0);
+    Require(Paths(glob) == std::vector<std::string>{"/anyps5-glob-test/a1.txt"});
+    Require((glob.flags & GlobQuote) != 0);
+    globfree_nid_postfix(&glob);
+
+    Require(glob_nid_postfix("/anyps5-glob-test/a\\*.txt", GlobQuote, nullptr, &glob) == GlobNomatch);
+    globfree_nid_postfix(&glob);
+    Require(glob_nid_postfix(pattern, GlobQuote | GlobNoescape, nullptr, &glob) == GlobNomatch);
+    globfree_nid_postfix(&glob);
+}
+
 void TestUnsupportedFlagThrows() {
     TestGlob glob{};
     bool thrown = false;
@@ -252,6 +268,7 @@ int main() {
     TestAppendAndDooffs();
     TestFailedPublishKeepsPreviousResults();
     TestNosortKeepsAllMatches();
+    TestQuote();
     TestUnsupportedFlagThrows();
 
     RemovePathAlias_nid_no_patch("/anyps5-glob-test");

@@ -46,6 +46,7 @@ function(ensure_agc_glslang)
     set(ENABLE_GLSLANG_BINARIES ON)
     set(ENABLE_SPIRV ON)
     set(ENABLE_SPVREMAPPER OFF)
+    set(ENABLE_HLSL OFF)
     set(ENABLE_OPT OFF)
 
     add_subdirectory(
@@ -533,6 +534,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MemoryTypes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AliasWrites.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BdaFeatures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubgroupClock.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReport.cpp
@@ -1424,6 +1426,20 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+target_include_directories(agc_pipeline_warm PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_warm PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_warm)
+if(WIN32)
+    target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
+
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
     tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
 target_include_directories(agc_pipeline_inputs_check PRIVATE
@@ -1512,6 +1528,7 @@ if(BUILD_TESTING)
     set_property(TEST agc_driver_fill_completion_labels_inline APPEND PROPERTY ENVIRONMENT "APS5_LABEL_RUNS_INLINE=1")
     set_property(TEST agc_driver_fill_completion_labels_chain APPEND PROPERTY ENVIRONMENT "APS5_FILL_CHAIN=1")
     set_property(TEST agc_driver_fill_completion_labels_late APPEND PROPERTY ENVIRONMENT "APS5_LABEL_TRUST_LATE=1")
+    set_tests_properties(agc_driver_cpu_label_publish PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_driver_fill_completion_labels_cpu_overlap agc_driver_fill_completion_labels_cpu_disjoint agc_driver_fill_completion_labels_submitted agc_driver_fill_completion_labels_inline agc_driver_fill_completion_labels_chain agc_driver_fill_completion_labels_late PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
