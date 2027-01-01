@@ -41,13 +41,18 @@ inline bool DirectoryIsEmpty_nid_no_patch(const std::filesystem::path& directory
         error.assign(static_cast<int>(::GetLastError()), std::system_category());
         return false;
     }
-    bool empty = true;
-    do {
+    for (;;) {
         const std::wstring_view name(entry.cFileName);
-        if (name != L"." && name != L"..") empty = false;
-    } while (empty && ::FindNextFileW(find, &entry));
+        if (name != L"." && name != L"..") break;
+        if (::FindNextFileW(find, &entry)) continue;
+        const DWORD ended = ::GetLastError();
+        ::FindClose(find);
+        if (ended == ERROR_NO_MORE_FILES) return true;
+        error.assign(static_cast<int>(ended), std::system_category());
+        return false;
+    }
     ::FindClose(find);
-    return empty;
+    return false;
 #else
     return std::filesystem::is_empty(directory, error);
 #endif
