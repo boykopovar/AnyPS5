@@ -1842,18 +1842,6 @@ VkBufferMemoryBarrier WholeBufferBarrier(VkBuffer buffer, VkAccessFlags from, Vk
     return barrier;
 }
 
-VkFormat PackedStorageViewFormat(VkFormat format) {
-    switch (format) {
-        case VK_FORMAT_R5G6B5_UNORM_PACK16:
-        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
-        case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
-        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
-            return VK_FORMAT_R16_UINT;
-        default:
-            return VK_FORMAT_UNDEFINED;
-    }
-}
-
 bool SameViewComponentLayout(VkFormat image, VkFormat view) {
     if (image == view) return true;
     const auto imageFormat = static_cast<vk::Format>(image);
@@ -2240,11 +2228,18 @@ bool IntegerFormat(VkFormat format) {
     }
 }
 
-bool ClearColorFor(VkFormat format, DccKeys keys, VkClearColorValue& clear) {
+bool ClearColorFor(VkFormat format, std::uint32_t guestFormat, bool alphaOnMsb, DccKeys keys, VkClearColorValue& clear) {
+    RequireConvertedDccClearEncodable(guestFormat, keys);
     if (IntegerFormat(format)) {
         if (keys != DccKeys::Clear0000) return false;
         clear.uint32[0] = clear.uint32[1] = clear.uint32[2] = clear.uint32[3] = 0u;
         return true;
+    }
+    const auto dccFormat = DccClearTextureFormat(guestFormat);
+    const bool oneChannel = (dccFormat >= VK_FORMAT_R8_UNORM && dccFormat <= VK_FORMAT_R8_SRGB) || (dccFormat >= VK_FORMAT_R16_UNORM && dccFormat <= VK_FORMAT_R16_SFLOAT) || (dccFormat >= VK_FORMAT_R32_UINT && dccFormat <= VK_FORMAT_R32_SFLOAT) || (dccFormat >= VK_FORMAT_R64_UINT && dccFormat <= VK_FORMAT_R64_SFLOAT);
+    if (!oneChannel && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110)) {
+        std::array<std::uint32_t, 4> pattern{};
+        return FillDccClear(dccFormat, keys, alphaOnMsb, std::as_writable_bytes(std::span(pattern))) && ClearColorForTexel(format, BytesPerElement(guestFormat), pattern, clear);
     }
     switch (keys) {
         case DccKeys::Clear0000: clear.float32[0] = clear.float32[1] = clear.float32[2] = clear.float32[3] = 0.0f; return true;
@@ -2259,9 +2254,9 @@ VkFormat StorageFormatForGuest(const Context& context, std::uint32_t guestFormat
     return StorageFormatFor(context, ResolveTextureFormat(guestFormat));
 }
 
-bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, DccKeys keys) {
+bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, bool alphaOnMsb, DccKeys keys) {
     VkClearColorValue clear{};
-    return IsDccClear(keys) && StorageFormatAvailable(context, guestFormat) && ClearColorFor(StorageFormatForGuest(context, guestFormat), keys, clear);
+    return IsDccClear(keys) && StorageFormatAvailable(context, guestFormat) && ClearColorFor(StorageFormatForGuest(context, guestFormat), guestFormat, alphaOnMsb, keys, clear);
 }
 
 VkFormat SrgbTwinFormat(const Context& context, VkFormat format, bool unormView) {
@@ -4493,8 +4488,8 @@ bool StorageTexture::singleBlocksDetilable() const {
     return true;
 }
 
-bool StorageKeyClearColor(VkFormat format, DccKeys keys, bool alphaOnMsb, VkClearColorValue& clear) {
-    if (!ClearColorFor(format, keys, clear)) return false;
+bool StorageKeyClearColor(VkFormat format, std::uint32_t guestFormat, DccKeys keys, bool alphaOnMsb, VkClearColorValue& clear) {
+    if (!ClearColorFor(format, guestFormat, alphaOnMsb, keys, clear)) return false;
     if (alphaOnMsb && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110)) {
         ClearLayout layout{};
         if (ClearLayoutFor(format, layout) && layout.channels == 1) clear.float32[0] = clear.float32[3];
@@ -4622,7 +4617,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         return FillClearColor(storageFormat, elementBytes, filledPattern, clearValue) || (FillClearColor(storageFormat, elementBytes, filledPattern, clearValue, true) && ClearKeepsDenormals(context, storageFormat));
     };
     const bool filled = !fastClear && filledUniformly();
-    if ((fastClear && (StorageKeyClearColor(storageFormat, uploadedKeys, descriptor.dccAlphaOnMsb, clearValue) || SingleKeyColorFor(descriptor, guestBytes, now, singleProof, storageFormat, uploadedKeys, clearValue))) || filled) {
+    if ((fastClear && (StorageKeyClearColor(storageFormat, descriptor.format, uploadedKeys, descriptor.dccAlphaOnMsb, clearValue) || SingleKeyColorFor(descriptor, guestBytes, now, singleProof, storageFormat, uploadedKeys, clearValue))) || filled) {
         // A fast-cleared surface is cleared on the GPU; its texel memory is neither read nor filled.
         // The clear is recorded into the open batch like a direct upload (the image kept by it): a
         // batch of its own submitted the recorder's work first and waited for all of it, 25-40 ms
@@ -6104,7 +6099,7 @@ bool StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     const std::uint64_t unit = !blockUnits ? 16u : byPage ? GuestMemory::DigestPageBytes : trackedLayerBytes;
     const auto base = descriptor.baseAddress;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guarded;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> written, unproven;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written, unproven, aliased;
     std::vector<std::byte> now;
     std::uint64_t exact = 0, paged = 0;
     const auto guard = [&](std::uint64_t from, std::uint64_t to) {
@@ -6148,6 +6143,12 @@ bool StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 }
                 at = stop;
             }
+        }
+        aliased.clear();
+        GuestMemory::AliasWrittenRanges(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, aliased);
+        for (const auto& [begin, end] : aliased) {
+            guard(begin, end);
+            paged += end - begin;
         }
     });
     if (guarded.empty()) return false;
@@ -8625,6 +8626,10 @@ void StorageTexture::NoteRefreshWork() {
     HostThreadSlot<std::uint64_t, OwnRefreshWorkSlot>::Set(OwnRefreshWork() + 1);
 }
 
+std::uint64_t StorageTexture::GpuClears() {
+    return Profile().storageRecordedClears + Profile().storageWaitedClears;
+}
+
 StorageTexture::OrderedSkipCounts StorageTexture::TakeOrderedSkipCounts() {
     return {orderedFlushSkips.exchange(0, std::memory_order_relaxed), orderedRefreshSkips.exchange(0, std::memory_order_relaxed)};
 }
@@ -9009,7 +9014,7 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
     static const bool traceKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
     VkClearColorValue clearValue{};
     auto* recorder = Recorder::Active();
-    const char* refusal = !StorageKeyClearColor(storageFormat, keys, descriptor.dccAlphaOnMsb, clearValue) ? (keys == DccKeys::ClearRegister ? "clear-register code" : "no clear value in the storage format") : recorder == nullptr ? "no recorder" : nullptr;
+    const char* refusal = !StorageKeyClearColor(storageFormat, descriptor.format, keys, descriptor.dccAlphaOnMsb, clearValue) ? (keys == DccKeys::ClearRegister ? "clear-register code" : "no clear value in the storage format") : recorder == nullptr ? "no recorder" : nullptr;
     if (refusal != nullptr) {
         static std::atomic<bool> reported{false};
         if (!reported.exchange(true)) std::fprintf(stderr, "[dcc-keys] key fill 0x%02x (%s) over surface 0x%llx+0x%llx (guest format %u, vk format %d, keys 0x%llx) not applied at once: %s\n", key, DccKeysName(keys), static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), descriptor.format, static_cast<int>(storageFormat), static_cast<unsigned long long>(descriptor.dccAddress), refusal);
@@ -9760,7 +9765,7 @@ std::optional<DccKeys> StorageTexture::clearHandOver() {
     }
     const auto keys = ProvedKeys();
     VkClearColorValue clear{};
-    if (!IsDccClear(keys) || !ClearColorFor(storageFormat, keys, clear)) return std::nullopt;
+    if (!IsDccClear(keys) || !ClearColorFor(storageFormat, descriptor.format, descriptor.dccAlphaOnMsb, keys, clear)) return std::nullopt;
     if (handedUnits.size() != trackedLayers) handedUnits.assign(trackedLayers, false);
     for (const auto& other : others) {
         for (std::uint32_t unit = 0; unit < other->trackedLayers; ++unit) {
@@ -9878,9 +9883,17 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
         }
     }
     DccKeyProof proof;
-    const auto keys = ProvedClearKeys(descriptor, guestBytes, proof);
-    VkClearColorValue clear{};
-    if (!IsDccClear(keys) || !ClearColorFor(StorageFormatFor(context, ResolveTextureFormat(descriptor.format)), keys, clear)) return storeFirst();
+    DccKeys keys;
+    bool encodable;
+    try {
+        keys = ProvedClearKeys(descriptor, guestBytes, proof);
+        VkClearColorValue clear{};
+        encodable = IsDccClear(keys) && ClearColorFor(StorageFormatFor(context, ResolveTextureFormat(descriptor.format)), descriptor.format, descriptor.dccAlphaOnMsb, keys, clear);
+    } catch (...) {
+        storeFirst();
+        throw;
+    }
+    if (!encodable) return storeFirst();
     handOver.keys = keys;
     handOver.sources = std::move(others);
     handOver.detached = std::move(detached);
@@ -10372,6 +10385,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers, std::pair<
 }
 
 void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks) {
+    const GuestMemory::ImageSaveScope saving;
     // Whatever the outcome, the registration follows the pending flags (a throw leaves the
     // layers pending).
     struct Reconcile {
