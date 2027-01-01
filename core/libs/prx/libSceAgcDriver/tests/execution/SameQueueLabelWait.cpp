@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -36,11 +37,6 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void Idle(std::chrono::microseconds length) {
-    const auto until = std::chrono::steady_clock::now() + length;
-    while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
-}
-
 alignas(256) std::array<std::uint32_t, 15> SpinCode{0xf4080200u, 0xfa000000u, 0xbe840381u, 0x9304ff04u, 0x0019660du, 0x8004ff04u, 0x3c6ef35fu, 0x80828102u, 0xbf078002u, 0xbf85fff9u, 0xbf8cc07fu, 0x7e000204u, 0xe0700000u, 0x80020000u, 0xbf810000u};
 
 constexpr std::uint32_t SpinIterations = 1u << 20u;
@@ -48,9 +44,6 @@ constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t FlagBytes = 2 * BlockBytes;
 constexpr std::uint32_t Waits = 16;
 constexpr std::uint32_t MaxAttempts = 12;
-constexpr std::uint32_t MaxWakeAttempts = 60;
-constexpr std::uint32_t WantedWakes = 10;
-constexpr std::chrono::milliseconds WakeAttemptGap{100};
 
 struct Slot {
     alignas(256) std::array<std::uint32_t, 4> spinOutput{};
@@ -239,44 +232,80 @@ std::uint64_t RunLanded(Slot& slot, std::uint32_t value, bool wait) {
     return AgcDriver::GuestMemory::CollectEpochBumps() - before;
 }
 
-void CpuLabelWake(Slot& slot) {
+class StoreHold {
+public:
+    explicit StoreHold(const volatile std::uint32_t* target) : before(AgcDriver::GuestMemory::CurrentFlushHook()) {
+        address.store(reinterpret_cast<std::uintptr_t>(target));
+        next.store(before);
+        AgcDriver::GuestMemory::SetFlushHook(&Stop);
+    }
+
+    ~StoreHold() {
+        End();
+        AgcDriver::GuestMemory::SetFlushHook(before);
+    }
+
+    StoreHold(const StoreHold&) = delete;
+    StoreHold& operator=(const StoreHold&) = delete;
+
+    bool Held() const { return held.load(); }
+    void Release() { held.store(false); }
+    void End() { address.store(0); }
+
+private:
+    using Hook = void (*)(std::uint64_t, std::size_t);
+
+    static void Stop(std::uint64_t begin, std::size_t bytes) {
+        if (const auto hook = next.load()) hook(begin, bytes);
+        const auto wanted = address.load();
+        if (wanted < begin || wanted >= begin + bytes) return;
+        held.store(true);
+        while (held.load() && address.load() != 0) std::this_thread::yield();
+    }
+
+    inline static std::atomic<std::uint64_t> address{0};
+    inline static std::atomic<bool> held{false};
+    inline static std::atomic<Hook> next{nullptr};
+    Hook before;
+};
+
+void CpuLabelWake(Slot& slot, const std::string& queue, int (*submitPacket)(const Packet&)) {
     const auto submit = [&](std::uint32_t value) {
         std::vector<std::uint32_t> words;
         WriteData(words, &slot.done, value);
-        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-        return sceAgcDriverSubmitAcb(0x20, &packet);
+        return submitPacket(Packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}});
     };
-    Require(submit(1) == 0, "CPU label wake warmup submit failed");
+    Require(submit(1) == 0, queue + ": CPU label wake warmup submit failed");
     AgcDriverWaitIdle_nid_postfix();
-    bool woke = true;
-    std::uint32_t landedInTime = 0;
-    std::uint32_t wakes = 0;
-    for (std::uint32_t attempt = 0; attempt < MaxWakeAttempts && wakes < WantedWakes; ++attempt) {
-        if (!woke) std::this_thread::sleep_for(WakeAttemptGap);
-        const auto value = 1000 + attempt;
-        std::atomic<bool> ready{false};
-        int result = -1;
-        std::jthread worker([&] {
-            while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
-            Idle(std::chrono::microseconds(100));
-            result = submit(value);
-        });
-        KernelNoteGpuSubmit_nid_no_patch();
-        const auto began = std::chrono::steady_clock::now();
-        ready.store(true, std::memory_order_release);
-        SleepWake::Sleep(1000000);
-        const auto elapsed = std::chrono::steady_clock::now() - began;
-        const bool landed = slot.done == value;
-        worker.join();
-        AgcDriverWaitIdle_nid_postfix();
-        Require(result == 0 && slot.done == value, "the CPU label did not reach guest memory");
-        landedInTime += landed ? 1u : 0u;
-        woke = landed && elapsed < std::chrono::microseconds(900);
-        wakes += woke ? 1u : 0u;
+    Require(slot.done == 1, queue + ": the first CPU label did not reach guest memory");
+    constexpr std::uint64_t SleepNanos = 1000000;
+    int result = -1;
+    std::uint32_t slept = 0;
+    std::jthread worker;
+    StoreHold store(&slot.done);
+    KernelNoteGpuSubmit_nid_no_patch();
+    SleepWake::Request request{SleepNanos};
+    const auto start = std::chrono::steady_clock::now();
+    const auto inTime = [&] { return std::chrono::steady_clock::now() - start < std::chrono::seconds(10); };
+    worker = std::jthread([&] { result = submit(2); });
+    while (slot.done != 2) {
+        Require(inTime(), queue + ": the CPU label did not reach guest memory");
+        if (!store.Held()) {
+            std::this_thread::yield();
+            continue;
+        }
+        if (slot.done != 2) {
+            Require(!SleepWake::Sleep(SleepNanos, request), queue + ": a CPU label ended the guest's short sleep before its bytes were in memory");
+            ++slept;
+        }
+        store.Release();
     }
-    const auto counts = std::to_string(wakes) + " early wakes, the label was in memory at the end of " + std::to_string(landedInTime) + " sleeps";
-    Require(wakes != 0 && landedInTime - wakes <= wakes, "completed CPU labels did not wake the guest short sleep: " + counts);
-    std::cout << "CPU label wakes the guest only after its bytes landed: " << counts << '\n';
+    Require(slept != 0, queue + ": no store of the CPU label was held back");
+    store.End();
+    while (!SleepWake::Sleep(SleepNanos, request)) Require(inTime(), queue + ": a completed CPU label did not end the guest's short sleep");
+    worker.join();
+    Require(result == 0, queue + ": the CPU label submit failed");
+    std::cout << queue << ": a CPU label ends the guest's short sleep, and not before its bytes are in memory: " << slept << " sleeps ran on while its store was held back\n";
 }
 
 }
@@ -289,7 +318,8 @@ int main(int argc, char** argv) {
         GuestBlock block;
         auto& slot = block.Data();
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-label-wake-only") {
-            CpuLabelWake(slot);
+            CpuLabelWake(slot, "compute queue", [](const Packet& packet) { return sceAgcDriverSubmitAcb(0x20, &packet); });
+            CpuLabelWake(slot, "graphics queue", [](const Packet& packet) { return sceAgcDriverSubmitDcb(&packet); });
             AgcDriverShutdown_nid_postfix();
             return 0;
         }
