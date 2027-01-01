@@ -369,6 +369,12 @@ void LargeTracked(const Context& context, ReservedSurface& surface, std::size_t 
         const bool mustReplace = committedBytes != LargeSurfaceBytes;
         if (uploaded && (reads == 0 || (mustReplace && texture == previous))) throw std::runtime_error("sampling the large " + layout + " surface " + when + " kept the texture uploaded before it");
         if (!uploaded && (reads != 0 || texture != previous)) throw std::runtime_error("sampling the large " + layout + " surface " + when + " uploaded it again although the write tracker saw no write (" + std::to_string(reads) + " reads)");
+        std::vector<std::uint32_t> stored(LargeSurfaceBytes / sizeof(std::uint32_t));
+        std::memcpy(stored.data(), surface.Data(), committedBytes);
+        auto texels = FetchTexels(context, *texture, LargeSide);
+        std::sort(stored.begin(), stored.end());
+        std::sort(texels.begin(), texels.end());
+        Require(texels == stored, "the GPU read texels of the large " + layout + " surface " + when + " that are not in its guest memory");
         previous = texture;
     };
     AgcDriver::GuestMemory::SetFlushHook(&CountReads);
