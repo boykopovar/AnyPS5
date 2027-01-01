@@ -1575,7 +1575,7 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_MASTERING:
-            if (PS4_LIBRARY) NotImplemented_nid_no_patch("NGS2: the legacy mastering voice state");
+            if (PS4_LIBRARY) throw std::runtime_error("NGS2: the legacy mastering voice state is not implemented");
             [[fallthrough]];
         case SCE_NGS2_RACK_ID_REVERB: {
             if (state_size != sizeof(Ngs2VoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
