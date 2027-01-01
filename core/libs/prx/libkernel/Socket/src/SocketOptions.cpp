@@ -387,6 +387,7 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         socklen_t size = sizeof(pending);
         if (::getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<NativeOptionOutput>(&pending), &size)) return HostError();
 #ifdef _WIN32
+        if (type == 1 && (pending == 0 ? StreamWasReset(handle) : IsStreamReset(pending))) pending = WSAECONNRESET;
         if (pending != 0 && pending == state.reportedError) pending = 0;
         else if (pending != 0) state.reportedError = pending;
 #else
