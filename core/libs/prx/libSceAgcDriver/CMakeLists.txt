@@ -973,9 +973,12 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     set_target_properties(${agcExecutionTest} PROPERTIES CXX_EXTENSIONS OFF)
     configure_windows_unwind(${agcExecutionTest})
     target_compile_definitions(${agcExecutionTest} PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+    set(agcExecutionTestEnvironment)
     if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(${agcExecutionTest} PRIVATE
-                -include ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        set(agcExecutionTestEnvironment ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        if(agcExecutionTestObjects OR CMAKE_DISABLE_PRECOMPILE_HEADERS)
+            target_compile_options(${agcExecutionTest} PRIVATE -include ${agcExecutionTestEnvironment})
+        endif()
     endif()
     if(NOT agcExecutionTestObjects)
         if(agcExecutionPchTarget)
@@ -983,6 +986,7 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
         else()
             set(agcExecutionPchTarget ${agcExecutionTest})
             target_precompile_headers(${agcExecutionTest} PRIVATE
+                    ${agcExecutionTestEnvironment}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/VulkanTestDevice.hpp
                     <array> <iostream> <span> <string> <vector>)
         endif()
