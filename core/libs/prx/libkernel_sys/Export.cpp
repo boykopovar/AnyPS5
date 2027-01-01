@@ -438,7 +438,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         if (!sameFile && sourceIsDirectory && !destinationIsDirectory) return GuestEnotdir;
         if (!sameFile && !sourceIsDirectory && destinationIsDirectory) return GuestEisdir;
     }
-    if (sourceIsDirectory && !sameFile) {
+    if (sourceIsDirectory && !sameFile && !IsWindowsLink_nid_no_patch(source)) {
         error.clear();
         const auto canonicalSource = PhysicalPath_nid_no_patch(source, error);
         if (error) return FilesystemError(error);

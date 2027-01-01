@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -54,6 +57,21 @@ void CheckDirectories(const std::string& folder) {
     Require(rmdir_nid_postfix(from.c_str()) == 0, "rmdir failed");
 }
 
+#ifdef _WIN32
+void CheckJunction(const std::filesystem::path& root, const std::string& folder) {
+    Require(mkdir_nid_postfix((folder + "/target").c_str(), 0755) == 0, "mkdir of the junction target failed");
+    const auto command = L"mklink /J \"" + (root / "link").wstring() + L"\" \"" + (root / "target").wstring() + L"\" >nul";
+    Require(_wsystem(command.c_str()) == 0, "mklink failed");
+    const int directory = open_nid_postfix(folder.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0, "open of the folder failed");
+    Require(renameat_nid_postfix(directory, "link", directory, "target/link") == 0, "renameat of a junction into its target failed");
+    Require(rename_nid_postfix((folder + "/target/link").c_str(), (folder + "/link").c_str()) == 0, "rename of a junction out of its target failed");
+    Require(rename_nid_postfix((folder + "/link").c_str(), (folder + "/target/link").c_str()) == 0, "rename of a junction into its target failed");
+    Require(close_nid_postfix(directory) == 0, "close of the folder failed");
+    Require(RemoveDirectoryW((root / "target" / "link").c_str()) && RemoveDirectoryW((root / "target").c_str()), "cannot remove the junction");
+}
+#endif
+
 }
 
 int main() {
@@ -61,6 +79,9 @@ int main() {
     Require(std::filesystem::create_directory(root), "cannot create the fixture");
     AddPathAlias_nid_no_patch("/long-rename", root.string().c_str());
     CheckDirectories("/long-rename");
+#ifdef _WIN32
+    CheckJunction(root, "/long-rename");
+#endif
     {
         LongHostDirectory directory(root);
         auto folder = directory.GuestFile("/long-rename", "");

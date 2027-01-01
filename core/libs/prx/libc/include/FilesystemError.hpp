@@ -77,6 +77,15 @@ inline std::filesystem::path FinalDirectory_nid_no_patch(const std::filesystem::
     return name;
 }
 
+inline bool IsWindowsLink_nid_no_patch(const std::filesystem::path& path) {
+    WIN32_FIND_DATAW data{};
+    const HANDLE search = FindFirstFileW(path.c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    FindClose(search);
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK || data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
 inline std::filesystem::path PhysicalPath_nid_no_patch(std::filesystem::path path, std::error_code&) {
     while (!path.has_filename() && path != path.parent_path()) path = path.parent_path();
     if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return FinalDirectory_nid_no_patch(path);
@@ -104,6 +113,10 @@ inline bool IsOtherHardLink_nid_no_patch(const std::filesystem::path& left, cons
         leftInformation.nFileIndexLow == rightInformation.nFileIndexLow && leftName != rightName;
 }
 #else
+inline bool IsWindowsLink_nid_no_patch(const std::filesystem::path&) {
+    return false;
+}
+
 inline std::filesystem::path PhysicalPath_nid_no_patch(const std::filesystem::path& path, std::error_code& error) {
     return std::filesystem::weakly_canonical(path, error);
 }
