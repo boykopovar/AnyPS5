@@ -14,6 +14,7 @@ struct DocumentSettings {
     bool usesEncodingDetector = false;
     bool isScriptingEnabled = false;
     bool isHttpEquivEnabled = false;
+    bool isPrefetchEnabled = false;
     Dom::OriginSettings origin{};
     std::vector<std::string> secureSchemes{};
     std::vector<std::string> policyBypassingSchemes{};

@@ -285,7 +285,7 @@ private:
         const bool hasAddress = has(element, NodeName::hrefAttr);
         const auto destination = valueOf(element, NodeName::asAttr);
         const bool isPreload = relation == u"preload" && hasAddress && std::ranges::find(kOtherPreloads, Lowered(destination)) != std::end(kOtherPreloads);
-        const bool isPrefetch = relation == u"prefetch" && hasAddress;
+        const bool isPrefetch = relation == u"prefetch" && hasAddress && settings.isPrefetchEnabled;
         const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616 && isPreloadOfScript(destination);
         if (isPreload || isPrefetch || isModulePreload) stopAt(element);
     }

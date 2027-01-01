@@ -1031,7 +1031,6 @@ void TestDocumentsThatStop() {
         {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text url("},
         {"<svg><path mask='image-set(\"x\" 1x)'/></svg>", "the style text image-set("},
         {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text url("},
-        {"<link rel=prefetch href=x>", "the element link"},
         {"<iframe></iframe>", "the element iframe"},
         {"<frameset><frame></frameset>", "the element frame"},
         {"<object data=x></object>", "the element object"},
@@ -1083,6 +1082,7 @@ void TestDocumentsThatNeedNothing() {
         "<picture><source srcset=x><p><img></p></picture><picture><source><source srcset=' '><img></picture>",
         "<link href=x><link rel=stylesheet><link rel=stylesheet href=' '><link rel=stylesheet disabled href=x><link rel=stylesheet type=text/plain href=x><link rel=stylesheet type='' href=x>",
         "<link rel=icon href=x><link rel='shortcut icon' href=x><link rel=canonical href=x><link rel=alternate href=x><link rel=dns-prefetch href=x>",
+        "<link rel=prefetch href=x><link rel=PREFETCH as=document href=x><link rel='prefetch icon' href=x>",
         "<script type=text/template><img src=x></script><script></script><noscript><img src=x></noscript>",
         "<template><img src=x><script>x()</script><p onclick=x><title>no</title></template>",
         "<svg><path d='\\' data-a='u\\72l(x)' font-family='\\61 image-set('/><text to=a>\\</text></svg><style>@font-face { src: local(a) }</style>",
@@ -1285,6 +1285,20 @@ void TestPreferencesDecideWhatStops() {
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
     WKPreferencesSetHTTPEquivEnabled(preferencesOf(scene), true);
     ExpectEvents(StoppedWhileShown([&] { scene.Load(refresh); }), "NKWebKit page load: a document with the http-equiv refresh not implemented", __LINE__);
+}
+
+void TestPrefetch() {
+    constexpr const char* html = "<title>x</title><link rel=Prefetch href=x>";
+    for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        Scene scene("prefetch");
+        const auto* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        scene.Load(html);
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+        WKPreferencesSetExperimentalFeatureForKey(preferences, true, Text("LinkPrefetchEnabled").Get());
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(html); }), "NKWebKit page load: a document with the element link not implemented", __LINE__);
+    }
 }
 
 void LoadBytes(const Scene& scene, std::string_view bytes, const char* type, const char* encoding) {
@@ -7131,6 +7145,7 @@ int main() {
     TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
+    TestPrefetch();
     TestNeedsThatDifferByVersion();
     TestInsecureFormActions();
     TestPreferencesDecideWhatStops();
