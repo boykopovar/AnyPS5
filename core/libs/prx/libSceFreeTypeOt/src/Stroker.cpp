@@ -296,8 +296,8 @@ public:
         const auto& source = Intact(stroker->borders[border]);
         GuestOutline target{};
         if (!outline || !GuestCopyIn_nid_no_patch(&target, outline, sizeof(target))) GuestFault_nid_no_patch(function);
-        const auto pointBase = static_cast<std::int16_t>(target.n_points);
-        const auto contourBase = static_cast<std::int16_t>(target.n_contours);
+        const auto pointBase = target.n_points;
+        const auto contourBase = target.n_contours;
         std::vector<std::uint8_t> tags(source.pointCount);
         std::vector<std::uint16_t> contours;
         for (std::uint32_t index = 0; index < source.pointCount; ++index) {
@@ -319,7 +319,7 @@ private:
     const char* function;
 
     template <typename T>
-    static bool Write(T* array, std::int16_t offset, const T* source, std::size_t count) {
+    static bool Write(T* array, std::uint16_t offset, const T* source, std::size_t count) {
         return count == 0 || (array && GuestCopyOut_nid_no_patch(array + offset, source, count * sizeof(T)));
     }
 

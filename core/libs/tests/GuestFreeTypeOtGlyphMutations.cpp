@@ -89,14 +89,15 @@ template <typename Function> void Resolve(Function& function, void* library, boo
 }
 
 struct Fixture {
-    std::vector<unsigned char> font = SquareGlyphFont('A', 700);
+    std::vector<unsigned char> font;
     GuestLibrary* library = nullptr;
     FreeType::GuestFaceRec* face = nullptr;
     FT_Library nativeLibrary = nullptr;
     FT_Face nativeFace = nullptr;
     const Exports& api;
 
-    explicit Fixture(const Exports& exports) : api(exports) {
+    explicit Fixture(const Exports& exports, int squares = 1) : api(exports) {
+        font = SquareGlyphFont('A', 700, false, nullptr, squares);
         Require(api.initFreeType(&library) == 0, "initialize guest library");
         Require(FT_Init_FreeType(&nativeLibrary) == 0, "initialize native library");
         Require(api.newMemoryFace(library, font.data(), static_cast<std::int64_t>(font.size()), 0, &face) == 0,
@@ -288,6 +289,17 @@ void TransformOptional(const Exports& ot, bool useMatrix, bool useDelta) {
     Require(ot.transform(guest, useMatrix ? &matrix : nullptr, useDelta ? &delta : nullptr) ==
                 FT_Glyph_Transform(native, useMatrix ? &nativeMatrix : nullptr, useDelta ? &nativeDelta : nullptr),
             "optional transform arguments match FreeType");
+    Matches(guest, native, fixture.library, false);
+    ot.doneGlyph(guest);
+    FT_Done_Glyph(native);
+}
+
+void LargeFirstBorderStroke(const Exports& ot) {
+    Fixture fixture(ot, 2100);
+    StrokerPair stroker(fixture);
+    auto [guest, native] = fixture.Glyph();
+    Require(ot.stroke(&guest, stroker.guest, 1) == FT_Glyph_Stroke(&native, stroker.native, 1), "large stroke error matches FreeType");
+    Require(reinterpret_cast<FT_OutlineGlyph>(native)->outline.n_points > 32767, "large stroke passes the signed 16-bit range");
     Matches(guest, native, fixture.library, false);
     ot.doneGlyph(guest);
     FT_Done_Glyph(native);
@@ -509,6 +521,7 @@ int main(int argc, char** argv) {
         StrokeGlyph(ot, 0);
         StrokeGlyph(ot, 1);
         StrokeGlyph(ot, 2);
+        LargeFirstBorderStroke(ot);
         for (const auto inside : {FT_Bool{0}, FT_Bool{1}}) {
             StrokeBorderGlyph(ot, inside, 0);
             StrokeBorderGlyph(ot, inside, 1);

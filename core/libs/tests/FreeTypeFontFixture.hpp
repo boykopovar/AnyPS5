@@ -21,7 +21,7 @@ static void PutAll16(std::vector<unsigned char>& out, std::initializer_list<int>
 }
 
 static std::vector<unsigned char> SquareGlyphFont(std::uint32_t codepoint, int width, bool symbolMap = false,
-                                                 const std::vector<unsigned char>* gasp = nullptr) {
+                                                 const std::vector<unsigned char>* gasp = nullptr, int squares = 1) {
     std::vector<unsigned char> head;
     Put32(head, 0x00010000u);
     Put32(head, 0x00010000u);
@@ -33,13 +33,40 @@ static std::vector<unsigned char> SquareGlyphFont(std::uint32_t codepoint, int w
     PutAll16(hhea, {800, -200, 0, width, 0, 0, width, 1, 0, 0, 0, 0, 0, 0, 0, 2});
     std::vector<unsigned char> maxp;
     Put32(maxp, 0x00010000u);
-    PutAll16(maxp, {2, 4, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0});
+    PutAll16(maxp, {2, 4 * squares, squares, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0});
     std::vector<unsigned char> hmtx;
     PutAll16(hmtx, {width, 0, width, 100});
     std::vector<unsigned char> glyf;
-    PutAll16(glyf, {1, 100, 0, width - 100, 700, 3, 0});
-    glyf.insert(glyf.end(), {1, 1, 1, 1});
-    PutAll16(glyf, {100, 0, width - 200, 0, 0, 700, 0, -700});
+    if (squares == 1) {
+        PutAll16(glyf, {1, 100, 0, width - 100, 700, 3, 0});
+        glyf.insert(glyf.end(), {1, 1, 1, 1});
+        PutAll16(glyf, {100, 0, width - 200, 0, 0, 700, 0, -700});
+    } else {
+        constexpr int columns = 46;
+        const int rows = (squares + columns - 1) / columns;
+        PutAll16(glyf, {squares, 0, 0, columns * 150, rows * 150});
+        for (int i = 0; i < squares; ++i) PutAll16(glyf, {4 * i + 3});
+        PutAll16(glyf, {0});
+        glyf.insert(glyf.end(), static_cast<std::size_t>(4 * squares), static_cast<unsigned char>(1));
+        std::vector<int> xs;
+        std::vector<int> ys;
+        for (int i = 0; i < squares; ++i) {
+            const int x = (i % columns) * 150;
+            const int y = (i / columns) * 150;
+            xs.insert(xs.end(), {x, x + 100, x + 100, x});
+            ys.insert(ys.end(), {y, y, y + 100, y + 100});
+        }
+        int previous = 0;
+        for (const int x : xs) {
+            PutAll16(glyf, {x - previous});
+            previous = x;
+        }
+        previous = 0;
+        for (const int y : ys) {
+            PutAll16(glyf, {y - previous});
+            previous = y;
+        }
+    }
     std::vector<unsigned char> loca;
     PutAll16(loca, {0, 0, static_cast<int>(glyf.size() / 2)});
     std::vector<unsigned char> cmap;
