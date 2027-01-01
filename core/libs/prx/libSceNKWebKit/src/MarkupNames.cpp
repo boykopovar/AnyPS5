@@ -56,6 +56,7 @@
 #include "prx/libSceNKWebKit/src/MarkupNames.hpp"
 
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -170,6 +171,9 @@ const LookupTables& GetLookupTables() {
     return *tables;
 }
 
+struct HaveNameTablesEndedTag;
+using HaveNameTablesEnded = HostThreadSlot<bool, HaveNameTablesEndedTag>;
+
 struct NameTables {
     std::vector<String> tagNames;
     std::unordered_map<const StringImpl*, TagName> tagsByAtom;
@@ -189,16 +193,37 @@ struct NameTables {
         }
         names.resize(std::size(NodeNames));
     }
+
+    ~NameTables() {
+        HaveNameTablesEnded::Set(true);
+    }
 };
 
+struct LateNameTablesTag;
+using LateNameTables = HostThreadSlot<NameTables*, LateNameTablesTag>;
+
 NameTables& GetNameTables() {
-    return HostThreadLocal<NameTables, NameTables>();
+    if (!HaveNameTablesEnded::Get()) return HostThreadLocal<NameTables, NameTables>();
+    if (!LateNameTables::Get()) LateNameTables::Set(new NameTables);
+    return *LateNameTables::Get();
+}
+
+bool AreSameAtoms(const StringImpl* left, const StringImpl* right) {
+    return left == right || (HaveNameTablesEnded::Get() && WtfAbi::EqualStrings(left, right));
+}
+
+TagName FindTagByText(const StringImpl* localName) {
+    const auto& names = GetNameTables().tagNames;
+    for (std::size_t index = 1; index < FirstSharedSvgElement; ++index) {
+        if (WtfAbi::EqualStrings(names[index].impl, localName)) return static_cast<TagName>(index);
+    }
+    return TagName::Unknown;
 }
 
 }
 
 bool NamesMatch(const WebCore::QualifiedNameImpl& left, const WebCore::QualifiedNameImpl& right) {
-    return &left == &right || (left.m_localName == right.m_localName && left.m_namespace == right.m_namespace);
+    return &left == &right || (AreSameAtoms(left.m_localName, right.m_localName) && AreSameAtoms(left.m_namespace, right.m_namespace));
 }
 
 TagName FindTagName(std::u16string_view lowercaseName) {
@@ -237,7 +262,7 @@ Namespace FindNamespace(const StringImpl* namespaceURI) {
     if (!namespaceURI) return Namespace::None;
     const auto& uris = GetNameTables().namespaceURIs;
     for (std::size_t index = static_cast<std::size_t>(Namespace::HTML); index < uris.size(); ++index) {
-        if (uris[index].impl == namespaceURI) return static_cast<Namespace>(index);
+        if (AreSameAtoms(uris[index].impl, namespaceURI)) return static_cast<Namespace>(index);
     }
     return Namespace::Unknown;
 }
@@ -245,7 +270,8 @@ Namespace FindNamespace(const StringImpl* namespaceURI) {
 ElementName FindElementName(const WebCore::QualifiedNameImpl& name) {
     const auto& tags = GetNameTables().tagsByAtom;
     const auto found = tags.find(name.m_localName);
-    return found == tags.end() ? ElementName::Unknown : ElementNameForTag(FindNamespace(name.m_namespace), found->second);
+    if (found == tags.end() && !HaveNameTablesEnded::Get()) return ElementName::Unknown;
+    return ElementNameForTag(FindNamespace(name.m_namespace), found == tags.end() ? FindTagByText(name.m_localName) : found->second);
 }
 
 const String& NamespaceURI(Namespace nodeNamespace) {
