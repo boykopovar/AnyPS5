@@ -1,7 +1,7 @@
-import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
+import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, padButtons, typesForAction, wheelValues} from './mapping.js';
 import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
-import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
+import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, splitMode, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
 import {createDropdown} from './dropdown.js';
 
@@ -366,10 +366,9 @@ function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
     const types = typesForAction(entry.action);
-    const typeChoices = entry.mode === 'TURBO'
-        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
-        : types;
-    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
+    if (padButtons.has(entry.action)) types.push('TURBO KEY', 'TURBO MOUSE');
+    const selected = entry.mode ? `${entry.mode} ${entry.type}` : entry.type;
+    const type = selectControl(t('typeLabel', {binding: label}), types, selected);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -389,13 +388,17 @@ function renderBinding(entry, position) {
         (action.hidden ? byId('search') : remaining).focus();
     });
     type.select.addEventListener('change', () => {
-        if (entry.type === type.select.value) return;
-        entry.type = type.select.value;
-        entry.value = '';
-        const next = renderBindingValue(entry, valueLabel);
-        value.replaceWith(next);
-        value = next;
-        capture.disabled = entry.type !== 'KEY';
+        const {mode, rest} = splitMode(type.select.value);
+        if (mode) entry.mode = mode;
+        else delete entry.mode;
+        if (entry.type !== rest) {
+            entry.type = rest;
+            entry.value = '';
+            const next = renderBindingValue(entry, valueLabel);
+            value.replaceWith(next);
+            value = next;
+            capture.disabled = entry.type !== 'KEY';
+        }
         updateOutput();
     });
     row.append(type.element, value, capture, remove);

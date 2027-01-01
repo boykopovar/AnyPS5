@@ -39,6 +39,12 @@ class MockElement extends EventTarget {
         this.children = [];
         this.append(...nodes);
     }
+    replaceWith(next) {
+        const parent = this.parentElement;
+        parent.children[parent.children.indexOf(this)] = next;
+        next.parentElement = parent;
+        this.parentElement = null;
+    }
     focus() {
         this.focused = true;
         document.activeElement = this;
@@ -1050,13 +1056,49 @@ test('a chord search result stays visible while changing its buttons in the open
     assert.equal(document.activeElement, search);
 });
 
-test('imported Turbo bindings show their mode and offer only compatible types', async t => {
+test('new pad bindings can switch Turbo on and off without losing the key or mouse button', async t => {
+    const app = await setup(t, 'edit-turbo');
+    const cross = () => app.get('mappings').querySelector('[data-action="Cross"]');
+    cross().querySelector('.add-binding').click();
+    const row = cross().querySelector('.binding');
+    const [type, key] = row.querySelectorAll('select');
+    assert.deepEqual(type.children.slice(1).map(option => option.value), ['KEY', 'MOUSE', 'WHEEL', 'TURBO KEY', 'TURBO MOUSE']);
+    changeValue(key, 'V');
+    changeValue(type, 'TURBO KEY');
+    assert.equal(app.get('preview').value, 'Cross = TURBO KEY:V\n');
+    changeValue(type, 'KEY');
+    assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
+    changeValue(type, 'TURBO MOUSE');
+    assert.equal(app.get('download').disabled, true);
+    changeValue(row.querySelectorAll('select')[1], 'Right');
+    assert.equal(app.get('preview').value, 'Cross = TURBO MOUSE:Right\n');
+    changeValue(type, 'MOUSE');
+    assert.equal(app.get('preview').value, 'Cross = MOUSE:Right\n');
+    changeValue(type, 'TURBO MOUSE');
+    assert.equal(app.get('preview').value, 'Cross = TURBO MOUSE:Right\n');
+    changeValue(type, 'WHEEL');
+    assert.equal(app.get('download').disabled, true);
+    changeValue(row.querySelectorAll('select')[1], 'Up');
+    assert.equal(app.get('preview').value, 'Cross = WHEEL:Up\n');
+});
+
+test('stick directions and emulator shortcuts have no Turbo choices', async t => {
+    const app = await setup(t, 'turbo-unavailable');
+    await app.importFile('anyps5-input.ini', 'LeftStickLeft = KEY:J\nScreenshot = PAD:Cross\n');
+    const rows = app.get('mappings').querySelectorAll('.binding');
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+        assert.ok(!row.querySelector('select').children.some(option => option.value.startsWith('TURBO')));
+    }
+});
+
+test('imported Turbo bindings keep their mode during value edits', async t => {
     const app = await setup(t, 'import-turbo');
     await app.importFile('anyps5-input.ini', 'Cross = KEY:F\nCross = TURBO KEY:F\n');
     const [held, turbo] = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('.binding');
     const [type, value] = turbo.querySelectorAll('select');
-    assert.deepEqual(type.children.slice(1).map(option => [option.value, option.textContent]),
-        [['KEY', 'TURBO KEY'], ['MOUSE', 'TURBO MOUSE']]);
+    assert.equal(type.value, 'TURBO KEY');
+    assert.ok(!type.children.some(option => option.value === 'TURBO WHEEL'));
     assert.equal(turbo.querySelector('.dropdown-value').textContent, 'TURBO KEY');
     assert.equal(held.querySelector('.dropdown-value').textContent, 'KEY');
     assert.ok(held.querySelector('select').children.some(option => option.value === 'WHEEL'));
