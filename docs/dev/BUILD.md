@@ -33,7 +33,16 @@ ctest --test-dir build-relinker -R "^guest_import_audit" --no-tests=error --outp
 
 ## Fuzzing
 
-`ANYPS5_BUILD_FUZZERS` builds `relinker_conversion_fuzzer`, a libFuzzer target that runs the whole conversion on its input, as the web converter does. It requires `ANYPS5_RELINKER_ONLY`, Clang on Linux and the compiler-rt sanitizer runtimes (`libclang-rt-18-dev` on Ubuntu 24.04). Every target is built with AddressSanitizer and UndefinedBehaviorSanitizer, without `-fsanitize=function`: that check reads a signature before the target of every indirect call and faults on the generated code the codegen tests call. The first input byte selects the target system (modulo 3: Linux, Windows, macOS), bit 2 `--to-intel` and the byte shifted right by 3, modulo 3, the `unused-filter` level; the remaining bytes are the executable. A conversion that throws a `std::exception` is a rejected input; a sanitizer report, an abort or a timeout is a finding.
+`ANYPS5_BUILD_FUZZERS` builds the relinker's libFuzzer targets. It requires `ANYPS5_RELINKER_ONLY`, Clang on Linux and the compiler-rt sanitizer runtimes (`libclang-rt-18-dev` on Ubuntu 24.04). Every target is built with AddressSanitizer and UndefinedBehaviorSanitizer, without `-fsanitize=function`: that check reads a signature before the target of every indirect call and faults on the generated code the codegen tests call. A `std::exception` is a rejected input; a sanitizer report, an abort or a timeout is a finding.
+
+| Target | Input | Seeds |
+| --- | --- | --- |
+| `relinker_conversion_fuzzer` | An executable, converted as the web converter does. The first byte selects the target system (modulo 3: Linux, Windows, macOS), bit 2 `--to-intel` and the byte shifted right by 3, modulo 3, the `unused-filter` level. | `--fuzzer conversion`, the default |
+| `relinker_guest_module_fuzzer` | A guest module, converted next to a fixed executable. The first byte selects the target system and `--to-intel` as above, bit 3 `--function-symbol-roots` and bit 4 `--trap-sdk-syscall-stubs`. | `--fuzzer guest-module` |
+| `relinker_self_reader_fuzzer` | A SELF container, without a selector byte. It aborts when the measured and the unwrapped size differ, or when the unwrapped ELF has a loadable segment that is not congruent to its alignment. | `--fuzzer self-reader` |
+| `relinker_elf_reader_fuzzer` | An ELF file, without a selector byte, read through its headers, segments, dynamic tags and address translation. | `relinker_fuzz_seeds <directory>`, built with it |
+| `relinker_elf_parser_fuzzer` | As `relinker_elf_reader_fuzzer`, and translates an address taken from the input. Only a `RelinkerException` is a rejected input. | `relinker_fuzz_seeds <directory>` |
+| `relinker_unwind_descriptor_fuzzer` | An ignored byte, then an ELF file whose exception tables are read, or the bytes of the tables. Only a `RelinkerException` is a rejected input. | `--fuzzer conversion` |
 
 ```sh
 cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DANYPS5_RELINKER_ONLY=ON -DANYPS5_BUILD_FUZZERS=ON -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -42,7 +51,7 @@ python3 tools/relinker_fuzz_seeds.py build-fuzz/fuzz-corpus
 build-fuzz/tests/relinker_conversion_fuzzer build-fuzz/fuzz-corpus -fork=2 -max_total_time=1200 -timeout=20
 ```
 
-`relinker_fuzz_seeds.py` writes the executables built by the relinker's Python tests as seeds, one per target system. With `BUILD_TESTING=ON`, CTest runs 20000 inputs from an empty corpus as `relinker_conversion_fuzzer`. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one with `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
+`relinker_fuzz_seeds.py` writes the executables and guest modules built by the relinker's Python tests as seeds: one per target system and one with `--to-intel`, or one per selector configuration with `--all-configurations`. SELF seeds wrap each of them in both container formats. With `BUILD_TESTING=ON`, CTest runs each target for 5000 to 20000 inputs, `relinker_guest_module_fuzzer`, `relinker_self_reader_fuzzer` and `relinker_elf_reader_fuzzer` from their seeds and the others from an empty corpus. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one by passing it to its target, such as `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
 
 `tools/relinker_seed_manifest.py <corpus>` describes each file of a flat fuzz corpus as one JSON object: its name, its size, the SHA-256 of its content and its first byte, which selects the target system.
 The JSON has a `seeds` array in filename order. An empty seed has a null `selector`. The corpus must be a flat directory
@@ -613,6 +622,8 @@ Six tests with the driver's Vulkan device set a REWIND control word only after t
 
 `tools/frame_capture_minimize.py` shrinks a frame capture from `--capture` while a replay failure stays reproducible. It runs `--replay` on the capture first, `--confirm-runs` times (at least 2), to make sure the failure reproduces, then tries removing calls and chunks of the capture with the `--filter` program and keeps a removal only when the replay still matches `--match-regex` in its output and exits with `--expect-exit-code`. It stops after `--max-trials` replays (default 1000); `--replay-arg` passes an extra argument to the replay (`{trial_dir}` expands to a fresh folder per run). The result is written to `--output`, which must not exist yet.
 
+For a display regression where both builds replay successfully, use `--reference-replay BASELINE --match-display N` in place of `--match-regex` and `--expect-exit-code`. Choose `N` from the different `replay-N.bmp` files produced with `--frames`. These files represent display buffers at the end of replay. The minimizer runs both executables with `--strict --no-synthesize` for each confirmation. Both must produce the chosen bitmap with the original dimensions and contents for their build. A different mismatch, a missing bitmap or a replay failure rejects the trial. Each executable must load the libraries for its own build. Shared `--replay-arg` values apply to both builds, with a separate `{trial_dir}` for each. The replay timeout applies separately to each run.
+
 Repeat `--replay-arg` once for each argument. Use the equals form for flags, for example
 `--replay-arg=--frames --replay-arg='{trial_dir}/frames'`. The placeholder keeps replay output in the current trial's directory.
 
@@ -832,6 +843,19 @@ ctest --test-dir build/register-context --output-on-failure
 
 On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build also registers these tests. Apple silicon runs the x86-64 tests through Rosetta. They cover the unwinder's register transfer, not the complete macOS runtime or guest exception handling.
 
+
+## Offline compute pipeline warming
+
+Build `agc_pipeline_warm` in the full build and pass the shader cache root used when recording the pipeline journal.
+
+```sh
+cmake --build build --target agc_pipeline_warm
+build/core/libs/prx/libSceAgcDriver/agc_pipeline_warm --cache-root /path/to/cache
+```
+
+Use the same GPU, shader cache key and runtime switches used to record the journal. The tool opens the journal the driver would write under those switches: `pipelines.journal`, or `pipelines-<hash>.journal` with `APS5_RUNTIME_DESCRIPTOR_FIELDS=1`; both can exist side by side. Set `--dry-run` to list the compute recipes without compiling, or `--probe` to ask the Vulkan driver which recipes require compilation. On Windows, prepend `build/core/libs/libs/unpatched` to `PATH` before launching `agc_pipeline_warm.exe`.
+
+The tool reserves host memory before launching, cancels remaining work when available memory drops below the stop threshold and terminates if memory drops below the kill threshold. On macOS, the tool checks its physical memory footprint before warming and the watchdog samples it every 200 ms. The tool terminates if a sample exceeds `--memory-cap-mib`. On Windows the cap is the memory limit of the tool's job object, so `--no-job` runs without a cap and refuses `--memory-cap-mib`. `--help` lists the limits, worker count and exit codes. Run the tool while the workload that uses the cache is stopped.
 
 ## Build inspection tools
 

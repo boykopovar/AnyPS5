@@ -2887,6 +2887,16 @@ void Recorder::ensureOpen() {
     }
 }
 
+void Recorder::noteQueuedStore(std::uint64_t address, std::uint64_t end) {
+    if (address == 0) return;
+    if (address < queuedStoreBegin.load(std::memory_order_relaxed)) queuedStoreBegin.store(address, std::memory_order_release);
+    if (end > queuedStoreEnd.load(std::memory_order_relaxed)) queuedStoreEnd.store(end, std::memory_order_release);
+}
+
+bool Recorder::QueuedStoreMayOverlap(std::uint64_t address, std::size_t bytes) const {
+    return address < queuedStoreEnd.load(std::memory_order_acquire) && queuedStoreBegin.load(std::memory_order_acquire) < address + bytes;
+}
+
 void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const std::byte> bytes, std::uint64_t address) {
     if (bytes.empty()) return;
     ensureOpen();
@@ -2908,11 +2918,13 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
             }
             if (offset == lastEnd && last.bytes.size() + bytes.size() <= 65536) {
                 last.bytes.insert(last.bytes.end(), bytes.begin(), bytes.end());
+                noteQueuedStore(last.address, last.End());
                 storesJoined.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
         }
         run.queued.push_back({buffer, offset, std::vector<std::byte>(bytes.begin(), bytes.end()), address});
+        noteQueuedStore(address, run.queued.back().End());
         return;
     }
     // A label says the work before it is done: the queued key stores (results of that work) land
@@ -2992,6 +3004,8 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         if (!run.queued.empty()) LandAllResidentOwed(*this, ResidentOwed::Landing::Label);
         auto stores = std::move(run.queued);
         run.queued.clear();
+        queuedStoreBegin.store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_release);
+        queuedStoreEnd.store(0, std::memory_order_release);
         open->queuedDumps = 0;
         if (stores.empty()) return false;
         // A label says the work before it is done: the queued key stores (results of that work)
@@ -3337,6 +3351,7 @@ void Recorder::CountPresent() {
     }
     submissionsAtPresent.store(submissionSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
     ReferenceStorage::Shared().ReleaseIdle();
+    ReleaseIdleUploadCopy();
 }
 
 std::uint64_t Recorder::Presents() {
@@ -4236,6 +4251,7 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
             queued.dumpTarget = target;
             queued.dumpSegments = static_cast<std::uint32_t>(pendingSamples.size());
             queued.dumpBlocks = blocks;
+            noteQueuedStore(address, queued.End());
             ++open->queuedDumps;
             dumpsQueued.fetch_add(1, std::memory_order_relaxed);
             return true;

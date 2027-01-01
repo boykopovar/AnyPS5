@@ -103,6 +103,19 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_exact_diagnostic_totals_for_whole_float_counts(self):
+        report = self.report("stop-none.json")
+        maximum = 2 ** 53 - 1
+        for counts in ((float(maximum), 2), (maximum, 2.0)):
+            with self.subTest(counts=counts):
+                report["missing"]["functions"] = [{"name": f"f{i}", "calls": n} for i, n in enumerate(counts)]
+                report["shaders"]["unsupported"] = [{"opcode": f"op{i}", "count": n} for i, n in enumerate(counts)]
+                summary = render(report)
+                self.assertIn(f"Missing functions: {maximum + 2} calls across 2 functions", summary)
+                self.assertIn(f"Unsupported shader instructions: {maximum + 2} occurrences across 2 instructions", summary)
+                self.assertIn(f"f0 ({maximum} calls)", summary)
+                self.assertIn("op1 (2 occurrences)", summary)
+
     def test_summary_lists_graphics_warnings(self):
         report = self.report("stop-none.json")
         summary = render(report)
@@ -117,6 +130,35 @@ class RunReportSummaryTests(unittest.TestCase):
             report["graphics"] = malformed
             with self.assertRaises(ValueError):
                 render(report)
+
+    def test_graphics_warning_kinds_count_distinct_ids(self):
+        report = self.report("stop-none.json")
+        report["graphics"]["warnings"] = [
+            {"id": "draw-skipped", "count": 3, "firstSeconds": 0.5},
+            {"id": "draw-skipped", "count": 1, "firstSeconds": 2},
+        ]
+        lines = render(report).splitlines()
+        self.assertIn("Graphics warnings: 1 kind", lines)
+        self.assertIn("  - draw-skipped (3 times, first after 0.5 seconds)", lines)
+        self.assertIn("  - draw-skipped (1 time, first after 2 seconds)", lines)
+
+    def test_graphics_warning_counts_and_times(self):
+        report = self.report("stop-none.json")
+        for first in (1, 1.0):
+            with self.subTest(first=first):
+                report["graphics"]["warnings"] = [{"id": "draw-skipped", "count": 1.0, "firstSeconds": first}]
+                self.assertIn("  - draw-skipped (1 time, first after 1 second)", render(report))
+        for first in (-0.25, True, None):
+            with self.subTest(first=first):
+                report["graphics"]["warnings"] = [{"id": "draw-skipped", "firstSeconds": first}]
+                self.assertIn("  - draw-skipped (unknown times, first after unknown seconds)", render(report))
+
+    def test_unknown_graphics_counts(self):
+        report = self.report("stop-none.json")
+        report["graphics"]["warnings"] = [{"id": "draw-skipped", "count": 0, "firstSeconds": 0}, {}]
+        summary = render(report)
+        self.assertIn("Graphics warnings: unknown kinds", summary)
+        self.assertIn("  - draw-skipped (unknown times, first after 0 seconds)", summary)
 
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
@@ -153,6 +195,22 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Rendering: 1 frame", summary)
         self.assertNotIn("average FPS", summary)
 
+    def test_whole_frame_counts_preserve_rendering_statistics(self):
+        report = self.report("stop-none.json")
+        expected = render(report)
+        report["run"]["framesPresented"] = 12580.0
+        self.assertEqual(render(report), expected)
+
+    def test_frame_times_require_two_presented_frames(self):
+        report = self.report("stop-none.json")
+        report["run"].update(frameMs={"p50": 10, "p90": 15, "p99": 20}, longestFrameMs=30)
+        for frames in (0, 1, 1.0, None, -1, 2.5, True):
+            with self.subTest(frames=frames):
+                report["run"]["framesPresented"] = frames
+                summary = render(report)
+                self.assertNotIn("Frame times:", summary)
+                self.assertNotIn("average FPS", summary)
+
     def test_cli_rejects_malformed_collected_diagnostic_lists(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"
@@ -177,6 +235,37 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Warning: recovered report", summary)
         self.assertIn("Warning: one or more observations were dropped", summary)
         self.assertIn("Warning: one or more diagnostic lists were truncated", summary)
+
+    def test_truncation_warnings_accept_whole_counts(self):
+        for key in ("functions", "unsupported", "imageFormats", "descriptors"):
+            with self.subTest(key=key):
+                report = self.report("stop-none.json")
+                report["truncated"][key] = 1.0
+                summary = render(report)
+                self.assertIn("Warning: one or more diagnostic lists were truncated", summary)
+                report["truncated"][key] = 1
+                self.assertEqual(render(report), summary)
+
+    def test_truncation_warnings_ignore_invalid_counts(self):
+        report = self.report("stop-none.json")
+        for value in (0.0, -1, True, 0.5, "1", float("inf")):
+            with self.subTest(value=value):
+                report["truncated"]["imageFormats"] = value
+                self.assertNotIn("Warning: one or more diagnostic lists were truncated", render(report))
+
+    def test_truncated_diagnostics_do_not_claim_complete_totals(self):
+        report = self.report("stop-none.json")
+        report["truncated"].update(functions=2, unsupported=1)
+        summary = render(report)
+        self.assertIn("Missing functions: no entries retained", summary)
+        self.assertIn("  - 2 additional functions omitted", summary)
+        self.assertIn("Unsupported shader instructions: no entries retained", summary)
+        self.assertIn("  - 1 additional instruction omitted", summary)
+        report["missing"]["functions"] = [{"calls": 3}]
+        report["shaders"]["unsupported"] = [{"count": 3}, {"count": 1}]
+        summary = render(report)
+        self.assertIn("Missing functions: 3 calls across 1 retained function", summary)
+        self.assertIn("Unsupported shader instructions: 4 occurrences across 2 retained instructions", summary)
 
     def test_rejects_non_boolean_run_lifecycle_flags(self):
         for flag in ("recovered", "incomplete"):
@@ -271,6 +360,41 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertIn("Unsupported shader instructions: unknown occurrences across 2 instructions", summary)
         self.assertNotIn("\x1b", summary)
 
+    def test_unavailable_diagnostic_counts_are_not_zero(self):
+        report = self.report("stop-none.json")
+        for count in (None, 0, -1, True, 1.5):
+            with self.subTest(count=count):
+                function = {"library": "fixture", "name": "f"}
+                instruction = {"encoding": "fixture", "opcode": "op"}
+                if count is not None:
+                    function["calls"] = instruction["count"] = count
+                report["missing"]["functions"] = [{"calls": 2}, function]
+                report["shaders"]["unsupported"] = [{"count": 2}, instruction]
+                summary = render(report)
+                self.assertIn("Missing functions: unknown calls across 2 functions", summary)
+                self.assertIn("fixture::f (unknown calls)", summary)
+                self.assertIn("Unsupported shader instructions: unknown occurrences across 2 instructions", summary)
+                self.assertIn("fixture: op (unknown occurrences)", summary)
+
+    def test_missing_lists_do_not_report_zero_observations(self):
+        report = self.report("stop-none.json")
+        del report["missing"]["functions"], report["shaders"]["unsupported"]
+        summary = render(report)
+        self.assertIn("Missing functions: unavailable", summary)
+        self.assertIn("Unsupported shader instructions: unavailable", summary)
+        report["missing"]["functions"] = []
+        report["shaders"]["unsupported"] = []
+        summary = render(report)
+        self.assertIn("Missing functions: 0 calls across 0 functions", summary)
+        self.assertIn("Unsupported shader instructions: 0 occurrences across 0 instructions", summary)
+
+    def test_shader_counts_distinguish_missing_from_zero(self):
+        report = self.report("stop-none.json")
+        del report["shaders"]["compiled"], report["shaders"]["failed"]
+        self.assertIn("Shaders: unknown compiled, unknown failures", render(report))
+        report["shaders"].update(compiled=0.0, failed=0.0)
+        self.assertIn("Shaders: 0 compiled, 0 failures", render(report))
+
     def test_rejects_non_boolean_coverage_flags(self):
         for flag in ("milestones", "missing", "shaders", "unsupported"):
             for value in ("false", "true", 0, 1, None, []):
@@ -302,6 +426,8 @@ class RunReportSummaryTests(unittest.TestCase):
         report = self.report("stop-missing-function.json")
         report["anyps5"] = {"release": "v0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567", "modified": False}
         report["stop"]["source"] = "core/libs/prx/libSceNpTrophy/Export.cpp:42"
+        report["run"].update(stage="presents", framesPresented=301, averageFps=60, fpsWindowSeconds=5)
+        report["run"]["milestones"]["firstPresent"] = 22
         report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
         report["run"]["longestFrameMs"] = 41.2
         report["run"]["redZone"] = {"leaves": 760, "unframed": 6, "imagesWithoutBounds": 1}
