@@ -1,4 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <atomic>
@@ -11,14 +13,14 @@
 #include <dlfcn.h>
 #include <thread>
 #include <source_location>
-#include <pthread.h>
+#include <semaphore.h>
 
 namespace {
 struct Event { std::size_t args; const void* argp; };
 std::array<Event, 8> events{};
 std::atomic<unsigned> count{0};
 std::atomic<bool> entered{false}, releaseEntry{false};
-bool concurrent = false, reentrant = false;
+bool concurrent = false, reentrant = false, exitInit = false;
 thread_local bool isLifecycleWaiter = false;
 std::atomic<bool> waiterObserved{false};
 std::atomic<unsigned> waiterReturns{0};
@@ -31,12 +33,12 @@ void Require(bool ok, const std::source_location& where = std::source_location::
 }
 }
 
-extern "C" int pthread_cond_wait(pthread_cond_t* condition, pthread_mutex_t* mutex) {
-    using Wait = int (*)(pthread_cond_t*, pthread_mutex_t*);
-    static const auto actual = reinterpret_cast<Wait>(::dlsym(RTLD_NEXT, "pthread_cond_wait"));
+extern "C" int sem_wait(sem_t* semaphore) {
+    using Wait = int (*)(sem_t*);
+    static const auto actual = reinterpret_cast<Wait>(::dlsym(RTLD_NEXT, "sem_wait"));
     Require(actual != nullptr);
     if (isLifecycleWaiter) waiterObserved.store(true, std::memory_order_release);
-    const int result = actual(condition, mutex);
+    const int result = actual(semaphore);
     if (isLifecycleWaiter) waiterReturns.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
@@ -49,20 +51,36 @@ extern "C" void APS5_VABI RecordArgs(std::size_t args, const void* argp) {
         reentrantHandle = sceKernelLoadStartModule(modulePath, 0, nullptr, 0, nullptr, nullptr);
         Require(reentrantHandle > 0 && count.load() == 1);
     }
-    if (index == 0 && concurrent) {
+    if (index == 0 && (concurrent || exitInit)) {
         entered.store(true, std::memory_order_release);
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!releaseEntry.load(std::memory_order_acquire)) {
             Require(std::chrono::steady_clock::now() < limit);
             std::this_thread::yield();
         }
+        if (exitInit) scePthreadExit(nullptr);
     }
+}
+
+struct ExitInitArgs {
+    const char* path = nullptr;
+    std::size_t size = 0;
+    const void* ptr = nullptr;
+    int* result = nullptr;
+    std::int32_t handle = -1;
+};
+
+void* APS5_VABI LoadForExitInit(void* opaque) {
+    auto& state = *static_cast<ExitInitArgs*>(opaque);
+    state.handle = sceKernelLoadStartModule(state.path, state.size, state.ptr, 0, nullptr, state.result);
+    return nullptr;
 }
 
 int main(int argc, char** argv) {
     Require(argc == 3);
     concurrent = std::strcmp(argv[2], "concurrent") == 0;
     reentrant = std::strcmp(argv[2], "reentrant") == 0;
+    exitInit = std::strcmp(argv[2], "exit-init") == 0;
     modulePath = argv[1];
     void* preload = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!preload) std::fprintf(stderr, "%s\n", ::dlerror());
@@ -77,6 +95,42 @@ int main(int argc, char** argv) {
     const void* requestedPointer = zeroStart ? nullptr : &payload;
     int result = -1;
     std::int32_t first = -1, second = -1;
+    if (exitInit) {
+        ExitInitArgs state{argv[1], requestedSize, requestedPointer, &result, -1};
+        Pthread firstThread = nullptr;
+        Require(scePthreadCreate(&firstThread, nullptr, LoadForExitInit, &state, "exit_init_loader") == 0);
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!entered.load(std::memory_order_acquire)) {
+            Require(std::chrono::steady_clock::now() < limit);
+            std::this_thread::yield();
+        }
+        std::atomic<bool> secondDone{false};
+        std::thread two([&] {
+            isLifecycleWaiter = true;
+            second = sceKernelLoadStartModule(argv[1], 0, nullptr, 0, nullptr, nullptr);
+            isLifecycleWaiter = false;
+            secondDone.store(true, std::memory_order_release);
+        });
+        while (!waiterObserved.load(std::memory_order_acquire)) {
+            Require(std::chrono::steady_clock::now() < limit);
+            std::this_thread::yield();
+        }
+        Require(count.load() == 1);
+        releaseEntry.store(true, std::memory_order_release);
+        Require(scePthreadJoin(firstThread, nullptr) == 0);
+        while (!secondDone.load(std::memory_order_acquire)) {
+            Require(std::chrono::steady_clock::now() < limit);
+            std::this_thread::yield();
+        }
+        two.join();
+        const auto third = sceKernelLoadStartModule(argv[1], 0, nullptr, 0, nullptr, nullptr);
+        Require(waiterReturns.load() > 0);
+        Require(second == static_cast<std::int32_t>(0x80020002));
+        Require(third == static_cast<std::int32_t>(0x80020002));
+        std::fprintf(stderr, "exit-init: second=0x%x third=0x%x waiterReturns=%u\n",
+            static_cast<unsigned>(second), static_cast<unsigned>(third), waiterReturns.load());
+        return 0;
+    }
     if (concurrent) {
         std::thread one([&] { first = sceKernelLoadStartModule(argv[1], requestedSize, requestedPointer, 0, nullptr, &result); });
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);

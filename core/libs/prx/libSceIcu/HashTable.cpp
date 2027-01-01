@@ -28,6 +28,7 @@
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -92,7 +93,11 @@ void StoreGuestValue(T* destination, const T& value, const char* caller) {
 
 void RequireGuestWritable(void* destination, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
     errno = savedErrno;
     if (!writable) GuestFault_nid_no_patch(caller);
 }
@@ -179,6 +184,23 @@ UHashtable* Create(UHashFunction keyHash, UKeyComparator keyComp, UValueComparat
         return nullptr;
     }
     return result;
+}
+
+template <typename TOperation>
+UHashtable* WithStatus(std::int32_t* status, const char* caller, TOperation operation) {
+    Icu::RequireStatus(status);
+    const auto incoming = CopyGuestValue(status, caller);
+    auto outgoing = incoming;
+    auto* const result = operation(&outgoing);
+    if (outgoing != incoming) StoreGuestValue(status, outgoing, caller);
+    return result;
+}
+
+UHashtable* InitCallerTable(UHashtable* result, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t primeIndex, std::int32_t* status, const char* caller) {
+    return WithStatus(status, caller, [&](std::int32_t* local) {
+        if (*local <= 0) RequireGuestWritable(Required(result), sizeof(*result), caller);
+        return Init(result, keyHash, keyComp, valueComp, primeIndex, local);
+    });
 }
 
 std::int32_t PrimeIndexFor(std::int32_t size) {
@@ -304,19 +326,19 @@ std::int8_t CompareStrings(UHashTok key1, UHashTok key2, Equal equal) {
 extern "C" {
 
 UHashtable* APS5_VABI uhash_open_nid_postfix(UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status) {
-    return Create(keyHash, keyComp, valueComp, DefaultPrimeIndex, status);
+    return WithStatus(status, __func__, [&](std::int32_t* local) { return Create(keyHash, keyComp, valueComp, DefaultPrimeIndex, local); });
 }
 
 UHashtable* APS5_VABI uhash_openSize_nid_postfix(UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t size, std::int32_t* status) {
-    return Create(keyHash, keyComp, valueComp, PrimeIndexFor(size), status);
+    return WithStatus(status, __func__, [&](std::int32_t* local) { return Create(keyHash, keyComp, valueComp, PrimeIndexFor(size), local); });
 }
 
 UHashtable* APS5_VABI uhash_init_nid_postfix(UHashtable* fillinResult, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status) {
-    return Init(fillinResult, keyHash, keyComp, valueComp, DefaultPrimeIndex, status);
+    return InitCallerTable(fillinResult, keyHash, keyComp, valueComp, DefaultPrimeIndex, status, __func__);
 }
 
 UHashtable* APS5_VABI uhash_initSize_nid_postfix(UHashtable* fillinResult, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t size, std::int32_t* status) {
-    return Init(fillinResult, keyHash, keyComp, valueComp, PrimeIndexFor(size), status);
+    return InitCallerTable(fillinResult, keyHash, keyComp, valueComp, PrimeIndexFor(size), status, __func__);
 }
 
 void APS5_VABI uhash_close_nid_postfix(UHashtable* hash) {
