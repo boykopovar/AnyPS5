@@ -1897,13 +1897,7 @@ static void CheckMessages(int receiver, int sender, const std::array<std::uint8_
     NetMsghdr with_control = send;
     with_control.control = control;
     with_control.control_length = sizeof(control);
-    bool threw = false;
-    try {
-        sceNetSendmsg(sender, &with_control, 0);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    Require(Failed(sceNetSendmsg(sender, &with_control, 0), 22));
 }
 
 static void CheckOverlappingReceiveVectors(int receiver, int sender, const std::array<std::uint8_t, 16>& address) {
@@ -3799,6 +3793,52 @@ static void CheckIpLevelOptions() {
     for (const int socket : {accepted, client, listener, datagram}) Require(sceNetSocketClose(socket) == 0);
 }
 
+static void CheckCallsOnKernelSockets() {
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    const int listener = socket_nid_postfix(2, 1, 0);
+    const int client = socket_nid_postfix(2, 1, 0);
+    Require(listener >= 0 && client >= 0);
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && size == address.size() && (address[2] | address[3]) != 0);
+    Require(sceNetConnect(client, address.data(), address.size()) == 0);
+    std::array<std::uint8_t, 16> from{};
+    size = from.size();
+    const int accepted = sceNetAccept(listener, from.data(), &size);
+    Require(accepted >= 0 && size == from.size());
+    std::array<std::uint8_t, 16> local{};
+    Require(sceNetGetsockname(client, local.data(), &size) == 0 && local == from);
+    Require(sceNetGetpeername(client, local.data(), &size) == 0 && local == address);
+    Require(sceNetSend(client, "ab", 2, 0) == 2);
+    char tail[] = "cd";
+    NetIovec output{tail, 2};
+    NetMsghdr sent{nullptr, 0, &output, 1, nullptr, 0, 0};
+    Require(sceNetSendmsg(client, &sent, 0) == 2);
+    char received[4]{};
+    Require(sceNetRecv(accepted, received, 2, 0x40) == 2 && std::memcmp(received, "ab", 2) == 0);
+    NetIovec input{received, 2};
+    NetMsghdr message{nullptr, 0, &input, 1, nullptr, 0, 0};
+    Require(sceNetRecvmsg(accepted, &message, 0x40) == 2 && std::memcmp(received, "cd", 2) == 0 && message.flags == 0);
+    Require(Failed(sceNetRecv(accepted, received, 1, 0x80), 35));
+    Require(sceNetShutdown(client, 1) == 0 && sceNetRecv(accepted, received, 1, 0) == 0);
+    Require(Failed(sceNetSend(client, "x", 1, 0), 32));
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+
+    const int receiver = socket_nid_postfix(2, 2, 0);
+    const int sender = socket_nid_postfix(2, 2, 0);
+    address = {16, 2, 0, 0, 127, 0, 0, 1};
+    size = address.size();
+    Require(receiver >= 0 && sender >= 0 && sceNetBind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    Require(sceNetGetsockname(receiver, address.data(), &size) == 0);
+    Require(sceNetSendto(sender, "data", 4, 0, address.data(), address.size()) == 4);
+    size = from.size();
+    Require(sceNetRecvfrom(receiver, received, sizeof(received), 0, from.data(), &size) == 4);
+    Require(std::memcmp(received, "data", 4) == 0 && size == from.size() && from[1] == 2 && from[4] == 127);
+    Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+    Require(Failed(sceNetSend(sender, "x", 1, 0), 9) && Failed(sceNetRecv(receiver, received, 1, 0), 9));
+    Require(Failed(sceNetBind_nid_postfix(receiver, address.data(), address.size()), 9) && Failed(sceNetShutdown(receiver, 1), 9));
+}
+
 static void CheckEpollKernelSocket() {
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
     const int receiver = socket_nid_postfix(2, 2, 0);
@@ -5104,6 +5144,7 @@ int main(int argc, char** argv) {
     CheckAddressTooLong();
     CheckExactAddressLengths();
     CheckEpollKernelSocket();
+    CheckCallsOnKernelSockets();
     CheckIpLevelOptions();
 
     const int epoll = sceNetEpollCreate("guest-sce-net", 0);

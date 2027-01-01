@@ -1,7 +1,6 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include <algorithm>
 #include <array>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +19,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNgs2/include/Api.hpp"
 #include "Ngs2Internal.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #ifdef APS5_NGS2_PS4_LIBRARY
 static constexpr bool PS4_LIBRARY = true;
@@ -61,8 +61,8 @@ static std::uint32_t& LockDepth() {
     return depth;
 }
 
-static std::condition_variable_any& Ngs2Waiters() {
-    static auto* const waiters = new std::condition_variable_any();
+static TimedWait::Condition& Ngs2Waiters() {
+    static auto* const waiters = new TimedWait::Condition();
     return *waiters;
 }
 
@@ -139,11 +139,11 @@ void Ngs2LeaveExclusive(std::uint32_t depth) {
 
 void Ngs2WaitOnce() {
     HeldNgs2Lock held;
-    Ngs2Waiters().wait(held);
+    Ngs2Waiters().Wait(held);
 }
 
 void Ngs2NotifyWaiters() {
-    Ngs2Waiters().notify_all();
+    Ngs2Waiters().NotifyAll();
 }
 
 struct SystemLockState {
@@ -156,8 +156,8 @@ static std::mutex& SystemLockMutex() {
     return *mutex;
 }
 
-static std::condition_variable& SystemLockReleased() {
-    static auto* const released = new std::condition_variable();
+static TimedWait::Condition& SystemLockReleased() {
+    static auto* const released = new TimedWait::Condition();
     return *released;
 }
 
@@ -170,7 +170,7 @@ static void ReleaseSystemLock(SystemLockState& state) {
     if (state.depth == 0) return;
     if (--state.depth == 0) {
         state.owner = {};
-        SystemLockReleased().notify_all();
+        SystemLockReleased().NotifyAll();
     }
 }
 
@@ -478,7 +478,7 @@ int APS5_VABI sceNgs2SystemDestroy(uintptr_t system_handle, Ngs2ContextBufferInf
     {
         std::lock_guard locks(SystemLockMutex());
         SystemLocks().erase(system_handle);
-        SystemLockReleased().notify_all();
+        SystemLockReleased().NotifyAll();
     }
     DestroyJobs(*system, false);
     const auto bufferInfo = system->bufferInfo;
@@ -566,7 +566,7 @@ int APS5_VABI sceNgs2SystemLock(uintptr_t system_handle) {
     const auto self = std::this_thread::get_id();
     std::unique_lock lock(SystemLockMutex());
     auto& locks = SystemLocks();
-    SystemLockReleased().wait(lock, [&] {
+    SystemLockReleased().Wait(lock, [&] {
         const auto found = locks.find(system_handle);
         return found == locks.end() || found->second.depth == 0 || found->second.owner == self;
     });
@@ -722,13 +722,21 @@ int APS5_VABI sceNgs2ParseWaveformUser(std::uintptr_t handler, std::uintptr_t us
     const auto read = reinterpret_cast<Ngs2ParseReadHandler>(handler);
     std::uint8_t header[12] = {};
     if (read(user_data, 0, header, sizeof(header)) < 0) return invalid_handler;
-    if (std::memcmp(header, "RIFF", 4) != 0 || std::memcmp(header + 8, "WAVE", 4) != 0)
-        return SCE_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
-    const std::uint32_t riff_size = static_cast<std::uint32_t>(header[4]) | static_cast<std::uint32_t>(header[5]) << 8 |
-                                    static_cast<std::uint32_t>(header[6]) << 16 | static_cast<std::uint32_t>(header[7]) << 24;
-    const std::uint64_t riff_end = 8ull + riff_size;
-    if (riff_end < 12 || riff_end > max_waveform_bytes) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(riff_end));
+    std::uint64_t waveform_end = 0;
+    if (std::memcmp(header, "VAGp", 4) == 0) {
+        std::uint8_t data_size[4] = {};
+        if (read(user_data, 12, data_size, sizeof(data_size)) < 0) return invalid_handler;
+        waveform_end = 0x30ull + (static_cast<std::uint32_t>(data_size[0]) << 24 | static_cast<std::uint32_t>(data_size[1]) << 16 |
+                                  static_cast<std::uint32_t>(data_size[2]) << 8 | static_cast<std::uint32_t>(data_size[3]));
+    } else {
+        if (std::memcmp(header, "RIFF", 4) != 0 || std::memcmp(header + 8, "WAVE", 4) != 0)
+            return SCE_NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT;
+        const std::uint32_t riff_size = static_cast<std::uint32_t>(header[4]) | static_cast<std::uint32_t>(header[5]) << 8 |
+                                        static_cast<std::uint32_t>(header[6]) << 16 | static_cast<std::uint32_t>(header[7]) << 24;
+        waveform_end = 8ull + riff_size;
+    }
+    if (waveform_end < 12 || waveform_end > max_waveform_bytes) return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(waveform_end));
     if (read(user_data, 0, bytes.data(), bytes.size()) < 0) return invalid_handler;
     return sceNgs2ParseWaveformData(bytes.data(), bytes.size(), out_info);
 }

@@ -218,7 +218,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         } else {
             FrameRecorder::NoteGpuStore(label.address, bytes);
         }
-        noteLabelStore(label.address, bytes, stamp, queue);
+        noteLabelStore(label.address, bytes, stamp, queue, true, label.issued);
     }
     if (localDevice != nullptr) {
         localDevice->ReapAfterEarlyLabel(queue);

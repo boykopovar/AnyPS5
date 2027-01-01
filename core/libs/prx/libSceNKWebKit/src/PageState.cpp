@@ -28,26 +28,33 @@ bool APS5_VABI WKPageIsClosed(const void* pageRef) {
 }
 
 const void* APS5_VABI WKPageCopyTitle(const void* pageRef) {
-    return NKWebKit::ToCopiedStringRef(NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->title);
+    const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const std::lock_guard lock(page->loadStateMutex);
+    return NKWebKit::ToCopiedStringRef(page->title);
 }
 
 const void* APS5_VABI WKPageCopyActiveURL(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const std::lock_guard lock(page->loadStateMutex);
     return page->activeURL ? NKWebKit::ToRef(page->activeURL) : nullptr;
 }
 
 const void* APS5_VABI WKPageCopyProvisionalURL(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const std::lock_guard lock(page->loadStateMutex);
     return page->provisionalURL ? NKWebKit::ToRef(page->provisionalURL) : nullptr;
 }
 
 const void* APS5_VABI WKPageCopyCommittedURL(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const std::lock_guard lock(page->loadStateMutex);
     return page->committedURL ? NKWebKit::ToRef(page->committedURL) : nullptr;
 }
 
 double APS5_VABI WKPageGetEstimatedProgress(const void* pageRef) {
-    return NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__)->estimatedProgress;
+    const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const std::lock_guard lock(page->loadStateMutex);
+    return page->estimatedProgress;
 }
 
 const void* APS5_VABI WKPageCopyApplicationNameForUserAgent(const void* pageRef) {
@@ -102,6 +109,7 @@ void APS5_VABI WKPageSetAllowsRemoteInspection(const void* pageRef, bool allowsR
 
 const void* APS5_VABI WKPageCopyPendingAPIRequestURL(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    const std::lock_guard lock(page->loadStateMutex);
     return page->pendingAPIRequestURL ? NKWebKit::ToRef(page->pendingAPIRequestURL) : nullptr;
 }
 

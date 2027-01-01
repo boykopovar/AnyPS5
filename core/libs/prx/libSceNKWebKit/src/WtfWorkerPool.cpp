@@ -29,7 +29,9 @@
 #include "prx/libSceNKWebKit/include/WtfWorkerPoolExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfThreadSafeRefCounted.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <limits>
 #include <new>
@@ -46,14 +48,48 @@ struct Worker : AutomaticThread {
 
 static_assert(sizeof(Worker) == 64);
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 template<typename TObject>
 TObject& Checked(TObject* object, const char* function) {
     if (!object) GuestFault_nid_no_patch(function);
     return *object;
 }
 
-void ReleaseCallable(VoidCallableWrapper*& callable) {
-    if (VoidCallableWrapper* released = std::exchange(callable, nullptr)) released->vtable->deletingDestructor(released);
+void ReleaseCallable(VoidCallableWrapper*& callable, const char* caller) {
+    if (VoidCallableWrapper* released = std::exchange(callable, nullptr)) {
+        const auto* const vtable = ReadGuest(&released->vtable, caller);
+        if (!vtable) GuestFault_nid_no_patch(caller);
+        const auto deletingDestructor = ReadGuest(&vtable->deletingDestructor, caller);
+        if (!deletingDestructor) GuestFault_nid_no_patch(caller);
+        deletingDestructor(released);
+    }
 }
 
 bool ShouldSleep(WorkerPool& pool) {
@@ -65,7 +101,7 @@ bool ShouldSleep(WorkerPool& pool) {
 }
 
 void DestroyWorker(AutomaticThread* self) {
-    ReleaseCallable(static_cast<Worker*>(self)->task);
+    ReleaseCallable(static_cast<Worker*>(self)->task, __func__);
     _ZN3WTF15AutomaticThreadD2Ev(self);
 }
 
@@ -91,8 +127,14 @@ PollResult APS5_VABI PollWorker_nid_no_patch(AutomaticThread* self, const LockHo
 
 WorkResult APS5_VABI RunWorker_nid_no_patch(AutomaticThread* self) {
     auto& worker = *static_cast<Worker*>(self);
-    worker.task->vtable->call(worker.task);
-    ReleaseCallable(worker.task);
+    VoidCallableWrapper* const task = ReadGuest(&worker.task, __func__);
+    if (!task) GuestFault_nid_no_patch(__func__);
+    const auto* const vtable = ReadGuest(&task->vtable, __func__);
+    if (!vtable) GuestFault_nid_no_patch(__func__);
+    const auto call = ReadGuest(&vtable->call, __func__);
+    if (!call) GuestFault_nid_no_patch(__func__);
+    call(task);
+    ReleaseCallable(worker.task, __func__);
     return WorkResult::Continue;
 }
 
@@ -134,7 +176,9 @@ AutomaticThread* CreateWorker(WorkerPool& pool) {
 }
 
 void Construct(WorkerPool* self, const char* name, unsigned numberOfWorkers, double timeout, const char* function) {
-    auto* pool = new (&Checked(self, function)) WorkerPool{};
+    Checked(self, function);
+    RequireWritable(self, sizeof(*self), function);
+    auto* pool = new (self) WorkerPool{};
     pool->refCount = 1;
     pool->lock = &CreateLockBox();
     pool->condition = &CreateAutomaticThreadCondition();
@@ -147,15 +191,19 @@ void Construct(WorkerPool* self, const char* name, unsigned numberOfWorkers, dou
 
 void Destroy(WorkerPool* self, const char* function) {
     WorkerPool& pool = Checked(self, function);
+    RequireWritable(self, sizeof(*self), function);
+    auto* const lockBox = ReadGuest(&pool.lock, function);
+    if (!lockBox) GuestFault_nid_no_patch(function);
+    RequireWritable(lockBox, sizeof(*lockBox), function);
     {
-        const LockHolder locker(Checked(pool.lock, function).lock);
+        const LockHolder locker(lockBox->lock);
         for (unsigned index = 0; index < pool.workers.size; ++index) pool.tasks.Append(nullptr);
         _ZN3WTF24AutomaticThreadCondition9notifyAllERKNS_14AbstractLockerE(pool.condition, &locker);
     }
     for (AutomaticThread* worker : pool.workers) _ZN3WTF15AutomaticThread4joinEv(worker);
     while (!pool.tasks.IsEmpty()) {
         VoidCallableWrapper* task = pool.tasks.TakeFirst();
-        ReleaseCallable(task);
+        ReleaseCallable(task, function);
     }
     pool.tasks.Destroy();
     for (AutomaticThread* worker : pool.workers) ReleaseAutomaticThread(*worker);
@@ -186,9 +234,16 @@ void APS5_VABI _ZN3WTF10WorkerPoolD2Ev(WorkerPool* self) {
 
 void APS5_VABI _ZN3WTF10WorkerPool8postTaskEONS_8FunctionIFvvEEE(WorkerPool* self, VoidFunction* task) {
     WorkerPool& pool = Checked(self, __func__);
-    VoidFunction& function = Checked(task, __func__);
-    const LockHolder locker(Checked(pool.lock, __func__).lock);
-    pool.tasks.Append(std::exchange(function.callableWrapper, nullptr));
+    RequireWritable(self, sizeof(*self), __func__);
+    Checked(task, __func__);
+    VoidCallableWrapper* const wrapper = ReadGuest(&task->callableWrapper, __func__);
+    auto* const lockBox = ReadGuest(&pool.lock, __func__);
+    if (!lockBox) GuestFault_nid_no_patch(__func__);
+    RequireWritable(lockBox, sizeof(*lockBox), __func__);
+    VoidCallableWrapper* const nullWrapper = nullptr;
+    WriteGuest(&task->callableWrapper, nullWrapper, __func__);
+    const LockHolder locker(lockBox->lock);
+    pool.tasks.Append(wrapper);
     _ZN3WTF24AutomaticThreadCondition9notifyOneERKNS_14AbstractLockerE(pool.condition, &locker);
 }
 

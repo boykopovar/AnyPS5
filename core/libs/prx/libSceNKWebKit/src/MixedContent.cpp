@@ -91,6 +91,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
@@ -154,7 +155,8 @@ void CheckFormAction(const Element& form) {
         security = SecurityOf(*page, url);
     }
     if (security == Security::Secure) return;
-    if (security == Security::Unknown || state.isOriginUnknown) state.hasUncertainFormAction = true;
+    const bool mayHaveUniqueOrigin = page->hasContentSecurityPolicy && ProgramWebKitVersion() != WebKitVersion::V616;
+    if (security == Security::Unknown || state.isOriginUnknown || mayHaveUniqueOrigin) state.hasUncertainFormAction = true;
     else if (state.insecureContent == InsecureContent::None) state.insecureContent = HasTitleText(document) ? InsecureContent::ShownAfterTitle : InsecureContent::ShownBeforeTitle;
 }
 

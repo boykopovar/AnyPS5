@@ -534,6 +534,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MemoryTypes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AliasWrites.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BdaFeatures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubgroupClock.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReport.cpp
@@ -968,20 +969,24 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
     )
-    target_link_libraries(${agcExecutionTest} PRIVATE libSceAgcDriver SDL2-static libc)
     set_target_properties(${agcExecutionTest} PROPERTIES CXX_EXTENSIONS OFF)
     configure_windows_unwind(${agcExecutionTest})
     target_compile_definitions(${agcExecutionTest} PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+    set(agcExecutionTestEnvironment)
     if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(${agcExecutionTest} PRIVATE
-                -include ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        set(agcExecutionTestEnvironment ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        if(agcExecutionTestObjects OR CMAKE_DISABLE_PRECOMPILE_HEADERS)
+            target_compile_options(${agcExecutionTest} PRIVATE -include ${agcExecutionTestEnvironment})
+        endif()
     endif()
     if(NOT agcExecutionTestObjects)
+        target_link_libraries(${agcExecutionTest} PRIVATE libSceAgcDriver SDL2-static libc)
         if(agcExecutionPchTarget)
             target_precompile_headers(${agcExecutionTest} REUSE_FROM ${agcExecutionPchTarget})
         else()
             set(agcExecutionPchTarget ${agcExecutionTest})
             target_precompile_headers(${agcExecutionTest} PRIVATE
+                    ${agcExecutionTestEnvironment}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/VulkanTestDevice.hpp
                     <array> <iostream> <span> <string> <vector>)
         endif()
@@ -1074,6 +1079,12 @@ foreach(agcExecutionTestName IN LISTS ANYPS5_AGC_EXECUTION_TESTS)
     endif()
 endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
+
+add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
+        tests/AllocationFailure.cpp
+)
+target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
 
 if(BUILD_TESTING)
     if(MINGW)
@@ -1425,6 +1436,20 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+target_include_directories(agc_pipeline_warm PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_warm PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_warm)
+if(WIN32)
+    target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
+
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
     tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
 target_include_directories(agc_pipeline_inputs_check PRIVATE
@@ -1553,4 +1578,4 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(agc_driver_scattered_runs_tests PRIVATE tests/AllocationFailure.cpp)
+target_sources(agc_driver_scattered_runs_tests PRIVATE $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)

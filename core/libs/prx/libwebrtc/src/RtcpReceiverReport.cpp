@@ -151,11 +151,14 @@ extern "C" {
 void APS5_VABI _ZN6webrtc4rtcp14ReceiverReportC1Ev_nid_postfix(WebRtcRtcpReceiverReport* report) {
     if (!report)
         throw std::invalid_argument("ReceiverReport constructor requires a packet object");
-    report->vtable = Vtable + 2;
-    report->senderSsrc = 0;
-    report->reportBlocksBegin = nullptr;
-    report->reportBlocksEnd = nullptr;
-    report->reportBlocksCapacity = nullptr;
+    WebRtcRtcpReceiverReport local{};
+    local.vtable = Vtable + 2;
+    local.senderSsrc = 0;
+    local.reportBlocksBegin = nullptr;
+    local.reportBlocksEnd = nullptr;
+    local.reportBlocksCapacity = nullptr;
+    if (!GuestCopyOut_nid_no_patch(report, &local, sizeof(local)))
+        GuestFault_nid_no_patch("ReceiverReport constructor requires a writable packet object");
 }
 
 }

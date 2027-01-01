@@ -39,6 +39,28 @@ bool GuardRefuses(const char* guestPath) {
     return false;
 }
 
+void WorkingDirectory(const std::filesystem::path& root) {
+    char cwd[128]{};
+    const auto at = [&](const char* path) {
+        return getcwd_nid_postfix(cwd, sizeof(cwd)) == cwd && std::strcmp(cwd, path) == 0;
+    };
+    Require(chdir_nid_postfix("/app0/Data/Sub/") == 0 && at("/app0/Data/Sub"), "chdir did not enter the archived directory");
+    Require(std::filesystem::current_path() == root && !std::filesystem::exists(root / "app0/Data"), "chdir changed the host directory tree");
+    Require(getcwd_nid_postfix(cwd, 3) == nullptr && errno == 34, "short getcwd buffer did not report ERANGE");
+    FileStream* stream = fopen_nid_postfix("Deep.txt", "rb");
+    Require(stream != nullptr, "relative fopen in the archive failed");
+    char bytes[4]{};
+    Require(fread_nid_postfix(bytes, 1, sizeof(bytes), stream) == sizeof(bytes) && std::memcmp(bytes, "deep", 4) == 0, "relative fopen read the wrong data");
+    Require(fclose_nid_postfix(stream) == 0, "relative stream did not close");
+    Require(chdir_nid_postfix("Deep.txt") == -1 && errno == 20 && at("/app0/Data/Sub"), "chdir accepted an archived file or changed cwd");
+    Require(chdir_nid_postfix("Deep.txt/child") == -1 && errno == 20 && at("/app0/Data/Sub"), "archived file prefix did not report ENOTDIR");
+    Require(chdir_nid_postfix("Missing") == -1 && errno == 2 && at("/app0/Data/Sub"), "missing directory changed cwd");
+    Require(chdir_nid_postfix("../Unused") == 0 && at("/app0/Data/Unused"), "chdir did not reach an empty archived sibling");
+    Require(chdir_nid_postfix("..") == 0 && at("/app0/Data"), "chdir did not reach the archived parent");
+    Require(chdir_nid_postfix("../sce_sys") == 0 && at("/app0/sce_sys"), "chdir did not return to a loose directory");
+    Require(chdir_nid_postfix("/") == 0 && at("/"), "chdir did not restore the guest root");
+}
+
 bool RealPathGives(const char* path, const char* expected, int error) {
     char resolved[1024] = {};
     errno = 0;
@@ -92,6 +114,7 @@ void Present(const std::filesystem::path& root) {
     Require(ResolvePath_nid_no_patch("/app0/Data/Missing.bin") == root / "app0" / "Data" / "Missing.bin", "a path missing everywhere was refused");
     Require(Lookup("/app0/sce_sys", node) == false && ResolvePath_nid_no_patch("/app0/sce_sys") == root / "app0" / "sce_sys", "a directory only on disk was not left to the disk");
 
+    WorkingDirectory(root);
     const auto expected = AppArchiveFixture::Pattern(BigSize);
     FileStream* stream = fopen_nid_postfix("/app0/data/big.bin", "rb");
     Require(stream != nullptr, "fopen did not open an archive-only file");
@@ -262,12 +285,14 @@ void Present(const std::filesystem::path& root) {
 
 void Names(const std::filesystem::path& root) {
     const std::string privateUse = "\xEF\x80\xBA";
-    const std::map<std::string, std::uint64_t> sizes{{"a" + privateUse + "b.txt", 1}, {"c:d.txt", 2}, {"both" + privateUse + ".txt", 3}, {"both:.txt", 4}, {"plain.txt", 5}};
+    const std::string oneByteLength = std::string(123, 's') + ".txt";
+    const std::string twoByteLength = std::string(124, 't') + ".txt";
+    const std::map<std::string, std::uint64_t> sizes{{"a" + privateUse + "b.txt", 1}, {"c:d.txt", 2}, {"both" + privateUse + ".txt", 3}, {"both:.txt", 4}, {"plain.txt", 5}, {oneByteLength, 6}, {twoByteLength, 7}};
     std::map<std::string, std::vector<char>> contents;
     for (const auto& [name, size] : sizes) contents["Odd:/" + name] = std::vector<char>(size, 'x');
     AppArchiveFixture::WriteArchive(root / "app0.zar", contents);
     AppArchiveNode node{};
-    for (const std::string name : {"a" + privateUse + "b.txt", std::string("c:d.txt"), "both" + privateUse + ".txt", std::string("plain.txt")})
+    for (const std::string name : {"a" + privateUse + "b.txt", std::string("c:d.txt"), "both" + privateUse + ".txt", std::string("plain.txt"), oneByteLength, twoByteLength})
         Require(Lookup(("/app0/Odd:/" + name).c_str(), node) && node.Size == sizes.at(name), ("the archive member " + name + " was not found").c_str());
     std::map<std::string, std::uint64_t> listed;
     for (const auto& entry : AppArchiveListDirectory_nid_no_patch(ResolveArchivedPath_nid_no_patch("/app0/Odd:"))) listed[entry.Name] = entry.Size;

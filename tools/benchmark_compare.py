@@ -375,6 +375,10 @@ def benchmark_context(summary):
     return context
 
 
+def normalized_commit(commit):
+    return commit.lower() if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit) else commit
+
+
 def benchmark_metric_value(summary, key):
     value = summary["metrics"]
     for field in key.split("."):
@@ -409,7 +413,8 @@ def benchmark_capture_digest(data):
             if isinstance(value, float) and value.is_integer():
                 normalized[field] = int(value)
         intervals.append(normalized)
-    canonical = json.dumps({**data, "intervals": intervals}, sort_keys=True, separators=(",", ":"))
+    capture = {**data, "commit": normalized_commit(data["commit"]), "intervals": intervals}
+    canonical = json.dumps(capture, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("ascii")).digest()
 
 
@@ -465,8 +470,7 @@ def compare_benchmark_runs(path, require_matching_context=False):
                         differences.append({"run": row["id"], "field": field,
                                             "reference": reference.get(field), "value": context.get(field)})
             build = {name: summary["metadata"][name] for name in ("commit", "dirty")}
-            if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", build["commit"]):
-                build["commit"] = build["commit"].lower()
+            build["commit"] = normalized_commit(build["commit"])
             previous_build = arms.setdefault(row["arm"], build)
             for field in build:
                 if previous_build[field] != build[field]:

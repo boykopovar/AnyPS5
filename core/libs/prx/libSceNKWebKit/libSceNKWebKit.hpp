@@ -1,6 +1,7 @@
 #pragma once
 #include "prx/libSceNKWebKit/include/AsyncFileStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/BidiContextExports.hpp"
+#include "prx/libSceNKWebKit/include/ContentSecurityPolicyExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossThreadTaskHandlerExports.hpp"
 #include "prx/libSceNKWebKit/include/DeviceMotionDataExports.hpp"
@@ -87,6 +88,7 @@
 #include "prx/libSceNKWebKit/include/QualifiedNameExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
+#include "prx/libSceNKWebKit/include/ContentSecurityPolicyResponseHeadersExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkStorageSessionExports.hpp"
 #include "prx/libSceNKWebKit/include/CookieJarExports.hpp"
@@ -192,6 +194,7 @@
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
 #include "prx/libSceNKWebKit/include/DocumentUrlExports.hpp"
 #include "prx/libSceNKWebKit/include/DomExports.hpp"
+#include "prx/libSceNKWebKit/include/LiveRangeExports.hpp"
 #include "prx/libSceNKWebKit/include/ElementAttributeExports.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/FrameTreeExports.hpp"
