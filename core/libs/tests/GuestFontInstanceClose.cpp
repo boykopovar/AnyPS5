@@ -55,10 +55,10 @@ void APS5_VABI Release(void*, void* pointer) {
 
 }
 
-extern "C" int clock_nanosleep(clockid_t clock, int flags, const timespec* request, timespec* remaining) {
-    static const auto actual = reinterpret_cast<decltype(&clock_nanosleep)>(dlsym(RTLD_NEXT, "clock_nanosleep"));
+extern "C" int clock_gettime(clockid_t clock, timespec* time) noexcept {
+    static const auto actual = reinterpret_cast<decltype(&clock_gettime)>(dlsym(RTLD_NEXT, "clock_gettime"));
     if (t_closingSource) g_closerWaiting.store(true);
-    return actual(clock, flags, request, remaining);
+    return actual(clock, time);
 }
 
 extern "C" int pthread_mutex_unlock(pthread_mutex_t* mutex) noexcept {
