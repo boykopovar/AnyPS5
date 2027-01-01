@@ -1945,10 +1945,10 @@ private:
             if (state % HostWriteStates != HostWriteFree || !slot.state.compare_exchange_strong(state, state + HostWriteClaimed, std::memory_order_seq_cst)) continue;
             slot.begin.store(first, std::memory_order_seq_cst);
             slot.end.store(last, std::memory_order_seq_cst);
-            slot.state.store(state + HostWriteActive, std::memory_order_seq_cst);
+            auto published = state + HostWriteActive;
+            slot.state.store(published, std::memory_order_seq_cst);
             if (!mayBeTrapped(first, last)) return true;
-            while (!endUntrappedHostWrite(first, last)) {}
-            return false;
+            return !slot.state.compare_exchange_strong(published, state + HostWriteStates, std::memory_order_seq_cst);
         }
         return false;
     }

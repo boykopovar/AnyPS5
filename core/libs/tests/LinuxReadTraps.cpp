@@ -1,5 +1,6 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <csetjmp>
 #include <csignal>
@@ -183,6 +184,56 @@ void CheckHostWriteThreads() {
         Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(writer), region.page), "a host write stayed registered after it ended");
         GuestWriteWatchReleaseReads_nid_postfix(region.Address(writer), region.page);
     }
+}
+
+void CheckHostWriteEqual() {
+    constexpr unsigned Rounds = 100000;
+    const auto page = static_cast<std::size_t>(::getpagesize());
+    constexpr std::size_t Block = 65536;
+    Region region(2 * Block / page);
+    const auto block = (region.Address() + Block - 1) & ~std::uintptr_t{Block - 1};
+    auto* target = reinterpret_cast<std::uint8_t*>(block);
+    const auto beside = block + Block / 2;
+    std::barrier meet(3);
+    std::atomic<unsigned> kept{0};
+    std::thread first([&] {
+        for (unsigned round = 0; round < Rounds; ++round) {
+            meet.arrive_and_wait();
+            GuestWriteWatchBeginHostWrite_nid_postfix(target, 16);
+            meet.arrive_and_wait();
+            meet.arrive_and_wait();
+            for (unsigned spin = round % 61; spin > 0; --spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+            GuestWriteWatchEndHostWrite_nid_postfix(target, 16);
+            meet.arrive_and_wait();
+        }
+    });
+    std::thread second([&] {
+        for (unsigned round = 0; round < Rounds; ++round) {
+            meet.arrive_and_wait();
+            meet.arrive_and_wait();
+            meet.arrive_and_wait();
+            for (unsigned spin = round % 53; spin > 0; --spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+            GuestWriteWatchBeginHostWrite_nid_postfix(target, 16);
+            GuestWriteWatchEndHostWrite_nid_postfix(target, 16);
+            meet.arrive_and_wait();
+        }
+    });
+    for (unsigned round = 0; round < Rounds; ++round) {
+        GuestWriteWatchTrapReads_nid_postfix(beside, page);
+        meet.arrive_and_wait();
+        meet.arrive_and_wait();
+        GuestWriteWatchReleaseReads_nid_postfix(beside, page);
+        meet.arrive_and_wait();
+        for (unsigned spin = round % 47; spin > 0; --spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+        GuestWriteWatchTrapReads_nid_postfix(beside, page);
+        meet.arrive_and_wait();
+        GuestWriteWatchReleaseReads_nid_postfix(beside, page);
+        if (!GuestWriteWatchTrapReads_nid_postfix(block, page)) kept.fetch_add(1);
+        GuestWriteWatchReleaseReads_nid_postfix(block, page);
+    }
+    first.join();
+    second.join();
+    Require(kept.load() == 0, "a host write stayed registered after equal writes on two threads ended");
 }
 
 std::mutex holderLock;
@@ -728,7 +779,7 @@ extern "C" int sched_yield() noexcept {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, host-first, host-threads, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
+        Require(argc == 2, "expected trap, release, protect, host, host-first, host-threads, host-equal, unknown, unregister, threads, holder, replaced, installed, raised, left, left_repeatedly, left_request, left_without_slot, raised_in_lock, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -774,6 +825,7 @@ int main(int argc, char** argv) {
         else if (mode == "host") CheckHostWrite();
         else if (mode == "host-first") CheckHostWriteFirst();
         else if (mode == "host-threads") CheckHostWriteThreads();
+        else if (mode == "host-equal") CheckHostWriteEqual();
         else if (mode == "unknown") CheckUnknown();
         else if (mode == "unregister") CheckUnregister();
         else if (mode == "threads") CheckThreads();
