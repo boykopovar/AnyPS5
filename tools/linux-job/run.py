@@ -24,7 +24,7 @@ class NotTested(Exception):
 
 
 def output(*command, cwd=None):
-    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise NotTested(f"{' '.join(map(str, command))}: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout.strip()
@@ -101,7 +101,7 @@ def test(options):
     try:
         stage(repo, commit, Path(inputs.name))
         status = subprocess.run(container(options, tag, name, commit, inputs.name, devices)).returncode
-        copied = subprocess.run([options.engine, "cp", f"{name}:/work/results", str(results)], capture_output=True, text=True)
+        copied = subprocess.run([options.engine, "cp", f"{name}:/work/results", str(results)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     finally:
         subprocess.run([options.engine, "rm", "--force", "--volumes", name], capture_output=True)
         inputs.cleanup()
