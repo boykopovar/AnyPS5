@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/NodeAbi.hpp"
+#include "prx/libSceNKWebKit/src/PointerSet.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginAbi.hpp"
 #include "prx/libSceNKWebKit/src/WeakPointerSet.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
@@ -14,6 +15,8 @@
 #include <utility>
 
 namespace NKWebKit::WebCoreAbi {
+
+struct LiveRange;
 
 struct SecurityOriginPolicy {
     std::uint32_t refCount;
@@ -223,7 +226,7 @@ struct DocumentMembers {
     std::uint64_t domTreeVersion{};
     WtfAbi::String uniqueIdentifier{};
     void* nodeIterators{};
-    void* ranges{};
+    WtfAbi::PointerSet<LiveRange> ranges{};
     void* styleScope{};
     void* extensionStyleSheets{};
     void* styleSheetList{};

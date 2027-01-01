@@ -308,6 +308,7 @@
 #include "prx/libSceNKWebKit/src/DocumentMetadata.hpp"
 #include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
+#include "prx/libSceNKWebKit/src/DomLiveRange.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
@@ -593,6 +594,7 @@ void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
         ++RequireDocument(newDocument).referencingNodeCount;
         --oldDocument.referencingNodeCount;
     }
+    if (&oldDocument != &newDocument && !root.parentNode) MoveRangesOfDetachedTree(oldDocument, newDocument, root);
     DropDocumentReference(oldDocument);
 }
 
@@ -1258,6 +1260,7 @@ void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild) {
 
 void ParserRemoveChild(ContainerNode& parent, Node& child) {
     const Ref<Node> protectedChild(&child);
+    UpdateRangesBeforeRemoving(DocumentOf(parent), child);
     RemoveBetween(parent, child.previous, child.next, child);
     NotifyChildRemoved(parent, child);
     ChildChanged(parent, child);
@@ -1283,6 +1286,7 @@ void ParserAppendData(CharacterData& node, const String& data) {
 void TakeAllChildrenFrom(ContainerNode& newParent, ContainerNode& oldParent) {
     std::vector<Ref<Node>> children;
     for (Node* child = oldParent.firstChild; child; child = child->next) children.emplace_back(child);
+    UpdateRangesBeforeRemovingChildren(DocumentOf(oldParent), oldParent);
     while (Node* child = oldParent.firstChild) {
         const Ref<Node> protectedChild(child);
         RemoveBetween(oldParent, nullptr, child->next, *child);

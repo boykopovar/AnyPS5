@@ -65,6 +65,7 @@
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
+#include "prx/libkernel/Socket/include/WindowsPoll.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
@@ -1610,7 +1611,7 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
     for (std::size_t index = 0; index < descriptors.size(); ++index)
         if (shut(index) != 0) timeoutMilliseconds = 0;
 #ifdef _WIN32
-    const int result = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), timeoutMilliseconds);
+    const int result = GuestSockets::PollWithRefusals(descriptors.data(), descriptors.size(), timeoutMilliseconds);
 #elif defined(__APPLE__)
     const bool waitsForUrgent = std::any_of(descriptors.begin(), descriptors.end(), [](const pollfd& descriptor) { return (descriptor.events & NativeUrgent) != 0; });
     std::vector<bool> urgent(waitsForUrgent ? descriptors.size() : 0);
@@ -3942,9 +3943,20 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         case NET_SO_SCE_CONNECTTIMEO: value = socket.native->connectTimeout; break;
         case NET_SO_ONESBCAST: value = socket.onesbcast; break;
         case NET_SO_USECRYPTO:
+            if (IsPeerSocket(socket)) value = socket.useCrypto ? 1 : 0;
+            break;
         case NET_SO_USESIGNATURE:
             if (!IsPeerSocket(socket)) return fail(NET_EOPNOTSUPP);
-            value = (optname == NET_SO_USECRYPTO ? socket.useCrypto : socket.useSignature) ? 1 : 0;
+            value = socket.useSignature ? 1 : 0;
+            break;
+        case NET_SO_OPTION_1017:
+        case NET_SO_OPTION_1108:
+        case NET_SO_POLICY:
+        case NET_SO_OPTION_1203:
+        case 0x1011:
+        case 0x1012:
+        case 0x1013:
+        case 0x1107:
             break;
         case NET_SO_ERROR: {
             if (!writable(sizeof(int))) return fail(NET_EFAULT);
@@ -4578,7 +4590,7 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             wait_ms = static_cast<int>(std::min<std::int64_t>(10, (remaining + 999) / 1000));
         }
 #ifdef _WIN32
-        const int ready_count = descriptors.empty() ? 0 : WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
+        const int ready_count = descriptors.empty() ? 0 : GuestSockets::PollWithRefusals(descriptors.data(), descriptors.size(), wait_ms);
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (const auto* owner = watches[index].Owner())
                 descriptors[index].revents = closed_stream_events(watches[index].socket.type, *owner, descriptors[index].revents, descriptors[index].events);
