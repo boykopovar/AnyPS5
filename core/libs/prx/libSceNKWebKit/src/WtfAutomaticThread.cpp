@@ -30,14 +30,63 @@
 #include "prx/libSceNKWebKit/src/WtfThreadSafeRefCounted.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <memory>
 #include <new>
+#include <type_traits>
 
 namespace NKWebKit::WtfAbi {
 
 namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename TObject>
+TObject& CheckedGuest(TObject* object, const char* caller) {
+    if (!object) GuestFault_nid_no_patch(caller);
+    if constexpr (std::is_const_v<TObject>)
+        RequireReadable(object, sizeof(*object), caller);
+    else
+        RequireWritable(object, sizeof(*object), caller);
+    return *object;
+}
 
 struct AutomaticThreadReference {
     explicit AutomaticThreadReference(AutomaticThread& held) : thread(held) { AddReference(thread); }
@@ -47,90 +96,117 @@ struct AutomaticThreadReference {
     AutomaticThread& thread;
 };
 
-PollResult CheckedPoll(AutomaticThread& thread, const LockHolder& locker) {
-    const PollResult result = thread.vtable->poll(&thread, &locker);
+const AutomaticThreadVtable* VtableOf(const AutomaticThread& thread, const char* caller) {
+    const auto* const vtable = ReadGuest(&thread.vtable, caller);
+    if (!vtable) GuestFault_nid_no_patch(caller);
+    return vtable;
+}
+
+PollResult CheckedPoll(AutomaticThread& thread, const LockHolder& locker, const char* caller) {
+    const auto poll = ReadGuest(&VtableOf(thread, caller)->poll, caller);
+    if (!poll) GuestFault_nid_no_patch(caller);
+    const PollResult result = poll(&thread, &locker);
     if (result != PollResult::Work && result != PollResult::Stop && result != PollResult::Wait) GuestFault_nid_no_patch("WTF::AutomaticThread::poll");
     return result;
 }
 
-WorkResult CheckedWork(AutomaticThread& thread) {
-    const WorkResult result = thread.vtable->work(&thread);
+WorkResult CheckedWork(AutomaticThread& thread, const char* caller) {
+    const auto work = ReadGuest(&VtableOf(thread, caller)->work, caller);
+    if (!work) GuestFault_nid_no_patch(caller);
+    const WorkResult result = work(&thread);
     if (result != WorkResult::Continue && result != WorkResult::Stop) GuestFault_nid_no_patch("WTF::AutomaticThread::work");
     return result;
 }
 
-void StopForTimeout(AutomaticThread& thread, const LockHolder& locker) {
-    thread.vtable->threadIsStopping(&thread, &locker);
-    thread.hasUnderlyingThread = false;
+void StopForTimeout(AutomaticThread& thread, const LockHolder& locker, const char* caller) {
+    const auto stopping = ReadGuest(&VtableOf(thread, caller)->threadIsStopping, caller);
+    if (!stopping) GuestFault_nid_no_patch(caller);
+    stopping(&thread, &locker);
+    WriteGuest(&thread.hasUnderlyingThread, false, caller);
 }
 
-void StopPermanently(AutomaticThread& thread, const LockHolder& locker) {
-    thread.isRunning = false;
+void StopPermanently(AutomaticThread& thread, const LockHolder& locker, const char* caller) {
+    WriteGuest(&thread.isRunning, false, caller);
     ConditionNotifyAll(thread.isRunningCondition);
-    StopForTimeout(thread, locker);
+    StopForTimeout(thread, locker, caller);
 }
 
-bool WaitForWork(AutomaticThread& thread) {
-    const LockHolder locker(thread.lock->lock);
+bool WaitForWork(AutomaticThread& thread, const char* caller) {
+    auto* const lockBox = ReadGuest(&thread.lock, caller);
+    const LockHolder locker(CheckedGuest(lockBox, caller).lock);
     for (;;) {
-        const PollResult result = CheckedPoll(thread, locker);
+        const PollResult result = CheckedPoll(thread, locker, caller);
         if (result == PollResult::Work) return true;
         if (result == PollResult::Stop) {
-            StopPermanently(thread, locker);
+            StopPermanently(thread, locker, caller);
             return false;
         }
-        thread.isWaiting = true;
-        ConditionWaitFor(thread.waitCondition, thread.lock->lock, thread.timeout);
-        if (thread.isWaiting && thread.vtable->shouldSleep(&thread, &locker)) {
-            thread.isWaiting = false;
-            StopForTimeout(thread, locker);
-            return false;
+        WriteGuest(&thread.isWaiting, true, caller);
+        ConditionWaitFor(thread.waitCondition, CheckedGuest(lockBox, caller).lock, ReadGuest(&thread.timeout, caller));
+        if (ReadGuest(&thread.isWaiting, caller)) {
+            const auto shouldSleep = ReadGuest(&VtableOf(thread, caller)->shouldSleep, caller);
+            if (!shouldSleep) GuestFault_nid_no_patch(caller);
+            if (shouldSleep(&thread, &locker)) {
+                WriteGuest(&thread.isWaiting, false, caller);
+                StopForTimeout(thread, locker, caller);
+                return false;
+            }
         }
     }
 }
 
 void RunAutomaticThread(AutomaticThread& automaticThread) {
+    const char* const caller = __func__;
     const AutomaticThreadReference reference(automaticThread);
     AutomaticThread& thread = reference.thread;
-    thread.vtable->threadDidStart(&thread);
-    while (WaitForWork(thread)) {
-        if (CheckedWork(thread) == WorkResult::Stop) {
-            const LockHolder locker(thread.lock->lock);
-            StopPermanently(thread, locker);
+    const auto didStart = ReadGuest(&VtableOf(thread, caller)->threadDidStart, caller);
+    if (!didStart) GuestFault_nid_no_patch(caller);
+    didStart(&thread);
+    while (WaitForWork(thread, caller)) {
+        if (CheckedWork(thread, caller) == WorkResult::Stop) {
+            auto* const lockBox = ReadGuest(&thread.lock, caller);
+            const LockHolder locker(CheckedGuest(lockBox, caller).lock);
+            StopPermanently(thread, locker, caller);
             return;
         }
     }
 }
 
-void StartAutomaticThread(AutomaticThread& thread) {
-    if (!thread.isRunning) GuestFault_nid_no_patch("WTF::AutomaticThread::start");
+void StartAutomaticThread(AutomaticThread& thread, const char* caller) {
+    if (!ReadGuest(&thread.isRunning, caller)) GuestFault_nid_no_patch("WTF::AutomaticThread::start");
     auto reference = std::make_shared<AutomaticThreadReference>(thread);
-    thread.hasUnderlyingThread = true;
+    WriteGuest(&thread.hasUnderlyingThread, true, caller);
     try {
+        const auto name = ReadGuest(&VtableOf(thread, caller)->name, caller);
+        if (!name) GuestFault_nid_no_patch(caller);
         Thread& underlying = CreateThread(
-            thread.vtable->name(&thread), [reference = std::move(reference)] { RunAutomaticThread(reference->thread); }, static_cast<ThreadType>(thread.threadType));
+            name(&thread), [reference = std::move(reference)] { RunAutomaticThread(reference->thread); }, static_cast<ThreadType>(ReadGuest(&thread.threadType, caller)));
         DetachThread(underlying);
         DerefThread(underlying);
     } catch (...) {
-        thread.hasUnderlyingThread = false;
+        WriteGuest(&thread.hasUnderlyingThread, false, caller);
         throw;
     }
 }
 
-bool NotifyAutomaticThread(AutomaticThread& thread) {
-    thread.isWaiting = false;
+bool NotifyAutomaticThread(AutomaticThread& thread, const char* caller) {
+    WriteGuest(&thread.isWaiting, false, caller);
     return ConditionNotifyOne(thread.waitCondition);
 }
 
-bool IsAutomaticThreadWaiting(const AutomaticThread& thread) {
-    return thread.hasUnderlyingThread && thread.isWaiting;
+bool IsAutomaticThreadWaiting(const AutomaticThread& thread, const char* caller) {
+    return ReadGuest(&thread.hasUnderlyingThread, caller) && ReadGuest(&thread.isWaiting, caller);
 }
 
-void RemoveFirst(Vector<AutomaticThread*>& threads, AutomaticThread* thread) {
-    AutomaticThread** const found = std::find(threads.begin(), threads.end(), thread);
-    if (found == threads.end()) return;
-    std::copy(found + 1, threads.end(), found);
-    --threads.size;
+void RemoveFirst(Vector<AutomaticThread*>& threads, AutomaticThread* thread, const char* caller) {
+    const unsigned size = ReadGuest(&threads.size, caller);
+    AutomaticThread** const buffer = ReadGuest(&threads.buffer, caller);
+    for (unsigned i = 0; i < size; ++i) {
+        if (ReadGuest(&buffer[i], caller) != thread) continue;
+        for (unsigned j = i + 1; j < size; ++j) WriteGuest(&buffer[j - 1], ReadGuest(&buffer[j], caller), caller);
+        WriteGuest(&threads.size, size - 1, caller);
+        return;
+    }
 }
 
 const AutomaticThreadVtableStorage automaticThreadVtable = {
@@ -187,34 +263,52 @@ void InitializeAutomaticThread(AutomaticThread& thread, LockBox& lock, Automatic
 }
 
 void ReleaseAutomaticThread(AutomaticThread& thread) {
-    if (DropReference(thread)) thread.vtable->deletingDestructor(&thread);
+    if (!DropReference(thread)) return;
+    const char* const caller = __func__;
+    const auto deletingDestructor = ReadGuest(&VtableOf(thread, caller)->deletingDestructor, caller);
+    if (!deletingDestructor) GuestFault_nid_no_patch(caller);
+    deletingDestructor(&thread);
 }
 
 }  // namespace NKWebKit::WtfAbi
 
 using namespace NKWebKit::WtfAbi;
 
+namespace {
+
 template<typename TObject>
-static TObject& Checked(TObject* object, const char* function) {
-    if (!object) GuestFault_nid_no_patch(function);
-    return *object;
+TObject& Checked(TObject* object, const char* function) {
+    return CheckedGuest(object, function);
 }
 
-static void ConstructCondition(AutomaticThreadCondition* self, const char* function) {
+void RemoveThread(Vector<AutomaticThread*>& threads, AutomaticThread* thread, const char* caller) {
+    RemoveFirst(threads, thread, caller);
+}
+
+void ConstructCondition(AutomaticThreadCondition* self, const char* function) {
     new (&Checked(self, function)) AutomaticThreadCondition{};
-    self->refCount = 1;
+    WriteGuest(&self->refCount, decltype(self->refCount){1}, function);
 }
 
-static void DestroyAutomaticThread(AutomaticThread* self, const char* function) {
+void DestroyAutomaticThread(AutomaticThread* self, const char* function) {
     AutomaticThread& thread = Checked(self, function);
-    thread.vtable = &automaticThreadVtable.dispatch;
+    const AutomaticThreadVtable* const vtable = &automaticThreadVtable.dispatch;
+    WriteGuest(&thread.vtable, vtable, function);
+    LockBox* const lock = ReadGuest(&thread.lock, function);
+    AutomaticThreadCondition* const condition = ReadGuest(&thread.condition, function);
     {
-        const LockHolder locker(Checked(thread.lock, function).lock);
-        RemoveFirst(Checked(thread.condition, function).threads, self);
+        const LockHolder locker(Checked(lock, function).lock);
+        RemoveThread(Checked(condition, function).threads, self, function);
     }
-    ReleaseAutomaticThreadCondition(std::exchange(thread.condition, nullptr));
-    ReleaseLockBox(std::exchange(thread.lock, nullptr));
+    AutomaticThreadCondition* const nullCondition = nullptr;
+    LockBox* const nullLock = nullptr;
+    WriteGuest(&thread.condition, nullCondition, function);
+    ReleaseAutomaticThreadCondition(condition);
+    WriteGuest(&thread.lock, nullLock, function);
+    ReleaseLockBox(lock);
 }
+
+}  // namespace
 
 extern "C" {
 
@@ -235,26 +329,35 @@ void APS5_VABI _ZN3WTF24AutomaticThreadConditionD2Ev(AutomaticThreadCondition* s
 }
 
 void APS5_VABI _ZN3WTF24AutomaticThreadCondition9notifyOneERKNS_14AbstractLockerE(AutomaticThreadCondition* self, const LockHolder*) {
-    AutomaticThreadCondition& condition = Checked(self, __func__);
-    for (AutomaticThread* thread : condition.threads) {
-        if (!IsAutomaticThreadWaiting(*thread)) continue;
-        NotifyAutomaticThread(*thread);
+    const char* const caller = __func__;
+    AutomaticThreadCondition& condition = Checked(self, caller);
+    const unsigned size = ReadGuest(&condition.threads.size, caller);
+    AutomaticThread* const* const buffer = ReadGuest(&condition.threads.buffer, caller);
+    for (unsigned i = 0; i < size; ++i) {
+        AutomaticThread* const thread = ReadGuest(&buffer[i], caller);
+        if (!IsAutomaticThreadWaiting(Checked(thread, caller), caller)) continue;
+        NotifyAutomaticThread(*thread, caller);
         return;
     }
-    for (AutomaticThread* thread : condition.threads) {
-        if (thread->hasUnderlyingThread) continue;
-        StartAutomaticThread(*thread);
+    for (unsigned i = 0; i < size; ++i) {
+        AutomaticThread* const thread = ReadGuest(&buffer[i], caller);
+        if (ReadGuest(&Checked(thread, caller).hasUnderlyingThread, caller)) continue;
+        StartAutomaticThread(*thread, caller);
         return;
     }
     ConditionNotifyOne(condition.condition);
 }
 
 void APS5_VABI _ZN3WTF24AutomaticThreadCondition9notifyAllERKNS_14AbstractLockerE(AutomaticThreadCondition* self, const LockHolder*) {
-    AutomaticThreadCondition& condition = Checked(self, __func__);
+    const char* const caller = __func__;
+    AutomaticThreadCondition& condition = Checked(self, caller);
     ConditionNotifyAll(condition.condition);
-    for (AutomaticThread* thread : condition.threads) {
-        if (IsAutomaticThreadWaiting(*thread)) NotifyAutomaticThread(*thread);
-        else if (!thread->hasUnderlyingThread) StartAutomaticThread(*thread);
+    const unsigned size = ReadGuest(&condition.threads.size, caller);
+    AutomaticThread* const* const buffer = ReadGuest(&condition.threads.buffer, caller);
+    for (unsigned i = 0; i < size; ++i) {
+        AutomaticThread* const thread = ReadGuest(&buffer[i], caller);
+        if (IsAutomaticThreadWaiting(Checked(thread, caller), caller)) NotifyAutomaticThread(*thread, caller);
+        else if (!ReadGuest(&thread->hasUnderlyingThread, caller)) StartAutomaticThread(*thread, caller);
     }
 }
 
@@ -280,33 +383,40 @@ void APS5_VABI _ZN3WTF15AutomaticThreadD2Ev(AutomaticThread* self) {
 }
 
 bool APS5_VABI _ZN3WTF15AutomaticThread7tryStopERKNS_14AbstractLockerE(AutomaticThread* self, const LockHolder*) {
-    AutomaticThread& thread = Checked(self, __func__);
-    if (!thread.isRunning) return true;
-    if (thread.hasUnderlyingThread) return false;
-    thread.isRunning = false;
+    const char* const caller = __func__;
+    AutomaticThread& thread = Checked(self, caller);
+    if (!ReadGuest(&thread.isRunning, caller)) return true;
+    if (ReadGuest(&thread.hasUnderlyingThread, caller)) return false;
+    WriteGuest(&thread.isRunning, false, caller);
     return true;
 }
 
 bool APS5_VABI _ZN3WTF15AutomaticThread9isWaitingERKNS_14AbstractLockerE(AutomaticThread* self, const LockHolder*) {
-    return IsAutomaticThreadWaiting(Checked(self, __func__));
+    const char* const caller = __func__;
+    return IsAutomaticThreadWaiting(Checked(self, caller), caller);
 }
 
 bool APS5_VABI _ZN3WTF15AutomaticThread6notifyERKNS_14AbstractLockerE(AutomaticThread* self, const LockHolder*) {
-    return NotifyAutomaticThread(Checked(self, __func__));
+    const char* const caller = __func__;
+    return NotifyAutomaticThread(Checked(self, caller), caller);
 }
 
 void APS5_VABI _ZN3WTF15AutomaticThread4joinEv(AutomaticThread* self) {
-    AutomaticThread& thread = Checked(self, __func__);
-    const LockHolder locker(Checked(thread.lock, __func__).lock);
-    while (thread.isRunning) ConditionWait(thread.isRunningCondition, thread.lock->lock);
+    const char* const caller = __func__;
+    AutomaticThread& thread = Checked(self, caller);
+    LockBox* const lockBox = ReadGuest(&thread.lock, caller);
+    const LockHolder locker(Checked(lockBox, caller).lock);
+    while (ReadGuest(&thread.isRunning, caller)) ConditionWait(thread.isRunningCondition, Checked(lockBox, caller).lock);
 }
 
 void APS5_VABI _ZN3WTF15AutomaticThread5startERKNS_14AbstractLockerE(AutomaticThread* self, const LockHolder*) {
-    StartAutomaticThread(Checked(self, __func__));
+    const char* const caller = __func__;
+    StartAutomaticThread(Checked(self, caller), caller);
 }
 
 bool APS5_VABI _ZNK3WTF15AutomaticThread19hasUnderlyingThreadERKNS_14AbstractLockerE(const AutomaticThread* self, const LockHolder*) {
-    return Checked(self, __func__).hasUnderlyingThread;
+    const char* const caller = __func__;
+    return ReadGuest(&Checked(self, caller).hasUnderlyingThread, caller);
 }
 
 const char* APS5_VABI _ZNK3WTF15AutomaticThread4nameEv(const AutomaticThread*) {
