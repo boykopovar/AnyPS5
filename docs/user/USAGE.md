@@ -557,7 +557,9 @@ A title that plays a sound on both a main port and a controller-speaker port kee
 
 ### System fonts
 
-Leave `ANYPS5_SYSTEM_FONTS` unset to use installed fonts. For each face in a system font set, AnyPS5 first checks `anyps5-fonts/` beside the output executable. It prefers the console file under its original name (such as `SST-Roman.otf`, `SST-Bold.otf` or `SSTJpPro-Regular.otf`), then the matching Noto file. If neither is there, AnyPS5 looks for installed fonts on Windows and macOS, or for Noto files in standard Linux package directories.
+Leave `ANYPS5_SYSTEM_FONTS` unset to enable system font lookup. For each face in a system font set, AnyPS5 first checks `anyps5-fonts/` beside the output executable. It prefers the console file under its original name (such as `SST-Roman.otf`, `SST-Bold.otf` or `SSTJpPro-Regular.otf`), then the matching Noto file.
+
+If neither file is there, AnyPS5 checks specific system fonts such as Arial on Windows and macOS. To use Noto on those platforms, put the files in `anyps5-fonts/` or the directory specified by `ANYPS5_SYSTEM_FONTS`. On Linux, AnyPS5 also searches standard package directories for Noto files when the variable is unset.
 
 Setting `ANYPS5_SYSTEM_FONTS` restricts the search to that directory. It replaces `anyps5-fonts/` and disables the installed font search. AnyPS5 does not search subdirectories.
 
