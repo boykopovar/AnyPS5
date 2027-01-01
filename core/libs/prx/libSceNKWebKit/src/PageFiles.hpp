@@ -23,6 +23,7 @@ struct SheetUse {
     Dom::Ref<Dom::Element> owner{};
     bool isInactive{};
     bool isAlternate{};
+    std::shared_ptr<bool> mayChangeStyle = std::make_shared<bool>(false);
 };
 
 struct PageFile {

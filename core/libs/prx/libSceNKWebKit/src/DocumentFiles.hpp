@@ -33,6 +33,8 @@ struct DocumentFile {
     bool isDecided{};
 };
 
+bool IsOtherMedium(std::u16string_view medium);
+
 class DocumentFiles {
 public:
     DocumentFiles(std::string caller, float deviceScale) : caller(std::move(caller)), deviceScale(deviceScale) {}

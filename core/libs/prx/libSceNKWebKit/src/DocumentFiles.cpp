@@ -142,7 +142,7 @@ bool Has(const Element& element, NodeName attribute) {
 
 MediaAnswer AnswerForMedium(std::u16string_view medium) {
     if (medium.empty() || medium == u"all" || medium == u"screen") return MediaAnswer::Yes;
-    return std::ranges::find(kOtherMedia, medium) != std::end(kOtherMedia) ? MediaAnswer::No : MediaAnswer::Unknown;
+    return IsOtherMedium(medium) ? MediaAnswer::No : MediaAnswer::Unknown;
 }
 
 MediaAnswer AnswerForMedia(std::u16string_view media) {
@@ -212,6 +212,10 @@ bool IsSheetType(const Element& link) {
 }
 
 }  // namespace
+
+bool IsOtherMedium(std::u16string_view medium) {
+    return std::ranges::find(kOtherMedia, medium) != std::end(kOtherMedia);
+}
 
 std::vector<DocumentFile> DocumentFiles::ReadHeaders(Dom::Document& document, std::string_view referrerPolicies, std::u16string_view links) {
     if (const auto policy = RequestReferrerPolicyOf(referrerPolicies)) referrerPolicy = *policy;

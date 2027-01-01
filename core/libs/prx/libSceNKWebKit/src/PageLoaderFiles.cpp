@@ -404,7 +404,8 @@ void PageLoader::webPageRequestFile(const Load& load, DocumentFile request, Shee
     webPageAddDomain(load, request.url);
     const auto known = files.Find(WithoutFragment(address.text));
     if (known && known->request.kind == request.kind && known->request.crossOrigin == request.crossOrigin) {
-        if (!request.isPreload) webPageUseFile(load, known, std::move(use));
+        if (request.isPreload) return;
+        webPageUseFile(load, known, std::move(use));
         return;
     }
     if (request.kind == FileKind::Image && !static_cast<const Preferences&>(*page.preferences).GetBool(u"LoadsImagesAutomatically")) return;
@@ -612,9 +613,11 @@ void PageLoader::webPageEndFile(const Load& load, const File& file, bool hasFail
     file->hasFailed = hasFailed;
     auto uses = std::exchange(file->uses, {});
     load->files->End(file);
-    if (std::ranges::any_of(uses, [](const SheetUse& use) { return !use.isAlternate; })) load->files->hasNewStyle = true;
-    if (!hasFailed) {
-        for (auto& use : uses) webPageReadSheet(load, *file, std::move(use));
+    for (auto& use : uses) {
+        const bool isAlternate = use.isAlternate, isInactive = use.isInactive;
+        const auto mayChangeStyle = use.mayChangeStyle;
+        if (!hasFailed) webPageReadSheet(load, *file, std::move(use));
+        if (!isAlternate && (!isInactive || *mayChangeStyle)) load->files->hasNewStyle = true;
     }
     if (wasTracked) webPageTellNetworkRequests();
     webPageCheckFiles(load);
@@ -639,7 +642,9 @@ void PageLoader::webPageReadSheet(const Load& load, const PageFile& file, SheetU
 }
 
 void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& text, const WtfAbi::URL& base, const std::u16string& charset, const SheetUse& use) {
-    const auto named = FilesOfSheet(WtfAbi::MakeString(text));
+    const auto sheet = WtfAbi::MakeString(text);
+    const auto named = FilesOfSheet(sheet);
+    if (use.isInactive && !use.isAlternate && MayChangeStyle(sheet)) *use.mayChangeStyle = true;
     if (named.mayImportMore) Stop("a sheet whose @import follows a rule that may not be valid");
     const auto* const encoding = QueryEncodingOf(charset);
     for (const auto& address : named.imports) {
@@ -649,7 +654,7 @@ void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& te
         request.referrerPolicy = load->files->finder.ReferrerPolicy();
         request.charset = charset;
         request.isUpgraded = Dom::PolicyOf(load->content->Document()).upgradesRequests;
-        webPageRequestFile(load, std::move(request), {use.parents, {}, use.owner, use.isInactive, use.isAlternate});
+        webPageRequestFile(load, std::move(request), {use.parents, {}, use.owner, use.isInactive, use.isAlternate, use.mayChangeStyle});
     }
     for (const auto& address : named.others) {
         if (const auto url = Dom::ParseUrl(base, WtfAbi::MakeString(address), encoding); Dom::IsValid(url)) load->files->namedDomains.push_back(DomainOfAddress(url));

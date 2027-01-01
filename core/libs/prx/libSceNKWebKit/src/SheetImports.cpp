@@ -32,11 +32,15 @@
 
 #include "prx/libSceNKWebKit/src/CssSelectorParser.hpp"
 #include "prx/libSceNKWebKit/src/CssTokenizer.hpp"
+#include "prx/libSceNKWebKit/src/DocumentFiles.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/UnitText.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace NKWebKit {
@@ -93,6 +97,71 @@ Validity ValidityOfBlockRule(const Css::TextView& name, const TokenRange& prelud
     if (EqualsIgnoringAsciiCase(name, "media")) return Validity::Valid;
     if (EqualsIgnoringAsciiCase(name, "font-face")) return prelude.AtEnd() ? Validity::Valid : Validity::Invalid;
     return Validity::Unknown;
+}
+
+bool IsStyledByBlockRule(const Css::TextView& name, const TokenRange& prelude) {
+    const auto isOneOf = [&](std::initializer_list<std::string_view> names) {
+        return std::ranges::any_of(names, [&](std::string_view known) { return EqualsIgnoringAsciiCase(name, known); });
+    };
+    if (isOneOf({"font-face"})) return ValidityOfBlockRule(name, prelude) == Validity::Valid;
+    if (isOneOf({"-webkit-keyframes", "keyframes", "page", "supports"})) return true;
+    if (ProgramWebKitVersion() == WebKitVersion::V610) return false;
+    if (isOneOf({"font-palette-values", "layer"})) return true;
+    return ProgramWebKitVersion() == WebKitVersion::V616 && isOneOf({"container", "counter-style", "font-feature-values", "property"});
+}
+
+bool MayApply(TokenRange media) {
+    if (media.AtEnd()) return true;
+    while (!media.AtEnd()) {
+        const auto& first = media.ConsumeIncludingWhitespace();
+        if (first.Type() != TokenType::Ident || !(media.AtEnd() || media.Peek().Type() == TokenType::Comma) || !IsOtherMedium(Lowered(first.Value().Units()))) return true;
+        if (!media.AtEnd()) media.ConsumeIncludingWhitespace();
+    }
+    return false;
+}
+
+bool HasDeclaration(TokenRange block) {
+    while (!block.AtEnd()) {
+        if (block.Peek().Type() == TokenType::LeftBrace) {
+            if (ProgramWebKitVersion() == WebKitVersion::V616) return true;
+            while (!block.AtEnd() && block.Peek().Type() != TokenType::Semicolon) block.ConsumeComponentValue();
+            continue;
+        }
+        const bool isName = block.ConsumeIncludingWhitespace().Type() == TokenType::Ident;
+        if (!isName || block.Peek().Type() != TokenType::Colon) continue;
+        block.ConsumeIncludingWhitespace();
+        if (!block.AtEnd() && block.Peek().Type() != TokenType::Semicolon) return true;
+    }
+    return false;
+}
+
+bool MayChangeStyle(TokenRange range, bool applies, int depth) {
+    constexpr int kDeepestMedia = 64;
+    if (depth > kDeepestMedia) return true;
+    while (!range.AtEnd()) {
+        const auto type = range.Peek().Type();
+        if (type == TokenType::Whitespace || type == TokenType::CommentOpen || type == TokenType::CommentClose) {
+            range.Consume();
+            continue;
+        }
+        const bool isAtRule = type == TokenType::AtKeyword;
+        const auto name = isAtRule ? range.ConsumeIncludingWhitespace().Value() : Css::TextView();
+        const auto* start = range.Begin();
+        while (!range.AtEnd() && range.Peek().Type() != TokenType::LeftBrace && !(isAtRule && range.Peek().Type() == TokenType::Semicolon)) range.ConsumeComponentValue();
+        const TokenRange prelude(start, range.Begin());
+        if (range.AtEnd()) return false;
+        if (range.Peek().Type() == TokenType::Semicolon) {
+            range.Consume();
+            continue;
+        }
+        const auto block = range.ConsumeBlock();
+        if (isAtRule && EqualsIgnoringAsciiCase(name, "media")) {
+            if (MayChangeStyle(block, applies && MayApply(prelude), depth + 1)) return true;
+        } else if (isAtRule ? IsStyledByBlockRule(name, prelude) : applies && HasDeclaration(block) && Css::SelectorParser::Parse(prelude, {}).First()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 class RuleReader {
@@ -191,6 +260,11 @@ SheetFiles FilesOfSheet(const WtfAbi::String& text) {
     const Css::Tokenizer tokenizer(text);
     RuleReader(files).Read(tokenizer.Range());
     return files;
+}
+
+bool MayChangeStyle(const WtfAbi::String& text) {
+    const Css::Tokenizer tokenizer(text);
+    return MayChangeStyle(tokenizer.Range(), true, 0);
 }
 
 }  // namespace NKWebKit

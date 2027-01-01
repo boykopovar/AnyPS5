@@ -14,5 +14,6 @@ struct SheetFiles {
 };
 
 SheetFiles FilesOfSheet(const WtfAbi::String& text);
+bool MayChangeStyle(const WtfAbi::String& text);
 
 }  // namespace NKWebKit
