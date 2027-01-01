@@ -1,0 +1,7 @@
+target_link_libraries(agc_driver_idle_shadow_alias_tests PRIVATE libkernel)
+if(BUILD_TESTING)
+    set_tests_properties(agc_driver_idle_shadow_alias PROPERTIES TIMEOUT 60)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_property(TEST agc_driver_idle_shadow_alias APPEND PROPERTY ENVIRONMENT "APS5_WRITE_WATCH_IMPORTS=watch")
+    endif()
+endif()
