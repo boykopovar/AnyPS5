@@ -198,6 +198,34 @@ void TestCertificates() {
     RequirePart(scene.RunURL(plain), "\nfail CurlErrorDomain 35 'SSL connect error' " + plain + " | ");
 }
 
+void TestUpgradeHeader() {
+    const CertificateList trusted(RootPem);
+    const auto countOf = [](const std::vector<std::string>& requests) {
+        return std::ranges::count_if(requests, [](const std::string& request) { return request.find("\r\nUpgrade-Insecure-Requests: 1\r\n") != std::string::npos; });
+    };
+    {
+        SecureServer secure;
+        server->Serve("secure", {RedirectTo(secure.AddressAt("127.0.0.1"))});
+        NetworkScene scene;
+        scene.RunURL("secure");
+        scene.Reload();
+        RequireText(TitleOf(scene), "Secure");
+        const auto requests = secure.Close();
+        Require(requests.size() == 2 && countOf(requests) == 2);
+    }
+    SecureServer secure;
+    secure.answer = RedirectTo(server->root + "a.html").text;
+    server->TakeRequests();
+    NetworkScene scene;
+    scene.RunURL(secure.AddressAt("127.0.0.1"));
+    RequireText(TitleOf(scene), "A");
+    auto requests = server->TakeRequests();
+    Require(requests.size() == 1 && countOf(requests) == 0);
+    scene.Reload();
+    requests = server->TakeRequests();
+    Require(requests.size() == 1 && countOf(requests) == 1);
+}
+
 void TestLateCertificate() {
     const CertificateList trusted(ClientPem);
     SecureServer secure(ServerPem, ServerKey);
@@ -366,5 +394,5 @@ void TestProxy() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestUpgradeHeader, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
 }
