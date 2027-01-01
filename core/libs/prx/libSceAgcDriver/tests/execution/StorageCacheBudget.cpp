@@ -131,7 +131,7 @@ std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint
     return StorageTexture::FindLive(address, SurfaceBytes);
 }
 
-void DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second, std::uint64_t pixels) {
+bool DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second, std::uint64_t pixels) {
     constexpr std::uint32_t waveSize = 64;
     const auto& target = device.Target();
     const auto vertices = reinterpret_cast<std::uintptr_t>(DrawVertices.data());
@@ -178,10 +178,15 @@ void DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::ui
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(DrawVertices.size()), 0, 1, 0, false};
+    const auto submissions = Recorder::Active() != nullptr ? Recorder::Active()->Submissions() : 0u;
     device.Draw(state, draw, shaders);
+    return Recorder::Active() != nullptr && Recorder::Active()->Recording() && Recorder::Active()->Submissions() == submissions;
 }
 
-void EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, bool draw) {
+enum class EvictedStoreCase { Dispatch, RecordedDraw, SynchronousDraw };
+
+int EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, EvictedStoreCase mode) {
+    const bool draw = mode != EvictedStoreCase::Dispatch;
     const auto second = base + SurfaceBytes;
     const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
     const auto holding = [](std::uint64_t address, std::uint32_t value) {
@@ -193,7 +198,12 @@ void EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, bool
     const auto texels = draw ? static_cast<std::ptrdiff_t>(DrawSide * DrawSide) : holding(base, FirstStore);
     Require(holding(base, FirstStore) != 0 && holding(base, SecondStore) == 0, "the first dispatch did not store its value alone");
     if (draw) {
-        DrawTwoImages(device, base, second, second + SurfaceBytes);
+        const bool recorded = DrawTwoImages(device, base, second, second + SurfaceBytes);
+        if (mode == EvictedStoreCase::RecordedDraw && !recorded) {
+            std::puts("skipped, the draw was not recorded");
+            return VulkanTestSkipped;
+        }
+        Require(recorded == (mode == EvictedStoreCase::RecordedDraw), "the synchronous draw was recorded");
     } else {
         for (int present = 0; present < 4; ++present) Recorder::CountPresent();
         AgcDriver::Graphics::OverrideCacheBudgetForTest(bytes);
@@ -205,6 +215,7 @@ void EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, bool
     device.WaitIdle();
     Require(holding(second, SecondStore) == texels, "the image made last lost its results");
     Require(holding(base, SecondStore) == texels, "the image evicted before the work was recorded lost its results");
+    return 0;
 }
 
 void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
@@ -574,7 +585,8 @@ int main(int argc, char** argv) {
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
         const bool evictedStoreDraw = argc == 2 && std::string(argv[1]) == "--evicted-image-store-draw";
-        const bool evictedStore = evictedStoreDraw || (argc == 2 && std::string(argv[1]) == "--evicted-image-store");
+        const bool evictedStoreSyncDraw = argc == 2 && std::string(argv[1]) == "--evicted-image-store-sync-draw";
+        const bool evictedStore = evictedStoreDraw || evictedStoreSyncDraw || (argc == 2 && std::string(argv[1]) == "--evicted-image-store");
         const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
         const bool sharedImageReclaim = argc == 2 && std::string(argv[1]) == "--shared-image-reclaim";
@@ -619,9 +631,9 @@ int main(int argc, char** argv) {
                 return 0;
             }
             if (evictedStore) {
-                EvictedImageStore(*device, base, evictedStoreDraw);
+                const auto result = EvictedImageStore(*device, base, evictedStoreDraw ? EvictedStoreCase::RecordedDraw : evictedStoreSyncDraw ? EvictedStoreCase::SynchronousDraw : EvictedStoreCase::Dispatch);
                 release();
-                return 0;
+                return result;
             }
             if (retainedImageBudget) {
                 RetainedImageBudget(*device, base);
