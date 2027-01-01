@@ -641,6 +641,23 @@ test('importing a custom filename preserves the dirty profile destination', asyn
     assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
 });
 
+test('category searches match translated labels without changing key or kana distinctions', async t => {
+    const app = await setup(t, 'localized-category-search');
+    const language = app.get('language-control').querySelector('select');
+    const search = app.get('search');
+    const crossVisible = query => {
+        changeValue(search, query, 'input');
+        return !app.get('mappings').querySelector('[data-action="Cross"]').hidden;
+    };
+
+    changeValue(language, 'pt-BR');
+    assert.equal(crossVisible('BOTOES PRINCIPAIS'), true);
+    assert.equal(crossVisible('KEY:Spacé'), false);
+    changeValue(language, 'ja');
+    assert.equal(crossVisible('メインホ\u3099タン'), true);
+    assert.equal(crossVisible('メインホタン'), false);
+});
+
 test('replacing a built-in search result keeps the new binding reachable until it has a value', async t => {
     const app = await setup(t, 'search-add');
     const search = app.get('search');

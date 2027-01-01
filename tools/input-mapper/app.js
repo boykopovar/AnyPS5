@@ -3,7 +3,7 @@ import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
 import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
-import {createDropdown} from './dropdown.js';
+import {createDropdown, normalizeSearch} from './dropdown.js';
 
 const byId = id => document.getElementById(id);
 let entries = [];
@@ -558,6 +558,7 @@ function filterActions() {
     const focused = document.activeElement;
     const focusedAction = focused?.closest('.action');
     const inputActions = actionsForInput(search, entries);
+    const categorySearch = normalizeSearch(search);
     if (search && focused?.closest('.binding')?.querySelector('[aria-invalid="true"]')) {
         unfinishedSearches.set(focusedAction.dataset.action, search);
     }
@@ -568,13 +569,15 @@ function filterActions() {
     }
     let visible = 0;
     for (const section of document.querySelectorAll('.group')) {
+        const category = groupLabel(section.dataset.group);
+        const categoryMatches = search && normalizeSearch(category).includes(categorySearch);
         let matches = 0;
         for (const action of section.querySelectorAll('.action')) {
             const name = action.dataset.action;
             if (unfinishedSearches.get(name) === search && action.querySelector('[aria-invalid="true"]')) inputActions.add(name);
             else unfinishedSearches.delete(name);
-            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${name}`.toLowerCase();
-            action.hidden = search ? !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
+            const label = `${section.dataset.group} ${category} ${name}`.toLowerCase();
+            action.hidden = search ? !categoryMatches && !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
             if (!action.hidden) matches++;
         }
         section.hidden = matches === 0;
