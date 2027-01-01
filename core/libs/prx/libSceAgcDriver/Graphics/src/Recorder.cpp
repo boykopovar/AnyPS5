@@ -1772,12 +1772,7 @@ Recorder::~Recorder() {
     if (auto* submitter = QueueSubmitter::Existing(context.queue)) submitter->Drain();
     setWriteOnlyHazards(false);
     if (!stranded.empty()) {
-        VkResult idle;
-        {
-            const QueueAccess access(context.queue);
-            std::lock_guard headsetLock(HeadsetQueueMutex());
-            idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
-        }
+        const auto idle = noteLoss(idleDevice());
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
             std::lock_guard lock(abandonedOwnersMutex);
             for (auto& entry : stranded) abandonedOwners().push_back(std::move(entry.kept));
@@ -6352,7 +6347,7 @@ bool Recorder::CopyBackAfterBatch(const LaneBuffer& source, const LaneBuffer& de
 
 std::uint64_t Recorder::readTransfer() const {
     std::uint64_t value = 0;
-    if (transferTimeline != VK_NULL_HANDLE && function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, transferTimeline, &value) == VK_SUCCESS && value > transferReached) transferReached = value;
+    if (transferTimeline != VK_NULL_HANDLE && noteLoss(function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, transferTimeline, &value)) == VK_SUCCESS && value > transferReached) transferReached = value;
     return transferReached;
 }
 
@@ -6370,7 +6365,7 @@ VkResult Recorder::waitTransfer(std::uint64_t value, const char* what) const noe
     VkResult result = VK_TIMEOUT;
     for (int waited = 5; (result = waitSemaphores(context.device, &wait, 5'000'000'000ull)) == VK_TIMEOUT; waited += 5) std::fprintf(stderr, "[gpu] %s still running on the transfer queue after %d s\n", what, waited);
     if (result == VK_SUCCESS) transferReached = std::max(transferReached, value);
-    return result;
+    return noteLoss(result);
 }
 
 VkResult Recorder::waitCopyBack(const Batch& batch) const noexcept {
@@ -6380,9 +6375,7 @@ VkResult Recorder::waitCopyBack(const Batch& batch) const noexcept {
 
 bool Recorder::transferIdle(VkResult waited) const noexcept {
     if (waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST) return true;
-    const QueueAccess access(context.queue);
-    std::lock_guard headsetLock(HeadsetQueueMutex());
-    const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+    const auto idle = noteLoss(idleDevice());
     return idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST;
 }
 
@@ -6439,10 +6432,13 @@ void Recorder::submitCopyBack(Batch& batch) {
     submission.signalSemaphoreCount = 1;
     submission.pSignalSemaphores = &transferTimeline;
     if (injectedCopyBackFailures.load(std::memory_order_relaxed) != 0 && injectedCopyBackFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit copy-back: injected failure");
+    VkResult result;
     {
         std::lock_guard queueLock(*context.transferQueueMutex);
-        Check(function(queueSubmit, "vkQueueSubmit")(context.transferQueue, 1, &submission, VK_NULL_HANDLE), "vkQueueSubmit copy-back");
+        result = function(queueSubmit, "vkQueueSubmit")(context.transferQueue, 1, &submission, VK_NULL_HANDLE);
     }
+    if (noteLoss(result) == VK_ERROR_DEVICE_LOST) idleAfterLostSubmit();
+    Check(result, "vkQueueSubmit copy-back");
     transferValue = value;
     batch.copyBackSignal = value;
     copyBackNewest = value;
@@ -6502,8 +6498,13 @@ void Recorder::submitTransfer(Batch& batch) {
     submission.pCommandBuffers = &batch.transferCommands;
     submission.signalSemaphoreCount = 1;
     submission.pSignalSemaphores = &transferTimeline;
-    std::lock_guard queueLock(*context.transferQueueMutex);
-    Check(function(queueSubmit, "vkQueueSubmit")(context.transferQueue, 1, &submission, VK_NULL_HANDLE), "vkQueueSubmit transfer");
+    VkResult result;
+    {
+        std::lock_guard queueLock(*context.transferQueueMutex);
+        result = function(queueSubmit, "vkQueueSubmit")(context.transferQueue, 1, &submission, VK_NULL_HANDLE);
+    }
+    if (noteLoss(result) == VK_ERROR_DEVICE_LOST) idleAfterLostSubmit();
+    Check(result, "vkQueueSubmit transfer");
     transferValue = value;
     batch.transferSignal = value;
     transferSubmits.fetch_add(1, std::memory_order_relaxed);
@@ -6951,6 +6952,7 @@ void Recorder::Submit() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     const std::uint64_t completedThrough = CompletedThrough();
+    if ((open->transferCommands != VK_NULL_HANDLE || open->copyBackCommands != VK_NULL_HANDLE) && open->strandSlot.empty()) open->strandSlot.emplace_back();
     inFlight.emplace_back();
     EndGpuTiming(open->batchTiming);
     auto batch = std::move(open);
@@ -6995,7 +6997,6 @@ void Recorder::Submit() {
         CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
     }
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
-    if (batch->transferCommands != VK_NULL_HANDLE || batch->copyBackCommands != VK_NULL_HANDLE) batch->strandSlot.emplace_back();
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);
     if (batch->transferCommands != VK_NULL_HANDLE) submitTransfer(*batch);
     batch->copyBackWait = copyBackHazard(*batch);
@@ -7100,10 +7101,7 @@ void Recorder::Submit() {
         if (auto* frame = PerformanceContext::Current()) frame->Add(frame->Get("Recorder", "submit"), submitted.submittedAt - submitStart);
     }
     if (auto& submitted = *inFlight.back(); submitted.copyBackCommands != VK_NULL_HANDLE) {
-        if (submitted.submitter != nullptr) {
-            submitted.submitter->WaitSubmitReturned(submitted.submitPosition);
-            if (submitted.submitResult != VK_SUCCESS) return;
-        }
+        if (awaitSubmit(submitted) != VK_SUCCESS) return;
         try {
             submitCopyBack(submitted);
         } catch (...) {
@@ -7812,9 +7810,11 @@ VkResult Recorder::idleDevice() const {
     std::unique_lock<std::mutex> present;
     std::unique_lock<std::mutex> settle;
     std::unique_lock<std::mutex> sparse;
+    std::unique_lock<std::mutex> transfer;
     if (context.presentQueueMutex != nullptr) present = std::unique_lock(*context.presentQueueMutex);
     if (context.settleQueueMutex != nullptr) settle = std::unique_lock(*context.settleQueueMutex);
     if (context.sparseQueueMutex != nullptr) sparse = std::unique_lock(*context.sparseQueueMutex);
+    if (context.transferQueue != VK_NULL_HANDLE && context.transferQueueMutex != nullptr) transfer = std::unique_lock(*context.transferQueueMutex);
     const QueueAccess access(context.queue);
     std::lock_guard headsetLock(HeadsetQueueMutex());
     return context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
@@ -7838,7 +7838,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     if (result != VK_SUCCESS) failedWait = "vkQueueSubmit recorder";
     else if (wait) result = awaitBatch(*inFlight.front(), source, failedWait);
     if (result == VK_SUCCESS && !deviceLost) {
-        if (const auto copied = noteLoss(waitCopyBack(*inFlight.front())); copied != VK_SUCCESS) {
+        if (const auto copied = waitCopyBack(*inFlight.front()); copied != VK_SUCCESS) {
             result = copied;
             failedWait = "vkWaitSemaphoresKHR copy-back";
         }
