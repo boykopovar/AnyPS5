@@ -21,6 +21,7 @@
 #include "prx/libkernel/File/include/HostStreams.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "SceTypes.hpp"
@@ -180,8 +181,9 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         errno = EISDIR;
         return -1;
     }
-    auto positioned = File::LockPositionedTransfer(fd);
-    if (File::OpenPipe pipe(fd, positioned); pipe) return pipe.Read(buf, n);
+    auto positioned = File::IoPositionedTransfer(fd);
+    if (!positioned) return -1;
+    if (File::OpenPipe pipe(fd, *positioned); pipe) return pipe.Read(buf, n);
     const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
     if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
@@ -192,10 +194,13 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
         EdgeWatch::PipeRead read(handle);
-        const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
+        const int result = File::TransferDescriptor(handle, [&] {
+            return ThreadCancel::Native([&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
+        });
         read.Took(result);
         if (result < 0) {
             if (done != 0) break;
+            if (_doserrno == ERROR_OPERATION_ABORTED) errno = EINTR;
             if (_doserrno == ERROR_NO_DATA) errno = EAGAIN;
             return -1;
         }
@@ -335,7 +340,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
 #endif
     const iovec whole{buf, n};
     const auto parts = File::TransferInParts(fd, &whole, 1, nullptr, false);
-    return parts == -2 ? ::read(fd, buf, n) : parts;
+    return parts == -2 ? ThreadCancel::Native([&] { return ::read(fd, buf, n); }) : parts;
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     const File::WriteSync sync(fd);
@@ -676,6 +681,7 @@ int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std
 int APS5_VABI sceKernelClose(int d) {
     return File::RunKernelFileCall([&]() -> int {
         if (File::IsHostStream(d)) return SCE_KERNEL_ERROR_EPERM;
+        const GuestDescriptorAccess descriptorLock(d, GuestDescriptorAccess::Mode::Close);
         int socketError = 0;
         if (KernelCloseSocket_nid_no_patch(d, &socketError)) return socketError == 0 ? 0 : SceKernelError(socketError);
         if (GuestSockets::IsOpen(d)) return GuestSockets::Close(d) == 0 ? 0 : SceKernelError(*__error_nid_postfix());
