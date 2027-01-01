@@ -322,6 +322,8 @@ APS5_RUN_REPORT_COMPONENT("libSceAgcDriver")
 
 namespace {
 
+std::atomic<bool> teardownLossForTest{false};
+
 #ifdef _WIN32
 constexpr const char* VulkanLoaderName = "vulkan-1.dll";
 #elif defined(__APPLE__)
@@ -1030,6 +1032,7 @@ struct VulkanDevice::State {
     bool subgroupControlBarriers = true;
     bool workgroupScopeFences = true;
     bool ldsLockFences = false;
+    bool laneOrderedLdsAtomics = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool coherentLoopLoadBarriers = false;
     bool descriptorIndexing = false;
@@ -1511,7 +1514,7 @@ struct VulkanDevice::State {
         retiredSwapchains.clear();
     }
 
-    void RetireSlot(PresentSlot& slot) {
+    void RetireSlot(PresentSlot& slot, bool lost = false) {
         slot.inFlight = false;
         if (presentation) presentation->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
         if (upscaler) upscaler->Release(static_cast<std::size_t>(&slot - presentSlots.data()));
@@ -1520,11 +1523,13 @@ struct VulkanDevice::State {
         slot.keptPlane.reset();
         if (slot.dumpRecorded) {
             slot.dumpRecorded = false;
-            WriteFrameDump(slot);
+            if (!lost) WriteFrameDump(slot);
         }
-        if (slot.blitTimed && slot.queries != VK_NULL_HANDLE) {
+        if (slot.blitTimed && slot.queries != VK_NULL_HANDLE && !lost) {
             std::uint64_t stamps[2] = {};
-            if (DeviceFunction<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(device, slot.queries, 0, 2, sizeof(stamps), stamps, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && stamps[1] > stamps[0]) {
+            const auto queried = DeviceFunction<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(device, slot.queries, 0, 2, sizeof(stamps), stamps, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (queried == VK_ERROR_DEVICE_LOST && recorder) recorder->NoteDeviceLost();
+            if (queried == VK_SUCCESS && stamps[1] > stamps[0]) {
                 Graphics::Recorder::AddGpuTiming(Graphics::Recorder::CommandClass::PresentBlit, static_cast<double>(stamps[1] - stamps[0]) * properties.limits.timestampPeriod, slot.blitBytes);
             }
         }
@@ -1655,12 +1660,15 @@ struct VulkanDevice::State {
         if (device != VK_NULL_HANDLE) {
             Graphics::QueueSubmitter::RetireDevice(device);
             GuestMemory::RetireFlushHook();
-            const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
+            auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+            if (teardownLossForTest.exchange(false, std::memory_order_acq_rel)) idle = VK_ERROR_DEVICE_LOST;
+            if (recorder && idle == VK_ERROR_DEVICE_LOST) recorder->NoteDeviceLost();
+            const auto lost = [&] { return recorder ? recorder->DeviceLost() : idle == VK_ERROR_DEVICE_LOST; };
             {
                 std::lock_guard lock(presentMutex);
                 for (auto& slot : presentSlots) {
-                    if (slot.inFlight) RetireSlot(slot);
+                    if (slot.inFlight) RetireSlot(slot, lost());
                 }
                 if (recorder) SettleRetired(true);
             }
@@ -1668,7 +1676,7 @@ struct VulkanDevice::State {
                 slot.dumpBuffer.reset();
                 slot.dumpScaler.reset();
             }
-            if (recorder) {
+            if (recorder && !lost()) {
                 try {
                     Graphics::PublishAllShadows(context, Graphics::PublishReason::Teardown);
                     recorder->Sync();
@@ -2208,6 +2216,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         APS5_LOG_OUT("Wave LDS barriers driver=%d version=0x%08x subgroupControlBarriers=%d", static_cast<int>(driver.driverID), state->properties.driverVersion, state->subgroupControlBarriers ? 1 : 0);
         state->workgroupScopeFences = WorkgroupScopeFenceUsable(driver.driverID);
         state->ldsLockFences = LdsLockFencesRequired(driver.driverID);
+        state->laneOrderedLdsAtomics = LdsAtomicLaneOrderRequired(driver.driverID);
         state->deviceAtomicWorkgroupMemoryBarriers = DeviceAtomicWorkgroupMemoryBarriersRequired(driver.driverID, driver.driverInfo);
         state->coherentLoopLoadBarriers = CoherentLoopLoadBarriersRequired(driver.driverID) && std::getenv("APS5_NO_COHERENT_LOOP_LOAD_BARRIERS") == nullptr;
     }
@@ -6232,6 +6241,10 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     return true;
 }
 
+void VulkanDevice::LoseDeviceAtTeardownForTest() {
+    teardownLossForTest.store(true, std::memory_order_release);
+}
+
 std::size_t VulkanDevice::FlipInFlight() {
     static const std::size_t count = [] {
         if (std::getenv("APS5_SYNC_FLIP") != nullptr) return std::size_t{0};
@@ -6341,6 +6354,7 @@ void VulkanDevice::QueuePresent() {
         const Graphics::QueueAccess access(state->presentQueue != VK_NULL_HANDLE ? VK_NULL_HANDLE : state->queue);
         presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
     }
+    if (presented == VK_ERROR_DEVICE_LOST && state->recorder) state->recorder->NoteDeviceLost();
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) state->extent = {0, 0};
     else if (presented != VK_SUBOPTIMAL_KHR) check(presented, "vkQueuePresentKHR");
     if (state->queueGuestFrame && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) {
@@ -6571,6 +6585,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.pixelFunctionStorageDwords = state->pixelFunctionStorageDwords;
     target.deviceScopeLdsMemoryBarriers = !state->workgroupScopeFences;
     target.ldsLockFences = state->ldsLockFences;
+    target.laneOrderedLdsAtomics = state->laneOrderedLdsAtomics;
     target.deviceAtomicWorkgroupMemoryBarriers = state->deviceAtomicWorkgroupMemoryBarriers;
     target.coherentLoopLoadBarriers = state->coherentLoopLoadBarriers;
     target.meshWindowBuffer = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_WINDOW_BUFFER") == nullptr;
@@ -6795,6 +6810,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.settlePool = state->settlePool;
     context.settleFamily = state->settleFamily;
     context.settleQueueMutex = &state->settleQueueMutex;
+    context.presentQueueMutex = &state->presentQueueMutex;
     context.recorder = state->recorder.get();
     context.descriptorCache = state->descriptorCache.get();
     context.vertexInputs = state->vertexInputs.get();

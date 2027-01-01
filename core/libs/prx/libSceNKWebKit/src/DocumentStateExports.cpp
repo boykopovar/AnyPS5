@@ -28,14 +28,17 @@
  */
 
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
+#include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -88,6 +91,15 @@ String SuggestedMimeType(const Document& document) {
     if (document.xmlStandalone == XmlStandalone::Standalone) return WtfAbi::MakeString(u"text/xml");
     if (document.documentClasses & DocumentClassHTML) return WtfAbi::MakeString(u"text/html");
     return String();
+}
+
+double ResponseTimeOf(const Document& document) {
+    RequireNoFrame(document, "WebCore::ResourceResponseBase::lastModified");
+    if (const Dom::LoadedPage* page = Dom::LoadedPageOf(document); page && !page->lastModified.empty()) {
+        const double milliseconds = _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc(page->lastModified.c_str());
+        if (std::isfinite(milliseconds)) return milliseconds / 1000;
+    }
+    return _ZN3WTF8WallTime3nowEv().m_value;
 }
 
 }
@@ -177,12 +189,7 @@ String APS5_VABI _ZNK7WebCore8Document10designModeEv(const Document* self) {
 
 String APS5_VABI _ZNK7WebCore8Document12lastModifiedEv(const Document* self) {
     const Document& document = CheckedDocument(self, __func__);
-    double seconds = document.overrideLastModified.value;
-    if (!document.overrideLastModified.hasValue) {
-        RequireNoFrame(document, "WebCore::ResourceResponseBase::lastModified");
-        seconds = _ZN3WTF8WallTime3nowEv().m_value;
-    }
-    const auto time = static_cast<std::int64_t>(seconds);
+    const auto time = static_cast<std::int64_t>(document.overrideLastModified.hasValue ? document.overrideLastModified.value : ResponseTimeOf(document));
     GuestTm local{};
     if (!localtime_r_nid_postfix(&time, &local)) throw std::overflow_error(std::string(__func__) + ": time out of range");
     char text[64];
@@ -195,6 +202,13 @@ void APS5_VABI _ZN7WebCore8Document10setCharsetERKN3WTF6StringE(Document* self, 
     Checked(charset, __func__);
     if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::setEncoding");
     RequireNoPage(document, "WebCore::TextResourceDecoder::setEncoding");
+}
+
+String APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv(const Document* self) {
+    const Document& document = CheckedDocument(self, __func__);
+    if (!document.settings) NotImplemented_nid_no_patch(__func__);
+    const Settings& settings = Dom::Readable(static_cast<const Settings*>(document.settings), __func__);
+    return settings.values.defaultTextEncodingName;
 }
 
 String APS5_VABI _ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(const Document* self) {

@@ -1,9 +1,11 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_FILE_FILE_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_FILE_FILE_HPP
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -87,6 +89,7 @@ void SharePositionedTransfer(int from, int to);
 #ifdef _WIN32
 std::int64_t WriteAtEnd(int descriptor, const void* buf, std::size_t nbytes);
 bool IsDiskHandle(void* handle);
+bool RefusesConsoleSource(int descriptor, void* handle, const void* buf, std::size_t nbytes);
 template <typename TTransfer>
 int TransferDescriptor(void* handle, TTransfer transfer) {
     int result = 0;
@@ -94,6 +97,7 @@ int TransferDescriptor(void* handle, TTransfer transfer) {
         result = transfer();
         return result < 0 && GuestArena::HostRefusedBuffer(_doserrno) && IsDiskHandle(handle);
     });
+    if (result < 0 && GuestArena::HostRefusedBuffer(_doserrno)) errno = EFAULT;
     return result;
 }
 inline std::size_t TransferPartBytes(std::size_t total, std::size_t done) {
@@ -108,6 +112,9 @@ std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 #ifndef _WIN32
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);
 #endif
+inline bool ExceedsTransferLimit(std::uint64_t bytes) {
+    return bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+}
 int TruncateOpenedFile(int descriptor);
 int TruncateLockedOpen(int descriptor);
 }

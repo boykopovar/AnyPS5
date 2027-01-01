@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
@@ -58,6 +59,24 @@ void NotePipelineSkip(std::uint64_t address, std::size_t words) {
     std::lock_guard lock(skips.mutex);
     skips.any.store(true, std::memory_order_relaxed);
     if (skips.skipped[address]++ == 0) std::fprintf(stderr, "[dispatch] skipping the dispatches of compute shader 0x%llx while its pipeline builds (%zu SPIR-V words)\n", static_cast<unsigned long long>(address), words);
+}
+
+SkippedWrites& skippedWrites() {
+    static SkippedWrites writes;
+    return writes;
+}
+
+void NoteHeldReader(std::uint64_t reader, std::uint64_t writer) {
+    NoteResultWarning(ResultWarning::DispatchNotCompiled);
+    static std::mutex mutex;
+    static std::set<std::pair<std::uint64_t, std::uint64_t>> reported;
+    std::lock_guard lock(mutex);
+    if (reported.emplace(reader, writer).second) std::fprintf(stderr, "[dispatch] skipping the dispatches of compute shader 0x%llx while the output of 0x%llx it reads is missing\n", static_cast<unsigned long long>(reader), static_cast<unsigned long long>(writer));
+}
+
+void ForgetSkippedWrites(std::uint64_t address, const ShaderRecompiler::RecompileResult& compiled) {
+    if (skippedWrites().Empty()) return;
+    skippedWrites().Forget(address, LocatedDispatchWriteRanges(compiled));
 }
 
 void NotePipelineReady(std::uint64_t address) {
@@ -223,6 +242,33 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     };
     const bool ahead = AsyncDrawCompile() && localDevice != nullptr;
     std::size_t buildingWords = 0;
+    const auto partWrites = [&] {
+        SkippedWrites::Ranges writes;
+        for (const auto& part : parts) {
+            if (part.result == nullptr) continue;
+            const auto ranges = LocatedDispatchWriteRanges(*part.result);
+            writes.insert(writes.end(), ranges.begin(), ranges.end());
+        }
+        return writes;
+    };
+    const auto noteSkip = [&] {
+        skippedWrites().Note(address, partWrites(), frameSerial.load(std::memory_order_relaxed));
+        NotePipelineSkip(address, buildingWords);
+    };
+    const auto held = [&](std::span<const std::size_t> which) {
+        if (skippedWrites().Empty()) return false;
+        SkippedWrites::Ranges reads;
+        for (const auto part : which) {
+            const auto ranges = DispatchReadRanges(*parts[part].result);
+            reads.insert(reads.end(), ranges.begin(), ranges.end());
+        }
+        const auto writes = partWrites();
+        const auto missing = skippedWrites().Writer(address, reads, writes, frameSerial.load(std::memory_order_relaxed));
+        if (!missing) return false;
+        skippedWrites().Note(address, writes, missing->frame, missing);
+        NoteHeldReader(address, missing->output.first);
+        return true;
+    };
     const auto compile = [&](std::span<const std::size_t> which, bool skippable) {
         try {
             std::vector<ShaderMemory*> memoryViews;
@@ -294,9 +340,10 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
     prepare(first, ahead);
     if (buildingWords != 0) {
-        NotePipelineSkip(address, buildingWords);
+        noteSkip();
         return;
     }
+    if (ahead && held(first)) return;
     bool skippable = false;
     if (ahead) {
         bool bounded = true;
@@ -348,9 +395,15 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         if (!runs.empty() && runs.back().first + runs.back().second == group) runs.back().second++;
         else if (runs.empty() || runs.back().first + runs.back().second < group) runs.emplace_back(group, 1u);
     };
+    static const std::chrono::microseconds idleSubmitAfter{[] {
+        const char* text = std::getenv("APS5_SPLIT_IDLE_SUBMIT_US");
+        return text != nullptr ? std::strtoul(text, nullptr, 0) : 500ul;
+    }()};
+    std::optional<std::chrono::steady_clock::time_point> recordingSince;
     const auto run = [&](std::size_t part, std::uint64_t slice, bool readTargets, const GroupRuns* runs = nullptr, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
         const auto& compiled = *parts[part].result;
         const auto* views = &parts[part].capture->snapshot.registeredImages;
+        if (!recordingSince) recordingSince = std::chrono::steady_clock::now();
         try {
             auto prepared = localDevice->PrepareDispatch(compiled, partSnapshots[part], dispatchThreads, address, std::nullopt, views, borderColorTable);
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
@@ -378,8 +431,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                 throw;
             }
             localDevice->SetSplitSlice(std::nullopt);
-            if (!readTargets) return std::vector<std::uint64_t>{};
+            if (!readTargets) {
+                if (std::chrono::steady_clock::now() - *recordingSince >= idleSubmitAfter && !localDevice->SubmittedWorkRunning()) {
+                    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+                    localDevice->SubmitRecorded(false);
+                    recordingSince.reset();
+                }
+                return std::vector<std::uint64_t>{};
+            }
             localDevice->WaitIdle();
+            recordingSince.reset();
             const auto words = localDevice->SplitTargets();
             constexpr auto header = ShaderRecompiler::SplitStateAbi::HeaderDwords;
             constexpr auto counts = ShaderRecompiler::SplitStateAbi::GroupCountDword;
@@ -439,9 +500,10 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             }
             if (!missing.empty()) prepare(missing, skippable);
             if (buildingWords != 0) {
-                NotePipelineSkip(address, buildingWords);
+                noteSkip();
                 return;
             }
+            if (skippable && held(served)) return;
             skippable = false;
             const auto servedRuns = targetRuns;
             const auto resumeRuns = callingRuns;
@@ -475,7 +537,12 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         if (!continues) static_cast<void>(run(partCount - 1u, slice, false));
         skippable = false;
     }
-    if (ahead) NotePipelineReady(address);
+    if (ahead) {
+        for (const auto& part : parts) {
+            if (part.result != nullptr && (indirectArguments != 0 || totalGroups != 0)) ForgetSkippedWrites(address, *part.result);
+        }
+        NotePipelineReady(address);
+    }
     if (writeEvidenceEnabled() || traceCapSync()) {
         for (const auto& part : parts) {
             if (part.result != nullptr) noteWrittenBuffers(address, submission.queue, *part.result);
@@ -1134,6 +1201,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
         if ((ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *compiledResult)) {
+            skippedWrites().Note(address, LocatedDispatchWriteRanges(*compiledResult), frameSerial.load(std::memory_order_relaxed));
             NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }
@@ -1325,6 +1393,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 throw std::runtime_error(where + std::string(error.what()));
             }
         }, std::move(itemWrites));
+        if (dispatchThreads != 0) ForgetSkippedWrites(address, *compiledResult);
         htileFill.Commit();
         ReportDispatchItems(profile);
         return;
@@ -1459,6 +1528,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         break;
     }
+    if (indirectArguments != 0 || dispatchThreads != 0) ForgetSkippedWrites(address, compiled);
     htileFill.Commit();
     phaseTiming.Phase(PhaseDevice);
     if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, submission.queue, compiled);

@@ -210,6 +210,15 @@ def dot(result):
         lines.append(f"  op{i} [label={label},color={colour}];")
     for edge in graph.get("links", []):
         lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"], ensure_ascii=False)}];')
+    external_nodes = {}
+    for edge in graph.get("external", []):
+        token = edge["token"]
+        if token not in external_nodes:
+            node = f"ext{len(external_nodes)}"
+            external_nodes[token] = node
+            label = json.dumps("external " + token, ensure_ascii=False)
+            lines.append(f"  {node} [label={label},shape=box,style=dashed];")
+        lines.append(f'  {external_nodes[token]} -> op{edge["waiter"]} [style=dashed];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
         lines.append(f'  b{i} [label={json.dumps(label, ensure_ascii=False)}];')

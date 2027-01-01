@@ -185,6 +185,7 @@
 #include <string>
 #include <vector>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "X509Aux.hpp"
 
 static_assert(sizeof(LibreSslAsn1Type) == 16 && offsetof(LibreSslAsn1Type, value) == 8);
@@ -2311,6 +2312,10 @@ Value ExtensionDecode(const LibreSslX509Extension* extension) {
     return nullptr;
 }
 
+void StoreInteger(int* destination, int value, const char* function) {
+    if (destination && !GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(function);
+}
+
 LibreSslX509CertInfo CertInfo(const LibreSslX509* certificate, const char* function) {
     if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
     void* infoPtr = nullptr;
@@ -2422,12 +2427,22 @@ void APS5_VABI X509_free_nid_postfix(LibreSslX509* certificate) {
 void APS5_VABI LibreSslX509InfoFree_nid_no_patch(LibreSslX509Info* info,
                                                   void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
     if (!info) return;
-    std::atomic_ref<std::int32_t> references(info->references);
-    if (references.load() <= 1 && info->crl) NotImplemented_nid_no_patch("X509_INFO_free of an X509_CRL");
-    if (references.load() <= 1 && info->privateKey) NotImplemented_nid_no_patch("X509_INFO_free of an X509_PKEY");
-    if (references.fetch_sub(1) - 1 > 0) return;
-    releaseCertificate(info->certificate);
-    free_nid_postfix(info->encryptedData);
+    LibreSslX509Info local{};
+    if (!GuestCopyIn_nid_no_patch(&local, info, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    const char* const function = __func__;
+    const auto refOp = [info, function](bool decrement) {
+        auto* const references = &info->references;
+        const GuestArena::HostWrite write(references, sizeof(*references));
+        if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references))) GuestFault_nid_no_patch(function);
+        std::atomic_ref<std::int32_t> refCount(*references);
+        return decrement ? refCount.fetch_sub(1) : refCount.load();
+    };
+    const std::int32_t current = refOp(false);
+    if (current <= 1 && local.crl) NotImplemented_nid_no_patch("X509_INFO_free of an X509_CRL");
+    if (current <= 1 && local.privateKey) NotImplemented_nid_no_patch("X509_INFO_free of an X509_PKEY");
+    if (refOp(true) - 1 > 0) return;
+    releaseCertificate(local.certificate);
+    free_nid_postfix(local.encryptedData);
     free_nid_postfix(info);
 }
 
@@ -2436,40 +2451,55 @@ void APS5_VABI X509_INFO_free_nid_postfix(LibreSslX509Info* info) {
 }
 
 void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, int nid, int* critical, int* index) {
-    if (!certificate || !certificate->certificateInfo) throw std::invalid_argument(std::string(__func__) + ": null certificate");
-    const LibreSslStack* extensions = certificate->certificateInfo->extensions;
-    if (!extensions) {
-        if (index) *index = -1;
-        if (critical) *critical = -1;
+    const char* const function = __func__;
+    const auto copyIn = [function](auto& dst, const auto* src) {
+        if (!src || !GuestCopyIn_nid_no_patch(&dst, src, sizeof(dst))) GuestFault_nid_no_patch(function);
+    };
+    if (!certificate) throw std::invalid_argument(std::string(function) + ": null certificate");
+    const LibreSslX509CertInfo info = CertInfo(certificate, function);
+    if (!info.extensions) {
+        StoreInteger(index, -1, function);
+        StoreInteger(critical, -1, function);
         return nullptr;
     }
-    const std::int64_t start = index ? static_cast<std::int64_t>(*index) + 1 : 0;
-    const LibreSslX509Extension* found = nullptr;
+    LibreSslStack extensions{};
+    copyIn(extensions, info.extensions);
+    int previous = -1;
+    if (index) copyIn(previous, index);
+    const std::int64_t start = static_cast<std::int64_t>(previous) + 1;
+    bool hasFound = false;
+    LibreSslX509Extension found{};
     std::int64_t foundPosition = -1;
-    for (std::int64_t position = std::max<std::int64_t>(start, 0); position < extensions->num; ++position) {
-        const auto* extension = reinterpret_cast<const LibreSslX509Extension*>(extensions->data[position]);
-        if (!extension) throw std::invalid_argument(std::string(__func__) + ": a null extension");
-        if (LibreSslObjectNid_nid_no_patch(extension->object) != nid) continue;
+    for (std::int64_t position = std::max<std::int64_t>(start, 0); position < extensions.num; ++position) {
+        if (!extensions.data) GuestFault_nid_no_patch(function);
+        void* rawExtension = nullptr;
+        copyIn(rawExtension, extensions.data + position);
+        const auto* extensionPtr = reinterpret_cast<const LibreSslX509Extension*>(rawExtension);
+        if (!extensionPtr) throw std::invalid_argument(std::string(function) + ": a null extension");
+        LibreSslX509Extension extension{};
+        copyIn(extension, extensionPtr);
+        if (LibreSslObjectNid_nid_no_patch(extension.object) != nid) continue;
         if (index) {
             foundPosition = position;
             found = extension;
+            hasFound = true;
             break;
         }
-        if (found) {
-            if (critical) *critical = -2;
+        if (hasFound) {
+            StoreInteger(critical, -2, function);
             return nullptr;
         }
         found = extension;
+        hasFound = true;
     }
-    if (!found) {
-        if (index) *index = -1;
-        if (critical) *critical = -1;
+    if (!hasFound) {
+        StoreInteger(index, -1, function);
+        StoreInteger(critical, -1, function);
         return nullptr;
     }
-    void* value = ExtensionDecode(found);
-    if (index) *index = static_cast<int>(foundPosition);
-    if (critical) *critical = found->critical > 0 ? 1 : 0;
-    return value;
+    StoreInteger(index, static_cast<int>(foundPosition), function);
+    StoreInteger(critical, found.critical > 0 ? 1 : 0, function);
+    return ExtensionDecode(&found);
 }
 
 void* APS5_VABI X509_get_issuer_name_nid_postfix(const LibreSslX509* certificate) {

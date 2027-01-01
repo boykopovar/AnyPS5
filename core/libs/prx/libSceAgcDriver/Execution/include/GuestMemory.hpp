@@ -110,7 +110,7 @@ struct DigestMemoCounts {
     std::uint64_t hits = 0, verified = 0, mismatches = 0, unequal = 0;
     std::uint64_t first = 0, epoch = 0, storesOver = 0, storesAnywhere = 0, unwatched = 0, mapping = 0, hostWritesOver = 0, hostWritesAnywhere = 0, signals = 0, pending = 0, noEpoch = 0, openWrites = 0, unlisted = 0;
     std::uint64_t writeBumps = 0, hostWriteNotes = 0, hostWriteNotesAnywhere = 0, aliasedNotes = 0, signalBumps = 0;
-    std::uint64_t aliasesReused = 0, aliasesListed = 0, aliasesVerified = 0, aliasesWrong = 0, aliasesKeptListed = 0;
+    std::uint64_t aliasesReused = 0, aliasesListed = 0, aliasesVerified = 0, aliasesWrong = 0, aliasesKeptListed = 0, reusedListings = 0;
 };
 DigestMemoCounts DigestMemoCounted();
 std::string DigestMemoReport();
@@ -204,6 +204,19 @@ struct UnchangedQuery {
     std::uint64_t generation;
 };
 bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool WrittenBesidesImageSavesSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+class ImageSaveScope {
+public:
+    ImageSaveScope();
+    ~ImageSaveScope();
+    ImageSaveScope(const ImageSaveScope&) = delete;
+    ImageSaveScope& operator=(const ImageSaveScope&) = delete;
+
+private:
+    bool previous;
+};
+bool AliasTracking();
+void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 void CollectWatchedParts(std::uint64_t address, std::size_t bytes);
 bool CpuStoredSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
