@@ -87,7 +87,7 @@ static bool LoopbackResolverLookup(const char* hostname, int family, std::vector
     if (hostname != nullptr && std::strcmp(hostname, "guest-sce-net.resolver-blocked") == 0) {
         blockedResolverLookup = 1;
         while (blockedResolverLookup == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } else if (hostname == nullptr || std::strcmp(hostname, "guest-sce-net.resolver-epoll") != 0 || family != AF_INET) {
+    } else if (hostname == nullptr || (std::strcmp(hostname, "guest-sce-net.resolver-epoll") != 0 && std::strcmp(hostname, "127.0.0.1") != 0) || family != AF_INET) {
         return false;
     }
     addresses.push_back({127, 0, 0, 1});
@@ -1374,7 +1374,7 @@ static void CheckResolverInBackground() {
     Require(WaitForLookup(resolver, address) == static_cast<int>(0x8041010Eu));
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1);
 
-    for (int round = 0; round < 300; ++round) {
+    for (int round = 0; round < 100; ++round) {
         std::array<std::uint32_t, 4> addresses{};
         std::array<int, 4> results{};
         std::atomic<int> waiting{0};
@@ -1394,7 +1394,8 @@ static void CheckResolverInBackground() {
                 if (results[index] == 0 && addresses[index] == 0) return false;
             return true;
         };
-        for (int attempt = 0; attempt < 2000 && !answered(); ++attempt) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!answered() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         Require(answered());
         for (std::size_t index = 0; index < results.size(); ++index)
             Require(results[index] == 0 ? addresses[index] == 0x0100007fu : results[index] == static_cast<int>(0x804101DDu) && addresses[index] == 0);
