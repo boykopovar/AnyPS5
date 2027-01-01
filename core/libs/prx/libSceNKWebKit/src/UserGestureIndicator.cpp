@@ -109,13 +109,15 @@ void DerefToken(UserGestureToken* token, const char* caller) {
 
 void DerefDefaultWeakPtrImpl(DefaultWeakPtrImpl* impl, const char* caller) {
     if (!impl) return;
-    const ErrnoGuard saved;
-    const GuestArena::HostWrite guard(&impl->refCount, sizeof(impl->refCount));
-    if (!guard.Open() || !GuestWritable_nid_no_patch(&impl->refCount, sizeof(impl->refCount)))
-        GuestFault_nid_no_patch(caller);
-    std::atomic_ref<unsigned> refCount(impl->refCount);
-    if (refCount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
-    refCount.store(1, std::memory_order_relaxed);
+    {
+        const ErrnoGuard saved;
+        const GuestArena::HostWrite guard(&impl->refCount, sizeof(impl->refCount));
+        if (!guard.Open() || !GuestWritable_nid_no_patch(&impl->refCount, sizeof(impl->refCount)))
+            GuestFault_nid_no_patch(caller);
+        std::atomic_ref<unsigned> refCount(impl->refCount);
+        if (refCount.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        refCount.store(1, std::memory_order_relaxed);
+    }
     _ZN3WTF8fastFreeEPv(impl);
 }
 
@@ -160,9 +162,8 @@ void DestroyObserverVector(TokenFunction* buffer, unsigned size, const char* cal
 
 void DestroyToken(UserGestureToken* token, const char* thrower) {
     if (!token) throw std::invalid_argument("null WebCore::UserGestureToken");
-    const unsigned observersSize = ReadGuest(&token->destructionObserversSize, thrower);
-    TokenFunction* const observersBuffer = ReadGuest(&token->destructionObserversBuffer, thrower);
-    for (unsigned i = 0; i < observersSize; ++i) {
+    for (unsigned i = 0; i < ReadGuest(&token->destructionObserversSize, thrower); ++i) {
+        TokenFunction* const observersBuffer = ReadGuest(&token->destructionObserversBuffer, thrower);
         TokenCallableWrapper* wrapper = ReadGuest(&observersBuffer[i].callableWrapper, thrower);
         if (!wrapper) APS5_INVALID_ARG_EX;
         const auto* const vtable = ReadGuest(&wrapper->vtable, thrower);
@@ -175,7 +176,7 @@ void DestroyToken(UserGestureToken* token, const char* thrower) {
     if (!ReleaseWeakHashSet(impacted, thrower)) {
         NotImplemented_nid_no_patch(thrower);
     }
-    DestroyObserverVector(observersBuffer, observersSize, thrower);
+    DestroyObserverVector(ReadGuest(&token->destructionObserversBuffer, thrower), ReadGuest(&token->destructionObserversSize, thrower), thrower);
     DefaultWeakPtrImpl* factoryImpl = WeakPtrFactoryPointer(ReadGuest(&token->weakPtrFactoryData, thrower));
     if (factoryImpl) {
         void* const nullPtr = nullptr;
