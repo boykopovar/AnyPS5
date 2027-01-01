@@ -338,9 +338,14 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
     NormalizeCaret(session);
 }
 
+void AdjustCaretAfterErase(const std::u16string& text, std::uint32_t& caret) {
+    if (caret > 0 && caret < text.size() && text[caret - 1] == u'\r' && text[caret] == u'\n') --caret;
+}
+
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
                         std::uint32_t oldCaret, std::uint32_t tentativeCaret) {
     const std::uint32_t currentCaret = session.caret;
+    const bool erased = session.text.size() < oldText.size();
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
             RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
@@ -357,6 +362,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
     }
+    if (erased && currentCaret == tentativeCaret) AdjustCaretAfterErase(session.text, session.caret);
     const EditDelta edit = ComputeEditDelta(oldText, session.text);
     QueueText(session, EventUpdateText, edit.index, edit.length);
     return true;
@@ -373,6 +379,7 @@ EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uin
         NormalizeCaret(session);
         return {std::nullopt, true};
     }
+    if (plainDelta < 0) AdjustCaretAfterErase(session.text, session.caret);
     QueueText(session, EventUpdateText, plainIndex, plainDelta);
     return {std::nullopt, false};
 }
@@ -450,17 +457,15 @@ void StepProjected(ProjectedSession& state, const PendingInput& pending, std::ui
             insertUnits(DecodeUtf8(input.text, size));
             return;
         }
-        case ImeHostInputKind::Backspace: {
-            const std::size_t units = UnitsBefore(state.text, state.caret);
-            if (units == 0) return;
-            state.caret -= static_cast<std::uint32_t>(units);
-            state.text.erase(state.caret, units);
-            return;
-        }
+        case ImeHostInputKind::Backspace:
         case ImeHostInputKind::Delete: {
-            const std::size_t units = UnitsAfter(state.text, state.caret);
+            const std::size_t units = input.kind == ImeHostInputKind::Backspace
+                                          ? UnitsBefore(state.text, state.caret)
+                                          : UnitsAfter(state.text, state.caret);
             if (units == 0) return;
+            if (input.kind == ImeHostInputKind::Backspace) state.caret -= static_cast<std::uint32_t>(units);
             state.text.erase(state.caret, units);
+            AdjustCaretAfterErase(state.text, state.caret);
             return;
         }
         case ImeHostInputKind::Left:
@@ -570,22 +575,14 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
             while (size < sizeof(input.text) && input.text[size] != '\0') ++size;
             return Insert(session, DecodeUtf8(input.text, size));
         }
-        case ImeHostInputKind::Backspace: {
-            const std::size_t units = UnitsBefore(session);
-            if (units == 0) return {};
-            if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
-            const std::u16string oldText = session.text;
-            const uint32_t oldCaret = session.caret;
-            session.caret -= static_cast<uint32_t>(units);
-            session.text.erase(session.caret, units);
-            return CommitEdit(session, oldText, oldCaret, session.caret, -static_cast<int32_t>(units));
-        }
+        case ImeHostInputKind::Backspace:
         case ImeHostInputKind::Delete: {
-            const std::size_t units = UnitsAfter(session);
+            const std::size_t units = input.kind == ImeHostInputKind::Backspace ? UnitsBefore(session) : UnitsAfter(session);
             if (units == 0) return {};
             if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
             const std::u16string oldText = session.text;
             const uint32_t oldCaret = session.caret;
+            if (input.kind == ImeHostInputKind::Backspace) session.caret -= static_cast<uint32_t>(units);
             session.text.erase(session.caret, units);
             return CommitEdit(session, oldText, oldCaret, session.caret, -static_cast<int32_t>(units));
         }

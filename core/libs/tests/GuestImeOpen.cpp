@@ -871,6 +871,12 @@ void CheckHostEvents() {
     Require(sceImeClose_nid_postfix() == 0, "host events close");
 }
 
+int32_t APS5_VABI ReinsertMiddleFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
+    std::memcpy(outText, u"a\rY\nb", sizeof(u"a\rY\nb"));
+    *outTextLength = 5;
+    return 0;
+}
+
 void CheckMultilineHostNavigation() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -927,7 +933,18 @@ void CheckMultilineHostNavigation() {
         const auto events = edit(scancode == SDL_SCANCODE_BACKSPACE ? 3 : 1, scancode);
         Require(events.size() == 1, "deleting CRLF sends one edit");
         RequireText(events[0], EventUpdateText, u"ab", 1, 1, -2);
+
+        const auto joined = edit(scancode == SDL_SCANCODE_BACKSPACE ? 3 : 2, scancode, u"a\rZ\nb");
+        Require(joined.size() == 1, "joining CR and LF sends one edit");
+        RequireText(joined[0], EventUpdateText, u"a\r\nb", 1, 2, -1);
+        input.HandleEvent(text, 7);
+        const auto typed = Drain();
+        Require(typed.size() == 1, "typing after joining CRLF sends one edit");
+        RequireText(typed[0], EventUpdateText, u"aX\r\nb", 2, 1, 1);
     }
+    const auto joinedPair = edit(4, SDL_SCANCODE_BACKSPACE, u"a\r\U0001F600\nb");
+    Require(joinedPair.size() == 1, "deleting a surrogate pair sends one edit");
+    RequireText(joinedPair[0], EventUpdateText, u"a\r\nb", 1, 2, -2);
     const auto secondBreak = edit(5, SDL_SCANCODE_BACKSPACE, u"a\r\n\r\nb");
     Require(secondBreak.size() == 1, "deleting one of two line breaks sends one edit");
     RequireText(secondBreak[0], EventUpdateText, u"a\r\nb", 3, 3, -2);
@@ -938,6 +955,22 @@ void CheckMultilineHostNavigation() {
     Require(loneLf.size() == 1, "deleting a lone LF sends one edit");
     RequireText(loneLf[0], EventUpdateText, u"A", 1, 1, -1);
     Require(sceImeClose_nid_postfix() == 0, "host navigation close");
+
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpperFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with uppercase filter");
+    Drain();
+    const auto filtered = edit(3, SDL_SCANCODE_BACKSPACE, u"A\rZ\nB");
+    Require(filtered.size() == 1, "filtered deletion sends one edit");
+    RequireText(filtered[0], EventUpdateText, u"A\r\nB", 1, 2, -1);
+    Require(sceImeClose_nid_postfix() == 0, "close with uppercase filter");
+
+    param.filter = reinterpret_cast<ImeTextFilter>(&ReinsertMiddleFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with replacement filter");
+    Drain();
+    const auto replaced = edit(3, SDL_SCANCODE_BACKSPACE, u"a\rZ\nb");
+    Require(replaced.size() == 1, "filtered replacement sends one edit");
+    RequireText(replaced[0], EventUpdateText, u"a\rY\nb", 2, 2, 0);
+    Require(sceImeClose_nid_postfix() == 0, "close with replacement filter");
 }
 
 void CheckMalformedHostText() {
