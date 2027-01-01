@@ -4,8 +4,10 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numbers>
 
 namespace {
 constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
@@ -112,6 +114,49 @@ void CheckStaleMotionReplay(bool sameTime) {
         ++failures;
         std::fprintf(stderr, "loss of motion should reset only the affected port\n");
     }
+}
+
+float TiltLeft(float degrees, float gravity, std::uint64_t interval, std::uint64_t duration, bool roll) {
+    constexpr float radian = std::numbers::pi_v<float> / 180.0f;
+    const float sine = 9.80665f * gravity * std::sin(degrees * radian);
+    const float up = 9.80665f * gravity * std::cos(degrees * radian);
+    PadInputState tilted;
+    tilted.hasMotion = true;
+    tilted.accel = {roll ? sine : 0.0f, up, roll ? 0.0f : sine};
+    PadPublishInputForPort_nid_postfix(0, tilted);
+    Pad::SetTiltCorrection(0, true);
+    Pad::ResetOrientation(0);
+    PadData data = Pad::ReadState(0);
+    for (std::uint64_t passed = 0; passed < duration; passed += interval) {
+        nowUs += interval;
+        data = Pad::ReadState(0);
+    }
+    const float turned = 2.0f * std::atan2(roll ? data.orientation_z : -data.orientation_x, data.orientation_w) / radian;
+    return degrees - turned;
+}
+
+void CheckTiltCorrection() {
+    const auto expect = [](const char* name, float left, float expected, float tolerance) {
+        if (std::fabs(left - expected) <= tolerance) return;
+        ++failures;
+        std::fprintf(stderr, "%s: %f degrees left, expected %f\n", name, left, expected);
+    };
+    for (const bool roll : {false, true}) {
+        expect("one report", TiltLeft(20.0f, 1.0f, 4000, 4000, roll), 19.6f, 0.01f);
+        expect("a large tilt", TiltLeft(120.0f, 1.0f, 4000, 4000, roll), 117.6f, 0.01f);
+        for (const std::uint64_t interval : {4000, 16000, 32000}) {
+            expect("0.128 seconds", TiltLeft(20.0f, 1.0f, interval, 128000, roll), 10.48f, 0.05f);
+        }
+        expect("a small error", TiltLeft(0.5f, 1.0f, 4000, 1000000, roll), 0.5f, 0.001f);
+        for (const float gravity : {0.93f, 1.07f}) {
+            expect("close to gravity", TiltLeft(20.0f, gravity, 4000, 4000, roll), 19.6f, 0.01f);
+        }
+        for (const float gravity : {0.0f, 0.91f, 1.09f, 2.0f}) {
+            expect("moved by hand", TiltLeft(20.0f, gravity, 4000, 1000000, roll), 20.0f, 0.001f);
+        }
+    }
+    Pad::SetTiltCorrection(0, false);
+    PadPublishInputForPort_nid_postfix(0, PadInputState{});
 }
 
 void CheckBoundaries() {
@@ -227,6 +272,57 @@ PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, uns
     std::fprintf(stderr, "%s: expected buttons %x and %u contacts at %u,%u; got %x, %u at %u,%u\n", name, buttons, count, x, y,
         data.buttons, data.touch_data_touch_num, data.touch_data_touch0_x, data.touch_data_touch0_y);
     return data;
+}
+
+void CheckCachedGyroBias() {
+    constexpr float degree = 0.017453292f;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+    }
+    const auto start = nowUs;
+    PadInputState sample;
+    sample.hasMotion = true;
+    PadInputState controller;
+    for (int tick = 0; tick <= 100; ++tick) {
+        const auto at = start + tick * 10000;
+        if (tick >= 91 && tick <= 98) {
+            nowUs = at - 1000;
+            PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+        }
+        nowUs = at;
+        sample.gyro[0] = (tick < 50 ? 4.0f : 5.995f) * degree;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(2, sample);
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const float control = Pad::ReadState(2).angular_velocity_x / degree;
+    const float replay = Pad::ReadState(3).angular_velocity_x / degree;
+    if (!(control > 0.98f && control < 1.0f && replay == control)) {
+        ++failures;
+        std::fprintf(stderr, "expected matching corrected gyro near 0.988 deg/s, got %f and %f with cached input\n", control, replay);
+    }
+
+    nowUs += 1000;
+    auto pressed = controller.TakeForPublication();
+    pressed.buttons = Cross;
+    PadPublishInputForPort_nid_postfix(3, pressed);
+    const auto cached = Pad::ReadState(3);
+    if (cached.buttons != Cross || cached.angular_velocity_x / degree != control) {
+        ++failures;
+        std::fprintf(stderr, "cached gyro should preserve the correction and deliver Cross\n");
+    }
+
+    for (int tick = 101; tick <= 201; ++tick) {
+        nowUs = start + tick * 10000;
+        controller = sample;
+        PadPublishInputForPort_nid_postfix(3, controller.TakeForPublication());
+    }
+    const auto settled = Pad::ReadState(3);
+    if (settled.buttons != 0 || settled.angular_velocity_x != 0.0f) {
+        ++failures;
+        std::fprintf(stderr, "identical fresh samples should learn the full offset and release Cross\n");
+    }
 }
 
 void CheckContactIds() {
@@ -354,9 +450,11 @@ int main() {
     Pad::Initialize();
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
+    CheckTiltCorrection();
     CheckInteractions();
     CheckBoundaries();
     CheckTouchpad();
     CheckContactIds();
+    CheckCachedGyroBias();
     return failures == 0 ? 0 : 1;
 }

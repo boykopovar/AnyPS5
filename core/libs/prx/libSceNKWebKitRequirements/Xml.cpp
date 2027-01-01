@@ -11,12 +11,16 @@
 #include <libxml/xmlIO.h>
 #include <libxml/SAX2.h>
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -742,6 +746,59 @@ constexpr std::array<HostOutputTrampolines, sizeof...(Slots)> MakeOutputTrampoli
 constexpr auto InputTrampolines = MakeInputTrampolines(std::make_index_sequence<XmlInputSlotCount>{});
 constexpr auto OutputTrampolines = MakeOutputTrampolines(std::make_index_sequence<XmlOutputSlotCount>{});
 
+constexpr std::size_t kHostPageSize = 4096;
+
+void RequireGuestBytes(const void* source, std::size_t bytes, const char* caller) {
+    if (bytes == 0) return;
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (address > std::numeric_limits<std::uintptr_t>::max() - (bytes - 1)) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(caller);
+    }
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    while (offset < bytes) {
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        const std::size_t count = std::min(pageRemain, bytes - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), count)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += count;
+    }
+    errno = savedErrno;
+}
+
+void RequireGuestCString(const char* source, const char* caller) {
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    for (;;) {
+        if (address > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), pageRemain)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        if (std::memchr(chunk.data(), '\0', pageRemain) != nullptr) {
+            errno = savedErrno;
+            return;
+        }
+        if (pageRemain > std::numeric_limits<std::size_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += pageRemain;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -753,6 +810,7 @@ int64_t APS5_VABI xmlByteConsumed_nid_postfix(NKWebKit::GuestParserCtxt* ctxt) {
 }
 
 NKWebKit::GuestParserCtxt* APS5_VABI xmlCreateMemoryParserCtxt_nid_postfix(const char* buffer, int size) {
+    if (buffer && size > 0) RequireGuestBytes(buffer, static_cast<std::size_t>(size), __func__);
     auto b = std::make_unique<XmlBinding>();
     b->host_ctxt = xmlCreateMemoryParserCtxt(buffer, size);
     if (!b->host_ctxt) {
@@ -815,6 +873,10 @@ int APS5_VABI xmlCtxtUseOptions_nid_postfix(NKWebKit::GuestParserCtxt* ctxt, int
 }
 
 const uint8_t* APS5_VABI xmlDictLookup_nid_postfix(void* dict, const uint8_t* name, int len) {
+    if (dict && name) {
+        if (len < 0) RequireGuestCString(reinterpret_cast<const char*>(name), __func__);
+        else RequireGuestBytes(name, static_cast<std::size_t>(len), __func__);
+    }
     return reinterpret_cast<const uint8_t*>(xmlDictLookup(reinterpret_cast<xmlDictPtr>(dict), reinterpret_cast<const xmlChar*>(name), len));
 }
 
@@ -953,10 +1015,12 @@ void APS5_VABI xmlStopParser_nid_postfix(NKWebKit::GuestParserCtxt* ctxt) {
 }
 
 uint8_t* APS5_VABI xmlStrdup_nid_postfix(const uint8_t* cur) {
+    if (cur) RequireGuestCString(reinterpret_cast<const char*>(cur), __func__);
     return reinterpret_cast<uint8_t*>(xmlStrdup(reinterpret_cast<const xmlChar*>(cur)));
 }
 
 uint8_t* APS5_VABI xmlStrndup_nid_postfix(const uint8_t* cur, int len) {
+    if (cur && len >= 0) RequireGuestBytes(cur, static_cast<std::size_t>(len), __func__);
     return reinterpret_cast<uint8_t*>(xmlStrndup(reinterpret_cast<const xmlChar*>(cur), len));
 }
 

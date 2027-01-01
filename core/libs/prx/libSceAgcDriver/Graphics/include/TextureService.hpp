@@ -56,6 +56,8 @@ struct BindlessPrepared {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<void> state;
+    std::uint32_t failedAllocations = 0;
+    std::uint64_t retryFrame = 0;
 };
 
 struct BindlessResolution {
@@ -68,9 +70,15 @@ struct BindlessResolution {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    VkImage storageImage = VK_NULL_HANDLE;
+    bool externalImage = false;
     bool perUse = false;
     bool dcc = false;
     std::shared_ptr<void> state;
+    std::uint64_t keyAddress = 0;
+    std::uint64_t keyBytes = 0;
+    std::uint64_t keyGeneration = 0;
+    std::uint64_t lookupSerial = 0;
 };
 
 struct BindlessProducerQuery {
@@ -88,6 +96,8 @@ public:
     virtual bool Current(const BindlessResolution& resolution) = 0;
     virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
     virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
+    virtual std::optional<std::uint64_t> LookupSerial() { return std::nullopt; }
+    virtual bool Reuse(const BindlessResolution& resolution) { return Current(resolution); }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
@@ -103,12 +113,18 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    virtual bool WritePending(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return true;
+    }
 };
 
 class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
+    static constexpr std::size_t MaxRefusalReasons = 256u;
 
     static constexpr std::uint64_t LowFreeFloor = 2ull << 30u;
     static constexpr std::uint64_t HighFreeFloor = 3584ull << 20u;
@@ -152,8 +168,10 @@ public:
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::uint64_t surfaceRebuilds = 0;
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
+        std::uint64_t dccKept = 0;
         std::uint64_t retired = 0;
         std::uint64_t unmapped = 0;
         std::uint64_t evicted = 0;
@@ -206,7 +224,7 @@ public:
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
-    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
+    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder, std::uint64_t guestDispatch = 0);
     void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
@@ -214,6 +232,7 @@ public:
     void Revalidate(Recorder& recorder);
     std::optional<DeviceImageValue> Find(const DeviceImageKeys::Key& key) const;
     std::shared_ptr<void> Owner(const DeviceImageKeys::Key& key) const;
+    bool AppendStorageImages(std::vector<std::pair<VkImage, bool>>& out) const;
     VkImageView ImageSlotView(std::uint32_t slot) const;
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
@@ -239,6 +258,7 @@ private:
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
         std::uint64_t lastUsed = 0;
+        std::uint64_t servedDispatch = 0;
         std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
@@ -270,6 +290,7 @@ private:
         std::uint64_t createdFrame = 0;
         bool retryProducer = false;
         bool producerPending = false;
+        bool HasSurface() const { return (resolution.owner != nullptr || retryProducer) && resolution.bytes != 0u; }
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -332,6 +353,8 @@ private:
     std::vector<DeviceImageKeys::Key> unresolved(std::span<const DeviceImageMiss> misses);
     bool stageMissedSamplers(Lock& lock);
     void stageMisses(Lock& lock);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> collectPerUse(const std::set<DeviceImageKeys::Key>& keys, Lock& lock);
+    bool keepsPerUse(const BindlessResolution& resolution, std::span<const std::pair<std::uint64_t, std::uint64_t>> untracked);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void checkRefusalMapping(Recorder& recorder);
@@ -339,6 +362,7 @@ private:
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
+    void pinOwner(const BindlessResolution& resolution, std::map<const void*, OwnerRef>& stagedOwners, std::map<VkImage, std::uint32_t>& stagedStorage);
 
     BindlessTable& table;
     std::shared_ptr<BindlessResolver> resolver;
@@ -356,19 +380,21 @@ private:
     std::set<DeviceImageKeys::Key> missPendingKeys;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
+    std::set<DeviceImageKeys::Key> producerWaits;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
+    std::map<VkImage, std::uint32_t> storageImages;
+    std::size_t externalImages = 0;
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
     InstallPhase phase = InstallPhase::Tables;
     std::span<const BindlessPrepared> installing;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
-    std::set<std::string> reportedReasons;
+    std::map<std::string, std::uint32_t> refusalReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
-    std::uint32_t cappedRejection = 0;
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
     std::uint64_t victimEpoch = 0;
@@ -410,7 +436,7 @@ private:
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);
 void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRegistration> tables);
-void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
+void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables, std::uint64_t guestDispatch = 0);
 std::uint64_t BindlessOldPathNanoseconds();
 void AddBindlessOldPathNanoseconds(std::uint64_t nanoseconds);
 bool BindlessStatsRequested();

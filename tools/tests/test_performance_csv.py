@@ -76,6 +76,18 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual([float(gpu[field]) for field in ("baseline", "candidate", "change", "change_pct")],
                          [5.0, 3.0, -2.0, -40.0])
 
+    def test_cpu_time_per_present_preserves_process_and_thread_deltas(self):
+        self.before.update(process_cpu_ms_per_present=12.0, thread_cpu_ms_per_present={"presenter": 3.0, "queue": 4.0})
+        self.after.update(process_cpu_ms_per_present=9.0, thread_cpu_ms_per_present={"presenter": 0.0})
+        rows = {row["name"]: row for row in self.rows(self.run_csv()) if row["kind"] == "cpu"}
+        expected = {"process": [12, 9, -3, -25], "thread presenter": [3, 0, -3, -100],
+                    "thread queue": [4, None, None, None]}
+        self.assertEqual(set(rows), set(expected))
+        for name, values in expected.items():
+            row = rows[name]
+            self.assertEqual(row["unit"], "ms/present")
+            self.assertEqual([float(row[key]) if row[key] else None for key in ("baseline", "candidate", "change", "change_pct")], values)
+
     def test_graphics_track_rates_are_not_lost_by_csv_export(self):
         self.before["graphics_track"] = {"Graphics.RenderPass": 8, "Graphics.RenderPass.Continued": 40,
                                         "Graphics.Barrier.draw": 80, "Graphics.BarrierMerged.draw": 16,
@@ -229,6 +241,24 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(interval["p99_ms"]["unit"], "ms")
         self.assertEqual(interval["one_pct_low_fps"]["unit"], "fps")
         self.assertEqual(interval["hitches_100ms_per_min"]["unit"], "events/min")
+
+    def test_replay_intervals_include_zero_milliseconds(self):
+        base = self.root / "base.json"
+        cand = self.root / "cand.json"
+        base.write_text(json.dumps({"frame_ms": {"each": [0, 0, 16, 52]}}), encoding="utf-8")
+        cand.write_text(json.dumps({"frame_ms": {"each": [0, 0]}}), encoding="utf-8")
+        args = ("--frame-intervals-base", str(base), "--frame-intervals-candidate", str(cand))
+        rows = {row["name"]: row for row in self.rows(self.run_csv(*args)) if row["kind"] == "interval"}
+        self.assertEqual(float(rows["count"]["baseline"]), 4)
+        self.assertEqual(float(rows["mean_ms"]["baseline"]), 17)
+        self.assertEqual(float(rows["p50_ms"]["baseline"]), 0)
+        self.assertAlmostEqual(float(rows["hitches_50ms_per_min"]["baseline"]), 60000 / 68)
+        self.assertAlmostEqual(float(rows["one_pct_low_fps"]["baseline"]), 1000 / 52)
+        self.assertEqual(float(rows["hitches_50ms"]["candidate"]), 0)
+        for name in ("hitches_50ms_per_min", "hitches_100ms_per_min", "one_pct_low_fps"):
+            self.assertEqual([rows[name][key] for key in ("candidate", "change", "change_pct")], ["", "", ""])
+        base.write_text("0,16", encoding="utf-8")
+        self.assertEqual(self.run_csv(*args).returncode, 2)
 
     def test_one_interval_file_is_refused_without_csv(self):
         base = self.root / "base.json"

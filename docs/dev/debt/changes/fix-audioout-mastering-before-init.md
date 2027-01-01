@@ -1,0 +1,5 @@
+# libSceAudioOut
+
+## change [sceAudioOutMasteringInit, sceAudioOutMasteringTerm and sceAudioOutMasteringSetParam]
+
+- [sceAudioOutMasteringInit, sceAudioOutMasteringTerm and sceAudioOutMasteringSetParam](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Mastering.cpp) (libSceAudioOut) - before audio initialization, Init(0) returns `0x8026000f` and leaves mastering inactive (PS5 Pro payload, 13.60). After `sceAudioOutInit`, Init(1) returns `0x80260201` and repeated Init(0) returns 0 (PS5 payload, 11.60). The shared initialization flag also accepts AudioOut2 alone, including Ex and Lo, and remains set after termination. These cases, flag precedence before initialization and SetParam before Init are unmeasured. Other flags, a null pointer and a params id other than 1 throw. There is no mastering stage. Init and Term keep a flag and SetParam reads only the id. The signatures and default params id 1 follow [SharpProspero](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/src/SharpProspero/Interop/Audio/AudioOut.cs#L312-L344), which names flag bit 0 `SwapEqCompressor`

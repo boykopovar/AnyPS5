@@ -1,5 +1,6 @@
 #include "prx/libSceHmd2/include/Api.hpp"
 #include "ProcessParametersFixture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libSceHmd2/Hmd2.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -447,6 +448,14 @@ void TestReprojection() {
     initParam.workMemory = work;
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == Hmd2::ParameterNull, "initialization without a display memory");
     initParam.displayMemory = display;
+    initParam.workMemory = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == Hmd2::ParameterNull && errno == 71,
+            "initialization with an unwritable work memory did not report a null parameter");
+    std::array<std::uint8_t, 0x68> statusAfterFailedInit{};
+    Require(sceHmd2ReprojectionGetStatus(reinterpret_cast<Hmd2::ReprojectionStatus*>(statusAfterFailedInit.data())) == Hmd2::ReprojectionNotInitialized,
+            "an unwritable work memory left a reprojection session initialized");
+    initParam.workMemory = work;
     initParam.timingInterval = 0;
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "initialization did not succeed");
     const auto* state = reinterpret_cast<const Hmd2::ReprojectionState*>(work);
@@ -514,6 +523,7 @@ void TestReprojection() {
     Require(cleared.size == Hmd2::ReprojectionBufferSize && cleared.align == Hmd2::ReprojectionBufferAlign,
             "clearing the positional setting did not restore the work-size answer");
     TestGatedCallsInsideReprojectionSession();
+    AgcDriverHmdSetMonoscopic_nid_no_patch(true);
     Require(sceHmd2ReprojectionTerminate() == 0, "terminate did not succeed");
     TestCallsWithoutReprojectionSession();
     Require(sceHmd2ReprojectionSetTiming(3000) == Hmd2::ReprojectionNotInitialized,
@@ -521,6 +531,7 @@ void TestReprojection() {
     Require(sceHmd2ReprojectionEnableVrMode(Hmd2::OutputMode89_91Hz) == Hmd2::ReprojectionNotInitialized,
             "enabling VR mode after terminate");
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "re-initialization after terminate");
+    Require(!AgcDriver::Hmd::Monoscopic(), "a new reprojection session kept the previous monoscopic setting");
     Require(state->outputMode == 0 && state->timingUs == Hmd2::ReprojectionTimingDefault,
             "the re-initialized state carries the default timing");
 }

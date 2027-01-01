@@ -1,4 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -38,14 +41,17 @@ void* tracked = nullptr;
 bool released = false;
 
 bool trackCopy = false;
+std::int32_t liveBlocks = 0;
 
 void* APS5_VABI Allocate(const void*, std::size_t size) {
     auto* memory = denyAllocation ? nullptr : std::malloc(size);
+    if (memory) ++liveBlocks;
     if (trackCopy) tracked = memory;
     return memory;
 }
 void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) { return std::realloc(memory, size); }
 void APS5_VABI Release(const void*, void* memory) {
+    if (memory) --liveBlocks;
     if (memory && memory == tracked) {
         released = true;
         tracked = nullptr;
@@ -502,6 +508,159 @@ void IteratorText() {
     Require(clones == 0, "clone closed once");
 }
 
+template<class TCall>
+void RequireGuestFault(TCall call, const char* name) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        Require(std::string(error.what()).find(name) != std::string::npos, std::string(name) + " fault names the export");
+        Require(errno == 71, std::string(name) + " fault preserves errno");
+        return;
+    }
+    Require(false, std::string(name) + " accepted an unreadable or unwritable status");
+}
+
+void GuestStatusPointers() {
+    const char16_t units[] = {0x0041, 0};
+    const char bytes[] = "A";
+    alignas(16) std::uint8_t storage[StructSize];
+    alignas(16) std::uint8_t cloneStorage[StructSize];
+    alignas(8) unsigned char unicode[64]{};
+    const std::int16_t flags = static_cast<std::int16_t>((1 << 5) | 2);
+    std::memcpy(unicode + 8, &flags, sizeof(flags));
+    const char16_t letter = 0x0041;
+    std::memcpy(unicode + 10, &letter, sizeof(letter));
+    std::int32_t status = ZeroError;
+    UText* text = utext_openUChars_nid_postfix(Prepare(storage), units, 1, &status);
+    Require(text != nullptr && status == ZeroError, "open UChars for status guards");
+    Require(utext_setup_nid_postfix(Prepare(cloneStorage), 0, &status) != nullptr && status == ZeroError, "setup with a mapped status");
+    status = ZeroError;
+    Require(utext_openUTF8_nid_postfix(Prepare(cloneStorage), bytes, 1, &status) != nullptr && status == ZeroError, "open UTF-8 with a mapped status");
+    status = ZeroError;
+    char16_t extracted[4]{};
+    Require(utext_extract_nid_postfix(text, 0, 1, extracted, 4, &status) == 1 && status == ZeroError, "extract with a mapped status");
+    status = ZeroError;
+    Require(utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 0, &status) != nullptr && status == ZeroError, "clone with a mapped status");
+    status = ZeroError;
+    Require(utext_replace_nid_postfix(text, 0, 1, units, 1, &status) == 0 && status == NoWritePermission, "replace with a mapped status");
+    status = ZeroError;
+    utext_copy_nid_postfix(text, 0, 1, 0, 0, &status);
+    Require(status == NoWritePermission, "copy with a mapped status");
+    status = ZeroError;
+    Require(utext_openConstUnicodeString_nid_postfix(Prepare(cloneStorage), unicode, &status) != nullptr && status == ZeroError,
+            "open UnicodeString with a mapped status");
+
+    status = IllegalArgument;
+    Require(utext_setup_nid_postfix(text, 0, &status) == text && status == IllegalArgument, "failed setup keeps the incoming status");
+    Require(utext_openUTF8_nid_postfix(text, bytes, 1, &status) == nullptr && status == IllegalArgument, "failed UTF-8 open keeps the incoming status");
+    Require(utext_openUChars_nid_postfix(text, units, 1, &status) == nullptr && status == IllegalArgument, "failed UChars open keeps the incoming status");
+    Require(utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 0, &status) == reinterpret_cast<UText*>(cloneStorage) && status == IllegalArgument,
+            "failed clone keeps the incoming status");
+    Require(utext_extract_nid_postfix(text, 0, 1, extracted, 4, &status) == 0 && status == IllegalArgument, "failed extract keeps the incoming status");
+    Require(utext_replace_nid_postfix(text, 0, 1, units, 1, &status) == 0 && status == IllegalArgument, "failed replace keeps the incoming status");
+    utext_copy_nid_postfix(text, 0, 1, 0, 0, &status);
+    Require(status == IllegalArgument, "failed copy keeps the incoming status");
+    Require(utext_setup_nid_postfix(text, 0, nullptr) == text, "setup with a null status");
+    Require(utext_openUTF8_nid_postfix(text, bytes, 1, nullptr) == nullptr, "UTF-8 open with a null status");
+    Require(utext_openUChars_nid_postfix(text, units, 1, nullptr) == nullptr, "UChars open with a null status");
+    Require(utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 0, nullptr) == reinterpret_cast<UText*>(cloneStorage), "clone with a null status");
+    Require(utext_extract_nid_postfix(text, 0, 1, extracted, 4, nullptr) == 0, "extract with a null status");
+    Require(utext_replace_nid_postfix(text, 0, 1, units, 1, nullptr) == 0, "replace with a null status");
+    utext_copy_nid_postfix(text, 0, 1, 0, 0, nullptr);
+
+    auto* unmapped = reinterpret_cast<std::int32_t*>(static_cast<std::uintptr_t>(16));
+    RequireGuestFault([&] { utext_setup_nid_postfix(text, 0, unmapped); }, "utext_setup_nid_postfix");
+    RequireGuestFault([&] { utext_openUTF8_nid_postfix(text, bytes, 1, unmapped); }, "utext_openUTF8_nid_postfix");
+    RequireGuestFault([&] { utext_openUChars_nid_postfix(text, units, 1, unmapped); }, "utext_openUChars_nid_postfix");
+    RequireGuestFault([&] { utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 0, unmapped); }, "utext_clone_nid_postfix");
+    RequireGuestFault([&] { utext_extract_nid_postfix(text, 0, 1, extracted, 4, unmapped); }, "utext_extract_nid_postfix");
+    RequireGuestFault([&] { utext_replace_nid_postfix(text, 0, 1, units, 1, unmapped); }, "utext_replace_nid_postfix");
+    RequireGuestFault([&] { utext_copy_nid_postfix(text, 0, 1, 0, 0, unmapped); }, "utext_copy_nid_postfix");
+    RequireGuestFault([&] { utext_openConstUnicodeString_nid_postfix(Prepare(cloneStorage), unicode, unmapped); },
+                      "utext_openConstUnicodeString_nid_postfix");
+
+    GuardedBuffer readOnlyFailure;
+    auto* failed = readOnlyFailure.At<std::int32_t>(1);
+    *failed = IllegalArgument;
+    const std::int32_t keptFailure = *failed;
+    readOnlyFailure.ReadOnly();
+    Require(utext_setup_nid_postfix(text, 0, failed) == text && *failed == keptFailure, "read-only failing setup status");
+    Require(utext_openUTF8_nid_postfix(text, bytes, 1, failed) == nullptr && *failed == keptFailure, "read-only failing UTF-8 status");
+    Require(utext_openUChars_nid_postfix(text, units, 1, failed) == nullptr && *failed == keptFailure, "read-only failing UChars status");
+    Require(utext_extract_nid_postfix(text, 0, 1, extracted, 4, failed) == 0 && *failed == keptFailure, "read-only failing extract status");
+    Require(utext_replace_nid_postfix(text, 0, 1, units, 1, failed) == 0 && *failed == keptFailure, "read-only failing replace status");
+    utext_copy_nid_postfix(text, 0, 1, 0, 0, failed);
+    Require(*failed == keptFailure, "read-only failing copy status");
+    Require(utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 0, failed) == reinterpret_cast<UText*>(cloneStorage) && *failed == keptFailure,
+            "read-only failing clone status");
+    Require(utext_openConstUnicodeString_nid_postfix(Prepare(cloneStorage), unicode, failed) != nullptr && *failed == keptFailure,
+            "read-only failing UnicodeString status");
+
+    GuardedBuffer readOnlySuccess;
+    auto* success = readOnlySuccess.At<std::int32_t>(1);
+    *success = ZeroError;
+    readOnlySuccess.ReadOnly();
+    RequireGuestFault([&] { utext_replace_nid_postfix(text, 0, 1, units, 1, success); }, "utext_replace_nid_postfix");
+    RequireGuestFault([&] { utext_copy_nid_postfix(text, 0, 1, 0, 0, success); }, "utext_copy_nid_postfix");
+    Require(*success == ZeroError, "rejected status writes leave the success code intact");
+    alignas(16) std::uint8_t badStorage[StructSize]{};
+    RequireGuestFault([&] { utext_setup_nid_postfix(reinterpret_cast<UText*>(badStorage), 0, success); }, "utext_setup_nid_postfix");
+    Require(*success == ZeroError, "rejected setup status write leaves the success code intact");
+    RequireGuestFault([&] { utext_openUChars_nid_postfix(text, nullptr, 1, success); }, "utext_openUChars_nid_postfix");
+    Require(*success == ZeroError, "rejected UChars status write leaves the success code intact");
+
+    GuardedBuffer straddling;
+    auto* split = reinterpret_cast<std::int32_t*>(straddling.At<unsigned char>(1));
+    const std::int32_t incoming = ZeroError;
+    std::memcpy(split, &incoming, 1);
+    unsigned char prefix = 0;
+    std::memcpy(&prefix, split, 1);
+    RequireGuestFault([&] { utext_setup_nid_postfix(text, 0, split); }, "utext_setup_nid_postfix");
+    RequireGuestFault([&] { utext_openUTF8_nid_postfix(text, bytes, 1, split); }, "utext_openUTF8_nid_postfix");
+    RequireGuestFault([&] { utext_openUChars_nid_postfix(text, units, 1, split); }, "utext_openUChars_nid_postfix");
+    RequireGuestFault([&] { utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 0, split); }, "utext_clone_nid_postfix");
+    RequireGuestFault([&] { utext_extract_nid_postfix(text, 0, 1, extracted, 4, split); }, "utext_extract_nid_postfix");
+    RequireGuestFault([&] { utext_replace_nid_postfix(text, 0, 1, units, 1, split); }, "utext_replace_nid_postfix");
+    RequireGuestFault([&] { utext_copy_nid_postfix(text, 0, 1, 0, 0, split); }, "utext_copy_nid_postfix");
+    RequireGuestFault([&] { utext_openConstUnicodeString_nid_postfix(Prepare(cloneStorage), unicode, split); },
+                      "utext_openConstUnicodeString_nid_postfix");
+    unsigned char observed = 0;
+    std::memcpy(&observed, split, 1);
+    Require(observed == prefix, "straddling status writes leave the mapped prefix intact");
+
+    utext_close(text);
+}
+
+void NestedStatusFaults() {
+    const char16_t units[] = {0x0041, 0x0042, 0x0043, 0x0044, 0};
+    alignas(16) std::uint8_t storage[StructSize];
+    std::int32_t status = ZeroError;
+    UText* text = utext_openUChars_nid_postfix(Prepare(storage), units, 4, &status);
+    Require(text != nullptr && status == ZeroError, "open UChars for nested status faults");
+
+    GuardedBuffer readOnlySuccess;
+    auto* success = readOnlySuccess.At<std::int32_t>(1);
+    *success = ZeroError;
+    readOnlySuccess.ReadOnly();
+    char16_t tight[2]{};
+    RequireGuestFault([&] { utext_extract_nid_postfix(text, 0, 4, tight, 2, success); }, "utext_extract_nid_postfix");
+    Require(*success == ZeroError, "a rejected extract termination leaves the status intact");
+
+    alignas(16) std::uint8_t badStorage[StructSize]{};
+    RequireGuestFault([&] { utext_openUChars_nid_postfix(reinterpret_cast<UText*>(badStorage), units, 4, success); },
+                      "utext_openUChars_nid_postfix");
+    Require(*success == ZeroError, "a nested open setup fault leaves the status intact");
+
+    const std::int32_t beforeClone = liveBlocks;
+    RequireGuestFault([&] { utext_clone_nid_postfix(reinterpret_cast<UText*>(badStorage), text, 1, 0, success); },
+                      "utext_clone_nid_postfix");
+    Require(liveBlocks == beforeClone, "a deep clone releases its copy when setup faults");
+    Require(*success == ZeroError, "a nested clone setup fault leaves the status intact");
+
+    utext_close(text);
+}
+
 }
 
 int main() {
@@ -638,5 +797,7 @@ int main() {
     Require(utext_nativeLength_nid_postfix(boundaryHandle) == 32, "the 32-unit string measured the wrong length");
     utext_close(boundaryHandle);
     IteratorText();
+    GuestStatusPointers();
+    NestedStatusFaults();
     return 0;
 }

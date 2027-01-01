@@ -25,8 +25,9 @@ int openedUser = 0;
 std::uint32_t extensionConfig = 0;
 std::uint8_t extensionFlags = 0;
 std::int32_t extensionCursor = 0;
+constexpr std::uint32_t DEFAULT_POINTER_SPEED = 4;
 std::uint32_t handType = 0;
-std::uint32_t pointerSpeed = 0;
+std::uint32_t pointerSpeed = DEFAULT_POINTER_SPEED;
 bool connected = true;
 std::uint32_t buttons = 0;
 constexpr std::array<std::int64_t, 4> SCREEN_WIDTHS{1280, 1920, 2560, 3840};
@@ -41,6 +42,7 @@ struct AbsoluteSample {
     std::int32_t wheel;
     std::int32_t tilt;
     bool connected;
+    std::uint32_t speed;
 };
 
 std::array<AbsoluteSample, MOUSE_MAX_DATA_NUM> absoluteHistory{};
@@ -79,15 +81,34 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-void moveAbsolute(AbsoluteCursor& cursor, std::int32_t dx, std::int32_t dy) {
-    std::int64_t moveX = dx;
-    std::int64_t moveY = dy;
+std::int64_t scaledStep(std::int64_t delta, std::uint32_t speed) {
+    const std::int64_t magnitude = delta < 0 ? -delta : delta;
+    if (speed < DEFAULT_POINTER_SPEED) return magnitude > (std::int64_t{2} << speed) - 1 ? delta / 2 : delta;
+    if (speed == DEFAULT_POINTER_SPEED || magnitude <= speed % 2) return delta;
+    return delta * (speed < 7 ? 2 : 4);
+}
+
+float curveMultiplier(std::uint32_t speed) {
+    if (speed == 0) return 0.1f;
+    return speed == 8 ? 2.0f : 1.0f;
+}
+
+std::uint32_t reportedButtons(std::uint32_t pressed) {
+    if (handType == 0) return pressed;
+    return (pressed & ~3u) | ((pressed & 1u) << 1) | ((pressed >> 1) & 1u);
+}
+
+void moveAbsolute(AbsoluteCursor& cursor, const AbsoluteSample& sample) {
+    const std::int32_t dx = sample.x;
+    const std::int32_t dy = sample.y;
+    std::int64_t moveX = scaledStep(dx, sample.speed);
+    std::int64_t moveY = scaledStep(dy, sample.speed);
     if (highPrecision != 0) {
         moveX = 0;
         moveY = 0;
         const float length = std::sqrt(static_cast<float>(dx) * static_cast<float>(dx) + static_cast<float>(dy) * static_cast<float>(dy));
         if (length != 0.0f) {
-            const float scale = curve(length * 120.0f / 420.0f) * 96.0f / 120.0f / length;
+            const float scale = curve(length * 120.0f / 420.0f) * curveMultiplier(sample.speed) * 96.0f / 120.0f / length;
             moveX = step(cursor.fractionX, static_cast<float>(dx), scale);
             moveY = step(cursor.fractionY, static_cast<float>(dy), scale);
         }
@@ -146,7 +167,7 @@ bool copyAbsoluteRecords(MouseAbsoluteData* destination, const MouseAbsoluteData
 void enqueueAbsolute(const AbsoluteSample& sample) {
     if (absoluteCount == MOUSE_MAX_DATA_NUM) {
         const auto& evicted = absoluteHistory[absoluteHead];
-        if (evicted.connected) moveAbsolute(absoluteQueueStart, evicted.x, evicted.y);
+        if (evicted.connected) moveAbsolute(absoluteQueueStart, evicted);
         absoluteHead = (absoluteHead + 1) % MOUSE_MAX_DATA_NUM;
         --absoluteCount;
     }
@@ -217,14 +238,14 @@ int Open(int userId, std::int32_t type, std::int32_t index, const MouseOpenParam
     absoluteQueueStart = {};
     highPrecision = 0;
     handType = 0;
-    pointerSpeed = 0;
+    pointerSpeed = DEFAULT_POINTER_SPEED;
     MouseData initial{};
     initial.timestamp = sceKernelGetProcessTime();
     initial.connected = connected;
     enqueue(initial);
     absoluteHead = 0;
     absoluteCount = 0;
-    enqueueAbsolute(AbsoluteSample{initial.timestamp, 0, 0, 0, 0, 0, connected});
+    enqueueAbsolute(AbsoluteSample{initial.timestamp, 0, 0, 0, 0, 0, connected, pointerSpeed});
     return MOUSE_HANDLE;
 }
 
@@ -393,7 +414,7 @@ int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int3
     }
     AbsoluteCursor cursor = absoluteQueueStart;
     for (int i = 0; i < first; ++i) {
-        if (samples[i].connected) moveAbsolute(cursor, samples[i].x, samples[i].y);
+        if (samples[i].connected) moveAbsolute(cursor, samples[i]);
     }
     std::array<MouseAbsoluteData, MOUSE_MAX_DATA_NUM> records{};
     int written = 0;
@@ -402,7 +423,7 @@ int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int3
     for (int i = first; i < pending; ++i) {
         const AbsoluteSample& sample = samples[i];
         if (!sample.connected) continue;
-        moveAbsolute(cursor, sample.x, sample.y);
+        moveAbsolute(cursor, sample);
         wheel += sample.wheel;
         tilt += sample.tilt;
         if (!endsRecord[i]) continue;
@@ -476,7 +497,7 @@ void Publish(const MouseInputEvent& event) {
         else buttons &= ~event.button;
     }
     const std::uint64_t timestamp = sceKernelGetProcessTime();
-    enqueueAbsolute(AbsoluteSample{timestamp, buttons, countsGiven ? event.countsX : event.x, countsGiven ? event.countsY : event.y, event.wheel, event.tilt, connected});
+    enqueueAbsolute(AbsoluteSample{timestamp, reportedButtons(buttons), countsGiven ? event.countsX : event.x, countsGiven ? event.countsY : event.y, event.wheel, event.tilt, connected, pointerSpeed});
     if (motionOnly && event.x == 0 && event.y == 0) return;
     MouseData data{};
     data.timestamp = timestamp;

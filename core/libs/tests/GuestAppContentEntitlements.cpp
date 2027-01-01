@@ -515,7 +515,54 @@ int main(int argc, char** argv) {
     Require(access_nid_postfix("/custom_dlc1/sample1.txt", 0) == -1);
     Require(sceAppContentAddcontUnmount(&mountPoint1) == ErrorNotFound);
 
+    AppContentMountPoint idMount{};
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", &idMount) == 0);
+    Require(std::strcmp(idMount.data, "/addcont0") == 0);
+    Require(access_nid_postfix("/addcont0/sample.txt", 0) == 0);
+    Require(sceAppContentAddcontMount(0, &label0, &busyMount) == ErrorBusy);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", &busyMount) == ErrorBusy);
+    Require(sceAppContentAddcontUnmount(&idMount) == 0);
+    Require(access_nid_postfix("/addcont0/sample.txt", 0) == -1);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDONNODIR000001", &idMount) == ErrorNotFound);
+    Require(sceAppContentAddcontMountByEntitlemetId("UNLISTED00000001", &idMount) == ErrorNotFound);
+    errno = EBUSY;
+    Require(sceAppContentAddcontMountByEntitlemetId(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &idMount) == ErrorParameter);
+    Require(sceAppContentAddcontMountByEntitlemetId("ADDON00000000001", reinterpret_cast<AppContentMountPoint*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
+    std::uint32_t playable = 9;
+    Require(sceAppContentGetPlayableStatus(0, &label1, &playable) == 0);
+    Require(playable == 1);
+    playable = 9;
+    Require(sceAppContentGetPlayableStatus(0, &unlisted, &playable) == ErrorNotFound);
+    Require(playable == 9);
+    errno = EBUSY;
+    Require(sceAppContentGetPlayableStatus(0, &label1, reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
+    std::uint64_t progress[2]{};
+    Require(sceAppContentGetAddcontDownloadProgress(0, &label1, progress) == 0);
+    Require(progress[0] == 1 && progress[1] == 1);
+    progress[0] = 7;
+    progress[1] = 3;
+    Require(sceAppContentGetAddcontDownloadProgress(0, &unlisted, progress) == ErrorNotFound);
+    Require(progress[0] == 7 && progress[1] == 3);
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontDownloadProgress(0, &label1, reinterpret_cast<void*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
+
     Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-PPSA00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
+
+    AppContentAddcontInfo byId{};
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002", &byId) == 0);
+    Require(std::strcmp(byId.entitlement_label.data, "ADDON00000000002") == 0);
+    Require(byId.status == 4);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("UNLISTED00000001", &byId) == ErrorDrmNoEntitlement);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002X", &byId) == ErrorDrmNoEntitlement);
+    errno = EBUSY;
+    Require(sceAppContentGetAddcontInfoByEntitlementId(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &byId) == ErrorParameter);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("ADDON00000000002", reinterpret_cast<AppContentAddcontInfo*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(errno == EBUSY);
     uint32_t iroHits = 0x5a5a5a5a;
     Require(sceAppContentGetAddcontInfoListByIroTag(1, nullptr, 0, &iroHits) == 0);
     Require(iroHits == 0);

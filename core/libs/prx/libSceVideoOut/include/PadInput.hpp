@@ -55,7 +55,9 @@ private:
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
+        bool intercepted = false;
         bool touchFromButton = false;
+        bool microphoneMuted = false;
         SDL_hid_device* statusHid = nullptr;
         Pad::IdentifyScheduler identify;
         AgcDriver::PadKind kind = AgcDriver::PadKind::Unknown;
@@ -87,6 +89,9 @@ private:
     void openStatus(int slot);
     void pollStatus(int slot);
     void closeStatus(int slot);
+    void sendMicrophoneMute(int slot, bool muted);
+    void observeMicrophoneMute(int slot, bool muted);
+    void pressMuteButton(int slot);
     AgcDriver::PadStatusSnapshot statusSnapshot() const;
     void reportStatus();
     void updatePort0();
@@ -105,7 +110,6 @@ private:
     AgcDriver::PadStatusProvider statusProvider;
     Port0Presence::Mode port0Mode;
     Port0Presence::Presence port0;
-    bool padCaptured = false;
     bool controllerSubsystem = false;
     bool mouseModePaused = false;
     bool hostFocusSynced = false;
@@ -114,6 +118,7 @@ private:
     std::thread hapticsThread;
     bool hapticsRumbled = false;
     std::atomic<std::chrono::steady_clock::rep> hapticsReconfigureAt{0};
+    std::atomic<bool> hapticsMicrophoneMuted{false};
     std::thread mappingWatchThread;
     std::atomic<bool> mappingWatchStop{false};
 };

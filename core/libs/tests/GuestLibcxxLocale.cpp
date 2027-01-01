@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -172,15 +173,6 @@ void RequireBadCast(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId
     REQUIRE(caught);
 }
 
-void RequireUnprovided(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId& id) {
-    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
-    bool caught = false;
-    try { UseFacet(locale, id); }
-    catch (const std::runtime_error&) { caught = true; }
-    REQUIRE(caught);
-    REQUIRE(NotImplementedCalls_nid_no_patch() == before + 1);
-}
-
 template<typename TCall>
 void RequireInvalid(TCall call) {
     bool caught = false;
@@ -217,11 +209,8 @@ void CheckClassic() {
             REQUIRE(facet != nullptr);
             const auto* const type = reinterpret_cast<const void* const*>(facet->vtable)[-1];
             REQUIRE(type == &_ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix);
-        } else if (id == &_ZNSt3__17collateIcE2idE_nid_postfix || id == &_ZNSt3__18numpunctIcE2idE_nid_postfix ||
-                   id == &_ZNSt3__18numpunctIwE2idE_nid_postfix) {
-            REQUIRE(UseFacet(classic, *id) != nullptr);
         } else {
-            RequireUnprovided(classic, *id);
+            REQUIRE(UseFacet(classic, *id) != nullptr);
         }
     }
     REQUIRE(!HasFacet(classic, guestFacetId));
@@ -486,7 +475,7 @@ void CheckStandardSlotReplacement() {
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
     REQUIRE(UseFacet(installed, numPutId) == classicNumPut);
     REQUIRE(classicNumPut->sharedOwners == numPutOwners);
-    RequireUnprovided(installed, _ZNSt3__18messagesIcE2idE_nid_postfix);
+    REQUIRE(UseFacet(installed, _ZNSt3__18messagesIcE2idE_nid_postfix) == UseFacet(Classic(), _ZNSt3__18messagesIcE2idE_nid_postfix));
     const int before = zeroSharedCalls;
     Destroy(installed);
     REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
@@ -1051,6 +1040,44 @@ void RequireFault(TCall call) {
     REQUIRE(caught);
 }
 
+GuestLibcxxString MakeString(std::string_view text) {
+    GuestLibcxxString string {};
+    REQUIRE(_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm_nid_postfix(
+        &string, text.data(), text.size()) == &string);
+    return string;
+}
+
+void CheckClassicMessages() {
+    using OpenCatalog = std::int64_t (APS5_VABI*)(const GuestLocale::LibcxxFacet*, const void*, const void*);
+    using GetMessage = void* (APS5_VABI*)(void*, const GuestLocale::LibcxxFacet*, std::int64_t, int, int, const void*);
+    using CloseCatalog = void (APS5_VABI*)(const GuestLocale::LibcxxFacet*, std::int64_t);
+    const auto* messages = UseFacet(Classic(), _ZNSt3__18messagesIcE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(messages), "NSt3__18messagesIcEE") == 0);
+    const auto* type = static_cast<const LibcException::MultipleTypeRecord<2>*>(
+        reinterpret_cast<const void* const*>(messages->vtable)[-1]);
+    REQUIRE(type->flags == 0 && type->baseCount == 2);
+    REQUIRE(type->bases[0].type == &_ZTINSt3__16locale5facetE_nid_postfix && type->bases[0].offsetFlags == 2);
+    REQUIRE(std::strcmp(type->bases[1].type->name, "NSt3__113messages_baseE") == 0 && type->bases[1].offsetFlags == 2);
+
+    GuestLibcxxString name = MakeString("missing");
+    REQUIRE(Slot<OpenCatalog>(messages, 0x18)(messages, &name, &Classic()) == -1);
+    const long allocations = heapAllocations;
+    const std::string_view text("a default message that does not fit in the string object");
+    for (const std::size_t size : {std::size_t{0}, std::size_t{5}, std::size_t{22}, text.size()}) {
+        GuestLibcxxString fallback = MakeString(text.substr(0, size));
+        GuestLibcxxString message {};
+        message.bytes.fill(0xa5);
+        REQUIRE(Slot<GetMessage>(messages, 0x20)(&message, messages, -1, 0, 200, &fallback) == &message);
+        REQUIRE(_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc_nid_postfix(
+            &message, std::string(text.substr(0, size)).c_str()) == 0);
+        _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev_nid_postfix(&message);
+        _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev_nid_postfix(&fallback);
+    }
+    REQUIRE(heapAllocations == allocations);
+    Slot<CloseCatalog>(messages, 0x28)(messages, -1);
+    RequireInvalid([&] { messages->vtable->deleteObject(const_cast<GuestLocale::LibcxxFacet*>(messages)); });
+}
+
 void CheckClassicCollate() {
     const auto* collate = UseFacet(Classic(), _ZNSt3__17collateIcE2idE_nid_postfix);
     RequireStaticFacet(collate, "NSt3__17collateIcEE");
@@ -1132,6 +1159,7 @@ int main() {
     CheckClassicCtype();
     CheckClassicNumpunct();
     CheckClassicCollate();
+    CheckClassicMessages();
     CheckDefaultCopyAssign();
     CheckInstalledFacet();
     CheckStandardSlotReplacement();

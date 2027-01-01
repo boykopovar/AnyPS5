@@ -59,27 +59,14 @@ constexpr std::array<bool, 256> MakeUserinfoLut() {
     return lut;
 }
 
-constexpr std::array<bool, 256> MakeUnreservedLut() {
-    std::array<bool, 256> lut{};
-    for (int c = 'a'; c <= 'z'; ++c) lut[c] = true;
-    for (int c = 'A'; c <= 'Z'; ++c) lut[c] = true;
-    for (int c = '0'; c <= '9'; ++c) lut[c] = true;
-    lut[static_cast<unsigned char>('-')] = true;
-    lut[static_cast<unsigned char>('_')] = true;
-    lut[static_cast<unsigned char>('.')] = true;
-    lut[static_cast<unsigned char>('~')] = true;
+constexpr std::array<bool, 256> MakeUnreservedLut(char marker) {
+    auto lut = MakeHostLut();
+    lut[static_cast<unsigned char>(marker)] = true;
     return lut;
 }
 
 constexpr std::array<bool, 256> MakeOldSdkUnescapeLut() {
-    std::array<bool, 256> lut{};
-    for (int c = 'a'; c <= 'z'; ++c) lut[c] = true;
-    for (int c = 'A'; c <= 'Z'; ++c) lut[c] = true;
-    for (int c = '0'; c <= '9'; ++c) lut[c] = true;
-    lut[static_cast<unsigned char>('*')] = true;
-    lut[static_cast<unsigned char>('-')] = true;
-    lut[static_cast<unsigned char>('.')] = true;
-    lut[static_cast<unsigned char>('_')] = true;
+    auto lut = MakeUnreservedLut('*');
     lut[static_cast<unsigned char>('+')] = true;
     return lut;
 }
@@ -95,7 +82,8 @@ constexpr std::array<std::int8_t, 256> MakeHexValLut() {
 
 constexpr auto kHostLut = MakeHostLut();
 constexpr auto kUserinfoLut = MakeUserinfoLut();
-constexpr auto kUnreservedLut = MakeUnreservedLut();
+constexpr auto kUnreservedLut = MakeUnreservedLut('~');
+constexpr auto kOldSdkUnreservedLut = MakeUnreservedLut('*');
 constexpr auto kOldSdkUnescapeLut = MakeOldSdkUnescapeLut();
 constexpr auto kHexValLut = MakeHexValLut();
 
@@ -458,12 +446,14 @@ int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const
     if (!CopyGuestCString(in, source)) return ERROR_INVALID_VALUE;
 
     static constexpr char hex[] = "0123456789ABCDEF";
+    const bool legacy = source.find_first_of("~*") != std::string::npos && ApplicationCompiledSdkVersion() < 0x1000000;
+    const auto& unreserved = legacy ? kOldSdkUnreservedLut : kUnreservedLut;
     std::string escaped;
     size_t spanStart = 0;
     const size_t len = source.size();
     for (size_t i = 0; i < len; ++i) {
         const auto value = static_cast<unsigned char>(source[i]);
-        if (kUnreservedLut[value]) continue;
+        if (unreserved[value]) continue;
         if (escaped.empty()) escaped.reserve(len + 16);
         if (i > spanStart) escaped.append(source.data() + spanStart, i - spanStart);
         escaped.push_back('%');

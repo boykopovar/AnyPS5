@@ -91,6 +91,14 @@ bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
     return OrderedLdsLanesActive(state.program.WaveSize(), state.hostSubgroupSize, state.laneCount);
 }
 
+bool OrderedWriteExchangeActive(const SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Compute || state.waveLdsScope != spv::ScopeSubgroup) return false;
+    if (state.hostSubgroupSize == 0u) return false;
+    if (!state.waveLdsMemoryBarriers && state.program.WaveSize() >= state.hostSubgroupSize) return false;
+    const std::uint32_t hostPerWave = std::max(1u, state.program.WaveSize() / state.laneCount);
+    return state.hostSubgroupSize >= hostPerWave && state.hostSubgroupSize % hostPerWave == 0u;
+}
+
 std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage) {
     if (!hasOrderedExchange || stage != IrShaderStage::Compute || !OrderedLdsLanesActive(waveSize, hostSubgroupSize, laneCount)) return 0u;
     const auto localSize = WorkgroupLocalSize(workgroup, computeDerivatives, spannedWave, laneCount);
@@ -204,10 +212,6 @@ void EmitBaseHeader(SpirvModule& module, const IrProgram& program, bool deviceAd
         module.EmitCapability(spv::CapabilityInt64);
         module.EmitCapability(spv::CapabilityPhysicalStorageBufferAddresses);
         module.EmitExtension("SPV_KHR_physical_storage_buffer");
-    }
-    if (program.Info().usesDma) {
-        module.EmitCapability(spv::CapabilityStorageBuffer8BitAccess);
-        module.EmitExtension("SPV_KHR_8bit_storage");
     }
     module.AddMemoryModel(physical ? spv::AddressingModelPhysicalStorageBuffer64 : spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 }
@@ -580,15 +584,16 @@ void DefineOutputs(SpirvEmitterState& state) {
         case StageOutputKind::SampleMask:
             binding.variableId = BuiltIn(state.sampleMaskVariable, SampleMaskArrayType(state), "gl_SampleMask", spv::BuiltInSampleMask);
             break;
-        case StageOutputKind::StencilRef:
-            if (std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == state.supportedCapabilities.end()) {
-                const auto values = StencilReferenceValues(state.program, PixelInfo(state).psStencilOperationValueExport ? 8u : 0u);
-                if (values.empty()) throw std::runtime_error("stencil reference export emulation found no stencil export");
-                if (!StencilReferenceDefinedForKeptInvocations(state.program)) throw std::runtime_error("stencil reference export emulation requires a stencil export on every kept path");
-                const bool lanesFixed = StencilReplayNeedsStore(state.program, state.supportedCapabilities);
-                if (PixelInfo(state).psEarlyZ || PixelInfo(state).psOrderedPixelShader || !StencilReplaySafe(state.program, lanesFixed)) throw std::runtime_error("stencil reference export emulation requires a replay-safe pixel shader with late tests");
+        case StageOutputKind::StencilRef: {
+            const auto& pixel = PixelInfo(state);
+            const auto mode = SelectStencilExportMode(state.program, state.supportedCapabilities, pixel.psStencilOperationValueExport, pixel.psEarlyZ, pixel.psOrderedPixelShader);
+            if (mode == StencilExportMode::Attachment) {
+                state.stencilAttachmentVariable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassOutput, "out_stencilOperationValue");
+                state.module.AddAnnotation(spv::OpDecorate, state.stencilAttachmentVariable, spv::DecorationLocation, StencilAttachmentLocation);
+                binding.variableId = state.stencilAttachmentVariable;
+            } else if (mode == StencilExportMode::Replay) {
                 state.stencilReplay = true;
-                state.stencilReplayLateStore = lanesFixed;
+                state.stencilReplayLateStore = StencilReplayNeedsStore(state.program, state.supportedCapabilities);
                 state.stencilRefVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeI32(state)), spv::StorageClassPrivate);
                 if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.stencilRefVariable);
                 binding.variableId = state.stencilRefVariable;
@@ -596,6 +601,7 @@ void DefineOutputs(SpirvEmitterState& state) {
                 binding.variableId = BuiltIn(state.stencilRefVariable, TypeU32(state), "gl_FragStencilRefARB", spv::BuiltInFragStencilRefEXT);
             }
             break;
+        }
         case StageOutputKind::Parameter:
         case StageOutputKind::Mrt: {
             const bool pixelMrt = binding.kind == StageOutputKind::Mrt && stage == IrShaderStage::Pixel;

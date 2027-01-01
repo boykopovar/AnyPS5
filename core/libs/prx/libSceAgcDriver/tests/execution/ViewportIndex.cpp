@@ -458,8 +458,8 @@ int main() {
             DrawVertexPath(*device, color);
             Check(memory.Data(), color, viewport, "vertex path, every vertex in viewport " + std::to_string(viewport));
         }
-        if (!target.mesh.has_value() || device->DeviceName().starts_with("llvmpipe")) {
-            std::puts("viewport index vertex tests passed; mesh draws skipped, the device has no VK_EXT_mesh_shader compiler for these programs");
+        if (!target.mesh.has_value()) {
+            std::puts("viewport index vertex tests passed; mesh draws skipped, the device has no VK_EXT_mesh_shader");
             return 0;
         }
         for (const std::uint32_t viewport : DrawnViewports) {

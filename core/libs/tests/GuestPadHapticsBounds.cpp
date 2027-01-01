@@ -31,12 +31,12 @@ int main() {
         Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadSetVibrationForce(handle, &vibParam) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadSetVibrationForce(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
-        Require(scePadSetVibration(handle, &vibParam) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadDisableVibration(handle, true) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadDisableVibration(handle, false) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(handle, &vibParam) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadDisableVibration(handle, true) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadDisableVibration(handle, false) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_SPECIAL));
     }
@@ -47,15 +47,15 @@ int main() {
 
     for (int handle : {-9999, -1, 0, PAD_REMOTE_HANDLE, 12345}) {
         Require(scePadSetVibration(handle, &vibParam) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadDisableVibration(handle, true) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadDisableVibration(handle, false) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadDisableTriggerEffect(handle, true) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadDisableTriggerEffect(handle, false) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadGetTriggerEffectState(handle, &triggerState) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_SPECIAL));
         Require(scePadSetVibrationForce(handle, nullptr) == PAD_ERROR_INVALID_ARG);

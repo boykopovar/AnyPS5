@@ -1015,6 +1015,21 @@ int main(int argc, char** argv) {
         Require(sceRtcParseDateTime(&parsed, rfc2822) == 0 && parsed.tick + 1000000 > before.tick && parsed.tick <= after.tick);
         Require(sceRtcParseRFC3339(&parsed, text) == 0 && parsed.tick + 10000 > before.tick && parsed.tick <= after.tick);
     }
+    SetTimeZone("XXX-1");
+    source.tick = 23130;
+    errno = 71;
+    Require(sceRtcConvertLocalTimeToUtc(&source, &result) == 0 && result.tick == 18446744070109574746ull);
+    Require(errno == 71 && source.tick == 23130);
+    source.tick = 3599999999ull;
+    Require(sceRtcConvertLocalTimeToUtc(&source, &source) == 0 && source.tick == std::numeric_limits<std::uint64_t>::max());
+    source.tick = 3600000000ull;
+    Require(sceRtcConvertLocalTimeToUtc(&source, &result) == 0 && result.tick == 0);
+    SetTimeZone("XXX+1");
+    source.tick = 0;
+    Require(sceRtcConvertLocalTimeToUtc(&source, &result) == 0 && result.tick == 3600000000ull);
+    source.tick = maxTick;
+    result.tick = 123;
+    Require(sceRtcConvertLocalTimeToUtc(&source, &result) == invalidValue && result.tick == 123);
     for (const char* zone : {"UTC0", "XXX-5:30", "XXX+3"}) {
         SetTimeZone(zone);
         for (std::uint64_t invalidTick : {maxTick + 1, std::uint64_t{1} << 63u, std::numeric_limits<std::uint64_t>::max()}) {

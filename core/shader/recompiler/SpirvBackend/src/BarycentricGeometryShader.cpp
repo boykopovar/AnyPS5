@@ -13,6 +13,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ShaderRecompiler {
 namespace {
@@ -487,7 +488,7 @@ EmulatedInterface DescribeEmulatedInterface(std::span<const FragmentParameter> p
     return emulated;
 }
 
-RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits) {
+std::optional<RecompileResult> TryBuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits) {
     require(fragment.barycentricEmulation.active, "the fragment shader does not emulate barycentrics");
     require(!FindVertexLayerOutput(vertex.spirv.Words()), "a vertex gl_Layer cannot be forwarded through the emulated-barycentric geometry stage, whose input vertex order Vulkan does not fix relative to the provoking vertex");
     require(limits.has_value(), "geometry shaders are unavailable");
@@ -502,7 +503,7 @@ RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, co
     const auto outputComponents = 4u + clipDistances + 4u * passed + 3u * (emulated.barycentrics + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u)) + 12u * perVertex;
     const auto inputComponents = 4u + clipDistances + 4u * cullDistances.count + 4u * emulated.sources;
     const auto fragmentComponents = 4u * (passed + emulated.barycentrics + 3u * perVertex + (emulated.layout.reciprocalWLocation != BarycentricEmulationLayout::NoLocation ? 1u : 0u));
-    require(limits->maxGeometryOutputVertices >= 3u && outputComponents <= limits->maxGeometryOutputComponents && 3u * outputComponents <= limits->maxGeometryTotalOutputComponents && inputComponents <= limits->maxGeometryInputComponents && 4u * InputLocationExtent(emulated, std::nullopt, cullDistances) <= limits->maxGeometryInputComponents && fragmentComponents <= limits->maxFragmentInputComponents, "the emulated barycentric interface exceeds device limits");
+    if (!(limits->maxGeometryOutputVertices >= 3u && outputComponents <= limits->maxGeometryOutputComponents && 3u * outputComponents <= limits->maxGeometryTotalOutputComponents && inputComponents <= limits->maxGeometryInputComponents && 4u * InputLocationExtent(emulated, std::nullopt, cullDistances) <= limits->maxGeometryInputComponents && fragmentComponents <= limits->maxFragmentInputComponents)) return std::nullopt;
     BarycentricGeometryEmitter emitter(target.spirvVersion, clipDistances, cullDistances);
     RecompileResult result;
     result.spirv = emitter.Emit(emulated.passed, emulated.perVertex, emulated.layout);
@@ -510,6 +511,12 @@ RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, co
     result.spirv = ValidateAndOptimizeSpirv(result.spirv.Words(), target.vulkanVersion, target.spirvVersion);
 #endif
     return result;
+}
+
+RecompileResult BuildBarycentricGeometryShader(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, const std::optional<GeometryStageLimits>& limits) {
+    auto result = TryBuildBarycentricGeometryShader(vertex, fragment, target, limits);
+    require(result.has_value(), "the emulated barycentric interface exceeds device limits");
+    return std::move(*result);
 }
 
 BarycentricTessellationShaders BuildBarycentricTessellationShaders(const RecompileResult& vertex, const RecompileResult& fragment, const SpirvTarget& target, std::uint32_t maxFragmentInputComponents, std::uint32_t provokingVertex) {

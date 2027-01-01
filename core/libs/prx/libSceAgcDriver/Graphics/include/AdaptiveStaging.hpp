@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -28,17 +29,21 @@ public:
     bool InPlace(std::uint64_t begin, std::uint64_t end, bool use, std::uint64_t frames, double busyMs, std::int64_t nowMs) {
         const Key key{begin, end};
         auto& element = elements[key];
+        element.asked = true;
         if (use) element.bytes += end - begin;
         tick(frames, busyMs, nowMs);
         if (probe.active && probe.key == key) return probe.phase == 1 ? !element.inPlace : element.inPlace;
         return element.inPlace;
     }
 
+    std::size_t Tracked() const { return elements.size(); }
+
 private:
     using Key = std::pair<std::uint64_t, std::uint64_t>;
 
     struct Element {
         std::uint64_t bytes = 0;
+        bool asked = false;
         bool inPlace = false;
         std::int64_t nextProbeMs = 0;
         std::int64_t intervalMs = ReprobeMs;
@@ -65,7 +70,11 @@ private:
         lastFrames = frames;
         lastBusyMs = busyMs;
         if (now - windowStartMs >= ShareWindowMs) {
-            for (auto& [key, element] : elements) element.bytes /= 2;
+            std::erase_if(elements, [](const auto& entry) { return !entry.second.asked && entry.second.nextProbeMs == 0; });
+            for (auto& [key, element] : elements) {
+                element.bytes /= 2;
+                element.asked = false;
+            }
             windowStartMs = now;
         }
         if (!probe.active) {

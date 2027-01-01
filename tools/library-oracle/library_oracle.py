@@ -31,7 +31,7 @@ LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
-RETRY_DELAYS = (2, 5)
+RETRY_DELAYS = (2, 5, 10, 20)
 UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
@@ -123,7 +123,7 @@ def load_known(path):
 
 
 def different_values(detail):
-    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|a\d+) console=\S+ anyps5=(\S+)", detail))
+    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|errno|a\d+) console=\S+ anyps5=(\S+)", detail))
 
 
 def is_known(entry, kind, detail):

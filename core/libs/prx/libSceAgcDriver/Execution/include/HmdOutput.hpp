@@ -5,6 +5,16 @@
 #include <cstdint>
 #include <functional>
 
+struct AgcDriverHmdController {
+    std::uint32_t tracked;
+    std::uint32_t buttons;
+    float grip[7];
+    float aim[7];
+    float trigger;
+    float squeeze;
+    float stick[2];
+};
+
 namespace AgcDriver::Hmd {
 
 inline constexpr std::uint32_t MaxBuffers = 16;
@@ -24,6 +34,16 @@ struct Region {
 
 Region RegionOf(std::uint32_t eye, bool monoscopic, std::uint32_t width, std::uint32_t targetWidth);
 
+struct Pose {
+    float position[3];
+    float orientation[4];
+};
+
+struct HeadPoses {
+    Pose head;
+    Pose eyes[2];
+};
+
 void SetMonoscopic(bool enabled);
 bool Monoscopic();
 
@@ -35,6 +55,23 @@ void SetVrMode(bool enabled);
 bool Show(const std::function<bool(const DisplayBuffer&)>& copy);
 void WaitUnused();
 
+inline constexpr std::uint32_t ControllerPrimary = 1;
+inline constexpr std::uint32_t ControllerSecondary = 2;
+inline constexpr std::uint32_t ControllerStickClick = 4;
+inline constexpr std::uint32_t ControllerMenu = 8;
+inline constexpr std::uint32_t ControllerGripHeld = 128;
+inline constexpr std::uint32_t ControllerTriggerHeld = 256;
+
+void SetHeadPoses(const HeadPoses* poses);
+bool GetHeadPoses(HeadPoses& poses);
+void SetController(std::uint32_t hand, const ::AgcDriverHmdController& state, bool headTracked);
+void ReleaseControllers();
+void SetGaze(const float* direction);
+float TakeHaptic(std::uint32_t hand);
+void RequestRecenter();
+bool TakeRecenter();
+bool HeadTracked();
+
 }
 
 extern "C" bool AgcDriverHmdRegisterBuffer_nid_no_patch(std::uint32_t index, const AgcDriver::DisplayBuffer* buffer);
@@ -43,5 +80,12 @@ extern "C" bool AgcDriverHmdSubmit_nid_no_patch(std::uint32_t index);
 extern "C" void AgcDriverHmdSetVrMode_nid_no_patch(bool enabled);
 extern "C" void AgcDriverHmdWaitUnused_nid_no_patch();
 extern "C" void AgcDriverHmdSetMonoscopic_nid_no_patch(bool enabled);
+
+extern "C" bool AgcDriverHmdController_nid_no_patch(std::uint32_t hand, AgcDriverHmdController* out);
+extern "C" void AgcDriverHmdHaptic_nid_no_patch(std::uint32_t hand, float amplitude);
+extern "C" bool AgcDriverHmdGaze_nid_no_patch(float* direction);
+extern "C" bool AgcDriverHmdHeadPoses_nid_no_patch(float* out);
+extern "C" void AgcDriverHmdRecenter_nid_no_patch();
+extern "C" void AgcDriverHmdTrackHead_nid_no_patch(bool tracked);
 
 #endif

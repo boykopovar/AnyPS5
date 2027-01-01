@@ -141,11 +141,17 @@ void APS5_VABI X509_EXTENSION_free_nid_postfix(void* extension) {
 int APS5_VABI X509_add_ext_nid_postfix(void* x509, const void* extension, int location) {
     if (!x509 || !extension) return 0;
     auto* wrapper = static_cast<LibreSsl3ExtensionsX509*>(x509);
-    auto* certificate = const_cast<LibreSsl3ExtensionsCertInfo*>(wrapper->certInfo);
-    if (!certificate) return 0;
-    auto* stack = reinterpret_cast<LibreSslStack*>(const_cast<LibreSsl3Stack*>(certificate->extensions));
+    const LibreSsl3ExtensionsCertInfo* certInfoPtr = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&certInfoPtr, &wrapper->certInfo, sizeof(certInfoPtr))) GuestFault_nid_no_patch(__func__);
+    if (!certInfoPtr) return 0;
+    auto* certificate = const_cast<LibreSsl3ExtensionsCertInfo*>(certInfoPtr);
+    const LibreSsl3Stack* extensionsPtr = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&extensionsPtr, &certificate->extensions, sizeof(extensionsPtr))) GuestFault_nid_no_patch(__func__);
+    auto* stack = reinterpret_cast<LibreSslStack*>(const_cast<LibreSsl3Stack*>(extensionsPtr));
     if (stack && stack->num < 0) throw std::invalid_argument(std::string(__func__) + ": negative extension count");
-    auto* copy = DuplicateExtension_nid_no_patch(static_cast<const X509Extension*>(extension));
+    X509Extension localExtension{};
+    if (!GuestCopyIn_nid_no_patch(&localExtension, extension, sizeof(localExtension))) GuestFault_nid_no_patch(__func__);
+    auto* copy = DuplicateExtension_nid_no_patch(&localExtension);
     if (!copy) return 0;
     bool created = false;
     if (!stack) {
@@ -154,7 +160,12 @@ int APS5_VABI X509_add_ext_nid_postfix(void* x509, const void* extension, int lo
             FreeExtension_nid_no_patch(copy);
             return 0;
         }
-        certificate->extensions = reinterpret_cast<const LibreSsl3Stack*>(stack);
+        const auto* nextExtensions = reinterpret_cast<const LibreSsl3Stack*>(stack);
+        if (!GuestCopyOut_nid_no_patch(&certificate->extensions, &nextExtensions, sizeof(nextExtensions))) {
+            sk_free_nid_postfix(stack);
+            FreeExtension_nid_no_patch(copy);
+            GuestFault_nid_no_patch(__func__);
+        }
         created = true;
     }
     if (location < 0 || location > stack->num) location = stack->num;
@@ -162,7 +173,8 @@ int APS5_VABI X509_add_ext_nid_postfix(void* x509, const void* extension, int lo
         FreeExtension_nid_no_patch(copy);
         if (created) {
             sk_free_nid_postfix(stack);
-            certificate->extensions = nullptr;
+            const LibreSsl3Stack* cleared = nullptr;
+            GuestCopyOut_nid_no_patch(&certificate->extensions, &cleared, sizeof(cleared));
         }
         return 0;
     }

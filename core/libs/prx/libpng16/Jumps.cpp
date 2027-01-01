@@ -1,4 +1,5 @@
 #include "prx/libpng16/include/Exports.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -32,11 +33,19 @@ void ForwardLongjmp(jmp_buf environment, int value) {
     guestLongjmp(environment, value);
 }
 
-std::uint64_t Generation(png_structpp png) {
+std::uint64_t Generation(png_const_structp png) {
     if (png == nullptr) return 0;
     const std::lock_guard<std::mutex> guard(jumpsLock);
-    const auto entry = guestJumps.find(*png);
+    const auto entry = guestJumps.find(png);
     return entry == guestJumps.end() ? 0 : entry->second.generation;
+}
+
+void CopyGuestPointer(void* local, const void* guest, const char* function) {
+    if (!GuestCopyIn_nid_no_patch(local, guest, sizeof(void*))) GuestFault_nid_no_patch(function);
+}
+
+void RequireWritablePointer(void* guest, const char* function) {
+    if (!GuestWritable_nid_no_patch(guest, sizeof(void*))) GuestFault_nid_no_patch(function);
 }
 
 void Release(png_const_structp png, std::uint64_t generation) {
@@ -91,15 +100,38 @@ jmp_buf* APS5_VABI png_set_longjmp_fn_nid_postfix(png_structp png_ptr, GuestPngL
 }
 
 void APS5_VABI png_destroy_read_struct_nid_postfix(png_structpp png_ptr_ptr, png_infopp info_ptr_ptr, png_infopp end_info_ptr_ptr) {
-    const png_const_structp png = png_ptr_ptr == nullptr ? nullptr : *png_ptr_ptr;
-    const std::uint64_t generation = Generation(png_ptr_ptr);
+    png_structp png = nullptr;
+    png_infop info = nullptr;
+    png_infop endInfo = nullptr;
+    if (png_ptr_ptr != nullptr) CopyGuestPointer(&png, png_ptr_ptr, __func__);
+    const std::uint64_t generation = Generation(png);
+    if (png != nullptr) {
+        if (info_ptr_ptr != nullptr) {
+            CopyGuestPointer(&info, info_ptr_ptr, __func__);
+            if (info != nullptr) RequireWritablePointer(info_ptr_ptr, __func__);
+        }
+        if (end_info_ptr_ptr != nullptr) {
+            CopyGuestPointer(&endInfo, end_info_ptr_ptr, __func__);
+            if (endInfo != nullptr) RequireWritablePointer(end_info_ptr_ptr, __func__);
+        }
+        RequireWritablePointer(png_ptr_ptr, __func__);
+    }
     png_destroy_read_struct(png_ptr_ptr, info_ptr_ptr, end_info_ptr_ptr);
     Release(png, generation);
 }
 
 void APS5_VABI png_destroy_write_struct_nid_postfix(png_structpp png_ptr_ptr, png_infopp info_ptr_ptr) {
-    const png_const_structp png = png_ptr_ptr == nullptr ? nullptr : *png_ptr_ptr;
-    const std::uint64_t generation = Generation(png_ptr_ptr);
+    png_structp png = nullptr;
+    png_infop info = nullptr;
+    if (png_ptr_ptr != nullptr) CopyGuestPointer(&png, png_ptr_ptr, __func__);
+    const std::uint64_t generation = Generation(png);
+    if (png != nullptr) {
+        if (info_ptr_ptr != nullptr) {
+            CopyGuestPointer(&info, info_ptr_ptr, __func__);
+            if (info != nullptr) RequireWritablePointer(info_ptr_ptr, __func__);
+        }
+        RequireWritablePointer(png_ptr_ptr, __func__);
+    }
     png_destroy_write_struct(png_ptr_ptr, info_ptr_ptr);
     Release(png, generation);
 }
