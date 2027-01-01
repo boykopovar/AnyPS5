@@ -588,40 +588,86 @@ void SrtPointerWordsTrackLiveHighSlice() {
         Require(readable, "the learned SRT word was unreadable at its own high slice");
 
         void* alt = nullptr;
-        const std::uintptr_t altHighCandidate = static_cast<std::uintptr_t>(firstHigh + 3u);
-        const auto altAddr = (altHighCandidate << 32u) | (reinterpret_cast<std::uintptr_t>(first) & 0xffffffffull);
+        std::uintptr_t altHighCandidate = 0;
+        std::uintptr_t pageBase = 0;
+        std::size_t allocBytes = 0;
 #ifdef _WIN32
-        const auto pageBase = altAddr & ~std::uintptr_t{0xffff};
-        const auto allocBytes = static_cast<std::size_t>((altAddr - pageBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0x1000u);
-        if (VirtualAlloc(reinterpret_cast<void*>(pageBase), allocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != nullptr) alt = reinterpret_cast<void*>(altAddr);
-#else
-        const auto pageBase = altAddr & ~std::uintptr_t{0xfff};
-        const auto allocBytes = static_cast<std::size_t>((altAddr - pageBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0x1000u);
-        void* mapped = mmap(reinterpret_cast<void*>(pageBase), allocBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (mapped != MAP_FAILED && mapped == reinterpret_cast<void*>(pageBase)) alt = reinterpret_cast<void*>(altAddr);
+        bool fromArena = false;
 #endif
-        if (alt != nullptr) {
-            std::memcpy(static_cast<std::uint8_t*>(alt) + RunOffset, static_cast<const std::uint8_t*>(static_cast<const void*>(first)) + RunOffset, RunWords * sizeof(std::uint32_t));
-            const auto altHigh = static_cast<std::uint32_t>(altHighCandidate);
-            readable = true;
-            const auto keyAlt = Driver::relocatedContentKey(word, Low(first), altHigh, readable);
-            Require(readable && keyAlt == keyFirst, "the SRT word failed to match identical bytes at a different 4 GiB slice");
-
-            AgcDriver::QueueState queue;
-            queue.shader[UserBase - 1u] = 2u << 1u;
-            queue.shader[UserBase] = Low(first);
-            queue.shader[UserBase + 1u] = (hiWord & ~expectedMask) | altHigh;
-            const auto liveAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
-            auto* const altWord = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(alt) + RunOffset);
-            *altWord ^= 0x12345678u;
-            const auto mutatedAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
-            Require(liveAlias != 0u && mutatedAlias != 0u && liveAlias != mutatedAlias, "drawRegisterKey did not read content from the live alternate 4 GiB slice");
+        for (std::uint32_t delta = 1u; delta <= 32u && alt == nullptr; ++delta) {
+            const auto candidateHigh = static_cast<std::uintptr_t>(firstHigh + delta);
+            if (candidateHigh == 0u || (candidateHigh & 0xffff0000u) != 0u) continue;
+            const auto altAddr = (candidateHigh << 32u) | (reinterpret_cast<std::uintptr_t>(first) & 0xffffffffull);
 #ifdef _WIN32
-            VirtualFree(reinterpret_cast<void*>(pageBase), 0, MEM_RELEASE);
+            const auto candidateBase = altAddr & ~std::uintptr_t{0xffff};
+            const auto candidateBytes = static_cast<std::size_t>(((altAddr - candidateBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0xffffu) & ~std::size_t{0xffff});
+            if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(candidateBase), candidateBytes)) {
+                if (GuestArena::GuestArenaOverlapsSystemReserved_nid_no_patch(candidateBase, candidateBytes)) continue;
+                if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(candidateBase, candidateBytes)) continue;
+                std::uintptr_t usedStart = 0;
+                std::uintptr_t usedEnd = 0;
+                if (GuestArena::GuestArenaNextUsed_nid_no_patch(candidateBase, &usedStart, &usedEnd) && usedStart < candidateBase + candidateBytes) continue;
+                GuestArena::GuestArenaMarkUsed_nid_postfix(reinterpret_cast<const void*>(candidateBase), candidateBytes);
+                GuestArena::GuestArenaCommit_nid_postfix(reinterpret_cast<void*>(candidateBase), candidateBytes, PAGE_READWRITE, candidateBytes);
+                alt = reinterpret_cast<void*>(altAddr);
+                fromArena = true;
+            } else if (VirtualAlloc(reinterpret_cast<void*>(candidateBase), candidateBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != nullptr) {
+                alt = reinterpret_cast<void*>(altAddr);
+            }
 #else
-            munmap(reinterpret_cast<void*>(pageBase), allocBytes);
+            const auto candidateBase = altAddr & ~std::uintptr_t{0xfff};
+            const auto candidateBytes = static_cast<std::size_t>((altAddr - candidateBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0x1000u);
+            void* mapped = mmap(reinterpret_cast<void*>(candidateBase), candidateBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (mapped != MAP_FAILED && mapped == reinterpret_cast<void*>(candidateBase)) alt = reinterpret_cast<void*>(altAddr);
 #endif
+            if (alt != nullptr) {
+                altHighCandidate = candidateHigh;
+                pageBase = candidateBase;
+                allocBytes = candidateBytes;
+            }
         }
+        Require(alt != nullptr, "cannot map an alternate 4 GiB slice for live high-word relocation test");
+        struct AltGuard {
+            std::uintptr_t base;
+            std::size_t bytes;
+#ifdef _WIN32
+            bool arena;
+#endif
+            ~AltGuard() {
+#ifdef _WIN32
+                if (arena) {
+                    GuestArena::GuestArenaReset_nid_postfix(reinterpret_cast<void*>(base), bytes);
+                    GuestArena::GuestArenaRelease_nid_postfix(reinterpret_cast<const void*>(base), bytes);
+                } else {
+                    VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
+                }
+#else
+                munmap(reinterpret_cast<void*>(base), bytes);
+#endif
+            }
+        } altGuard{
+            pageBase,
+            allocBytes,
+#ifdef _WIN32
+            fromArena,
+#endif
+        };
+
+        std::memcpy(static_cast<std::uint8_t*>(alt) + RunOffset, static_cast<const std::uint8_t*>(static_cast<const void*>(first)) + RunOffset, RunWords * sizeof(std::uint32_t));
+        const auto altHigh = static_cast<std::uint32_t>(altHighCandidate);
+        readable = true;
+        const auto keyAlt = Driver::relocatedContentKey(word, Low(first), altHigh, readable);
+        Require(readable && keyAlt == keyFirst, "the SRT word failed to match identical bytes at a different 4 GiB slice");
+
+        AgcDriver::QueueState queue;
+        queue.shader[UserBase - 1u] = 2u << 1u;
+        queue.shader[UserBase] = Low(first);
+        queue.shader[UserBase + 1u] = (hiWord & ~expectedMask) | altHigh;
+        const auto liveAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
+        auto* const altWord = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(alt) + RunOffset);
+        *altWord ^= 0x12345678u;
+        const auto mutatedAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
+        Require(liveAlias != 0u && mutatedAlias != 0u && liveAlias != mutatedAlias, "drawRegisterKey did not read content from the live alternate 4 GiB slice");
 
         DriverTestAccess::Forget(key, alias, identity);
     };
