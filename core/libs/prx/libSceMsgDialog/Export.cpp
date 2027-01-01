@@ -24,9 +24,10 @@ constexpr int kStatusFinished = 3;
 
 constexpr int kErrOk = 0;
 constexpr int kErrNotInitialized = static_cast<int>(0x80B80003u);
+constexpr int kErrAlreadyInitialized = static_cast<int>(0x80B80004u);
 constexpr int kErrInvalidState = static_cast<int>(0x80B80006u);
 constexpr int kErrNotRunning = static_cast<int>(0x80B8000Bu);
-constexpr int kErrParam = static_cast<int>(0x80B80001u);
+constexpr int kErrParam = static_cast<int>(0x80B8000Au);
 constexpr int kErrArgNull = static_cast<int>(0x80B8000Du);
 
 constexpr int kModeUserMsg = MsgDialog::ModeUserMsg;
@@ -39,6 +40,7 @@ constexpr bool kAppleBuild = false;
 
 std::mutex g_lock;
 int g_status = kStatusNone;
+bool g_initialized = false;
 std::uint64_t g_generation = 0;
 int g_mode = kModeUserMsg;
 MsgDialog::Choice g_choice;
@@ -98,8 +100,10 @@ extern "C" {
 
 int APS5_VABI sceMsgDialogInitialize(void) {
  std::lock_guard g(g_lock);
- if (g_status == kStatusNone) g_status = kStatusInitialized;
  APS5_HIT("MSGDIALOG", "sceMsgDialogInitialize");
+ if (g_initialized) return kErrAlreadyInitialized;
+ g_initialized = true;
+ if (g_status == kStatusNone) g_status = kStatusInitialized;
  return kErrOk;
 }
 int APS5_VABI sceMsgDialogTerminate(void) {
@@ -107,6 +111,7 @@ int APS5_VABI sceMsgDialogTerminate(void) {
  const bool was = g_status != kStatusNone;
  ++g_generation;
  g_status = kStatusNone;
+ g_initialized = false;
  g_presented = false;
  g_hostBox = false;
  ModalDialogReset_nid_postfix(ModalDialogOwnerMsgDialog);

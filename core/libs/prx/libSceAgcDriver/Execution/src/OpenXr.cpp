@@ -80,7 +80,14 @@ struct Runtime {
     XrAction primary = XR_NULL_HANDLE;
     XrAction secondary = XR_NULL_HANDLE;
     XrAction menu = XR_NULL_HANDLE;
+    XrAction bumper = XR_NULL_HANDLE;
+    XrAction faceUp = XR_NULL_HANDLE;
+    XrAction faceDown = XR_NULL_HANDLE;
+    bool frameControllers = false;
     XrAction haptic = XR_NULL_HANDLE;
+    bool eyeGaze = false;
+    XrAction gaze = XR_NULL_HANDLE;
+    XrSpace gazeSpace = XR_NULL_HANDLE;
     std::array<XrSpace, 2> gripSpaces{};
     std::array<XrSpace, 2> aimSpaces{};
     std::int64_t swapchainFormat = 0;
@@ -181,6 +188,8 @@ void StopSession(Runtime& rt) {
             space = XR_NULL_HANDLE;
         }
     }
+    if (rt.gazeSpace != XR_NULL_HANDLE) rt.xrDestroySpace(rt.gazeSpace);
+    rt.gazeSpace = XR_NULL_HANDLE;
     if (rt.viewSpace != XR_NULL_HANDLE) rt.xrDestroySpace(rt.viewSpace);
     if (rt.space != XR_NULL_HANDLE && rt.space != rt.localSpace) rt.xrDestroySpace(rt.space);
     if (rt.localSpace != XR_NULL_HANDLE) rt.xrDestroySpace(rt.localSpace);
@@ -470,7 +479,9 @@ bool CreateInput(Runtime& rt) {
         || !CreateAction(rt, rt.trigger, "trigger", "Trigger (L2/R2)", XR_ACTION_TYPE_FLOAT_INPUT) || !CreateAction(rt, rt.squeeze, "grip", "Grip (L1/R1)", XR_ACTION_TYPE_FLOAT_INPUT)
         || !CreateAction(rt, rt.stick, "stick", "Stick", XR_ACTION_TYPE_VECTOR2F_INPUT) || !CreateAction(rt, rt.stickClick, "stick_click", "Stick click (L3/R3)", XR_ACTION_TYPE_BOOLEAN_INPUT)
         || !CreateAction(rt, rt.primary, "primary", "Square / Cross", XR_ACTION_TYPE_BOOLEAN_INPUT) || !CreateAction(rt, rt.secondary, "secondary", "Triangle / Circle", XR_ACTION_TYPE_BOOLEAN_INPUT)
-        || !CreateAction(rt, rt.menu, "menu", "Create / Options", XR_ACTION_TYPE_BOOLEAN_INPUT) || !CreateAction(rt, rt.haptic, "haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT)) {
+        || !CreateAction(rt, rt.menu, "menu", "Create / Options", XR_ACTION_TYPE_BOOLEAN_INPUT) || !CreateAction(rt, rt.haptic, "haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT)
+        || !CreateAction(rt, rt.bumper, "bumper", "Upper trigger (L2/R2)", XR_ACTION_TYPE_BOOLEAN_INPUT) || !CreateAction(rt, rt.faceUp, "face_up", "Triangle", XR_ACTION_TYPE_BOOLEAN_INPUT)
+        || !CreateAction(rt, rt.faceDown, "face_down", "Square", XR_ACTION_TYPE_BOOLEAN_INPUT)) {
         return false;
     }
     const auto suggest = [&](const char* profile, std::initializer_list<std::pair<XrAction, const char*>> bindings) {
@@ -503,7 +514,38 @@ bool CreateInput(Runtime& rt) {
         {rt.primary, "/user/hand/left/input/a/click"}, {rt.primary, "/user/hand/right/input/a/click"},
         {rt.secondary, "/user/hand/left/input/b/click"}, {rt.secondary, "/user/hand/right/input/b/click"},
         {rt.haptic, "/user/hand/left/output/haptic"}, {rt.haptic, "/user/hand/right/output/haptic"}});
-    if (!touch && !index) return false;
+    const bool frame = rt.frameControllers && suggest("/interaction_profiles/valve/frame_controller", {
+        {rt.gripPose, "/user/hand/left/input/grip/pose"}, {rt.gripPose, "/user/hand/right/input/grip/pose"},
+        {rt.aimPose, "/user/hand/left/input/aim/pose"}, {rt.aimPose, "/user/hand/right/input/aim/pose"},
+        {rt.trigger, "/user/hand/left/input/trigger/value"}, {rt.trigger, "/user/hand/right/input/trigger/value"},
+        {rt.bumper, "/user/hand/left/input/bumper/click"}, {rt.bumper, "/user/hand/right/input/bumper/click"},
+        {rt.squeeze, "/user/hand/left/input/squeeze/value"}, {rt.squeeze, "/user/hand/right/input/squeeze/value"},
+        {rt.stick, "/user/hand/left/input/thumbstick"}, {rt.stick, "/user/hand/right/input/thumbstick"},
+        {rt.stickClick, "/user/hand/left/input/thumbstick/click"}, {rt.stickClick, "/user/hand/right/input/thumbstick/click"},
+        {rt.faceUp, "/user/hand/left/input/dpad_up/click"}, {rt.faceUp, "/user/hand/left/input/dpad_right/click"},
+        {rt.faceDown, "/user/hand/left/input/dpad_down/click"}, {rt.faceDown, "/user/hand/left/input/dpad_left/click"},
+        {rt.primary, "/user/hand/right/input/a/click"}, {rt.secondary, "/user/hand/right/input/b/click"},
+        {rt.faceDown, "/user/hand/right/input/x/click"}, {rt.faceUp, "/user/hand/right/input/y/click"},
+        {rt.menu, "/user/hand/right/input/menu/click"},
+        {rt.haptic, "/user/hand/left/output/haptic"}, {rt.haptic, "/user/hand/right/output/haptic"}});
+    if (!touch && !index && !frame) return false;
+    if (rt.eyeGaze) {
+        XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+        std::snprintf(info.actionName, sizeof(info.actionName), "eye_gaze");
+        std::snprintf(info.localizedActionName, sizeof(info.localizedActionName), "Eye gaze");
+        info.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        if (Check(rt.xrCreateAction(rt.actionSet, &info, &rt.gaze), "xrCreateAction eye gaze")) {
+            const XrActionSuggestedBinding gazeBinding{rt.gaze, Path(rt, "/user/eyes_ext/input/gaze_ext/pose")};
+            XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            suggested.interactionProfile = Path(rt, "/interaction_profiles/ext/eye_gaze_interaction");
+            suggested.countSuggestedBindings = 1;
+            suggested.suggestedBindings = &gazeBinding;
+            XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+            spaceInfo.action = rt.gaze;
+            spaceInfo.poseInActionSpace.orientation.w = 1.0f;
+            if (!Check(rt.xrSuggestInteractionProfileBindings(rt.instance, &suggested), "eye gaze bindings") || !Check(rt.xrCreateActionSpace(rt.session, &spaceInfo, &rt.gazeSpace), "xrCreateActionSpace eye gaze")) rt.gazeSpace = XR_NULL_HANDLE;
+        }
+    }
     for (std::size_t hand = 0; hand < rt.hands.size(); ++hand) {
         XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         spaceInfo.subactionPath = rt.hands[hand];
@@ -556,8 +598,9 @@ void ReadInput(Runtime& rt, XrTime time) {
         };
         AgcDriverHmdController controller{};
         controller.buttons = (pressed(rt.primary) ? Hmd::ControllerPrimary : 0u) | (pressed(rt.secondary) ? Hmd::ControllerSecondary : 0u)
-            | (pressed(rt.stickClick) ? Hmd::ControllerStickClick : 0u) | (pressed(rt.menu) ? Hmd::ControllerMenu : 0u);
-        controller.trigger = value(rt.trigger);
+            | (pressed(rt.stickClick) ? Hmd::ControllerStickClick : 0u) | (pressed(rt.menu) ? Hmd::ControllerMenu : 0u)
+            | (pressed(rt.faceUp) ? Hmd::ControllerFaceUp : 0u) | (pressed(rt.faceDown) ? Hmd::ControllerFaceDown : 0u);
+        controller.trigger = pressed(rt.bumper) ? 1.0f : value(rt.trigger);
         controller.squeeze = value(rt.squeeze);
         get.action = rt.stick;
         XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
@@ -605,6 +648,19 @@ bool Recenter(Runtime& rt, XrTime time) {
     if (rt.space != rt.localSpace) rt.xrDestroySpace(rt.space);
     rt.space = recentered;
     return true;
+}
+
+void ReadGaze(Runtime& rt, XrTime time) {
+    if (rt.gazeSpace == XR_NULL_HANDLE) return;
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    constexpr XrSpaceLocationFlags valid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    if (XR_FAILED(rt.xrLocateSpace(rt.gazeSpace, rt.viewSpace, time, &location)) || (location.locationFlags & valid) != valid) {
+        Hmd::SetGaze(nullptr);
+        return;
+    }
+    const auto& q = location.pose.orientation;
+    const float direction[3] = {-2.0f * (q.x * q.z + q.w * q.y), -2.0f * (q.y * q.z - q.w * q.x), -(1.0f - 2.0f * (q.x * q.x + q.y * q.y))};
+    Hmd::SetGaze(direction);
 }
 
 void FrameLoop(std::stop_token stop, Runtime* rt) {
@@ -660,6 +716,7 @@ void FrameLoop(std::stop_token stop, Runtime* rt) {
         }
         if (Hmd::TakeRecenter() && !Recenter(*rt, frame.predictedDisplayTime)) Hmd::RequestRecenter();
         ReadInput(*rt, frame.predictedDisplayTime);
+        ReadGaze(*rt, frame.predictedDisplayTime);
         std::array<XrView, kEyes> views{XrView{XR_TYPE_VIEW}, XrView{XR_TYPE_VIEW}};
         bool located = false;
         if (!LocateHead(*rt, frame.predictedDisplayTime, views, located)) return;
@@ -712,13 +769,17 @@ bool Prepare() {
         APS5_LOG_OUT("[openxr] the runtime has no %s", XR_KHR_VULKAN_ENABLE_EXTENSION_NAME);
         return false;
     }
-    const char* enabled[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    const bool eyeGazeOffered = std::any_of(extensions.begin(), extensions.end(), [](const auto& item) { return std::strcmp(item.extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0; });
+    const bool frameOffered = std::any_of(extensions.begin(), extensions.end(), [](const auto& item) { return std::strcmp(item.extensionName, "XR_VALVE_frame_controller_interaction") == 0; });
+    std::vector<const char*> enabled{XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    if (eyeGazeOffered) enabled.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+    if (frameOffered) enabled.push_back("XR_VALVE_frame_controller_interaction");
     XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(info.applicationInfo.applicationName, "AnyPS5", XR_MAX_APPLICATION_NAME_SIZE - 1);
     std::strncpy(info.applicationInfo.engineName, "AnyPS5", XR_MAX_ENGINE_NAME_SIZE - 1);
     info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-    info.enabledExtensionCount = 1;
-    info.enabledExtensionNames = enabled;
+    info.enabledExtensionCount = static_cast<std::uint32_t>(enabled.size());
+    info.enabledExtensionNames = enabled.data();
     if (const XrResult result = create(&info, &rt->instance); XR_FAILED(result)) {
         APS5_LOG_OUT("[openxr] xrCreateInstance failed (%d): is the headset connected and the runtime running?", static_cast<int>(result));
         rt->instance = XR_NULL_HANDLE;
@@ -738,8 +799,13 @@ bool Prepare() {
         APS5_LOG_OUT("[openxr] no headset system (%d)", static_cast<int>(result));
         return false;
     }
+    XrSystemEyeGazeInteractionPropertiesEXT eyeGazeProperties{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
     XrSystemProperties system{XR_TYPE_SYSTEM_PROPERTIES};
+    if (eyeGazeOffered) system.next = &eyeGazeProperties;
     if (XR_SUCCEEDED(rt->xrGetSystemProperties(rt->instance, rt->system, &system))) APS5_LOG_OUT("[openxr] system %s", system.systemName);
+    rt->eyeGaze = eyeGazeOffered && eyeGazeProperties.supportsEyeGazeInteraction;
+    rt->frameControllers = frameOffered;
+    APS5_LOG_OUT("[openxr] eye tracking %s", rt->eyeGaze ? "available" : "unavailable");
     XrGraphicsRequirementsVulkanKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
     if (!Check(rt->xrGetVulkanGraphicsRequirementsKHR(rt->instance, rt->system, &requirements), "xrGetVulkanGraphicsRequirementsKHR")) return false;
     rt->minimumVulkan = VK_MAKE_API_VERSION(0, XR_VERSION_MAJOR(requirements.minApiVersionSupported), XR_VERSION_MINOR(requirements.minApiVersionSupported), 0);

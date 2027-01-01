@@ -1646,6 +1646,7 @@ public:
         stencilStale = true;
         if (raised) noteDepthProducer();
         stencilMark = nextPlaneSerial();
+        if (written || stencilWrittenAt == 0) stencilWrittenAt = GuestMemory::TrackerGeneration();
         stencilPosition = position.has_value() ? *position : AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
         noteStalePlane(begin, end);
     }
@@ -1672,6 +1673,7 @@ public:
             writtenSinceClear = false;
         }
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) {
+            stencilWrittenAt = GuestMemory::TrackerGeneration();
             MarkStencilStale();
             DropStencilReload();
             stencilWrittenSinceClear = false;
@@ -1713,6 +1715,7 @@ public:
             unitDrawn[unit] = std::max(unitDrawn[unit], source.unitDrawn[unit]);
         }
         depthMark = std::max(depthMark, source.depthMark);
+        depthWrittenAt = std::max(depthWrittenAt, source.depthWrittenAt);
         source.ClearStale();
         if (raised) noteDepthProducer();
     }
@@ -2315,6 +2318,7 @@ public:
 
     void NoteDepthWork() {
         depthMark = nextPlaneSerial();
+        depthWrittenAt = GuestMemory::TrackerGeneration();
         writtenSinceClear = true;
         depthPosition = AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
     }
@@ -2763,6 +2767,8 @@ public:
     std::size_t staleCount = 0;
     std::uint64_t depthMark = 0;
     std::uint64_t stencilMark = 0;
+    std::uint64_t depthWrittenAt = 0;
+    std::uint64_t stencilWrittenAt = 0;
     std::uint64_t depthPosition = 0;
     std::uint64_t stencilPosition = 0;
     std::vector<std::uint64_t> unitBacking;
@@ -4460,12 +4466,14 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
                 surface.depthFill = owner->depthFill;
                 surface.depthMark = std::max(surface.depthMark, owner->depthMark);
+                surface.depthWrittenAt = std::max(surface.depthWrittenAt, owner->depthWrittenAt);
                 surface.writtenSinceClear = false;
                 surface.depthPosition = std::max(surface.depthPosition, owner->depthPosition);
             } else {
                 surface.stencilFill = owner->stencilFill;
                 if (surface.target.samples == 1u && (!surface.htileTarget.htileStencil || surface.htileTarget.htileAddress != owner->htileTarget.htileAddress) && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
+                surface.stencilWrittenAt = std::max(surface.stencilWrittenAt, owner->stencilWrittenAt);
                 surface.stencilWrittenSinceClear = false;
                 surface.stencilPosition = std::max(surface.stencilPosition, owner->stencilPosition);
             }
@@ -4482,6 +4490,7 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->StencilMirrorable()) {
             surface.stencilBaseline = owner->stencilBaseline;
             surface.stencilGeneration = owner->stencilGeneration;
+            surface.stencilWrittenAt = std::max(surface.stencilWrittenAt, owner->stencilWrittenAt);
         }
         surface.unloadedPlanes = (surface.unloadedPlanes & ~static_cast<VkImageAspectFlags>(aspect)) | (owner->unloadedPlanes & aspect);
     }
@@ -4586,6 +4595,51 @@ std::map<std::uint64_t, HtileFillState>& htileFillStates() {
 
 std::uint64_t htileFillSerial = 0u;
 
+class ClearedHtileUse {
+public:
+    ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target);
+    ClearedHtileUse(const ClearedHtileUse&) = delete;
+    ClearedHtileUse& operator=(const ClearedHtileUse&) = delete;
+    ~ClearedHtileUse() { Release(true); }
+    bool Cleared() const { return !record.empty(); }
+    void Consume() { Release(false); }
+    static bool Holds(std::uint64_t address) {
+        for (const auto* use = first; use != nullptr; use = use->next) {
+            if (use->record.key() == address) return true;
+        }
+        return false;
+    }
+    static void ForgetWritten(std::uint64_t begin, std::uint64_t end) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->record.key() < end && begin < use->record.key() + use->record.mapped()) use->restorable = false;
+        }
+    }
+    static void ForgetFill(std::uint64_t serial) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->serial == serial) use->restorable = false;
+        }
+    }
+    static bool RevertFill(std::uint64_t serial, std::size_t previousBytes, std::size_t copyBytes, std::uint64_t previousSerial) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->serial != serial) continue;
+            use->record.mapped() = use->record.mapped() < copyBytes ? std::min(previousBytes, use->record.mapped()) : previousBytes;
+            use->serial = previousSerial;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    void Release(bool restore);
+
+    inline static ClearedHtileUse* first = nullptr;
+    std::unique_lock<std::recursive_mutex>& lock;
+    std::map<std::uint64_t, std::size_t>::node_type record;
+    std::uint64_t serial = 0u;
+    bool restorable = true;
+    ClearedHtileUse* next = nullptr;
+};
+
 bool pendingHtileFill(std::uint64_t address) {
     const auto& states = htileFillStates();
     const auto found = states.find(address);
@@ -4594,7 +4648,7 @@ bool pendingHtileFill(std::uint64_t address) {
 
 void publishRegisteredHtileFills() {
     const auto& cleared = clearedHtiles();
-    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first); });
+    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first) && !ClearedHtileUse::Holds(state.first); });
     registeredHtileFills.store(cleared.size(), std::memory_order_release);
 }
 
@@ -4607,6 +4661,7 @@ void forgetClearedHtiles(std::uint64_t address, std::size_t bytes) {
     auto& cleared = clearedHtiles();
     auto& states = htileFillStates();
     const auto end = address + bytes;
+    ClearedHtileUse::ForgetWritten(address, end);
     std::vector<Kept> kept;
     const auto overlapped = std::erase_if(cleared, [&](const auto& entry) {
         const auto entryEnd = entry.first + entry.second;
@@ -4646,12 +4701,25 @@ std::vector<bool> takeClearedHtiles(std::span<const DepthTarget> targets) {
     return taken;
 }
 
-bool takeClearedHtile(const DepthTarget& target) {
+ClearedHtileUse::ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target) : lock(lock) {
     const auto found = findClearedHtile(target);
-    if (found == clearedHtiles().end()) return false;
-    clearedHtiles().erase(found);
+    if (found == clearedHtiles().end()) return;
+    const auto state = htileFillStates().find(found->first);
+    if (state != htileFillStates().end()) serial = state->second.serial;
+    record = clearedHtiles().extract(found);
+    next = std::exchange(first, this);
+}
+
+void ClearedHtileUse::Release(bool restore) {
+    if (record.empty()) return;
+    if (!lock.owns_lock()) lock.lock();
+    auto** link = &first;
+    while (*link != this) link = &(*link)->next;
+    *link = next;
+    const auto state = htileFillStates().find(record.key());
+    if (restore && restorable && state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().insert(std::move(record));
+    record = {};
     publishRegisteredHtileFills();
-    return true;
 }
 
 std::vector<DepthSurface*> drawnDepths;
@@ -4761,11 +4829,13 @@ void releaseRetired(const Context& context) {
             ++it;
             continue;
         }
+        auto& groups = layeredDepths();
+        const auto holds = [&](const auto& group) { return std::ranges::find(group->slices, &surface) != group->slices.end(); };
+        if (recorder != nullptr) recorder->ReserveRetention(1 + static_cast<std::size_t>(std::ranges::count_if(groups, holds)));
         if (!surface.retired) retire(surface);
         std::erase(drawnDepths, &surface);
-        auto& groups = layeredDepths();
         for (auto group = groups.begin(); group != groups.end();) {
-            if (std::find((*group)->slices.begin(), (*group)->slices.end(), &surface) == (*group)->slices.end()) {
+            if (!holds(*group)) {
                 ++group;
                 continue;
             }
@@ -6000,6 +6070,23 @@ bool unmappedSince(std::uint64_t begin, std::uint64_t end, std::uint64_t mark) {
     return std::any_of(unmapped.ranges.begin(), unmapped.ranges.end(), [&](const auto& range) { return range.serial > mark && range.begin < end && begin < range.end; });
 }
 
+std::vector<bool> aliasWrittenUnits(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::size_t count, std::uint64_t generation) {
+    std::vector<bool> units(count, false);
+    if (unitBytes == 0) return units;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    GuestMemory::AliasWrittenRanges(plane, static_cast<std::size_t>(planeBytes), generation, ranges);
+    for (const auto& [begin, end] : ranges) {
+        for (auto unit = (begin - plane) / unitBytes; unit <= (end - 1 - plane) / unitBytes && unit < count; ++unit) units[static_cast<std::size_t>(unit)] = true;
+    }
+    return units;
+}
+
+bool aliasWritten(std::uint64_t begin, std::size_t bytes, std::uint64_t generation) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    GuestMemory::AliasWrittenRanges(begin, bytes, generation, ranges);
+    return !ranges.empty();
+}
+
 std::vector<bool> unmappedUnits(std::uint64_t plane, std::uint64_t planeBytes, std::uint64_t unitBytes, std::size_t count, std::uint64_t mark) {
     std::vector<bool> units(count, false);
     if (unitBytes == 0) return units;
@@ -6134,7 +6221,7 @@ void storeStaleStencil(DepthSurface& surface) {
     const auto [begin, end] = staleStencilRange(surface);
     const auto bytes = static_cast<std::size_t>(end - begin);
     if (GuestMemory::CommittedRanges(begin, bytes).empty()) return;
-    if (unmappedSince(begin, end, surface.stencilMark) || stencilWrittenSinceBaseline(surface, begin, bytes)) {
+    if (unmappedSince(begin, end, surface.stencilMark) || stencilWrittenSinceBaseline(surface, begin, bytes) || aliasWritten(begin, bytes, surface.stencilWrittenAt)) {
         retireStencil(surface);
         return;
     }
@@ -6174,8 +6261,9 @@ std::vector<bool> storableUnits(const DepthSurface& surface, const std::vector<b
     auto units = clearing ? std::vector<bool>(surface.staleUnits.size(), true) : surface.staleUnits;
     const auto removed = unmappedUnits(surface.target.address, surface.MirrorBytes(), surface.unitBytes, units.size(), surface.depthMark);
     const auto reused = surface.ChangedBackingUnits();
+    const auto aliased = aliasWrittenUnits(surface.target.address, surface.MirrorBytes(), surface.unitBytes, units.size(), surface.depthWrittenAt);
     for (std::size_t unit = 0; unit < units.size(); ++unit) {
-        if ((unit < written.size() && written[unit]) || removed[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
+        if ((unit < written.size() && written[unit]) || removed[unit] || aliased[unit] || (unit < reused.size() && reused[unit])) units[unit] = false;
     }
     if (clearing && anyUnit(written)) units.assign(units.size(), false);
     return units;
@@ -6897,7 +6985,8 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = takeClearedHtile(target);
+    ClearedHtileUse clearedHtile(lock, target);
+    const bool cleared = clearedHtile.Cleared();
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
@@ -6970,6 +7059,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
+    clearedHtile.Consume();
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1), retiled);
     drawnDepths.assign(1, surface);
     return surface->view;
@@ -7272,7 +7362,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
                     if (GuestMemory::CommittedRanges(stencilBegin, stencilBytes).empty() ||
                         unmappedSince(stencilBegin, stencilEnd, surface->stencilMark) ||
-                        stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) {
+                        stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes) ||
+                        aliasWritten(stencilBegin, stencilBytes, surface->stencilWrittenAt)) {
                         surface->stencilStale = false;
                     } else {
                         auto mirror = surface->StoreStencilPlane(stencilResource(surface->target));
@@ -7307,6 +7398,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                     if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] depth plane 0x%llx+0x%llx was unmapped with GPU results pending; they are dropped\n", static_cast<unsigned long long>(plane), static_cast<unsigned long long>(planeBytes));
                     if (uncommitted) surface->ClearStale();
                     else surface->ClearStale(removed);
+                    if (!surface->AnyStale()) continue;
+                }
+                if (const auto aliased = aliasWrittenUnits(plane, planeBytes, surface->unitBytes, surface->staleUnits.size(), surface->depthWrittenAt); anyUnit(aliased)) {
+                    surface->ClearStale(aliased);
                     if (!surface->AnyStale()) continue;
                 }
                 const auto reused = surface->ChangedBackingUnits();
@@ -7465,7 +7560,7 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
             ++result.left;
             return;
         }
-        std::vector<bool> units{!unmappedSince(begin, end, surface.stencilMark) && !stencilWrittenSinceBaseline(surface, begin, bytes)};
+        std::vector<bool> units{!unmappedSince(begin, end, surface.stencilMark) && !stencilWrittenSinceBaseline(surface, begin, bytes) && !aliasWritten(begin, bytes, surface.stencilWrittenAt)};
         keepCommitted(begin, bytes, bytes, units);
         if (anyUnit(units)) read(surface, true, bytes, units);
     };
@@ -8136,14 +8231,21 @@ void DropHtileFill(HtileFillNote& note) noexcept {
         auto& cleared = clearedHtiles();
         auto& states = htileFillStates();
         const auto found = states.find(note.address);
-        const auto whole = cleared.find(note.address);
-        if (note.previousBytes.has_value() && found != states.end() && found->second.serial == note.serial && whole != cleared.end()) {
-            whole->second = whole->second < note.copyBytes ? std::min(*note.previousBytes, whole->second) : *note.previousBytes;
-            found->second = {note.previousSerial, note.previousPending};
+        if (found != states.end() && found->second.serial == note.serial && note.previousBytes.has_value()) {
+            const auto whole = cleared.find(note.address);
+            bool reverted = false;
+            if (whole != cleared.end()) {
+                whole->second = whole->second < note.copyBytes ? std::min(*note.previousBytes, whole->second) : *note.previousBytes;
+                reverted = true;
+            } else {
+                reverted = ClearedHtileUse::RevertFill(note.serial, *note.previousBytes, note.copyBytes, note.previousSerial);
+            }
+            if (reverted) found->second = {note.previousSerial, note.previousPending};
         }
         for (const auto& [address, state] : states) {
             if (state.serial == note.serial) cleared.erase(address);
         }
+        ClearedHtileUse::ForgetFill(note.serial);
         publishRegisteredHtileFills();
     }
     note = {};

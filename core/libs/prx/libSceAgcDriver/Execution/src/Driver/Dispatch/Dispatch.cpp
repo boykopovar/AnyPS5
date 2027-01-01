@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
@@ -348,9 +349,15 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         if (!runs.empty() && runs.back().first + runs.back().second == group) runs.back().second++;
         else if (runs.empty() || runs.back().first + runs.back().second < group) runs.emplace_back(group, 1u);
     };
+    static const std::chrono::microseconds idleSubmitAfter{[] {
+        const char* text = std::getenv("APS5_SPLIT_IDLE_SUBMIT_US");
+        return text != nullptr ? std::strtoul(text, nullptr, 0) : 500ul;
+    }()};
+    std::optional<std::chrono::steady_clock::time_point> recordingSince;
     const auto run = [&](std::size_t part, std::uint64_t slice, bool readTargets, const GroupRuns* runs = nullptr, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
         const auto& compiled = *parts[part].result;
         const auto* views = &parts[part].capture->snapshot.registeredImages;
+        if (!recordingSince) recordingSince = std::chrono::steady_clock::now();
         try {
             auto prepared = localDevice->PrepareDispatch(compiled, partSnapshots[part], dispatchThreads, address, std::nullopt, views, borderColorTable);
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
@@ -377,8 +384,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                 throw;
             }
             localDevice->SetSplitSlice(std::nullopt);
-            if (!readTargets) return std::vector<std::uint64_t>{};
+            if (!readTargets) {
+                if (std::chrono::steady_clock::now() - *recordingSince >= idleSubmitAfter && !localDevice->SubmittedWorkRunning()) {
+                    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+                    localDevice->SubmitRecorded(false);
+                    recordingSince.reset();
+                }
+                return std::vector<std::uint64_t>{};
+            }
             localDevice->WaitIdle();
+            recordingSince.reset();
             const auto words = localDevice->SplitTargets();
             constexpr auto header = ShaderRecompiler::SplitStateAbi::HeaderDwords;
             constexpr auto counts = ShaderRecompiler::SplitStateAbi::GroupCountDword;
