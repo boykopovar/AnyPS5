@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
@@ -3606,6 +3607,77 @@ void verifyDescriptorWebNestedSelectCap() {
     RefuseDescriptorWeb(code, 0x28000u, "; descriptor web: more than 512 descriptor states", "descriptor web nested select cap: a chain of 300 nested per-lane selects in one block, about 600 descriptor states, was not refused");
 }
 
+void verifyDescriptorWebFirstLane() {
+    using namespace ShaderRecompiler;
+    using Words = std::vector<std::uint32_t>;
+    using Sampler = std::array<std::uint32_t, 4>;
+    constexpr std::uint32_t address = 0x2a000u;
+    const auto program = [](const Words& body) {
+        Words code{0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0x7e0a0300u};
+        code.insert(code.end(), body.begin(), body.end());
+        code.insert(code.end(), {0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
+        return code;
+    };
+    const auto joined = [](std::initializer_list<Words> parts) {
+        Words words;
+        for (const auto& part : parts) words.insert(words.end(), part.begin(), part.end());
+        return words;
+    };
+    const auto plan = [&](const Words& body, std::size_t images, bool faultBuffer, const std::vector<Sampler>& samplers, const char* message) {
+        WithDescriptorWebRequest(program(body), address, [&](RecompileRequest& request) {
+            const auto info = GetResourcePlan(request)->info;
+            require(info.images.size() == images && info.samplers.size() == samplers.size() && info.usesFaultBuffer == faultBuffer, message);
+            AgcDriver::ShaderMemory memory({});
+            const auto capture = memory.Capture(request);
+            const auto words = [](const DescriptorValue& value) {
+                Sampler sampler{};
+                std::copy_n(value.dwords.begin(), sampler.size(), sampler.begin());
+                return sampler;
+            };
+            require(std::ranges::is_permutation(samplers, capture->snapshot.samplers, {}, {}, words), message);
+            const auto memoryRegions = memory.Regions();
+            request.context.memory = memoryRegions;
+            static_cast<void>(Recompile(request, *capture));
+        });
+    };
+    const Words masked{0xbf078010u, 0xbf840001u, 0x7daa0080u};
+    const Words unmasked{0xbefe03c1u};
+    const Words chosenLod{0x7e0a0280u, 0xbf078010u, 0xbf840001u, 0x7e0a0210u};
+    const Words lodBehindNull{0x7e0a0280u, 0xbf078011u, 0xbf840004u, 0xf4000709u, 0xfa000000u, 0xbf8cc07fu, 0x7e0a021cu};
+    const Words chosenLanes{0xbf078010u, 0xbf840001u, 0x340a0081u};
+    const Words laneLod{0x340a0082u};
+    const Words lodSampler{0x340c0a88u, 0x380c0c15u, 0x7e2a0506u};
+    const Words chosenImage{0xbf068010u, 0xbf840002u, 0xf40c0200u, 0xfa000060u, 0xbf8cc07fu};
+    const Sampler base{};
+    const Sampler oneLevel{0u, 0x100u, 0u, 0u};
+
+    plan(joined({masked, chosenLod, lodSampler}), 1u, false, {base, oneLevel}, "descriptor web first lane: an S# dword that every active lane took on one of two paths was not planned as the two paths' S#s");
+    plan(joined({masked, lodBehindNull, lodSampler}), 1u, false, {base, base}, "descriptor web first lane: the S# of a path that was not taken and reads through a null pointer was not captured");
+    plan(joined({chosenImage, chosenLanes, masked, laneLod, lodSampler}), 2u, true, {base}, "descriptor web first lane: a T# chosen by a branch was split beside an S# that differs between the active lanes");
+
+    const Words secondImage{0xf40c0800u, 0xfa000040u, 0xbf8cc07fu};
+    const Words firstWords{0x7e040208u, 0x7e060209u, 0x7e08020au, 0x7e0a020bu, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu};
+    const Words secondWordsOnOnePath{0xbf068010u, 0xbf840008u, 0x7e040220u, 0x7e060221u, 0x7e080222u, 0x7e0a0223u, 0x7e0c0224u, 0x7e0e0225u, 0x7e100226u, 0x7e120227u};
+    const Words laneImage{0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u};
+    const Words programCounter{0xbea61f00u};
+    plan(joined({secondImage, programCounter, masked, firstWords, secondWordsOnOnePath, laneImage}), 1u, true, {base}, "descriptor web first lane: a path whose T# holds the program counter was not folded");
+    const Words laneTexel{0x7e600500u, 0x7e620500u, 0x7e640500u, 0x7e660500u, 0x7e680500u, 0x7e6a0500u, 0x7e6c0500u, 0x7e6e0500u, 0xf0000108u, 0x000c0200u, 0xbf8c3f70u};
+    plan(joined({secondImage, laneTexel, masked, firstWords, secondWordsOnOnePath, laneImage}), 2u, true, {base}, "descriptor web first lane: a path not taken that holds no T#, or an image read whose texel no active lane holds, was refused");
+
+    RefuseDescriptorWeb(program(joined({masked, chosenLod, unmasked, lodSampler})), address, "GetSamplerResource dword 1 is not a valid runtime value", "descriptor web first lane: an S# dword read under an EXEC with lanes that never took the value was accepted");
+    const Words savedMask{0xbe9e037eu};
+    const Words readAgain{0xbefe031eu, 0x7e0e0215u, 0x7e2a0507u};
+    plan(joined({masked, chosenLod, savedMask, unmasked, lodSampler, readAgain}), 1u, true, {base}, "descriptor web first lane: an S# dword read under all lanes and then under the EXEC that wrote it was planned as if both reads were under that EXEC");
+    const Words someLanesLod{0x7e0a0280u, 0x7d8a0011u, 0xbe9c3c6au, 0xbf880001u, 0x7e0a0210u, 0xbefe031cu};
+    plan(joined({masked, someLanesLod, lodSampler}), 1u, true, {base}, "descriptor web first lane: an S# dword that only some of the read's lanes took on a path of their own was planned per lane");
+    const Words loopedMask{
+        0xbe9c0315u, 0x7e0a0280u, 0xbe9d0380u,
+        0xbefe03c1u, 0x7daa001du, 0xbf880009u,
+        0x340c0a88u, 0x380c0c1cu, 0x7e2a0506u, 0xf09c0f08u, 0x00a20800u, 0x7e0a0210u, 0x801d811du, 0xbf0a821du, 0xbf85fff4u,
+        0xbe95031cu};
+    plan(loopedMask, 1u, true, {base, base}, "descriptor web first lane: an S# dword written under the previous loop pass's EXEC was taken for one every lane of this pass holds");
+}
+
 void verifyOutOfRangeConstantReads() {
     std::vector<std::uint32_t> code{0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xf4080a00u, 0xfa000080u, 0xbf8cc07fu, 0xf42c0814u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850008u};
     for (std::uint32_t dword = 0; dword < 8u; dword++) {
@@ -4399,6 +4471,7 @@ void verifyTableRepeatCounter() {
     capture(Entries / 2u);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     capture(Entries, true);
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
     std::cout << "table repeat captures passed\n";
 }
 
@@ -4543,6 +4616,27 @@ bool CountingReadWords(void* context, std::uint64_t address, std::uint32_t* valu
     if (!CountingAccessible(context, address, count * sizeof(std::uint32_t))) return false;
     memory.bulkCalls++;
     memory.bulkWords += count;
+    std::memcpy(values, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+    return true;
+}
+
+struct HoleMemory {
+    std::uint64_t hole = 0;
+};
+
+bool HoleAccessible(void* context, std::uint64_t address, std::uint64_t bytes) {
+    const auto& memory = *static_cast<const HoleMemory*>(context);
+    return address + bytes <= memory.hole || address >= memory.hole + sizeof(std::uint32_t);
+}
+
+bool HoleRead(void* context, std::uint64_t address, std::uint32_t* value) {
+    if (!HoleAccessible(context, address, sizeof(*value))) return false;
+    std::memcpy(value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(*value));
+    return true;
+}
+
+bool HoleReadWords(void* context, std::uint64_t address, std::uint32_t* values, std::uint64_t count) {
+    if (!HoleAccessible(context, address, count * sizeof(std::uint32_t))) return false;
     std::memcpy(values, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
     return true;
 }
@@ -6861,6 +6955,14 @@ void verifyImageTableBulkKeyScan() {
     const auto& snapshot = byRun->snapshot.tables.tables.at(0);
     const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
     require(snapshot.keys == 4u && snapshot.codes[0] == snapshot.codes[3] && snapshot.codes[0] != snapshot.codes[1] && snapshot.codes[2] == outside, "image table bulk key scan: the narrowed codes are wrong");
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        guest.srt[8] |= lowBits;
+        for (const bool bulk : {false, true}) {
+            CountingMemory reads{begin, begin + sizeof(guest.materials)};
+            require(capture(reads, bulk)->snapshot.tables == byWord->snapshot.tables, "image table bulk key scan: the keys of a buffer with an unaligned base were not read from the dword below");
+        }
+        guest.srt[8] &= ~3u;
+    }
 }
 
 void verifyGuardedTableOffset() {
@@ -8463,7 +8565,11 @@ void verifyScalarAddressRule() {
     require(Abi::ScalarBufferDword(19u, 1u, 64u) == 16u && Abi::ScalarBufferDword(7u, 5u, 64u) == 8u && Abi::ScalarBufferDword(8u, 4u, 64u) == 12u, "scalar buffer rule: the offset and immediate are not dword-aligned on their own");
     require(Abi::ScalarBufferDword(0xfffffffcu, 3u, 0x100000000ull) == 0xfffffffcu && !Abi::ScalarBufferDword(0xfffffffcu, 4u, 0x100000000ull).has_value(), "scalar buffer rule: a carry past 2^32 is wrong");
     require(Abi::ScalarBufferRecords(3u, 16u, 1u, 16u) == 1u && Abi::ScalarBufferRecords(7u, 16u, 5u, 40u) == 2u, "scalar buffer rule: the record count does not start at the aligned parts");
-    require(Abi::ScalarAddressDword(0x1000u, 0x23u, 0x41u) == 0x1060u && Abi::ScalarAddressDword(0x1001u, 0x20u, 0u) == 0x1021u, "scalar address rule: the offset and immediate are not dword-aligned on their own");
+    require(Abi::ScalarAddressDword(0x1000u, 0x23u, 0x41u) == 0x1060u, "scalar address rule: the offset and immediate are not dword-aligned on their own");
+    for (const std::uint64_t low : {1u, 2u, 3u}) {
+        require(Abi::ScalarAddressDword(0x1000u + low, 0x20u, 0u) == 0x1020u && Abi::ScalarAddressDword(0x1000u + low, 0x23u, 0x41u) == 0x1060u, ("scalar address rule: a base with low bits " + std::to_string(low) + " is not dword-aligned").c_str());
+        require(Abi::ScalarAddressDword(0xfffffffffffffff0ull + low, 0x8u, 0x4u) == 0xfffffffffffffffcull && !Abi::ScalarAddressDword(0xfffffffffffffff0ull + low, 0x8u, 0x8u).has_value(), ("scalar address rule: a carry past 2^64 from a base with low bits " + std::to_string(low) + " is wrong").c_str());
+    }
     require(Abi::ScalarAddressDword(0x1000u, 0x20u, 0xfffffff0u) == 0x1010u && !Abi::ScalarAddressDword(0x8u, 0x4u, 0xfffffff0u).has_value(), "scalar address rule: a negative immediate is wrong");
     require(!Abi::ScalarAddressDword(0xfffffffffffffff0ull, 0x10u, 0u).has_value() && !Abi::ScalarAddressDword(0xfffffffffffffff0ull, 0x8u, 0x8u).has_value() && Abi::ScalarAddressDword(0xfffffffffffffff0ull, 0x8u, 0x4u) == 0xfffffffffffffffcull, "scalar address rule: a carry past 2^64 is wrong");
     for (const std::uint32_t stride : {4u, 32u, 48u, 0x330u}) {
@@ -8630,11 +8736,12 @@ void verifyPointerImageTable() {
     require(loadedTable.capture->snapshot.tables.tables.at(0).codes == snapshot.codes && loadedTable.capture->snapshot.tables.ranges == tables.ranges, "pointer image table: a base loaded from the SRT with a negative immediate snapshots other records");
     require(loadedTable.result->imageTableReadRanges == compiled.result->imageTableReadRanges, "pointer image table: a negative immediate changed the consumed ranges");
     require(TableCodes(TableMap(*loadedTable.result), 0) == codes, "pointer image table: a loaded base maps other records");
-    root[12] = static_cast<std::uint32_t>(pointer) | 2u;
-    const auto unaligned = CompileTable(loaded);
-    const auto& unalignedCodes = unaligned.capture->snapshot.tables.tables.at(0).codes;
-    require(unalignedCodes.size() == Entries && std::all_of(unalignedCodes.begin(), unalignedCodes.end(), [](std::uint32_t code) { return code == Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped)); }), "pointer image table: a pointer that is not dword-aligned was read");
-    require(unaligned.result->imageTableReadRanges == std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>>{{}}, "pointer image table: an unaligned pointer recorded consumed ranges");
+    for (const std::uint32_t low : {1u, 2u, 3u}) {
+        root[12] = static_cast<std::uint32_t>(pointer) | low;
+        const auto unaligned = CompileTable(loaded);
+        require(unaligned.capture->snapshot.tables.tables.at(0).codes == snapshot.codes && unaligned.capture->snapshot.tables.ranges == tables.ranges, "pointer image table: a pointer off a dword boundary does not read the records at its dword");
+        require(unaligned.result->imageTableReadRanges == compiled.result->imageTableReadRanges, "pointer image table: a pointer off a dword boundary consumed other ranges");
+    }
     root[12] = static_cast<std::uint32_t>(pointer);
 
     const std::vector<std::uint32_t> directCode{0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0xf4000440u, 0xfa000038u, 0x8f128511u, 0xf40c0900u,
@@ -10070,6 +10177,208 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+const std::vector<std::uint32_t> TableWaterfallCode{
+    0x36020083u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xe0382000u, 0x80000201u, 0xe0382010u, 0x80000601u,
+    0xbf8c3f70u, 0xbe94037eu, 0xbe961314u, 0xd7600008u, 0x00002d02u, 0xd7600009u, 0x00002d03u, 0xd760000au,
+    0x00002d04u, 0xd760000bu, 0x00002d05u, 0xd760000cu, 0x00002d06u, 0xd760000du, 0x00002d07u, 0xd760000eu,
+    0x00002d08u, 0xd760000fu, 0x00002d09u, 0xbe98037eu, 0x7da40408u, 0x7da40609u, 0x7da4080au, 0x7da40a0bu,
+    0x7da40c0cu, 0x7da40e0du, 0x7da4100eu, 0x7da4120fu, 0xf0000f08u, 0x00020a0eu, 0xbe9a037eu, 0x8a141a14u,
+    0xbefe0318u, 0xbf85ffe0u, 0xbf8c3f70u, 0xe0702000u, 0x80010a00u, 0xbf810000u,
+};
+
+void verifyLaneTableOffsetCarry() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    static TableTexture texture;
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, 2> records{};
+    alignas(256) static std::array<std::uint32_t, 32> output{};
+    static std::array<std::uint32_t, 20> userData{};
+    records[0] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto table = TableV(records.data(), 32u, 2u);
+    const auto out = TableV(output.data(), 4u, static_cast<std::uint32_t>(output.size()));
+    constexpr std::array<std::uint32_t, 4> sampler{0x00000092u, 0x00fff000u, 0u, 0u};
+    userData.fill(0u);
+    std::copy(table.begin(), table.end(), userData.begin());
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    std::copy(sampler.begin(), sampler.end(), userData.begin() + 16);
+    auto code = TableWaterfallCode;
+    code.insert(code.begin(), {0xbe8f03ffu, 0xffffffe0u});
+    std::replace(code.begin(), code.end(), 0x80000201u, 0x0f000201u);
+    std::replace(code.begin(), code.end(), 0x80000601u, 0x0f000601u);
+    auto request = TableRequest(code, {0u, 0u});
+    request.context.userData = userData;
+    request.context.waveSize = 32u;
+    request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    const auto plan = GetResourcePlan(request);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table == 0u, "lane table offset carry: the T# was not planned as a lane table");
+    const auto& column = *plan->descriptorSources.at(plan->info.images[0].source).tableColumn;
+    require(column.laneKey && column.addend == 0xffffffe0u && column.offset == 0u && column.dwordCount == 8u, "lane table offset carry: the column is wrong");
+    const auto compiled = CompileTable(request);
+    const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+    const auto carried = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OffsetCarry));
+    require(snapshot.keys == 2u && snapshot.codes.at(1) == carried && compiled.result->imageTableFaults != 0u, "lane table offset carry: the second record does not have OffsetCarry poison");
+    require(!TableTouched(compiled.regions, records.data(), sizeof(records)), "lane table offset carry: the wrapped second record aliased and read the first record");
+}
+
+void verifyLaneImageTable() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    static TableTexture textures[2];
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, 70000> records{};
+    alignas(256) static std::array<std::uint32_t, 32> output{};
+    static std::array<std::uint32_t, 20> userData{};
+    auto lodCode = TableWaterfallCode;
+    const auto load = std::find(lodCode.begin(), lodCode.end(), 0xf0000f08u);
+    require(load != lodCode.end() && load + 1 != lodCode.end(), "lane image table: the program has no image_load");
+    load[0] = 0xf1800308u;
+    load[1] = 0x00820a0eu;
+    auto sampleCode = lodCode;
+    std::replace(sampleCode.begin(), sampleCode.end(), 0xf1800308u, 0xf0800f08u);
+    auto unboundCode = TableWaterfallCode;
+    unboundCode[0] = 0x7e020300u;
+    const auto request = [&](const std::vector<std::uint32_t>& code, std::uint32_t count) {
+        const auto table = TableV(records.data(), 32u, count);
+        const auto out = TableV(output.data(), 4u, static_cast<std::uint32_t>(output.size()));
+        constexpr std::array<std::uint32_t, 4> sampler{0x00000092u, 0x00fff000u, 0u, 0u};
+        userData.fill(0u);
+        std::copy(table.begin(), table.end(), userData.begin());
+        std::copy(out.begin(), out.end(), userData.begin() + 4);
+        std::copy(sampler.begin(), sampler.end(), userData.begin() + 16);
+        auto result = TableRequest(code, {0u, 0u});
+        result.context.userData = userData;
+        result.context.waveSize = 32u;
+        result.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        return result;
+    };
+    const auto fault = [](const TableCompiled& compiled) {
+        const auto code = TableMap(*compiled.result)[Abi::TableHeader(0) + Abi::TableFault];
+        return (code & Abi::PoisonFlag) == 0u ? Abi::PoisonReason::Count : static_cast<Abi::PoisonReason>(compiled.result->imageTablePoison.at(code & ~Abi::PoisonFlag).reason);
+    };
+    records[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    records[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    records[3] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+
+    const auto whole = request(unboundCode, static_cast<std::uint32_t>(records.size()));
+    const auto plan = GetResourcePlan(whole);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table == 0u, "lane image table: the waterfall T# was not planned as a table");
+    const auto& column = *plan->descriptorSources.at(plan->info.images[0].source).tableColumn;
+    require(column.laneKey && !column.implicitDerivatives && column.offset == 0u && column.addend == 0u && column.dwordCount == 8u, "lane image table: the column is wrong");
+    const auto compiled = CompileTable(whole);
+    const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+    require(snapshot.records == records.size() && snapshot.keys == Abi::MaxKeys && snapshot.outside && compiled.result->imageTableFaults == 1u, "lane image table: the records past the snapshot were not marked outside it");
+    const auto& words = snapshot.words;
+    require((snapshot.codes[0] & Abi::PoisonFlag) == 0u && (snapshot.codes[1] & Abi::PoisonFlag) == 0u && words.at(snapshot.codes[0]).dwords == records[0] && words.at(snapshot.codes[1]).dwords == records[1], "lane image table: a record was not read at its index");
+    const auto& map = TableMap(*compiled.result);
+    const auto codes = TableCodes(map, 0u);
+    require(map[Abi::TableHeader(0) + Abi::TableRecordCount] == records.size() && fault(compiled) == Abi::PoisonReason::Count, "lane image table: the map does not hold the V#'s record count");
+    require(codes.size() == Abi::MaxKeys && codes[0] != Abi::NullCode && (codes[0] & Abi::PoisonFlag) == 0u && codes[2] == Abi::NullCode, "lane image table: the map codes are wrong");
+    require(ScanTableSpirv(compiled.result->spirv.Words()).nonUniform, "lane image table: the slot is not decorated NonUniform");
+
+    auto swizzled = request(TableWaterfallCode, 4u);
+    userData[1] |= 1u << 31u;
+    require(fault(CompileTable(swizzled)) == Abi::PoisonReason::LaneRecordLayout, "lane image table: a swizzled table V# was not a whole-table fault");
+    static_cast<void>(request(TableWaterfallCode, 4u));
+    userData[1] = (userData[1] & 0xc000ffffu) | (28u << 16u);
+    require(fault(CompileTable(swizzled)) == Abi::PoisonReason::LaneRecordLayout, "lane image table: records smaller than a T# were not a whole-table fault");
+
+    auto maskedCode = std::vector<std::uint32_t>(TableWaterfallCode.begin(), TableWaterfallCode.begin() + 4);
+    maskedCode.insert(maskedCode.end(), {0x7e040280u, 0x7e060280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100280u, 0x7e120280u, 0xbe9c037eu, 0xe0302000u, 0x80011000u, 0xbf8c3f70u, 0x7daa2087u});
+    maskedCode.insert(maskedCode.end(), TableWaterfallCode.begin() + 4, TableWaterfallCode.begin() + 9);
+    maskedCode.push_back(0xbefe031cu);
+    maskedCode.insert(maskedCode.end(), TableWaterfallCode.begin() + 9, TableWaterfallCode.end());
+    auto maskedRequest = request(maskedCode, 4u);
+    userData[1] |= 1u << 31u;
+    const auto masked = CompileTable(maskedRequest);
+    const auto& maskedPlan = *masked.capture->plan;
+    require(maskedPlan.info.images.size() == 1u && maskedPlan.descriptorSources.at(maskedPlan.info.images.at(0).source).tableColumn.has_value() && maskedPlan.descriptorSources.at(maskedPlan.info.images.at(0).source).tableColumn->laneKey, "lane image table: masked descriptor loads with zero skipped values lost the lane table");
+    require(fault(masked) == Abi::PoisonReason::LaneRecordLayout && ScanTableSpirv(masked.result->spirv.Words()).nonUniform, "lane image table: the masked nonempty invalid table did not retain its runtime fault map");
+
+    auto maskedProgram = PrepareResourceProgram(maskedRequest);
+    const IrValue* maskedHandle = nullptr;
+    for (const auto* block : maskedProgram.BlockOrder()) for (const auto* inst : block->Instructions()) if (inst->Opcode() == IrOpcode::GetImageResource) maskedHandle = inst;
+    require(maskedHandle != nullptr && maskedHandle->ArgumentCount() == 8u && std::ranges::all_of(maskedHandle->Arguments(), [](const IrValue* value) { return value->Resolve()->Type() == IrType::U32; }), "lane image table: the explicit load predicate changed the descriptor arity or types");
+    const auto* predicate = maskedHandle->Argument(1)->Resolve();
+    const auto* maskedKey = maskedHandle->Argument(0)->Resolve();
+    require(predicate->Opcode() == IrOpcode::SelectU32 && predicate->ArgumentCount() == 3u && !predicate->Argument(0)->Resolve()->HasImmediate() && predicate->Argument(1)->Resolve()->HasImmediate() && predicate->Argument(1)->Resolve()->ImmediateU32() == 1u && predicate->Argument(2)->Resolve()->HasImmediate() && predicate->Argument(2)->Resolve()->ImmediateU32() == 0u && maskedKey->Opcode() == IrOpcode::SelectU32 && predicate->Argument(0)->Resolve() == maskedKey->Argument(0)->Resolve(), "lane image table: the load predicate is not independent of the numeric key");
+    std::vector<std::byte> encodedMasked;
+    require(ShaderDiskCache::EncodePlan(*masked.capture->plan, encodedMasked), "lane image table: the masked host plan does not encode");
+    IrResourcePlan decodedMasked;
+    require(ShaderDiskCache::DecodePlan(encodedMasked, decodedMasked) && decodedMasked.descriptorSources.at(decodedMasked.info.images.at(0).source).tableColumn->laneKey, "lane image table: the masked host plan lost its table metadata on decode");
+    std::vector<std::byte> encodedAgain;
+    require(ShaderDiskCache::EncodePlan(decodedMasked, encodedAgain) && encodedAgain == encodedMasked, "lane image table: the masked host plan changed on disk round trip");
+    auto unboundedMaskedCode = maskedCode;
+    unboundedMaskedCode[0] = 0x7e020300u;
+    auto unboundedMaskedRequest = request(unboundedMaskedCode, 4u);
+    userData[1] |= 1u << 31u;
+    const auto unboundedMasked = CompileTable(unboundedMaskedRequest);
+    const auto& unboundedPlan = *unboundedMasked.capture->plan;
+    const auto& unboundedColumn = *unboundedPlan.descriptorSources.at(unboundedPlan.info.images.at(0).source).tableColumn;
+    require(unboundedColumn.laneKey && unboundedColumn.maxKey == 0xffffffffu && fault(unboundedMasked) == Abi::PoisonReason::LaneRecordLayout, "lane image table: the unbounded masked key lost its table or active fault semantics");
+    auto activeMaxCode = TableWaterfallCode;
+    activeMaxCode[0] = 0x7e0202c1u;
+    activeMaxCode[5] = 0xa0000201u;
+    activeMaxCode[7] = 0xa0000601u;
+    for (const auto mode : {2u, 3u}) {
+        auto activeRequest = request(activeMaxCode, mode == 2u ? 4u : 128u);
+        userData[3] = (userData[3] & ~(3u << 28u)) | (mode << 28u);
+        require(fault(CompileTable(activeRequest)) == Abi::PoisonReason::LaneRecordLayout, "lane image table: an active UINT_MAX key suppressed an unsupported OOB mode fault");
+    }
+
+    const auto sampled = request(sampleCode, 4u);
+    const auto samplePlan = GetResourcePlan(sampled);
+    const auto& sampleColumn = *samplePlan->descriptorSources.at(samplePlan->info.images.at(0).source).tableColumn;
+    require(sampleColumn.laneKey && !sampleColumn.implicitDerivatives, "lane image table: a compute sample without a LOD was marked as using implicit derivatives");
+    require(fault(CompileTable(sampled)) == Abi::PoisonReason::Count, "lane image table: different records under a compute sample without a LOD faulted");
+
+    auto firstLaneCode = std::vector<std::uint32_t>(sampleCode.begin(), sampleCode.begin() + 4);
+    firstLaneCode.insert(firstLaneCode.end(), {0x7e040280u, 0x7e060280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100280u, 0x7e120280u});
+    firstLaneCode.insert(firstLaneCode.end(), {0xbf078010u, 0xbf840001u, 0x7daa0080u});
+    firstLaneCode.insert(firstLaneCode.end(), {0x7e200280u, 0xbf078010u, 0xbf840001u, 0x7e200210u, 0x34222088u, 0x38222211u, 0x7e220511u});
+    firstLaneCode.insert(firstLaneCode.end(), sampleCode.begin() + 4, sampleCode.end());
+    const auto firstLane = CompileTable(request(firstLaneCode, 4u));
+    const auto& firstLaneInfo = firstLane.capture->plan->info;
+    require(firstLaneInfo.images.size() == 1u && firstLaneInfo.images[0].table == 0u && firstLane.capture->plan->descriptorSources.at(firstLaneInfo.images[0].source).tableColumn->laneKey, "lane image table: a waterfall T# beside an S# split by its first lane lost its table");
+    const auto& firstLaneSamplers = firstLane.capture->snapshot.samplers;
+    require(firstLaneInfo.samplers.size() == 2u && firstLaneSamplers.size() == 2u && std::min(firstLaneSamplers[0].dwords[1], firstLaneSamplers[1].dwords[1]) == 0x00fff000u && std::max(firstLaneSamplers[0].dwords[1], firstLaneSamplers[1].dwords[1]) == 0x00fff200u, "lane image table: an S# split by its first lane beside a waterfall T# was not planned as the two paths' S#s");
+    require(fault(firstLane) == Abi::PoisonReason::Count, "lane image table: a waterfall T# beside an S# split by its first lane faulted");
+
+    const auto mixed = request(lodCode, 4u);
+    const auto lodPlan = GetResourcePlan(mixed);
+    require(lodPlan->descriptorSources.at(lodPlan->info.images.at(0).source).tableColumn->implicitDerivatives, "lane image table: an LOD query did not mark the table");
+    const auto mixedCompiled = CompileTable(mixed);
+    require(fault(mixedCompiled) == Abi::PoisonReason::LaneModes, "lane image table: float and integer records under an LOD query were not a whole-table fault");
+    auto independentModes = mixedCompiled.capture->snapshot;
+    independentModes.tables.tables.at(0).sharedMode = false;
+    constexpr std::uint64_t ModeMemo = 0x6c616e656d6f6465ull;
+    const auto& modeInfo = mixedCompiled.capture->plan->info;
+    const auto independent = ResourceMaterializer::ResolveImageTablesShared(modeInfo, independentModes, ModeMemo);
+    require(independent->map.at(Abi::TableHeader(0) + Abi::TableFault) == 0u, "lane image table: independent image modes unexpectedly faulted");
+    const auto shared = ResourceMaterializer::ResolveImageTablesShared(modeInfo, mixedCompiled.capture->snapshot, ModeMemo);
+    const auto sharedFault = shared->map.at(Abi::TableHeader(0) + Abi::TableFault);
+    require((sharedFault & Abi::PoisonFlag) != 0u && shared->poison.at(sharedFault & ~Abi::PoisonFlag).reason == Abi::PoisonReason::LaneModes, "lane image table: resolution reuse ignored a changed shared-mode requirement");
+    require(ResourceMaterializer::ResolveImageTablesShared(modeInfo, independentModes, ModeMemo)->map == independent->map, "lane image table: a shared-mode fault contaminated independent-mode resolution reuse");
+    records[1] = TableT(textures[1].bytes.data(), TableFormat8888UNorm, TableType2D);
+    require(fault(CompileTable(request(lodCode, 4u))) == Abi::PoisonReason::LaneModes, "lane image table: different records of one mode under an LOD query did not fault");
+    records[1] = records[0];
+    require(fault(CompileTable(request(lodCode, 4u))) == Abi::PoisonReason::Count, "lane image table: one record under an LOD query faulted");
+
+    const auto holeRequest = request(TableWaterfallCode, 2u);
+    HoleMemory hole{reinterpret_cast<std::uintptr_t>(records[0].data() + 3u)};
+    SrtRuntime holeRuntime;
+    holeRuntime.userData = holeRequest.context.userData;
+    holeRuntime.shaderBase = holeRequest.shader.codeAddress;
+    holeRuntime.userContext = &hole;
+    holeRuntime.readMemory = &HoleRead;
+    holeRuntime.readSpecializationMemory = &HoleRead;
+    holeRuntime.accessible = &HoleAccessible;
+    holeRuntime.readWords = &HoleReadWords;
+    const auto holeCapture = CaptureResources(holeRequest, holeRuntime);
+    const auto& holeSnapshot = holeCapture->snapshot.tables.tables.at(0);
+    const auto holePoison = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped));
+    require(holeSnapshot.keys == 2u && holeSnapshot.codes.at(0) == holePoison && (holeSnapshot.codes.at(1) & Abi::PoisonFlag) == 0u, "lane image table: an inaccessible middle dword was not Unmapped poison");
+    records = {};
+}
+
 void verifyBindlessSharedPageAccess() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -10141,6 +10450,43 @@ void verifyBindlessSharedPageAccess() {
     const auto& sampler = tables.at(samplerTable);
     require(image.codes.size() == shared.table.size() && std::none_of(image.codes.begin(), image.codes.end(), [&](std::uint32_t entry) { return entry == unmapped; }), "bindless shared page access: the covered image table was marked unmapped");
     require(sampler.codes.size() == shared.samplers.size() && allUnmapped(sampler), "bindless shared page access: a sampler table outside the covered subrange reused the image table's page access");
+}
+
+void verifyBindlessUseSharing() {
+    using namespace ShaderRecompiler;
+    using Uses = BindlessImageAbi::TableUses;
+    const Uses first({{1u, 2u, {3u, 4u, 5u, 6u}}, {7u, 0u, {}}});
+    const Uses same({{1u, 2u, {3u, 4u, 5u, 6u}}, {7u, 0u, {}}});
+    const Uses other({{1u, 2u, {3u, 4u, 5u, 9u}}, {7u, 0u, {}}});
+    require(same.data() == first.data(), "bindless uses: equal lists were stored twice");
+    require(other.data() != first.data() && other != first, "bindless uses: different lists were shared");
+    ShaderInfo info;
+    ResourceSnapshot snapshot;
+    snapshot.tables.tables.resize(2u);
+    for (std::uint32_t table = 0; table < 2u; ++table) {
+        auto& image = info.images.emplace_back();
+        image.table = table;
+        image.resourceClass = ImageResourceClass::Sampled;
+        image.tableOperation = TableOperation::Supported;
+        image.read = true;
+        image.dimension = RdnaImageDimension::Dim2D;
+        image.numericClass = IrTextureNumericClass::Uint;
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        info.sampledPairs.push_back({table, table});
+        snapshot.samplers.push_back({{table, 2u, 3u, 4u}, 4u, 0xfu});
+        auto& column = snapshot.tables.tables[table];
+        column.base = 0x100000u;
+        column.dwords = 8u;
+        column.stride = 32u;
+        column.size = 128u;
+        column.words = SharedValues<DescriptorValue>({DescriptorValue{{}, 8u, 0xffu}});
+        column.codes = SharedValues<std::uint32_t>({0u, ImageTableAbi::PoisonFlag, 0u, ImageTableAbi::PoisonFlag});
+    }
+    info.samplers.resize(2u);
+    const auto tables = ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot);
+    require(tables.size() == 2u && tables[0].uses.size() == 2u && tables[0].uses.data() == tables[1].uses.data(), "bindless uses: overlapping tables did not share their combined list");
+    const auto repeated = ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot);
+    require(repeated == tables && repeated[0].uses.data() == tables[0].uses.data(), "bindless uses: a repeated request stored its lists again");
 }
 
 void verifyBindlessHeapLowering() {
@@ -18767,16 +19113,17 @@ void verifyRuntimeImageSwitchDeduplication() {
         }
         program.Info().images.push_back(image);
         program.Info().runtimeImageModes.push_back(modes);
+        auto& texel = program.CreateValue(IrOpcode::CompositeConstructU32x4, IrType::U32x4);
+        for (std::uint32_t i = 0u; i < 4u; ++i) texel.AddArgument(&zero);
+        block.AppendInstruction(&texel);
         if (read) {
             auto& op = program.CreateValue(IrOpcode::ImageRead, IrType::U32x4);
             op.AddArgument(&handle);
             op.AddArgument(&address);
+            op.AddArgument(&texel);
             op.AddArgument(&enabled);
             block.AppendInstruction(&op);
         } else {
-            auto& texel = program.CreateValue(IrOpcode::CompositeConstructU32x4, IrType::U32x4);
-            for (std::uint32_t i = 0u; i < 4u; ++i) texel.AddArgument(&zero);
-            block.AppendInstruction(&texel);
             auto& op = program.CreateValue(IrOpcode::ImageWrite, IrType::Void);
             op.AddArgument(&handle);
             op.AddArgument(&address);
@@ -19330,6 +19677,11 @@ int main(int argc, char** argv) {
             std::cout << "The wave64 pixel entry-lane proof handles loop-carried saved EXEC masks on a 32-lane host\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--lane-table-offset-carry") {
+            verifyLaneTableOffsetCarry();
+            std::cout << "A lane-table record past the 32-bit offset range is poisoned without aliasing a wrapped record\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--half-wave-reduction") {
             verifyHalfWaveReduction();
             return 0;
@@ -19364,6 +19716,8 @@ int main(int argc, char** argv) {
             verifyPointerImageTable();
             verifyPointerTableUnwrittenReuse();
             verifyPointerTableOffsetCarry();
+            verifyLaneImageTable();
+            verifyLaneTableOffsetCarry();
             verifyPointerTableInvalidFirstAddress();
             verifySelectedRecordFallbacks();
             verifySelectedRecordOffsetCarry();
@@ -19377,6 +19731,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessSharedPageAccess();
+            verifyBindlessUseSharing();
             verifyBindlessHeapLowering();
             verifyBindlessGcnHeapLowering();
             verifyMeshRuntimeImageAddress();
@@ -19487,6 +19842,10 @@ int main(int argc, char** argv) {
             verifyDescriptorPhis();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-first-lane") {
+            verifyDescriptorWebFirstLane();
+            return 0;
+        }
         require(argc == 1, "unknown shader memory test arguments");
         verifyRegisterSources();
         verifyEvaluatedValues();
@@ -19503,6 +19862,7 @@ int main(int argc, char** argv) {
         verifyDescriptorWebSelectOrder();
         verifyDescriptorWebStateCap();
         verifyDescriptorWebNestedSelectCap();
+        verifyDescriptorWebFirstLane();
         verifyDescriptorWebLaneInvariantDword();
         verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
@@ -19533,12 +19893,14 @@ int main(int argc, char** argv) {
         verifyPointerImageTable();
         verifyPointerTableUnwrittenReuse();
         verifyPointerTableOffsetCarry();
+        verifyLaneImageTable();
         verifyPointerTableInvalidFirstAddress();
         verifyChainedTableOffset();
         verifyPointerChainImageTable();
         verifyPointerHopRuntimeHeap();
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
+        verifyBindlessUseSharing();
         verifyBindlessHeapLowering();
         verifyBindlessGcnHeapLowering();
         verifyMeshRuntimeImageAddress();

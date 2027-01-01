@@ -88,6 +88,7 @@
 #include "prx/libSceNKWebKit/include/QualifiedNameExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
+#include "prx/libSceNKWebKit/include/ContentSecurityPolicyResponseHeadersExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkStorageSessionExports.hpp"
 #include "prx/libSceNKWebKit/include/CookieJarExports.hpp"

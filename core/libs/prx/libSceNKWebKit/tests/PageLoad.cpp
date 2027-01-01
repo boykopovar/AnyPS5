@@ -6979,6 +6979,48 @@ void TestLoadsOfTwoThreads() {
     }
 }
 
+struct LoadsToDecide {
+    static void APS5_VABI Decide(const void*, const void*, const void* listener, const void*, const void* clientInfo) {
+        --static_cast<const LoadsToDecide*>(clientInfo)->open;
+        WKFramePolicyListenerUse(listener);
+    }
+
+    mutable std::atomic<int> open{0};
+};
+
+void TestLoadsDuringLoadsOfOnePage() {
+    constexpr const char* addresses[] = {"https://example.test/a-longer-address", "https://example.test/another-address"};
+    constexpr decltype(&WKPageCopyTitle) copies[] = {&WKPageCopyTitle, &WKPageCopyActiveURL, &WKPageCopyProvisionalURL, &WKPageCopyCommittedURL, &WKPageCopyPendingAPIRequestURL};
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        LoadsToDecide loads;
+        Scene scene("loads during loads of one page");
+        WKPageSetPageStateClient(scene.page, nullptr);
+        WKPageNavigationClientV3 client{};
+        client.base = {3, &loads};
+        client.decidePolicyForNavigationAction = &LoadsToDecide::Decide;
+        WKPageSetPageNavigationClient(scene.page, &client.base);
+        std::atomic<bool> isDone{false};
+        std::thread other([&] {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            for (int load = 0; load % 2 || std::chrono::steady_clock::now() < end;) {
+                if (loads.open > 8) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                ++loads.open;
+                scene.Load("<title>x</title>", addresses[load++ % 2]);
+                for (const auto copy : copies) const Owned read(copy(scene.page));
+            }
+            isDone = true;
+        });
+        while (!isDone) RunUntilIdle();
+        other.join();
+        RunUntilIdle();
+        Require(!loads.open && Quoted(Owned(WKPageCopyCommittedURL(scene.page)), nullptr) == "'H/another-address'");
+    }
+}
+
 void TestManyLoadsOfAnotherThread() {
 #ifdef _WIN32
     static std::atomic<std::size_t> allocations;
@@ -7203,5 +7245,6 @@ int main() {
     TestQuestionsWhileTheirPageEnds();
     TestPresentationOfAProcessThatIsGone();
     TestLoadsOfTwoThreads();
+    TestLoadsDuringLoadsOfOnePage();
     TestManyLoadsOfAnotherThread();
 }

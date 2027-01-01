@@ -531,6 +531,19 @@ static void AllocationFailures() {
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
         Require(liveAllocations == baseline);
     }
+    {
+        Value parent {};
+        Value child {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&parent);
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&child);
+        _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(&child, &parent);
+        _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(&child, nullptr);
+        Require(child.root != nullptr && child.root->nullValue != nullptr);
+        Require(_ZNK3sce4Json5Value7getRootEv_nid_no_patch(child.root->nullValue) == &child);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&child);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&parent);
+        Require(liveAllocations == baseline);
+    }
     for (int failAt = 1; failAt <= 8; ++failAt) {
         Value value {};
         _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
@@ -607,7 +620,7 @@ static void ScalarConstructors() {
             Dirty(value);
             if (complete) _ZN3sce4Json5ValueC1Eb_nid_no_patch(&value, flag);
             else _ZN3sce4Json5ValueC2Eb_nid_no_patch(&value, flag);
-            Require(value.parent == nullptr && value.root == nullptr);
+            Require(value.parent == nullptr && value.root == nullptr && value.reserved == 0x5a5a5a5au);
             Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeBoolean);
             Require(value.payload.uinteger == (flag ? 1u : 0u));
             Require(_ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(&value) == &value.payload.boolean);
@@ -623,7 +636,7 @@ static void ScalarConstructors() {
             Dirty(value);
             if (complete) _ZN3sce4Json5ValueC1Em_nid_no_patch(&value, number);
             else _ZN3sce4Json5ValueC2Em_nid_no_patch(&value, number);
-            Require(value.parent == nullptr && value.root == nullptr);
+            Require(value.parent == nullptr && value.root == nullptr && value.reserved == 0x5a5a5a5au);
             Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeUInteger);
             Require(_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == &value.payload.uinteger);
             Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == number);
@@ -639,7 +652,7 @@ static void ScalarConstructors() {
             Dirty(value);
             if (complete) _ZN3sce4Json5ValueC1Ed_nid_no_patch(&value, real.number);
             else _ZN3sce4Json5ValueC2Ed_nid_no_patch(&value, real.number);
-            Require(value.parent == nullptr && value.root == nullptr);
+            Require(value.parent == nullptr && value.root == nullptr && value.reserved == 0x5a5a5a5au);
             Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeReal);
             Require(_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == &value.payload.real);
             Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == real.number);
