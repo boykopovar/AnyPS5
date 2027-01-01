@@ -1303,6 +1303,35 @@ int native_message_flags(int flags) {
 
 constexpr int RECEIVE_NOTHING = -1;
 
+#ifdef __linux__
+bool may_lose_reset(const Sock& socket) {
+    return socket.type == NET_SOCK_STREAM && (socket.native->shutdownFlags.load() & KernelSocketPoll::SendShut) == 0;
+}
+
+int unreported_error(int s, const Sock& socket, int error, bool reports) {
+    if (!may_lose_reset(socket)) return error;
+    std::lock_guard lk(g_mutex);
+    const auto it = g_socks.find(s);
+    if (it == g_socks.end() || it->second.native != socket.native) return error;
+    if (it->second.reported_error != 0) return 0;
+    if (reports) it->second.reported_error = error;
+    return error;
+}
+#endif
+
+bool receive_failed(const Sock& socket, std::int64_t result) {
+#ifdef __linux__
+    int queued = 0;
+    if (result == 0 && may_lose_reset(socket) && GuestSockets::StreamWasReset(socket.native->value) && ::ioctl(socket.native->value, FIONREAD, &queued) == 0 && queued == 0) {
+        errno = ECONNRESET;
+        return true;
+    }
+#else
+    static_cast<void>(socket);
+#endif
+    return result < 0;
+}
+
 int receive_error(int s, const Sock& socket, int flags) {
 #ifdef _WIN32
     const int error = WSAGetLastError();
@@ -1315,6 +1344,10 @@ int receive_error(int s, const Sock& socket, int flags) {
     if (it->second.reported_error != 0) return RECEIVE_NOTHING;
     if ((flags & NET_MSG_PEEK) == 0) it->second.reported_error = WSAECONNRESET;
     return net_error(WSAECONNRESET);
+#elif defined(__linux__)
+    const int error = errno;
+    if (!GuestSockets::EndsStream(error)) return net_error(error);
+    return unreported_error(s, socket, error, (flags & NET_MSG_PEEK) == 0) == 0 ? RECEIVE_NOTHING : net_error(error);
 #else
     static_cast<void>(s);
     static_cast<void>(socket);
@@ -2587,7 +2620,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) return static_cast<int64_t>(len);
 #endif
-    if (result >= 0) return result;
+    if (!receive_failed(socket, result)) return result;
     const int error = receive_error(s, socket, flags);
     return error == RECEIVE_NOTHING ? 0 : fail(error);
 }
@@ -2650,7 +2683,7 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
 #endif
-    if (result < 0) {
+    if (receive_failed(socket, result)) {
         const int error = receive_error(s, socket, waitForRemainder ? flags | NET_MSG_PEEK : flags);
         if (error != RECEIVE_NOTHING) return fail(error);
         constexpr std::uint32_t empty = 0;
@@ -3387,7 +3420,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
 #ifdef _WIN32
     if (received < 0 && datagram && WSAGetLastError() == WSAEMSGSIZE) received = static_cast<std::int64_t>(buffer.size());
 #endif
-    if (received < 0) {
+    if (receive_failed(socket, received)) {
         const int error = receive_error(s, socket, flags);
         if (error != RECEIVE_NOTHING) return fail(error);
         header.flags = 0;
@@ -3912,6 +3945,9 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             if (socket.type == NET_SOCK_STREAM && (pending == 0 ? GuestSockets::StreamWasReset(socket.native->value) : GuestSockets::IsStreamReset(pending))) pending = WSAECONNRESET;
             if (pending != 0 && pending == it->second.reported_error) pending = 0;
             else if (pending != 0) it->second.reported_error = pending;
+#elif defined(__linux__)
+            if ((pending == 0 || pending == EPIPE) && may_lose_reset(socket) && GuestSockets::StreamWasReset(socket.native->value)) pending = ECONNRESET;
+            pending = unreported_error(s, socket, pending, true);
 #endif
             value = pending == 0 ? 0 : net_error(pending);
             break;

@@ -1860,7 +1860,7 @@ bool FailsWithKeptError(Socket& socket, int flags) {
     std::lock_guard lock(socket.modeMutex);
     if (socket.options.keptError == 0) return false;
     errno = socket.options.keptError;
-    if ((flags & GuestPeek) == 0) socket.options.keptError = 0;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = std::exchange(socket.options.keptError, 0);
     return true;
 }
 #endif
@@ -1872,6 +1872,21 @@ bool ResetAlreadyReported(Socket& socket, int flags) {
     if ((flags & GuestPeek) == 0) socket.options.reportedError = WSAECONNRESET;
     WSASetLastError(WSAECONNRESET);
     return false;
+}
+#endif
+bool MayLoseReset(const Socket& socket) {
+    return socket.type == 1 && socket.family != GuestUnix && !socket.sendShut;
+}
+#ifdef __linux__
+std::int64_t ReportReset(Socket& socket, int flags, std::int64_t received) {
+    const int error = received < 0 ? errno : ECONNRESET;
+    if (received > 0 || !GuestSockets::EndsStream(error)) return received;
+    std::lock_guard lock(socket.modeMutex);
+    if (!MayLoseReset(socket)) return received;
+    if (socket.options.reportedError != 0 || (received == 0 && !GuestSockets::StreamWasReset(socket.value))) return 0;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = error;
+    errno = error;
+    return -1;
 }
 #endif
 bool AtUrgentMark(const Socket& socket) {
@@ -1911,6 +1926,9 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
     }
 #ifdef _WIN32
     if (received < 0 && ResetAlreadyReported(socket, flags)) return 0;
+#endif
+#ifdef __linux__
+    received = ReportReset(socket, flags, received);
 #endif
     return received;
 }
@@ -2637,7 +2655,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     const int error = level == 0    ? GuestSockets::GetIpLevelOption(socket->options, socket->family == 2, socket->type == 2, option, value, &declared)
                       : level == 6  ? GuestSockets::GetTcpLevelOption(native, socket->options, socket->family != GuestUnix && socket->type == 1, option, value, &declared)
                       : level == 41 ? GuestSockets::GetIpv6LevelOption(native, socket->family == 28, option, value, &declared)
-                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared);
+                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared, MayLoseReset(*socket));
     if (error != 0) return Fail(error);
     return GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared)) ? 0 : Fail(14);
 }
