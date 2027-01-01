@@ -80,6 +80,12 @@ void NumberedSetAffinity() {
         Require(!SetAffinity(level, WhichCpuset, 0, 0) && Error() == Eperm);
     }
     Require(!SetAffinity(LevelRoot, WhichCpuset, 1, available) && Error() == Eperm);
+    for (const int which : {WhichIrq, WhichDomain}) {
+        std::uint64_t untouched[1] = {0x5a};
+        Require(cpuset_getaffinity_nid_postfix(LevelWhich, which, -1, 8, untouched) == -1 &&
+                 Error() == Einval && untouched[0] == 0x5a);
+        Require(!SetAffinity(LevelWhich, which, -1, available) && Error() == Einval);
+    }
     Require(!SetAffinity(LevelWhich, WhichCpuset, -1, 0) && Error() == Edeadlk);
     Require(Affinity(LevelCpuset, WhichProcess, -1) == available);
     Require(SetAffinity(LevelWhich, WhichCpuset, -1, lowest));
