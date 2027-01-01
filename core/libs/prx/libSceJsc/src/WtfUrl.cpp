@@ -165,9 +165,11 @@ StringView Substring(const StringView& view, unsigned start, unsigned length) {
     return {static_cast<const char*>(view.characters) + static_cast<std::size_t>(start) * width, length, view.is8Bit};
 }
 
-const URL& Checked(const URL* url, const char* function) {
+URL Checked(const URL* url, const char* function) {
     if (!url) throw std::invalid_argument(function);
-    return *url;
+    URL copy{};
+    if (!GuestPtr<const URL>(url).CopyIn(copy)) GuestFault_nid_no_patch(function);
+    return copy;
 }
 
 char16_t StringCharacterAt(const StringImpl* string, unsigned index) {
@@ -251,14 +253,14 @@ bool CharactersAreAllASCII(const StringView& view) {
 extern "C" {
 
 OptionalUInt16 APS5_VABI _ZNK3WTF3URL4portEv(const URL* self) {
-    const URL& url = Checked(self, __func__);
+    const URL url = Checked(self, __func__);
     const unsigned portLength = (url.bits >> URLPortLengthShift) & URLPortLengthMask;
     if (!portLength) return {};
     return ParseUInt16(Substring(View(url.string), url.hostEnd + 1, portLength - 1));
 }
 
 StringView APS5_VABI _ZNK3WTF3URL5queryEv(const URL* self) {
-    const URL& url = Checked(self, __func__);
+    const URL url = Checked(self, __func__);
     if (url.queryEnd == url.pathEnd) return {nullptr, 0, true};
     return Substring(View(url.string), url.pathEnd + 1, url.queryEnd - (url.pathEnd + 1));
 }
@@ -272,7 +274,7 @@ bool APS5_VABI _ZNK3WTF3URL15protocolIsAboutEv(const URL* self) {
 }
 
 StringView APS5_VABI _ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(const URL* self) {
-    const URL& url = Checked(self, __func__);
+    const URL url = Checked(self, __func__);
     if (!(url.bits & URLValidBit)) return View(url.string);
     return Substring(View(url.string), 0, url.pathEnd);
 }

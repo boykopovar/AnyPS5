@@ -459,12 +459,12 @@ static int OpenFontInstanceLocal(FontHandle fontHandle, FontHandle setupFont, Fo
         return fail(rc);
     }
     if (owned) LinkFontToLibrary(library, target);
-    ReleaseFontLock(source, sourceLock);
     FontState& targetState = ResetState(target);
     if (FontState* sourceState = TryGetState(fontHandle)) {
         if (sourceState->faceData && !sourceState->faceData->empty()) LoadStateFace(targetState, sourceState->faceData, subFontIndex);
         for (const FallbackFace& fallback : sourceState->fallbacks) AddStateFallbackFace(targetState, fallback.data, fallback.subFontIndex);
     }
+    ReleaseFontLock(source, sourceLock);
     if (pFontHandle) *pFontHandle = target;
     return SCE_FONT_OK;
 }

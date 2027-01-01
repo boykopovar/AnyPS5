@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -125,12 +127,28 @@ static void Integration() {
     Require(timespec_getres_nid_postfix(nullptr, 1) == nullResult);
 }
 
+static void Unregistered() {
+    RegisterClockGetres_nid_no_patch(nullptr);
+    KernelTimespec value{123, 456};
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool thrown = false;
+    try {
+        timespec_getres_nid_postfix(&value, 1);
+    } catch (const std::runtime_error& error) {
+        thrown = std::string_view(error.what()) == "timespec_getres: libkernel has not registered clock_getres";
+    }
+    Require(thrown && NotImplementedCalls_nid_no_patch() == notImplemented);
+    Require(value.tv_sec == 123 && value.tv_nsec == 456);
+    Require(timespec_getres_nid_postfix(&value, 2) == 0);
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     if (std::strcmp(argv[1], "unsupported") == 0) Unsupported();
     else if (std::strcmp(argv[1], "forwarding") == 0) Forwarding();
     else if (std::strcmp(argv[1], "errors") == 0) Errors();
     else if (std::strcmp(argv[1], "integration") == 0) Integration();
+    else if (std::strcmp(argv[1], "unregistered") == 0) Unregistered();
     else Require(false);
     RegisterClockGetres_nid_no_patch(&sceKernelClockGetres);
     std::puts("timespec_getres bases, delegation, errors and kernel integration passed");

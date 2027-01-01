@@ -111,12 +111,14 @@ void CheckBackward(std::int32_t start, std::int32_t index) {
 
 void Write(std::uint8_t* text, std::int32_t index, std::uint32_t value, int width) {
     if (!text) APS5_INVALID_ARG_EX;
+    std::array<std::uint8_t, 4> bytes{};
     for (int offset = width - 1; offset > 0; --offset) {
-        text[index + offset] = static_cast<std::uint8_t>(0x80 | (value & 0x3f));
+        bytes[offset] = static_cast<std::uint8_t>(0x80 | (value & 0x3f));
         value >>= 6;
     }
     constexpr std::array<std::uint8_t, 5> markers{0, 0, 0xc0, 0xe0, 0xf0};
-    text[index] = static_cast<std::uint8_t>(markers[width] | value);
+    bytes[0] = static_cast<std::uint8_t>(markers[width] | value);
+    if (!GuestCopyOut_nid_no_patch(text + index, bytes.data(), static_cast<std::size_t>(width))) APS5_INVALID_ARG_EX;
 }
 
 }

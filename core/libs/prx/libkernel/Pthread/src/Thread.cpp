@@ -1247,25 +1247,26 @@ void ThreadCancel::CleanupRestore(void* mark) {
     CurrentGuestState().cleanupHandlers = static_cast<CleanupHandler*>(mark);
 }
 
-void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
-    auto& state = CurrentGuestState();
-    if (!state.current) return;
+static ThreadCancel::Registration ReplaceCancelWait(Pthread thread, const ThreadCancel::Registration& wait) {
 #ifndef _WIN32
     TimedWait::DeliveryDeferral deferral;
 #endif
-    std::lock_guard lock(state.current->cancelLock);
-    state.current->cancelWait = condition;
-    state.current->cancelWaitInactive = condition && (state.exiting || state.cancelState != GUEST_CANCEL_ENABLE);
+    std::lock_guard lock(thread->cancelLock);
+    return {std::exchange(thread->cancelWait, wait.condition), std::exchange(thread->cancelWaitInactive, wait.inactive)};
 }
 
-void ThreadCancel::EndWait() {
+ThreadCancel::Registration ThreadCancel::BeginWait(TimedWait::Condition* condition) {
+    const auto& state = CurrentGuestState();
+    if (!state.current) return {};
+    return ReplaceCancelWait(state.current, {condition, state.exiting || state.cancelState != GUEST_CANCEL_ENABLE});
+}
+
+void ThreadCancel::EndWait(const Registration& outer) {
+    if (!CurrentGuestState().current) return;
+    ReplaceCancelWait(CurrentGuestState().current, outer);
+    if (outer.condition && !outer.inactive && CurrentGuestState().current->cancelPending.load()) outer.condition->NotifyAll();
 #ifndef _WIN32
-    if (CurrentGuestState().current) {
-        BeginWait(nullptr);
-        TimedWait::DeliverDeferred();
-    }
-#else
-    BeginWait(nullptr);
+    TimedWait::DeliverDeferred();
 #endif
 }
 

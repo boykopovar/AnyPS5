@@ -662,8 +662,8 @@ void DeleteFailure(const std::filesystem::path& executable) {
     for (const bool interrupted : {false, true}) {
         const auto original = Start(executable);
         if (interrupted) Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
-        const auto protectedDirectory = std::filesystem::path("_sd/kept/protected");
-        Write(protectedDirectory / "surviving.bin", "keep this backup recoverable");
+        const auto protectedDirectory = std::filesystem::path("_sd");
+        const auto save = Tree("_sd/kept");
         const auto metadata = Read("_sd/kept.param");
         const auto blocks = Read("_sd/kept.blocks");
         std::filesystem::permissions(protectedDirectory, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
@@ -676,7 +676,7 @@ void DeleteFailure(const std::filesystem::path& executable) {
         }
         std::filesystem::permissions(protectedDirectory, std::filesystem::perms::owner_all);
         Require(result == 0);
-        Require(Read(protectedDirectory / "surviving.bin") == "keep this backup recoverable");
+        Require(Tree("_sd/kept") == save);
         Require(Read("_sd/kept.param") == metadata && Read("_sd/kept.blocks") == blocks);
         Require(Tree(interrupted ? Old : Backup) == original);
         Require(Run(executable, {"check", "old"}) == 0);

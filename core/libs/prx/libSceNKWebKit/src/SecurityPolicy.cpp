@@ -139,6 +139,7 @@
 namespace {
 
 using NKWebKit::WebCoreAbi::LocalLoadPolicy;
+using NKWebKit::WebCoreAbi::ReferrerPolicy;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
 using NKWebKit::WebCoreAbi::SecurityOriginView;
@@ -352,6 +353,18 @@ bool SecurityPolicyIsAccessAllowed(const SecurityOrigin& activeOrigin, const Sec
 
 }
 
+namespace {
+
+String ShareReferrer(const String* referrer) {
+    NKWebKit::WtfAbi::StringImpl* impl = nullptr;
+    const int savedErrno = errno;
+    RequireCopied(GuestCopyIn_nid_no_patch(&impl, &referrer->impl, sizeof(impl)), savedErrno, "referrer");
+    if (impl) impl->refCount += 2U;
+    return String(impl);
+}
+
+}
+
 extern "C" {
 
 void APS5_VABI _ZN7WebCore14SecurityPolicy18setLocalLoadPolicyENS0_15LocalLoadPolicyE(LocalLoadPolicy policy) {
@@ -367,6 +380,57 @@ bool APS5_VABI _ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1
     if (!referrerIsSecureURL) return false;
     bool urlIsSecureURL = _ZNK3WTF3URL10protocolIsENS_10StringViewE(url, {"https", 5, true});
     return !urlIsSecureURL;
+}
+
+String APS5_VABI _ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
+    ReferrerPolicy referrerPolicy, const NKWebKit::WtfAbi::URL* url, const String* referrer) {
+    if (!referrer) throw std::invalid_argument("null WTF::String reference");
+    if (static_cast<std::uint8_t>(referrerPolicy) > static_cast<std::uint8_t>(ReferrerPolicy::UnsafeUrl))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const std::u16string prefix = ProtocolPrefix(referrer);
+    const bool referrerIsSecureURL = ProtocolIs(prefix, "https");
+    const bool referrerIsWebURL = referrerIsSecureURL || ProtocolIs(prefix, "http");
+    if (!referrerIsWebURL) return String();
+
+    switch (referrerPolicy) {
+    case ReferrerPolicy::EmptyString:
+    case ReferrerPolicy::NoReferrerWhenDowngrade:
+        break;
+    case ReferrerPolicy::NoReferrer:
+        return String();
+    case ReferrerPolicy::SameOrigin: {
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(referrer);
+        if (!_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(origin.get(), url)) return String();
+        break;
+    }
+    case ReferrerPolicy::Origin:
+        return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+    case ReferrerPolicy::StrictOrigin:
+        if (_ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1_6StringE(url, referrer)) return String();
+        return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+    case ReferrerPolicy::OriginWhenCrossOrigin: {
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(referrer);
+        if (!_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(origin.get(), url))
+            return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+        break;
+    }
+    case ReferrerPolicy::StrictOriginWhenCrossOrigin: {
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(referrer);
+        if (!_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(origin.get(), url)) {
+            if (_ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1_6StringE(url, referrer)) return String();
+            return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+        }
+        break;
+    }
+    case ReferrerPolicy::UnsafeUrl:
+        return ShareReferrer(referrer);
+    default:
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+
+    return _ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1_6StringE(url, referrer)
+        ? String()
+        : ShareReferrer(referrer);
 }
 
 void APS5_VABI _ZN7WebCore14SecurityPolicy29addOriginAccessAllowlistEntryERKNS_14SecurityOriginERKN3WTF6StringES7_b(const SecurityOrigin* sourceOrigin, const String* destinationProtocol, const String* destinationDomain, bool allowDestinationSubdomains) {

@@ -1807,13 +1807,8 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
     CheckStreamScansetReadsNul();
     const std::string path = base + ".written";
     constexpr char appended[] = "0123456789XY";
-#if defined(__GLIBC__)
-    constexpr char afterReadAhead[] = "0XY3456789";
-    constexpr char afterPushBack[] = "XY23456789";
-#else
     constexpr char afterReadAhead[] = "0123456789XY";
     constexpr char afterPushBack[] = "0123456789XY";
-#endif
     using Write = void (*)(FileStream*);
     for (const Write write : {
              +[](FileStream* stream) { Require(fwrite_nid_postfix("XY", 1, 2, stream) == 2, "fwrite after fgetc on an update stream"); },
@@ -1862,6 +1857,42 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
     CheckWriteAfterRead(path, "r+b", afterPushBack, [](FileStream* stream) {
         Require(fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z', "ungetc after fgetc on an r+ stream");
         Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after ungetc on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "0XY3456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 0, SEEK_CUR) == 0, "fseek SEEK_CUR after fgetc on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after fgetc and fseek SEEK_CUR on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "01XY456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0, "fseek SEEK_SET inside read buffer on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after fseek SEEK_SET inside read buffer on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", afterReadAhead, [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0 && fgetc_nid_postfix(stream) == '2', "fgetc after fseek SEEK_SET inside read buffer on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after positioned fgetc on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "01XY456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0, "fgetc before empty fprintf on an r+ stream");
+        Require(fprintf_nid_postfix(stream, "%s", "") == 0 && ferror_nid_postfix(stream) == 0, "empty fprintf after fseek on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after empty fprintf on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "01XY456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0, "fgetc before empty fprintf_s on an r+ stream");
+        Require(fprintf_s_nid_postfix(stream, "%s", "") == 0 && ferror_nid_postfix(stream) == 0, "empty fprintf_s after fseek on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after empty fprintf_s on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "01XY456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0, "fgetc before empty fwprintf on an r+ stream");
+        Require(fwprintf_nid_postfix(stream, u"") == 0 && ferror_nid_postfix(stream) == 0, "empty fwprintf after fseek on an r+ stream");
+        Require(fputws_nid_postfix(u"XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputws after empty fwprintf on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "01XY456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0, "fgetc before empty fwprintf_s on an r+ stream");
+        Require(fwprintf_s_nid_postfix(stream, u"") == 0 && ferror_nid_postfix(stream) == 0, "empty fwprintf_s after fseek on an r+ stream");
+        Require(fputws_nid_postfix(u"XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputws after empty fwprintf_s on an r+ stream");
+    });
+    CheckWriteAfterRead(path, "r+b", "XY23456789", [](FileStream* stream) {
+        Require(fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z' && fseek_nid_postfix(stream, 0, SEEK_CUR) == 0, "fseek SEEK_CUR after ungetc on an r+ stream");
+        Require(fputs_nid_postfix("XY", stream) >= 0 && ferror_nid_postfix(stream) == 0, "fputs after ungetc and fseek SEEK_CUR on an r+ stream");
     });
     CheckWriteAfterRead(path, "rb", "0123456789", [](FileStream* stream) {
         Require(fgetc_nid_postfix(stream) == '0', "fgetc on a read-only stream");
@@ -2942,6 +2973,112 @@ static void CheckPushbackStateAfterAliasReopen() {
     Require(fclose_nid_postfix(&stream) == 0 && !alias.IsOpen(), "Closing the reopened source must detach its alias");
 }
 
+static void CheckAliasPositionedWriteAfterRead(const std::string& base) {
+#ifdef __GLIBC__
+    const std::string path = base + ".alias-positioned";
+    FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
+    Require(stream != nullptr && fputs_nid_postfix("0123456789", stream) >= 0 && fclose_nid_postfix(stream) == 0,
+        "Creating the alias positioned-write file");
+    stream = fopen_nid_postfix(path.c_str(), "r+b");
+    Require(stream != nullptr, "Opening the alias positioned-write file");
+    FileStream alias(stream->GetHandle());
+    Require(fgetc_nid_postfix(stream) == '0' && fseek_nid_postfix(stream, 2, SEEK_SET) == 0,
+        "Reading before a positioned alias write");
+    Require(fputs_nid_postfix("XY", &alias) >= 0 && ferror_nid_postfix(stream) == 0,
+        "Writing through an alias after a positioned read");
+    Require(fclose_nid_postfix(stream) == 0 && !alias.IsOpen(), "Closing a stream after a positioned write through its alias");
+    Require(ReadWhole(path) == "01XY456789", "Positioned write through an alias landed at the wrong offset");
+    Require(std::remove(path.c_str()) == 0, "Removing the alias positioned-write file");
+#else
+    static_cast<void>(base);
+#endif
+}
+
+static void CheckClosedAliasesKeepPositionedWriteAcrossReopen(const std::string& base) {
+#ifdef __GLIBC__
+    const std::string first = base + ".closed-alias-positioned.first";
+    const std::string second = base + ".closed-alias-positioned.second";
+    auto seed = [](const std::string& path, const char* text) {
+        FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
+        Require(stream != nullptr && fputs_nid_postfix(text, stream) >= 0 && fclose_nid_postfix(stream) == 0,
+            "Seeding a closed-alias positioned-write file");
+    };
+    seed(first, "0123456789");
+    seed(second, "abcdefghij");
+    std::FILE* const native = std::tmpfile();
+    Require(native != nullptr, "Creating a shared native stream for closed aliases");
+    FileStream a(native);
+    FileStream b(native);
+    Require(fclose_nid_postfix(&a) == 0 && !a.IsOpen() && !b.IsOpen(), "Closing the shared stream must detach both aliases");
+    Require(freopen_nid_postfix(first.c_str(), "r+b", &a) == &a, "Reopening the first closed alias");
+    Require(fgetc_nid_postfix(&a) == '0' && fseek_nid_postfix(&a, 2, SEEK_SET) == 0,
+        "Positioning the first reopened alias");
+    Require(freopen_nid_postfix(second.c_str(), "r+b", &b) == &b, "Reopening the second closed alias");
+    Require(fgetc_nid_postfix(&b) == 'a' && fseek_nid_postfix(&b, 3, SEEK_SET) == 0,
+        "Positioning the second reopened alias");
+    Require(fputs_nid_postfix("XY", &a) >= 0, "Writing through the first reopened alias");
+    Require(fclose_nid_postfix(&a) == 0, "Closing the first reopened alias");
+    Require(fputs_nid_postfix("ZW", &b) >= 0, "Writing through the second reopened alias after closing the first");
+    Require(fclose_nid_postfix(&b) == 0, "Closing the second reopened alias");
+    Require(ReadWhole(first) == "01XY456789", "Reopening a sibling alias moved its positioned write");
+    Require(ReadWhole(second) == "abcZWfghij", "Reopening a sibling alias lost its own positioned write");
+    Require(std::remove(first.c_str()) == 0 && std::remove(second.c_str()) == 0,
+        "Removing the closed-alias positioned-write files");
+#else
+    static_cast<void>(base);
+#endif
+}
+
+static void CheckSharedGatePositionedStateRace(const std::string& base) {
+#ifdef __GLIBC__
+    const std::string first = base + ".positioned-race.first";
+    const std::string second = base + ".positioned-race.second";
+    auto seed = [](const std::string& path) {
+        FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
+        Require(stream != nullptr && fputs_nid_postfix("0123456789abcdef", stream) >= 0 && fclose_nid_postfix(stream) == 0,
+            "Seeding a positioned-state race file");
+    };
+    seed(first);
+    seed(second);
+    std::FILE* const native = std::tmpfile();
+    Require(native != nullptr, "Creating a shared native stream for the positioned-state race");
+    FileStream a(native);
+    FileStream b(native);
+    Require(fclose_nid_postfix(&a) == 0 && !a.IsOpen() && !b.IsOpen(), "Closing the shared stream before the positioned-state race");
+    Require(freopen_nid_postfix(first.c_str(), "r+b", &a) == &a, "Reopening the first alias for the positioned-state race");
+    Require(freopen_nid_postfix(second.c_str(), "r+b", &b) == &b, "Reopening the second alias for the positioned-state race");
+    std::barrier start(2);
+    std::array<std::exception_ptr, 2> failures{};
+    const auto run = [&](FileStream* stream, std::exception_ptr& failure) {
+        start.arrive_and_wait();
+        try {
+            for (int i = 0; i < 30000; ++i) {
+                Require(fseek_nid_postfix(stream, i & 7, SEEK_SET) == 0, "Seeking during the positioned-state race");
+                Require(putc_unlocked_nid_postfix('a' + (i & 15), stream) == 'a' + (i & 15),
+                    "First unlocked write during the positioned-state race");
+                Require(putc_unlocked_nid_postfix('A' + (i & 15), stream) == 'A' + (i & 15),
+                    "Second unlocked write during the positioned-state race");
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    };
+    std::thread firstThread([&] { run(&a, failures[0]); });
+    std::thread secondThread([&] { run(&b, failures[1]); });
+    firstThread.join();
+    secondThread.join();
+    for (const auto& failure : failures) {
+        if (failure) std::rethrow_exception(failure);
+    }
+    Require(fclose_nid_postfix(&a) == 0 && fclose_nid_postfix(&b) == 0,
+        "Closing the reopened aliases after the positioned-state race");
+    Require(std::remove(first.c_str()) == 0 && std::remove(second.c_str()) == 0,
+        "Removing the positioned-state race files");
+#else
+    static_cast<void>(base);
+#endif
+}
+
 static void CheckAliasSynchronizationSkipsLaterRegistrations() {
     FileStream stream(std::tmpfile());
     FileStream alias(stream.GetHandle());
@@ -3230,6 +3367,9 @@ int main(int argc, char** argv) {
     CheckZeroSizedTransfersOnNullStream();
     CheckWideStateAfterAliasReopen(argv[1]);
     CheckPushbackStateAfterAliasReopen();
+    CheckAliasPositionedWriteAfterRead(argv[1]);
+    CheckClosedAliasesKeepPositionedWriteAcrossReopen(argv[1]);
+    CheckSharedGatePositionedStateRace(argv[1]);
     CheckAliasSynchronizationSkipsLaterRegistrations();
     CheckUpdateStreamReadsAfterWrites(argv[1]);
     CheckUnbufferedStreamReadsAfterWrites(argv[1]);
