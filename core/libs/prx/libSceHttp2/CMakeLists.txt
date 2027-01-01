@@ -140,6 +140,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_http2_ssl_callbacks PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>")
     endif()
+    add_test(NAME guest_http2_connection_slots COMMAND guest_http2_transport_tests --connection-slots)
+    add_test(NAME guest_http2_running_requests COMMAND guest_http2_transport_tests --running-requests)
+    set_tests_properties(guest_http2_connection_slots guest_http2_running_requests PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_http2_connection_slots guest_http2_running_requests PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
+    endif()
     add_test(NAME guest_http2_redirects COMMAND guest_http2_transport_tests --redirects)
     set_tests_properties(guest_http2_redirects PROPERTIES TIMEOUT 30)
     if(WIN32)

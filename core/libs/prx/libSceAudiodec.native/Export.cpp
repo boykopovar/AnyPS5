@@ -273,7 +273,7 @@ int LoadDecodeInfo(const AudiodecCtrl& localCtrl, std::uint32_t codecType, InfoB
 Audiodec::DecodeResult DecodeChunk(NativeInstance& instance, const std::uint8_t* au, std::size_t auSize,
                                   std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
     if (instance.codecType == TypeAt9) return instance.decoder->Decode(au, auSize, pcm, pcmSize);
-    return instance.retry.Decode(*instance.decoder, au, auSize, pcm, pcmSize);
+    return instance.retry.DecodeReplacing(*instance.decoder, au, auSize, pcm, pcmSize);
 }
 
 int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl, std::int32_t priority, std::uint32_t decode2) {

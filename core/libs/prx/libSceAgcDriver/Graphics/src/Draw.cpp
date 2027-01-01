@@ -4535,7 +4535,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             }
             if (depthLocations) {
                 RecordDepthSampleLocations(context, passCommands, *depthLocations);
-                Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
+                Recorder::CountBarriers(Recorder::CommandClass::Draw, 3);
                 recorder->Keep(depthLocations->keep);
             }
         };
@@ -6568,7 +6568,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     RecordSampleOrder(context, recording, reorderPass, reordered, false, reorderKept);
     if (depthLocations) {
         RecordDepthSampleLocations(context, commands, *depthLocations);
-        countBarrier(2);
+        countBarrier(3);
         reorderKept.push_back(depthLocations->keep);
     }
     if (recorded) {
