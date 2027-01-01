@@ -10,7 +10,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
-| `ANYPS5_DNS_OVERRIDE` | string | `core/libs/common/DnsOverride.cpp` |  | comma-separated `hostname=address` entries with an IPv4 address; a guest lookup of a name that matches an entry (exact, case-insensitive) returns that address without asking the host resolver, and other names use the host resolver; a malformed entry is ignored and logged once per library that reads the variable |
+| `ANYPS5_DNS_OVERRIDE` | string | `core/libs/common/DnsOverride.cpp` |  | comma-separated `hostname=address` entries with an IPv4 address; a guest lookup of a name that matches an entry (exact, case-insensitive) returns that address without asking the host resolver, page loads of libSceNKWebKit connect to it, and other names use the host resolver; a malformed entry is ignored and logged once per library that reads the variable |
 | `ANYPS5_GUEST_ENV_TEST_4C27` | string | `core/libs/tests/GuestEnvironment.cpp` |  | test variable that the guest environment test sets, copies and removes; not a product setting |
 | `ANYPS5_JOB_MANAGER_CASE` | string | `core/libs/tests/JobManagerReference.cpp` |  | selects the CPU fixture run by `tools/run_job_manager_reference.py` |
 | `ANYPS5_JOB_MANAGER_HOST` | presence | `core/libs/tests/JobManagerReference.cpp` |  | runs the reference adapter against the host fallback instead of the loaded guest module |
@@ -958,7 +958,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
-| `APS5_NET_DISCONNECTED` | presence | `core/libs/prx/libSceNetCtl/Export.cpp` |  | libSceNetCtl and the libSceNet route, DNS-server and interface queries report no connection; libSceHttp2 sends (`sceHttp2SendRequest`, and `sceHttp2SendRequestAsync` through its completion) fail with network error 0x80431063 without connecting; sockets are not affected |
+| `APS5_NET_DISCONNECTED` | presence | `core/libs/prx/libSceNetCtl/Export.cpp` |  | libSceNetCtl and the libSceNet route, DNS-server and interface queries report no connection; libSceHttp2 sends (`sceHttp2SendRequest`, and `sceHttp2SendRequestAsync` through its completion) fail with network error 0x80431063 without connecting; page loads of libSceNKWebKit from `http` and `https` addresses fail with "host not found" without connecting; sockets are not affected |
 
 ### libScePad
 

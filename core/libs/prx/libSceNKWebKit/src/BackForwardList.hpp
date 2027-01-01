@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,11 +22,27 @@ public:
     explicit BackForwardListItem(SessionItem state) : state(std::move(state)) {}
     BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL);
 
+    static bool AnyOf(const std::function<bool(const std::string& url)>& isWanted);
+
     std::optional<std::string> Address() const;
     std::optional<std::string> OriginalAddress() const;
 
     SessionItem state;
     std::weak_ptr<WebProcess> processWithCachedPage;
+
+private:
+    class Registration {
+    public:
+        explicit Registration(const BackForwardListItem& item);
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+        ~Registration();
+
+    private:
+        const BackForwardListItem& item;
+    };
+
+    const Registration registration{*this};
 };
 
 class BackForwardList final : public ObjectOf<ObjectType::BackForwardList> {
