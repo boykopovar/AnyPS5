@@ -22497,6 +22497,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--lease-blocks") {
             RunGuestAllocationTests();
             RunGuestLeaseWaitTests();
+            RunGuestPinWaiterTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--unused-viewport-depth") {
