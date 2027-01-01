@@ -513,7 +513,8 @@ struct Request::State {
     void Acquire() {
         Require(capacity->maximum > 0, "sceHttp2: a context with a negative request maximum is not implemented");
         const auto deadline = Deadline(settings.connectionWaitTimeout, 0);
-        while (!capacity->Acquire(std::min(deadline.at, Clock::now() + std::chrono::milliseconds(5)))) Check(deadline);
+        const auto slice = [&] { return std::clamp<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(deadline.at - Clock::now()).count(), 0, 5000); };
+        while (!capacity->Acquire(TimedWait::DeadlineNanos(static_cast<std::uint64_t>(slice())))) Check(deadline);
         acquired = true;
     }
 

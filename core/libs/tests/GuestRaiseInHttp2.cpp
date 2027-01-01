@@ -49,7 +49,7 @@ static int SlowLookup(const char*) {
 
 class Server {
 public:
-    explicit Server(bool headersFirst) : headersFirst(headersFirst) {
+    explicit Server(bool headersFirst, int clients = 1) : headersFirst(headersFirst), clients(clients) {
         listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         Require(listener != INVALID_SOCKET, "server socket failed");
         sockaddr_in address{};
@@ -74,6 +74,7 @@ public:
 
 private:
     const bool headersFirst;
+    const int clients;
     SOCKET listener = INVALID_SOCKET;
     std::uint16_t port = 0;
     std::thread worker;
@@ -83,6 +84,10 @@ private:
     }
 
     void Serve() const {
+        for (int served = 0; served < clients; ++served) ServeOne();
+    }
+
+    void ServeOne() const {
         const SOCKET client = accept(listener, nullptr, nullptr);
         if (client == INVALID_SOCKET && abandoned.load()) return;
         Require(client != INVALID_SOCKET, "server accept failed");
@@ -222,6 +227,19 @@ static void EndPausedRequest(bool term, int context, int request) {
     Require(sceKernelRemoveExceptionHandler(RaiseWhileBlocked::SigUsr1) == 0, "sceKernelRemoveExceptionHandler failed");
 }
 
+static void HoldSlot(std::string_view mode, int model, const std::string& url, int request) {
+    Answer();
+    const int holder = sceHttp2CreateRequestWithURL(model, "GET", url.c_str(), 0);
+    Require(holder > 0 && sceHttp2SendRequest(holder, nullptr, 0) == 0, "the request that holds the connection failed");
+    if (mode == "own-slot") DeleteInOwnHandler(mode, request);
+    else {
+        int result = -1;
+        RaiseWhileBlocked::Run([&] { result = sceHttp2SendRequest(request, nullptr, 0); }, [&] { Require(ReadBody(holder) == Body, "the body of the request that holds the connection is wrong"); });
+        Require(result == 0 && ReadBody(request) == Body, "the request that waited for a free connection lost its answer");
+    }
+    Require(sceHttp2DeleteRequest(holder) == 0, "sceHttp2DeleteRequest failed");
+}
+
 static void BlockCall(std::string_view mode, int request) {
     std::string received;
     if (mode == "body") {
@@ -247,11 +265,12 @@ static void BlockCall(std::string_view mode, int request) {
 }
 
 int main(int argc, char** argv) {
-    Require(argc == 2, "usage: lookup | reply | body | async | async-timeout | delete | term | own-lookup | own-reply | own-body");
+    Require(argc == 2, "usage: lookup | reply | body | async | async-timeout | slot | delete | term | own-lookup | own-reply | own-body | own-slot");
     const std::string_view mode = argv[1];
     const bool ends = mode == "delete" || mode == "term";
     const bool own = mode == "own-lookup" || mode == "own-reply" || mode == "own-body";
-    Require(ends || own || mode == "lookup" || mode == "reply" || mode == "body" || mode == "async" || mode == "async-timeout", "unknown mode");
+    const bool slot = mode == "slot" || mode == "own-slot";
+    Require(ends || own || slot || mode == "lookup" || mode == "reply" || mode == "body" || mode == "async" || mode == "async-timeout", "unknown mode");
     const std::uint32_t sdk = 0x13590001;
     std::memcpy(process.data() + 16, &sdk, sizeof(sdk));
     Require(ProcessParametersFixture::Install(process.data(), process.size()), "process parameters failed");
@@ -267,12 +286,13 @@ int main(int argc, char** argv) {
     Require(context > 0 && model > 0, "HTTP2 client failed");
     if (mode == "lookup" || mode == "own-lookup") Http2SetLookupHook_nid_no_patch(SlowLookup);
     {
-        const Server server(mode == "body" || mode == "own-body");
+        const Server server(mode == "body" || mode == "own-body", mode == "slot" ? 2 : 1);
         const std::string url = server.Url();
         const int request = sceHttp2CreateRequestWithURL(model, "GET", url.c_str(), 0);
         Require(request > 0, "sceHttp2CreateRequestWithURL failed");
         if (ends) EndPausedRequest(mode == "term", context, request);
         else if (own) DeleteInOwnHandler(mode, request);
+        else if (slot) HoldSlot(mode, model, url, request);
         else BlockCall(mode, request);
     }
     if (mode != "term") Require(sceHttp2Term(context) == 0, "sceHttp2Term failed");

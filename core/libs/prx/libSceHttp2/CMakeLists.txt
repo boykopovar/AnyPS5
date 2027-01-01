@@ -122,7 +122,7 @@ if(BUILD_TESTING)
         target_include_directories(guest_raise_in_http2_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_raise_in_http2_tests PRIVATE libSceHttp2 libSceNet libSceSsl libkernel libc ws2_32)
         configure_windows_unwind(guest_raise_in_http2_tests)
-        foreach(call IN ITEMS lookup reply body async async-timeout delete term own-lookup own-reply own-body)
+        foreach(call IN ITEMS lookup reply body async async-timeout slot delete term own-lookup own-reply own-body own-slot)
             add_test(NAME guest_raise_in_http2_${call} COMMAND guest_raise_in_http2_tests ${call})
             set_tests_properties(guest_raise_in_http2_${call} PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
