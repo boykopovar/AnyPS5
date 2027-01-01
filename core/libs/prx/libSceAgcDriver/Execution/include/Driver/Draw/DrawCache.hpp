@@ -163,6 +163,7 @@ struct RelocatableUserWord {
     std::vector<std::pair<std::int64_t, std::uint32_t>> reads;
     bool value = false;
     std::uint32_t high = 0;
+    std::uint32_t highMask = 0;
 };
 
 struct DrawRelocation {

@@ -64,6 +64,12 @@ struct DriverTestAccess {
         Driver::Get().drawRelocations.erase(identity);
         Driver::Get().drawAliases.erase(alias);
     }
+    static std::uint64_t DrawAliasKey(const QueueState& queue, const DrawRelocation& relocation) {
+        const ShaderRegistry empty;
+        std::uint64_t alias = 0;
+        static_cast<void>(Driver::drawRegisterKey(queue, empty, 1u, nullptr, nullptr, &relocation, &alias));
+        return alias;
+    }
 };
 
 }
@@ -135,9 +141,9 @@ void CalleeWordsAreKeyedByTheirCode() {
     Require(variant->calleeReads[0].second == 2u, "the callee was measured as " + std::to_string(variant->calleeReads[0].second) + " words, expected 2");
     const RelocatableUserWord word{0u, {{0, variant->calleeReads[0].second}}, false, High(FirstCallee.data())};
     bool readable = true;
-    const auto first = Driver::relocatedContentKey(word, Low(FirstCallee.data()), readable);
-    const auto second = Driver::relocatedContentKey(word, Low(SecondCallee.data()), readable);
-    const auto other = Driver::relocatedContentKey(word, Low(OtherCallee.data()), readable);
+    const auto first = Driver::relocatedContentKey(word, Low(FirstCallee.data()), word.high, readable);
+    const auto second = Driver::relocatedContentKey(word, Low(SecondCallee.data()), word.high, readable);
+    const auto other = Driver::relocatedContentKey(word, Low(OtherCallee.data()), word.high, readable);
     Require(readable, "a callee in mapped memory was reported unreadable");
     Require(first == second, "two copies of the same callee code at different addresses keyed differently");
     Require(first != other, "callees with different code keyed the same");
@@ -450,8 +456,8 @@ void PatchedStagesShareTheBindingsTheyDoNotChange() {
 void BufferValueWordsKeyByNothing() {
     const RelocatableUserWord word{4u, {}, true, 0u};
     bool readable = true;
-    const auto first = Driver::relocatedContentKey(word, 0x1000u, readable);
-    const auto second = Driver::relocatedContentKey(word, 0x2002u, readable);
+    const auto first = Driver::relocatedContentKey(word, 0x1000u, word.high, readable);
+    const auto second = Driver::relocatedContentKey(word, 0x2002u, word.high, readable);
     Require(readable && first == second, "a V# value word changed the relocated content key");
 }
 
@@ -529,9 +535,9 @@ void HighCalleeWordsLearnDeltaOffsets() {
     Require(DriverTestAccess::AliasedKey(Aliased) == Keyed && DriverTestAccess::AliasedKey(DonorAlias) == DonorKey, "the learned aliases did not record their draw keys");
 
     bool readable = true;
-    const auto donorKey = Driver::relocatedContentKey(words[0], Low(first), readable);
-    const auto movedKey = Driver::relocatedContentKey(words[0], Low(second), readable);
-    const auto changedKey = Driver::relocatedContentKey(words[0], Low(third), readable);
+    const auto donorKey = Driver::relocatedContentKey(words[0], Low(first), words[0].high, readable);
+    const auto movedKey = Driver::relocatedContentKey(words[0], Low(second), words[0].high, readable);
+    const auto changedKey = Driver::relocatedContentKey(words[0], Low(third), words[0].high, readable);
     Require(readable, "reads through a callee pointer moved above 4 GiB were reported unreadable");
     Require(donorKey == movedKey, "a callee moved above 4 GiB with identical contents keyed differently");
     Require(donorKey != changedKey, "changed contents behind a moved callee pointer keyed the same");
@@ -543,6 +549,83 @@ void HighCalleeWordsLearnDeltaOffsets() {
 
 }
 
+void SrtPointerWordsTrackLiveHighSlice() {
+    constexpr std::size_t BlockBytes = 0x4000, RunOffset = 0x20, RunWords = 8;
+    constexpr std::uint32_t StrideBits = 0x00200000u, UserBase = 0xcu;
+    auto* const block = static_cast<std::uint32_t*>(ArenaBlock(BlockBytes));
+    auto* const first = block + 0x1000 / sizeof(std::uint32_t);
+    Require(Low(first) != 0u, "the SRT block landed on a 4 GiB boundary");
+    const auto firstHigh = High(first);
+    Require(firstHigh != 0u && (firstHigh & 0xffff0000u) == 0u, "the SRT block high dword exceeded 16 bits");
+    for (std::size_t i = 0; i < RunWords; ++i) first[RunOffset / sizeof(std::uint32_t) + i] = 0xa5a50000u + static_cast<std::uint32_t>(i);
+
+    const auto makeCase = [&](std::uint32_t hiWord, std::uint32_t expectedMask, std::uint64_t key, std::uint64_t alias, std::uint64_t identity) {
+        DrawProgram program;
+        program.binary.stage = ShaderRecompiler::ShaderStage::Vertex;
+        program.userDataBase = UserBase;
+        program.userData = {Low(first), hiWord};
+        auto variant = Variant(std::make_shared<RecompileResult>());
+        variant->relocatableWords = 1u;
+        const auto addr = reinterpret_cast<std::uintptr_t>(first);
+        variant->runs = {{addr + RunOffset, addr + RunOffset + RunWords * sizeof(std::uint32_t)}};
+        variant->runBases = {0};
+        auto decode = std::make_shared<DrawDecode>();
+        decode->programs = {program};
+        auto entry = std::make_shared<DrawEntry>();
+        entry->decode = decode;
+        entry->stages = {{variant}};
+        DriverTestAccess::SetPendingRelocation(key, alias, identity, entry);
+        DriverTestAccess::LearnPendingRelocation(key);
+        const auto learned = DriverTestAccess::Relocation(identity);
+        Require(learned != nullptr && learned->words.size() == 1u, "the SRT pointer did not teach a relocation entry");
+        const auto& word = learned->words[0];
+        Require(word.reg == UserBase && !word.value && word.high == firstHigh && word.highMask == expectedMask, "the learned SRT word did not record the expected high dword and mask");
+        const std::vector<std::pair<std::int64_t, std::uint32_t>> expectedReads{{RunOffset, RunWords}};
+        Require(word.reads == expectedReads, "the learned SRT word baked the high dword into its read offset");
+
+        bool readable = true;
+        const auto keyFirst = Driver::relocatedContentKey(word, Low(first), firstHigh, readable);
+        Require(readable, "the learned SRT word was unreadable at its own high slice");
+
+        void* alt = nullptr;
+        const std::uintptr_t altHighCandidate = static_cast<std::uintptr_t>(firstHigh + 3u);
+        const auto altAddr = (altHighCandidate << 32u) | (reinterpret_cast<std::uintptr_t>(first) & 0xffffffffull);
+#ifdef _WIN32
+        const auto pageBase = altAddr & ~std::uintptr_t{0xffff};
+        const auto allocBytes = static_cast<std::size_t>((altAddr - pageBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0x1000u);
+        if (VirtualAlloc(reinterpret_cast<void*>(pageBase), allocBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != nullptr) alt = reinterpret_cast<void*>(altAddr);
+#else
+        const auto pageBase = altAddr & ~std::uintptr_t{0xfff};
+        const auto allocBytes = static_cast<std::size_t>((altAddr - pageBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0x1000u);
+        void* mapped = mmap(reinterpret_cast<void*>(pageBase), allocBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != MAP_FAILED && mapped == reinterpret_cast<void*>(pageBase)) alt = reinterpret_cast<void*>(altAddr);
+#endif
+        if (alt != nullptr) {
+            std::memcpy(static_cast<std::uint8_t*>(alt) + RunOffset, static_cast<const std::uint8_t*>(static_cast<const void*>(first)) + RunOffset, RunWords * sizeof(std::uint32_t));
+            const auto altHigh = static_cast<std::uint32_t>(altHighCandidate);
+            readable = true;
+            const auto keyAlt = Driver::relocatedContentKey(word, Low(first), altHigh, readable);
+            Require(readable && keyAlt == keyFirst, "the SRT word failed to match identical bytes at a different 4 GiB slice");
+
+            AgcDriver::QueueState queue;
+            queue.shader[UserBase] = Low(first);
+            queue.shader[UserBase + 1u] = (hiWord & ~expectedMask) | altHigh;
+            const auto liveAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
+            Require(liveAlias != 0u, "drawRegisterKey dropped the alias for an SRT pointer moved to a different 4 GiB slice");
+#ifdef _WIN32
+            VirtualFree(reinterpret_cast<void*>(pageBase), 0, MEM_RELEASE);
+#else
+            munmap(reinterpret_cast<void*>(pageBase), allocBytes);
+#endif
+        }
+
+        DriverTestAccess::Forget(key, alias, identity);
+    };
+
+    makeCase(firstHigh, 0xffffffffu, 0x53525431ull, 0x414c5431ull, 0x49443131ull);
+    makeCase(StrideBits | firstHigh, 0xffffu, 0x53525432ull, 0x414c5432ull, 0x49443232ull);
+}
+
 int main() {
     try {
         CalleeWordsAreKeyedByTheirCode();
@@ -552,6 +635,7 @@ int main() {
         ForwardedWordsExcludeEveryInterpretedWord();
         RelocatedStagesKeepTheirRegisteredViews();
         HighCalleeWordsLearnDeltaOffsets();
+        SrtPointerWordsTrackLiveHighSlice();
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;

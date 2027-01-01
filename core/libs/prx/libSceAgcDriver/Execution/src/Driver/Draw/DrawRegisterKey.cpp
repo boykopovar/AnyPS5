@@ -159,7 +159,16 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
         forEachKeyedUserWord(queue, allUserWords, [&](std::uint32_t offset, std::uint32_t value) {
             mixOther(offset);
             const auto word = std::find_if(relocation->words.begin(), relocation->words.end(), [&](const RelocatableUserWord& candidate) { return candidate.reg == offset; });
-            mixOther(word != relocation->words.end() ? relocatedContentKey(*word, value, readable) : value);
+            if (word != relocation->words.end()) {
+                std::uint32_t high = word->high;
+                if (word->highMask != 0) {
+                    const auto next = queue.shader.find(word->reg + 1);
+                    high = (next != queue.shader.end() ? next->second : 0u) & word->highMask;
+                }
+                mixOther(relocatedContentKey(*word, value, high, readable));
+            } else {
+                mixOther(value);
+            }
         });
         mixOther(deviceSerial);
     }
