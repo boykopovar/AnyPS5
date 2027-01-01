@@ -124,9 +124,10 @@ constexpr std::array<TargetFlag, 15> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
-constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics},
     {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
 }};
 
@@ -154,7 +155,7 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
 
 constexpr std::uint32_t HashedRecordHeaderFormat = 4u;
-static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
+static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion and PortableGraphicsMinimumRecordVersion with the recipe layout");
 
 bool readableFormat(std::uint32_t format) {
     return format >= PipelineInputsMinimumFormat && format <= PipelineInputsFormat;
@@ -485,7 +486,8 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
 
 std::string recordProblem(const RecordHeader& record) {
     if (!knownKind(record.kind)) return "incompatible: unknown record kind " + std::to_string(record.kind);
-    if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
+    const auto minimum = record.kind == static_cast<std::uint32_t>(PipelineInputKind::PortableGraphics) ? PortableGraphicsMinimumRecordVersion : PipelineInputsMinimumRecordVersion;
+    if (record.version < minimum) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(minimum);
     if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
     return {};
 }
@@ -1060,7 +1062,6 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
         if (kind != PipelineInputKind::PortableCompute &&
             kind != PipelineInputKind::PortableStage &&
             kind != PipelineInputKind::PortableGraphics) return;
-        if (kind == PipelineInputKind::PortableGraphics && record.header.version < PipelineInputsRecordVersion) return;
         Fields fields;
         PipelineInputId id{};
         if (!parseFields(record.payload, kind, fields).empty() ||
@@ -1257,7 +1258,7 @@ std::vector<std::byte> EncodePortableComputeInput(const PortableComputeInput& in
         {static_cast<std::uint32_t>(Request), compressRequest(input.request)},
     };
     if (!input.output.Empty()) fields.emplace_back(static_cast<std::uint32_t>(Output), identityBytes(input.output));
-    return EncodePipelineInputRecord(PipelineInputKind::PortableCompute, PipelineInputsBaseRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::PortableCompute, PipelineInputsRecordVersion, fields);
 }
 
 bool AppendPortableComputeInput(const std::filesystem::path& path, const PortableComputeInput& input) {
@@ -1378,7 +1379,7 @@ std::vector<std::byte> EncodePortableStageInput(const PortableStageInput& input)
         {static_cast<std::uint32_t>(Request), compressRequest(input.request)},
     };
     if (!input.output.Empty()) fields.emplace_back(static_cast<std::uint32_t>(Output), identityBytes(input.output));
-    return EncodePipelineInputRecord(PipelineInputKind::PortableStage, PipelineInputsBaseRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::PortableStage, PipelineInputsRecordVersion, fields);
 }
 
 bool AppendPortableStageInput(const std::filesystem::path& path, const PortableStageInput& input) {
@@ -1610,7 +1611,7 @@ std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& re
         {static_cast<std::uint32_t>(Output), identityBytes(request.output)},
         {static_cast<std::uint32_t>(Build), std::move(build.out)},
     }};
-    return EncodePipelineInputRecord(PipelineInputKind::Request, PipelineInputsBaseRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::Request, PipelineInputsRecordVersion, fields);
 }
 
 std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute) {
@@ -1621,7 +1622,7 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
         {static_cast<std::uint32_t>(PushConstants), rawBytes(static_cast<std::uint8_t>(compute.pushConstants ? 1u : 0u))},
         {static_cast<std::uint32_t>(Output), identityBytes(compute.output)},
     }};
-    return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsBaseRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
 std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe) {
@@ -1660,7 +1661,7 @@ std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& 
         {static_cast<std::uint32_t>(RecipeFormat), rawBytes(graphics.recipeFormat)},
         {static_cast<std::uint32_t>(Recipe), graphics.recipe},
     }};
-    return EncodePipelineInputRecord(PipelineInputKind::Graphics, PipelineInputsBaseRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::Graphics, PipelineInputsRecordVersion, fields);
 }
 
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
@@ -1716,13 +1717,9 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     try {
         scan = scanFile(path, 0, [&](const ScannedRecord& record) {
             ++contents.records;
-            const auto kind = static_cast<PipelineInputKind>(record.header.kind);
-            if (kind == PipelineInputKind::PortableGraphics && record.header.version < PipelineInputsRecordVersion) {
-                if (record.header.version < PipelineInputsMinimumRecordVersion) return badRecord(recordProblem(record.header));
-                return skipped("incompatible: portable graphics record version " + std::to_string(record.header.version));
-            }
             if (!hold(RecordBookkeepingBytes)) return badRecord(holdLimitReason);
             if (const auto problem = recordProblem(record.header); !problem.empty()) return badRecord(problem);
+            const auto kind = static_cast<PipelineInputKind>(record.header.kind);
             Fields fields;
             if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return badRecord(problem);
             PipelineInputId id{};

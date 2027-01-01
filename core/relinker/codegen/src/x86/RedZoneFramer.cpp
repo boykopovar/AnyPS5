@@ -1468,6 +1468,18 @@ void frameSegment(
         std::int64_t allocation = 0;
         if (!rbpPrologue && p < body.size())
             if (const auto adjustment = rspAdjustment(at(p), body[p]); adjustment && *adjustment < 0) { allocation = -*adjustment; ++p; }
+        std::optional<std::int64_t> frameBytes;
+        if (rbpPrologue) frameBytes = 8 * static_cast<std::int64_t>(pushed.size());
+        for (std::size_t k = 0; !rbpPrologue && k < body.size(); ++k) {
+            const auto move = quadRegisterMove(at(k), body[k]);
+            if (!move || move->Destination != kRegRbp || move->Source != kRegRsp) continue;
+            std::int64_t bytes = 0;
+            auto next = k + 1;
+            for (; next < body.size() && pushedRegister(at(next), body[next]); ++next) bytes += 8;
+            if (next < body.size())
+                if (const auto adjustment = rspAdjustment(at(next), body[next]); adjustment && *adjustment < 0) bytes -= *adjustment;
+            frameBytes = std::min(frameBytes.value_or(bytes), bytes);
+        }
         std::vector<std::uint8_t> expected(pushed.begin(), pushed.end());
         if (rbpPrologue) expected.insert(expected.begin(), kRegRbp);
         const auto popsBefore = [&](const std::size_t k) -> std::optional<std::size_t> {
@@ -1511,7 +1523,7 @@ void frameSegment(
                 if (flow == ControlFlowKind::Call || flow == ControlFlowKind::IndirectCall) { leaf = false; break; }
                 if (frees.contains(k)) continue;
                 const auto use = memoryUse(code, insn);
-                if (use.RbpBased && rbpPrologue && use.RbpDisp < -static_cast<std::int64_t>(8 * pushed.size())) redZone = true;
+                if (use.RbpBased && frameBytes && use.RbpDisp < -*frameBytes) redZone = true;
                 if (use.RspBased && use.RspDisp < 0) redZone = true;
                 if (reason != nullptr) continue;
                 if (code[insn.Info.OpcodeOffset] == 0xc9 || code[insn.Info.OpcodeOffset] == 0xc8) { reason = "leave or enter"; continue; }

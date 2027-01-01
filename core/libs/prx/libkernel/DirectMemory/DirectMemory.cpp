@@ -797,6 +797,9 @@ void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
     if (it == g_directMappings.end() || it->first >= end) return;
+#if defined(__linux__)
+    GuestWriteWatch::GuestWriteWatchHandOverWrites_nid_postfix(start, end - start);
+#endif
     const auto headPhys = it->second.phys + (start - it->first);
     if (it->first < start) SplitPhysicalSpan(headPhys);
     const auto& [lastBase, last] = *std::prev(g_directMappings.lower_bound(end));
@@ -2912,6 +2915,18 @@ bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::u
         return true;
     }
     return false;
+}
+
+extern "C" bool KernelDirectReadWriteView_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, std::uint64_t* offset) {
+    std::uintptr_t first = 0;
+    if (!QueryNextDirectMapping(address, std::numeric_limits<std::uintptr_t>::max(), &first, end, offset) || first != address) return false;
+    for (auto cursor = address; cursor < *end;) {
+        std::uintptr_t start = 0, stop = 0;
+        int prot = 0;
+        if (!GuestMapRange(cursor, &start, &stop, &prot) || prot != 0x33) return false;
+        cursor = stop;
+    }
+    return true;
 }
 
 bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end) {

@@ -8,7 +8,7 @@
 
 ## change [Navigation helpers]
 
-- [Navigation helpers](../../../core/libs/prx/libSceNKWebKit/src/NavigationHelpers.cpp) (libSceNKWebKit) - `WKNavigationActionShouldPerformDownload` and `WKNavigationResponseCanShowMIMEType` answer the default object values (`false` and `true`): the policy question of a page load never stands for a download, and no load that can run asks about a response.
+- [Navigation helpers](../../../core/libs/prx/libSceNKWebKit/src/NavigationHelpers.cpp) (libSceNKWebKit) - `WKNavigationActionShouldPerformDownload` answers the default object value `false`: the policy question of a page load never stands for a download.
 
 ## change [Connection message posting and client configuration]
 
@@ -20,4 +20,4 @@
 
 ## add Functional
 
-- [Context clients](../../../core/libs/prx/libSceNKWebKit/src/ContextClients.cpp) (libSceNKWebKit) - nothing passes between a title and a bundle, so the message callbacks of the bundle client are accepted and never called, and the user data it returns is released unread. The redirect callbacks of the history client are never called either, because no load that can run is redirected. Links a title adds when `populateVisitedLinks` asks for them change nothing on a page. Follows [WebProcessPool.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebKit/UIProcess/WebProcessPool.cpp) and was compared case by case with upstream 613.1.17 built for PC. Closes when: compared with a console module.
+- [Context clients](../../../core/libs/prx/libSceNKWebKit/src/ContextClients.cpp) (libSceNKWebKit) - nothing passes between a title and a bundle, so the message callbacks of the bundle client are accepted and never called, and the user data it returns is released unread. The client redirect callback of the history client is never called either, because neither a script nor a `Refresh` header can redirect a page. Links a title adds when `populateVisitedLinks` asks for them change nothing on a page. Follows [WebProcessPool.cpp](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebKit/UIProcess/WebProcessPool.cpp) and was compared case by case with upstream 613.1.17 built for PC. Closes when: compared with a console module.
