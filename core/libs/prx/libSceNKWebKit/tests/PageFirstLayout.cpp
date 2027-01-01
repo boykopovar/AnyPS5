@@ -113,7 +113,7 @@ void AddSheets(PageFiles& files, std::vector<DocumentFile> found) {
         if (request.kind != FileKind::Sheet) std::abort();
         const SheetUse use{{}, {}, request.owner, request.isInactive, request.isAlternate};
         const auto address = EncodeUtf8(Dom::UnitsOf(request.url.impl));
-        files.Add(std::move(request), address)->uses.push_back(use);
+        files.Add(std::move(request), address, nullptr)->uses.push_back(use);
     }
 }
 
