@@ -501,8 +501,8 @@ void WakeUpRunLoop(RunLoop& loop) {
     WakeUp(loop);
 }
 
-void StartMainRunLoopTimer(VoidFunction& function) {
-    DispatchAfter<DispatchTimer>(mainRunLoop, 0, &function, __func__);
+void StartMainRunLoopTimer(VoidFunction& function, double delay) {
+    DispatchAfter<DispatchTimer>(mainRunLoop, delay, &function, __func__);
 }
 
 }  // namespace NKWebKit::WtfAbi

@@ -37,6 +37,7 @@ struct PageFile {
     std::string multipartEnd;
     std::string multipartTail;
     std::size_t multipartEnds{};
+    std::size_t untoldBytes{};
     int redirects{};
     bool isCrossOrigin{};
     bool hasOpaqueOrigin{};

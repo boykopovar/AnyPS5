@@ -462,6 +462,7 @@ private:
     void webPageRedirectFile(const Load& load, const File& file, const HttpResponse& response);
     void webPageReceiveFileData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);
     void webPageReceiveMultipartData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);
+    void webPageTellFileData(const Load& load, const File& file);
     void webPageEndFile(const Load& load, const File& file, bool hasFailed);
     void webPageReadSheet(const Load& load, const PageFile& file, SheetUse use);
     void webPageReadSheetText(const Load& load, const std::u16string& text, const WtfAbi::URL& base, const std::u16string& charset, const SheetUse& use);

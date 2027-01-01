@@ -160,6 +160,7 @@
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
+#include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/SheetImports.hpp"
 #include "prx/libSceNKWebKit/src/UnitText.hpp"
@@ -178,6 +179,7 @@ constexpr int kMaximumRedirects = 20;
 constexpr int kFirstErrorStatus = 400;
 constexpr std::uint32_t kSdkVersion500 = 0x05000000;
 constexpr std::string_view kNullOrigin = "nullOrigin";
+constexpr double kLongestHoldOfImageData = 0.5;
 
 [[noreturn]] void Stop(const std::string& reason) {
     NotImplemented_nid_no_patch((std::string(kPageLoad) + ": " + reason).c_str());
@@ -563,9 +565,30 @@ void PageLoader::webPageRedirectFile(const Load& load, const File& file, const H
 
 void PageLoader::webPageReceiveFileData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes) {
     if (file->request.kind == FileKind::Sheet) file->bytes.insert(file->bytes.end(), bytes.begin(), bytes.end());
+    const bool startsHold = !file->untoldBytes && !bytes.empty() && file->request.kind == FileKind::Image;
+    file->untoldBytes += bytes.size();
+    if (!file->multipartEnd.empty()) {
+        webPageTellFileData(load, file);
+        return webPageReceiveMultipartData(load, file, bytes);
+    }
+    if (!startsHold) return;
+    FireTimerOnMainRunLoop([link = std::weak_ptr(link), waitingLoad = std::weak_ptr(load), waitingFile = std::weak_ptr(file)] {
+        const auto target = link.lock();
+        const auto currentLoad = waitingLoad.lock();
+        const auto currentFile = waitingFile.lock();
+        if (!target || !currentLoad || !currentFile || !target->page) return;
+        const auto protectedPage = Retained<Page>::Share(target->page);
+        protectedPage->loader->postToWebPage([currentLoad, currentFile](PageLoader& webPage) {
+            if (!currentFile->isDone) webPage.webPageTellFileData(currentLoad, currentFile);
+        });
+    }, kLongestHoldOfImageData);
+}
+
+void PageLoader::webPageTellFileData(const Load& load, const File& file) {
+    const auto length = std::exchange(file->untoldBytes, 0);
+    if (!length) return;
     load->progress.SetRequests(load->files->HeldBy());
-    if (const auto progress = load->progress.Receive(file->identifier, bytes.size()); progress && !load->files->isFinished) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
-    if (!file->multipartEnd.empty()) webPageReceiveMultipartData(load, file, bytes);
+    if (const auto progress = load->progress.Receive(file->identifier, length); progress && !load->files->isFinished) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
 }
 
 void PageLoader::webPageReceiveMultipartData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes) {
@@ -584,6 +607,7 @@ void PageLoader::webPageReceiveMultipartData(const Load& load, const File& file,
 
 void PageLoader::webPageEndFile(const Load& load, const File& file, bool hasFailed) {
     const bool wasTracked = file->isTracked;
+    if (!hasFailed) webPageTellFileData(load, file);
     load->progress.Complete(file->identifier);
     file->hasFailed = hasFailed;
     auto uses = std::exchange(file->uses, {});
