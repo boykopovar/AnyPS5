@@ -181,6 +181,7 @@ void APS5_VABI _ZN7WebCore11ContentTypeC1EON3WTF6StringE(ContentType* self, Stri
 void APS5_VABI _ZN7WebCore11ContentTypeC1ERKN3WTF6StringE(ContentType* self, const String* type) {
     ContentType* const contentType = RequireContentType(self);
     StringImpl* const sourceImpl = ReadGuest(&RequireString(type)->impl, __func__);
+    if (sourceImpl) static_cast<void>(ReadGuest(&sourceImpl->refCount, __func__));
     String sourceRef;
     sourceRef.impl = sourceImpl;
     String copy(sourceRef);
