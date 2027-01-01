@@ -55,6 +55,22 @@ static std::int64_t Receive(int descriptor, int flags) {
     return g_net ? sceNetRecv(descriptor, &byte, 1, flags) : recv_nid_postfix(descriptor, &byte, 1, flags);
 }
 
+static std::int64_t ReceiveFrom(int descriptor) {
+    char byte = 0;
+    return g_net ? sceNetRecvfrom(descriptor, &byte, 1, 0, nullptr, nullptr) : recvfrom_nid_postfix(descriptor, &byte, 1, 0, nullptr, nullptr);
+}
+
+static std::int64_t ReceiveMessage(int descriptor) {
+    char byte = 0;
+    NetIovec vector{};
+    vector.base = &byte;
+    vector.length = 1;
+    NetMsghdr message{};
+    message.iov = &vector;
+    message.iov_length = 1;
+    return g_net ? sceNetRecvmsg(descriptor, &message, 0) : recvmsg_nid_postfix(descriptor, reinterpret_cast<GuestMsghdr*>(&message), 0);
+}
+
 static bool ReceiveFails(int descriptor, int flags, int error) {
     return Receive(descriptor, flags) < 0 && LastError() == error;
 }
@@ -92,6 +108,8 @@ static void CheckUnconnected() {
     const int socket = Open();
     Require(ReceiveFails(socket, 0, NotConnected));
     Require(ReceiveFails(socket, DontWait, NotConnected));
+    Require(ReceiveFrom(socket) < 0 && LastError() == NotConnected);
+    Require(ReceiveMessage(socket) < 0 && LastError() == NotConnected);
     Close(socket);
 }
 

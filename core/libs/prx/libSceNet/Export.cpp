@@ -1350,6 +1350,9 @@ int wait_for_datagram(const Sock& socket, std::chrono::steady_clock::time_point 
 
 #ifdef _WIN32
 int await_connection(int s, const Sock& socket, int flags, std::chrono::steady_clock::time_point started) {
+    if (!socket.connectAttempted && !socket.aborted) {
+        return (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0 ? RECEIVE_NOTHING : NET_ENOTCONN;
+    }
     if (!socket.connectPending && !socket.connectRefused) return 0;
     const int timeout = socket.native->receiveTimeout;
     const auto deadline = timeout > 0
