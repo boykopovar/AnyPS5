@@ -615,10 +615,18 @@ void SrtPointerWordsTrackLiveHighSlice() {
                 alt = reinterpret_cast<void*>(altAddr);
             }
 #else
+#ifdef MAP_FIXED_NOREPLACE
+            constexpr int fixed = MAP_FIXED_NOREPLACE;
+#else
+            constexpr int fixed = 0;
+#endif
             const auto candidateBase = altAddr & ~std::uintptr_t{0xfff};
             const auto candidateBytes = static_cast<std::size_t>((altAddr - candidateBase) + RunOffset + RunWords * sizeof(std::uint32_t) + 0x1000u);
-            void* mapped = mmap(reinterpret_cast<void*>(candidateBase), candidateBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-            if (mapped != MAP_FAILED && mapped == reinterpret_cast<void*>(candidateBase)) alt = reinterpret_cast<void*>(altAddr);
+            void* mapped = mmap(reinterpret_cast<void*>(candidateBase), candidateBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
+            if (mapped != MAP_FAILED) {
+                if (mapped == reinterpret_cast<void*>(candidateBase)) alt = reinterpret_cast<void*>(altAddr);
+                else munmap(mapped, candidateBytes);
+            }
 #endif
             if (alt != nullptr) {
                 altHighCandidate = candidateHigh;
