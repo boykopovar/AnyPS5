@@ -1365,6 +1365,7 @@ int main() try {
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
+    CheckRecordedOptionalTarget("sharedBdaSpanLookup", &ShaderRecompiler::SpirvTarget::sharedBdaSpanLookup);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckRecordedOptionalTarget("laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics);
     CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);

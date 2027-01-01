@@ -16187,7 +16187,7 @@ void verifyBdaReadFallbackFunctions() {
     alignas(256) static std::array<std::uint32_t, 32> output{};
     const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
     const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 0u, 0u, static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 128u, 0x01016facu};
-    const auto compile = [&](std::uint32_t loads, bool barrier, bool coherent, std::uint32_t stride) -> SharedSpirv::Lease {
+    const auto compile = [&](std::uint32_t loads, bool barrier, bool coherent, std::uint32_t stride, bool shared) -> SharedSpirv::Lease {
         std::vector<std::uint32_t> code{0x7e020200u, 0x7e040201u};
         for (std::uint32_t load = 0; load < loads; ++load) {
             code.push_back(0xdc308000u | (coherent ? 0x10000u : 0u) | (stride * load + 4u));
@@ -16206,6 +16206,7 @@ void verifyBdaReadFallbackFunctions() {
         request.target.vulkanVersion = 0x00401000u;
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = 32;
+        request.target.sharedBdaSpanLookup = shared;
         request.target.bdaAbiVersion = BdaAbi::Version;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
@@ -16214,11 +16215,12 @@ void verifyBdaReadFallbackFunctions() {
         request.useCache = false;
         return Recompile(request).spirv.Words();
     };
-    for (const bool barrier : {false, true}) {
+    for (const auto& [barrier, shared] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
         for (const bool coherent : {false, true}) {
-            const auto one = compile(1u, barrier, coherent, 32u);
-            const auto five = compile(5u, barrier, coherent, 32u);
-            const auto adjacent = compile(5u, barrier, coherent, 4u);
+            const bool split = coherent || !shared;
+            const auto one = compile(1u, barrier, coherent, 32u, shared);
+            const auto five = compile(5u, barrier, coherent, 32u, shared);
+            const auto adjacent = compile(5u, barrier, coherent, 4u, shared);
             std::map<std::uint32_t, std::string> names;
             std::map<std::string, std::uint32_t> definitions;
             const auto reader = std::string("read_bda_dword_bytes_stop") + (coherent ? "_coherent" : "");
@@ -16239,6 +16241,10 @@ void verifyBdaReadFallbackFunctions() {
             std::size_t lookupFaults = 0;
             std::size_t lookupVariables = 0;
             std::size_t readerLookups = 0;
+            std::size_t spanLookups = 0;
+            std::size_t spanFaults = 0;
+            std::size_t spanLoops = 0;
+            std::size_t spanLoopsKept = 0;
             std::map<std::uint32_t, std::uint32_t> roots;
             const auto root = [&](std::uint32_t pointer) {
                 const auto found = roots.find(pointer);
@@ -16275,23 +16281,30 @@ void verifyBdaReadFallbackFunctions() {
                 if (op == spv::OpFunctionCall && function == "get_bda_pointer" && names[five[cursor + 3]] == "record_bda_fault") ++lookupFaults;
                 if (op == spv::OpVariable && function == "get_bda_pointer") ++lookupVariables;
                 if (op == spv::OpFunctionCall && function == reader && names[five[cursor + 3]] == "get_bda_pointer") ++readerLookups;
+                if (op == spv::OpFunctionCall && function == span && names[five[cursor + 3]].ends_with("_bda_pointer")) ++spanLookups;
+                if (op == spv::OpFunctionCall && function == span && names[five[cursor + 3]] == "record_bda_fault") ++spanFaults;
+                if (op == spv::OpLoopMerge && function == span) {
+                    ++spanLoops;
+                    if ((five[cursor + 3] & spv::LoopControlDontUnrollMask) != 0u) ++spanLoopsKept;
+                }
                 if (op == spv::OpLoopMerge && function == reader) {
                     ++readerLoops;
                     if ((five[cursor + 3] & spv::LoopControlDontUnrollMask) != 0u) ++readerLoopsKept;
                 }
                 cursor += length;
             }
-            require(definitions["record_bda_fault"] == 1u && definitions[reader] == 1u && definitions[span] == 1u, "BDA read functions: the fault, byte read and span read functions are not defined");
+            require(definitions["record_bda_fault"] == 1u && definitions.contains(reader) == split && definitions[span] == 1u, "BDA read functions: the fault, byte read and span read functions are not defined");
             require(definitions[loader] == 1u && loaderLoads == 4u && loaderCalls == 0u, "BDA read functions: the span load function does not hold the four in-place loads and nothing else");
-            require(spanLoads == 0u && spanLoaderCalls == 1u, "BDA read functions: a span read function loads in place itself");
+            require(spanLoads == (split ? 0u : 1u) && spanLoaderCalls == 1u, "BDA read functions: a span read function loads its span in place itself");
+            require(split || (spanLookups == 1u && spanFaults == 1u && spanLoops == 1u && spanLoopsKept == 1u), "BDA read functions: a span read function copies its page-table lookup or its fault record");
             for (const auto& [name, count] : definitions) require(count == 1u, "BDA read functions: a function is defined twice");
             require(faultClaims == 1u, "BDA read functions: a fault is recorded outside record_bda_fault");
             require(mainLookups == 0u, "BDA read functions: a read site looks up its bytes inline");
-            require(readerLoads[coherent] == 1u && readerLoads[!coherent] == 0u, "BDA read functions: the byte loads do not keep the access's coherence");
+            require(readerLoads[coherent] == (split ? 1u : 0u) && readerLoads[!coherent] == 0u, "BDA read functions: the byte loads do not keep the access's coherence");
             require(lookupFaults <= 4u, "BDA read functions: the page-table lookup records its faults from more than 4 call sites");
             require(lookupVariables == 0u, "BDA read functions: the page-table lookup keeps its search bounds in function variables");
-            require(readerLookups == 1u, "BDA read functions: the byte read does not look up its bytes once, in a loop");
-            require(readerLoops == 1u && readerLoopsKept == 1u, "BDA read functions: the byte loop may be unrolled, which copies its page-table lookup once per byte");
+            require(!split || readerLookups == 1u, "BDA read functions: the byte read does not look up its bytes once, in a loop");
+            require(!split || (readerLoops == 1u && readerLoopsKept == 1u), "BDA read functions: the byte loop may be unrolled, which copies its page-table lookup once per byte");
             require(mainProbes == 0u, "BDA read functions: a read site probes or reads bytes outside its span read function");
             require(spanCalls == 5u, "BDA read functions: a read site does not call its span read function once");
             require(five.size() - one.size() < 4u * 150u, "BDA read functions: a read site takes 150 SPIR-V words or more");

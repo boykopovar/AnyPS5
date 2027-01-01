@@ -122,6 +122,7 @@ struct Case {
     bool fault = false;
     bool wrappedIndex = false;
     std::uint32_t oob = 0;
+    std::uint32_t mappedLanes = 0;
 };
 
 constexpr Case Cases[]{
@@ -176,6 +177,9 @@ bool HasVectorSpan(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t mas
 void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t components, std::uint32_t wave, bool coherent, bool barrier, const Case& test, bool checkSpan) {
     std::vector<std::uint32_t> expected(TotalBytes / 4u, Guard);
     for (std::size_t index = 0; index < OutputBase / 4u; ++index) expected[index] = 0x52000000u + static_cast<std::uint32_t>(index) * 0x00010203u;
+    if (test.mappedLanes != 0u) {
+        for (std::size_t index = (OutputBase + Threads * 16u) / 4u; index < expected.size(); ++index) expected[index] = 0x52000000u + static_cast<std::uint32_t>(index) * 0x00010203u;
+    }
     expected[0] = test.records;
     expected[1] = test.stride != 0u ? 0x01016facu | test.oob << 28u : 0x31016facu;
     std::memcpy(guest.Data(), expected.data(), TotalBytes);
@@ -198,11 +202,30 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
     request.useCache = false;
     const auto shader = ShaderRecompiler::Recompile(request);
     if (checkSpan) Require(HasVectorSpan(shader.spirv, (1u << components) - 1u), "runtime buffer vector load was split into one span lookup per component");
-    device.Dispatch(shader, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device.WaitIdle();
+    if (test.mappedLanes == 0u) {
+        device.Dispatch(shader, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    } else {
+        StderrCapture log;
+        std::string message;
+        try {
+            device.Dispatch(shader, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            device.WaitIdle();
+        } catch (const std::runtime_error& error) {
+            message = error.what();
+        }
+        message += log.Finish();
+        constexpr std::string_view Marker = "BDA access failed: address=0x";
+        const auto report = message.find(Marker);
+        Require(report != std::string::npos, "runtime buffer spans: a lane past the mapped memory raised no fault");
+        const auto address = std::strtoull(message.c_str() + report + Marker.size(), nullptr, 16);
+        Require(address >= descriptor + TotalBytes && address < descriptor + TotalBytes + (Threads - test.mappedLanes) * 16u, "runtime buffer spans: the fault names an address that no refused lane read");
+        Require(message.find("instruction=0x1c bytes=1 ", report) != std::string::npos, "runtime buffer spans: the fault names another instruction or width");
+    }
     if (test.fault) return;
     for (std::uint32_t lane = 0; lane < Threads; ++lane) {
         if (test.masked && (lane & 1u) != 0u) continue;
+        if (test.mappedLanes != 0u && lane >= test.mappedLanes) continue;
         for (std::uint32_t component = 0; component < components; ++component) {
             const std::uint32_t offset = (test.wrappedIndex ? 0xfffffff8u : test.wrap ? 0xfffffffcu : test.stride != 0u ? 0u : lane * 16u) + component * 4u;
             std::uint32_t value = 0;
@@ -253,6 +276,16 @@ int main(int argc, char** argv) {
             const auto written = std::ranges::count_if(output, [](std::uint32_t value) { return value != Guard; });
             Require(written == 0, "runtime buffer spans: " + std::string(test.name) + (barrier ? " barrier" : "") + " faulting lanes still wrote " + std::to_string(written) + " output dwords");
             std::puts("runtime buffer span fault preserves unmapped address, instruction and byte width and keeps the faulting lanes from writing");
+            return 0;
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--mixed") {
+            for (const auto wave : {32u, 64u}) {
+                for (const std::uint32_t shift : {0u, 1u, 2u, 3u}) {
+                    const Case test{"lanes past the mapped memory", TotalBytes - 21u * 16u - shift, Threads * 16u, false, false, 0, false, false, false, 0, 21u};
+                    Run(*device, guest, components, wave, false, false, test, false);
+                }
+            }
+            std::puts("runtime buffer spans keep the values of mapped lanes beside refused lanes of the same wave");
             return 0;
         }
         const auto selectedWave = argc > 3 ? static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10)) : 0u;
