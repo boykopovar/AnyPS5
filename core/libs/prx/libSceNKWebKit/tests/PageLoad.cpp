@@ -638,6 +638,36 @@ settled active 'H/x%20y#part' prov - comm 'H/base' pend - title 'gone' prog 1.00
         scene.Turn();
         Require(ListText(scene.page) == "1/0 back 'H/3' '3' 'H/3'");
     }
+    {
+        Scene scene("page of a failed load that stops");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        scene.hooks[Fail] = [](Scene& failed) {
+            ListenToAlternateNavigation(failed);
+            LoadAlternate(failed, "<title>error</title><script>x()</script>", "https://example.test/error", "https://example.test/1");
+        };
+        scene.Load("<title>1</title>", "https://example.test/1");
+        Require(Stopped(&RunUntilIdle) == "NKWebKit page load: a document with the element script not implemented");
+        LoadAlternate(scene, "<title>2</title>", "https://example.test/2", "https://example.test/2");
+        scene.Turn();
+        Require(PageText(scene.page).starts_with("active 'H/2' prov - comm 'H/2' pend - title '2'"));
+        Require(ListText(scene.page) == "0/0 'H/2' '2' 'H/2'");
+    }
+    {
+        Scene scene("page of a failed load that is cancelled");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        scene.hooks[Fail] = [](Scene& failed) {
+            ListenToAlternateNavigation(failed);
+            LoadAlternate(failed, "<title>error</title>", "https://example.test/error", "https://example.test/1");
+            WKPageStopLoading(failed.page);
+        };
+        scene.Load("<title>1</title>", "https://example.test/1");
+        scene.Turn();
+        LoadAlternate(scene, "<title>2</title>", "https://example.test/2", "https://example.test/2");
+        scene.Turn();
+        Require(ListText(scene.page) == "0/0 -");
+    }
 }
 
 void TestBackForwardList() {
