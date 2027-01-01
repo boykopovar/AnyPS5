@@ -282,7 +282,6 @@ void TestNeedsOverPieces() {
         }
         return "";
     };
-    const bool is613 = ProgramWebKitVersion() == WebKitVersion::V613;
     Require(stop({"<video>", "<p>", "</p>", "<source>", "x"}) == "3 element video");
     Require(stop({"<audio><p>", "<source>", "</p></audio>", "<source>"}).empty());
     Require(stop({"<audio>", "<source>"}) == "1 element audio");
@@ -302,8 +301,8 @@ void TestNeedsOverPieces() {
     Require(stop({"<p>x", "<body class=a>", "<body background=x>"}).empty());
     Require(stop({"<table>", "<tr>", "<embed src=x>"}) == "2 element embed");
     Require(stop({"<template>", "<embed src=x>", "</template>", "<embed>"}).empty());
-    Require(stop({"<form>", "</form>", "<input type=hidden>", "<input>"}) == (is613 ? "" : "3 element form"));
-    Require(stop({"<button>", "</button>", "<form>"}) == (is613 ? "" : "2 element form"));
+    Require(stop({"<form>", "</form>", "<input type=hidden>", "<input>"}).empty());
+    Require(stop({"<button>", "</button>", "<form>"}).empty());
     Require(stop({"<form><b>", "</b></form>", "<frameset>", "</frameset>"}).empty());
     Require(stop({"<p>", "<audio src=x></audio><frameset>"}) == "1 element audio");
     Require(stop({"<b background=x><p>", "x</b>", "y"}).empty());

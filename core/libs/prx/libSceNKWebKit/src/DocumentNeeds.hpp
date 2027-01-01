@@ -26,8 +26,6 @@ struct UncheckedElements {
 
     std::vector<Dom::Ref<Dom::Element>> elements;
     std::unordered_set<const Dom::Element*> waiting;
-    bool hasForm = false;
-    bool hasControl = false;
 };
 
 void CheckStyle(std::u16string_view style, const std::string& caller);

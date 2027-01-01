@@ -1136,6 +1136,15 @@ void TestNeedsThatDifferByVersion() {
         {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
         {"<svg><path><animate attributeName=cursor values='/*;url(#a),auto'/></path></svg>", webKit610, "the style text url("},
         {"<form action=x><input type=hidden></form>", none, nullptr},
+        {"<form><input></form>", none, nullptr},
+        {"<form><button></button></form>", none, nullptr},
+        {"<form><textarea></textarea></form>", none, nullptr},
+        {"<select></select><form></form>", none, nullptr},
+        {"<form action=x method=post><input autofocus required value=v><input type=password value=p><input type=file><input type=checkbox checked><input type=submit><select><option>b</select></form>", none, nullptr},
+        {"<form id=a></form><input form=a><button form=a></button><fieldset><legend>l</legend><input></fieldset><output form=a></output>", none, nullptr},
+        {"<form action=http://one.test/x><input type=email list=d><datalist id=d><option>q</datalist><input type=date><input type=color><input type=range></form>", none, nullptr},
+        {"<table><form><tr><td><input></table></form><form><form><input></form>", none, nullptr},
+        {"<form method=dialog><button autofocus>x</button></form><dialog open><form><input></form></dialog>", none, nullptr},
     };
     for (const auto version : {webKit610, webKit613, webKit616}) {
         const ProgramOf program(version);
@@ -1162,16 +1171,6 @@ void TestNeedsThatDifferByVersion() {
         scene.Load(("<title>yes</title><table><tr><td><" + parent + "><template shadowrootmode=open></template>").c_str());
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
-    }
-}
-
-void TestFormControlsOutsideWebKit613() {
-    for (const std::uint32_t version : {0x05500000, 0x09000000}) {
-        const ProgramOf program(version);
-        for (const auto* html : {"<form><input></form>", "<form><button></button></form>", "<form><textarea></textarea></form>", "<select></select><form></form>"}) {
-            Scene scene(html);
-            ExpectEvents(StoppedWhileShown([&] { scene.Load(html); }), "NKWebKit page load: a document with the element form not implemented", __LINE__);
-        }
     }
 }
 
@@ -7133,7 +7132,6 @@ int main() {
     TestTitles();
     TestDocumentsThatStop();
     TestNeedsThatDifferByVersion();
-    TestFormControlsOutsideWebKit613();
     TestInsecureFormActions();
     TestPreferencesDecideWhatStops();
     TestData();

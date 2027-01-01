@@ -126,7 +126,6 @@ public:
             checkElement(*element);
         }
         if (Dom::UnsupportedStateOf(document).hasUncertainFormAction) stop(u"a form action that may be insecure");
-        if (unchecked.hasForm && unchecked.hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
     }
 
 private:
@@ -164,7 +163,7 @@ private:
         for (const auto part : name == u"values" ? ListedValues(value) : std::vector{value}) CheckStyleText(part, caller + ": a document", isFragmentLoaded);
     }
 
-    void checkElement(const Element& element) {
+    void checkElement(const Element& element) const {
         switch (Dom::ElementNameOf(element)) {
         case ElementName::HTML_iframe:
         case ElementName::HTML_frame:
@@ -199,17 +198,6 @@ private:
             return;
         case ElementName::HTML_template_:
             if (makesShadowRoot(element)) stop(u"the attribute shadowrootmode");
-            return;
-        case ElementName::HTML_form:
-            unchecked.hasForm = true;
-            return;
-        case ElementName::HTML_input:
-            if (Lowered(valueOf(element, NodeName::typeAttr)) != u"hidden") unchecked.hasControl = true;
-            return;
-        case ElementName::HTML_button:
-        case ElementName::HTML_select:
-        case ElementName::HTML_textarea:
-            unchecked.hasControl = true;
             return;
         case ElementName::SVG_use:
             if (NamesAnotherDocument(Dom::UnitsOf(addressOf(element)))) stopAt(element);
