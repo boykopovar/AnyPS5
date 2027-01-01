@@ -1560,6 +1560,15 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
         owners.push_back(index);
     }
     if (descriptors.empty()) return 0;
+    const auto shut = [&](std::size_t index) {
+        const auto owner = static_cast<std::size_t>(owners[index]);
+        const unsigned flags = natives[owner]->shutdownFlags.load();
+        if ((flags & KernelSocketPoll::ReceiveShut) == 0) return short{0};
+        const short readable = static_cast<short>(entries[owner].events & KernelSocketPoll::Readable);
+        return static_cast<short>(readable | ((flags & KernelSocketPoll::SendShut) != 0 ? KernelSocketPoll::HangUp : 0));
+    };
+    for (std::size_t index = 0; index < descriptors.size(); ++index)
+        if (shut(index) != 0) timeoutMilliseconds = 0;
 #ifdef _WIN32
     const int result = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), timeoutMilliseconds);
 #elif defined(__APPLE__)
@@ -1595,7 +1604,7 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
     int ready = 0;
     for (std::size_t index = 0; index < descriptors.size(); ++index) {
         const short native = descriptors[index].revents;
-        short revents = 0;
+        short revents = shut(index);
         if (native & NativeReadable) revents |= KernelSocketPoll::Readable;
         if (native & NativeUrgent) revents |= KernelSocketPoll::Urgent;
         if (native & NativeWritable) revents |= KernelSocketPoll::Writable;
