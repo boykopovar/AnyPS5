@@ -2306,10 +2306,18 @@ void* operator new(std::size_t size) {
     return Track(pointer, size, "new");
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
 void operator delete(void* pointer) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete[](void* pointer) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { Untrack(pointer); std::free(pointer); }
 void operator delete[](void* pointer, std::size_t) noexcept { Untrack(pointer); std::free(pointer); }
+void operator delete(void* pointer, const std::nothrow_t&) noexcept { Untrack(pointer); std::free(pointer); }
 #endif
 
 int main(int argc, char**) {
