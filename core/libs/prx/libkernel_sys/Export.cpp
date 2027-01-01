@@ -1240,7 +1240,8 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
             return static_cast<int>(Fail(GuestEnoent));
         }
 #ifdef _WIN32
-        if (!DirectoryIsEmpty_nid_no_patch(native, statusError)) return static_cast<int>(Fail(GuestEnotempty));
+        statusError.clear();
+        if (!DirectoryIsEmpty_nid_no_patch(native, statusError)) return static_cast<int>(Fail(statusError ? FilesystemError(statusError) : GuestEnotempty));
         struct _stat64 status{};
         const bool unlocked = ::_wstat64(native.c_str(), &status) == 0 && !(status.st_mode & _S_IWRITE) &&
             ::_wchmod(native.c_str(), _S_IREAD | _S_IWRITE) == 0;
