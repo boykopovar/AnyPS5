@@ -663,9 +663,45 @@ void CheckSharedAliasImport() {
     CloseHandle(section);
 }
 
+void CheckSharedPin() {
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(Block), nullptr);
+    Require(section != nullptr, "cannot create shared section");
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(base != nullptr, "cannot reserve guest memory");
+    GuestArena::GuestArenaMap_nid_postfix(base, Block, section, 0, PAGE_READWRITE);
+    std::memset(base, 0x22, Block);
+    const auto addr = reinterpret_cast<std::uintptr_t>(base);
+
+    // Case 1: pin before read trap -> TrapReads must refuse and the page must stay writable.
+    GuestArena::GuestArenaPinWritable_nid_postfix(base, Page);
+    Require(!GuestWriteWatchTrapReads_nid_postfix(addr, Page), "TrapReads accepted a pinned shared page");
+    Require(Protection(base) == PAGE_READWRITE, "pinned shared page is not PAGE_READWRITE");
+    static_cast<volatile std::uint8_t*>(base)[0] = 0x33;
+    GuestArena::GuestArenaUnpinWritable_nid_postfix(base, Page);
+
+    // Case 2: trap before pin -> Pin must resolve the existing trap and leave the page writable.
+    resolved.store(0);
+    Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap unpinned shared page");
+    Require(Protection(base) == PAGE_NOACCESS, "trapped shared page is not PAGE_NOACCESS");
+    GuestArena::GuestArenaPinWritable_nid_postfix(base, Page);
+    Require(resolved.load() == 1, "Pin did not resolve the existing read trap on the shared page");
+    Require(Protection(base) == PAGE_READWRITE, "shared page is not writable after Pin resolved its trap");
+    static_cast<volatile std::uint8_t*>(base)[0] = 0x44;
+    Require(!GuestWriteWatchTrapReads_nid_postfix(addr, Page), "TrapReads re-armed a pinned shared page");
+    GuestArena::GuestArenaUnpinWritable_nid_postfix(base, Page);
+
+    // After unpin, trapping works again.
+    Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap shared page after unpin");
+    GuestWriteWatchReleaseReads_nid_postfix(addr, Page);
+    GuestArena::GuestArenaReset_nid_postfix(base, Block);
+    GuestArena::GuestArenaRelease_nid_postfix(base, Block);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
+}
+
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, multigranule, sharedpartialreset, sharedalias, sharedbypasscollect, sharedunmaplock or sharedaliasimport");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, multigranule, sharedpartialreset, sharedalias, sharedbypasscollect, sharedunmaplock, sharedaliasimport or sharedpin");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
@@ -711,6 +747,7 @@ int main(int argc, char** argv) {
         else if (mode == "sharedalias") CheckSharedAlias();
         else if (mode == "sharedbypasscollect") CheckSharedBypassCollect();
         else if (mode == "sharedaliasimport") CheckSharedAliasImport();
+        else if (mode == "sharedpin") CheckSharedPin();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {

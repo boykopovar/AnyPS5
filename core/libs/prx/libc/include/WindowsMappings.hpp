@@ -788,10 +788,10 @@ public:
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             const auto& view = it->second;
             if (!view.resident) {
-                if (view.aliasDemoted || view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || !writable(view.protection)) return true;
+                if (view.aliasDemoted || view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || view.page->pins != 0 || !writable(view.protection)) return true;
                 continue;
             }
-            if (view.aliasDemoted) return true;
+            if (view.aliasDemoted || view.pins != 0) return true;
         }
         return false;
     }
@@ -805,7 +805,8 @@ public:
             for (auto it = firstView; it != views.end() && it->first < last; ++it) {
                 const auto& view = it->second;
                 if (view.aliasDemoted) return false;
-                if (!view.resident && (view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || !writable(view.protection))) return false;
+                if (view.resident && view.pins != 0) return false;
+                if (!view.resident && (view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || view.page->pins != 0 || !writable(view.protection))) return false;
             }
         }
         struct TrapRegion {
@@ -859,6 +860,10 @@ public:
     bool RearmReadTrap(std::uintptr_t first, std::uintptr_t last) {
         std::lock_guard lock(mutex);
         if (last <= first) return true;
+        for (auto it = views.lower_bound(first & ~(pageBytes - 1)); it != views.end() && it->first < last; ++it) {
+            const auto& view = it->second;
+            if (view.resident ? view.pins != 0 : (view.page != nullptr && view.page->pins != 0)) return false;
+        }
         struct TrapRegion {
             std::uintptr_t start;
             std::uintptr_t stop;

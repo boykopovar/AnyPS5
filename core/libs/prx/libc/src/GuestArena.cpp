@@ -1038,6 +1038,16 @@ bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination
 
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) return;
+    struct PinHostWriteGuard {
+        const void* pointer;
+        std::size_t bytes;
+        PinHostWriteGuard(const void* p, std::size_t b) : pointer(p), bytes(b) {
+            GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+        }
+        ~PinHostWriteGuard() {
+            GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        }
+    } guard{pointer, bytes};
     WindowsMappings::Get().Pin(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
