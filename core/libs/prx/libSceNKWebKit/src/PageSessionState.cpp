@@ -93,6 +93,7 @@ void CopyList(const NKWebKit::BackForwardList& list, const SessionFilter& filter
 
 NKWebKit::SessionText ProvisionalAddress(const NKWebKit::Page& page) {
     const auto hasText = [](const NKWebKit::Retained<NKWebKit::URL>& url) { return url && !url->text.empty(); };
+    const std::lock_guard lock(page.loadStateMutex);
     const auto& url = hasText(page.pendingAPIRequestURL) ? page.pendingAPIRequestURL : page.provisionalURL;
     return hasText(url) ? NKWebKit::ParseSessionAddress(NKWebKit::SessionTextOfAddress(url->text)) : NKWebKit::SessionText();
 }

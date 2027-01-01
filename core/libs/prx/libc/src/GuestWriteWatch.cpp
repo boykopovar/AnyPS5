@@ -487,6 +487,17 @@ public:
         return true;
     }
 
+    void HandOverWrites(std::uintptr_t begin, std::uintptr_t end) {
+        if (!Available()) return;
+        std::unique_lock lock(_lock);
+        for (const auto& view : translations(begin, end)) {
+            scanWritten(view.begin, view.end, [](void* context, std::uintptr_t from, std::uintptr_t to) {
+                auto& watch = *static_cast<Watch*>(context);
+                for (const auto& [left, right, partner] : watch.translations(from, to)) watch.markFresh(partner, partner + (right - left));
+            }, nullptr, this);
+        }
+    }
+
     bool Covers(std::uintptr_t begin, std::uintptr_t end) {
         if (!Available()) return false;
         std::shared_lock lock(_lock);
@@ -752,6 +763,18 @@ private:
             for (const auto& [left, right] : pieces) kept.emplace_back(from + left, Link{from + right, partner + left});
         }
         for (const auto& [from, piece] : kept) _links.emplace(from, piece);
+    }
+
+    void markFresh(std::uintptr_t begin, std::uintptr_t end) {
+        auto it = _ranges.upper_bound(begin);
+        if (it != _ranges.begin()) --it;
+        for (; it != _ranges.end() && it->first < end; ++it) {
+            const auto from = std::max(it->first, begin);
+            const auto to = std::min(it->second, end);
+            if (from >= to) continue;
+            remove(_fresh, from, to);
+            insert(_fresh, from, to);
+        }
     }
 
     bool takeFresh(std::uintptr_t begin, std::uintptr_t end, bool whole, void (*written)(void*, std::uintptr_t, std::uintptr_t), void (*unreached)(void*, std::uintptr_t, std::uintptr_t), void* context) {
@@ -3382,6 +3405,15 @@ bool GuestWriteWatchAlias_nid_postfix(const void* first, const void* second, std
 #endif
 }
 
+void GuestWriteWatchHandOverWrites_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    Watch::Get().HandOverWrites(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
 bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
     *count = 0;
     if (stamp != nullptr) *stamp = 0;
@@ -3547,6 +3579,9 @@ void GuestWriteWatchBeginOwnStore_nid_postfix(std::uintptr_t address, std::size_
 #if defined(__APPLE__)
     Watch::Get().BeginOwnStore(address, address + bytes);
 #else
+#ifdef _WIN32
+    GuestArena::WindowsMappings::BeginOwnStore();
+#endif
     static_cast<void>(address);
     static_cast<void>(bytes);
 #endif
@@ -3556,6 +3591,9 @@ void GuestWriteWatchEndOwnStore_nid_postfix(std::uintptr_t address, std::size_t 
 #if defined(__APPLE__)
     Watch::Get().EndOwnStore(address, address + bytes);
 #else
+#ifdef _WIN32
+    GuestArena::WindowsMappings::EndOwnStore();
+#endif
     static_cast<void>(address);
     static_cast<void>(bytes);
 #endif

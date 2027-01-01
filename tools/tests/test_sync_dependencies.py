@@ -59,6 +59,46 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.linked_operations([a, dict(c, start_us=2)])
 
+    def test_critical_path_reports_work_elapsed_span_and_unique_pair_gaps(self):
+        producer = dict(name="producer", lane="cpu", start_us=0, end_us=5,
+                        signals=["first", "second"])
+        consumer = dict(name="consumer", lane="gpu", start_us=6, end_us=9,
+                        waits=["first", "second"])
+        graph = subject.linked_operations([producer, consumer])
+        self.assertEqual(len(graph["links"]), 2)
+        self.assertEqual(graph["path_work_us"], 8)
+        self.assertEqual(graph["path_elapsed_us"], 9)
+        self.assertEqual(graph["path_gap_us"], 1)
+
+        single = subject.linked_operations([dict(producer, signals=[])])
+        self.assertEqual((single["path_work_us"], single["path_elapsed_us"], single["path_gap_us"]),
+                         (5, 5, 0))
+        empty = subject.linked_operations([])
+        self.assertEqual((empty["path_work_us"], empty["path_elapsed_us"], empty["path_gap_us"]),
+                         (0, 0, 0))
+
+    def test_dot_shows_deduplicated_external_wait_nodes(self):
+        token = 'fence "quoted"'
+        rows = [
+            dict(name="first", lane="cpu", start_us=0, end_us=2,
+                 waits=[token, token]),
+            dict(name="second", lane="gpu", start_us=3, end_us=7,
+                 waits=[token]),
+        ]
+        graph = subject.linked_operations(rows)
+        before = (graph["critical_path"], graph["path_work_us"])
+        self.assertEqual(before, ([1], 4))
+
+        rendered = subject.dot(dict(synchronization=graph, batches=[], snapshot=[]))
+
+        self.assertEqual(rendered.count("ext0 ["), 1)
+        self.assertNotIn("ext1 [", rendered)
+        self.assertIn('ext0 [label="external fence \\\"quoted\\\"",shape=box,style=dashed];', rendered)
+        self.assertIn("ext0 -> op0 [style=dashed];", rendered)
+        self.assertIn("ext0 -> op1 [style=dashed];", rendered)
+        self.assertEqual(rendered.count("style=dashed"), 3)
+        self.assertEqual((graph["critical_path"], graph["path_work_us"]), before)
+
     def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
         time = 2 ** 53
         producer = dict(name="producer", lane="cpu", start_us=time - 2,

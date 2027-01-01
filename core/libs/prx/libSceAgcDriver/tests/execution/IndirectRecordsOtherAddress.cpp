@@ -331,6 +331,7 @@ int main() {
     _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
     setenv("APS5_PROFILE_DRAW", "1", 1);
+    setenv("APS5_WRITE_WATCH_IMPORTS", "watch", 1);
 #endif
     try {
         {
