@@ -3322,7 +3322,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
         if (!layerPending[last]) static_cast<void>(FlushPending(layerBegin(last), static_cast<std::size_t>(trackedLayerBytes), nullptr, "storage refresh", PublishScope::None));
         if (alias->layerPending[last]) alias = nullptr;
     }
-    if (alias != nullptr && blockUnits && alias->blockUnits && alias->guestBytes < guestBytes) {
+    if (alias != nullptr && blockUnits && alias->blockUnits && aliasShift == 0 && alias->guestBytes < guestBytes) {
         auto edge = alias->trackedLayers;
         while (edge > 0 && !unitInside(*alias, edge - 1)) --edge;
         const auto pendingPastEdge = [&] {
@@ -9904,7 +9904,8 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         for (auto* texture : pending.textures) {
             if (texture == this || texture->blockUnits != blockUnits) continue;
             const auto base = texture->descriptor.baseAddress;
-            if (blockUnits ? base != descriptor.baseAddress || (texture->guestBytes < guestBytes && !shorter) : base < descriptor.baseAddress || texture->guestBytes >= guestBytes || base - descriptor.baseAddress > guestBytes - texture->guestBytes) continue;
+            const bool inside = base > descriptor.baseAddress && layerShift != nullptr && texture->guestBytes < guestBytes && base - descriptor.baseAddress <= guestBytes - texture->guestBytes;
+            if (blockUnits ? (base != descriptor.baseAddress && !inside) || (texture->guestBytes < guestBytes && !shorter && !inside) : base < descriptor.baseAddress || texture->guestBytes >= guestBytes || base - descriptor.baseAddress > guestBytes - texture->guestBytes) continue;
             if (auto alive = texture->weak_from_this().lock()) candidates.push_back(std::move(alive));
         }
     }
@@ -9920,6 +9921,18 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
             const bool sameTexels = planar(mine) && planar(theirs) && mine.format == theirs.format && mine.width == theirs.width && mine.height == theirs.height && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.samples == theirs.samples && theirs.baseArray == 0 && SameSurfaceLayout(mine, theirs);
             const bool wholeLayers = candidate->trackedLayers == candidate->geometry.imageLayers && candidate->trackedLayerBytes == trackedLayerBytes && candidate->geometry.layerBytes == geometry.layerBytes && candidate->guestBytes == candidate->trackedLayers * trackedLayerBytes && candidate->geometry.imageDepth == 1 && offset % trackedLayerBytes == 0 && offset / trackedLayerBytes + candidate->trackedLayers <= trackedLayers;
             if (!sameTexels || !wholeLayers || candidate->blocksResolved.Any() || !candidate->Cached() || candidate->uploadedKeys != DccKeys::Uncompressed) continue;
+            *layerShift = static_cast<std::uint32_t>(offset / trackedLayerBytes);
+            return candidate;
+        }
+        // Blocks of an image that starts whole array layers into this one: the same layer layout,
+        // so its unit u is this image's unit `offset / 64 KiB + u`.
+        if (theirs.baseAddress != mine.baseAddress) {
+            const auto planar = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2D || resource.dimension == TextureDimension::k2DArray; };
+            const auto offset = theirs.baseAddress - mine.baseAddress;
+            const auto layerBytes = geometry.layerBytes;
+            const bool sameLayers = planar(mine) && planar(theirs) && mine.width == theirs.width && mine.height == theirs.height && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && mine.samples == theirs.samples && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && SameSurfaceLayout(mine, theirs) && geometry.imageDepth == 1 && candidate->geometry.imageDepth == 1;
+            const bool wholeLayers = layerBytes != 0 && layerBytes % trackedLayerBytes == 0 && candidate->geometry.layerBytes == layerBytes && offset % layerBytes == 0 && candidate->guestBytes == candidate->geometry.imageLayers * layerBytes && offset / layerBytes + candidate->geometry.imageLayers <= geometry.imageLayers;
+            if (!sameLayers || !wholeLayers || !candidate->Cached() || candidate->uploadedKeys != DccKeys::Uncompressed) continue;
             *layerShift = static_cast<std::uint32_t>(offset / trackedLayerBytes);
             return candidate;
         }
@@ -9946,7 +9959,11 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
 }
 
 bool StorageTexture::aliasStamps(const StorageTexture& alias, std::uint32_t shift, std::span<std::uint8_t> stamped) const {
-    if (alias.blockUnits) return GuestMemory::ChangedBlocks(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), alias.layerGeneration, stamped);
+    if (alias.blockUnits) {
+        if (shift == 0) return GuestMemory::ChangedBlocks(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), alias.layerGeneration, stamped);
+        std::fill(stamped.begin(), stamped.end(), GuestMemory::BlockWritten);
+        return GuestMemory::ChangedBlocks(alias.descriptor.baseAddress, static_cast<std::size_t>(alias.guestBytes), alias.layerGeneration, stamped.subspan(shift, alias.trackedLayers));
+    }
     std::fill(stamped.begin(), stamped.end(), GuestMemory::BlockWritten);
     std::vector<std::uint64_t> generations;
     std::vector<std::uint8_t> blocks;
@@ -9987,8 +10004,14 @@ std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vec
     const auto runs = unitRuns(units);
     std::vector<VkImageCopy> regions;
     if (blockUnits) {
+        const auto layerShift = shift == 0 ? 0u : static_cast<std::uint32_t>(shift * trackedLayerBytes / geometry.layerBytes);
         for (const auto& window : sliceWindows(runs)) {
-            for (const auto& region : window.regions) regions.push_back({region.imageSubresource, region.imageOffset, region.imageSubresource, region.imageOffset, region.imageExtent});
+            for (const auto& region : window.regions) {
+                auto from = region.imageSubresource;
+                Require(from.baseArrayLayer >= layerShift, "storage image borrows a layer its alias does not hold");
+                from.baseArrayLayer -= layerShift;
+                regions.push_back({from, region.imageOffset, region.imageSubresource, region.imageOffset, region.imageExtent});
+            }
         }
     } else {
         // Layer units (any tile mode, linear too): every level of each borrowed array layer, whole.

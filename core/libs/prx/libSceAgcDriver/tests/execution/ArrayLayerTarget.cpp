@@ -744,6 +744,60 @@ void LayerViewBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std:
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+// A view based whole layers into the array, written and then read through the array, as a title
+// does that fills the last slices of a texture array through a shorter array over them.
+void SuffixViewBorrow(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzleMode) {
+    constexpr std::uint32_t First = 2;
+    const auto surface = AddressOf(texels);
+    const auto view = surface + First * LayerBytes;
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const auto store = [&](std::uint64_t base, std::uint32_t lastLayer, std::uint32_t layer, float texel) {
+        // One code slot per base: two dispatches are recorded before the wait.
+        auto& code = StoreCodes[base == surface ? layer : layer + 2u];
+        code = {0x7e020280, 0x7e040280, 0x7e0602ff, bits(texel), 0xf0201128, 0x00010300, 0xbf810000};
+        std::vector<std::uint32_t> userData(16, 0u);
+        auto descriptor = SurfaceDescriptor(base, swizzleMode, Type2DArray, lastLayer);
+        descriptor[4] |= layer << 16u;
+        std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 4);
+        Dispatch(device, code, userData, false);
+    };
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (std::uint32_t layer = 0; layer < Layers; ++layer) store(surface, Layers - 1u, layer, 0.0625f);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const bool imported = AgcDriver::Graphics::HostImportCovers(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), surface, SurfaceBytes);
+    const bool watched = AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    const bool borrows = std::getenv("APS5_NO_ALIAS_BORROW") == nullptr && imported && watched;
+    // Only the device copy is checked: without it this layout takes the store and upload path.
+    if (!borrows) return;
+    AgcDriver::PerformanceTrace::SetOverlayTotals(true);
+    const auto storedBytes = [] { return AgcDriver::PerformanceTrace::TransferredBytes()[static_cast<std::size_t>(AgcDriver::TransferReason::StorageImageWriteBack)]; };
+    for (const float texel : {0.5f, 0.75f}) {
+        // Through the view's second slice: its base array is not 0.
+        store(view, Layers - 1u - First, 1u, texel);
+        const auto before = storedBytes();
+        // A write through the whole array refreshes it, which takes the view's results first.
+        store(surface, Layers - 1u, 0u, 0.125f);
+        const auto stored = storedBytes() - before;
+        device.WaitIdle();
+        std::printf("suffix view borrow: %llu bytes stored by a write through the array after a write through the view\n", static_cast<unsigned long long>(stored));
+        Require(stored == 0, "suffix view borrow: the array's refresh stored the view's results instead of taking them on the device");
+        LoadLayer(device, surface, First + 1u, swizzleMode);
+        RequireOutput(bits(texel), bits(texel), "the array's layer under the view");
+        LoadLayer(device, surface, First - 1u, swizzleMode);
+        RequireOutput(bits(0.0625f), bits(0.0625f), "the array's layer before the view");
+        LoadLayer(device, surface, 0u, swizzleMode);
+        RequireOutput(bits(0.125f), bits(0.125f), "the array's own written layer");
+    }
+    AgcDriver::PerformanceTrace::SetOverlayTotals(false);
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
 // The array takes a pending image on the device only where that image is whole layers of the
 // array's own texels. Any other image over the array is stored by the array's refresh, which then
 // reads the stored bytes.
@@ -1097,6 +1151,7 @@ int main(int argc, char** argv) {
             // 51 of 255 in each of the four channels.
             LayerBorrowFallback(*device, block.Data(), "an image of another format", LayerBytes, Side, Color8888UnormInfo, VK_FORMAT_R8G8B8A8_UNORM, 0.2f, 0x33333333u, 1u);
             LayerViewBorrow(*device, block.Data(), TileR64KBX);
+            SuffixViewBorrow(*device, block.Data(), TileR64KBX);
             std::puts("array layer borrow tests passed");
             return 0;
         }
