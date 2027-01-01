@@ -7648,6 +7648,7 @@ void GuestBufferMemory::AcquireRegistered() {
         std::uint64_t keptRanges = 0;
         std::uint64_t passedRanges = 0;
         std::uint64_t keptEnd = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pieced;
         const auto place = [&](const std::shared_ptr<const GuestAllocations::Range>& range) {
             validate(range->address, range->bytes);
             Region region{range->address, range->address + range->bytes, range->HostWritable(), {}, nullptr};
@@ -7689,6 +7690,7 @@ void GuestBufferMemory::AcquireRegistered() {
             }
             lap(timing.importsUs, at);
             if (!pieces.empty()) {
+                pieced.emplace_back(range->address, range->address + range->bytes);
                 const auto firstImported = imported.size();
                 for (const auto& piece : pieces) if (piece.entry != nullptr) imported.emplace_back(piece.begin, piece.end);
                 releaseImportedMirrors(context, std::span(imported).subspan(firstImported));
@@ -7966,6 +7968,7 @@ void GuestBufferMemory::AcquireRegistered() {
                     if (verifyUpdates) verifySpace(*built, lease, [&](std::uint64_t begin, std::uint64_t end) { return peekImport(state, begin, end); });
                     built->lease = std::move(lease);
                     lease.clear();
+                    next->others.insert(next->others.end(), pieced.begin(), pieced.end());
                     spaces.outline.store(std::move(next));
                     if (parts) spaces.spliced.fetch_add(1, std::memory_order_relaxed);
                 }
