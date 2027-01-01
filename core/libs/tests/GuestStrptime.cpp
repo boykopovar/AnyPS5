@@ -276,7 +276,7 @@ static void TestCompactDate() {
 
 static void TestUnimplementedSpecifiers() {
     GuestTm tm{};
-    const char* const formats[] = {"%U", "%W", "%s", "%G", "%g", "%V", "%k", "%l"};
+    const char* const formats[] = {"%U", "%W", "%s", "%G", "%g", "%V"};
     for (const char* fmt : formats) {
         bool threw = false;
         try {
@@ -286,6 +286,29 @@ static void TestUnimplementedSpecifiers() {
         }
         Require(threw);
     }
+}
+
+static void TestBlankPaddedHours() {
+    GuestTm tm{};
+    const char* rem = strptime_nid_postfix(" 9", "%k", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 9);
+
+    rem = strptime_nid_postfix("23", "%k", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 23);
+
+    rem = strptime_nid_postfix(" 2 PM", "%l %p", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 14);
+
+    rem = strptime_nid_postfix("12 AM", "%l %p", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 0);
+
+    Require(strptime_nid_postfix("24", "%k", &tm) == nullptr);
+    Require(strptime_nid_postfix("0", "%l", &tm) == nullptr);
+    Require(strptime_nid_postfix("13", "%l", &tm) == nullptr);
 }
 
 int main() {
@@ -298,6 +321,7 @@ int main() {
     TestWhitespaceAndRemainder();
     TestModifiersAndEscapes();
     TestCompactDate();
+    TestBlankPaddedHours();
     TestUnimplementedSpecifiers();
     TestInvalidAndNullInputs();
     return 0;

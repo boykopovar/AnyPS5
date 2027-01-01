@@ -212,6 +212,23 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
                 if (b == nullptr) return nullptr;
                 break;
             }
+            case 'k':
+            case 'l': {
+                int maxDigits = 2;
+                if (*b == ' ' || *b == '\t') {
+                    ++b;
+                    maxDigits = 1;
+                }
+                int val = 0;
+                if (*f == 'k') {
+                    if (!ParseDigits(b, 1, maxDigits, 0, 23, val)) return nullptr;
+                    state.hour24 = val;
+                } else {
+                    if (!ParseDigits(b, 1, maxDigits, 1, 12, val)) return nullptr;
+                    state.hour12 = val;
+                }
+                break;
+            }
             case 'H': {
                 int val = 0;
                 if (!ParseDigits(b, 1, 2, 0, 23, val)) return nullptr;
@@ -350,9 +367,7 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             case 's':
             case 'G':
             case 'g':
-            case 'V':
-            case 'k':
-            case 'l': {
+            case 'V': {
                 NotImplemented_nid_no_patch(__func__);
             }
             default: {
