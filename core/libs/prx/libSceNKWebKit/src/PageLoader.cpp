@@ -2023,7 +2023,14 @@ void PageLoader::webPageSaveScaleOfItem() {
 
 void PageLoader::webPageShowDocument(const Load& load) {
     if (provisionalLoad != load) return;
-    const auto [found, foundAtEnd] = webPageCommitDocument(load, true);
+    const auto [found, foundAtEnd] = [&] {
+        try {
+            return webPageCommitDocument(load, true);
+        } catch (...) {
+            isLoadingAlternateHTMLForFailedLoad = false;
+            throw;
+        }
+    }();
     webPageTellWhatParsingFinds(load, found);
     if (load->usesNetwork && !load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     webPageTellWhatParsingFinds(load, foundAtEnd);
