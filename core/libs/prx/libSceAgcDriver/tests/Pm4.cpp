@@ -1677,6 +1677,7 @@ void testWriteChangedCommittedStopsAtUnchangedWord(std::size_t unchanged) {
         check(left.size() == 1 && left.front() == std::pair<std::uint64_t, std::uint64_t>{address, address + sizeof(guest)}, "an image write-back did not name a page in which the CPU changed a word the GPU did not");
     }
     std::printf("image write-back: the CPU wrote one of %zu unchanged words ahead of the store in %u of 2000 rounds\n", unchanged, ahead);
+    check(ahead != 0, "the CPU never wrote an unchanged word ahead of an image write-back, so this case tested nothing");
 }
 
 void testWriteChangedChunksOfEveryDensity() {
