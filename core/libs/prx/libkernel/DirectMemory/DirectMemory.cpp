@@ -797,6 +797,9 @@ void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
     if (it == g_directMappings.end() || it->first >= end) return;
+#if defined(__linux__)
+    GuestWriteWatch::GuestWriteWatchHandOverWrites_nid_postfix(start, end - start);
+#endif
     const auto headPhys = it->second.phys + (start - it->first);
     if (it->first < start) SplitPhysicalSpan(headPhys);
     const auto& [lastBase, last] = *std::prev(g_directMappings.lower_bound(end));
@@ -2914,6 +2917,18 @@ bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::u
     return false;
 }
 
+extern "C" bool KernelDirectReadWriteView_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, std::uint64_t* offset) {
+    std::uintptr_t first = 0;
+    if (!QueryNextDirectMapping(address, std::numeric_limits<std::uintptr_t>::max(), &first, end, offset) || first != address) return false;
+    for (auto cursor = address; cursor < *end;) {
+        std::uintptr_t start = 0, stop = 0;
+        int prot = 0;
+        if (!GuestMapRange(cursor, &start, &stop, &prot) || prot != 0x33) return false;
+        cursor = stop;
+    }
+    return true;
+}
+
 bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end) {
     if (start >= end || g_sharedMappingCount.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard lock(g_protectionLock);
@@ -2994,6 +3009,32 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
         if (MappingsSharingPhys(phys, phys + (last - first)).size() > 1) return true;
     }
     return false;
+}
+
+std::size_t DirectMemoryAliases(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity) {
+    const auto end = address + bytes;
+    std::size_t count = 0;
+    std::lock_guard lock(g_directLock);
+    auto it = g_directMappings.upper_bound(address);
+    if (it != g_directMappings.begin()) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) {
+        if (it->second.end <= address) continue;
+        const auto low = std::max<std::uintptr_t>(address, it->first);
+        const auto high = std::min<std::uintptr_t>(end, it->second.end);
+        const auto phys = it->second.phys + (low - it->first);
+        const auto physEnd = phys + (high - low);
+        for (const auto base : MappingsSharingPhys(phys, physEnd)) {
+            if (base == it->first) continue;
+            const auto& other = g_directMappings.at(base);
+            if (other.backing != it->second.backing) continue;
+            const auto first = std::max<std::uint64_t>(phys, other.phys);
+            const auto last = std::min<std::uint64_t>(physEnd, other.phys + (other.end - base));
+            if (first >= last) continue;
+            if (count < capacity) aliases[count] = {low + (first - phys), base + (first - other.phys), static_cast<std::size_t>(last - first)};
+            ++count;
+        }
+    }
+    return count;
 }
 
 void UnmapDirectMemoryRange(int64_t start, size_t len) {

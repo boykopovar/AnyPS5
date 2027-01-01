@@ -1,0 +1,10 @@
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_waterfall_images_shared_reads COMMAND agc_driver_waterfall_images_tests --shared-reads)
+    set_tests_properties(agc_driver_waterfall_images_shared_reads PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_waterfall_images_shared_reads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_NO_SPLIT_READ_SHARING=unset:")
+    else()
+        set_tests_properties(agc_driver_waterfall_images_shared_reads PROPERTIES ENVIRONMENT_MODIFICATION "APS5_NO_SPLIT_READ_SHARING=unset:")
+    endif()
+endif()

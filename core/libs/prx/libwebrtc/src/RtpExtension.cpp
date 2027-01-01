@@ -114,7 +114,10 @@ void APS5_VABI _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_1
 void APS5_VABI _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(WebRtcRtpExtension* extension) {
     if (!extension)
         throw std::invalid_argument("RtpExtension destructor requires an extension");
-    ReleaseGuestString(extension->uri);
+    WebRtcRtpExtension local{};
+    if (!GuestCopyIn_nid_no_patch(&local, extension, sizeof(local)))
+        GuestFault_nid_no_patch(__func__);
+    ReleaseGuestString(local.uri);
 }
 
 }

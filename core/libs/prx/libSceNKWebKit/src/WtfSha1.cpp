@@ -1,8 +1,10 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,9 +23,25 @@ constexpr std::size_t LengthOffset = 56;
 
 using Digest = std::array<std::uint8_t, HashSize>;
 
-SHA1& Checked(SHA1* self) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+SHA1 ReadGuest(const SHA1* self, const char* caller) {
     if (!self) throw std::invalid_argument("WTF::SHA1: null object");
-    return *self;
+    SHA1 local{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&local, self, sizeof(local)))
+        GuestFault_nid_no_patch(caller);
+    return local;
+}
+
+void WriteGuest(SHA1* self, const SHA1& local, const char* caller) {
+    if (!self) throw std::invalid_argument("WTF::SHA1: null object");
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local)))
+        GuestFault_nid_no_patch(caller);
 }
 
 std::uint32_t RotateLeft(int n, std::uint32_t x) {
@@ -128,13 +146,20 @@ CString HexDigest(const Digest& digest) {
 }  // namespace
 
 void APS5_VABI _ZN3WTF4SHA1C1Ev(SHA1* self) {
-    Reset(Checked(self));
+    SHA1 local{};
+    Reset(local);
+    WriteGuest(self, local, __func__);
 }
 
 void APS5_VABI _ZN3WTF4SHA1C2Ev(SHA1* self) {
-    Reset(Checked(self));
+    SHA1 local{};
+    Reset(local);
+    WriteGuest(self, local, __func__);
 }
 
 CString APS5_VABI _ZN3WTF4SHA116computeHexDigestEv(SHA1* self) {
-    return HexDigest(ComputeHash(Checked(self)));
+    SHA1 local = ReadGuest(self, __func__);
+    const Digest digest = ComputeHash(local);
+    WriteGuest(self, local, __func__);
+    return HexDigest(digest);
 }
