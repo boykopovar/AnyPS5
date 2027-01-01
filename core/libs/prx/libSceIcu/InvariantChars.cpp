@@ -21,6 +21,7 @@ char uprv_ebcdicToLowercaseAscii(char c);
 std::uint8_t* uprv_aestrncpy(std::uint8_t* dst, const std::uint8_t* src, std::int32_t n);
 std::uint8_t* uprv_eastrncpy(std::uint8_t* dst, const std::uint8_t* src, std::int32_t n);
 std::int32_t uprv_compareInvEbcdicAsAscii(const char* s1, const char* s2);
+std::int32_t uprv_compareASCIIPropertyNames(const char* name1, const char* name2);
 std::int32_t uprv_compareEBCDICPropertyNames(const char* name1, const char* name2);
 
 }
@@ -82,6 +83,11 @@ std::uint8_t* APS5_VABI uprv_eastrncpy_nid_postfix(std::uint8_t* dst, const std:
 std::int32_t APS5_VABI uprv_compareInvEbcdicAsAscii_nid_postfix(const char* s1, const char* s2) {
     if (!s1 || !s2) APS5_INVALID_ARG_EX;
     return uprv_compareInvEbcdicAsAscii(s1, s2);
+}
+
+std::int32_t APS5_VABI uprv_compareASCIIPropertyNames_nid_postfix(const char* name1, const char* name2) {
+    if (!name1 || !name2) APS5_INVALID_ARG_EX;
+    return uprv_compareASCIIPropertyNames(name1, name2);
 }
 
 std::int32_t APS5_VABI uprv_compareEBCDICPropertyNames_nid_postfix(const char* name1, const char* name2) {

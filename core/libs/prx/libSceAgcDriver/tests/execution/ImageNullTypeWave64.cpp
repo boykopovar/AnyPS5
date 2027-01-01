@@ -11,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -29,10 +30,17 @@ alignas(256) std::array<std::uint32_t, Width> Texels{};
 alignas(256) std::array<std::uint32_t, Width> NullStored{};
 alignas(256) std::array<std::uint32_t, Width> Stored{};
 std::vector<std::string> Mismatches;
+bool CheckResinfo = true;
 
-alignas(256) constexpr std::array<std::uint32_t, 34> Code{
+constexpr std::array<std::uint32_t, 4> LoadSentinel{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+constexpr std::array<std::uint32_t, 2> MipLoadSentinel{0x13579bdfu, 0x2468ace0u};
+
+alignas(256) constexpr std::array<std::uint32_t, 46> Code{
     0x7e500300u, 0x7e520280u, 0x7e540280u, 0x7e580d00u, 0x065858f0u, 0x105858ffu, 0x3c800000u, 0x7e5a02f0u,
-    0x385c00ffu, 0xc0de0000u, 0x385e00ffu, 0x7e000000u, 0xf0001f08u, 0x00020a28u, 0xf09c0108u, 0x01020e2cu,
+    0x385c00ffu, 0xc0de0000u, 0x385e00ffu, 0x7e000000u,
+    0x7e1402ffu, 0x11223344u, 0x7e1602ffu, 0x55667788u, 0x7e1802ffu, 0x99aabbccu, 0x7e1a02ffu, 0xddeeff00u,
+    0x7e2602ffu, 0x13579bdfu, 0x7e2802ffu, 0x2468ace0u,
+    0xf0001f08u, 0x00020a28u, 0xf09c0108u, 0x01020e2cu,
     0xf0381f08u, 0x00020f2au, 0xf0041308u, 0x00021328u, 0xf0201108u, 0x00042e28u, 0xf0201108u, 0x00062f28u,
     0xbf8c3f70u, 0xbbfd0000u, 0x34060086u, 0xe0781000u, 0x80000a03u, 0xe0781010u, 0x80000e03u, 0xe0781020u,
     0x80001203u, 0xbf810000u,
@@ -65,7 +73,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const std::uint32_t* texels, std:
     };
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, std::uint32_t type, std::uint32_t format, const std::string& run) {
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, std::uint32_t type, std::uint32_t format, const std::string& run, bool allZero = false) {
     for (std::uint32_t index = 0; index < Width; ++index) {
         Texels[index] = 0x41000000u + (index << 16u) + index;
         NullStored[index] = 0x5a5a0000u | index;
@@ -75,9 +83,10 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     std::vector<std::uint32_t> userData(36, 0u);
     const auto outputAddress = reinterpret_cast<std::uintptr_t>(Output.data());
     const std::array<std::uint32_t, 4> output{static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), waveSize * Results * 4u, 0x31016facu};
-    const auto texture = TextureDescriptor(Texels.data(), type, format);
-    const auto nullStored = TextureDescriptor(NullStored.data(), type, format);
-    const auto stored = TextureDescriptor(Stored.data(), Type2D, format);
+    const auto storeFormat = format == 0u ? Format32UInt : format;
+    const auto texture = allZero ? std::array<std::uint32_t, 8>{0u, 0u, 0u, 0u, 0u, 0x10u, 0u, 0u} : TextureDescriptor(Texels.data(), type, format);
+    const auto nullStored = allZero ? std::array<std::uint32_t, 8>{0u, 0u, 0u, 0u, 0u, 0x10u, 0u, 0u} : TextureDescriptor(NullStored.data(), format == 0u ? 0u : type, storeFormat);
+    const auto stored = TextureDescriptor(Stored.data(), Type2D, storeFormat);
     const std::array<std::uint32_t, 4> sampler{0u, 0x00fff000u, 0u, 0u};
     std::copy(output.begin(), output.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
@@ -99,11 +108,16 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(Stored.data()), sizeof(Stored), nullptr, "test");
     AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(NullStored.data()), sizeof(NullStored), nullptr, "test");
     device.WaitIdle();
-    const auto prefix = run + " TYPE " + std::to_string(type) + " FORMAT " + std::to_string(format);
+    const auto prefix = run + (allZero ? " ALLZERO" : " TYPE " + std::to_string(type)) + " FORMAT " + std::to_string(format);
+    const bool keepLoadDest = !allZero && type == 0u;
     for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
         for (std::uint32_t index = 0; index < Checked; ++index) {
+            if (!CheckResinfo && std::string_view(Names[index]).starts_with("image_get_resinfo")) continue;
+            std::uint32_t expected = 0u;
+            if (keepLoadDest && index < 4u) expected = LoadSentinel[index];
+            else if (keepLoadDest && index >= 9u) expected = MipLoadSentinel[index - 9u];
             const auto actual = Output[lane * Results + index];
-            if (actual != 0u) Mismatches.push_back(prefix + " lane " + std::to_string(lane) + " " + Names[index] + " is " + Hex(actual) + ", expected 0");
+            if (actual != expected) Mismatches.push_back(prefix + " lane " + std::to_string(lane) + " " + Names[index] + " is " + Hex(actual) + ", expected " + Hex(expected));
         }
     }
     for (std::uint32_t index = 0; index < Width; ++index) {
@@ -120,6 +134,8 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        CheckResinfo = device->graphicsContext().nullDescriptors;
+        if (!CheckResinfo) std::puts("the device has no VK_EXT_robustness2 nullDescriptor: image_get_resinfo not checked");
         GuestAllocations::Mutation().Add(NullStored.data(), sizeof(NullStored), true, true, true);
         GuestAllocations::Mutation().Add(Stored.data(), sizeof(Stored), true, true, true);
         for (const auto type : {0u, 1u}) {
@@ -129,6 +145,11 @@ int main() {
                 Run(*device, 64, device->ComputeTarget(32), type, format, "wave64 split");
             }
         }
+        Run(*device, 32, device->Target(), 0u, Format32UInt, "wave32", true);
+        Run(*device, 64, device->Target(), 0u, Format32UInt, "wave64", true);
+        Run(*device, 64, device->ComputeTarget(32), 0u, Format32UInt, "wave64 split", true);
+        Run(*device, 32, device->Target(), 9u, 0u, "wave32");
+        Run(*device, 64, device->Target(), 9u, 0u, "wave64");
         for (const auto& mismatch : Mismatches) std::cerr << mismatch << '\n';
         Require(Mismatches.empty(), std::to_string(Mismatches.size()) + " null image type mismatches");
         std::puts("image null type tests passed");

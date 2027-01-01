@@ -20,6 +20,7 @@ constexpr int SolSocket = 0xffff;
 
 constexpr int SoReuseAddr = 0x0004;
 constexpr int SoKeepAlive = 0x0008;
+constexpr int SoOobInline = 0x0100;
 constexpr int SoSndBuf = 0x1001;
 constexpr int SoRcvBuf = 0x1002;
 
@@ -286,17 +287,8 @@ void TestKeepAliveBoundsAndSemantics() {
 
     Require(GetOption(stream, SoKeepAlive) == 0);
     Require(GetOptionAlt(stream, SoKeepAlive) == 0);
-#ifdef _WIN32
-    {
-        int outputVal = 0;
-        std::uint32_t winLen = sizeof(outputVal);
-        Require(GetsockoptFails(dgram, SolSocket, SoKeepAlive, &outputVal, &winLen, PosixEnoprotoopt));
-        Require(GetsockoptAltFails(dgram, SolSocket, SoKeepAlive, &outputVal, &winLen, PosixEnoprotoopt));
-    }
-#else
     Require(GetOption(dgram, SoKeepAlive) == 0);
     Require(GetOptionAlt(dgram, SoKeepAlive) == 0);
-#endif
 
     SetOption(stream, SoKeepAlive, 1);
     Require(GetOption(stream, SoKeepAlive) == SoKeepAlive);
@@ -327,16 +319,10 @@ void TestKeepAliveBoundsAndSemantics() {
     Require(len == 1);
     Require(byteVal == 0);
 
-#ifdef _WIN32
-    const int validVal = 1;
-    Require(SetsockoptFails(dgram, SolSocket, SoKeepAlive, &validVal, sizeof(validVal), PosixEnoprotoopt));
-    Require(SetsockoptAltFails(dgram, SolSocket, SoKeepAlive, &validVal, sizeof(validVal), PosixEnoprotoopt));
-#else
     SetOption(dgram, SoKeepAlive, 1);
     Require(GetOption(dgram, SoKeepAlive) == SoKeepAlive);
     SetOption(dgram, SoKeepAlive, 0);
     Require(GetOption(dgram, SoKeepAlive) == 0);
-#endif
 
     Require(close_nid_postfix(stream) == 0);
     Require(close_nid_postfix(dgram) == 0);
@@ -493,6 +479,27 @@ void TestListeningAndAcceptInheritance() {
     Require(close_nid_postfix(listener) == 0);
 }
 
+void TestOobInlineOnEverySocketType() {
+    for (const int family : {AfInet, AfInet6}) {
+        for (const int type : {SockStream, SockDgram}) {
+            const int sock = socket_nid_postfix(family, type, 0);
+            if (sock < 0 && family == AfInet6) continue;
+            Require(sock >= 0);
+            Require(GetOption(sock, SoOobInline) == 0);
+            SetOption(sock, SoOobInline, 1);
+            Require(GetOption(sock, SoOobInline) == SoOobInline);
+            Require(GetOptionAlt(sock, SoOobInline) == SoOobInline);
+            SetOptionAlt(sock, SoOobInline, 0);
+            Require(GetOption(sock, SoOobInline) == 0);
+            SetOption(sock, SoOobInline, -7);
+            Require(GetOption(sock, SoOobInline) == SoOobInline);
+            SetOption(sock, SoOobInline, 0);
+            Require(GetOptionAlt(sock, SoOobInline) == 0);
+            Require(close_nid_postfix(sock) == 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -500,6 +507,7 @@ int main() {
     TestGetsockoptLengthAndPointerBounds();
     TestReuseAddrBoundsAndSemantics();
     TestKeepAliveBoundsAndSemantics();
+    TestOobInlineOnEverySocketType();
     TestReceiveBufferBoundsAndClamping();
     TestSendBufferBoundsAndClamping();
     TestListeningAndAcceptInheritance();

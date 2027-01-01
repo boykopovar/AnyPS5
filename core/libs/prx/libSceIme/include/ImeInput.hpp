@@ -30,6 +30,7 @@ extern "C" void ImePublishInput_nid_postfix(const ImeHostInput& input);
 extern "C" void ImePublishPreedit_nid_postfix(const char* utf8, std::size_t size, std::int32_t start, std::int32_t length);
 extern "C" void ImePublishPaste_nid_postfix(const char* utf8, std::size_t size);
 extern "C" bool ImeCapturesKeyboard_nid_postfix();
+extern "C" bool ImeCapturesHostText_nid_postfix();
 
 using ImeHostTextSink = void (*)(ImeHostInputKind kind, const char16_t* text, std::size_t length);
 

@@ -1,0 +1,452 @@
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/loader/TextResourceDecoder.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/html/parser/HTMLMetaCharsetParser.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecLatin1.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecUTF8.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/PAL/pal/text/TextCodecUTF16.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/html/parser/HTMLMetaCharsetParser.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/text/TextCodecUTF8.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/text/TextCodecUTF16.cpp
+/*
+    Copyright (C) 1999 Lars Knoll (knoll@mpi-hd.mpg.de)
+    Copyright (C) 2003-2017 Apple Inc. All rights reserved.
+    Copyright (C) 2005, 2006, 2007 Alexey Proskuryakov (ap@nypop.com)
+
+    This library is free software; you can redistribute it and/or
+    modify it under the terms of the GNU Library General Public
+    License as published by the Free Software Foundation; either
+    version 2 of the License, or (at your option) any later version.
+
+    This library is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+    Library General Public License for more details.
+
+    You should have received a copy of the GNU Library General Public License
+    along with this library; see the file COPYING.LIB.  If not, write to
+    the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+    Boston, MA 02110-1301, USA.
+*/
+/*
+ * Copyright (C) 2010 Google Inc. All Rights Reserved.
+ * Copyright (C) 2015-2017 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/*
+ * Copyright (C) 2004-2017 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ */
+/*
+ * Copyright (C) 2004-2020 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ */
+
+#include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
+
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/HtmlTokenizer.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace NKWebKit {
+
+namespace {
+
+using namespace std::string_view_literals;
+
+constexpr char16_t kReplacement = 0xfffd;
+constexpr std::size_t kNotFound = std::u16string_view::npos;
+constexpr std::size_t kUnconditionallyCheckedLength = 1024;
+constexpr std::size_t kShortestDeclaration = 8;
+
+constexpr std::array<char16_t, 32> kWindows1252 = {
+    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f,
+    0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
+};
+
+struct EncodingName {
+    std::u16string_view name;
+    Encoding encoding;
+};
+
+constexpr EncodingName kEncodingNames[] = {
+    {u"windows-1252", Encoding::Windows1252}, {u"ansi_x3.4-1968", Encoding::Windows1252}, {u"ascii", Encoding::Windows1252},
+    {u"cp1252", Encoding::Windows1252}, {u"cp819", Encoding::Windows1252}, {u"csisolatin1", Encoding::Windows1252},
+    {u"ibm819", Encoding::Windows1252}, {u"iso-8859-1", Encoding::Windows1252}, {u"iso-ir-100", Encoding::Windows1252},
+    {u"iso8859-1", Encoding::Windows1252}, {u"iso88591", Encoding::Windows1252}, {u"iso_8859-1", Encoding::Windows1252},
+    {u"iso_8859-1:1987", Encoding::Windows1252}, {u"l1", Encoding::Windows1252}, {u"latin1", Encoding::Windows1252},
+    {u"us-ascii", Encoding::Windows1252}, {u"x-cp1252", Encoding::Windows1252},
+    {u"utf-8", Encoding::Utf8}, {u"utf8", Encoding::Utf8}, {u"unicode-1-1-utf-8", Encoding::Utf8}, {u"unicode11utf8", Encoding::Utf8},
+    {u"unicode20utf8", Encoding::Utf8}, {u"x-unicode20utf8", Encoding::Utf8},
+    {u"utf-16le", Encoding::Utf16LittleEndian}, {u"utf-16", Encoding::Utf16LittleEndian}, {u"iso-10646-ucs-2", Encoding::Utf16LittleEndian},
+    {u"ucs-2", Encoding::Utf16LittleEndian}, {u"unicode", Encoding::Utf16LittleEndian}, {u"csunicode", Encoding::Utf16LittleEndian},
+    {u"unicodefeff", Encoding::Utf16LittleEndian},
+    {u"utf-16be", Encoding::Utf16BigEndian}, {u"unicodefffe", Encoding::Utf16BigEndian},
+};
+
+constexpr std::u16string_view kHeadElements[] = {u"base", u"link", u"meta", u"noscript", u"object", u"script", u"style", u"title"};
+constexpr std::u16string_view kRawTextElements[] = {u"iframe", u"noembed", u"noframes", u"style", u"xmp"};
+
+bool IsSpace(char16_t character) {
+    return character == u' ' || (character >= u'\t' && character <= u'\r' && character != u'\v');
+}
+
+std::u16string Lowered(std::u16string_view text) {
+    std::u16string lowered(text);
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+        [](char16_t character) { return character >= u'A' && character <= u'Z' ? static_cast<char16_t>(character + (u'a' - u'A')) : character; });
+    return lowered;
+}
+
+Encoding EncodingOf(std::u16string_view name) {
+    const auto lowered = Lowered(name);
+    const auto* found = std::find_if(std::begin(kEncodingNames), std::end(kEncodingNames), [&](const EncodingName& known) { return known.name == lowered; });
+    return found == std::end(kEncodingNames) ? Encoding::Unknown : found->encoding;
+}
+
+std::u16string DecodeWindows1252(std::span<const std::uint8_t> bytes) {
+    std::u16string text;
+    text.reserve(bytes.size());
+    for (const auto byte : bytes) text.push_back(byte >= 0x80 && byte < 0xa0 ? kWindows1252[byte - 0x80] : byte);
+    return text;
+}
+
+std::u16string DecodeUtf16(std::span<const std::uint8_t> bytes, bool bigEndian) {
+    std::u16string text;
+    text.reserve((bytes.size() + 1) / 2);
+    for (std::size_t index = 0; index + 1 < bytes.size(); index += 2) {
+        const unsigned low = bytes[index + (bigEndian ? 1 : 0)];
+        const unsigned high = bytes[index + (bigEndian ? 0 : 1)];
+        text.push_back(static_cast<char16_t>(high << 8 | low));
+    }
+    if (ProgramWebKitVersion() == WebKitVersion::V610) return text;
+    const bool endsWithLeadSurrogate = !text.empty() && (text.back() & 0xfc00) == 0xd800;
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if ((text[index] & 0xf800) != 0xd800) continue;
+        if (text[index] < 0xdc00 && index + 1 < text.size() && (text[index + 1] & 0xfc00) == 0xdc00) ++index;
+        else text[index] = kReplacement;
+    }
+    if (bytes.size() % 2 && !endsWithLeadSurrogate) text.push_back(kReplacement);
+    return text;
+}
+
+std::size_t Utf8SequenceLength(std::uint8_t first) {
+    if (first >= 0xc2 && first <= 0xdf) return 2;
+    if (first >= 0xe0 && first <= 0xef) return 3;
+    return first >= 0xf0 && first <= 0xf4 ? 4 : 0;
+}
+
+bool IsSecondUtf8Byte(std::uint8_t first, std::uint8_t second) {
+    const std::uint8_t lowest = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+    const std::uint8_t highest = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf;
+    return second >= lowest && second <= highest;
+}
+
+std::u16string DecodeUtf8(std::span<const std::uint8_t> bytes) {
+    const bool isUnfinishedEndOneError = ProgramWebKitVersion() == WebKitVersion::V610;
+    std::u16string text;
+    text.reserve(bytes.size());
+    for (std::size_t index = 0; index < bytes.size();) {
+        const auto first = bytes[index];
+        if (first < 0x80) {
+            text.push_back(first);
+            ++index;
+            continue;
+        }
+        const auto length = Utf8SequenceLength(first);
+        if (isUnfinishedEndOneError && length > bytes.size() - index) {
+            text.push_back(kReplacement);
+            break;
+        }
+        std::uint32_t character = first & (0x7fu >> length);
+        std::size_t valid = 1;
+        for (; valid < length && index + valid < bytes.size(); ++valid) {
+            const auto next = bytes[index + valid];
+            if (valid == 1 ? !IsSecondUtf8Byte(first, next) : (next & 0xc0) != 0x80) break;
+            character = character << 6 | (next & 0x3f);
+        }
+        index += valid;
+        if (valid != length) {
+            text.push_back(kReplacement);
+        } else if (character < 0x10000) {
+            text.push_back(static_cast<char16_t>(character));
+        } else {
+            text.push_back(static_cast<char16_t>(0xd7c0 + (character >> 10)));
+            text.push_back(static_cast<char16_t>(0xdc00 | (character & 0x3ff)));
+        }
+    }
+    return text;
+}
+
+std::optional<std::uint8_t> Windows1252ByteOf(std::uint32_t character) {
+    if (character < 0x80 || (character >= 0xa0 && character <= 0xff)) return static_cast<std::uint8_t>(character);
+    const auto* found = std::ranges::find(kWindows1252, character);
+    if (found == kWindows1252.end()) return std::nullopt;
+    return static_cast<std::uint8_t>(0x80 + (found - kWindows1252.begin()));
+}
+
+struct QueryEncoding {
+    const void* const* vtable;
+};
+
+struct EncodedQuery {
+    char* buffer;
+    std::uint32_t capacity;
+    std::uint32_t size;
+};
+
+void APS5_VABI EncodeQueryAsWindows1252(EncodedQuery* result, const QueryEncoding*, WtfAbi::StringView text) {
+    std::string bytes;
+    for (unsigned index = 0; index < text.length; ++index) {
+        std::uint32_t character = WtfAbi::CodeUnitAt(text, index);
+        const std::uint32_t next = index + 1 < text.length ? WtfAbi::CodeUnitAt(text, index + 1) : 0;
+        if ((character & 0xfc00) == 0xd800 && (next & 0xfc00) == 0xdc00) {
+            character = 0x10000 + ((character & 0x3ff) << 10) + (next & 0x3ff);
+            ++index;
+        }
+        if (const auto byte = Windows1252ByteOf(character)) bytes.push_back(static_cast<char>(*byte));
+        else bytes += "%26%23" + std::to_string(character) + "%3B";
+    }
+    const auto size = static_cast<std::uint32_t>(bytes.size());
+    *result = {static_cast<char*>(_ZN3WTF10fastMallocEm(size)), size, size};
+    std::ranges::copy(bytes, result->buffer);
+}
+
+std::size_t SkipControls(std::u16string_view text, std::size_t index) {
+    while (index < text.size() && text[index] <= u' ') ++index;
+    return index;
+}
+
+std::u16string ReadXmlEncoding(std::u16string_view start) {
+    constexpr auto word = u"encoding"sv;
+    const auto end = start.find(u'>');
+    if (!start.starts_with(u"<?xml") || end == kNotFound) return {};
+    const auto declaration = start.substr(0, end);
+    auto index = declaration.find(word);
+    if (index == kNotFound) return {};
+    index = SkipControls(declaration, index + word.size());
+    if (index == declaration.size() || declaration[index] != u'=') return {};
+    index = SkipControls(declaration, index + 1);
+    if (index == declaration.size() || (declaration[index] != u'"' && declaration[index] != u'\'')) return {};
+    const auto last = declaration.find(declaration[index], index + 1);
+    return last == kNotFound ? std::u16string() : std::u16string(declaration.substr(index + 1, last - index - 1));
+}
+
+std::u16string_view ExtractCharset(std::u16string_view value) {
+    constexpr auto word = u"charset"sv;
+    const auto lowered = Lowered(value);
+    std::size_t index = 0;
+    while ((index = lowered.find(word, index)) != kNotFound) {
+        index = SkipControls(value, index + word.size());
+        if (index == value.size() || value[index] != u'=') continue;
+        index = SkipControls(value, index + 1);
+        if (index == value.size()) break;
+        if (value[index] == u'"' || value[index] == u'\'') {
+            const auto last = value.find(value[index], index + 1);
+            return last == kNotFound ? std::u16string_view() : value.substr(index + 1, last - index - 1);
+        }
+        auto last = index;
+        while (last < value.size() && value[last] > u' ' && value[last] != u'"' && value[last] != u'\'' && value[last] != u';') ++last;
+        return value.substr(index, last - index);
+    }
+    return {};
+}
+
+std::u16string EncodingFromMeta(const std::vector<Html::RawAttribute>& attributes) {
+    const bool isFirstCharsetUsed = ProgramWebKitVersion() == WebKitVersion::V610;
+    bool isContentType = false;
+    bool hasCharset = false;
+    std::u16string_view charset;
+    for (const auto& attribute : attributes) {
+        if (attribute.name == u"http-equiv") {
+            isContentType = isContentType || WtfAbi::EqualLettersIgnoringASCIICase({attribute.value.data(), static_cast<unsigned>(attribute.value.size()), false}, "content-type");
+        } else if (isFirstCharsetUsed && !charset.empty()) {
+            continue;
+        } else if (attribute.name == u"charset") {
+            charset = attribute.value;
+            hasCharset = true;
+            if (!isFirstCharsetUsed) break;
+        } else if (attribute.name == u"content") {
+            charset = ExtractCharset(attribute.value);
+            if (!charset.empty()) hasCharset = false;
+        }
+    }
+    if (!hasCharset && !isContentType) return {};
+    while (!charset.empty() && IsSpace(charset.front())) charset.remove_prefix(1);
+    while (!charset.empty() && IsSpace(charset.back())) charset.remove_suffix(1);
+    return std::u16string(charset);
+}
+
+void EnterElement(Html::Tokenizer& tokenizer, std::u16string_view name) {
+    if (name == u"textarea" || name == u"title") tokenizer.SetRcdataState();
+    else if (name == u"plaintext") tokenizer.SetPlaintextState();
+    else if (name == u"script") tokenizer.SetScriptDataState();
+    else if (std::ranges::find(kRawTextElements, name) != std::end(kRawTextElements)) tokenizer.SetRawtextState();
+}
+
+std::optional<std::u16string> FindMetaEncoding(std::u16string_view text) {
+    Html::InputStream input;
+    Html::Tokenizer tokenizer;
+    input.Append(text);
+    bool isInHead = true;
+    while (auto* token = tokenizer.NextToken(input)) {
+        const bool isStart = token->type == Html::TokenType::StartTag;
+        if (isStart || token->type == Html::TokenType::EndTag) {
+            const auto& name = token->data;
+            if (isStart) {
+                EnterElement(tokenizer, name);
+                if (name == u"meta") {
+                    if (auto encoding = EncodingFromMeta(token->attributes); !encoding.empty()) return encoding;
+                }
+            }
+            if (std::ranges::find(kHeadElements, name) == std::end(kHeadElements) && !(isStart && (name == u"html" || name == u"head"))) isInHead = false;
+        }
+        token->Clear();
+        if (!isInHead && text.size() - input.Length() >= kUnconditionallyCheckedLength) return u"";
+    }
+    return std::nullopt;
+}
+
+DecodedDocument DecodeWith(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
+    return {std::move(name), false, false, Decode(bytes, encoding), encoding};
+}
+
+DecodedDocument DecodeAfterMark(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
+    return {std::move(name), false, true, Decode(bytes, encoding), encoding};
+}
+
+DecodedDocument DecodeDeclared(std::span<const std::uint8_t> bytes, std::u16string name) {
+    const auto encoding = EncodingOf(name);
+    const bool isUtf16 = encoding == Encoding::Utf16LittleEndian || encoding == Encoding::Utf16BigEndian;
+    return DecodeWith(bytes, std::move(name), isUtf16 ? Encoding::Utf8 : encoding);
+}
+
+}  // namespace
+
+std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Windows1252: return DecodeWindows1252(bytes);
+    case Encoding::Utf8: return DecodeUtf8(bytes);
+    case Encoding::Utf16LittleEndian: return DecodeUtf16(bytes, false);
+    case Encoding::Utf16BigEndian: return DecodeUtf16(bytes, true);
+    case Encoding::Unknown: break;
+    }
+    return std::nullopt;
+}
+
+std::u16string_view KnownNameOf(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Windows1252: return u"windows-1252";
+    case Encoding::Utf8: return u"UTF-8";
+    case Encoding::Utf16LittleEndian: return u"UTF-16LE";
+    case Encoding::Utf16BigEndian: return u"UTF-16BE";
+    case Encoding::Unknown: break;
+    }
+    return {};
+}
+
+DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup) {
+    const auto startsWith = [&](std::string_view mark) {
+        return bytes.size() >= mark.size() && std::equal(mark.begin(), mark.end(), bytes.begin(), [](char expected, std::uint8_t byte) { return static_cast<std::uint8_t>(expected) == byte; });
+    };
+    if (startsWith("\xef\xbb\xbf")) return DecodeAfterMark(bytes.subspan(3), u"UTF-8", Encoding::Utf8);
+    if (startsWith("\xff\xfe")) return DecodeAfterMark(bytes.subspan(2), u"UTF-16LE", Encoding::Utf16LittleEndian);
+    if (startsWith("\xfe\xff")) return DecodeAfterMark(bytes.subspan(2), u"UTF-16BE", Encoding::Utf16BigEndian);
+    if (!encoding.empty()) return DecodeWith(bytes, encoding, EncodingOf(encoding));
+
+    bool isReadAtEnd = isMarkup;
+    if (isMarkup && bytes.size() >= kShortestDeclaration) {
+        if (startsWith("<\0?\0x\0"sv)) return DecodeWith(bytes, u"UTF-16LE", Encoding::Utf16LittleEndian);
+        if (startsWith("\0<\0?\0x"sv)) return DecodeWith(bytes, u"UTF-16BE", Encoding::Utf16BigEndian);
+        const auto text = DecodeWindows1252(bytes);
+        const auto found = FindMetaEncoding(text);
+        isReadAtEnd = !found;
+        auto declared = found.value_or(u"");
+        if (declared.empty()) declared = ReadXmlEncoding(text);
+        if (!declared.empty()) {
+            auto document = DecodeDeclared(bytes, std::move(declared));
+            document.isReadAtEnd = isReadAtEnd;
+            return document;
+        }
+    }
+
+    const auto known = defaultEncoding.empty() ? Encoding::Windows1252 : EncodingOf(defaultEncoding);
+    const bool isSupported = known == Encoding::Windows1252 || known == Encoding::Utf8;
+    return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt, known, isReadAtEnd};
+}
+
+const void* QueryEncodingOf(std::u16string_view knownEncoding) {
+    static const void* const vtable[] = {reinterpret_cast<const void*>(&EncodeQueryAsWindows1252)};
+    static constexpr QueryEncoding windows1252{vtable};
+    return knownEncoding == KnownNameOf(Encoding::Windows1252) ? &windows1252 : nullptr;
+}
+
+}  // namespace NKWebKit

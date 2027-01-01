@@ -57,7 +57,7 @@ int APS5_VABI sceSaveDataGetUpdatedDataCount(void);
 int APS5_VABI sceSaveDataInitialize2(const void* init);
 int APS5_VABI sceSaveDataInitializeForCdlg(void);
 int APS5_VABI sceSaveDataIsDeletingUsbDb(void);
-int APS5_VABI sceSaveDataIsMounted();
+int APS5_VABI sceSaveDataIsMounted(std::int32_t unknown, std::uint32_t* result);
 int APS5_VABI sceSaveDataManualDelete(void);
 int APS5_VABI sceSaveDataManualDownload(void);
 int APS5_VABI sceSaveDataManualUpload(void);

@@ -180,6 +180,46 @@ static void RunOfSleepsEndsEarlyAtMostEightTimes() {
     for (unsigned i = 0; i < 4; ++i) Require(Usleep(WAKEABLE_MICROS) >= std::chrono::microseconds(WAKEABLE_MICROS));
 }
 
+static void WakeBetweenSleepsEndsNextSleep() {
+    bool early = false;
+    for (unsigned i = 0; i < TRIES && !early; ++i) {
+        KernelNoteGpuSubmit_nid_no_patch();
+        Require(Usleep(WAKEABLE_MICROS) >= std::chrono::microseconds(WAKEABLE_MICROS));
+        KernelWakeSleepers_nid_no_patch();
+        early = Usleep(WAKEABLE_MICROS) < EARLY;
+        Require(Usleep(WAKEABLE_MICROS) >= std::chrono::microseconds(WAKEABLE_MICROS));
+    }
+    Require(early);
+}
+
+static void WakeAfterSubmitEndsNextSleep() {
+    for (unsigned i = 0; i < 4; ++i) {
+        Idle(std::chrono::microseconds(WAKEABLE_MICROS + 200));
+        KernelNoteGpuSubmit_nid_no_patch();
+        KernelWakeSleepers_nid_no_patch();
+        Require(Usleep(WAKEABLE_MICROS) < EARLY);
+        Require(Usleep(WAKEABLE_MICROS) >= std::chrono::microseconds(WAKEABLE_MICROS));
+    }
+}
+
+static void WakeBeforeSubmitLeavesNextSleep() {
+    for (unsigned i = 0; i < 4; ++i) {
+        KernelWakeSleepers_nid_no_patch();
+        KernelNoteGpuSubmit_nid_no_patch();
+        Require(Usleep(WAKEABLE_MICROS) >= std::chrono::microseconds(WAKEABLE_MICROS));
+    }
+}
+
+static void WakeBetweenSleepsKeepsRunLimit() {
+    KernelNoteGpuSubmit_nid_no_patch();
+    unsigned early = 0;
+    for (unsigned i = 0; i < EARLY_WAKES_PER_RUN + 8; ++i) {
+        KernelWakeSleepers_nid_no_patch();
+        if (Usleep(WAKEABLE_MICROS) < std::chrono::microseconds(WAKEABLE_MICROS)) ++early;
+    }
+    Require(early <= EARLY_WAKES_PER_RUN);
+}
+
 static void SubmitStartsNewRun() {
     Waker waker;
     for (unsigned i = 0; i < EARLY_WAKES_PER_RUN + 4; ++i) Usleep(WAKEABLE_MICROS);
@@ -246,6 +286,10 @@ int main(int argc, char** argv) {
     }
     SleepWithoutWakeIsFull();
     WakeEndsShortSleep();
+    WakeBetweenSleepsEndsNextSleep();
+    WakeAfterSubmitEndsNextSleep();
+    WakeBeforeSubmitLeavesNextSleep();
+    WakeBetweenSleepsKeepsRunLimit();
     WakeLeavesLongSleep();
     RunOfSleepsEndsEarlyAtMostEightTimes();
     SubmitStartsNewRun();

@@ -13,6 +13,19 @@
 #include <source_location>
 #include <string>
 #include <vector>
+#include "prx/libc/include/PageZeroAlias.hpp"
+#ifdef _WIN32
+#include <atomic>
+#include <chrono>
+#include <thread>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
@@ -33,13 +46,65 @@ static bool ThrowsInvalidArgument(TFunction function) {
     }
     return false;
 }
+template<typename TFunction>
+static bool Faults(const char* function, TFunction call) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
+}
 static ModuleInfoEx Query(const void* address, int expected) {
     ModuleInfoEx info{};
     info.st_size = sizeof(ModuleInfoEx);
     Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(address), 1, &info) == expected);
     return info;
 }
+#ifdef _WIN32
+static int QueryWhileHostModulesUnload() {
+    constexpr const wchar_t* HostModules[] = {L"mscms.dll", L"msimg32.dll", L"avrt.dll", L"cabinet.dll"};
+    std::atomic<bool> stop = false;
+    std::atomic<unsigned> unloads = 0;
+    std::thread loader([&] {
+        while (!stop) {
+            for (const auto* name : HostModules) {
+                const auto module = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (module == nullptr) continue;
+                FreeLibrary(module);
+                if (GetModuleHandleW(name) == nullptr) ++unloads;
+            }
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    unsigned queries = 0;
+    const unsigned unloadsBefore = unloads;
+    std::string failure;
+    try {
+        for (; std::chrono::steady_clock::now() < deadline || unloads < unloadsBefore + 100 || queries < 100; ++queries) {
+            std::size_t available = 0, count = 0;
+            Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
+            std::vector<KernelModule> handles(256);
+            Require(sceKernelGetModuleList(handles.data(), handles.size(), &count) == 0 && count != 0);
+        }
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    stop = true;
+    loader.join();
+    std::printf("%u queries during %u unloads: %s\n", queries, unloads.load(), failure.empty() ? "passed" : failure.c_str());
+    return failure.empty() ? 0 : 1;
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "--host-unloads") == 0) return QueryWhileHostModulesUnload();
+#endif
     Require(argc == 2);
     void* module = dlopen_nid_postfix(argv[1], 2);
     Require(module != nullptr);
@@ -132,8 +197,8 @@ int main(int argc, char** argv) {
     Require(sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, &textSize) == 0);
     Require(reinterpret_cast<std::uintptr_t>(textAddress) == program.segments[0].address);
     Require(textSize == program.segments[0].size);
-    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(nullptr, &textSize); }));
-    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, nullptr); }));
+    Require(Faults("sceKernelGetLibkernelTextLocation_nid_postfix", [&] { sceKernelGetLibkernelTextLocation_nid_postfix(nullptr, &textSize); }));
+    Require(Faults("sceKernelGetLibkernelTextLocation_nid_postfix", [&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, nullptr); }));
     errno = 71;
     Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(reinterpret_cast<void**>(0x10), &textSize); }));
     Require(errno == 71);
@@ -142,7 +207,7 @@ int main(int argc, char** argv) {
     InternalSegmentInfo segment{};
     Require(sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(&segment) == 0);
     Require(segment.address == program.segments[0].address && segment.size == program.segments[0].size);
-    Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
+    Require(Faults("sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix", [] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(nullptr); }));
     errno = 71;
     Require(ThrowsInvalidArgument([] { sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(reinterpret_cast<InternalSegmentInfo*>(0x10)); }));
     Require(errno == 71);
@@ -201,7 +266,8 @@ int main(int argc, char** argv) {
         Require(sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, &invalid) == SCE_KERNEL_ERROR_EINVAL);
         Require(std::all_of(reinterpret_cast<const unsigned char*>(&invalid), reinterpret_cast<const unsigned char*>(&invalid + 1), [](unsigned char value) { return value == 0; }));
     }
-    Require(ThrowsInvalidArgument([&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), 0, nullptr); }));
+    for (const int flags : {-1, 0, 3, 4, 8})
+        Require(Faults("sceKernelGetModuleInfoFromAddr", [&] { sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uintptr_t>(add), flags, nullptr); }));
     std::vector<KernelModule> everyModule(64);
     std::vector<KernelModule> titleOnlyModules(64);
     std::size_t everyCount = 0;
@@ -239,4 +305,20 @@ int main(int argc, char** argv) {
     else Require(fresh.eh_frame_addr == 0);
     Require(dlclose_nid_postfix(reloaded) == 0);
     Require(sceKernelGetExecutableModuleHandle() == self.id);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        ElfW(Phdr) phdrs[4]{};
+        phdrs[0].p_type = PT_LOAD; phdrs[0].p_offset = 0x1000; phdrs[0].p_vaddr = 0; phdrs[0].p_memsz = 0x1000;
+        phdrs[1].p_type = PT_LOAD; phdrs[1].p_offset = 0x1000; phdrs[1].p_vaddr = 0x400000;
+        phdrs[2].p_type = PT_LOAD; phdrs[2].p_offset = 0x3000; phdrs[2].p_vaddr = 0x401000;
+        phdrs[3].p_type = PT_LOAD; phdrs[3].p_offset = 0x5000; phdrs[3].p_vaddr = 0;
+        const dl_phdr_info aliasedImage{0, "", phdrs, 4};
+        Require(IsPageZeroAlias(aliasedImage, phdrs[0]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[1]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[2]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[3]));
+        const dl_phdr_info plainImage{0, "", &phdrs[1], 2};
+        Require(!IsPageZeroAlias(plainImage, phdrs[1]) && !IsPageZeroAlias(plainImage, phdrs[2]));
+    }
+#endif
 }

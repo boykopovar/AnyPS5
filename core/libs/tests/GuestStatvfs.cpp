@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
@@ -29,6 +31,16 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void RequireVolume(const char* path, const std::filesystem::path& native) {
     std::array<std::uint64_t, 13> output;
@@ -101,18 +113,16 @@ int main() {
     RequireError("/anyps5-statvfs-unavailable", 2);
     AddPathAlias_nid_no_patch("/anyps5-statvfs-unavailable", root.string().c_str());
     RemovePathAlias_nid_no_patch("/anyps5-statvfs-unavailable");
-    Require(statvfs_nid_postfix("/anyps5-statvfs-test/file.txt", nullptr) == -1);
-    Require(*__error_nid_postfix() == 14);
+    Require(Faults([] { statvfs_nid_postfix("/anyps5-statvfs-test/file.txt", nullptr); }));
     Require(statvfs_nid_postfix("/anyps5-statvfs-test/missing", nullptr) == -1);
-    Require(*__error_nid_postfix() == 14);
+    Require(*__error_nid_postfix() == 2);
     std::array<std::uint64_t, 11> unreadablePathOutput{};
     *__error_nid_postfix() = 0;
     Require(statvfs_nid_postfix(reinterpret_cast<const char*>(0x10), reinterpret_cast<LibcStatvfs*>(unreadablePathOutput.data())) == -1);
     const std::array<std::uint64_t, 11> untouched{};
     Require(*__error_nid_postfix() == 14 && unreadablePathOutput == untouched);
     *__error_nid_postfix() = 0;
-    Require(statvfs_nid_postfix("/anyps5-statvfs-test/file.txt", reinterpret_cast<LibcStatvfs*>(0x10)) == -1);
-    Require(*__error_nid_postfix() == 14);
+    Require(Faults([] { statvfs_nid_postfix("/anyps5-statvfs-test/file.txt", reinterpret_cast<LibcStatvfs*>(0x10)); }));
 
     const auto unicodeFile = root / std::filesystem::path(u8"\u65e5.txt");
     {
@@ -227,8 +237,7 @@ int main() {
     const auto before = OpenHandles();
     for (int i = 0; i != 32; ++i) {
         RequireVolume("/anyps5-statvfs-test/file.txt", file);
-        Require(statvfs_nid_postfix("/anyps5-statvfs-test/file.txt", nullptr) == -1);
-        Require(*__error_nid_postfix() == 14);
+        Require(Faults([] { statvfs_nid_postfix("/anyps5-statvfs-test/file.txt", nullptr); }));
     }
     Require(OpenHandles() == before);
     {

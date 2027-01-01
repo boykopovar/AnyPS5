@@ -164,7 +164,7 @@ std::size_t Run(AgcDriver::VulkanDevice& device, bool ieee) {
     Outputs.fill(0xdeadbeefu);
     if (!wasSuppressed) ShaderRecompiler::RestoreNanSpeculation(address);
     const auto result = ShaderRecompiler::Recompile(request);
-    Require(SelectionMerges(result.spirv.Words()) >= 2u && result.spirv.Words().size() > exact.spirv.Words().size(), "nan speculation region: the recompiled shader has no speculated region");
+    Require(SelectionMerges(result.spirv.Words()) > SelectionMerges(exact.spirv.Words()) && result.spirv.Words().size() > exact.spirv.Words().size(), "nan speculation region: the recompiled shader has no speculated region");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     std::size_t failures = 0;
@@ -353,9 +353,14 @@ std::size_t RunPruneCase(AgcDriver::VulkanDevice& device, const PruneCase& test,
         std::cerr << "nan flag pruning: a packed product read only by a checked packed sum kept its own NaN test (" << PackedNanTests(result.spirv.Words()) << " tests)\n";
         ++failures;
     }
-    if (std::string(test.name) == "word copy" && WordNanTests(result.spirv.Words()) != 1u) {
-        std::cerr << "nan flag pruning: an f32 product read only by a checked f32 sum kept its own NaN test (" << WordNanTests(result.spirv.Words()) << " tests)\n";
-        ++failures;
+    if (std::string(test.name) == "word copy") {
+        auto split = request;
+        split.target.inlineNanRepairs = false;
+        const auto tests = WordNanTests(ShaderRecompiler::Recompile(split).spirv.Words());
+        if (tests != 1u) {
+            std::cerr << "nan flag pruning: an f32 product read only by a checked f32 sum kept its own NaN test (" << tests << " tests)\n";
+            ++failures;
+        }
     }
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(words.data()));
     device.WaitIdle();

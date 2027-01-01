@@ -11,7 +11,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifndef __APPLE__
 #include <link.h>
+#endif
 #endif
 
 namespace {
@@ -71,6 +73,13 @@ public:
         HMODULE owner = nullptr;
         Require(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(address), &owner) != 0 && owner == handle, "NID resolved outside requested DLL");
+#elif defined(__APPLE__)
+        Dl_info info{};
+        Require(dladdr(address, &info) != 0 && info.dli_fname != nullptr, "read the image of a NID");
+        void* owner = dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+        Require(owner != nullptr, "read requested module identity");
+        dlclose(owner);
+        Require(owner == handle, "NID resolved through a Mach-O dependency");
 #else
         link_map* image = nullptr;
         Dl_info info{};

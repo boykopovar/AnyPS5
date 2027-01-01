@@ -23,6 +23,32 @@
  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
  * SUCH DAMAGE.
  */
+/*-
+ * Copyright (c) 2013 Bruce D. Evans
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice unmodified, this list of conditions, and the following
+ *    disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/* https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/msun/src/s_clogl.c */
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <array>
@@ -34,6 +60,9 @@
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -87,27 +116,8 @@ short TestExtended(const ExtendedBits& bits) {
     return exponent != 0 || bits.mantissa != 0 ? Denormal : Zero;
 }
 
-void RaiseLibcError(int exceptions) {
-    if ((exceptions & (FE_OVERFLOW | FE_UNDERFLOW)) != 0) exceptions |= FE_INEXACT;
-    std::feraiseexcept(exceptions);
-    const bool range = (exceptions & FE_INVALID) == 0 &&
-        (exceptions & (FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW)) != 0;
-    errno = range ? ERANGE : EDOM;
-}
-
-bool OverflowToInfinity(bool negative) {
-    const int mode = std::fegetround();
-    return mode == FE_UPWARD ? !negative : mode == FE_DOWNWARD ? negative : mode == FE_TOWARDZERO ? false : true;
-}
-
-short OverflowScaled(long double& value, long double multiplier) {
-    const bool toInfinity = OverflowToInfinity(std::signbit(multiplier));
-    value = std::copysign(toInfinity ? std::numeric_limits<long double>::infinity() : std::numeric_limits<long double>::max(), multiplier);
-    RaiseLibcError(FE_OVERFLOW);
-    return toInfinity ? Infinite : Finite;
-}
-
 short ScaleExtended(long double& value, long long exponent) {
+    exponent = std::clamp(exponent, -200000LL, 200000LL);
     const ExtendedBits parts = Bits(value);
     const std::uint16_t sign = parts.signExponent & 0x8000;
     if ((parts.signExponent & 0x7fff) == 0x7fff) {
@@ -155,26 +165,7 @@ short ScaleExtended(long double& value, long long exponent) {
     return TestExtended(Bits(value));
 }
 
-short FinishExpScale(long double& value, long long exponent) {
-    const short result = ScaleExtended(value, exponent);
-    if (result == Infinite) RaiseLibcError(FE_OVERFLOW);
-    if (result == Zero || result == Denormal) RaiseLibcError(FE_UNDERFLOW);
-    return result;
-}
-
-short UnderflowScaled(long double& value, long double multiplier) {
-    value = std::copysign(0.0L, multiplier);
-    return Zero;
-}
-
 short ExpScaled(long double& x, long long scale, long double multiplier) {
-    std::fexcept_t entryFlags;
-    std::fegetexceptflag(&entryFlags, FE_ALL_EXCEPT);
-    const int entryErrno = errno;
-    auto finalize = [&](long double value, short kind) -> short {
-        x = value;
-        return kind;
-    };
     constexpr long double inverseLn2 = 0xb.8aa3b295c17f0bcp-3L;
     constexpr long double ln2Low = -0xe.8e7bcd5e4f1d9ccp-35L;
     constexpr long double tiny = 0x1p-66L;
@@ -185,58 +176,13 @@ short ExpScaled(long double& x, long long scale, long double multiplier) {
     constexpr long double q0 = 0x8.45a5963c196b530p-17L;
     constexpr long double q1 = 0xf.83a71f722cba3c4p-10L;
     constexpr long double inputLimit = 29490.0L;
-    if (std::isinf(x)) {
-        if (x > 0.0L) {
-            if (multiplier == 0.0L) {
-                x = std::numeric_limits<long double>::quiet_NaN();
-                RaiseLibcError(FE_INVALID);
-                return NotANumber;
-            }
-            if (std::isinf(multiplier)) x = multiplier;
-            else x = std::copysign(std::numeric_limits<long double>::infinity(), multiplier);
-            return Infinite;
-        }
-        if (std::isinf(multiplier)) {
-            x = std::numeric_limits<long double>::quiet_NaN();
-            RaiseLibcError(FE_INVALID);
-            return NotANumber;
-        }
-        return finalize(std::copysign(0.0L, multiplier), Zero);
+    if (x < -inputLimit) {
+        x = 0.0L * multiplier;
+        return Zero;
     }
-    if (std::isinf(multiplier)) {
-        x = multiplier;
-        return Infinite;
-    }
-    if (x == 0.0L) {
-        if (scale == 0) return finalize(multiplier, Finite);
-        long double result = multiplier;
-        std::fexcept_t productFlags;
-        std::fegetexceptflag(&productFlags, FE_ALL_EXCEPT);
-        const short resultKind = ScaleExtended(result, scale);
-        x = result;
-        if (resultKind == Infinite) {
-            RaiseLibcError(FE_OVERFLOW);
-            return Infinite;
-        }
-        if (resultKind == Zero) {
-            RaiseLibcError(FE_UNDERFLOW);
-            return Zero;
-        }
-        if (resultKind == Denormal) {
-            std::fesetexceptflag(&productFlags, FE_ALL_EXCEPT);
-            errno = entryErrno;
-            return Finite;
-        }
-        return resultKind;
-    }
-    if (scale == 0 && x == 1.0L && multiplier == 1.0L) {
-        x = 0xa.df85458a2bb4a9bp-2L;
-        return Finite;
-    }
-    if (x < -inputLimit) return finalize(std::copysign(0.0L, multiplier), Zero);
     if (x > inputLimit) {
-        x = std::copysign(std::numeric_limits<long double>::infinity(), multiplier);
-        RaiseLibcError(FE_OVERFLOW);
+        x = std::numeric_limits<long double>::infinity() * multiplier;
+        _Feraise_nid_postfix(0x08);
         return Infinite;
     }
     const long double g = x * inverseLn2;
@@ -249,36 +195,30 @@ short ExpScaled(long double& x, long long scale, long double multiplier) {
     x += nn * static_cast<long double>(ln2High);
     x += nn * ln2Low;
     if (x > -tiny && x < tiny) {
-        x = 1.0L;
+        x = multiplier;
     } else {
         const long double w = x * x;
         const long double even = ((p0 * w + p1) * w + p2) * w;
         const long double odd = x * ((q0 * w + q1) * w + 0.5L);
         x = ((even + odd) + 1.0L) / ((even - odd) + 1.0L);
+        x *= multiplier;
     }
-    x *= multiplier;
-    if (std::isinf(x)) {
+    if (TestExtended(Bits(x)) == Infinite) {
         x = std::copysign(std::numeric_limits<long double>::infinity(), multiplier);
-        RaiseLibcError(FE_OVERFLOW);
+        _Feraise_nid_postfix(0x08);
         return Infinite;
     }
-    const short result = ScaleExtended(x, n + scale);
+    const auto combined = static_cast<std::uint64_t>(n) + static_cast<std::uint64_t>(scale);
+    const short result = ScaleExtended(x, static_cast<std::int64_t>(combined));
     if (result == Infinite) {
-        RaiseLibcError(FE_OVERFLOW);
+        _Feraise_nid_postfix(0x08);
         return Infinite;
     }
     if (result == Zero) {
-        RaiseLibcError(FE_UNDERFLOW);
+        _Feraise_nid_postfix(0x10);
         return Zero;
     }
-    if (result == Denormal) {
-        const int raised = std::fetestexcept(FE_ALL_EXCEPT);
-        std::fesetexceptflag(&entryFlags, FE_ALL_EXCEPT);
-        errno = entryErrno;
-        if ((raised & FE_INEXACT) != 0) std::feraiseexcept(FE_INEXACT);
-        return Finite;
-    }
-    return result;
+    return result == Denormal ? Finite : result;
 }
 
 template<typename TFloat>
@@ -295,6 +235,17 @@ short TestFloat(TFloat value) {
     return Finite;
 }
 
+template<typename TFloat>
+TFloat NearbyInt(TFloat x) {
+    const short category = TestFloat(x);
+    if (category == NotANumber) return x + x;
+    if (category == Denormal) {
+        if ((_mm_getcsr() & 0x40) != 0) return std::copysign(TFloat{0}, x);
+        x = std::copysign(std::numeric_limits<TFloat>::min(), x);
+    }
+    return std::rint(x);
+}
+
 template <typename T>
 T Remainder(T x, T y) {
     const bool domain = !std::isnan(x) && !std::isnan(y) && (std::isinf(x) || y == T(0));
@@ -309,14 +260,6 @@ T Remainder(T x, T y) {
 
 int Exponent(std::int64_t exponent) {
     return static_cast<int>(std::clamp<std::int64_t>(exponent, INT_MIN, INT_MAX));
-}
-
-void StoreExtended(long double* value, const ExtendedBits& bits) {
-    unsigned char bytes[sizeof(long double)] = {};
-    std::memcpy(bytes, value, sizeof(bytes));
-    std::memcpy(bytes, &bits.mantissa, sizeof(bits.mantissa));
-    std::memcpy(bytes + 8, &bits.signExponent, sizeof(bits.signExponent));
-    std::memcpy(value, bytes, sizeof(bytes));
 }
 
 bool ExtendedNan(const ExtendedBits& bits) {
@@ -346,6 +289,18 @@ T EvaluateGuestPolynomial(const T* table, int degree, const char* message, Step 
         for (std::size_t index = 0; index < size; ++index) result = start + index == 0 ? chunk[0] : step(result, chunk[index]);
     }
     return result;
+}
+
+template<typename T, typename TOperation>
+short UpdateGuest(T* guest, const char* unreadable, const char* unwritable, TOperation operation) {
+    T value;
+    if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value))) throw std::invalid_argument(unreadable);
+    T updated;
+    std::memcpy(&updated, &value, sizeof(value));
+    const short code = operation(&updated);
+    if (std::memcmp(&updated, &value, sizeof(value)) != 0 && !GuestCopyOut_nid_no_patch(guest, &updated, sizeof(updated)))
+        throw std::invalid_argument(unwritable);
+    return code;
 }
 
 template<typename TBits, int FractionBits, int ExponentBits>
@@ -401,6 +356,27 @@ short UnscaleBinary(short* exponent, TFloat* value) {
     return Finite;
 }
 
+template<typename TFloat>
+short ScaleGuestBinary(TFloat* guest, std::int64_t exponent, const char* unreadable, const char* unwritable) {
+    TFloat value;
+    if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value))) throw std::invalid_argument(unreadable);
+    const bool stored = std::isfinite(value) && value != 0;
+    const short code = ScaleBinary(&value, exponent);
+    if (stored && !GuestCopyOut_nid_no_patch(guest, &value, sizeof(value))) throw std::invalid_argument(unwritable);
+    return code;
+}
+
+template<typename TFloat>
+short UnscaleGuestBinary(short* guestExponent, TFloat* guest, const char* unreadable, const char* unwritableExponent, const char* unwritableValue) {
+    TFloat value;
+    if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value))) throw std::invalid_argument(unreadable);
+    short exponent = 0;
+    const short code = UnscaleBinary(&exponent, &value);
+    if (!GuestCopyOut_nid_no_patch(guestExponent, &exponent, sizeof(exponent))) throw std::invalid_argument(unwritableExponent);
+    if (code == Finite && !GuestCopyOut_nid_no_patch(guest, &value, sizeof(value))) throw std::invalid_argument(unwritableValue);
+    return code;
+}
+
 template<typename TBits, int FractionBits>
 short NormalizeFraction(void* value) {
     constexpr TBits FractionMask = (TBits{1} << FractionBits) - 1;
@@ -417,50 +393,6 @@ short NormalizeFraction(void* value) {
     bits = (bits & Sign) | fraction;
     std::memcpy(value, &bits, sizeof(bits));
     return exponent;
-}
-
-template<typename TBits, int FractionBits, int ExponentBits>
-short ScaleFieldBits(void* value, std::int64_t exponent) {
-    constexpr TBits Sign = TBits{1} << (FractionBits + ExponentBits);
-    constexpr TBits Hidden = TBits{1} << FractionBits;
-    constexpr TBits FractionMask = Hidden - 1;
-    constexpr std::int64_t Maximum = (std::int64_t{1} << ExponentBits) - 1;
-    TBits bits;
-    std::memcpy(&bits, value, sizeof(bits));
-    const TBits sign = bits & Sign;
-    TBits fraction = bits & FractionMask;
-    std::int64_t field = static_cast<std::int64_t>((bits >> FractionBits) & Maximum);
-    if (field == Maximum) return fraction != 0 ? NotANumber : Infinite;
-    if (field == 0) {
-        if (fraction == 0) return Zero;
-        const int shift = FractionBits + 1 - static_cast<int>(std::bit_width(fraction));
-        fraction = (fraction << shift) & FractionMask;
-        field = 1 - shift;
-    }
-    if (exponent > 0 && Maximum - field <= exponent) {
-        bits = sign | (static_cast<TBits>(Maximum) << FractionBits);
-        std::memcpy(value, &bits, sizeof(bits));
-        return Infinite;
-    }
-    if (-field < exponent) {
-        bits = sign | (static_cast<TBits>(exponent + field) << FractionBits) | fraction;
-        std::memcpy(value, &bits, sizeof(bits));
-        return Finite;
-    }
-    const auto shifted = static_cast<std::int64_t>(static_cast<std::uint64_t>(exponent) + static_cast<std::uint64_t>(field - 1));
-    if (shifted < -(FractionBits + 1) || shifted >= 0) {
-        std::memcpy(value, &sign, sizeof(sign));
-        return Zero;
-    }
-    const int drop = static_cast<int>(-shifted);
-    const TBits significand = Hidden | fraction;
-    TBits result = significand >> drop;
-    const TBits lost = significand & ((TBits{1} << drop) - 1);
-    const TBits half = TBits{1} << (drop - 1);
-    if (lost > half || (lost == half && (result & 1) != 0)) ++result;
-    bits = sign | result;
-    std::memcpy(value, &bits, sizeof(bits));
-    return result != 0 ? Finite : Zero;
 }
 
 template<typename TBits, int FractionBits, int ExponentBits>
@@ -490,6 +422,16 @@ short UnscaleFieldBits(short* exponent, void* value) {
     std::memcpy(value, &bits, sizeof(bits));
     *exponent = static_cast<short>(field - Half);
     return Finite;
+}
+
+template<typename TBits, int FractionBits, int ExponentBits, typename TFloat>
+short UnscaleGuestFields(short* guestExponent, TFloat* guest, const char* unreadable, const char* unwritableExponent, const char* unwritableValue) {
+    return UpdateGuest(guest, unreadable, unwritableValue, [&](TFloat* value) {
+        short exponent = 0;
+        const short code = UnscaleFieldBits<TBits, FractionBits, ExponentBits>(&exponent, value);
+        if (!GuestCopyOut_nid_no_patch(guestExponent, &exponent, sizeof(exponent))) throw std::invalid_argument(unwritableExponent);
+        return code;
+    });
 }
 
 template<typename TFloat>
@@ -539,8 +481,23 @@ TFloat ExpProduct(TFloat y, TFloat ratio) {
     return product;
 }
 
-template<typename TFloat, typename TScale>
-short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+const bool kMathExactCpuHasFma = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("fma") != 0;
+}();
+#define APS5_ME_INLINE [[gnu::always_inline]] inline
+#else
+#define APS5_ME_INLINE inline
+#endif
+
+template<typename TFloat, bool UseHwFma>
+APS5_ME_INLINE TFloat ExactFma(TFloat a, TFloat b, TFloat c) {
+    return std::fma(a, b, c);
+}
+
+template<typename TFloat, bool UseHwFma, typename TScale>
+APS5_ME_INLINE short VersionedExpImpl(TFloat* value, TFloat y, short scale, TScale scaleBits) {
     constexpr bool single = sizeof(TFloat) == sizeof(float);
     if (y == 0) {
         *value = y;
@@ -562,19 +519,19 @@ short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
     if constexpr (single) whole = _mm_cvtt_ss2si(_mm_set_ss(rounded));
     else whole = _mm_cvttsd_si32(_mm_set_sd(rounded));
     const TFloat count = static_cast<TFloat>(static_cast<short>(whole));
-    x = std::fma(count, Constants::highLog, x);
-    x = std::fma(count, Constants::lowLog, x);
+    x = ExactFma<TFloat, UseHwFma>(count, Constants::highLog, x);
+    x = ExactFma<TFloat, UseHwFma>(count, Constants::lowLog, x);
     TFloat result = y;
     if (!(x > -Constants::tiny && Constants::tiny > x)) {
         const TFloat square = x * x;
         TFloat even;
         TFloat odd;
         if constexpr (single) {
-            even = std::fma(square, 12.015174865722656f, 120.18228912353516f);
+            even = ExactFma<TFloat, UseHwFma>(square, 12.015174865722656f, 120.18228912353516f);
             odd = x * (square + 60.09114456176758f);
         } else {
-            even = std::fma(square, std::fma(square, 30.01511290683317, 3362.7215441655303), 30265.401893609498);
-            odd = x * std::fma(square, square + 420.3023598491063, 15132.700946804747);
+            even = ExactFma<TFloat, UseHwFma>(square, ExactFma<TFloat, UseHwFma>(square, 30.01511290683317, 3362.7215441655303), 30265.401893609498);
+            odd = x * ExactFma<TFloat, UseHwFma>(square, square + 420.3023598491063, 15132.700946804747);
         }
         TFloat ratio = (even + odd) / (even - odd);
         ratio += ratio;
@@ -594,6 +551,21 @@ short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
     return code;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template<typename TFloat, typename TScale>
+[[gnu::target("fma")]] short VersionedExpFma(TFloat* value, TFloat y, short scale, TScale scaleBits) {
+    return VersionedExpImpl<TFloat, true>(value, y, scale, scaleBits);
+}
+#endif
+
+template<typename TFloat, typename TScale>
+short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kMathExactCpuHasFma) return VersionedExpFma(value, y, scale, scaleBits);
+#endif
+    return VersionedExpImpl<TFloat, false>(value, y, scale, scaleBits);
+}
+
 template<typename TFloat>
 int Compare(TFloat x, TFloat y) {
     if (x < y) return 1;
@@ -601,19 +573,47 @@ int Compare(TFloat x, TFloat y) {
     return 2;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 template<typename TFloat>
-TFloat FusedPolynomial(TFloat x, const TFloat* table, int degree) {
+[[gnu::target("fma")]] TFloat FusedPolynomialFma(TFloat x, const TFloat* table, int degree) {
     TFloat result = table[0];
     for (int index = 1; index <= degree; ++index) result = std::fma(result, x, table[index]);
     return result;
+}
+#endif
+
+template<typename TFloat>
+TFloat FusedPolynomial(TFloat x, const TFloat* table, int degree) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kMathExactCpuHasFma) return FusedPolynomialFma(x, table, degree);
+#endif
+    TFloat result = table[0];
+    for (int index = 1; index <= degree; ++index) result = std::fma(result, x, table[index]);
+    return result;
+}
+
+template<typename TFloat>
+TFloat GuestFusedPolynomial(TFloat x, const TFloat* table, int degree, const char* message) {
+    std::array<TFloat, 32> chunk;
+    const std::size_t count = static_cast<std::size_t>(std::max(degree, 0)) + 1;
+    std::size_t kept = 0;
+    for (std::size_t next = 0; next < count;) {
+        const std::size_t size = std::min(chunk.size() - kept, count - next);
+        if (!GuestCopyIn_nid_no_patch(chunk.data() + kept, table + next, size * sizeof(TFloat))) throw std::invalid_argument(message);
+        next += size;
+        chunk[0] = FusedPolynomial(x, chunk.data(), static_cast<int>(kept + size - 1));
+        kept = 1;
+    }
+    return chunk[0];
 }
 
 bool NanBits(double value) { return (std::bit_cast<std::uint64_t>(value) & 0x7fffffffffffffffull) > 0x7ff0000000000000ull; }
 
 double QuietNan(double value) { return std::bit_cast<double>(std::bit_cast<std::uint64_t>(value) | 0x0008000000000000ull); }
 
-double OperandOrderFma(double accumulator, double x, double addend) {
-    const double fused = std::fma(accumulator, x, addend);
+template<bool UseHwFma>
+APS5_ME_INLINE double OperandOrderFmaImpl(double accumulator, double x, double addend) {
+    const double fused = ExactFma<double, UseHwFma>(accumulator, x, addend);
     if (!NanBits(fused)) return fused;
     if (NanBits(x)) return QuietNan(x);
     if (NanBits(accumulator)) return QuietNan(accumulator);
@@ -621,8 +621,12 @@ double OperandOrderFma(double accumulator, double x, double addend) {
     return fused;
 }
 
-template<typename TFloat, typename TCoefficient, typename TLogarithm>
-TFloat LanczosLogGamma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
+double OperandOrderFma(double accumulator, double x, double addend) {
+    return OperandOrderFmaImpl<false>(accumulator, x, addend);
+}
+
+template<typename TFloat, typename TCoefficient, bool UseHwFma, typename TLogarithm>
+APS5_ME_INLINE TFloat LanczosLogGammaImpl(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
     static constexpr TCoefficient Coefficients[] = {
         static_cast<TCoefficient>(76.18009172947146),
         static_cast<TCoefficient>(-86.50532032941678),
@@ -642,8 +646,25 @@ TFloat LanczosLogGamma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoe
     const TFloat half = x + static_cast<TFloat>(0.5);
     TFloat rest;
     if constexpr (sizeof(TFloat) > sizeof(double)) rest = shifted - half * logShifted;
-    else rest = std::fma(-half, logShifted, shifted);
+    else rest = ExactFma<TFloat, UseHwFma>(-half, logShifted, shifted);
     return logarithm(sum * root / x) - rest;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template<typename TFloat, typename TCoefficient, typename TLogarithm>
+[[gnu::target("fma")]] TFloat LanczosLogGammaFma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
+    return LanczosLogGammaImpl<TFloat, TCoefficient, true>(x, logarithm, series, root);
+}
+#endif
+
+template<typename TFloat, typename TCoefficient, typename TLogarithm>
+TFloat LanczosLogGamma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if constexpr (sizeof(TFloat) <= sizeof(double)) {
+        if (kMathExactCpuHasFma) return LanczosLogGammaFma<TFloat, TCoefficient>(x, logarithm, series, root);
+    }
+#endif
+    return LanczosLogGammaImpl<TFloat, TCoefficient, false>(x, logarithm, series, root);
 }
 
 /* Adapted from FreeBSD release/9.0.0 lib/msun/src/s_fmal.c: https://github.com/freebsd/freebsd-src/blob/release/9.0.0/lib/msun/src/s_fmal.c */
@@ -676,6 +697,41 @@ ExtendedPair MultiplyExact(long double a, long double b) {
     result.hi = p + q;
     result.lo = p - result.hi + q + la * lb;
     return result;
+}
+
+long double LogNearUnitMagnitude(long double a, long double b) {
+    constexpr long double Epsilon = std::numeric_limits<long double>::epsilon();
+    if (a == 1.0L) {
+        if (b <= Epsilon) return (b * 0.5L) * b;
+        return 0.5L * log1pl_nid_postfix(b * b);
+    }
+    if (b < Epsilon * Epsilon) return std::log(a);
+    const int rounding = std::fegetround();
+    if (rounding != FE_TONEAREST) std::fesetround(FE_TONEAREST);
+    volatile long double major = a, minor = b;
+    const ExtendedPair xSquare = MultiplyExact(major, major);
+    const ExtendedPair ySquare = MultiplyExact(minor, minor);
+    const ExtendedPair norm = AddExact(xSquare.hi, ySquare.hi);
+    const ExtendedPair centered = AddExact(norm.hi, -1.0L);
+    const ExtendedPair offset = AddExact(centered.hi, centered.lo + norm.lo);
+    const ExtendedPair residual = AddExact(xSquare.lo, ySquare.lo);
+    const ExtendedPair high = AddExact(offset.hi, residual.hi);
+    const ExtendedPair low = AddExact(offset.lo, residual.lo);
+    const ExtendedPair total = AddExact(high.hi, high.lo + low.hi);
+    volatile long double head = total.hi, tail = low.lo + total.lo;
+    if (rounding != FE_TONEAREST) std::fesetround(rounding);
+    return 0.5L * log1pl_nid_postfix(head + tail);
+}
+
+long double ComplexLogMagnitude(long double x, long double y) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return std::log(std::hypot(x, y));
+    const long double ax = std::fabs(x), ay = std::fabs(y);
+    const long double a = std::max(ax, ay), b = std::min(ax, ay);
+    if (a >= 0.5L && a <= 2.0L) return LogNearUnitMagnitude(a, b);
+    const long double logA = std::log(a);
+    if (b == 0.0L || std::ilogb(a) - std::ilogb(b) > std::numeric_limits<long double>::digits) return logA;
+    const long double ratio = b / a;
+    return logA + 0.5L * log1pl_nid_postfix(ratio * ratio);
 }
 
 long double FmaProductDominates(long double x, long double y, long double z, int rounding) {
@@ -744,6 +800,14 @@ long double FmaScaled(long double xs, long double ys, long double zs, int spread
 }
 
 extern "C" {
+
+__complex__ long double APS5_VABI clogl_nid_postfix(__complex__ long double z) {
+    const long double x = __real__ z;
+    const long double y = __imag__ z;
+    __real__ z = ComplexLogMagnitude(x, y);
+    __imag__ z = std::atan2(y, x);
+    return z;
+}
 
 long double APS5_VABI copysignl_nid_postfix(long double x, long double y) { return std::copysign(x, y); }
 long double APS5_VABI fdiml_nid_postfix(long double x, long double y) {
@@ -819,17 +883,9 @@ long long APS5_VABI llrintl_nid_postfix(long double x) {
 }
 
 long double APS5_VABI sqrtl_nid_postfix(long double x) {
-    const auto bits = Bits(x);
-    const int field = bits.signExponent & 0x7fff;
-    const bool negative = (bits.signExponent & 0x8000u) != 0 && (field != 0x7fff ? field != 0 || bits.mantissa != 0 : bits.mantissa == 0x8000000000000000ull);
-    if (negative) {
-        std::fenv_t environment;
-        std::fegetenv(&environment);
-        const long double result = std::sqrt(x);
-        std::fesetenv(&environment);
-        std::feraiseexcept(FE_INVALID);
-        errno = EDOM;
-        return result;
+    if (!ExtendedNan(Bits(x)) && x < 0.0L) {
+        _Feraise_nid_postfix(0x01);
+        return -std::numeric_limits<long double>::quiet_NaN();
     }
     return std::sqrt(x);
 }
@@ -878,8 +934,8 @@ long double APS5_VABI fmal_nid_postfix(long double x, long double y, long double
 
 double APS5_VABI rint_nid_postfix(double x) { return std::isnan(x) ? x + x : std::rint(x); }
 float APS5_VABI rintf_nid_postfix(float x) { return std::isnan(x) ? x + x : std::rint(x); }
-float APS5_VABI nearbyintf_nid_postfix(float x) { return std::isnan(x) ? x + x : std::rintf(x); }
-double APS5_VABI nearbyint_nid_postfix(double x) { return std::isnan(x) ? x + x : std::rint(x); }
+float APS5_VABI nearbyintf_nid_postfix(float x) { return NearbyInt(x); }
+double APS5_VABI nearbyint_nid_postfix(double x) { return NearbyInt(x); }
 
 std::int64_t APS5_VABI lrint_nid_postfix(double x) { return _mm_cvtsd_si64(_mm_set_sd(x)); }
 
@@ -953,29 +1009,28 @@ short APS5_VABI _LDtest_nid_postfix(const long double* value) {
 namespace {
 
 short ExtendedExp(long double* value, long double y, std::int64_t offset) {
-    offset = std::clamp<std::int64_t>(offset, -200000, 200000);
     const long double x = *value;
     const short xKind = TestExtended(Bits(x));
-    const short yKind = (std::isnan(y) ? NotANumber : std::isinf(y) ? Infinite : (y == 0.0L ? Zero : TestExtended(Bits(y))));
+    const short yKind = TestExtended(Bits(y));
     if (xKind == NotANumber) return NotANumber;
     if (yKind == NotANumber) {
         *value = y;
         return NotANumber;
     }
-    if (xKind == Infinite) {
+    if (std::isinf(x)) {
         if (x > 0.0L) {
-            if (yKind == Zero) {
+            if (y == 0.0L) {
                 *value = std::numeric_limits<long double>::quiet_NaN();
-                RaiseLibcError(FE_INVALID);
+                _Feraise_nid_postfix(0x01);
                 return NotANumber;
             }
             if (yKind == Infinite) *value = y;
             else *value = std::copysign(std::numeric_limits<long double>::infinity(), y);
             return Infinite;
         }
-        if (yKind == Infinite) {
+        if (std::isinf(y)) {
             *value = std::numeric_limits<long double>::quiet_NaN();
-            RaiseLibcError(FE_INVALID);
+            _Feraise_nid_postfix(0x01);
             return NotANumber;
         }
         *value = std::copysign(0.0L, y);
@@ -1001,11 +1056,11 @@ short ExtendedExp(long double* value, long double y, std::int64_t offset) {
         const short resultKind = ScaleExtended(result, offset);
         *value = result;
         if (resultKind == Infinite) {
-            RaiseLibcError(FE_OVERFLOW);
+            _Feraise_nid_postfix(0x08);
             return Infinite;
         }
         if (resultKind == Zero) {
-            RaiseLibcError(FE_UNDERFLOW);
+            _Feraise_nid_postfix(0x10);
             return Zero;
         }
         if (resultKind == Denormal) {
@@ -1084,8 +1139,15 @@ int APS5_VABI _FDclass_nid_postfix(float x) { return TestFloat(x); }
 int APS5_VABI _LDclass_nid_postfix(long double x) { return TestExtended(Bits(x)); }
 short APS5_VABI _LDsign_nid_postfix(long double x) { return static_cast<short>(Bits(x).signExponent & 0x8000); }
 
-short APS5_VABI _Dint_nid_postfix(double* value, short scale) { return DropFraction<std::uint64_t, 52, 11>(value, scale); }
-short APS5_VABI _FDint_nid_postfix(float* value, short scale) { return DropFraction<std::uint32_t, 23, 8>(value, scale); }
+short TruncateDouble_nid_no_patch(double* value, short scale) { return DropFraction<std::uint64_t, 52, 11>(value, scale); }
+short TruncateFloat_nid_no_patch(float* value, short scale) { return DropFraction<std::uint32_t, 23, 8>(value, scale); }
+
+short APS5_VABI _Dint_nid_postfix(double* value, short scale) {
+    return UpdateGuest(value, "_Dint: unreadable value", "_Dint: unwritable value", [scale](double* host) { return TruncateDouble_nid_no_patch(host, scale); });
+}
+short APS5_VABI _FDint_nid_postfix(float* value, short scale) {
+    return UpdateGuest(value, "_FDint: unreadable value", "_FDint: unwritable value", [scale](float* host) { return TruncateFloat_nid_no_patch(host, scale); });
+}
 
 }
 
@@ -1277,8 +1339,17 @@ long double APS5_VABI powl_nid_postfix(long double base, long double exp) { retu
 
 long double PowerScaled_nid_no_patch(long double base, long double exp, short* scale) { return PowerExtended(base, exp, scale); }
 
-short APS5_VABI _Dscale_nid_postfix(double* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
-short APS5_VABI _FDscale_nid_postfix(float* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
+short ScaleDouble_nid_no_patch(double* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
+short ScaleFloat_nid_no_patch(float* value, std::int64_t exponent) { return ScaleBinary(value, exponent); }
+short UnscaleDouble_nid_no_patch(short* exponent, double* value) { return UnscaleBinary(exponent, value); }
+short UnscaleFloat_nid_no_patch(short* exponent, float* value) { return UnscaleBinary(exponent, value); }
+
+short APS5_VABI _Dscale_nid_postfix(double* value, std::int64_t exponent) {
+    return ScaleGuestBinary(value, exponent, "_Dscale: unreadable value", "_Dscale: unwritable value");
+}
+short APS5_VABI _FDscale_nid_postfix(float* value, std::int64_t exponent) {
+    return ScaleGuestBinary(value, exponent, "_FDscale: unreadable value", "_FDscale: unwritable value");
+}
 
 short APS5_VABI _LDscale_nid_postfix(long double* value, std::int64_t exponent) {
     long double host = LoadGuestExtended(value, "_LDscale: unreadable value");
@@ -1287,8 +1358,12 @@ short APS5_VABI _LDscale_nid_postfix(long double* value, std::int64_t exponent) 
     return step.code;
 }
 
-short APS5_VABI _Dunscale_nid_postfix(short* exponent, double* value) { return UnscaleBinary(exponent, value); }
-short APS5_VABI _FDunscale_nid_postfix(short* exponent, float* value) { return UnscaleBinary(exponent, value); }
+short APS5_VABI _Dunscale_nid_postfix(short* exponent, double* value) {
+    return UnscaleGuestBinary(exponent, value, "_Dunscale: unreadable value", "_Dunscale: unwritable exponent", "_Dunscale: unwritable value");
+}
+short APS5_VABI _FDunscale_nid_postfix(short* exponent, float* value) {
+    return UnscaleGuestBinary(exponent, value, "_FDunscale: unreadable value", "_FDunscale: unwritable exponent", "_FDunscale: unwritable value");
+}
 
 short APS5_VABI _LDunscale_nid_postfix(short* exponent, long double* value) {
     long double host = LoadGuestExtended(value, "_LDunscale: unreadable value");
@@ -1299,21 +1374,36 @@ short APS5_VABI _LDunscale_nid_postfix(short* exponent, long double* value) {
     return step.code;
 }
 
-short APS5_VABI _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(double* value, std::int64_t exponent) { return ScaleFieldBits<std::uint64_t, 52, 11>(value, exponent); }
-short APS5_VABI _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix(float* value, std::int64_t exponent) { return ScaleFieldBits<std::uint32_t, 23, 8>(value, exponent); }
-short APS5_VABI _ZNSt8__sce_v28_LDscaleEPel_nid_postfix(double* value, std::int64_t exponent) { return ScaleFieldBits<std::uint64_t, 52, 11>(value, exponent); }
-short APS5_VABI _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(short* exponent, double* value) { return UnscaleFieldBits<std::uint64_t, 52, 11>(exponent, value); }
-short APS5_VABI _ZNSt8__sce_v210_FDunscaleEPsPf_nid_postfix(short* exponent, float* value) { return UnscaleFieldBits<std::uint32_t, 23, 8>(exponent, value); }
-short APS5_VABI _ZNSt8__sce_v210_LDunscaleEPsPe_nid_postfix(short* exponent, double* value) { return UnscaleFieldBits<std::uint64_t, 52, 11>(exponent, value); }
+short UnscaleDoubleBits_nid_no_patch(short* exponent, double* value) { return UnscaleFieldBits<std::uint64_t, 52, 11>(exponent, value); }
+short UnscaleFloatBits_nid_no_patch(short* exponent, float* value) { return UnscaleFieldBits<std::uint32_t, 23, 8>(exponent, value); }
+
+short APS5_VABI _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(double* value, std::int64_t exponent) {
+    return UpdateGuest(value, "_Dscale: unreadable value", "_Dscale: unwritable value", [exponent](double* host) { return LibcDetail::ScaleFieldBits<std::uint64_t, 52, 11>(host, exponent); });
+}
+short APS5_VABI _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix(float* value, std::int64_t exponent) {
+    return UpdateGuest(value, "_FDscale: unreadable value", "_FDscale: unwritable value", [exponent](float* host) { return LibcDetail::ScaleFieldBits<std::uint32_t, 23, 8>(host, exponent); });
+}
+short APS5_VABI _ZNSt8__sce_v28_LDscaleEPel_nid_postfix(double* value, std::int64_t exponent) { return _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(value, exponent); }
+short APS5_VABI _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(short* exponent, double* value) {
+    return UnscaleGuestFields<std::uint64_t, 52, 11>(exponent, value, "_Dunscale: unreadable value", "_Dunscale: unwritable exponent", "_Dunscale: unwritable value");
+}
+short APS5_VABI _ZNSt8__sce_v210_FDunscaleEPsPf_nid_postfix(short* exponent, float* value) {
+    return UnscaleGuestFields<std::uint32_t, 23, 8>(exponent, value, "_FDunscale: unreadable value", "_FDunscale: unwritable exponent", "_FDunscale: unwritable value");
+}
+short APS5_VABI _ZNSt8__sce_v210_LDunscaleEPsPe_nid_postfix(short* exponent, double* value) { return _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(exponent, value); }
 short APS5_VABI _ZNSt8__sce_v24_ExpEPdds_nid_postfix(double* value, double y, short scale) {
-    return VersionedExp(value, y, scale, _ZNSt8__sce_v27_DscaleEPdl_nid_postfix);
+    return UpdateGuest(value, "_Exp: unreadable value", "_Exp: unwritable value", [y, scale](double* host) { return VersionedExp(host, y, scale, LibcDetail::ScaleFieldBits<std::uint64_t, 52, 11>); });
 }
 short APS5_VABI _ZNSt8__sce_v25_FExpEPffs_nid_postfix(float* value, float y, short scale) {
-    return VersionedExp(value, y, scale, _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix);
+    return UpdateGuest(value, "_FExp: unreadable value", "_FExp: unwritable value", [y, scale](float* host) { return VersionedExp(host, y, scale, LibcDetail::ScaleFieldBits<std::uint32_t, 23, 8>); });
 }
 
-short APS5_VABI _Dnorm_nid_postfix(std::uint16_t* words) { return NormalizeFraction<std::uint64_t, 52>(words); }
-short APS5_VABI _FDnorm_nid_postfix(std::uint16_t* words) { return NormalizeFraction<std::uint32_t, 23>(words); }
+short APS5_VABI _Dnorm_nid_postfix(std::uint16_t* words) {
+    return UpdateGuest(reinterpret_cast<std::uint64_t*>(words), "_Dnorm: unreadable value", "_Dnorm: unwritable value", NormalizeFraction<std::uint64_t, 52>);
+}
+short APS5_VABI _FDnorm_nid_postfix(std::uint16_t* words) {
+    return UpdateGuest(reinterpret_cast<std::uint32_t*>(words), "_FDnorm: unreadable value", "_FDnorm: unwritable value", NormalizeFraction<std::uint32_t, 23>);
+}
 
 short APS5_VABI _LDnorm_nid_postfix(std::uint16_t* words) {
     std::uint64_t mantissa;
@@ -1341,8 +1431,8 @@ int APS5_VABI _Fpcomp_nid_postfix(double x, double y) { return std::isnan(x) || 
 int APS5_VABI _FFpcomp_nid_postfix(float x, float y) { return std::isnan(x) || std::isnan(y) ? 0 : Compare(x, y); }
 int APS5_VABI _LFpcomp_nid_postfix(long double x, long double y) { return ExtendedNan(Bits(x)) || ExtendedNan(Bits(y)) ? 0 : Compare(x, y); }
 
-double APS5_VABI _Poly_nid_postfix(double x, const double* table, int degree) { return FusedPolynomial(x, table, degree); }
-float APS5_VABI _FPoly_nid_postfix(float x, const float* table, int degree) { return FusedPolynomial(x, table, degree); }
+double APS5_VABI _Poly_nid_postfix(double x, const double* table, int degree) { return GuestFusedPolynomial(x, table, degree, "_Poly: unreadable coefficient table"); }
+float APS5_VABI _FPoly_nid_postfix(float x, const float* table, int degree) { return GuestFusedPolynomial(x, table, degree, "_FPoly: unreadable coefficient table"); }
 
 long double APS5_VABI _LPoly_nid_postfix(long double x, const long double* table, int degree) {
     return EvaluateGuestPolynomial(table, degree, "_LPoly: unreadable coefficient table", [x](long double result, long double coefficient) {
@@ -1352,7 +1442,18 @@ long double APS5_VABI _LPoly_nid_postfix(long double x, const long double* table
     });
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+[[gnu::target("fma")]] static double VersionedPolyFma(double x, const double* table, int degree) {
+    return EvaluateGuestPolynomial(table, degree, "_Poly: unreadable coefficient table", [x](double result, double coefficient) {
+        return OperandOrderFmaImpl<true>(result, x, coefficient);
+    });
+}
+#endif
+
 double APS5_VABI _ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(double x, const double* table, int degree) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kMathExactCpuHasFma) return VersionedPolyFma(x, table, degree);
+#endif
     return EvaluateGuestPolynomial(table, degree, "_Poly: unreadable coefficient table", [x](double result, double coefficient) {
         return OperandOrderFma(result, x, coefficient);
     });

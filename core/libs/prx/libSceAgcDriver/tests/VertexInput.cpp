@@ -294,17 +294,24 @@ void run() {
         VertexInputCache live(ctx);
         std::array input{attribute()};
         const auto stored = live.TryGet(100, input);
-        for (const auto records : {0u, 1u, 128u}) {
+        for (const auto records : {1u, 128u}) {
             input[0].resource.fields[2] = records;
-            Require(live.TryGet(100, input) == stored, "record count rebuilt a vertex layout");
+            Require(live.TryGet(100, input) == stored, "a nonempty record count rebuilt a vertex layout");
             Require(VertexBufferReadSize(input[0], 5, 1) == 176u, "record count changed the direct fetch extent");
-            if (records != 0) {
-                Require(VertexBufferExtent(input[0]) == 32u * (records - 1u) + 16u, "cached layout froze the indirect descriptor extent");
-                Require(VertexBufferExtent(input[0]) == VertexBufferReadSize(input[0], records - 1u, 1), "the indirect extent is not the fetch of the last record");
-            } else {
-                fails([&] { VertexBufferExtent(input[0]); });
-            }
+            Require(VertexBufferExtent(input[0]) == 32u * (records - 1u) + 16u, "cached layout froze the indirect descriptor extent");
+            Require(VertexBufferExtent(input[0]) == VertexBufferReadSize(input[0], records - 1u, 1), "the indirect extent is not the fetch of the last record");
         }
+        input[0].resource.fields[2] = 0;
+        Require(live.TryGet(100, input) == nullptr, "a zero-record zero-select descriptor reused a live vertex layout");
+        Require(VertexFetchUsesZeroBuffer(input[0]) && !VertexFetchOutOfRange(input[0]), "a zero-record zero-select descriptor did not select its zero buffer");
+        const auto emptyLayout = BuildVertexInputLayout(ctx, input);
+        Require(emptyLayout.bindings[0].stride == 0 && emptyLayout.attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT, "a zero-record zero-select descriptor retained a live host binding");
+        Require(VertexBufferReadSize(input[0], 5, 1) == 176u, "zero-record direct fetch sizing changed");
+        fails([&] { VertexBufferExtent(input[0]); });
+        input[0].resource.fields[3] |= 1u << 28u;
+        Require(!VertexFetchUsesZeroBuffer(input[0]), "OOB_SELECT 1 was treated as an empty zero-select descriptor");
+        Require(VertexFetchNeedsResolvedIndex(input[0]), "a zero-record OOB_SELECT 1 descriptor did not require a resolved index");
+        fails([&] { VertexBufferExtent(input[0]); });
         auto last = attribute();
         last.resource.fields[0] += 16u;
         Require(16u + VertexBufferExtent(last) == 32u * 128u, "the last element of each record was copied past the descriptor's records");
@@ -352,7 +359,75 @@ void run() {
         Require(VertexBufferReadSize(input[0], 5, 1) == 176, "bounded vertex fetch failed");
         input[0].resource.fields[2] = 5;
         Require(live.TryGet(104, input) == bounded, "bounded record count rebuilt the layout");
-        fails([&] { VertexBufferReadSize(input[0], 5, 1); });
+        Require(VertexBufferReadSize(input[0], 5, 1) == 176, "bounded record count changed the fetch");
+        input[0].resource.fields[2] = 0;
+        Require(VertexBufferReadSize(input[0], 5, 1) == 16 && VertexBufferExtent(input[0]) == 16, "a zero-record bounded descriptor did not use the zero binding");
+    }
+    {
+        const std::vector<VertexFetch> unresolvedFetches{
+            {0x1000u, 0x1050u, 32u, 0u, 4u},
+            {0x1010u, 0x10c0u, 32u, 0u, 4u}
+        };
+        const std::vector<std::size_t> validBytes{80u, 176u};
+        const std::vector<std::uint64_t> bindingEnds{0x1060u, 0x10d0u};
+        Require(PlanVertexCopies(unresolvedFetches).copies.size() == 1u, "overlapping unresolved vertex descriptors did not merge in the planner fixture");
+        const auto isolated = SoloZeroPaddedFetchIndices(unresolvedFetches, validBytes, bindingEnds);
+        Require(isolated.size() == 1u && isolated[0] == 0u, "unresolved indices did not isolate only the descriptor whose merged copy extends past its record bound");
+        const std::vector<VertexFetch> extendedMerge{
+            {0x2000u, 0x2060u, 32u, 0u, 4u},
+            {0x2010u, 0x20d0u, 32u, 0u, 4u}
+        };
+        const std::vector<std::size_t> fullBytes{96u, 192u};
+        const std::vector<std::uint64_t> fullBindingEnds{0x2060u, 0x20d0u};
+        const auto onlyShortBound = SoloZeroPaddedFetchIndices(extendedMerge, fullBytes, fullBindingEnds);
+        Require(onlyShortBound.size() == 1u && onlyShortBound[0] == 0u, "a merged copy exposed bytes past the shorter descriptor's record bound");
+        const std::vector<VertexFetch> identical{
+            {0x3000u, 0x3060u, 32u, 0u, 4u},
+            {0x3000u, 0x3060u, 32u, 0u, 4u}
+        };
+        const std::vector<std::size_t> identicalBytes{96u, 96u};
+        const std::vector<std::uint64_t> identicalEnds{0x3060u, 0x3060u};
+        Require(SoloZeroPaddedFetchIndices(identical, identicalBytes, identicalEnds).empty(), "fully valid identical bindings were isolated unnecessarily");
+
+        std::array input{attribute()};
+        input[0].components = 3;
+        input[0].formatComponents = 3;
+        input[0].resource.fields[1] = 0;
+        input[0].resource.fields[3] = (74u << 12u) | (1u << 28u);
+        input[0].resource.fields[2] = 8;
+        Require(VertexBufferReadSize(input[0], 7, 1) == 12, "an in-range zero-stride fetch was not sized from its element");
+        Require(!VertexFetchOutOfRange(input[0]) && !VertexFetchOutOfRange(input[0], 7), "an in-range zero-stride fetch read zero");
+        fails([&] { VertexBufferReadSize(input[0], 8, 1, 0, 7); });
+        Require(VertexBufferReadSize(input[0], 8, 1, 0, 8) == 16, "a draw whose lowest index is NUM_RECORDS did not read zero");
+        Require(VertexBufferReadSize(input[0], 9, 1, 0, 8) == 16, "a draw whose every index is past NUM_RECORDS did not read zero");
+        Require(VertexBufferReadSize(input[0], 0xffffffffu, 1, 0, 0xffffffffu) == 16, "a far zero-stride index did not read zero");
+        Require(VertexFetchOutOfRange(input[0], 8) && !VertexFetchOutOfRange(input[0], 7), "the zero decision did not follow the draw's lowest index");
+        input[0].resource.fields[2] = 0;
+        Require(VertexBufferReadSize(input[0], 0xffffffffu, 1, 0, 0xffffffffu) == 16, "NUM_RECORDS 0 stopped reading zero");
+        input[0].resource.fields[2] = 8;
+        VertexInputCache cache(ctx);
+        const auto inRange = cache.TryGet(1903, input);
+        Require(inRange != nullptr && inRange->attributes[0].format == VK_FORMAT_R32G32B32_SFLOAT && inRange->bindings[0].stride == 0, "an in-range zero-stride fetch did not keep its element format");
+        Require(!VertexInputNeedsPerDrawLayout(std::span(input), 7) && VertexInputNeedsPerDrawLayout(std::span(input), 8), "the cached layout was not kept off an all-past draw");
+        const auto past = BuildVertexInputLayout(ctx, std::span(input), 8);
+        Require(past.attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT && past.zeroLayoutLocations.size() == 1, "an all-past draw did not acquire the zero layout");
+        Require(cache.TryGet(1903, input) == inRange, "the all-past layout replaced the cached in-range layout");
+        Require(ZeroFetchVertex(std::span(input)) == 8u, "a stride-0 select-1 attribute did not set the clamp limit to its record count");
+        std::array mixed{attribute(), input[0]};
+        mixed[0].resource.fields[2] = 100;
+        mixed[1].resource.fields[2] = 0xffffffffu;
+        Require(ZeroFetchVertex(std::span(mixed)) == 100u, "a stride-0 select-1 attribute raised the clamp limit past a strided attribute's record count");
+        std::swap(mixed[0], mixed[1]);
+        Require(ZeroFetchVertex(std::span(mixed)) == 100u, "the clamp limit depended on the attribute order");
+        auto unaligned = input;
+        unaligned[0].resource.fields[0] = 1;
+        Require(cache.TryGet(1903, unaligned) == inRange, "an unaligned index-sensitive fetch was rejected before its bounds were known");
+        ValidateVertexAddressesAt(std::span(unaligned), 8);
+        fails([&] { ValidateVertexAddressesAt(std::span(unaligned), 7); });
+        const auto deferred = BuildVertexInputLayout(ctx, std::span(unaligned));
+        Require(deferred.attributes[0].format == VK_FORMAT_R32G32B32_SFLOAT && deferred.bindings[0].stride == 0, "an index-sensitive fetch did not defer its address check");
+        const auto deferredPast = BuildVertexInputLayout(ctx, std::span(unaligned), 8);
+        Require(deferredPast.attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT && deferredPast.zeroLayoutLocations.size() == 1, "an unaligned all-past fetch did not build the zero layout");
     }
     {
         VertexInputCache thrashing(ctx, 2);

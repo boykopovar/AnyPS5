@@ -13,6 +13,12 @@ using namespace FreeType;
 
 namespace {
 
+#ifdef FT_CONFIG_OPTION_SUBPIXEL_RENDERING
+constexpr bool SubpixelRendering = true;
+#else
+constexpr bool SubpixelRendering = false;
+#endif
+
 FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
     if (!library) return nullptr;
     FT_Library host = nullptr;
@@ -25,10 +31,12 @@ FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
 extern "C" {
 
 int APS5_VABI FT_Library_SetLcdFilter_nid_postfix(GuestLibrary* library, std::int32_t filter) {
+    if constexpr (!SubpixelRendering) return FT_Library_SetLcdFilter(nullptr, static_cast<FT_LcdFilter>(filter));
     return FT_Library_SetLcdFilter(ReadGuestLibrary(library, __func__), static_cast<FT_LcdFilter>(filter));
 }
 
 int APS5_VABI FT_Library_SetLcdFilterWeights_nid_postfix(GuestLibrary* library, unsigned char* weights) {
+    if constexpr (!SubpixelRendering) return FT_Library_SetLcdFilterWeights(nullptr, nullptr);
     const FT_Library host = ReadGuestLibrary(library, __func__);
     if (!weights) return FT_Library_SetLcdFilterWeights(host, nullptr);
     std::array<unsigned char, FT_LCD_FILTER_FIVE_TAPS> copy{};

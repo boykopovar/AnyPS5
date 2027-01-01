@@ -126,7 +126,11 @@ int APS5_VABI sceFontMemoryTerm(FontMemory* memory) {
     if (!CopyInGuest(record, memory) || !OutputWritable(memory)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (record.mem_kind != MEMORY_MAGIC) return SCE_FONT_ERROR_INVALID_MEMORY;
     if (static_cast<std::int8_t>(record.attr_bits & 0xFF) < 0) {
-        if (record.iface && record.iface->mspace_destroy) record.iface->mspace_destroy(record.some_ctx2, record.mspace_handle);
+        if (record.iface) {
+            FontMemoryInterface iface{};
+            if (!CopyInGuest(iface, record.iface)) return SCE_FONT_ERROR_INVALID_MEMORY;
+            if (iface.mspace_destroy) iface.mspace_destroy(record.some_ctx2, record.mspace_handle);
+        }
         CopyOutGuest(memory, FontMemory{});
         return SCE_FONT_OK;
     }
@@ -212,7 +216,10 @@ int APS5_VABI sceFontDestroyLibrary(FontLibrary* pLibrary) {
     if (!lib || lib->magic != LIBRARY_MAGIC) return SCE_FONT_ERROR_INVALID_LIBRARY;
     decltype(lib->sys_driver->term) termFn = nullptr;
     if (lib->sys_driver && !CopyInGuest(termFn, &lib->sys_driver->term)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (termFn) termFn(lib);
+    if (termFn) {
+        const int rc = termFn(lib);
+        if (rc != SCE_FONT_OK) return rc;
+    }
     const auto freeFn = lib->iface->dealloc;
     void* allocCtx = lib->alloc_ctx;
     if ((lib->flags & 1u) != 0 && lib->device_cache_buf) freeFn(allocCtx, lib->device_cache_buf);
@@ -234,7 +241,7 @@ int APS5_VABI sceFontCreateRendererWithEdition(const FontMemory* memory, const v
     if (CopyInGuest(record, memory) && record.mem_kind == MEMORY_MAGIC && record.iface && CopyInGuest(iface, record.iface) && iface.alloc && iface.dealloc) {
         rc = SCE_FONT_ERROR_INVALID_PARAMETER;
         RendererSelection selection{};
-        if (createParams && pRenderer && CopyInGuest(selection, static_cast<const RendererSelection*>(createParams))) {
+        if (createParams && pRenderer && CopyInGuest(selection, static_cast<const RendererSelection*>(createParams)) && selection.size >= sizeof(RendererNative)) {
             const auto allocFn = iface.alloc;
             const auto freeFn = iface.dealloc;
             void* rendererMemory = allocFn(record.mspace_handle, selection.size);
@@ -300,17 +307,24 @@ int APS5_VABI sceFontDestroyRenderer(FontRenderer* pRenderer) {
 }
 
 int APS5_VABI sceFontRendererGetOutlineBufferSize(FontRenderer fontRenderer, std::uint32_t* size) {
-    if (size && !CopyOutGuest(size, std::uint32_t{0})) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (size && !CopyOutGuest(size, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
     auto* renderer = static_cast<RendererNative*>(fontRenderer);
-    if (!renderer || renderer->magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_RENDERER;
+    if (!renderer) return SCE_FONT_ERROR_INVALID_RENDERER;
+    std::uint16_t magic = 0;
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(fontRenderer))) GuestFault_nid_no_patch(__func__);
+    if (magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_RENDERER;
     const auto workspaceSize = static_cast<std::uint32_t>(renderer->workspace_size);
-    if (!size || !CopyOutGuest(size, workspaceSize)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!size) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(size, workspaceSize)) GuestFault_nid_no_patch(__func__);
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontRendererResetOutlineBuffer(FontRenderer fontRenderer) {
     auto* renderer = static_cast<RendererNative*>(fontRenderer);
-    if (!renderer || renderer->magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_RENDERER;
+    if (!renderer) return SCE_FONT_ERROR_INVALID_RENDERER;
+    std::uint16_t magic = 0;
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(fontRenderer))) GuestFault_nid_no_patch(__func__);
+    if (magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_RENDERER;
     if (renderer->workspace && renderer->workspace_size) std::memset(renderer->workspace, 0, static_cast<std::size_t>(renderer->workspace_size));
     return SCE_FONT_OK;
 }
@@ -320,7 +334,7 @@ int APS5_VABI sceFontRendererSetOutlineBufferPolicy(FontRenderer fontRenderer, s
     auto* renderer = static_cast<RendererNative*>(fontRenderer);
     if (!renderer) return SCE_FONT_ERROR_INVALID_RENDERER;
     std::uint16_t magic = 0;
-    if (!CopyInGuest(magic, &renderer->magic) || magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(fontRenderer)) || magic != RENDERER_MAGIC) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (limitSize != 0 && basalSize > limitSize) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!renderer->alloc_fn || !renderer->free_fn || !renderer->alloc_ctx) return SCE_FONT_ERROR_INVALID_MEMORY;
     auto desiredSize = std::max(static_cast<std::uint64_t>(renderer->workspace_size), static_cast<std::uint64_t>(basalSize));
@@ -340,18 +354,18 @@ int APS5_VABI sceFontGetPixelResolution(FontLibrary library, std::uint32_t* subP
     auto* lib = static_cast<FontLibNative*>(library);
     std::uint32_t previous = 0;
     if (!lib || !AcquireLibraryLock(lib, previous)) {
-        if (subPixelCount) CopyOutGuest(subPixelCount, std::uint32_t{0});
+        if (subPixelCount && !CopyOutGuest(subPixelCount, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
         return SCE_FONT_ERROR_INVALID_LIBRARY;
     }
     const auto unlock = [previous](FontLibNative* locked) { ReleaseLibraryLock(locked, previous); };
     const std::unique_ptr<FontLibNative, decltype(unlock)> lock(lib, unlock);
     if (!lib->sys_driver || !lib->sys_driver->pixel_resolution) {
-        if (subPixelCount) CopyOutGuest(subPixelCount, std::uint32_t{0});
+        if (subPixelCount && !CopyOutGuest(subPixelCount, std::uint32_t{0})) GuestFault_nid_no_patch(__func__);
         return SCE_FONT_ERROR_INVALID_LIBRARY;
     }
     if (!subPixelCount) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const std::uint32_t resolution = lib->sys_driver->pixel_resolution();
-    if (!CopyOutGuest(subPixelCount, resolution)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!CopyOutGuest(subPixelCount, resolution)) GuestFault_nid_no_patch(__func__);
     return SCE_FONT_OK;
 }
 
@@ -426,8 +440,8 @@ int APS5_VABI sceFontDettachDeviceCacheBuffer(FontLibrary library, void** buffer
         if (size) CopyOutGuest(size, std::uint32_t{0});
         return SCE_FONT_ERROR_INVALID_LIBRARY;
     }
-    if ((buffer && !GuestWritable_nid_no_patch(buffer, sizeof(*buffer))) ||
-        (size && !GuestWritable_nid_no_patch(size, sizeof(*size)))) {
+    if ((buffer && !OutputWritable(buffer)) ||
+        (size && !OutputWritable(size))) {
         ReleaseLibraryLock(lib, previous);
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
@@ -463,6 +477,7 @@ int APS5_VABI sceFontDettachDeviceCacheBuffer(FontLibrary library, void** buffer
         lib->iface->dealloc(lib->alloc_ctx, current);
         result = SCE_FONT_OK;
     }
+    lib->flags &= ~1u;
     ReleaseDeviceCache(lib, nullptr);
     ReleaseLibraryLock(lib, previous);
     return result;
@@ -478,15 +493,21 @@ int APS5_VABI sceFontSupportSystemFonts(FontLibrary library) {
 }
 
 int APS5_VABI sceFontSetFontsOpenMode(FontLibrary library, std::uint32_t openMode) {
-    auto* lib = static_cast<FontLibNative*>(library);
-    if (!lib || lib->magic != LIBRARY_MAGIC) return SCE_FONT_ERROR_INVALID_LIBRARY;
+    if (!library) return SCE_FONT_ERROR_INVALID_LIBRARY;
+    std::uint16_t magic = 0;
+    if (!CopyInGuest(magic, static_cast<const std::uint16_t*>(library))) GuestFault_nid_no_patch(__func__);
+    if (magic != LIBRARY_MAGIC) return SCE_FONT_ERROR_INVALID_LIBRARY;
     if (openMode > 2) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontSupportGlyphs(const FontGlyphSupport* support) {
-    const auto* tags = reinterpret_cast<const std::uint16_t*>(support);
-    if (!tags || tags[0] != 0x0F1F) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!support) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    std::array<std::uint16_t, 3> tags{};
+    const int savedErrno = errno;
+    const bool copied = CopyInGuest(tags, reinterpret_cast<const std::array<std::uint16_t, 3>*>(support));
+    errno = savedErrno;
+    if (!copied || tags[0] != 0x0F1F) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (tags[2] != 0x0F03) return SCE_FONT_ERROR_FATAL;
     for (;;) {
         std::uint32_t current = glyphSupportLock.load(std::memory_order_acquire);

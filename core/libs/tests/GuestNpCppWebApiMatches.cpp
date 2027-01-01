@@ -1,4 +1,5 @@
 #include "prx/libSceNpCppWebApi/include/Api.hpp"
+#include "NpCppWebApiFixture.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstdint>
@@ -7,6 +8,13 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -22,6 +30,40 @@ T Read(const std::uint8_t* object, const std::size_t offset) {
     T value;
     std::memcpy(&value, object + offset, sizeof(value));
     return value;
+}
+
+std::int64_t AllocatedBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0);
+    return static_cast<std::int64_t>(counters.PrivateUsage);
+#elif defined(__GLIBC__)
+    return static_cast<std::int64_t>(mallinfo2().uordblks);
+#else
+    return 0;
+#endif
+}
+
+template <typename Create, typename SetCustomData>
+void RequireCustomDataOwned(const std::size_t offset, void* context, const Create& create, const SetCustomData& setCustomData) {
+    const std::string text(64 * 1024, 'x');
+    const auto cycle = [&] {
+        IntrusivePtr request{};
+        Require(create(&request) == 0);
+        auto* const object = static_cast<std::uint8_t*>(request.object);
+        Require(setCustomData(object, text.c_str()) == 0);
+        Require(text == Read<const char*>(object, offset + 0x08));
+        request.deleter(request.object);
+    };
+    cycle();
+    const std::int64_t before = AllocatedBytes();
+    for (int i = 0; i < 512; ++i) cycle();
+    Require(AllocatedBytes() - before < 8 * 1024 * 1024);
+    IntrusivePtr request{};
+    Require(create(&request) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(request.object), offset + 0x18) == context);
+    request.deleter(request.object);
 }
 
 template <typename T>
@@ -70,15 +112,15 @@ void ObserveDeletion(IntrusivePtr* handle, bool observeOutput = false) {
 }
 
 void TestOwnedFactoryOutput() {
-    std::uint64_t firstContext = 1;
-    std::uint64_t nextContext = 2;
+    NpCppWebApiTest::LibContext firstContext;
+    NpCppWebApiTest::LibContext nextContext;
     IntrusivePtr output{};
-    Require(CreateRemovedPlayer(&firstContext, "first", &output) == 0);
+    Require(CreateRemovedPlayer(firstContext.value(), "first", &output) == 0);
     ObserveDeletion(&output, true);
-    Require(CreateRemovedPlayer(&nextContext, "second", &output) == 0);
+    Require(CreateRemovedPlayer(nextContext.value(), "second", &output) == 0);
     Require(deletionCount == 1);
     Require(output.object != nullptr && output.object != trackedObject);
-    Require(output.deleter != &TrackDeletion && output.libContext == &nextContext);
+    Require(output.deleter != &TrackDeletion && output.libContext == nextContext.value());
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(output.object), 0) == 1);
     Require(std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(output.object), 24), "second") == 0);
     ReleaseRemovedPlayer(&output);
@@ -86,14 +128,14 @@ void TestOwnedFactoryOutput() {
 }
 
 void TestSharedFactoryOutput() {
-    std::uint64_t context = 1;
+    NpCppWebApiTest::LibContext context;
     IntrusivePtr output{};
     IntrusivePtr owners{};
-    Require(CreateRemovedPlayer(&context, "shared", &output) == 0);
+    Require(CreateRemovedPlayer(context.value(), "shared", &output) == 0);
     ObserveDeletion(&output);
-    ConstructRemovedPlayers(&owners, &context);
+    ConstructRemovedPlayers(&owners, context.value());
     Require(PushRemovedPlayer(&owners, &output) == 0);
-    Require(CreateRemovedPlayer(&context, "replacement", &output) == 0);
+    Require(CreateRemovedPlayer(context.value(), "replacement", &output) == 0);
     Require(deletionCount == 0);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(trackedObject), 0) == 1);
     ReleaseRemovedPlayer(&output);
@@ -102,13 +144,13 @@ void TestSharedFactoryOutput() {
 }
 
 void TestRejectedFactoryArguments() {
-    std::uint64_t context = 1;
+    NpCppWebApiTest::LibContext context;
     IntrusivePtr output{};
-    Require(CreateRemovedPlayer(&context, "kept", &output) == 0);
+    Require(CreateRemovedPlayer(context.value(), "kept", &output) == 0);
     ObserveDeletion(&output, true);
     const IntrusivePtr before = output;
     Require(CreateRemovedPlayer(nullptr, "unused", &output) == static_cast<int>(0x80553503));
-    Require(CreateRemovedPlayer(&context, "unused", nullptr) == static_cast<int>(0x80553503));
+    Require(CreateRemovedPlayer(context.value(), "unused", nullptr) == static_cast<int>(0x80553503));
     Require(output.object == before.object && output.deleter == before.deleter && output.libContext == before.libContext);
     Require(deletionCount == 0);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(output.object), 0) == 1);
@@ -123,11 +165,11 @@ void TestRejectedFactoryArguments() {
 }
 
 void TestFailedFactoryPayload() {
-    std::uint64_t context = 1;
+    NpCppWebApiTest::LibContext context;
     IntrusivePtr output{};
-    Require(CreateRemovedPlayer(&context, "previous", &output) == 0);
+    Require(CreateRemovedPlayer(context.value(), "previous", &output) == 0);
     ObserveDeletion(&output, true);
-    Require(CreateRemovedPlayer(&context, nullptr, &output) == static_cast<int>(0x80553503));
+    Require(CreateRemovedPlayer(context.value(), nullptr, &output) == static_cast<int>(0x80553503));
     Require(deletionCount == 1);
     Require(output.object != nullptr && output.object != trackedObject);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(output.object), 0) == 1);
@@ -136,17 +178,17 @@ void TestFailedFactoryPayload() {
 }
 
 void TestFactoryReleasesMembers() {
-    std::uint64_t context = 1;
+    NpCppWebApiTest::LibContext context;
     IntrusivePtr member{};
     IntrusivePtr members{};
     IntrusivePtr team{};
-    Require(CreateMember(&context, "member", &member) == 0);
-    ConstructMembers(&members, &context);
+    Require(CreateMember(context.value(), "member", &member) == 0);
+    ConstructMembers(&members, context.value());
     Require(PushMember(&members, &member) == 0);
     ObserveDeletion(&members);
-    Require(CreateTeam(&context, "first team", &team) == 0);
+    Require(CreateTeam(context.value(), "first team", &team) == 0);
     Require(SetTeamMembers(team.object, &members) == 0);
-    Require(CreateTeam(&context, "next team", &team) == 0);
+    Require(CreateTeam(context.value(), "next team", &team) == 0);
     Require(deletionCount == 0);
     DestroyMembers(&members);
     Require(deletionCount == 1);
@@ -383,101 +425,101 @@ int main(int argc, char** argv) {
     alignas(8) std::array<std::uint8_t, 0x40> joinBodyObject{};
     Write<std::int32_t>(joinBodyObject.data(), 0x00, 1);
     const IntrusivePtr joinBody{joinBodyObject.data(), nullptr, nullptr};
-    std::uint64_t context = 1;
-    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(joinParameter.data(), &context, "room", &joinBody) == 0);
+    NpCppWebApiTest::LibContext context;
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(joinParameter.data(), context.value(), "room", &joinBody) == 0);
     Require(Read<void*>(joinParameter.data(), 0x08) != nullptr);
     Require(Read<std::int32_t>(joinBodyObject.data(), 0x00) == 2);
-    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(joinParameter.data(), &context, "room", &joinBody) == static_cast<int>(0x8055350f));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(joinParameter.data(), context.value(), "room", &joinBody) == static_cast<int>(0x8055350f));
     Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch9terminateEv(joinParameter.data()) == 0);
     Require(Read<std::int32_t>(joinBodyObject.data(), 0x00) == 1);
     Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch9terminateEv(joinParameter.data()) == static_cast<int>(0x80553510));
 
     alignas(8) std::array<std::uint8_t, 0x10> emptyParameter{};
     const IntrusivePtr emptyBody{nullptr, nullptr, nullptr};
-    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(emptyParameter.data(), &context, "room", &emptyBody) == static_cast<int>(0x80553512));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(emptyParameter.data(), context.value(), "room", &emptyBody) == static_cast<int>(0x80553512));
     Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(emptyParameter.data(), nullptr, "room", &joinBody) == static_cast<int>(0x80553503));
     std::uint64_t zero = 0;
     Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(emptyParameter.data(), &zero, "room", &joinBody) == static_cast<int>(0x80553502));
-    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(emptyParameter.data(), &context, nullptr, &joinBody) == static_cast<int>(0x80553503));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi20ParameterToJoinMatch10initializeEPNS1_6Common10LibContextEPKcNS6_12IntrusivePtrINS3_16JoinMatchRequestEEE(emptyParameter.data(), context.value(), nullptr, &joinBody) == static_cast<int>(0x80553503));
 
     alignas(8) std::array<std::uint8_t, 0x10> createParameter{};
-    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatch10initializeEPNS1_6Common10LibContextENS6_12IntrusivePtrINS3_18CreateMatchRequestEEE(createParameter.data(), &context, &joinBody) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatch10initializeEPNS1_6Common10LibContextENS6_12IntrusivePtrINS3_18CreateMatchRequestEEE(createParameter.data(), context.value(), &joinBody) == 0);
     Require(_ZN3sce2Np9CppWebApi7Matches2V18MatchApi22ParameterToCreateMatch9terminateEv(createParameter.data()) == 0);
 
     IntrusivePtr created{};
     Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(nullptr, "room", &created) == static_cast<int>(0x80553503));
     Require(created.object == nullptr);
-    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(&context, "room", nullptr) == static_cast<int>(0x80553503));
-    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(&context, nullptr, &created) == static_cast<int>(0x80553503));
-    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(&context, "room", &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(context.value(), "room", nullptr) == static_cast<int>(0x80553503));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(context.value(), nullptr, &created) == static_cast<int>(0x80553503));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(context.value(), "room", &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0) == 1);
     Require(Read<const char*>(static_cast<std::uint8_t*>(created.object), 24 + 0x08) != nullptr && std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 24 + 0x08), "room") == 0);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V120RemovedPlayerFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RemovedPlayerEEE(&context, "player", &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
-    Require(created.object != nullptr && created.libContext == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V120RemovedPlayerFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RemovedPlayerEEE(context.value(), "player", &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
+    Require(created.object != nullptr && created.libContext == context.value());
     Require(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08) != nullptr && std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08), "player") == 0);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(&context, "player", 7, &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V118AddedPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_11AddedPlayerEEE(context.value(), "player", 7, &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     Require(created.object != nullptr);
     Require(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08) != nullptr && std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08), "player") == 0);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0x30) == 7);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V126RequestMatchResultsFactory6createEPNS1_6Common10LibContextENS3_14ResultsVersionEPNS5_12IntrusivePtrINS3_19RequestMatchResultsEEE(&context, 3, &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V126RequestMatchResultsFactory6createEPNS1_6Common10LibContextENS3_14ResultsVersionEPNS5_12IntrusivePtrINS3_19RequestMatchResultsEEE(context.value(), 3, &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     Require(created.object != nullptr);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0x10) == 3);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchStatusRequestFactory6createEPNS1_6Common10LibContextENS3_12UpdateStatusEPNS5_12IntrusivePtrINS3_24UpdateMatchStatusRequestEEE(&context, 2, &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchStatusRequestFactory6createEPNS1_6Common10LibContextENS3_12UpdateStatusEPNS5_12IntrusivePtrINS3_24UpdateMatchStatusRequestEEE(context.value(), 2, &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0x18) == 2);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V126RequestInGameRosterFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_19RequestInGameRosterEEE(&context, &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V126RequestInGameRosterFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_19RequestInGameRosterEEE(context.value(), &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V120RequestMemberFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RequestMemberEEE(&context, "member", &created) == 0);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V120RequestMemberFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_13RequestMemberEEE(context.value(), "member", &created) == 0);
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V127RequestTeamStatisticFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_20RequestTeamStatisticEEE(&context, "member", &created) == 0);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V127RequestTeamStatisticFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_20RequestTeamStatisticEEE(context.value(), "member", &created) == 0);
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V129RequestMatchStatisticsFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_22RequestMatchStatisticsEEE(&context, &created) == 0);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V129RequestMatchStatisticsFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_22RequestMatchStatisticsEEE(context.value(), &created) == 0);
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V131RequestCompetitiveResultFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24RequestCompetitiveResultEEE(&context, &created) == 0);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V131RequestCompetitiveResultFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24RequestCompetitiveResultEEE(context.value(), &created) == 0);
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24UpdateMatchDetailRequestEEE(&context, &created) == 0);
-    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == &context);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24UpdateMatchDetailRequestEEE(context.value(), &created) == 0);
+    Require(created.object != nullptr && created.deleter != nullptr && created.libContext == context.value());
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     created.deleter(created.object);
     created = {};
 
@@ -486,9 +528,9 @@ int main(int argc, char** argv) {
     Write<std::int32_t>(membersBody.data(), 0x30, 1);
     IntrusivePtr membersVector{};
     membersVector.object = membersBody.data();
-    membersVector.libContext = &context;
-    Require(_ZN3sce2Np9CppWebApi7Matches2V123RequestMatchTeamFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_16RequestMatchTeamEEE(&context, "team", &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    membersVector.libContext = context.value();
+    Require(_ZN3sce2Np9CppWebApi7Matches2V123RequestMatchTeamFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_16RequestMatchTeamEEE(context.value(), "team", &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     Require(_ZN3sce2Np9CppWebApi7Matches2V116RequestMatchTeam10setMembersERKNS1_6Common6VectorINS5_12IntrusivePtrINS3_13RequestMemberEEEEE(created.object, &membersVector) == 0);
     Require(Read<std::int32_t>(membersBody.data(), 0x30) == 2);
     created.deleter(created.object);
@@ -499,34 +541,34 @@ int main(int argc, char** argv) {
     Write<std::int32_t>(rosterObject.data(), 0, 1);
     IntrusivePtr rosterHandle{};
     rosterHandle.object = rosterObject.data();
-    rosterHandle.libContext = &context;
-    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(&context, "room", &created) == 0);
-    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == &context);
+    rosterHandle.libContext = context.value();
+    Require(_ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(context.value(), "room", &created) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(created.object), 0x08) == context.value());
     Require(_ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest15setInGameRosterERKNS1_6Common12IntrusivePtrINS3_19RequestInGameRosterEEE(created.object, &rosterHandle) == 0);
     Require(Read<std::int32_t>(rosterObject.data(), 0) == 2);
     created.deleter(created.object);
     Require(Read<std::int32_t>(rosterObject.data(), 0) == 1);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V126AdditionalStatisticFactory6createEPNS1_6Common10LibContextEPKcS9_PNS5_12IntrusivePtrINS3_19AdditionalStatisticEEE(&context, "wins", "42", &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V126AdditionalStatisticFactory6createEPNS1_6Common10LibContextEPKcS9_PNS5_12IntrusivePtrINS3_19AdditionalStatisticEEE(context.value(), "wins", "42", &created) == 0);
     Require(created.object != nullptr);
     Require(std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08), "wins") == 0);
     Require(std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 48 + 0x08), "42") == 0);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V130RequestTeamMemberResultFactory6createEPNS1_6Common10LibContextEPKcdPNS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEE(&context, "member", 3.5, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V130RequestTeamMemberResultFactory6createEPNS1_6Common10LibContextEPKcdPNS5_12IntrusivePtrINS3_23RequestTeamMemberResultEEE(context.value(), "member", 3.5, &created) == 0);
     Require(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08) != nullptr && std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08), "member") == 0);
     Require(Read<double>(static_cast<std::uint8_t*>(created.object), 0x30) == 3.5);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V127RequestPlayerResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_20RequestPlayerResultsEEE(&context, "player", 11, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V127RequestPlayerResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_20RequestPlayerResultsEEE(context.value(), "player", 11, &created) == 0);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0x30) == 11);
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V125RequestMatchPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_18RequestMatchPlayerEEE(&context, "player", 4, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V125RequestMatchPlayerFactory6createEPNS1_6Common10LibContextEPKcNS3_10PlayerTypeEPNS5_12IntrusivePtrINS3_18RequestMatchPlayerEEE(context.value(), "player", 4, &created) == 0);
     Require(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08) != nullptr && std::strcmp(Read<const char*>(static_cast<std::uint8_t*>(created.object), 16 + 0x08), "player") == 0);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0x30) == 4);
     Require(_ZN3sce2Np9CppWebApi7Matches2V118RequestMatchPlayer13setPlayerNameEPKc(created.object, "name") == 0);
@@ -534,7 +576,7 @@ int main(int argc, char** argv) {
     created.deleter(created.object);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V125RequestTeamResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_18RequestTeamResultsEEE(&context, "team", 9, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V125RequestTeamResultsFactory6createEPNS1_6Common10LibContextEPKciPNS5_12IntrusivePtrINS3_18RequestTeamResultsEEE(context.value(), "team", 9, &created) == 0);
     Require(Read<std::int32_t>(static_cast<std::uint8_t*>(created.object), 0x30) == 9);
     created.deleter(created.object);
     created = {};
@@ -547,13 +589,13 @@ int main(int argc, char** argv) {
     Write<std::int32_t>(statisticObject.data(), 0, 1);
     std::array<IntrusivePtr, 1> statisticElements{};
     statisticElements[0].object = statisticObject.data();
-    statisticElements[0].libContext = &context;
+    statisticElements[0].libContext = context.value();
     Write<void*>(statsBody.data(), 0x38, statisticElements.data());
     Write<std::uint64_t>(statsBody.data(), 0x40, 1);
     IntrusivePtr statsVector{};
     statsVector.object = statsBody.data();
-    statsVector.libContext = &context;
-    Require(_ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_22RequestPlayerStatisticEEE(&context, "player", &statsVector, &created) == 0);
+    statsVector.libContext = context.value();
+    Require(_ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_22RequestPlayerStatisticEEE(context.value(), "player", &statsVector, &created) == 0);
     auto* copiedVector = reinterpret_cast<IntrusivePtr*>(static_cast<std::uint8_t*>(created.object) + 48);
     Require(copiedVector->object != nullptr && copiedVector->object != statsBody.data());
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 2);
@@ -561,7 +603,7 @@ int main(int argc, char** argv) {
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 1);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V133RequestTeamMemberStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_26RequestTeamMemberStatisticEEE(&context, "member", &statsVector, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V133RequestTeamMemberStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_26RequestTeamMemberStatisticEEE(context.value(), "member", &statsVector, &created) == 0);
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 2);
     created.deleter(created.object);
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 1);
@@ -569,7 +611,7 @@ int main(int argc, char** argv) {
 
     std::array<IntrusivePtr, 1> nullElements{};
     Write<void*>(statsBody.data(), 0x38, nullElements.data());
-    Require(_ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_22RequestPlayerStatisticEEE(&context, "player", &statsVector, &created) == static_cast<int>(0x80553503));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V129RequestPlayerStatisticFactory6createEPNS1_6Common10LibContextEPKcRKNS5_6VectorINS5_12IntrusivePtrINS3_19AdditionalStatisticEEEEEPNSB_INS3_22RequestPlayerStatisticEEE(context.value(), "player", &statsVector, &created) == static_cast<int>(0x80553503));
     created.deleter(created.object);
     created = {};
     Write<void*>(statsBody.data(), 0x38, statisticElements.data());
@@ -579,25 +621,25 @@ int main(int argc, char** argv) {
     Write<void*>(foreignVector.data(), 0x00, foreignStorage.data());
     Write<void*>(foreignVector.data(), 0x18, statisticElements.data());
     Write<void*>(foreignVector.data(), 0x28, statisticElements.data() + 1);
-    Require(_ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(&context, reinterpret_cast<IntrusivePtr*>(foreignVector.data()), &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V123JoinMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_11AddedPlayerEEEEEPNS9_INS3_16JoinMatchRequestEEE(context.value(), reinterpret_cast<IntrusivePtr*>(foreignVector.data()), &created) == 0);
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 2);
     created.deleter(created.object);
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 1);
     created = {};
 
-    Require(_ZN3sce2Np9CppWebApi7Matches2V124LeaveMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_13RemovedPlayerEEEEEPNS9_INS3_17LeaveMatchRequestEEE(&context, &statsVector, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V124LeaveMatchRequestFactory6createEPNS1_6Common10LibContextERKNS5_6VectorINS5_12IntrusivePtrINS3_13RemovedPlayerEEEEEPNS9_INS3_17LeaveMatchRequestEEE(context.value(), &statsVector, &created) == 0);
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 2);
     created.deleter(created.object);
     Require(Read<std::int32_t>(statisticObject.data(), 0) == 1);
     created = {};
 
     IntrusivePtr emptyResults{};
-    Require(_ZN3sce2Np9CppWebApi7Matches2V127ReportResultsRequestFactory6createEPNS1_6Common10LibContextENS5_12IntrusivePtrINS3_19RequestMatchResultsEEEPNS8_INS3_20ReportResultsRequestEEE(&context, &emptyResults, &created) == static_cast<int>(0x80553512));
+    Require(_ZN3sce2Np9CppWebApi7Matches2V127ReportResultsRequestFactory6createEPNS1_6Common10LibContextENS5_12IntrusivePtrINS3_19RequestMatchResultsEEEPNS8_INS3_20ReportResultsRequestEEE(context.value(), &emptyResults, &created) == static_cast<int>(0x80553512));
     created.deleter(created.object);
     created = {};
 
     Write<std::int32_t>(rosterObject.data(), 0, 1);
-    Require(_ZN3sce2Np9CppWebApi7Matches2V127ReportResultsRequestFactory6createEPNS1_6Common10LibContextENS5_12IntrusivePtrINS3_19RequestMatchResultsEEEPNS8_INS3_20ReportResultsRequestEEE(&context, &rosterHandle, &created) == 0);
+    Require(_ZN3sce2Np9CppWebApi7Matches2V127ReportResultsRequestFactory6createEPNS1_6Common10LibContextENS5_12IntrusivePtrINS3_19RequestMatchResultsEEEPNS8_INS3_20ReportResultsRequestEEE(context.value(), &rosterHandle, &created) == 0);
     Require(Read<std::int32_t>(rosterObject.data(), 0) == 2);
     created.deleter(created.object);
     Require(Read<std::int32_t>(rosterObject.data(), 0) == 1);
@@ -615,6 +657,13 @@ int main(int argc, char** argv) {
     created.deleter(created.object);
     Require(Read<std::int32_t>(updateRosterObject.data(), 0) == 1);
     created = {};
+
+    RequireCustomDataOwned(0x70, context.value(), [&](IntrusivePtr* out) {
+        return _ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(context.value(), "room", out);
+    }, _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest13setCustomDataEPKc);
+    RequireCustomDataOwned(0x48, context.value(), [&](IntrusivePtr* out) {
+        return _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24UpdateMatchDetailRequestEEE(context.value(), out);
+    }, _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest13setCustomDataEPKc);
 
     return 0;
 }

@@ -8,8 +8,11 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <source_location>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -40,21 +43,40 @@ static constexpr int PRIO_PROTECT = 2;
 static constexpr int MUTEX_TYPE_ADAPTIVE = 4;
 static constexpr int POSIX_EDEADLK = 11;
 
-static void Require(bool value) { if (!value) std::abort(); }
+[[noreturn]] static void Fail(const char* what, std::source_location where) {
+    std::fprintf(stderr, "failed: %s at line %u\n", what, static_cast<unsigned>(where.line()));
+    std::fflush(stderr);
+    std::abort();
+}
 
-static void WaitForEventFlagWaiters(KernelEventFlag handle, int expected) {
+static void Require(bool value, std::source_location where = std::source_location::current()) {
+    if (!value) Fail("check", where);
+}
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+static void WaitForEventFlagWaiters(KernelEventFlag handle, int expected, std::source_location where = std::source_location::current()) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (APS5_Test_GetEventFlagWaiterCount(handle) != expected) {
-        if (std::chrono::steady_clock::now() >= deadline) Require(false);
+        if (std::chrono::steady_clock::now() >= deadline) Fail("event flag waiter count", where);
         std::this_thread::yield();
     }
 }
 
 template <typename TLock>
-static void RequireTimesOut(TLock lock) {
+static void RequireTimesOut(TLock lock, std::source_location where = std::source_location::current()) {
     const auto start = std::chrono::steady_clock::now();
-    Require(lock(20000) == SCE_KERNEL_ERROR_ETIMEDOUT);
-    Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(15));
+    if (lock(20000) != SCE_KERNEL_ERROR_ETIMEDOUT) Fail("timed lock result", where);
+    if (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(15)) Fail("timed lock duration", where);
 }
 
 struct ReaderHold {
@@ -138,12 +160,21 @@ static void CheckMutexInitDestroyFaults() {
     void* const badSlots[] = {reinterpret_cast<void*>(0x10), pages.ReadOnly(), pages.Unreadable()};
     for (void* pointer : badSlots) {
         auto* slot = static_cast<PthreadMutex*>(pointer);
+        const bool readable = pointer == pages.ReadOnly();
         PthreadMutexattr attr = nullptr;
-        Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
-        if (pointer != pages.ReadOnly()) Require(pthread_mutex_destroy_nid_postfix(slot) == posixEfault);
-        Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+        errno = 71;
+        if (readable) {
+            Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
+            Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+        } else {
+            Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, nullptr); }, "pthread_mutex_init_nid_postfix"));
+            Require(Faults([&] { pthread_mutex_destroy_nid_postfix(slot); }, "pthread_mutex_destroy_nid_postfix"));
+            Require(Faults([&] { scePthreadMutexDestroy(slot); }, "scePthreadMutexDestroy"));
+        }
+        Require(errno == 71);
         Require(pthread_mutexattr_init_nid_postfix(&attr) == 0);
-        Require(pthread_mutex_init_nid_postfix(slot, &attr) == posixEfault);
+        if (readable) Require(pthread_mutex_init_nid_postfix(slot, &attr) == posixEfault);
+        else Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, &attr); }, "pthread_mutex_init_nid_postfix"));
         Require(pthread_mutexattr_setkind_np_nid_postfix(&attr, 9) == 0);
         Require(pthread_mutex_init_nid_postfix(slot, &attr) == 22);
         Require(pthread_mutexattr_destroy_nid_postfix(&attr) == 0);
@@ -153,8 +184,9 @@ static void CheckMutexInitDestroyFaults() {
     void* const badAttributes[] = {reinterpret_cast<void*>(0x10), pages.Unreadable()};
     for (void* pointer : badAttributes) {
         PthreadMutex mutex = nullptr;
-        Require(pthread_mutex_init_nid_postfix(&mutex, static_cast<const PthreadMutexattr*>(pointer)) == posixEfault);
-        Require(mutex == nullptr);
+        errno = 71;
+        Require(Faults([&] { pthread_mutex_init_nid_postfix(&mutex, static_cast<const PthreadMutexattr*>(pointer)); }, "pthread_mutex_init_nid_postfix"));
+        Require(mutex == nullptr && errno == 71);
     }
 
     PthreadMutex mutex = nullptr;
@@ -250,17 +282,21 @@ int main() {
     KernelEvent event{};
     int count = -1;
     const KernelUseconds timeout = 1000;
-    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    constexpr int untouched = 77;
+    errno = untouched;
+    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_ETIMEDOUT && errno == untouched);
     Require(count == 0);
-    Require(sceKernelWaitEqueue(eq, nullptr, 1, &count, &timeout) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelWaitEqueue(eq, &event, 0, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelWaitEqueue(eq, &event, -1, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelWaitEqueue(eq, nullptr, 1, &count, &timeout) == SCE_KERNEL_ERROR_EFAULT && errno == 14);
+    errno = untouched;
+    Require(sceKernelWaitEqueue(eq, &event, 0, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL && errno == untouched);
+    Require(sceKernelWaitEqueue(eq, &event, -1, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL && errno == untouched);
     Require(sceKernelDeleteUserEvent(eq, 7) == SCE_KERNEL_ERROR_ENOENT);
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
     Require(sceKernelDeleteEqueue(eq) == SCE_KERNEL_ERROR_EBADF);
-    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF);
-    Require(sceKernelWaitEqueue(0, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF);
-    Require(sceKernelWaitEqueue(1, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF);
+    for (const KernelEqueue invalid : {eq, KernelEqueue{0}, KernelEqueue{1}}) {
+        errno = 0;
+        Require(sceKernelWaitEqueue(invalid, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF && errno == 9);
+    }
     Require(sceKernelCreateEqueue(nullptr, "errors") == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelCreateEqueue(&eq, nullptr) == SCE_KERNEL_ERROR_EINVAL);
 
@@ -613,6 +649,8 @@ int main() {
     efTimeout = 0;
     pattern = 0xdeadbeef;
     Require(sceKernelWaitEventFlag(ef, 0x04, EVF_WAITMODE_AND, &pattern, &efTimeout) == SCE_OK && pattern == 0x05 && efTimeout == 0);
+    pattern = 0xdeadbeef;
+    Require(sceKernelWaitEventFlag(ef, 0x06, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_OK && pattern == 0x05 && efTimeout == 0);
     efTimeout = 0;
     pattern = 0xdeadbeef;
     Require(sceKernelWaitEventFlag(ef, 0x08, EVF_WAITMODE_OR, &pattern, &efTimeout) == SCE_KERNEL_ERROR_ETIMEDOUT && pattern == 0x05 && efTimeout == 0);

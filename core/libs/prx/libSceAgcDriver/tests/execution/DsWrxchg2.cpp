@@ -65,6 +65,25 @@ alignas(256) constexpr auto CoincidingRun = std::to_array<std::uint32_t>({
 });
 alignas(256) constexpr auto DestinationOverflow = std::to_array<std::uint32_t>({0xd8b82000, 0xff07061e, 0xbf810000});
 
+alignas(256) constexpr auto OverlapRun = std::to_array<std::uint32_t>({
+    0x2c020085u, 0x34040284u, 0x360a0083u, 0x34060a82u, 0x34100285u, 0x4a060708u, 0x4a0606ffu, 0x00000100u,
+    0x34080a88u, 0x3410028bu, 0x4a080908u, 0x4a0808ffu, 0x00000200u, 0x7e280280u, 0x7e2a0280u, 0x7e2c0280u,
+    0x7e2e0280u, 0x7e300281u, 0x7e320280u, 0x7e3402ffu, 0xffffff00u, 0xd8340000u, 0x00001902u, 0xd8340000u,
+    0x00001903u, 0xd8340004u, 0x00001903u, 0xd8340000u, 0x00001904u, 0xd8340100u, 0x00001904u, 0xbf8cc07fu,
+    0xbf8a0000u, 0xbe880380u, 0xbe8b03ffu, 0x10000000u, 0xbe8c03ffu, 0x20000000u, 0x8f098808u, 0x880a0c09u,
+    0x88090b09u, 0x380c0009u, 0x380e000au, 0xd8b80000u, 0x0a070602u, 0xd8b80100u, 0x0c070603u, 0xd8bc0100u,
+    0x0e070604u, 0xbf8cc07fu, 0x3624151au, 0x7d84240au, 0x02263119u, 0x4a282913u, 0x3624191au, 0x7d84240au,
+    0x02263119u, 0x4a2a2b13u, 0x36241d1au, 0x7d84240au, 0x02263119u, 0x4a2c2d13u, 0xd8d80000u, 0x10000002u,
+    0xd8d80004u, 0x11000003u, 0xd8d80100u, 0x13000004u, 0xbf8cc07fu, 0x3624211au, 0x7d84240au, 0x02243318u,
+    0x4a2e2f12u, 0x3624231au, 0x7d84240au, 0x02243318u, 0x4a2e2f12u, 0x3624271au, 0x7d84240au, 0x02243318u,
+    0x4a2e2f12u, 0xbf8a0000u, 0x80088108u, 0xbf0ac008u, 0xbf85ffd1u, 0x343a0082u, 0xe0702000u, 0x8001141du,
+    0xe0702004u, 0x8001151du, 0xe0702008u, 0x8001161du, 0xe070200cu, 0x8001171du, 0xbf810000u,
+});
+
+constexpr std::uint32_t MaxOverlapThreads = 128;
+constexpr std::uint32_t OverlapLdsDwords = 4096;
+alignas(256) std::array<std::uint32_t, MaxOverlapThreads * 4u> OverlapOutput{};
+
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t count) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (4u << 16u), count, 0x11016facu};
@@ -135,6 +154,43 @@ void CheckRejections(AgcDriver::VulkanDevice& device) {
     Reject(device, DestinationOverflow, "DS write exchange destination register range overflow");
 }
 
+void RunOverlap(AgcDriver::VulkanDevice& device, std::uint32_t threads, std::uint32_t waveSize, bool memoryBarriers, bool spannedWaves, const char* label, bool wideSubgroups = false) {
+    OverlapOutput.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size()));
+    const auto output = BufferDescriptor(OverlapOutput.data(), threads * 4u);
+    std::copy(input.begin(), input.end(), userData.begin());
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    const std::span<const std::uint32_t> code(OverlapRun);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, OverlapLdsDwords, {false, false, false}, false, 1};
+    auto target = wideSubgroups ? device.Target() : device.ComputeTarget(waveSize);
+    target.waveLdsMemoryBarriers = memoryBarriers;
+    target.spannedWaves = target.spannedWaves && spannedWaves;
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    for (std::uint32_t tid = 0; tid < threads; ++tid) {
+        const std::uint32_t badCoincide = OverlapOutput[tid * 4u];
+        const std::uint32_t badStagger = OverlapOutput[tid * 4u + 1u];
+        const std::uint32_t badSt64 = OverlapOutput[tid * 4u + 2u];
+        const std::uint32_t badFinal = OverlapOutput[tid * 4u + 3u];
+        Require(badCoincide == 0u && badStagger == 0u && badSt64 == 0u && badFinal == 0u,
+            std::string("ds wrxchg2 overlap ") + label + ": lane " + std::to_string(tid) +
+            " bad=(coincide=" + std::to_string(badCoincide) +
+            ", stagger=" + std::to_string(badStagger) +
+            ", st64=" + std::to_string(badSt64) +
+            ", final=" + std::to_string(badFinal) + ")");
+    }
+}
+
 void Check() {
     constexpr std::array<const char*, Results> names{
         "ds_wrxchg2_rtn_b32 offset0 result", "ds_wrxchg2_rtn_b32 offset1 result",
@@ -196,6 +252,24 @@ int main() {
         Check();
         RunCoinciding(*device);
         CheckCoinciding();
+        RunOverlap(*device, 32u, 32u, false, true, "wave32-1w");
+        if (const auto subgroupSize = device->ComputeTarget(32u).subgroupSize; subgroupSize >= 32u) {
+            RunOverlap(*device, 64u, 32u, false, true, "wave32-2w");
+            RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-membar");
+        } else {
+            std::printf("skipped, the two-wave wave32 overlap cases need subgroup size 32 or more, device reports %u\n", subgroupSize);
+        }
+        if (device->Target().subgroupSize > 32u && !device->Target().waveLdsMemoryBarriers) {
+            RunOverlap(*device, 64u, 32u, false, true, "wave32-2w-wide", true);
+            RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-wide-membar", true);
+        }
+        RunOverlap(*device, 64u, 64u, false, true, "wave64-1w");
+        if (const auto subgroupSize = device->ComputeTarget(64u).subgroupSize; subgroupSize >= 32u) {
+            RunOverlap(*device, 128u, 64u, true, true, "wave64-2w-membar");
+            RunOverlap(*device, 128u, 64u, true, false, "wave64-2w-membar-unspanned");
+        } else {
+            std::printf("skipped, the two-wave wave64 overlap cases need subgroup size 32 or more, device reports %u\n", subgroupSize);
+        }
         CheckRejections(*device);
         std::puts("ds wrxchg2 tests passed");
         return 0;

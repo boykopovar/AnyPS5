@@ -18,10 +18,21 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
@@ -186,7 +197,7 @@ void TestValidation() {
         Require(sceAudioInGetGain(badHandle, &gain) == invalidHandle && gain == 1.0f);
         Require(sceAudioInGetRerouteCount(badHandle) == invalidHandle);
         Require(sceAudioInGetGain(badHandle, nullptr) == invalidPointer);
-        Require(sceAudioInGetGain(badHandle, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))) == invalidPointer);
+        Require(Faults([&] { sceAudioInGetGain(badHandle, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))); }));
         Require(sceAudioInClose(badHandle) == invalidHandle);
         Require(sceAudioInInput(badHandle, nullptr) == invalidHandle);
         Require(sceAudioInGetSilentState(badHandle) == invalidHandle);
@@ -195,7 +206,7 @@ void TestValidation() {
     float gain = 0.0f;
     Require(port > 0 && sceAudioInGetGain(port, &gain) == 0 && gain == 1.0f && sceAudioInGetRerouteCount(port) == 0);
     Require(sceAudioInGetGain(port, nullptr) == invalidPointer);
-    Require(sceAudioInGetGain(port, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))) == invalidPointer);
+    Require(Faults([&] { sceAudioInGetGain(port, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))); }));
     Require(sceAudioInClose(port) == 0);
     gain = 0.25f;
     Require(sceAudioInGetGain(port, &gain) == invalidState && gain == 1.0f && sceAudioInGetRerouteCount(port) == invalidState);
@@ -218,6 +229,7 @@ void TestValidation() {
 }
 
 void TestFirmwareSignatures() {
+    constexpr int vmicUnavailable = static_cast<int>(0x80260100);
     constexpr int invalidHandle = static_cast<int>(0x80260101);
     constexpr int invalidSize = static_cast<int>(0x80260102);
     constexpr int invalidFreq = static_cast<int>(0x80260103);
@@ -284,8 +296,8 @@ void TestFirmwareSignatures() {
         Require(sceAudioInSetUserMute(badMuteType, 0, 0) == invalidDevice);
     }
 
-    Require(sceAudioInVmicCreate(user, 512, 44100, 0) == invalidSize);
-    Require(sceAudioInVmicCreate(user, 256, 44100, 0) == invalidFreq);
+    Require(sceAudioInVmicCreate(user, 512, 44100, 0) == vmicUnavailable);
+    Require(sceAudioInVmicCreate(user, 256, 44100, 0) == vmicUnavailable);
 }
 
 void InputSound(int handle, std::vector<std::int16_t>& block, int samples = 256) {
@@ -325,6 +337,10 @@ void TestOpenWithin() {
     Require(fast.device == 7 && !fast.timedOut);
     const auto failed = audioin::detail::openWithin(1000ms, [] { return std::uint32_t{0}; }, [](std::uint32_t) { std::abort(); });
     Require(failed.device == 0 && !failed.timedOut);
+    const auto threw = audioin::detail::openWithin(1000ms,
+        []() -> std::uint32_t { throw std::runtime_error("open failed"); },
+        [](std::uint32_t) { std::abort(); });
+    Require(threw.device == 0 && !threw.timedOut && threw.failed);
     auto release = std::make_shared<std::promise<void>>();
     auto closed = std::make_shared<std::promise<std::uint32_t>>();
     auto closedDevice = closed->get_future().share();
@@ -348,6 +364,26 @@ void TestOpenWithin() {
     release->set_value();
     Require(settledAfter.wait_for(5s) == std::future_status::ready && settledAfter.get());
     Require(closedDevice.wait_for(5s) == std::future_status::ready && closedDevice.get() == 9);
+    auto releaseThrow = std::make_shared<std::promise<void>>();
+    auto throwSettled = std::make_shared<std::promise<void>>();
+    auto throwSettledFuture = throwSettled->get_future();
+    auto throwSettlements = std::make_shared<std::atomic<int>>(0);
+    auto throwCloses = std::make_shared<std::atomic<int>>(0);
+    const auto stalledThrow = audioin::detail::openWithin(50ms,
+        [gate = releaseThrow->get_future().share()]() -> std::uint32_t {
+            gate.wait();
+            throw std::runtime_error("late open failed");
+        },
+        [throwCloses](std::uint32_t) { throwCloses->fetch_add(1); },
+        [] {},
+        [throwSettlements, throwSettled] {
+            throwSettlements->fetch_add(1);
+            throwSettled->set_value();
+        });
+    Require(stalledThrow.device == 0 && stalledThrow.timedOut && !stalledThrow.failed);
+    releaseThrow->set_value();
+    Require(throwSettledFuture.wait_for(5s) == std::future_status::ready);
+    Require(throwSettlements->load() == 1 && throwCloses->load() == 0);
     const auto quick = audioin::detail::openWithin(1000ms, [] { return std::uint32_t{5}; }, [](std::uint32_t) { std::abort(); },
         [] { std::abort(); }, [] { std::abort(); });
     Require(quick.device == 5 && !quick.timedOut);
@@ -504,13 +540,50 @@ void TestNoDevice() {
     Require(sceAudioInOpen(user, 1, 0, 128, 48000, 0x11) == handle);
 }
 
+void TestOpenWithinLateFailedOpen() {
+    using namespace std::chrono_literals;
+    auto release = std::make_shared<std::promise<void>>();
+    auto settledSignal = std::make_shared<std::promise<void>>();
+    auto settledFuture = settledSignal->get_future();
+    auto stalled = std::make_shared<std::atomic<bool>>(false);
+    auto abandons = std::make_shared<std::atomic<int>>(0);
+    auto settlements = std::make_shared<std::atomic<int>>(0);
+    auto closes = std::make_shared<std::atomic<int>>(0);
+    const auto result = audioin::detail::openWithin(50ms,
+        [gate = release->get_future().share()] {
+            gate.wait();
+            return std::uint32_t{0};
+        },
+        [closes](std::uint32_t) { closes->fetch_add(1); },
+        [stalled, abandons] {
+            stalled->store(true);
+            abandons->fetch_add(1);
+        },
+        [stalled, settlements, settledSignal] {
+            stalled->store(false);
+            settlements->fetch_add(1);
+            settledSignal->set_value();
+        });
+    Require(result.device == 0 && result.timedOut);
+    Require(abandons->load() == 1 && settlements->load() == 0 && stalled->load());
+    release->set_value();
+    Require(settledFuture.wait_for(5s) == std::future_status::ready);
+    Require(settlements->load() == 1 && closes->load() == 0 && !stalled->load());
+    const auto next = audioin::detail::openWithin(1000ms,
+        [] { return std::uint32_t{5}; }, [](std::uint32_t) { std::abort(); });
+    Require(next.device == 5 && !next.timedOut);
+}
+
 }
 
 int main(int argc, char** argv) {
     Require(argc == 2);
     Require(sceAudioInInit() == 0);
     if (std::strcmp(argv[1], "capture") == 0) TestCapture();
-    else if (std::strcmp(argv[1], "open-within") == 0) TestOpenWithin();
+    else if (std::strcmp(argv[1], "open-within") == 0) {
+        TestOpenWithin();
+        TestOpenWithinLateFailedOpen();
+    }
     else if (std::strcmp(argv[1], "open-stall") == 0) TestOpenStall();
     else if (std::strcmp(argv[1], "selection") == 0) {
         TestConfiguredDeviceUnavailable();

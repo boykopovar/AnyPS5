@@ -1,0 +1,5 @@
+# libwebrtc
+
+## add Public source implementations
+
+- [rtc::Thread::SetName, Create and the default name](../../../core/libs/prx/libwebrtc/src/Thread.cpp) (libwebrtc) - unchecked on the console. Follows [thread.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/rtc_base/thread.cc), the same at M127. `name_` is assumed at 0x78, after the measured `ss_` at 0x68 and the 8-byte `own_ss_`, as a 40-byte guest string sized `size | 15` and grown to at least 1.5 times for the suffix: ` 0x` and the bare lowercase hex of the console's `%p` (libc `%p` entry). Constructors set `Thread 0x<this>` after `SetMessageQueue`; the destructor frees it before an owned socket server. `Create` allocates an assumed 0xc0-byte `rtc::Thread` (40-byte string, 8-byte `pthread_t`), then the 40-byte `NullSocketServer`, in C++17 new-expression order. `SetName` skips the `RTC_DCHECK` that the thread is not running and throws for a thread this constructor did not build or an unreadable name. Closes when: compared with the console.

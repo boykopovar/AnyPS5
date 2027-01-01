@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 #include <vector>
 
 static constexpr int PosixSuccess = 0;
@@ -221,7 +223,14 @@ static void* APS5_VABI InteropWorker(void* arg) {
 
 static void TestKeyLifecycleAndValidation() {
     PthreadKey key = 0;
-    Check(pthread_key_create_nid_postfix(nullptr, nullptr) == PosixEinval);
+    bool nullFaulted = false;
+    try {
+        (void)pthread_key_create_nid_postfix(nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        nullFaulted = std::strncmp(message, "pthread_key_create_nid_postfix", std::strlen("pthread_key_create_nid_postfix")) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    Check(nullFaulted);
     Check(pthread_key_create_nid_postfix(&key, nullptr) == PosixSuccess);
     Check(key > 0);
     Check(pthread_getspecific_nid_postfix(key) == nullptr);

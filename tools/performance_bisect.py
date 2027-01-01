@@ -21,7 +21,7 @@ TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 RECIPE_FIELDS = {"title_id", "build_commands", "build_dir", "games", "seconds", "repetitions",
                  "regression_pct", "max_spread_pct", "titles", "content"}
 CHECKPOINT_FORMAT = "anyps5-performance-bisect-checkpoint"
-SAMPLE_IDENTITY_FIELDS = {"os", "gpu", "driver", "cpu", "title_id", "title", "content_version"}
+SAMPLE_IDENTITY_FIELDS = {"os", "gpu", "driver", "cpu", "title_id", "title", "content_version", "pad_timeline"}
 
 
 def unique_recipe_fields(pairs):
@@ -131,26 +131,58 @@ def sample_summary(path, title_id, commit):
     content_version = identity["content_version"]
     if not isinstance(content_version, str) or not content_version.strip():
         raise ValueError(f"{path}: measurement is missing a valid content version")
+    missing = title.get("missing_content", [])
+    if not isinstance(missing, list) or not all(isinstance(entry, str) and entry.strip() for entry in missing):
+        raise ValueError(f"{path}: title {title_id} missing_content must be a list of catalog entry names")
+    if missing:
+        raise ValueError(f"{path}: title {title_id} did not load its catalog content: {', '.join(missing)}")
+    queued = run.get("pad_queued_s")
+    if "pad_queued_s" not in run:
+        identity["pad_timeline"] = "none"
+    elif queued is None:
+        identity["pad_timeline"] = "missed"
+    elif type(queued) in (int, float) and 0 <= queued <= sys.float_info.max:
+        identity["pad_timeline"] = "queued"
+    else:
+        raise ValueError(f"{path}: invalid pad_queued_s in title run")
     return {"commit": commit, "fps": float(fps), "identity": identity, "outcome": run["outcome"]}
 
 
+def fps_fraction(value):
+    return value if isinstance(value, Fraction) else Fraction(str(value))
+
+
+def percent_text(value):
+    rounded = f"{value:.2f}"
+    return rounded if float(rounded) == value else str(value)
+
+
 def summarize(samples, max_spread_pct):
-    values = [sample["fps"] for sample in samples]
+    values = [fps_fraction(sample["fps"]) for sample in samples]
     if not values:
         raise ValueError("no FPS samples were collected")
     median = statistics.median(values)
-    spread_pct = (max(values) - min(values)) / median * 100 if median else math.inf
-    if spread_pct > max_spread_pct:
-        raise ValueError(f"measurement spread {spread_pct:.2f}% exceeds the {max_spread_pct:.2f}% limit")
+    spread_pct = (max(values) - min(values)) * 100 / median if median > 0 else math.inf
+    if spread_pct > Fraction(str(max_spread_pct)):
+        measured = float(spread_pct) if spread_pct <= sys.float_info.max else None
+        detail = f" {percent_text(measured)}%" if measured is not None and measured > max_spread_pct else ""
+        raise ValueError(f"measurement spread{detail} exceeds the {percent_text(max_spread_pct)}% limit")
     identity = samples[0]["identity"]
     if any(sample["identity"] != identity for sample in samples[1:]):
         raise ValueError("machine, title, or content identity changed between repeated measurements")
-    return {"median_fps": median, "spread_pct": spread_pct, "samples": samples, "identity": identity}
+    return {"median_fps": float(median), "spread_pct": float(spread_pct), "samples": samples, "identity": identity}
+
+
+def measurement_median(measurement):
+    samples = measurement.get("samples")
+    if not samples:
+        return fps_fraction(measurement["median_fps"])
+    return statistics.median(fps_fraction(sample["fps"]) for sample in samples)
 
 
 def is_regression(fps, baseline_fps, threshold_pct):
-    baseline = Fraction(str(baseline_fps))
-    return (baseline - Fraction(str(fps))) * 100 >= baseline * Fraction(str(threshold_pct))
+    baseline = fps_fraction(baseline_fps)
+    return (baseline - fps_fraction(fps)) * 100 >= baseline * Fraction(str(threshold_pct))
 
 
 def require_same_identity(baseline, measured):
@@ -256,7 +288,7 @@ def _hardlinks_unavailable(error):
         getattr(errno, name, None)
         for name in ("EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK")
     } - {None}
-    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5)
+    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5, 50)
 
 
 @contextmanager
@@ -336,6 +368,7 @@ def valid_checkpoint_sample(sample, commit, title_id):
     return (type(fps) in (int, float) and 0 < fps <= sys.float_info.max
             and isinstance(identity, dict) and set(identity) == SAMPLE_IDENTITY_FIELDS
             and all(isinstance(value, str) and value.strip() for value in identity.values())
+            and identity["pad_timeline"] in ("none", "missed", "queued")
             and identity["title_id"] == title_id)
 
 
@@ -376,9 +409,13 @@ def save_checkpoint(path, context, measurements):
 
 def validate_regression_endpoints(baseline, endpoint, threshold_pct):
     require_same_identity(baseline, endpoint)
-    if not is_regression(endpoint["median_fps"], baseline["median_fps"], threshold_pct):
-        raise ValueError(f"bad endpoint is not at least {threshold_pct:.2f}% slower than the good endpoint")
-
+    comparison = classify_against_good(measurement_median(endpoint), measurement_median(baseline), threshold_pct)
+    if comparison["verdict"] != "regression":
+        change = comparison["fps_change_pct_from_good"]
+        detail = ""
+        if change is not None and change > -threshold_pct:
+            detail = f" (FPS change {percent_text(change)}%)"
+        raise ValueError(f"bad endpoint is not at least {percent_text(threshold_pct)}% slower than the good endpoint{detail}")
 
 
 def find_first_bad_commit(good_sha, baseline_fps, commits, threshold_pct, measure):
@@ -387,7 +424,7 @@ def find_first_bad_commit(good_sha, baseline_fps, commits, threshold_pct, measur
         middle = (low + high) // 2
         commit = commits[middle - 1]
         measured = measure(commit)
-        if is_regression(measured["median_fps"], baseline_fps, threshold_pct):
+        if is_regression(measurement_median(measured), baseline_fps, threshold_pct):
             high = middle
         else:
             low = middle
@@ -397,7 +434,27 @@ def find_first_bad_commit(good_sha, baseline_fps, commits, threshold_pct, measur
     return first_bad, previous_good
 
 
+def classify_against_good(fps, good_fps, threshold_pct):
+    baseline = fps_fraction(good_fps)
+    change = (fps_fraction(fps) - baseline) * 100 / baseline
+    if change > 0:
+        verdict = "improvement"
+    elif change == 0:
+        verdict = "unchanged"
+    elif is_regression(fps, good_fps, threshold_pct):
+        verdict = "regression"
+    else:
+        verdict = "within_threshold"
+    try:
+        change_pct = float(change)
+    except OverflowError:
+        change_pct = None
+    return {"fps_change_pct_from_good": change_pct, "verdict": verdict}
+
+
 def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measurements, recipe):
+    good_fps = measurement_median(measurements[good_sha])
+    threshold_pct = recipe["regression_pct"]
     return {
         "method": "binary search over first-parent commits",
         "assumption": "the regression is monotonic between the supplied good and bad commits",
@@ -410,7 +467,8 @@ def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measuremen
         "bad": {"commit": bad_sha, **measurements[bad_sha]},
         "commits_between": len(commits),
         "tested_commits": len(measurements),
-        "measurements": [{"commit": commit, **measurements[commit]}
+        "measurements": [{"commit": commit, **measurements[commit],
+                          **classify_against_good(measurement_median(measurements[commit]), good_fps, threshold_pct)}
                          for commit in commits if commit in measurements],
     }
 
@@ -468,7 +526,7 @@ def bisect(repo, good, bad, recipe, output_dir, temp_dir=None, *, checkpoint=Non
             endpoint = measure(bad_sha)
             validate_regression_endpoints(baseline, endpoint, recipe["regression_pct"])
             first_bad, previous_good = find_first_bad_commit(
-                good_sha, baseline["median_fps"], commits, recipe["regression_pct"], measure)
+                good_sha, measurement_median(baseline), commits, recipe["regression_pct"], measure)
             report = make_report(good_sha, bad_sha, commits, first_bad, previous_good, measurements, recipe)
             if output_dir is not None:
                 write_report(output_dir, report)

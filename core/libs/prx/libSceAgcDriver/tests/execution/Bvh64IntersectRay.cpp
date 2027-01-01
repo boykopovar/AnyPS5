@@ -1,15 +1,19 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -35,6 +39,7 @@ constexpr std::uint64_t NodeBytes = 64;
 constexpr std::uint32_t LastNode = 6;
 constexpr std::uint32_t Invalid = 0xffffffffu;
 constexpr std::uint32_t BoxSort = 0x80000000u;
+constexpr std::uint32_t BvhType = 8;
 constexpr std::uint32_t TriangleId = 0x00abc123u;
 constexpr std::array<std::uint32_t, 4> Box32Children{0x1000u, 0x1001u, 0x1002u, 0x1003u};
 constexpr std::array<std::uint32_t, 4> Box16Children{0x2000u, 0x2001u, 0x2002u, 0x2003u};
@@ -78,6 +83,14 @@ constexpr std::array<std::uint32_t, 82> MakeCode() {
 
 alignas(256) constexpr std::array<std::uint32_t, 82> Code = MakeCode();
 
+alignas(256) constexpr std::array<std::uint32_t, 83> FaultCode = [] {
+    std::array<std::uint32_t, 83> code{};
+    std::copy_n(Code.begin(), 49, code.begin());
+    code[49] = 0xbf8a0000u;
+    std::copy(Code.begin() + 49, Code.end(), code.begin() + 50);
+    return code;
+}();
+
 struct Ray {
     float extent;
     std::array<float, 3> origin;
@@ -104,18 +117,26 @@ constexpr std::uint32_t Pointer(std::uint32_t node, std::uint32_t type) {
 }
 
 constexpr std::array<std::uint32_t, 4> Missed{Invalid, Invalid, Invalid, Invalid};
+constexpr std::array<std::uint32_t, 4> PastEndTriangle{0x7f800000u, 0x3f800000u, Invalid, 0u};
+constexpr std::array<std::uint32_t, 4> PastEndBarycentrics{0x7f800000u, 0x3f800000u, 0u, 0u};
 
-constexpr std::array<Case, 10> Cases{{
+constexpr std::array<Case, 16> Cases{{
     {Pointer(2, 5), Long, {Box32Children[2], Box32Children[0], Invalid, Invalid}, {Box32Children[2], Box32Children[0], Invalid, Invalid}},
     {Pointer(4, 4), Long, {Box16Children[2], Box16Children[0], Invalid, Invalid}, {Box16Children[2], Box16Children[0], Invalid, Invalid}},
     {Pointer(1, 0), Forward, {0xc0a00000u, 0xbf800000u, TriangleId, 1u}, {0xc0a00000u, 0xbf800000u, 0xbf000000u, 0xbf000000u}},
     {Pointer(1, 1), Forward, {0x7f800000u, 0x3f800000u, TriangleId + 1u, 0u}, {0xff800000u, 0xbf800000u, 0x3f000000u, 0xbf400000u}},
     {Pointer(1, 7), Long, Missed, Missed},
     {Pointer(6, 5), Long, Missed, Missed},
-    {Pointer(7, 0), Forward, Missed, Missed},
+    {Pointer(7, 0), Forward, PastEndTriangle, PastEndBarycentrics},
     {Pointer(2, 5), Short, {Box32Children[2], Invalid, Invalid, Invalid}, {Box32Children[2], Invalid, Invalid, Invalid}},
     {Pointer(1, 2), Forward, {0x7f800000u, 0x3f800000u, TriangleId + 2u, 0u}, {0x7f800000u, 0x3f800000u, 0x3fc00000u, 0x3f400000u}},
     {Pointer(1, 3), Forward, {0x41200000u, 0x40000000u, TriangleId + 3u, 1u}, {0x41200000u, 0x40000000u, 0x3f000000u, 0x3f000000u}},
+    {Pointer(7, 1), Forward, PastEndTriangle, PastEndBarycentrics},
+    {Pointer(7, 3), Long, PastEndTriangle, PastEndBarycentrics},
+    {Pointer(0x100000, 2), Forward, PastEndTriangle, PastEndBarycentrics},
+    {Pointer(7, 4), Long, Missed, Missed},
+    {Pointer(7, 5), Long, Missed, Missed},
+    {Pointer(7, 6), Long, Missed, Missed},
 }};
 
 constexpr std::array<std::array<float, 6>, 4> Boxes{{
@@ -144,7 +165,7 @@ std::uint32_t Half(float value) {
 
 class GuestBlock {
 public:
-    GuestBlock() {
+    explicit GuestBlock(bool writable = false) {
         constexpr std::uintptr_t hint = std::uintptr_t{1} << 40u;
 #ifdef _WIN32
         for (std::uintptr_t attempt = 0; block == nullptr && attempt < 16u; ++attempt) {
@@ -157,7 +178,7 @@ public:
 #endif
         Require(block != nullptr, "bvh64 intersect ray: cannot allocate the guest block");
         std::memset(block, 0, BlockBytes);
-        GuestAllocations::Mutation().Add(block, BlockBytes, true, false, true);
+        GuestAllocations::Mutation().Add(block, BlockBytes, true, writable, true);
     }
 
     ~GuestBlock() {
@@ -173,6 +194,7 @@ public:
     GuestBlock& operator=(const GuestBlock&) = delete;
 
     std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
+    std::uint8_t* Data() const { return block; }
 
     void Write(std::uint32_t node, std::uint32_t dword, std::uint32_t value) {
         std::memcpy(block + node * NodeBytes + dword * 4u, &value, sizeof(value));
@@ -212,9 +234,9 @@ void FillNodes(GuestBlock& guest) {
     WriteTriangles(guest, 7u);
 }
 
-void FillInput(std::uint64_t nodeBias) {
+void FillInput(std::uint64_t nodeBias, bool trianglesOnly = false) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const auto& test = Cases[tid % Cases.size()];
+        const auto& test = trianglesOnly ? Cases[2] : Cases[tid % Cases.size()];
         const auto& ray = test.ray;
         const std::uint64_t node64 = nodeBias + test.node;
         auto* words = &Input[tid * Record];
@@ -238,19 +260,18 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 4> BvhDescriptor(std::uint64_t base, std::uint64_t lastNode, bool barycentric) {
-    return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu) | (barycentric ? 1u << 24u : 0u)};
+std::array<std::uint32_t, 4> BvhDescriptor(std::uint64_t base, std::uint64_t lastNode, bool barycentric, std::uint32_t type) {
+    return {static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | BoxSort, static_cast<std::uint32_t>(lastNode), static_cast<std::uint32_t>((lastNode >> 32u) & 0x3ffu) | (barycentric ? 1u << 24u : 0u) | (type << 28u)};
 }
 
-void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool addressInPointer, bool barycentric) {
-    const auto address = guest.Address();
+void Run(AgcDriver::VulkanDevice& device, std::uint64_t address, bool addressInPointer, bool barycentric, std::uint32_t type) {
     FillInput(addressInPointer ? address >> 3u : 0u);
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
-    const auto narrow = BvhDescriptor(address, LastNode, barycentric);
-    const auto wide = addressInPointer ? BvhDescriptor(0u, address / NodeBytes + LastNode, barycentric) : narrow;
+    const auto narrow = BvhDescriptor(address, LastNode, barycentric, type);
+    const auto wide = addressInPointer ? BvhDescriptor(0u, address / NodeBytes + LastNode, barycentric, type) : narrow;
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     std::copy(narrow.begin(), narrow.end(), userData.begin() + 8);
@@ -270,11 +291,98 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& guest, bool addressI
     device.WaitIdle();
 }
 
-void Check(bool addressInPointer, bool barycentric) {
-    const std::string mode = std::string(addressInPointer ? "address in the node pointer" : "base in the descriptor") + (barycentric ? ", barycentrics" : ", triangle ids");
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "bvh64 intersect ray: cannot capture the fault report");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+
+    std::string Finish() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        std::array<char, 4096> buffer{};
+        for (std::size_t read = 0; (read = std::fread(buffer.data(), 1, buffer.size(), file)) != 0;) text.append(buffer.data(), read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+bool RunFault(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, const std::string& name) {
+    GuestBlock output(true);
+    auto* results = reinterpret_cast<std::uint32_t*>(output.Data());
+    std::fill_n(results, Threads * Record, 0xdeadbeefu);
+    if (AgcDriver::Graphics::HostImportFor(device.graphicsContext(), output.Address(), Threads * Record * 4u) == nullptr) {
+        std::printf("skipped, %s: the fault control needs the output block host-imported in place, copied backing skips the faulted write-back\n", name.c_str());
+        return false;
+    }
+    const auto fault = std::max(guest.Address(), output.Address()) + BlockBytes;
+    Require(!GuestAllocations::Mutation().Overlaps(reinterpret_cast<const void*>(fault), NodeBytes * (LastNode + 2u)), "bvh64 intersect ray: the fault node is registered");
+    FillInput(fault >> 3u, true);
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
+    const auto outputDescriptor = BufferDescriptor(results, static_cast<std::uint32_t>(Threads * Record * 4u));
+    const auto narrow = BvhDescriptor(fault, LastNode, false, BvhType);
+    const auto wide = BvhDescriptor(0u, fault / NodeBytes + LastNode, false, BvhType);
+    std::copy(input.begin(), input.end(), userData.begin());
+    std::copy(outputDescriptor.begin(), outputDescriptor.end(), userData.begin() + 4);
+    std::copy(narrow.begin(), narrow.end(), userData.begin() + 8);
+    std::copy(wide.begin(), wide.end(), userData.begin() + 12);
+    const std::span<const std::uint32_t> code(FaultCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    Require(std::ranges::any_of(result.bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; }), "bvh64 intersect ray: the fault control has no BDA table");
+    std::string failure;
+    StderrCapture log;
+    try {
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    const auto deferred = log.Finish();
+    if (failure.empty()) failure = deferred;
+    Require(failure.find("BDA access failed:") != std::string::npos && failure.find("reason=1") != std::string::npos, "bvh64 intersect ray: no unmapped node fault report: " + failure);
+    std::uint32_t changed = 0u;
+    for (std::size_t index = 0; index < Threads * Record; ++index) changed += results[index] != 0xdeadbeefu;
+    std::printf("BVH fault mask %s changed=%u\n", name.c_str(), changed);
+    return changed != 0u;
+}
+
+void Check(bool addressInPointer, bool barycentric, std::uint32_t type) {
+    const std::string mode = std::string(addressInPointer ? "address in the node pointer" : "base in the descriptor") + (barycentric ? ", barycentrics" : ", triangle ids") + ", descriptor type " + std::to_string(type);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto& test = Cases[tid % Cases.size()];
-        const auto& expected = barycentric ? test.barycentric : test.expected;
+        const auto expected = type < BvhType ? std::array<std::uint32_t, 4>{} : barycentric ? test.barycentric : test.expected;
         for (std::uint32_t form = 0; form < Forms; ++form) {
             for (std::uint32_t dword = 0; dword < 4u; ++dword) {
                 const auto actual = Output[tid * Record + form * 4u + dword];
@@ -299,10 +407,27 @@ int main() {
         FillNodes(guest);
         for (const bool barycentric : {false, true}) {
             for (const bool addressInPointer : {true, false}) {
-                Run(*device, guest, addressInPointer, barycentric);
-                Check(addressInPointer, barycentric);
+                for (const std::uint32_t type : {8u, 15u, 7u, 0u}) {
+                    Run(*device, guest.Address(), addressInPointer, barycentric, type);
+                    Check(addressInPointer, barycentric, type);
+                }
             }
         }
+        Run(*device, 0u, false, false, 0u);
+        Check(false, false, 0u);
+        const auto unmapped = guest.Address() + BlockBytes;
+        Require(!GuestAllocations::Mutation().Overlaps(reinterpret_cast<const void*>(unmapped), NodeBytes * (LastNode + 2u)), "bvh64 intersect ray: the unmapped nodes are registered");
+        for (const bool addressInPointer : {true, false}) {
+            Run(*device, unmapped, addressInPointer, false, 0u);
+            Check(addressInPointer, false, 0u);
+        }
+        const auto native = device->Target();
+        const auto split = device->ComputeTarget(32);
+        std::uint32_t faultingWrites = 0u;
+        faultingWrites += RunFault(*device, guest, 32, native, "wave32") ? 1u : 0u;
+        faultingWrites += RunFault(*device, guest, 64, native, "wave64") ? 1u : 0u;
+        if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, 64, split, "wave64-split") ? 1u : 0u;
+        Require(faultingWrites == 0u, "bvh64 intersect ray: " + std::to_string(faultingWrites) + " faulting programs still stored results");
         std::puts("bvh64 intersect ray tests passed");
         return 0;
     } catch (const std::exception& error) {

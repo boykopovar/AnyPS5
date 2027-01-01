@@ -1,4 +1,5 @@
 #include "WriterState.hpp"
+#include "prx/libScePngParser/include/WriteMetadata.hpp"
 #include <cstring>
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libScePngParser/include/InventoryExports.hpp"
@@ -77,7 +78,7 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
 }
 
 template <typename Function>
-Function ReadVirtual(void* object, std::size_t slot) {
+Function ReadVirtual(const void* object, std::size_t slot) {
     std::uintptr_t table = 0;
     if (!CopyIn(&table, object, sizeof(table)))
         throw std::invalid_argument("MBQfjtzRyh0: unreadable Metadata object");
@@ -98,6 +99,13 @@ std::string ReadGuestString(const void* object) {
     }
     if (header.data == nullptr)
         NotImplemented_nid_no_patch(kReadName);
+    if (header.size > 0) {
+        const int savedErrno = errno;
+        const bool readable = GuestReadable_nid_no_patch(header.data, header.size);
+        errno = savedErrno;
+        if (!readable)
+            throw std::invalid_argument("MBQfjtzRyh0: unreadable path text");
+    }
     std::string text(header.size, '\0');
     if (!CopyIn(text.data(), header.data, text.size()))
         throw std::invalid_argument("MBQfjtzRyh0: unreadable path text");
@@ -351,41 +359,9 @@ APS5_DUMMY_FUN
 
 }
 
-extern "C" {
+namespace {
 
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() {
-    const std::lock_guard<std::mutex> lock(g_configMutex);
-    g_config.fill(std::byte{0});
-    return 0;
-}
-
-int APS5_VABI libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(const void* config) {
-    if (config == nullptr)
-        throw std::invalid_argument("vJpgNFIBlCk: unreadable configuration");
-    std::array<std::byte, kConfigSize> copy{};
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(copy.data(), config, copy.size());
-    errno = savedErrno;
-    if (!copied)
-        throw std::invalid_argument("vJpgNFIBlCk: unreadable configuration");
-    const std::lock_guard<std::mutex> lock(g_configMutex);
-    g_config = copy;
-    g_configCopy = copy;
-    return 0;
-}
-APS5_EXPORT("vJpgNFIBlCk", libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch);
-
-int APS5_VABI libScePngParserUnknown_0Imz9zU_minus_Wgk_nid_no_patch() {
-    return kResult809D4019;
-}
-APS5_EXPORT("0Imz9zU-Wgk", libScePngParserUnknown_0Imz9zU_minus_Wgk_nid_no_patch);
-
-int APS5_VABI libScePngParserUnknown_5XfcHLzGE6E_nid_no_patch() {
-    return kResult809D4054;
-}
-APS5_EXPORT("5XfcHLzGE6E", libScePngParserUnknown_5XfcHLzGE6E_nid_no_patch);
-
-int APS5_VABI libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(const void* path, void* request, void* output) {
+int ReadMetadata(const void* path, const void* request, void* output) {
     if (path == nullptr || request == nullptr || output == nullptr)
         throw std::invalid_argument("MBQfjtzRyh0: null argument");
     {
@@ -397,8 +373,8 @@ int APS5_VABI libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(const void* path, 
     }
     const std::string pathText = ReadGuestString(path);
     const RtcModuleUse rtc;
-    if (ReadVirtual<MetadataFieldCount>(request, kFieldCountSlot)(request) > 0)
-        NotImplemented_nid_no_patch(__func__);
+    if (ReadVirtual<MetadataFieldCount>(request, kFieldCountSlot)(const_cast<void*>(request)) > 0)
+        NotImplemented_nid_no_patch(kReadName);
     ReadFields fields;
     if (const int result = ReadPngMetadata(pathText, fields); result != 0)
         return result;
@@ -419,18 +395,56 @@ int APS5_VABI libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(const void* path, 
         throw std::invalid_argument("MBQfjtzRyh0: unwritable output Metadata");
     return 0;
 }
+
+}
+
+extern "C" {
+
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() {
+    const std::lock_guard<std::mutex> lock(g_configMutex);
+    g_config.fill(std::byte{0});
+    return 0;
+}
+
+int APS5_VABI libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(const void* config) {
+    if (config == nullptr) GuestFault_nid_no_patch(__func__);
+    std::array<std::byte, kConfigSize> copy{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(copy.data(), config, copy.size());
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    const std::lock_guard<std::mutex> lock(g_configMutex);
+    g_config = copy;
+    g_configCopy = copy;
+    return 0;
+}
+APS5_EXPORT("vJpgNFIBlCk", libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch);
+
+int APS5_VABI libScePngParserUnknown_0Imz9zU_minus_Wgk_nid_no_patch() {
+    return kResult809D4019;
+}
+APS5_EXPORT("0Imz9zU-Wgk", libScePngParserUnknown_0Imz9zU_minus_Wgk_nid_no_patch);
+
+int APS5_VABI libScePngParserUnknown_5XfcHLzGE6E_nid_no_patch() {
+    return kResult809D4054;
+}
+APS5_EXPORT("5XfcHLzGE6E", libScePngParserUnknown_5XfcHLzGE6E_nid_no_patch);
+
+int APS5_VABI libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(const void* path, void* request, void* output) {
+    return ReadMetadata(path, request, output);
+}
 APS5_EXPORT("MBQfjtzRyh0", libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch);
 
 int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser19pngParserInitializeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_(const void* path, const void* request, void* output) {
+    return ReadMetadata(path, request, output);
 }
 
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKSsRKNS_8MetadataE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKSsRKNS_8MetadataE(const void* path, const void* metadata) {
+    return libScePngParserWriteMetadata_nid_no_patch(path, const_cast<void*>(metadata));
 }
 
 int APS5_VABI libScePngParserUnknown_G6G_minus_KRVQEwI_nid_no_patch() {

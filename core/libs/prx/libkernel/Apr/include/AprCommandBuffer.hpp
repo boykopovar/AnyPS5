@@ -66,6 +66,8 @@ enum class Opcode : std::uint32_t {
     AmmRemapIntoPrt = 27,
     AmmUnmapToPrt = 28,
     CompactReadFileGather = 29,
+    CompactReadFileScatter = 30,
+    CompactReadFileGatherScatter = 31,
 };
 
 struct CommandHeader {
@@ -88,6 +90,28 @@ struct CompactReadFileGatherCommand {
     std::uint32_t offsetLow;
 };
 static_assert(sizeof(CompactReadFileGatherCommand) == 12);
+
+struct CompactReadFileScatterCommand {
+    std::uint32_t opcodeAndDestinationHigh;
+    std::uint32_t sizeMinusOne;
+    std::uint32_t destinationLow;
+    std::uint32_t offsetLow;
+    std::uint32_t offsetHigh;
+};
+static_assert(sizeof(CompactReadFileScatterCommand) == 20);
+
+inline constexpr std::uint32_t CompactWideOffset = 0x80000000u;
+inline constexpr std::uint32_t CompactInlineOffset = 0x80000000u;
+
+constexpr std::uint32_t ReadFileGatherBytes(std::uint64_t offset) {
+    return offset < 0x40000u ? 8u : 12u;
+}
+
+constexpr std::uint32_t ReadFileScatterBytes = 12;
+
+constexpr std::uint32_t ReadFileGatherScatterBytes(std::uint64_t offset) {
+    return offset < 0x100000000ull ? 16u : 20u;
+}
 
 inline constexpr std::uint32_t NopHeaderBytes = 4;
 inline constexpr std::uint32_t NopHeaderMask = 0xffff00ffu;
@@ -259,7 +283,8 @@ inline std::optional<AmmProtectCommand> EncodeAmmProtect(Opcode opcode, std::uin
 extern "C" {
 int AmmGiveDirectMemory_nid_no_patch(std::int64_t searchStart, std::int64_t searchEnd, std::size_t size, std::size_t alignment, int usage, std::int64_t* offset);
 void AmmVirtualAddressRanges_nid_no_patch(std::uint64_t* start, std::uint64_t* end, std::uint64_t* multimapStart, std::uint64_t* multimapEnd);
-std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes);
+bool AmmClaimRelease_nid_no_patch(std::int64_t start, std::size_t bytes, bool requireAllocated);
+std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes, std::uint32_t* guestId = nullptr);
 bool AmmSubmitted_nid_no_patch(std::uint32_t id);
 }
 

@@ -273,6 +273,28 @@ class ProgressTests(unittest.TestCase):
                     "shaders": {"groups": [], "percent": 0}}
         self.assertEqual(progress.report(snapshot, snapshot), "")
 
+    def test_report_maps_both_snapshots_to_the_candidate_terminal_shared_owner(self):
+        baseline = self.report_snapshot(self.report_library("A", ["Fn"]))
+        candidate = self.report_snapshot(
+            self.report_library("A", shared_sources="B"),
+            self.report_library("B", shared_sources="C"),
+            self.report_library("C", ["Fn"]))
+
+        report = progress.report(baseline, candidate)
+        self.assertIn("now sharing sources", report)
+        self.assertIn("| A | `B` |", report)
+        self.assertIn("| B | `C` |", report)
+        self.assertNotIn("✅", report)
+        self.assertNotIn("🗑️", report)
+
+    def test_report_rejects_shared_source_cycles(self):
+        baseline = self.report_snapshot()
+        candidate = self.report_snapshot(
+            self.report_library("A", shared_sources="B"),
+            self.report_library("B", shared_sources="A"))
+        with self.assertRaisesRegex(ValueError, "shared-source cycle"):
+            progress.report(baseline, candidate)
+
     def test_report_labels_shared_sources_without_duplicate_counts(self):
         owner = self.report_library("libScePad", ["Ready"], ["Pending"])
         alias = self.report_library("libScePad.native", ["Ready"], ["Pending"])
@@ -424,6 +446,41 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(sum(line.startswith("| libSce") for line in table.splitlines()), progress.REPORT_ROWS)
         self.assertIn("3 more libraries", table)
 
+    def test_legacy_opcode_enumerators_ignore_comments_and_source_layout(self):
+        isa_text = "\n".join(("BUFFER_ATOMIC_ADD VOP3", "BUFFER_ATOMIC_AND VOP3",
+                                "BUFFER_ATOMIC_OR VOP3", "BUFFER_ATOMIC_XOR VOP3", ""))
+        fixtures = (
+            """const char* note = \"enum class RdnaOpcode { BufferAtomicAdd, }\";
+            enum class RdnaOpcode : int {
+                /* BufferAtomicAdd, */
+                BufferAtomicAnd = makeCode(1, 2), BufferAtomicOr = 3, BufferAtomicXor
+            };
+            """,
+            """enum class RdnaOpcode : int {
+                BufferAtomicAnd = makeCode(1, 2),
+                BufferAtomicOr = 3,
+                BufferAtomicXor,
+            };
+            """,
+        )
+        results = []
+        with tempfile.TemporaryDirectory() as directory:
+            opcodes = Path(directory) / "RdnaOpcode.hpp"
+            isa = Path(directory) / "rdna_isa.txt"
+            isa.write_text(isa_text, encoding="utf-8")
+            for source in fixtures:
+                opcodes.write_text(source, encoding="utf-8")
+                with patch.multiple(progress, OPCODES=opcodes, ISA=isa):
+                    results.append(progress.collect_shaders())
+        for result in results:
+            self.assertEqual(result["done"], 3)
+            self.assertEqual(result["total"], 4)
+            self.assertEqual(result["extra"], [])
+            self.assertEqual(result["groups"][0]["done_names"], [
+                "BUFFER_ATOMIC_AND", "BUFFER_ATOMIC_OR", "BUFFER_ATOMIC_XOR"])
+            self.assertEqual(result["groups"][0]["todo_names"], ["BUFFER_ATOMIC_ADD"])
+        self.assertEqual(results[0], results[1])
+
     def test_opcodes_counted_through_variants_are_not_listed_as_uncounted(self):
         with tempfile.TemporaryDirectory() as directory:
             opcodes = Path(directory) / "RdnaOpcode.hpp"
@@ -517,6 +574,23 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(group["done_names"], ["Exported", "Inline", "Member", "Visible"])
         self.assertEqual(group["todo_names"], [])
 
+    def test_exports_with_a_trailing_return_type_are_counted(self):
+        source = (
+            "auto APS5_VABI sceTrailingStub(int value) -> int { return NotImplemented_nid_no_patch(__func__); }\n"
+            "auto APS5_VABI sceTrailingDone(int value) noexcept -> int { return value; }\n"
+            "static auto APS5_VABI Forwarded(int) -> int;\n"
+            "auto APS5_VABI Forwarded(int value) -> int { return value + 1; }\n"
+            "auto APS5_VABI sceTrailingTry() -> int try { return Forwarded(1); } catch (...) { return 0; }\n"
+            "auto APS5_VABI sceBracedStub() -> decltype(int{}) { return NotImplemented_nid_no_patch(__func__); }\n"
+            "auto APS5_VABI sceBracedDone(int value) -> decltype(int{} + 1) { return value; }\n")
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(source, encoding="utf-8")
+            group = progress.scan_library(library)
+        self.assertEqual(group["done_names"], ["sceBracedDone", "sceTrailingDone", "sceTrailingTry"])
+        self.assertEqual(group["todo_names"], ["sceBracedStub", "sceTrailingStub"])
+
     def test_stub_marker_inside_raw_literals_does_not_mark_implementation_as_stub(self):
         for prefix in ("", "u8", "u", "U", "L"):
             source = ('int APS5_VABI Ready(int value) {\n'
@@ -551,6 +625,43 @@ class ProgressTests(unittest.TestCase):
             group = progress.scan_library(library)
             self.assertEqual(group["done_names"], [])
             self.assertEqual(group["todo_names"], ["Pending"])
+
+    def test_guest_fault_throws_count_as_implemented(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(
+                "int APS5_VABI Ready(void* buffer) {\n"
+                "    if (buffer == nullptr) GuestFault_nid_no_patch(__func__);\n"
+                "    return *static_cast<int*>(buffer);\n"
+                "}\n")
+            group = progress.scan_library(library)
+        self.assertEqual(group["done_names"], ["Ready"])
+        self.assertEqual(group["todo_names"], [])
+
+    def test_not_implemented_calls_still_keep_an_export_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(
+                "int APS5_VABI Pending(void* buffer) {\n"
+                "    if (buffer == nullptr) GuestFault_nid_no_patch(__func__);\n"
+                "    NotImplemented_nid_no_patch(__func__);\n"
+                "}\n")
+            group = progress.scan_library(library)
+        self.assertEqual(group["done_names"], [])
+        self.assertEqual(group["todo_names"], ["Pending"])
+
+    def test_guest_fault_wrappers_do_not_keep_callers_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(
+                "static [[noreturn]] void Reject(const char* name) { GuestFault_nid_no_patch(name); }\n"
+                "int APS5_VABI Ready(void* buffer) { if (buffer == nullptr) Reject(__func__); return 0; }\n")
+            group = progress.scan_library(library)
+        self.assertEqual(group["done_names"], ["Ready"])
+        self.assertEqual(group["todo_names"], [])
 
     def test_stub_wrapper_calls_allow_whitespace(self):
         for separator in ("", " ", "\t", "\n", " /* separator */ "):
@@ -699,6 +810,19 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(group["done_names"], ["A", "B", "C", "D", "E", "F", "H", "I", "J"])
             self.assertEqual(group["todo_names"], ["G"])
 
+    def test_guest_fault_only_bodies_are_marked_inert(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            (library / "Export.cpp").write_text(
+                "int APS5_VABI A() { GuestFault_nid_no_patch(__func__); }\n"
+                "int APS5_VABI B() { ::GuestFault_nid_no_patch(__func__); }\n"
+                "int APS5_VABI C(int* p) { if (p == nullptr) GuestFault_nid_no_patch(__func__); return *p; }\n")
+            group = progress.scan_library(library)
+            self.assertEqual(group["inert_names"], ["A", "B"])
+            self.assertEqual(group["done_names"], ["A", "B", "C"])
+            self.assertEqual(group["todo_names"], [])
+
     def test_compare_marks_behaviourally_empty_implementations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -801,8 +925,8 @@ class ProgressTests(unittest.TestCase):
             self.assertNotIn("shared_sources", groups[dummy.name])
             self.assertEqual((data["done"], data["total"]), (1, 1))
             html = progress.table("Libraries", "Library", data)
-            self.assertIn(f'<td>{alias.name}</td><td colspan="3">Shared sources:', html)
-            self.assertIn(f'<td>{dummy.name}</td><td colspan="3">No exports</td>', html)
+            self.assertIn(f'<th scope="row">{alias.name}</th><td colspan="3">Shared sources:', html)
+            self.assertIn(f'<th scope="row">{dummy.name}</th><td colspan="3">No exports</td>', html)
             self.assertNotIn("<td>0</td>", html)
 
 
@@ -831,6 +955,19 @@ class ProgressTests(unittest.TestCase):
         shaders = {"done": 2, "total": 4, "percent": 50.0, "groups": [], "extra": []}
         return libraries, shaders
 
+    def test_page_describes_the_map_and_names_the_library_of_each_count(self):
+        page = progress.summary(*self.library_snapshot())
+        description = re.search(r'<img src="progress\.svg" alt="([^"]+)">', page)[1]
+        self.assertIn("System libraries: 66.67% (4/6)", description)
+        self.assertIn("System libraries table", description)
+        rows = page.partition("<h2>System libraries</h2>")[2].partition("</table>")[0].split("<tr")[2:]
+        cells = [re.findall(r'<(th scope="row"|t[hd])[^>]*>(.*?)</t[hd]>', row) for row in rows]
+        self.assertEqual([row[0] for row in cells],
+                         [('th scope="row"', name) for name in ("libScePad", "libScePad.native", "libSceVideoOut", "Total")])
+        self.assertEqual([value for _, value in cells[2]], ["libSceVideoOut", "3", "4", "75%"])
+        self.assertEqual([value for _, value in cells[3]], ["Total", "4", "6", "66.67%"])
+        self.assertTrue(all(tag == "td" for row in cells for tag, _ in row[1:]))
+
     def run_main(self, argv, libraries, shaders):
         stdout = io.StringIO()
         with patch.object(progress, "collect_libraries", return_value=libraries), \
@@ -839,6 +976,25 @@ class ProgressTests(unittest.TestCase):
              patch("sys.stdout", stdout):
             code = progress.main(argv)
         return code, stdout.getvalue()
+
+    def test_shader_source_failure_names_the_scanned_root(self):
+        libraries, shaders = self.library_snapshot()
+        failure = progress.shader_scan.ScanError("no RdnaOpcode cases in the translator")
+        for arguments, expected_code in ((["--json", "--require-shader-source"], 2), (["--json"], 0)):
+            with self.subTest(arguments=arguments):
+                stderr = io.StringIO()
+                stdout = io.StringIO()
+                with patch.object(progress, "collect_libraries", return_value=libraries), \
+                        patch.object(progress, "collect_shaders", return_value=shaders), \
+                        patch.object(progress, "collect_shader_source", side_effect=failure), \
+                        patch("sys.stderr", stderr), patch("sys.stdout", stdout):
+                    try:
+                        code = progress.main(arguments)
+                    except SystemExit as error:
+                        code = error.code
+                self.assertEqual(code, expected_code)
+                self.assertIn(str(progress.ROOT), stderr.getvalue())
+                self.assertIn("no RdnaOpcode cases in the translator", stderr.getvalue())
 
     def test_module_filter_recomputes_library_totals(self):
         libraries, shaders = self.library_snapshot()
@@ -870,6 +1026,18 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("the output directory is required", stderr.getvalue())
 
+    def test_progress_map_links_to_standalone_svg(self):
+        libraries, shaders = self.library_snapshot()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            progress.write_site(output, libraries, shaders)
+            page = (output / "progress.html").read_text(encoding="utf-8")
+            link = re.search(r'<a href="([^"]+)"><img src="progress\.svg" alt="([^"]+)"></a>', page)
+            self.assertIsNotNone(link)
+            self.assertEqual(link[1], "progress.svg")
+            self.assertIn("progress map", link[2].lower())
+            self.assertIn("<title>libScePad:", (output / link[1]).read_text(encoding="utf-8"))
+
     def test_module_filter_is_what_the_site_writes(self):
         libraries, shaders = self.library_snapshot()
         with tempfile.TemporaryDirectory() as directory:
@@ -889,6 +1057,14 @@ class ProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.run_main(["--root", directory, "--json"], libraries, shaders)
         self.assertEqual(progress.PRX, original)
+
+    def test_progress_tables_keep_counts_readable_at_narrow_widths(self):
+        page = progress.summary(*self.library_snapshot())
+        css = page.partition("<style>")[2].partition("</style>")[0]
+        narrow = css.partition("@media(max-width:1032px)")[2]
+        self.assertIn("table{overflow-wrap:anywhere}", narrow)
+        self.assertIn("td:not(:first-child,[colspan],.names){white-space:nowrap}", narrow)
+        self.assertIn("@media(max-width:480px){th,td{padding:2px}}", narrow)
 
     def test_compare_stays_a_report_of_two_snapshots(self):
         def snapshot(names):
@@ -953,6 +1129,80 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2)
             self.assertIn(str(blocked), stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_file_output_is_rejected_before_collection(self):
+        libraries, shaders = self.library_snapshot()
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "blocked output"
+            blocked.write_text("a file, not a directory", encoding="utf-8")
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn("report output must be a directory", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+            self.assertEqual(blocked.read_text(encoding="utf-8"), "a file, not a directory")
+
+    def test_output_stat_error_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "blocked output"
+            stderr = io.StringIO()
+            with patch.object(Path, "lstat", side_effect=OSError(36, "File name too long")), \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn("File name too long", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_output_below_a_file_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "parent"
+            parent.write_text("a file, not a directory", encoding="utf-8")
+            blocked = parent / "child"
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertIn(str(parent), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
+
+    def test_dangling_symlink_ancestor_is_rejected_before_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "link"
+            try:
+                os.symlink(Path(directory) / "missing", link, target_is_directory=True)
+            except OSError as error:
+                if os.name != "nt":
+                    self.skipTest(f"symlinks are unavailable: {error}")
+                missing = Path(directory) / "missing"
+                missing.mkdir()
+                completed = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(missing)],
+                                           capture_output=True, encoding="oem", errors="replace")
+                if completed.returncode != 0:
+                    self.skipTest(f"symlinks and junctions are unavailable: {error}")
+                missing.rmdir()
+            blocked = link / "child"
+            stderr = io.StringIO()
+            with patch.object(progress, "collect_libraries", side_effect=AssertionError("libraries collected")) as load_libraries, \
+                    patch.object(progress, "collect_shaders", side_effect=AssertionError("shaders collected")) as load_shaders, \
+                    patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main([str(blocked)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(load_libraries.called)
+            self.assertFalse(load_shaders.called)
 
     def test_non_file_site_destination_preserves_existing_reports(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1243,6 +1493,36 @@ class ProgressOverloadTests(unittest.TestCase):
         self.assertEqual(group["done_names"], ["One"])
         self.assertEqual(group["todo_names"], ["Four", "Two"])
 
+    def test_inert_helper_overloads_are_classified_independently_of_order(self):
+        definitions = [
+            "static int Pick(Number& value) { return value; }\n",
+            "static int Pick() { return 1; }\n",
+            "static int Pick(Value& value) { return 1; }\n",
+        ]
+        source_tail = (
+            "int APS5_VABI Live(Number& value) { return Pick(value); }\n"
+            "int APS5_VABI Empty() { return Pick(); }\n"
+            "int APS5_VABI EmptyByType(Value& value) { return Pick(value); }\n"
+        )
+        for ordered in (definitions, list(reversed(definitions))):
+            with self.subTest(order=[line.split("(")[0] for line in ordered]):
+                group = self.scan({"Export.cpp": "struct Number {};\nstruct Value {};\n" +
+                                   "".join(ordered) + source_tail})
+                self.assertEqual(group["done_names"], ["Empty", "EmptyByType", "Live"])
+                self.assertEqual(group["todo_names"], [])
+                self.assertEqual(group["inert_names"], ["Empty", "EmptyByType"])
+
+    def test_ambiguous_and_recursive_helper_overloads_stay_live(self):
+        group = self.scan({"Export.cpp":
+            "static int Pick(Number& value) { return value; }\n"
+            "static int Pick(Value& value) { return 1; }\n"
+            "static int First() { return Second(); }\n"
+            "static int Second() { return First(); }\n"
+            "struct Number {};\nstruct Value {};\n"
+            "int APS5_VABI Ambiguous(Unknown& value) { return Pick(value); }\n"
+            "int APS5_VABI Recursive() { return First(); }\n"})
+        self.assertEqual(group["inert_names"], [])
+
     def test_templates_packs_and_bases_stay_conservative(self):
         group = self.scan({"Export.cpp": self.TYPES +
             "struct Derived : Value {};\n"
@@ -1452,6 +1732,38 @@ class InertStatementTests(unittest.TestCase):
         self.assertIn('b', progress.inert_parameters('int f(int a, const char* b)'))
 
 
+class FunctionTryBlockTests(unittest.TestCase):
+    def test_handler_stubs_reach_forwarders_without_consuming_the_next_function(self):
+        source = """int APS5_VABI Target() try {
+    return 1;
+} catch (const std::exception&) {
+    return 2;
+} catch (...) {
+    NotImplemented_nid_no_patch(__func__);
+}
+int APS5_VABI Following() {
+    NotImplemented_nid_no_patch(__func__);
+}
+int APS5_VABI Alias() {
+    return Target();
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "libSceExample"
+            library.mkdir()
+            source_path = library / "Export.cpp"
+            source_path.write_text(source, encoding="utf-8")
+            pending = progress.scan_library(library)
+            self.assertTrue({"Target", "Alias", "Following"} <= set(pending["todo_names"]))
+
+            source_path.write_text(source.replace(
+                "    NotImplemented_nid_no_patch(__func__);\n}\nint APS5_VABI Following",
+                "    return 3;\n}\nint APS5_VABI Following"), encoding="utf-8")
+            resolved = progress.scan_library(library)
+        self.assertTrue({"Target", "Alias"} <= set(resolved["done_names"]))
+        self.assertIn("Following", resolved["todo_names"])
+
+
 class ParallelLibraryScanTests(unittest.TestCase):
     def test_parallel_scan_matches_serial_scan_and_follows_deleted_and_older_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1484,6 +1796,33 @@ class ParallelLibraryScanTests(unittest.TestCase):
                 self.assertIn("AddedReady", grown["groups"][0]["done_names"])
                 self.assertEqual(grown["done"], first["done"])
             self.assertFalse((Path(directory) / ".cache").exists())
+
+
+class RegenerateFormsTests(unittest.TestCase):
+    def test_undecodable_isa_xml_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            xml = Path(directory) / "isa.xml"
+            xml.write_bytes(b"\xff\xfe<Spec/>")
+            with self.assertRaises(ValueError) as raised:
+                progress.regenerate_isa_forms(xml)
+            self.assertIn(str(xml), str(raised.exception))
+            self.assertIn("can't decode", str(raised.exception))
+
+    def test_undecodable_gfx1013_xml_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            bad = folder / "rdna1.xml"
+            bad.write_bytes(b"\xff\xfe<Spec/>")
+            good = folder / "rdna2.xml"
+            good.write_text("<Spec/>", encoding="utf-8")
+            target = folder / "forms.txt"
+            stderr = io.StringIO()
+            with patch.object(progress, "ISA_GFX1013", target), patch("sys.stderr", stderr), \
+                    self.assertRaises(SystemExit) as raised:
+                progress.main(["--regenerate-gfx1013-forms", str(bad), str(good)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(str(bad), stderr.getvalue())
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import argparse
 import bisect
 import collections
+import functools
 import json
 import os
 import re
@@ -22,6 +23,8 @@ If two loaded modules share a name, their frames stay unsymbolized because the s
 
 The sampler rewrites its files every 20 s with totals since start-up. --since takes an earlier copy of the same
 file and subtracts it, which keeps only the samples taken between the two copies (a steady-state window).
+Use complete snapshots for subtraction. Process-thread snapshots may be incomplete when a selected thread
+reaches the sampler's 40-address limit.
 
 A module with no such record is also left unsymbolized, since nothing shows which build it was; --unverified
 symbolizes it anyway against the file found.
@@ -44,6 +47,11 @@ captures, and unresolved address occurrences in address captures."""
 IMAGE_SCN_CNT_CODE = 0x20
 IMAGE_SYM_CLASS_EXTERNAL = 2
 IMAGE_SYM_CLASS_STATIC = 3
+PROCESS_THREAD_ADDRESS_LIMIT = 40
+
+
+def split_frame_offset(frame):
+    return frame.rpartition("+0x")
 
 
 class PeModule:
@@ -237,11 +245,11 @@ class Symbolizer:
     def candidate_path(self, name):
         paths = list(self.files.get(name.lower(), {}).values())
         if len(paths) <= 1:
-            return paths[0] if paths else None
+            return (paths[0], None) if paths else (None, None)
         identity = self.headers.get(name.lower())
         if identity is None and not self.unverified:
             self.warn(f"{name}: the samples have no '# module' record; multiple candidates stay unsymbolized")
-            return None
+            return None, None
         matches = []
         for path in paths:
             try:
@@ -250,14 +258,14 @@ class Symbolizer:
                 self.warn(f"{name}: {path}: {error}")
                 continue
             if identity is None or identity == (candidate.size, candidate.timestamp):
-                matches.append(path)
+                matches.append((path, candidate))
         if len(matches) == 1:
             return matches[0]
         if matches:
             self.warn(f"{name}: ambiguous module candidates; matching size and timestamp do not identify one file, so frames stay unsymbolized")
         else:
             self.warn(f"{name}: no module candidate matches the sampled size and timestamp; frames stay unsymbolized")
-        return None
+        return None, None
 
     def module(self, name):
         if name in self.modules:
@@ -267,12 +275,13 @@ class Symbolizer:
             self.warn(f"{name}: multiple sampled modules share this name, so their frames stay unsymbolized")
             self.modules[name] = None
             return None
-        path = self.candidate_path(name)
+        path, module = self.candidate_path(name)
         if path is not None:
-            try:
-                module = PeModule(path)
-            except (OSError, ValueError, struct.error) as error:
-                self.warn(f"{name}: {error}")
+            if module is None:
+                try:
+                    module = PeModule(path)
+                except (OSError, ValueError, struct.error) as error:
+                    self.warn(f"{name}: {error}")
             if module is not None and name.lower() not in self.headers and not self.unverified:
                 self.warn(f"{name}: the samples have no '# module' record for it, so {path} may be another build; its frames stay unsymbolized (--unverified symbolizes them anyway)")
                 module = None
@@ -284,7 +293,7 @@ class Symbolizer:
         return module
 
     def resolve_frame(self, frame):
-        name, separator, offset = frame.partition("+0x")
+        name, separator, offset = split_frame_offset(frame)
         if not separator:
             return None
         module = self.module(name)
@@ -315,7 +324,7 @@ class Symbolizer:
             return symbol
         if symbol not in self.demangled:
             plain = symbol.lstrip("~")
-            result = subprocess.run(["c++filt", plain], capture_output=True, text=True)
+            result = subprocess.run(["c++filt", plain], capture_output=True, text=True, encoding="utf-8", errors="replace")
             text = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else plain
             self.demangled[symbol] = ("~" if symbol.startswith("~") else "") + text
         return self.demangled[symbol]
@@ -325,22 +334,43 @@ def is_ascii_digits(value):
     return value.isascii() and value.isdigit()
 
 
+MODULE_HEADER_HEX = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
+MODULE_HEADER_PREFIX = re.compile(r"^[ \t]*#[ \t]+module(?=[ \t]|$)")
+MODULE_HEADER = re.compile(
+    rf"(.*\S)[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]*", re.ASCII
+)
+SAMPLE_OFFSET = re.compile(r"0x[0-9a-fA-F]+")
+SAMPLE_ADDRESS = re.compile(rf"(.*\S)[ \t]+({SAMPLE_OFFSET.pattern})[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]*", re.ASCII)
+
+
 def is_hex(value):
-    return re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", value) is not None
+    return MODULE_HEADER_HEX.fullmatch(value) is not None
 
 
 def read_headers(lines, path=None):
     headers = {}
     for number, line in enumerate(lines, 1):
-        parts = line.split(None, 2)
-        if len(parts) < 2 or parts[:2] != ["#", "module"]:
-            continue
-        fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
-        if len(fields) != 3 or not (is_hex(fields[1]) and is_hex(fields[2])):
-            location = f"{path}:{number}" if path is not None else f"line {number}"
-            raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
-        name = fields[0].lower()
-        identity = (int(fields[1], 16), int(fields[2], 16))
+        prefix = MODULE_HEADER_PREFIX.match(line)
+        header = None
+        if prefix is not None:
+            if line.startswith("# module ") and "\t" not in line:
+                record = line[len("# module "):]
+            else:
+                record = line[prefix.end():].lstrip(" \t")
+            header = MODULE_HEADER.fullmatch(record)
+        if header is not None:
+            fields = header.groups()
+        else:
+            parts = line.split(None, 2)
+            if parts[:2] != ["#", "module"]:
+                continue
+            fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
+            if len(fields) != 3 or not all(is_hex(value) for value in fields[1:]):
+                location = f"{path}:{number}" if path is not None else f"line {number}"
+                raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
+        name, size, timestamp = fields
+        name = name.lower()
+        identity = (int(size, 16), int(timestamp, 16))
         headers[name] = False if name in headers else identity
     return headers
 
@@ -354,11 +384,12 @@ class Samples:
         self.inclusive = collections.Counter()
         self.total = collections.Counter()
         self.threads = set()
+        self.address_rows_by_thread = collections.Counter()
         self.unheaded_addresses = False
 
 
 def load(path, thread=None):
-    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    lines = Path(path).read_text(encoding="utf-8-sig").split("\n")
     samples = Samples()
     samples.headers = read_headers(lines, path)
     current = None
@@ -386,9 +417,17 @@ def load(path, thread=None):
             if thread is None or current == thread:
                 samples.total["threads"] += int(parts[3])
             continue
-        fields = line.strip().rsplit(None, 3)
-        if len(fields) == 4 and ((fields[2].isdigit() and fields[3].isdigit()) or re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is not None):
-            if re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is None:
+        record = line
+        if "\t" in line or (current is not None and not line.startswith("  ")):
+            record = line.lstrip(" \t")
+        elif current is not None:
+            record = line[2:]
+        address = SAMPLE_ADDRESS.fullmatch(record)
+        fields = address.groups() if address is not None else line.strip().rsplit(None, 3)
+        address_offset = len(fields) == 4 and SAMPLE_OFFSET.fullmatch(fields[1]) is not None
+        address_counts = len(fields) == 4 and fields[2].isdigit() and fields[3].isdigit()
+        if address_offset or address_counts:
+            if not address_offset:
                 raise ValueError(f"{path}:{number}: expected a hexadecimal offset after the module name")
             if not (is_ascii_digits(fields[2]) and is_ascii_digits(fields[3])):
                 raise ValueError(f"{path}:{number}: expected 'frame;...;frame count', 'module offset self inclusive' or 'thread <id> samples <n>'")
@@ -398,6 +437,8 @@ def load(path, thread=None):
                 if thread is not None:
                     raise ValueError(f"{path}:{number}: thread filtering requires thread headings in an address capture")
             if thread is None or current == thread:
+                if current is not None:
+                    samples.address_rows_by_thread[current] += 1
                 samples.self_counts[(fields[0], fields[1])] += int(fields[2])
                 samples.inclusive[(fields[0], fields[1])] += int(fields[3])
             continue
@@ -424,9 +465,10 @@ def validate_window(later, earlier):
     for samples in (earlier, later):
         for frames in samples.stacks:
             for frame in frames.split(";"):
-                name, separator, _ = frame.partition("+0x")
+                name, separator, _ = split_frame_offset(frame)
                 if separator:
                     modules.add(name)
+    modules.discard("?")
     for name in sorted(modules):
         key = name.lower()
         if key not in later.headers or key not in earlier.headers:
@@ -441,7 +483,14 @@ def validate_window(later, earlier):
             raise ValueError(f"{name}: cumulative sample counters decreased between captures")
 
 
-def window(later, earlier):
+def window(later, earlier, require_matching=False):
+    for label, snapshot in (("earlier", earlier), ("later", later)):
+        for thread, count in snapshot.address_rows_by_thread.items():
+            if count >= PROCESS_THREAD_ADDRESS_LIMIT:
+                raise ValueError(f"{label} snapshot: thread {thread} reached the {PROCESS_THREAD_ADDRESS_LIMIT}-address limit; "
+                                 "use complete address or collapsed-stack snapshots with --since")
+    if require_matching:
+        validate_window(later, earlier)
     result = Samples()
     result.headers = dict(later.headers)
     result.capture_format = later.capture_format or earlier.capture_format
@@ -450,15 +499,23 @@ def window(later, earlier):
     return result
 
 
+def validate_capture_consistency(samples, path=None):
+    if samples.threads and ("samples" in samples.total or samples.unheaded_addresses):
+        location = f"{path}: " if path is not None else ""
+        raise ValueError(f"{location}mixes single-thread and process-thread address records")
+
+
 def sample_counts(symbolizer, samples, frame_key=None):
+    validate_capture_consistency(samples)
     if frame_key is None:
         frame_key = symbolizer.frame
     self_counts = collections.Counter()
     inclusive = collections.Counter()
     total = 0
     if samples.stacks:
+        cached_frame_key = functools.lru_cache(maxsize=8192)(frame_key)
         for frames, count in samples.stacks.items():
-            names = [frame_key(frame) for frame in frames.split(";")]
+            names = [cached_frame_key(frame) for frame in frames.split(";")]
             total += count
             self_counts[names[-1]] += count
             for name in set(names):
@@ -472,6 +529,16 @@ def sample_counts(symbolizer, samples, frame_key=None):
     return total, self_counts, inclusive
 
 
+def ranked_counts(counts, top):
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:top]
+
+
+def self_omitted_coverage(self_counts, top):
+    shown = {name for name, _ in ranked_counts(self_counts, top)}
+    omitted = [(name, count) for name, count in self_counts.items() if name not in shown]
+    return {"symbols": len(omitted), "samples": sum(count for _, count in omitted)}
+
+
 def summarize(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
     lines = [f"{total} samples"]
@@ -479,16 +546,20 @@ def summarize(symbolizer, samples, top):
         if not counter:
             continue
         lines.append(f"hottest by {title}:")
-        for name, count in counter.most_common(top):
+        for name, count in ranked_counts(counter, top):
             lines.append(f"  {count:8d} {100.0 * count / total if total else 0.0:5.1f}%  {name}")
+    omitted = self_omitted_coverage(self_counts, top)
+    if omitted["symbols"]:
+        lines.append(f"self ranking omitted: {omitted['symbols']} symbols ({omitted['samples']} samples)")
     return lines
 
 
 def json_report(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
     return {"samples": total,
-            "self": [{"symbol": name, "count": count} for name, count in self_counts.most_common(top)],
-            "inclusive": [{"symbol": name, "count": count} for name, count in inclusive.most_common(top)],
+            "self": [{"symbol": name, "count": count} for name, count in ranked_counts(self_counts, top)],
+            "inclusive": [{"symbol": name, "count": count} for name, count in ranked_counts(inclusive, top)],
+            "self_omitted": self_omitted_coverage(self_counts, top),
             "modules": [{"name": name, "candidate_accepted": module is not None, "identity_recorded": name.lower() in samples.headers,
                          "identity_matches": module is not None and samples.headers.get(name.lower()) == (module.size, module.timestamp)}
                         for name, module in sorted(symbolizer.modules.items())]}
@@ -496,12 +567,11 @@ def json_report(symbolizer, samples, top):
 
 def comparison_capture(path, libs, label):
     samples = load(path)
+    validate_capture_consistency(samples, path)
     if samples.capture_format == "collapsed":
         kind = "collapsed"
         total = sum(samples.stacks.values())
     elif samples.threads:
-        if "samples" in samples.total or samples.unheaded_addresses:
-            raise ValueError(f"{path}: mixes single-thread and process-thread address records")
         kind = "process-thread-address"
         total = samples.total["threads"]
     else:
@@ -639,18 +709,13 @@ def symbolize(parser, args):
         earlier = load(args.since, args.thread)
         if samples.capture_format and earlier.capture_format and samples.capture_format != earlier.capture_format:
             raise ValueError(f"{args.since}: sample captures use different data formats")
-        if args.require_matching_window:
-            try:
-                validate_window(samples, earlier)
-            except ValueError as error:
-                parser.error(str(error))
-        samples = window(samples, earlier)
+        samples = window(samples, earlier, require_matching=args.require_matching_window)
     if args.out and samples.stacks:
         referenced_modules = {name.lower() for name, _ in samples.self_counts}
         referenced_modules.update(name.lower() for name, _ in samples.inclusive)
         for frames in samples.stacks:
             for frame in frames.split(";"):
-                name, separator, _ = frame.partition("+0x")
+                name, separator, _ = split_frame_offset(frame)
                 if separator:
                     referenced_modules.add(name.lower())
         module_output_alias = False
@@ -672,16 +737,17 @@ def symbolize(parser, args):
             parser.error("symbolized output must be separate from module inputs")
     symbolizer = Symbolizer(args.libs, samples.headers, args.demangle, warn=lambda text: print("warning: " + text, file=sys.stderr), unverified=args.unverified)
     if args.json:
-        print(json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True))
+        lines = [json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True)]
     else:
-        for line in summarize(symbolizer, samples, args.top):
-            print(line)
+        lines = summarize(symbolizer, samples, args.top)
     if args.out:
         if not samples.stacks:
             parser.error("--out needs a collapsed-stack file")
         with open(args.out, "w", encoding="utf-8") as output:
             for frames, count in samples.stacks.items():
                 output.write(";".join(symbolizer.frame(frame) for frame in frames.split(";")) + f" {count}\n")
+    for line in lines:
+        print(line)
     return 0
 
 

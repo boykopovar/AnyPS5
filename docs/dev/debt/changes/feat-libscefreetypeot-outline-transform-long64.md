@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## change [FT_Outline_Transform, FT_Outline_Embolden, FT_Outline_EmboldenXY]
+
+- [FT_Outline_Transform, FT_Outline_Embolden, FT_Outline_EmboldenXY](../../../core/libs/prx/libSceFreeTypeOt/src/OutlineTransform.cpp) (libSceFreeTypeOt) - console prototypes are unverified. They follow 2.4.11 [ftoutln.c](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/src/base/ftoutln.c) with signed `short` counts and contour ends, so 0x8000 points or more count as none. `FT_Outline_Transform` uses the `FT_LONG64` `FT_MulFix` and emboldening the `FT_LONG64` `FT_MulDiv`, the build the console's `ft_corner_orientation` from ftcalc.c shows ([#23823](https://github.com/boykopovar/AnyPS5/pull/23823)); an INT64_MIN operand or a rounded product above INT64_MAX overflows there and throws before any point is written, and a null array of one point is skipped. Emboldening uses the unshifted orientation area and unnormalized bisector of 2.4.11; its other signed 64-bit overflow and contour ends outside the points throw before writing.

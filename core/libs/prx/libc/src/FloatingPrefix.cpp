@@ -1,5 +1,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 
 namespace {
@@ -46,8 +47,16 @@ int ParsePrefix(const TChar** cursor, TChar** end) {
     {
         const int savedErrno = errno;
         const bool readable = GuestCopyIn_nid_no_patch(&original, cursor, sizeof(original));
-        const bool writableCursor = readable && original != nullptr && GuestWritable_nid_no_patch(const_cast<TChar**>(cursor), sizeof(*cursor));
-        const bool writableEnd = end == nullptr || GuestWritable_nid_no_patch(end, sizeof(*end));
+        bool writableCursor = false;
+        if (readable && original != nullptr) {
+            const GuestArena::HostWrite guard(const_cast<TChar**>(cursor), sizeof(*cursor));
+            writableCursor = guard.Open() && GuestWritable_nid_no_patch(const_cast<TChar**>(cursor), sizeof(*cursor));
+        }
+        bool writableEnd = end == nullptr;
+        if (writableCursor && end != nullptr) {
+            const GuestArena::HostWrite guard(end, sizeof(*end));
+            writableEnd = guard.Open() && GuestWritable_nid_no_patch(end, sizeof(*end));
+        }
         errno = savedErrno;
         if (!readable || original == nullptr || !writableCursor || !writableEnd) APS5_INVALID_ARG_EX;
     }

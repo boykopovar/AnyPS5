@@ -4,7 +4,6 @@
 #include "prx/libSceXml/src/DomReader.hpp"
 
 #include <algorithm>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -22,17 +21,20 @@ bool IsSkippedTextType(std::uint32_t type) {
     return (~type & 7u) == 0;
 }
 
-void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, std::set<std::uint64_t>& seenNodes) {
-    for (std::uint64_t current = offset; current != 0; current = reader.Sibling(current)) {
-        if (!seenNodes.insert(current).second) throw std::logic_error("libSceXml: a node cycle was not measured");
+void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* root, std::uint64_t offset, SeenOffsets& seenNodes) {
+    std::vector<std::pair<DomNode*, std::uint64_t>> pending{{root, offset}};
+    while (!pending.empty()) {
+        const auto [parent, current] = pending.back();
+        pending.pop_back();
+        if (!seenNodes.Insert(current)) throw std::logic_error("libSceXml: a node cycle was not measured");
         const std::uint32_t type = reader.NodeType(current);
         DomNode* node = tree.CreateNode(type);
         if (IsElementType(type)) {
             const char* name = reader.NodeName(current);
             if (name != nullptr) node->name = name;
-            std::set<std::uint64_t> seenAttributes;
+            SeenOffsets seenAttributes;
             for (std::uint64_t attr = reader.FirstAttribute(current); attr != 0; attr = reader.NextAttribute(attr)) {
-                if (!seenAttributes.insert(attr).second) throw std::logic_error("libSceXml: an attribute cycle was not measured");
+                if (!seenAttributes.Insert(attr)) throw std::logic_error("libSceXml: an attribute cycle was not measured");
                 DomNode* attrNode = tree.CreateNode(NodeTypeAttribute);
                 const char* attrName = reader.AttributeName(attr);
                 const char* attrValue = reader.AttributeValue(attr);
@@ -57,11 +59,71 @@ void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, s
         }
         node->parent = parent;
         parent->children.push_back(node);
+        const std::uint64_t sibling = reader.Sibling(current);
+        if (sibling != 0) pending.emplace_back(parent, sibling);
         const std::uint64_t child = reader.FirstChild(current);
-        if (child != 0) ConvertSubtree(tree, reader, node, child, seenNodes);
+        if (child != 0) pending.emplace_back(node, child);
     }
 }
 
+}
+
+DomNode* WritableTree::FlatNodeOwnerTable::Find(const DomNode* key) const noexcept {
+    if (slots.empty() || key == nullptr) return nullptr;
+    const std::size_t mask = slots.size() - 1;
+    std::size_t index = Hash(key) & mask;
+    for (;;) {
+        const DomNode* cur = slots[index].get();
+        if (cur == nullptr) return nullptr;
+        if (cur == key) return cur->type == InvalidNodeTypeValue ? nullptr : slots[index].get();
+        index = (index + 1) & mask;
+    }
+}
+
+void WritableTree::FlatNodeOwnerTable::Reserve(std::size_t capacity) {
+    std::vector<std::unique_ptr<DomNode>> grown(capacity);
+    const std::size_t mask = capacity - 1;
+    for (auto& slot : slots) {
+        if (!slot) continue;
+        std::size_t index = Hash(slot.get()) & mask;
+        while (grown[index] != nullptr) index = (index + 1) & mask;
+        grown[index] = std::move(slot);
+    }
+    slots = std::move(grown);
+}
+
+void WritableTree::FlatNodeOwnerTable::Insert(std::unique_ptr<DomNode> node) {
+    if (!node) return;
+    if ((count + 1) * 10 >= slots.size() * 7) Reserve(slots.empty() ? 32 : slots.size() * 2);
+    const std::size_t mask = slots.size() - 1;
+    std::size_t index = Hash(node.get()) & mask;
+    while (slots[index] != nullptr) index = (index + 1) & mask;
+    slots[index] = std::move(node);
+    ++count;
+}
+
+bool WritableTree::FlatNodeOwnerTable::Erase(const DomNode* key) noexcept {
+    if (slots.empty() || key == nullptr) return false;
+    const std::size_t mask = slots.size() - 1;
+    std::size_t index = Hash(key) & mask;
+    for (;;) {
+        DomNode* cur = slots[index].get();
+        if (cur == nullptr) return false;
+        if (cur == key) break;
+        index = (index + 1) & mask;
+    }
+    DomNode* node = slots[index].get();
+    if (node->type == InvalidNodeTypeValue) return false;
+    node->type = InvalidNodeTypeValue;
+    std::string().swap(node->name);
+    std::string().swap(node->value);
+    node->entityType = 0;
+    node->hasEntityText = false;
+    std::string().swap(node->entityText);
+    node->parent = nullptr;
+    std::vector<DomNode*>().swap(node->children);
+    std::vector<DomNode*>().swap(node->attributes);
+    return true;
 }
 
 WritableTree::WritableTree() {
@@ -74,7 +136,8 @@ std::unique_ptr<WritableTree> WritableTree::FromBuffers(const Buffers& buffers) 
     const Reader reader(buffers);
     const std::uint64_t root = reader.Root();
     if (root == 0) return tree;
-    std::set<std::uint64_t> seenNodes;
+    const std::uint64_t maxOffset = buffers.nodes.size() + 2;
+    SeenOffsets seenNodes(maxOffset);
     ConvertSubtree(*tree, reader, tree->docRoot, root, seenNodes);
     return tree;
 }
@@ -93,15 +156,14 @@ DomNode* WritableTree::Root() const {
 
 DomNode* WritableTree::Resolve(const void* pointer) const {
     if (pointer == nullptr) return nullptr;
-    const auto it = owned.find(static_cast<const DomNode*>(pointer));
-    return it != owned.end() ? it->second.get() : nullptr;
+    return owned.Find(static_cast<const DomNode*>(pointer));
 }
 
 DomNode* WritableTree::CreateNode(std::uint32_t type) {
     auto node = std::make_unique<DomNode>();
     node->type = type;
     DomNode* raw = node.get();
-    owned.emplace(raw, std::move(node));
+    owned.Insert(std::move(node));
     return raw;
 }
 
@@ -209,6 +271,34 @@ void WritableTree::Detach(DomNode* node) {
     node->parent = nullptr;
 }
 
+bool WritableTree::InsertBefore(DomNode* parent, DomNode* refChild, DomNode* child, int& status) {
+    if (parent == nullptr || child == nullptr) {
+        status = ErrorInvalidParameter;
+        return false;
+    }
+    if (!CanAcceptChild(parent, child)) {
+        status = ErrorInvalidParameter;
+        return false;
+    }
+    if (refChild == nullptr) {
+        return AppendChild(parent, child, status);
+    }
+    if (refChild->parent != parent || std::find(parent->children.begin(), parent->children.end(), refChild) == parent->children.end()) {
+        status = StatusNodeNotFound;
+        return false;
+    }
+    if (refChild == child) {
+        status = 0;
+        return true;
+    }
+    if (child->parent != nullptr) Detach(child);
+    const auto it = std::find(parent->children.begin(), parent->children.end(), refChild);
+    parent->children.insert(it, child);
+    child->parent = parent;
+    status = 0;
+    return true;
+}
+
 bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* child, int& status) {
     if (parent == nullptr || child == nullptr) {
         status = ErrorInvalidParameter;
@@ -223,7 +313,7 @@ bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* chil
             status = ErrorInvalidParameter;
             return false;
         }
-        if (refChild->parent != parent) {
+        if (refChild->parent != parent || std::find(parent->children.begin(), parent->children.end(), refChild) == parent->children.end()) {
             status = StatusNodeNotFound;
             return false;
         }
@@ -233,10 +323,6 @@ bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* chil
         parent->children.insert(parent->children.begin(), child);
     } else {
         const auto it = std::find(parent->children.begin(), parent->children.end(), refChild);
-        if (it == parent->children.end()) {
-            status = StatusNodeNotFound;
-            return false;
-        }
         parent->children.insert(it + 1, child);
     }
     child->parent = parent;
@@ -265,7 +351,7 @@ bool WritableTree::RemoveChild(DomNode* child, DomNode* parent, int& status) {
         status = ErrorInvalidParameter;
         return false;
     }
-    if (child->parent != parent) {
+    if (child->parent != parent || child->type == NodeTypeAttribute) {
         status = StatusNodeNotFound;
         return false;
     }
@@ -278,7 +364,7 @@ void WritableTree::EraseAttributes(DomNode* node) {
     std::vector<DomNode*> attributes = std::move(node->attributes);
     node->attributes.clear();
     for (DomNode* attr : attributes) {
-        owned.erase(attr);
+        owned.Erase(attr);
     }
 }
 
@@ -295,7 +381,7 @@ void WritableTree::DeleteSubtree(DomNode* node) {
             stack.push_back(child);
         }
         current->children.clear();
-        owned.erase(current);
+        owned.Erase(current);
     }
 }
 
@@ -468,7 +554,7 @@ int WritableTree::RemoveAttribute(DomNode* node, const std::string& name) {
         if ((*it)->name == name) {
             DomNode* attr = *it;
             node->attributes.erase(it);
-            owned.erase(attr);
+            owned.Erase(attr);
             return 0;
         }
     }

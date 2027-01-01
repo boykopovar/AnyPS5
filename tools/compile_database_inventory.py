@@ -1,6 +1,9 @@
 import argparse
+import functools
+import errno
 import json
 import ntpath
+import os
 import posixpath
 import stat
 import sys
@@ -16,37 +19,50 @@ def output_key(paths, directory, output):
     return paths.normcase(paths.normpath(paths.join(directory, output)))
 
 
+def path_module(directory):
+    return ntpath if ntpath.splitdrive(directory)[0] else posixpath
+
+
 def latest_ninja_outputs(log, paths, build_directory):
+    key = functools.lru_cache(maxsize=16384)(lambda output: output_key(paths, build_directory, output))
     if not stat.S_ISREG(log.stat().st_mode):
         raise ValueError(f"{log}: Ninja log must be a regular file")
-    with log.open(encoding="utf-8-sig") as source:
-        if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
-            raise ValueError(f"{log}: unsupported Ninja build log header")
-        outputs = {}
-        for line_number, line in enumerate(source, 2):
-            try:
-                start, end, _, output, _ = line.rstrip("\n").split("\t")
-                start, end = int(start), int(end)
-                if not output or not 0 <= start <= end:
-                    raise ValueError
-            except ValueError:
-                raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
-            outputs[output_key(paths, build_directory, output)] = {
-                "output": output, "duration_ms": end - start,
-            }
+    try:
+        with log.open(encoding="utf-8-sig") as source:
+            if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
+                raise ValueError(f"{log}: unsupported Ninja build log header")
+            outputs = {}
+            for line_number, line in enumerate(source, 2):
+                try:
+                    start, end, _, output, _ = line.rstrip("\n").split("\t")
+                    start, end = int(start), int(end)
+                    if not output or not 0 <= start <= end:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
+                outputs[key(output)] = {
+                    "output": output, "duration_ms": end - start,
+                }
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{log}: {error}") from error
     return outputs
 
 
 def add_ninja_timings(units, log, build_directory):
     directories = [directory for directory, _ in units]
-    candidates = directories + ([build_directory] if build_directory else [])
-    paths = ntpath if any(ntpath.splitdrive(directory)[0] for directory in candidates) else posixpath
     if build_directory is None:
+        path_families = {path_module(directory) for directory in directories}
+        if len(path_families) > 1:
+            raise ValueError("compile directories mix Windows and POSIX paths; specify --ninja-build-dir")
+        paths = next(iter(path_families), posixpath)
         try:
             build_directory = paths.commonpath(directories) if directories else "."
         except ValueError:
             raise ValueError("compile directories have no common root; specify --ninja-build-dir") from None
-    outputs = latest_ninja_outputs(log, paths, build_directory)
+    else:
+        paths = path_module(build_directory)
+    log_family = paths is ntpath
+    outputs = {(log_family, key): value for key, value in latest_ninja_outputs(log, paths, build_directory).items()}
     compile_outputs = set()
     entries_without_output = 0
     for (directory, _), records in units.items():
@@ -55,7 +71,8 @@ def add_ninja_timings(units, log, build_directory):
             if not output:
                 entries_without_output += 1
                 continue
-            key = output_key(paths, directory, output)
+            directory_paths = path_module(directory)
+            key = (directory_paths is ntpath, output_key(directory_paths, directory, output))
             compile_outputs.add(key)
             if key in outputs:
                 record["ninja_duration_ms"] = outputs[key]["duration_ms"]
@@ -67,6 +84,22 @@ def add_ninja_timings(units, log, build_directory):
         "summed_compile_duration_ms": sum(outputs[key]["duration_ms"] for key in matched),
         "other_outputs": [outputs[key] for key in sorted(outputs.keys() - compile_outputs)],
     }
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
 
 
 def main(argv=None):
@@ -83,7 +116,16 @@ def main(argv=None):
     try:
         if not stat.S_ISREG(args.database.stat().st_mode):
             raise ValueError(f"{args.database}: compilation database must be a regular file")
-        entries = compilation_database(args.database.read_text(encoding="utf-8-sig"), args.database)
+        try:
+            text = args.database.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{args.database}: {error}") from error
+        try:
+            entries = compilation_database(text, args.database)
+        except ValueError as error:
+            if str(error).startswith(f"{args.database}: "):
+                raise
+            raise ValueError(f"{args.database}: {error}") from error
         units = {}
         for index, item in enumerate(entries):
             record = {"arguments": item["arguments"]} if "arguments" in item else {"command": item["command"]}
@@ -102,7 +144,7 @@ def main(argv=None):
         for (directory, file), records in sorted(units.items())]}
     if timing is not None:
         report["ninja_timings"] = timing
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    write_output(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0
 
 

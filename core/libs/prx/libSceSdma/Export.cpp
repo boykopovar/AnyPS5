@@ -197,7 +197,7 @@ APS5_EXPORT("vPP6vKHY8Tg", sceSdmaPending_001_nid_no_patch);
 int APS5_VABI sceSdmaBeginQueueMode(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
     FlushAll(slot);
     slot.queueMode = true;
@@ -207,7 +207,7 @@ int APS5_VABI sceSdmaBeginQueueMode(void* handle) {
 int APS5_VABI sceSdmaCancelQueue(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
     if (!slot.queueMode) return SdmaErrorNotQueueMode;
     if (slot.pendingDwords != RingPending(slot)) NotImplemented_nid_no_patch("sceSdmaCancelQueue: a queue of more than 65535 dwords, which the module rewinds only in part");
@@ -293,7 +293,7 @@ int APS5_VABI sceSdmaCopyWindowTiledNonBlocking(void) {
 int APS5_VABI sceSdmaEndQueueMode(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
     FlushAll(slot);
     slot.queueMode = false;
@@ -303,7 +303,7 @@ int APS5_VABI sceSdmaEndQueueMode(void* handle) {
 int APS5_VABI sceSdmaFenceNonBlocking(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
     if (static_cast<std::uint64_t>(RingPending(slot)) + FencePacket + 8 > slot.ringDwords) return SdmaErrorRingFull;
     if (slot.fenceIndex >= FenceSlots - 1) return SdmaErrorRingFull;
@@ -320,7 +320,7 @@ int APS5_VABI sceSdmaFinalize(void) {
 int APS5_VABI sceSdmaFlushAll(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     FlushAll(*found);
     return 0;
 }
@@ -336,7 +336,7 @@ int APS5_VABI sceSdmaInitialize(void) {
 int APS5_VABI sceSdmaKickQueue(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     Kick(*found);
     return 0;
 }
@@ -364,7 +364,7 @@ int APS5_VABI sceSdmaQueryWorkingBufferSize(void) {
 int APS5_VABI sceSdmaTryFlush(void* handle) {
     std::lock_guard lock(g_mutex);
     SdmaSlot* found = SlotOf(handle);
-    if (!found) return SdmaErrorInvalidArgument;
+    if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
     if (slot.watchedFence == 0) return 0;
     if (slot.fencesExecuted < slot.watchedFence) return SdmaErrorFencePending;

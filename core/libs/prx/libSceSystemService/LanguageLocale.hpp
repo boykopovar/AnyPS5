@@ -161,6 +161,8 @@ inline constexpr Row ChineseRows[] = {
     {"cmn", "Hans", "", ChineseSimplified},
     {"cmn", "Hant", "", ChineseTraditional},
     {"cmn", "", "TW", ChineseTraditional},
+    {"cmn", "", "HK", ChineseTraditional},
+    {"cmn", "", "MO", ChineseTraditional},
     {"yue", "", "", ChineseTraditional},
     {"yue", "Hans", "", ChineseSimplified},
 };
@@ -337,17 +339,44 @@ inline std::vector<std::string> PosixHostLocales(const Environment& environment)
     return locales;
 }
 
+inline std::string WindowsLocaleName(std::wstring_view name) {
+    std::string locale;
+    for (const wchar_t letter : name) {
+        if (letter <= 0 || letter > 127) return {};
+        locale += static_cast<char>(letter);
+    }
+    return locale;
+}
+
+inline std::vector<std::string> WindowsLocaleNames(std::wstring_view preferred, std::wstring_view regional) {
+    std::vector<std::string> locales;
+    while (!preferred.empty() && preferred.front() != L'\0') {
+        const auto end = preferred.find(L'\0');
+        if (end == std::wstring_view::npos) break;
+        if (auto name = WindowsLocaleName(preferred.substr(0, end)); !name.empty()) locales.push_back(std::move(name));
+        preferred.remove_prefix(end + 1);
+    }
+    if (auto name = WindowsLocaleName(regional); !name.empty()) locales.push_back(std::move(name));
+    return locales;
+}
+
 #if defined(_WIN32)
+inline std::wstring WindowsUserPreferredLanguages() {
+    ULONG count = 0;
+    ULONG length = 0;
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &length) || length < 2) return {};
+    std::wstring names(length, L'\0');
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, names.data(), &length) || length > names.size()) return {};
+    names.resize(length);
+    return names;
+}
+
 inline std::vector<std::string> WindowsHostLocales() {
+    const auto preferred = WindowsUserPreferredLanguages();
     wchar_t name[LOCALE_NAME_MAX_LENGTH];
     const int length = GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH);
-    if (length <= 1) return {};
-    std::string locale;
-    for (int i = 0; i < length - 1; ++i) {
-        if (name[i] <= 0 || name[i] > 127) return {};
-        locale += static_cast<char>(name[i]);
-    }
-    return {locale};
+    const auto regional = length > 1 ? std::wstring_view(name, static_cast<std::size_t>(length - 1)) : std::wstring_view{};
+    return WindowsLocaleNames(preferred, regional);
 }
 #endif
 
@@ -380,13 +409,34 @@ inline std::vector<std::string> HostLocales() {
 using HostLocaleSource = std::function<std::vector<std::string>()>;
 using HostLocaleNotice = std::function<void(const std::string&)>;
 
+inline std::string EscapeLocaleText(std::string_view text) {
+    constexpr char Hex[] = "0123456789abcdef";
+    std::string escaped;
+    escaped.reserve(text.size());
+    for (const unsigned char ch : text) {
+        if (ch == '\n') escaped += "\\n";
+        else if (ch == '\r') escaped += "\\r";
+        else if (ch == '\t') escaped += "\\t";
+        else if (ch == '\\') escaped += "\\\\";
+        else if (ch == '"') escaped += "\\\"";
+        else if (ch < 0x20 || ch == 0x7f) {
+            escaped += "\\x";
+            escaped += Hex[ch >> 4];
+            escaped += Hex[ch & 0x0f];
+        } else {
+            escaped += static_cast<char>(ch);
+        }
+    }
+    return escaped;
+}
+
 inline int ResolveHostLanguage(const HostLocaleSource& source, const HostLocaleNotice& notice) {
     const std::vector<std::string> locales = source();
     for (const std::string& locale : locales) {
         const Match match = MatchLocale(locale);
         if (match.recognised) return match.id;
     }
-    const std::string detected = locales.empty() ? "the host reports no locale" : "the host locale \"" + locales.front() + "\" has no console language";
+    const std::string detected = locales.empty() ? "the host reports no locale" : "the host locale \"" + EscapeLocaleText(locales.front()) + "\" has no console language";
     notice("ANYPS5_LANGUAGE=auto: " + detected + ", using English (United States), language number " + std::to_string(EnglishUs));
     return EnglishUs;
 }

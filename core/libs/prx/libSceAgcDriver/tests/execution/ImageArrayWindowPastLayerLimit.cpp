@@ -163,11 +163,11 @@ int main() {
         const auto limit = limits.maxImageArrayLayers;
         Require(limit != 0u, "the device reports no maxImageArrayLayers");
         if (limit >= MaxGuestLayers - 1u) {
-            std::fprintf(stderr, "skipped: maxImageArrayLayers %u leaves no encodable over-limit array index below %u\n", limit, MaxGuestLayers);
+            std::fprintf(stderr, "skipped, the device reports maxImageArrayLayers %u, which leaves no encodable over-limit array index below %u\n", limit, MaxGuestLayers);
             return VulkanTestSkipped;
         }
         if (limit + 1u > limits.maxImageDimension2D / 2u) {
-            std::fprintf(stderr, "skipped: maxImageArrayLayers %u needs %u physical rows but maxImageDimension2D %u permits %u\n", limit, 2u * (limit + 1u), limits.maxImageDimension2D, limits.maxImageDimension2D / 2u);
+            std::fprintf(stderr, "skipped, the device reports maxImageArrayLayers %u, which needs %u physical rows, but its maxImageDimension2D permits %u\n", limit, 2u * (limit + 1u), limits.maxImageDimension2D);
             return VulkanTestSkipped;
         }
         const auto clearResource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(1u, limit + 1u, true));

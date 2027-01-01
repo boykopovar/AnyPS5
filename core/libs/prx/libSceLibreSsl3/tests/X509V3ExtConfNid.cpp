@@ -282,6 +282,7 @@ void TestErrorQueue() {
     RequireQueue(Conf(83, "ASN1:OID:bogus"), {0x0dfff0b7, 0x22fff074});
     RequireQueue(Conf(83, "ASN1:OBJECT:undefined"), {0x0dfff0b7, 0x22fff074});
     RequireQueue(Conf(83, "ASN1:  OID:UNDEF"), {0x0dfff0b7, 0x22fff074});
+    RequireQueue(Conf(748, "bogus"), {0x22fff064});
     RequireQueue(Conf(126, "undefined"), {0x22fff06e});
     RequireQueue(Conf(126, "serverAuth,UNDEF"), {0x22fff06e});
     RequireQueue(Conf(126, "serverAuth:undefined"), {0x22fff06e});
@@ -412,6 +413,19 @@ void TestPlain() {
     CheckValue(Conf(126, "serverAuth, L"), 126, 0,
         {0x30, 0x0f, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x03, 0x55, 0x04, 0x07});
     CheckValue(Conf(71, " client "), 71, 0, {0x03, 0x02, 0x07, 0x80});
+    const char* const ia5 = "example.test";
+    std::vector<unsigned char> ia5Expected{0x16, 12};
+    ia5Expected.insert(ia5Expected.end(), ia5, ia5 + 12);
+    for (const int nid : {72, 73, 74, 75, 76, 77, 78})
+        CheckValue(Conf(nid, ia5), nid, 0, ia5Expected);
+    CheckValue(Conf(72, "critical,example"), 72, 1, {0x16, 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e'});
+    CheckValue(Conf(82, "0102"), 82, 0, {0x04, 0x02, 0x01, 0x02});
+    CheckValue(Conf(82, "01:02:ff"), 82, 0, {0x04, 0x03, 0x01, 0x02, 0xff});
+    CheckValue(Conf(82, "critical,00"), 82, 1, {0x04, 0x01, 0x00});
+    CheckValue(Conf(748, "3"), 748, 0, {0x02, 0x01, 0x03});
+    CheckValue(Conf(748, "-5"), 748, 0, {0x02, 0x01, 0xfb});
+    CheckValue(Conf(748, "0x10"), 748, 0, {0x02, 0x01, 0x10});
+    CheckValue(Conf(748, "0"), 748, 0, {0x02, 0x01, 0x00});
 }
 
 void TestPlainLineBreaks() {
@@ -439,8 +453,88 @@ void TestPlainFailures() {
     Require(Conf(13, "commonName") == nullptr);
     Require(Conf(83, "@section") == nullptr);
     RequireNotImplemented([] { Conf(83, "@section", reinterpret_cast<void*>(1)); });
-    RequireNotImplemented([] { Conf(87, "CA:TRUE"); });
-    RequireNotImplemented([] { Conf(82, "0102"); });
+    Require(Conf(82, "0") == nullptr);
+    Require(Conf(82, "0G") == nullptr);
+    RequireNotImplemented([] { Conf(82, "hash"); });
+    RequireNotImplemented([] { Conf(82, "critical,hash"); });
+    Require(allocations.empty());
+}
+
+void TestBasicConstraints() {
+    CheckValue(Conf(87, "CA:TRUE"), 87, 0, {0x30, 0x03, 0x01, 0x01, 0xff});
+    CheckValue(Conf(87, "critical, CA:yes, pathlen:0"), 87, 1, {0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00});
+    CheckValue(Conf(87, "CA:FALSE"), 87, 0, {0x30, 0x00});
+    CheckValue(Conf(87, "pathlen:0x80"), 87, 0, {0x30, 0x04, 0x02, 0x02, 0x00, 0x80});
+    CheckValue(Conf(87, "CA:TRUE,CA:n"), 87, 0, {0x30, 0x00});
+    ERR_clear_error_nid_postfix();
+    RequireQueue(Conf(87, "CA:maybe"), {0x22fff068});
+    RequireQueue(Conf(87, "CA"), {0x22fff068});
+    RequireQueue(Conf(87, "ca:TRUE"), {0x22fff06a});
+    RequireQueue(Conf(87, "pathlen"), {0x22fff06d});
+    for (const char* value : {"pathlen:x", "pathlen:-", "pathlen:0x", "pathlen:---"})
+        RequireQueue(Conf(87, value), {0x22fff064});
+    RequireNotImplemented([] { Conf(87, "pathlen:--"); });
+    RequireNotImplemented([] { Conf(87, "pathlen:0x-"); });
+    RequireQueue(Conf(87, ""), {0x22fff06c, 0x22fff069});
+    Require(allocations.empty());
+}
+
+void TestAlternativeNames() {
+    CheckValue(Conf(85, "DNS:a.example"), 85, 0,
+        {0x30, 0x0b, 0x82, 0x09, 'a', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'});
+    CheckValue(Conf(85, "DNS.1:*.ex.de, DNS.2:localhost"), 85, 0,
+        {0x30, 0x14, 0x82, 0x07, '*', '.', 'e', 'x', '.', 'd', 'e', 0x82, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'});
+    CheckValue(Conf(86, "email:a@ex.de"), 86, 0, {0x30, 0x09, 0x81, 0x07, 'a', '@', 'e', 'x', '.', 'd', 'e'});
+    CheckValue(Conf(85, "URI:https://u@ex.de:1/p"), 85, 0,
+        {0x30, 0x15, 0x86, 0x13, 'h', 't', 't', 'p', 's', ':', '/', '/', 'u', '@', 'e', 'x', '.', 'd', 'e', ':', '1', '/', 'p'});
+    CheckValue(Conf(85, "IP:192.168.0.1"), 85, 0, {0x30, 0x06, 0x87, 0x04, 0xc0, 0xa8, 0x00, 0x01});
+    CheckValue(Conf(85, "IP:::1"), 85, 0,
+        {0x30, 0x12, 0x87, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+    CheckValue(Conf(85, "IP:2001:db8::"), 85, 0,
+        {0x30, 0x12, 0x87, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    CheckValue(Conf(85, "IP:::ffff:10.0.0.2"), 85, 0,
+        {0x30, 0x12, 0x87, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2});
+    CheckValue(Conf(85, "critical,RID:1.2.3"), 85, 1, {0x30, 0x04, 0x88, 0x02, 0x2a, 0x03});
+    ERR_clear_error_nid_postfix();
+    RequireQueue(Conf(85, "DNS"), {0x22fff07c});
+    RequireQueue(Conf(85, "dns:ex.de"), {0x22fff075});
+    RequireQueue(Conf(85, "DNSX:ex.de"), {0x22fff075});
+    for (const char* value : {"DNS:.ex.de", "DNS:ex.de.", "DNS:a..de", "DNS:-a.de", "DNS:a-.de", "DNS:*.a b",
+             "DNS:a*b.de", "email:ex.de", "email:@ex.de", "email:.a@ex.de", "email:a@10.0.0.1", "email:a@",
+             "URI:ab", "URI:http://", "URI:http://a@b@c/"}) {
+        RequireQueue(Conf(85, value), {0x22fff077});
+    }
+    RequireQueue(Conf(85, "RID:bogus"), {0x0dfff083, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1..2"), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1.2."), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1.2.003"), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(85, "RID:1"), {0x0dfff08a, 0x22fff077});
+    for (const char* value : {"IP:1.2.3", "IP:256.0.0.1", "IP:1::2::3", "IP:1:2:3", "IP:12345::", "IP:g::1"}) {
+        RequireQueue(Conf(85, value), {0x22fff076});
+    }
+    RequireNotImplemented([] { Conf(85, "email:copy"); });
+    RequireNotImplemented([] { Conf(86, "issuer:copy"); });
+    RequireNotImplemented([] { Conf(85, "dirName:section"); });
+    RequireNotImplemented([] { Conf(85, "otherName:1.2.3;UTF8:x"); });
+    Require(allocations.empty());
+}
+
+void TestLocations() {
+    const std::vector<unsigned char> points{0x30, 0x11, 0x30, 0x0f, 0xa0, 0x0d, 0xa0, 0x0b,
+        0x86, 0x09, 'h', 't', 't', 'p', ':', '/', '/', 'c', 'a'};
+    CheckValue(Conf(103, "URI:http://ca"), 103, 0, points);
+    CheckValue(Conf(857, "URI:http://ca"), 857, 0, points);
+    const std::vector<unsigned char> access{0x30, 0x17, 0x30, 0x15, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07,
+        0x30, 0x01, 0x86, 0x09, 'h', 't', 't', 'p', ':', '/', '/', 'c', 'a'};
+    CheckValue(Conf(177, "OCSP;URI:http://ca"), 177, 0, access);
+    CheckValue(Conf(398, "1.3.6.1.5.5.7.48.1;URI:http://ca"), 398, 0, access);
+    ERR_clear_error_nid_postfix();
+    RequireQueue(Conf(177, "URI:http://ca"), {0x22fff08f});
+    RequireQueue(Conf(177, "bogus;URI:http://ca"), {0x0dfff083, 0x22fff077});
+    RequireQueue(Conf(177, "1..2;URI:http://ca"), {0x0dfff0bb, 0x22fff077});
+    RequireQueue(Conf(177, "OCSP;URI"), {0x22fff07c});
+    RequireQueue(Conf(103, "URI:ab"), {0x22fff077});
+    RequireNotImplemented([] { Conf(103, "section"); });
     Require(allocations.empty());
 }
 
@@ -462,7 +556,8 @@ void TestMethodTable() {
         RequireQueue(Conf(nid, "critical,"), {0x22fff067});
         LibreSsl3X509Extension* generic = Conf(nid, "DER:0400");
         Require(generic != nullptr);
-        RequireNotImplemented([generic] { X509V3_EXT_d2i_nid_postfix(generic); });
+        Require(X509V3_EXT_d2i_nid_postfix(generic) == nullptr);
+        Require(ERR_get_error_nid_postfix() == 0x33fff069);
         Require(ERR_get_error_nid_postfix() == 0);
         CheckValue(generic, nid, 0, {0x04, 0x00});
     }
@@ -499,6 +594,109 @@ void TestAllocationFailures() {
     CheckValue(Conf(83, "DER:0102"), 83, 0, {0x01, 0x02});
 }
 
+void TestAddedObjectNames() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+    const int added = OBJ_create_nid_disambig1_nid_postfix("1.2.3.4", "aps5-conf-sn", "AnyPS5 Conf Name");
+    Require(added >= 1056);
+    CheckValue(Conf(83, "ASN1:OID:aps5-conf-sn"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x04});
+    CheckValue(Conf(83, "ASN1:OBJECT:AnyPS5 Conf Name"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x04});
+    CheckValue(Conf(126, "aps5-conf-sn,AnyPS5 Conf Name"), 126, 0, {
+        0x30, 0x0a, 0x06, 0x03, 0x2a, 0x03, 0x04, 0x06, 0x03, 0x2a, 0x03, 0x04,
+    });
+    const int cnLongCollision = OBJ_create_nid_disambig1_nid_postfix("1.2.3.6", nullptr, "CN");
+    Require(cnLongCollision == added + 1);
+    CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    CheckValue(Conf(126, "CN"), 126, 0, {0x30, 0x05, 0x06, 0x03, 0x55, 0x04, 0x03});
+    const int cnShortShadow = OBJ_create_nid_disambig1_nid_postfix("1.2.3.7", "CN", nullptr);
+    Require(cnShortShadow == cnLongCollision + 1);
+    CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x07});
+    const int shadowed = OBJ_create_nid_disambig1_nid_postfix("1.2.3.5", nullptr, "commonName");
+    Require(shadowed == cnShortShadow + 1);
+    CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x05});
+    LibreSsl3X509Extension* persisted = Conf(126, "aps5-conf-sn,AnyPS5 Conf Name,1.2.3.8");
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    CheckValue(persisted, 126, 0, {
+        0x30, 0x0f,
+        0x06, 0x03, 0x2a, 0x03, 0x04,
+        0x06, 0x03, 0x2a, 0x03, 0x04,
+        0x06, 0x03, 0x2a, 0x03, 0x08,
+    });
+    CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    Require(Conf(83, "ASN1:OID:aps5-conf-sn") == nullptr);
+    Require(Conf(83, "ASN1:OBJECT:AnyPS5 Conf Name") == nullptr);
+    ERR_clear_error_nid_postfix();
+}
+
+void TestDynamicExtensionOwnership() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+
+    const int dynamicNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.21", "aps5-ext-sn", "AnyPS5 Ext Long");
+    Require(dynamicNid >= 1056);
+    const auto* registryObj = reinterpret_cast<const LibreSslAsn1Object*>(OBJ_txt2obj_nid_postfix("aps5-ext-sn", 0));
+    Require(registryObj != nullptr && registryObj->nid == dynamicNid && registryObj->flags == 0);
+
+    LibreSsl3X509Extension* ext = Conf(dynamicNid, "critical,DER:01:02:03");
+    Require(ext != nullptr && ext->object != nullptr);
+    Require(ext->object != registryObj);
+    Require(ext->object->data != nullptr && ext->object->data != registryObj->data);
+    Require(ext->object->shortName != nullptr && ext->object->shortName != registryObj->shortName);
+    Require(ext->object->longName != nullptr && ext->object->longName != registryObj->longName);
+    Require(ext->object->nid == dynamicNid);
+    Require(ext->object->length == registryObj->length);
+    Require(std::memcmp(ext->object->data, registryObj->data, static_cast<std::size_t>(registryObj->length)) == 0);
+    Require(std::strcmp(ext->object->shortName, "aps5-ext-sn") == 0);
+    Require(std::strcmp(ext->object->longName, "AnyPS5 Ext Long") == 0);
+    Require(ext->object->flags == (0x01 | 0x04 | 0x08));
+    Require(ext->critical == 1);
+    auto* extValue = static_cast<Asn1String*>(ext->value);
+    Require(extValue != nullptr && extValue->type == 4 && extValue->length == 3);
+    constexpr std::array<unsigned char, 3> expectedPayload{0x01, 0x02, 0x03};
+    Require(std::memcmp(extValue->data, expectedPayload.data(), expectedPayload.size()) == 0);
+    Require(!allocations.empty());
+
+    X509_EXTENSION_free_nid_postfix(ext);
+    Require(allocations.empty());
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("aps5-ext-sn") == dynamicNid);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+
+    const int namelessNid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.22", nullptr, nullptr);
+    Require(namelessNid == dynamicNid + 1);
+    LibreSsl3X509Extension* namelessExt = Conf(namelessNid, "DER:0405");
+    Require(namelessExt != nullptr && namelessExt->object != nullptr);
+    Require(namelessExt->object->nid == namelessNid);
+    Require(namelessExt->object->shortName == nullptr && namelessExt->object->longName == nullptr);
+    Require(namelessExt->object->length == 9 && namelessExt->object->data != nullptr);
+    Require(namelessExt->object->flags == (0x01 | 0x04 | 0x08));
+    constexpr std::array<unsigned char, 9> expectedNamelessOid{
+        0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x16};
+    Require(std::memcmp(namelessExt->object->data, expectedNamelessOid.data(), expectedNamelessOid.size()) == 0);
+    X509_EXTENSION_free_nid_postfix(namelessExt);
+    Require(allocations.empty());
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+
+    const auto* staticObj = reinterpret_cast<const LibreSslAsn1Object*>(OBJ_txt2obj_nid_postfix("keyUsage", 0));
+    LibreSsl3X509Extension* staticExt = Conf(83, "DER:0102");
+    Require(staticExt != nullptr && staticExt->object == staticObj && staticExt->object->flags == 0);
+    X509_EXTENSION_free_nid_postfix(staticExt);
+    Require(allocations.empty());
+
+    const int failNid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.23", "aps5-fail", "AnyPS5 Fail");
+    Require(failNid == namelessNid + 1);
+    for (int step = 0; step < 7; ++step) {
+        allocationsUntilFailure = step;
+        Require(Conf(failNid, "DER:0102") == nullptr);
+        Require(allocations.empty());
+    }
+    allocationsUntilFailure = -1;
+    CheckValue(Conf(failNid, "DER:0102"), failNid, 0, {0x01, 0x02});
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+}
+
 }
 
 int main() {
@@ -519,8 +717,13 @@ int main() {
     TestPlain();
     TestPlainLineBreaks();
     TestPlainFailures();
+    TestBasicConstraints();
+    TestAlternativeNames();
+    TestLocations();
     TestMethodTable();
     TestAllocationFailures();
+    TestAddedObjectNames();
+    TestDynamicExtensionOwnership();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509V3_EXT_conf_nid tests passed");
 }

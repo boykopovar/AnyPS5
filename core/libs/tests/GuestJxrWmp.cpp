@@ -58,8 +58,10 @@ void RequireThrows(TAction action, int line) {
 }
 #define RequireThrow(type, action) RequireThrows<type>(action, __LINE__)
 
+constexpr std::int64_t Failed = -1;
 constexpr std::int64_t OutOfMemory = -101;
 constexpr std::int64_t InvalidArgument = -105;
+constexpr std::int64_t UnsupportedFormat = -106;
 constexpr std::int64_t OutOfSequence = -109;
 constexpr std::int64_t NotYetImplemented = -2;
 constexpr std::uint32_t Width = 32;
@@ -215,6 +217,19 @@ void TestCreate() {
     Require(codecs->createCodec(&IID_PKImageWmpDecode_nid_no_patch, &decoded) == 0 && decoded != nullptr);
     Require(static_cast<Decoder*>(decoded)->copy == decoder->copy);
 
+    void* converter = nullptr;
+    Require(codecs->createFormatConverter(&converter) == 0 && converter != nullptr);
+    auto* converterFunctions = static_cast<Jxr::FormatConverter*>(converter);
+    Require(converterFunctions->initialize != nullptr && converterFunctions->initializeConvert != nullptr);
+    Require(converterFunctions->getPixelFormat != nullptr && converterFunctions->getSourcePixelFormat != nullptr);
+    Require(converterFunctions->getSize != nullptr && converterFunctions->getResolution != nullptr);
+    Require(converterFunctions->copy != nullptr && converterFunctions->convert != nullptr);
+    Require(converterFunctions->release != nullptr);
+    Require(converterFunctions->decoder == nullptr);
+    Require(std::all_of(std::begin(converterFunctions->pixelFormat.bytes), std::end(converterFunctions->pixelFormat.bytes),
+                        [](std::uint8_t value) { return value == 0; }));
+    Require(converterFunctions->release(reinterpret_cast<Jxr::FormatConverter**>(&converter)) == 0 && converter == nullptr);
+
     Require(decoder->release(reinterpret_cast<Decoder**>(&decoded)) == 0 && decoded == nullptr);
     Require(decoder->release(nullptr) == 0);
     Require(decoder->release(&decoder) == 0 && decoder == nullptr);
@@ -224,11 +239,24 @@ void TestCreate() {
     Require(PKFree_nid_postfix(reinterpret_cast<void**>(&generic)) == 0);
     Require(codecs->release(reinterpret_cast<Jxr::CodecFactory**>(&factory)) == 0);
 
+    void* streamFactory = nullptr;
+    Require(PKCreateFactory_nid_postfix(&streamFactory, 0x0101) == 0 && streamFactory != nullptr);
+    auto* streamFunctions = static_cast<Jxr::Factory*>(streamFactory);
+    Require(streamFunctions->createStream != nullptr && streamFunctions->createStreamFromFilename != nullptr);
+    Require(streamFunctions->createStreamFromMemory != nullptr && streamFunctions->release != nullptr);
+    Jxr::PlainStream* stream = nullptr;
+    Require(streamFunctions->createStream(&stream) == 0 && stream != nullptr);
+    Require(stream->initializeFromFilename == nullptr && stream->release == nullptr && stream->file == nullptr);
+    Require(PKFree_nid_postfix(reinterpret_cast<void**>(&stream)) == 0 && stream == nullptr);
+    Require(streamFunctions->release(&streamFunctions) == 0 && streamFunctions == nullptr);
+
     failCalloc = true;
     Jxr::ImageEncode* failedEncoder = reinterpret_cast<Jxr::ImageEncode*>(1);
     Require(PKImageEncode_Create_WMP_nid_postfix(&failedEncoder) == OutOfMemory && failedEncoder == nullptr);
     void* failedDecoder = nullptr;
     Require(PKImageDecode_Create_WMP_nid_postfix(&failedDecoder) == OutOfMemory && failedDecoder == nullptr);
+    void* failedFactory = reinterpret_cast<void*>(1);
+    Require(PKCreateFactory_nid_postfix(&failedFactory, 0x0101) == OutOfMemory && failedFactory == nullptr);
     failCalloc = false;
     RequireThrow(std::invalid_argument, [] { PKImageEncode_Create_WMP_nid_postfix(nullptr); });
     RequireThrow(std::invalid_argument, [] { PKImageDecode_Create_WMP_nid_postfix(nullptr); });
@@ -549,6 +577,29 @@ void TestRefusals() {
     Require(liveBlocks == blocksBefore);
 }
 
+void TestForeignSignatures(const std::vector<std::uint8_t>& encoded) {
+    const auto blocksBefore = liveBlocks;
+    constexpr std::uint8_t codestreamSignature[] = {'W', 'M', 'P', 'H', 'O', 'T', 'O', 0};
+    std::vector<std::uint8_t> container(encoded.size(), 0xff);
+    auto codestream = encoded;
+    const auto signature = std::search(codestream.begin(), codestream.end(), std::begin(codestreamSignature),
+                                       std::end(codestreamSignature));
+    Require(signature != codestream.end());
+    std::fill_n(signature, sizeof(codestreamSignature), std::uint8_t{0xff});
+    struct Foreign {
+        std::vector<std::uint8_t>* image;
+        std::int64_t refusal;
+    };
+    for (const auto& [image, refusal] : {Foreign{&container, UnsupportedFormat}, Foreign{&codestream, Failed}}) {
+        auto* stream = MemoryStream(*image, image->size());
+        auto* decoder = CreateDecoder();
+        Require(decoder->initialize(decoder, stream) == refusal);
+        Require(decoder->release(&decoder) == 0 && decoder == nullptr);
+        Require(stream->close(&stream) == 0 && stream == nullptr);
+    }
+    Require(liveBlocks == blocksBefore);
+}
+
 void* ColorContextPointer(const Jxr::ImageEncode* encoder) {
     void* pointer = nullptr;
     std::memcpy(&pointer, encoder->header.data() + 24, sizeof(pointer));
@@ -632,6 +683,7 @@ int main() {
     TestTranscode(plain, 0);
     TestTranscode(alpha, 2);
     TestRefusals();
+    TestForeignSignatures(plain);
     for (bool banded : {false, true}) {
         TestCaption({0}, banded, true);
         TestCaption({'a', 0}, banded, true);

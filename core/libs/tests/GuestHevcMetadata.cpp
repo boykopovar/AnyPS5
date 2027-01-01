@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -450,7 +453,7 @@ void GuestMetadataWrites() {
     }
 }
 
-void CheckProjectionWrites(Decoder& decoder);
+void CheckProjectionWrites(Decoder& decoder, bool expectUnsupported = false);
 
 void CheckCommon(const Videodec2Hevc::PictureInfo& info, unsigned bitDepth) {
     Require(info.width == 64 && info.height == 40, "coded luma dimensions");
@@ -463,7 +466,7 @@ void CheckCommon(const Videodec2Hevc::PictureInfo& info, unsigned bitDepth) {
     Require(info.chromaLocInfoPresent == 0 && info.chromaLocTop == 0 && info.chromaLocBottom == 0 && info.fieldSequence == 0, "inferred chroma location and field sequence");
     Require(info.profileSpace == 0 && info.tier == 0 && info.profile == (bitDepth == 0 ? 1 : 2) && info.level == 30 && info.progressiveSource == 1 && info.interlacedSource == 0 && info.frameOnlyConstraint == 1, "general profile-tier-level syntax");
     Require(info.subLayerProfilePresent == 0 && info.subLayerLevelPresent == 0 && info.subLayerProfileSpace == 0 && info.subLayerTier == 0 && info.subLayerProfile == 0 && info.subLayerLevel == 0 && info.subLayerOrderingPresent == 1 && info.maxDecPicBufferingMinus1 == 4, "single-layer PTL and DPB syntax");
-    Require(info.cropping == 0 && info.cropLeft == 0 && info.cropRight == 0 && info.cropTop == 0 && info.cropBottom == 0, "absent tail cropping fields");
+    Require(info.cropping == info.conformanceWindow && info.cropLeft == info.confLeft && info.cropRight == info.confRight && info.cropTop == info.confTop && info.cropBottom == info.confBottom, "tail cropping fields mirror the conformance window");
 }
 
 void Clips(bool alternativeTransfer = false) {
@@ -514,11 +517,6 @@ void Single(std::span<const std::uint8_t> stream, unsigned bitDepth, unsigned bo
     Decoder decoder(bitDepth == 0 ? 1 : 2);
     decoder.Decode({stream.begin(), stream.end()}, 7);
     if (!decoder.output.isValid) Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0, "single-picture drain");
-    if (bottomCrop != 0) {
-        Require(decoder.output.isValid, "cropped picture remains decodable");
-        CheckProjectionWrites(decoder);
-        return;
-    }
     const auto info = decoder.Query();
     CheckCommon(info, bitDepth);
     Require(info.attachedData == 3007 && info.vpsPresent == 1 && info.spsPresent == 1 && info.ppsPresent == 1 && info.delimiterPresent == delimiter, "single-picture tags and presence");
@@ -558,7 +556,7 @@ void Single(std::span<const std::uint8_t> stream, unsigned bitDepth, unsigned bo
 void UnsupportedPicture() {
     Decoder decoder(1);
     auto units = HevcFixture::hevcUnits(HevcFixture::HevcStream.data(), HevcFixture::HevcStream.size());
-    const std::array<std::uint8_t, 9> unknownSei{0, 0, 1, 0x4e, 1, 200, 1, 0x42, 0x80};
+    const std::array<std::uint8_t, 9> unknownSei{0, 0, 1, 0x4e, 1, 168, 1, 0x42, 0x80};
     units[0].insert(units[0].begin() + 7, unknownSei.begin(), unknownSei.end());
     decoder.Decode(units[0], 0);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "unsupported metadata retains decoded output");
@@ -641,7 +639,7 @@ std::vector<std::uint8_t> Replacement(unsigned wanted) {
     return {};
 }
 
-void CheckProjectionWrites(Decoder& decoder) {
+void CheckProjectionWrites(Decoder& decoder, bool expectUnsupported) {
     Videodec2Hevc::PictureInfo info;
     std::memset(&info, 0x6b, sizeof(info));
     info.thisSize = sizeof(info);
@@ -649,6 +647,7 @@ void CheckProjectionWrites(Decoder& decoder) {
     std::memcpy(before.data(), &info, sizeof(info));
     std::memset(before.data() + 8, 0, 4);
     const bool completed = TryProjection([&] { sceVideodec2GetHevcPictureInfo_nid_postfix(&decoder.output, &info); });
+    if (expectUnsupported) Require(!completed, "expected unsupported metadata projection");
     if (!completed) Require(std::memcmp(before.data(), &info, sizeof(info)) == 0, "ambiguous replacement query changed more than validity word");
 }
 
@@ -682,6 +681,39 @@ void ParameterReplacements() {
     Require(recreated.Query().attachedData == 3040, "new backend context recovers supported metadata");
 }
 
+void SequenceParameterReplacement() {
+    Decoder decoder(1);
+    const auto decode = [&](std::span<const std::uint8_t> bytes, std::uint64_t tag) {
+        decoder.Decode({bytes.begin(), bytes.end()}, tag);
+        if (!decoder.output.isValid) Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0, "sequence boundary flush");
+        Require(decoder.output.isValid, "sequence boundary picture");
+        return decoder.Query();
+    };
+    const auto first = decode(HevcMetadataFixture::Rich, 10);
+    Require(first.idr && !first.defaultDisplayWindow, "first sequence has no display window");
+    const auto previous = decoder.output;
+    std::vector<std::uint8_t> storage;
+    const auto buffer = HevcFixture::AlignedFrameStorage(storage, decoder.buffer.size(), decoder.memory.frameBufferAlignment);
+    decoder.frame.frameBuffer = buffer.data();
+    const auto second = decode(HevcMetadataFixture::Windowed, 20);
+    Require(second.idr && second.defaultDisplayWindow && second.displayTop == 4 && second.ptsData == 1020, "IDR selects replacement SPS");
+    Videodec2Hevc::PictureInfo old{sizeof(old)};
+    Require(sceVideodec2GetHevcPictureInfo_nid_postfix(&previous, &old) == 0 && old.isValid && !old.defaultDisplayWindow && old.ptsData == 1010, "replacement changed the prior picture");
+    Require(!decode(HevcMetadataFixture::Rich, 30).defaultDisplayWindow, "next sequence restores original SPS");
+
+    Videodec2Hevc::State state;
+    Require(Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich).unsupported.empty(), "initial SPS");
+    const std::array<std::uint8_t, 6> trail{0, 0, 1, 0x02, 1, 0xc0};
+    Require(Videodec2Hevc::Parse_nid_no_patch(state, trail).unsupported.empty(), "same SPS within sequence");
+    const auto& windowed = HevcMetadataFixture::Windowed;
+    const std::array<std::uint8_t, 3> startCode{0, 0, 1};
+    const auto slice = std::find_end(windowed.begin(), windowed.end(), startCode.begin(), startCode.end());
+    Require(slice != windowed.end(), "windowed fixture slice");
+    Videodec2Hevc::Parse_nid_no_patch(state, std::span(windowed.begin(), slice));
+    Require(!Videodec2Hevc::Parse_nid_no_patch(state, trail).unsupported.empty(), "SPS change inside a sequence");
+    Require(Videodec2Hevc::Parse_nid_no_patch(state, windowed).unsupported.empty(), "IDR starts a new sequence");
+}
+
 void ExtendedMetadata() {
     for (const bool interlaced : {false, true}) {
         const auto bytes = interlaced ? std::span<const std::uint8_t>(HevcMetadataFixture::Interlaced) : std::span<const std::uint8_t>(HevcMetadataFixture::Rich);
@@ -705,7 +737,9 @@ void ExtendedMetadata() {
     windowed.Decode({HevcMetadataFixture::Windowed.begin(), HevcMetadataFixture::Windowed.end()}, 51);
     if (!windowed.output.isValid) Require(sceVideodec2Flush_nid_postfix(windowed.handle, &windowed.frame, &windowed.output) == 0, "windowed picture flush");
     Require(windowed.output.isValid, "windowed picture remains decodable");
-    CheckProjectionWrites(windowed);
+    const auto info = windowed.Query();
+    Require(info.defaultDisplayWindow == 1 && info.displayLeft == 2 && info.displayRight == 2 && info.displayTop == 4 && info.displayBottom == 2, "raw default display window offsets");
+    Require(info.conformanceWindow == 0 && info.cropping == 0, "a display window alone is not cropping");
 }
 
 void CabacPadding() {
@@ -743,19 +777,21 @@ void MalformedParameterHistory() {
     decoder.Decode(original, 70);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "initial malformed-history picture");
     Require(decoder.Query().attachedData == 3070, "initial malformed-history metadata");
-    std::vector<std::uint8_t> malformed{0, 0, 1, 0x44, 1, 0x80};
-    malformed.insert(malformed.end(), original.begin(), original.end());
+    Require(original.size() >= 7 && ((original[4] >> 1) & 63) == 35, "HevcMain10Stream must start with AUD");
+    const std::array<std::uint8_t, 6> truncatedPps{0, 0, 1, 0x44, 1, 0x80};
+    std::vector<std::uint8_t> malformed = original;
+    malformed.insert(malformed.begin() + 7, truncatedPps.begin(), truncatedPps.end());
     bool failed = false;
     try { decoder.Decode(malformed, 71); }
     catch (const std::runtime_error&) { failed = true; }
     if (!failed) {
         Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "malformed parameter output");
-        CheckProjectionWrites(decoder);
+        CheckProjectionWrites(decoder, true);
     }
     Require(sceVideodec2Reset_nid_postfix(decoder.handle) == 0, "reset malformed parameter state");
     decoder.Decode(original, 72);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "clean decode after malformed parameter reset");
-    CheckProjectionWrites(decoder);
+    CheckProjectionWrites(decoder, true);
 }
 
 void TransferAssociation() {
@@ -934,6 +970,170 @@ void InvalidSeiAndSliceSyntax() {
     }
 }
 
+void InvalidNalOrder() {
+    const auto splitUnits = [](std::span<const std::uint8_t> stream) {
+        std::vector<std::size_t> starts;
+        for (std::size_t index = 0; index + 2 < stream.size(); ++index) {
+            if (stream[index] == 0 && stream[index + 1] == 0 && stream[index + 2] == 1) {
+                starts.push_back(index + 3);
+                index += 2;
+            }
+        }
+        std::vector<std::vector<std::uint8_t>> units;
+        for (std::size_t index = 0; index < starts.size(); ++index) {
+            const auto start = starts[index];
+            auto end = index + 1 == starts.size() ? stream.size() : starts[index + 1] - 3;
+            while (end > start && stream[end - 1] == 0) --end;
+            std::vector<std::uint8_t> unit{0, 0, 1};
+            unit.insert(unit.end(), stream.begin() + static_cast<std::ptrdiff_t>(start), stream.begin() + static_cast<std::ptrdiff_t>(end));
+            units.push_back(std::move(unit));
+        }
+        return units;
+    };
+    const auto joinUnits = [](const std::vector<std::span<const std::uint8_t>>& parts) {
+        std::vector<std::uint8_t> combined;
+        for (const auto part : parts) combined.insert(combined.end(), part.begin(), part.end());
+        return combined;
+    };
+    const auto rich = splitUnits(HevcMetadataFixture::Rich);
+    const auto main10 = splitUnits(HevcFixture::HevcMain10Stream);
+    Require(rich.size() == 5 && main10.size() == 5, "fixture NAL unit split");
+    auto secondSlice = rich[4];
+    Require(secondSlice.size() >= 6, "rich second slice payload");
+    secondSlice[5] &= 0x7fu;
+    const std::array<std::uint8_t, 6> aud{0, 0, 1, 0x46, 0x01, 0x10};
+    const std::array<std::uint8_t, 5> eos{0, 0, 1, 0x48, 0x01};
+    const std::array<std::uint8_t, 5> eob{0, 0, 1, 0x4a, 0x01};
+    const std::array<std::uint8_t, 6> filler{0, 0, 1, 0x4c, 0x01, 0x80};
+    const std::array<std::uint8_t, 6> trailSlice{0, 0, 1, 0x02, 0x01, 0xc0};
+    const auto expectRejectedPreservesState = [&](std::span<const std::uint8_t> invalidUnit, const char* message) {
+        Videodec2Hevc::State state;
+        const auto baseline = Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich);
+        Require(baseline.unsupported.empty() && state.vps[0] && state.sps[0] && state.pps[0], "baseline rich picture");
+        const auto vpsBefore = state.vps[0]->bytes;
+        const auto spsBefore = state.sps[0]->bytes;
+        const auto ppsBefore = state.pps[0]->bytes;
+        const auto rejected = Videodec2Hevc::Parse_nid_no_patch(state, invalidUnit);
+        Require(!rejected.unsupported.empty(), message);
+        Require(state.vps[0] && state.vps[0]->bytes == vpsBefore && state.vps[0]->unsupported.empty(), "rejected access unit corrupted VPS state");
+        Require(state.sps[0] && state.sps[0]->bytes == spsBefore && state.sps[0]->unsupported.empty(), "rejected access unit corrupted SPS state");
+        Require(state.pps[0] && state.pps[0]->bytes == ppsBefore && state.pps[0]->unsupported.empty(), "rejected access unit corrupted PPS state");
+        Require(!state.afterEnd && state.hadPicture && state.unsupported.empty(), "rejected access unit corrupted sequence state");
+        const auto followUp = Videodec2Hevc::Parse_nid_no_patch(state, trailSlice);
+        Require(followUp.unsupported.empty() && !followUp.info.irap && followUp.info.width == 64 && followUp.info.height == 48, "valid non-IRAP picture failed after rejected out-of-order access unit");
+    };
+    for (const std::size_t paramIndex : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+        const auto afterSlice = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], main10[paramIndex]});
+        expectRejectedPreservesState(afterSlice, "parameter set after slice was accepted");
+        const auto betweenSlices = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], main10[paramIndex], secondSlice});
+        expectRejectedPreservesState(betweenSlices, "parameter set between slices was accepted");
+    }
+    expectRejectedPreservesState(joinUnits({aud, aud, main10[1], main10[2], main10[3], main10[4]}), "duplicate AUD was accepted");
+    expectRejectedPreservesState(joinUnits({main10[1], aud, main10[2], main10[3], main10[4]}), "non-leading AUD was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], aud}), "trailing AUD after slice was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], eos, main10[4]}), "EOS before slice was accepted");
+    expectRejectedPreservesState(joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eos, secondSlice}), "EOS before last slice was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], eob, main10[4]}), "EOB before slice was accepted");
+    expectRejectedPreservesState(joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eob, secondSlice}), "EOB before last slice was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eob, eos}), "EOB before EOS was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eos, eos}), "duplicate EOS was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eob, eob}), "duplicate EOB was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eos, filler}), "NAL unit after EOS other than EOB was accepted");
+    expectRejectedPreservesState(eos, "pictureless EOS was accepted");
+    expectRejectedPreservesState(eob, "pictureless EOB was accepted");
+    {
+        Videodec2Hevc::State state;
+        const auto withEos = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eos});
+        const auto metaEos = Videodec2Hevc::Parse_nid_no_patch(state, withEos);
+        Require(metaEos.unsupported.empty() && metaEos.info.endSequencePresent == 1 && metaEos.info.endStreamPresent == 0 && state.afterEnd, "valid trailing EOS positive control");
+        Require(!Videodec2Hevc::Parse_nid_no_patch(state, trailSlice).unsupported.empty(), "non-IRAP after valid EOS must be rejected");
+        const auto withBoth = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eos, eob});
+        const auto metaBoth = Videodec2Hevc::Parse_nid_no_patch(state, withBoth);
+        Require(metaBoth.unsupported.empty() && metaBoth.info.endSequencePresent == 1 && metaBoth.info.endStreamPresent == 1 && state.afterEnd, "valid trailing EOS+EOB positive control");
+        const auto withEob = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eob});
+        const auto metaEob = Videodec2Hevc::Parse_nid_no_patch(state, withEob);
+        Require(metaEob.unsupported.empty() && metaEob.info.endSequencePresent == 0 && metaEob.info.endStreamPresent == 1 && state.afterEnd, "valid trailing EOB positive control");
+    }
+    const std::array<std::uint8_t, 6> pps1RefSps1{0, 0, 1, 0x44, 0x01, 0x4a};
+    const std::array<std::uint8_t, 6> sliceRefPps1{0, 0, 1, 0x02, 0x01, 0xa8};
+    for (const auto& endNal : {eos, eob}) {
+        Videodec2Hevc::State state;
+        const auto baseline = Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich);
+        Require(baseline.unsupported.empty() && !state.afterEnd, "baseline picture before unavailable-SPS end unit");
+        const auto missingSpsWithEnd = Videodec2Hevc::Parse_nid_no_patch(state, joinUnits({pps1RefSps1, sliceRefPps1, endNal}));
+        Require(!missingSpsWithEnd.unsupported.empty() && state.afterEnd, "slice with unavailable SPS and EOS/EOB must advance afterEnd");
+        const auto followUp = Videodec2Hevc::Parse_nid_no_patch(state, trailSlice);
+        Require(!followUp.unsupported.empty(), "non-IRAP after unavailable-SPS slice with EOS/EOB must be rejected");
+    }
+}
+
+}
+
+std::vector<std::uint8_t> SeiUnit(std::uint8_t nalHeader, std::span<const std::uint8_t> messages) {
+    std::vector<std::uint8_t> unit{0, 0, 1, nalHeader, 1};
+    unsigned zeros = 0;
+    for (const auto value : messages) {
+        if (zeros == 2 && value <= 3) {
+            unit.push_back(3);
+            zeros = 0;
+        }
+        unit.push_back(value);
+        zeros = value == 0 ? zeros + 1 : 0;
+    }
+    unit.push_back(0x80);
+    return unit;
+}
+
+std::vector<std::uint8_t> SeiMessage(unsigned type, std::initializer_list<std::uint8_t> payload) {
+    std::vector<std::uint8_t> message;
+    for (; type >= 255; type -= 255) message.push_back(255);
+    message.push_back(static_cast<std::uint8_t>(type));
+    message.push_back(static_cast<std::uint8_t>(payload.size()));
+    message.insert(message.end(), payload);
+    return message;
+}
+
+Videodec2Hevc::Metadata ParseRichWithSei(std::uint8_t nalHeader, std::span<const std::uint8_t> messages) {
+    std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+    const std::array<std::uint8_t, 3> startCode{0, 0, 1};
+    const auto slice = std::find_end(bytes.begin(), bytes.end(), startCode.begin(), startCode.end());
+    Require(slice != bytes.end(), "rich fixture slice start code");
+    const auto unit = SeiUnit(nalHeader, messages);
+    bytes.insert(nalHeader == 0x4e ? slice : bytes.end(), unit.begin(), unit.end());
+    Videodec2Hevc::State state;
+    return Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+}
+
+void IgnoredSei() {
+    const auto checkIgnored = [](std::uint8_t nalHeader, unsigned type) {
+        const auto metadata = ParseRichWithSei(nalHeader, SeiMessage(type, {0x42}));
+        const auto& info = metadata.info;
+        Require(metadata.unsupported.empty(), "SEI message without a reported field was rejected");
+        Require(info.pictureTimingPresent == 0 && info.bufferingPeriodPresent == 0 && info.framePackingPresent == 0 && info.alternativeTransferPresent == 0 && info.fillerPresent == 0 && info.picStruct == 0 && info.duplicate == 0, "ignored SEI message changed a reported field");
+    };
+    for (const unsigned type : {2, 3, 9, 15, 16, 17, 19, 22, 23, 47, 56, 128, 130, 131, 134, 135, 139, 140, 141, 142, 143, 145, 146, 148, 149, 150, 157, 200, 201, 202, 205, 300})
+        checkIgnored(0x4e, type);
+    for (const unsigned type : {3, 17, 19, 22, 146, 210})
+        checkIgnored(0x50, type);
+    auto messages = SeiMessage(19, {0, 0, 0, 1});
+    const auto transfer = SeiMessage(147, {16});
+    messages.insert(messages.end(), transfer.begin(), transfer.end());
+    const auto escaped = SeiUnit(0x4e, messages);
+    const std::array<std::uint8_t, 3> prevention{0, 0, 3};
+    Require(std::search(escaped.begin() + 3, escaped.end(), prevention.begin(), prevention.end()) != escaped.end(), "split payload has no emulation prevention byte");
+    const auto split = ParseRichWithSei(0x4e, messages);
+    Require(split.unsupported.empty() && split.info.alternativeTransferPresent == 1 && split.info.preferredTransfer == 16, "message after an ignored payload split by emulation prevention");
+    const std::array<std::uint8_t, 3> truncated{19, 5, 0x42};
+    Require(ParseRichWithSei(0x4e, truncated).unsupported == "truncated HEVC SEI payload", "truncated ignored payload was accepted");
+    for (const unsigned type : {133, 138, 168})
+        Require(ParseRichWithSei(0x4e, SeiMessage(type, {0x42})).unsupported == "HEVC SEI metadata payload type " + std::to_string(type) + " is unsupported", "SEI message that may feed a reported field was ignored");
+    Decoder decoder(1);
+    auto units = HevcFixture::hevcUnits(HevcFixture::HevcStream.data(), HevcFixture::HevcStream.size());
+    const auto unit = SeiUnit(0x4e, SeiMessage(200, {0x42}));
+    units[0].insert(units[0].begin() + 7, unit.begin(), unit.end());
+    decoder.Decode(units[0], 90);
+    Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "decode with ignored SEI");
+    Require(decoder.Query().ptsData == 1090, "picture info with ignored SEI");
 }
 
 int main(int argc, char** argv) {
@@ -949,10 +1149,13 @@ int main(int argc, char** argv) {
     Single(HevcFixture::HevcCroppedStream, 0, 2, false);
     UnsupportedPicture();
     ParameterReplacements();
+    SequenceParameterReplacement();
     ExtendedMetadata();
     CabacPadding();
     PictureTimingAssociation();
     MalformedParameterHistory();
     TransferAssociation();
     InvalidSeiAndSliceSyntax();
+    InvalidNalOrder();
+    IgnoredSei();
 }

@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/TimeGetFields.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 
 #include <cstdint>
@@ -35,10 +36,23 @@ void CheckKeepsTheReferenceCount() {
 }
 
 void CheckRejectsNull() {
-    bool threw = false;
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(nullptr, 1);
-    } catch (...) {
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted);
+    Require(NotImplementedCalls_nid_no_patch() == before);
+}
+
+void CheckInitRejectsUnreadableFacet() {
+    bool threw = false;
+    try {
+        _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(
+            reinterpret_cast<GuestLocale::Facet*>(0x10), nullptr);
+    } catch (const std::invalid_argument&) {
         threw = true;
     }
     Require(threw);
@@ -50,6 +64,7 @@ int main() {
     CheckMatchesTheCompleteObjectConstructor();
     CheckKeepsTheReferenceCount();
     CheckRejectsNull();
+    CheckInitRejectsUnreadableFacet();
     std::printf("libc internal wide time_put base-object constructor checks passed\n");
     return 0;
 }

@@ -5,9 +5,12 @@
 #include "../include/Mutex.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -18,6 +21,9 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -25,7 +31,6 @@ constexpr int sceNotPermitted = static_cast<int>(0x80020001u);
 constexpr int sceDeadlock = static_cast<int>(0x8002000bu);
 constexpr int sceBusy = static_cast<int>(0x80020010u);
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
-constexpr std::int32_t posixFailure = -1;
 constexpr int posixAgain = 35;
 constexpr int posixInvalid = 22;
 constexpr std::size_t MaxObjectNameBytes = 32;
@@ -47,25 +52,47 @@ bool isInitializedMutex(PthreadMutex mutex) {
     return mutex && mutex != destroyedMutex() && mutex != adaptiveInitializer();
 }
 
-PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize) {
+PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize, const char* funcName, int& error) {
+    error = 0;
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
+    {
+        const int savedErrno = errno;
+        const bool readable = MutexOperations::ProbeSlot(mutex);
+        errno = savedErrno;
+        if (!readable)
+            GuestFault_nid_no_patch(funcName);
+    }
     std::atomic_ref<PthreadMutex> slot(*mutex);
-    if (const auto current = slot.load(std::memory_order_acquire); isInitializedMutex(current))
-        return current;
-    std::lock_guard lock(InitializationMutex());
-    const auto current = slot.load(std::memory_order_acquire);
-    if (current == destroyedMutex())
-        return nullptr;
-    if (current && current != adaptiveInitializer())
-        return current;
+    {
+        const auto loaded = slot.load(std::memory_order_acquire);
+        if (isInitializedMutex(loaded))
+            return loaded;
+        if (loaded == destroyedMutex())
+            return nullptr;
+    }
     if (!initialize)
         throw std::runtime_error("Mutex is not initialized");
-    auto* created = new PthreadMutexPrivate();
-    if (current == adaptiveInitializer())
-        created->SetType(MutexType::Adaptive);
-    slot.store(created, std::memory_order_release);
-    return created;
+    if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) {
+        error = SCE_KERNEL_ERROR_EFAULT;
+        return nullptr;
+    }
+    std::lock_guard lock(InitializationMutex());
+    auto current = slot.load(std::memory_order_acquire);
+    for (;;) {
+        if (current == destroyedMutex())
+            return nullptr;
+        if (current && current != adaptiveInitializer())
+            return current;
+        if (!initialize)
+            throw std::runtime_error("Mutex is not initialized");
+        auto* created = new PthreadMutexPrivate();
+        if (current == adaptiveInitializer())
+            created->SetType(MutexType::Adaptive);
+        if (slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
+            return created;
+        delete created;
+    }
 }
 
 std::atomic<std::uint64_t> g_mutexYields{0};
@@ -122,7 +149,7 @@ bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::timed_mutex& native) 
     return spinAcquire(mutex, native);
 }
 
-bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native) {
+bool MutexOperations::SpinAcquire(PthreadMutex mutex, RecursiveTimedMutex& native) {
     return spinAcquire(mutex, native);
 }
 
@@ -153,7 +180,9 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
     if (std::chrono::duration<long double>(duration) >= std::chrono::duration<long double>(std::chrono::system_clock::duration::max()))
         throw std::overflow_error("Absolute mutex timeout exceeds the host clock range");
     const auto deadline = std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(duration));
-    auto* current = resolveMutex(mutex, true);
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
     return acquireMutex(current, [&](auto& native) {
 #ifdef _WIN32
         for (;;) {
@@ -165,8 +194,27 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
         }
 #else
         static_cast<void>(current);
+        const TimedWait::SuspendSafeWait safe;
         return native.try_lock_until(deadline);
 #endif
+    }, sceTimedOut, false);
+}
+
+int MutexOperations::LockUntil(PthreadMutex* mutex, std::uint64_t deadlineNanos, const char* funcName) {
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, funcName, error);
+    if (error) return error;
+    if (current && current->_type != MutexType::Recursive && current->_owner.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+        TimedWait::SleepUntil(deadlineNanos);
+        return sceTimedOut;
+    }
+    return acquireMutex(current, [=](auto& native) {
+        return TimedWait::AcquireUntil(current, deadlineNanos, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
+#ifndef _WIN32
+            const TimedWait::SuspendSafeWait safe;
+#endif
+            return native.try_lock_for(std::chrono::microseconds(micros));
+        });
     }, sceTimedOut, false);
 }
 
@@ -197,7 +245,7 @@ int APS5_VABI scePthreadMutexattrSetkind(PthreadMutexattr* attr, int kind) {
 }
 
 int APS5_VABI scePthreadMutexattrGetkind(PthreadMutexattr attr) {
-    return sceKernelError(attr ? static_cast<std::int32_t>(attr->type) : posixFailure);
+    return sceKernelError(pthread_mutexattr_getkind_np_nid_postfix(attr));
 }
 
 int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
@@ -216,7 +264,7 @@ int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 
 int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr, const char*) {
     if (!mutex)
-        throw std::invalid_argument("Mutex pointer is null");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutexattr handle = nullptr;
     if (attr && !GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -241,10 +289,13 @@ int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* a
 
 int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     if (!mutex)
-        throw std::invalid_argument("Mutex pointer is null");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
-        return SCE_KERNEL_ERROR_EFAULT;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(InitializationMutex());
     PthreadMutex destroyed = destroyedMutex();
     if (*mutex == destroyed)
@@ -254,31 +305,91 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
             return SCE_KERNEL_ERROR_EFAULT;
         return 0;
     }
-    if (*mutex && (*mutex)->_owner.load(std::memory_order_acquire) != std::thread::id{})
-        return SCE_KERNEL_ERROR_EBUSY;
     PthreadMutex released = *mutex;
+    if (released) {
+        if (released->_owner.load(std::memory_order_acquire) != std::thread::id{})
+            return SCE_KERNEL_ERROR_EBUSY;
+        const bool locked = released->_type == MutexType::Recursive ? released->_rmtx.try_lock() : released->_mtx.try_lock();
+        if (!locked)
+            return SCE_KERNEL_ERROR_EBUSY;
+        if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed))) {
+            if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
+            else released->_mtx.unlock();
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
+        if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
+        else released->_mtx.unlock();
+        delete released;
+        return 0;
+    }
     if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed)))
         return SCE_KERNEL_ERROR_EFAULT;
-    delete released;
     return 0;
 }
 
 int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
-    auto* current = resolveMutex(mutex, true);
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
     return acquireMutex(current, [current](auto& native) {
 #ifdef _WIN32
         return TimedWait::ParkAcquire(current, [&] { return native.try_lock(); }, nullptr);
 #else
         static_cast<void>(current);
+        const TimedWait::SuspendSafeWait safe;
         native.lock();
         return true;
 #endif
     }, 0, false);
 }
 
+bool MutexOperations::ProbeSlot(const PthreadMutex* mutex, PthreadMutex* value) {
+    PthreadMutex probe = nullptr;
+#ifdef _WIN32
+    if (!GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(mutex), &probe, sizeof(probe)))
+        return false;
+#elif defined(__linux__) || defined(__APPLE__)
+    const auto copyIn = [&] { return GuestCopyInUnsynced_nid_no_patch(&probe, mutex, sizeof(probe)); };
+    if (!copyIn()) {
+        const auto first = reinterpret_cast<std::uintptr_t>(mutex);
+        if (first == 0 || sizeof(probe) - 1 > std::numeric_limits<std::uintptr_t>::max() - first)
+            return false;
+        const auto last = first + sizeof(probe) - 1;
+        static const std::uintptr_t pageMask = [] {
+            const long pageBytes = sysconf(_SC_PAGESIZE);
+            const auto page = pageBytes > 0 ? static_cast<std::uintptr_t>(pageBytes) : std::uintptr_t{4096};
+            return ~(page - 1);
+        }();
+        bool copied = false;
+        for (int attempt = 0; attempt < 2 && !copied; ++attempt) {
+            bool resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(first, false);
+            if ((last & pageMask) != (first & pageMask))
+                resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(last, false) || resolved;
+            if (!resolved)
+                return false;
+            copied = copyIn();
+        }
+        if (!copied)
+            return false;
+    }
+#else
+    if (!GuestCopyInUnsynced_nid_no_patch(&probe, mutex, sizeof(probe)))
+        return false;
+#endif
+    if (value)
+        *value = probe;
+    return true;
+}
+
 int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex) {
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
+    if (!MutexOperations::ProbeSlot(mutex))
+        return SCE_KERNEL_ERROR_EFAULT;
+    return MutexOperations::Unlock(mutex);
+}
+
+int MutexOperations::Unlock(PthreadMutex* mutex) {
     auto* current = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
     if (current == destroyedMutex())
         return SCE_KERNEL_ERROR_EINVAL;
@@ -303,19 +414,14 @@ int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex) {
 }
 
 int APS5_VABI scePthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec) {
-    const auto deadline = TimedWait::DeadlineNanos(usec);
-    auto* current = resolveMutex(mutex, true);
-    if (current && current->_type != MutexType::Recursive && current->_owner.load(std::memory_order_acquire) == std::this_thread::get_id()) {
-        TimedWait::SleepUntil(deadline);
-        return sceTimedOut;
-    }
-    return acquireMutex(current, [=](auto& native) {
-        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) { return native.try_lock_for(std::chrono::microseconds(micros)); });
-    }, sceTimedOut, false);
+    return MutexOperations::LockUntil(mutex, TimedWait::DeadlineNanos(usec), __func__);
 }
 
 int APS5_VABI scePthreadMutexTrylock(PthreadMutex* mutex) {
-    return acquireMutex(resolveMutex(mutex, true), [](auto& native) { return native.try_lock(); }, sceBusy, true);
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
+    return acquireMutex(current, [](auto& native) { return native.try_lock(); }, sceBusy, true);
 }
 
 int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count) {
@@ -324,7 +430,9 @@ int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count) {
         if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
             return SCE_KERNEL_ERROR_EFAULT;
     }
-    auto* current = resolveMutex(mutex, true);
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
     if (!current)
         return SCE_KERNEL_ERROR_EINVAL;
     const int value = current->_spinloops;
@@ -334,12 +442,13 @@ int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count) {
 }
 
 int APS5_VABI scePthreadMutexSetspinloops(PthreadMutex* mutex, int count) {
-    if (mutex) {
-        PthreadMutex probe = nullptr;
-        if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
-            return SCE_KERNEL_ERROR_EFAULT;
-    }
-    auto* current = resolveMutex(mutex, true);
+    if (!mutex) GuestFault_nid_no_patch(__func__);
+    PthreadMutex probe = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
+        return SCE_KERNEL_ERROR_EFAULT;
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
     if (!current)
         return SCE_KERNEL_ERROR_EINVAL;
     current->_spinloops = count;
@@ -352,7 +461,9 @@ int APS5_VABI scePthreadMutexGetyieldloops(PthreadMutex* mutex, int* count) {
         if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
             return SCE_KERNEL_ERROR_EFAULT;
     }
-    auto* current = resolveMutex(mutex, true);
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
     if (!current)
         return SCE_KERNEL_ERROR_EINVAL;
     const int value = current->_yieldloops;
@@ -367,7 +478,9 @@ int APS5_VABI scePthreadMutexSetyieldloops(PthreadMutex* mutex, int count) {
         if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
             return SCE_KERNEL_ERROR_EFAULT;
     }
-    auto* current = resolveMutex(mutex, true);
+    int error = 0;
+    auto* current = resolveMutex(mutex, true, __func__, error);
+    if (error) return error;
     if (!current)
         return SCE_KERNEL_ERROR_EINVAL;
     current->_yieldloops = count;
@@ -380,7 +493,7 @@ std::uint64_t MutexYieldsForTest_nid_no_patch() {
 
 int APS5_VABI pthread_mutex_setname_np_nid_postfix(PthreadMutex* mutex, const char* name) {
     if (!mutex)
-        throw std::invalid_argument("pthread_mutex_setname_np: null mutex");
+        GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
         return posixFault;

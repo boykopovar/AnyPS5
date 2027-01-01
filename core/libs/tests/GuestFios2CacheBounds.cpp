@@ -233,14 +233,14 @@ static void CheckInvalidHandleRejectionOnCancel(const std::string& directory, co
         sceFiosOpCancel(h);
         REQUIRE(!sceFiosOpIsCancelled(h));
         REQUIRE(!sceFiosIsValidHandle(h));
-        REQUIRE(!sceFiosOpIsDone(h));
+        REQUIRE(sceFiosOpIsDone(h));
         REQUIRE(sceFiosOpGetError(h) == SCE_FIOS_ERROR_BAD_OP);
         REQUIRE(sceFiosOpWait(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpSyncWait(h) == SCE_FIOS_ERROR_BAD_OP);
+        REQUIRE(sceFiosOpSyncWait(h) == (h == 0 ? SCE_FIOS_ERROR_CANT_ALLOCATE_OP : SCE_FIOS_ERROR_BAD_OP));
         REQUIRE(sceFiosOpSyncWaitForIO(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpGetOffset(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpGetRequestCount(h) == SCE_FIOS_ERROR_BAD_OP);
-        REQUIRE(sceFiosOpGetActualCount(h) == SCE_FIOS_ERROR_BAD_OP);
+        REQUIRE(sceFiosOpGetOffset(h) == 0);
+        REQUIRE(sceFiosOpGetRequestCount(h) == 0);
+        REQUIRE(sceFiosOpGetActualCount(h) == 0);
         REQUIRE(sceFiosOpGetPath(h) == nullptr);
         REQUIRE(sceFiosOpGetBuffer(h) == nullptr);
         REQUIRE(sceFiosOpGetAttr(h) == nullptr);
@@ -277,6 +277,7 @@ static void CheckInvalidHandleRejectionOnCancel(const std::string& directory, co
 
     const SceFiosOp completedOp = sceFiosFileGetSize(nullptr, file.c_str());
     REQUIRE(completedOp > 0);
+    REQUIRE(sceFiosOpWait(completedOp) == SCE_FIOS_OK);
     REQUIRE(sceFiosOpIsDone(completedOp));
     REQUIRE(!sceFiosOpIsCancelled(completedOp));
     REQUIRE(sceFiosOpGetError(completedOp) == SCE_FIOS_OK);

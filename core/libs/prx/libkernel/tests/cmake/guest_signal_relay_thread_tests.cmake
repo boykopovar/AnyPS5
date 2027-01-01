@@ -1,0 +1,7 @@
+if(BUILD_TESTING AND UNIX)
+    add_test_executable(guest_signal_relay_thread_tests ${LIBS_INCLUDE_DIR}/tests/GuestSignalRelayThread.cpp)
+    target_include_directories(guest_signal_relay_thread_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_signal_relay_thread_tests PRIVATE libkernel libc)
+    add_test(NAME guest_signal_relay_thread COMMAND guest_signal_relay_thread_tests)
+    set_tests_properties(guest_signal_relay_thread PROPERTIES TIMEOUT 20)
+endif()

@@ -1,11 +1,16 @@
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <string>
 #include <strings.h>
 #include <type_traits>
 #include "prx/libSceNpCommon/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 
 namespace {
 
@@ -401,6 +406,15 @@ private:
     DecodedChar readChar(const char* data, std::size_t remaining) {
         DecodedChar out{};
         if (c->pendingNeed == 0 && c->pendingLength == 0) {
+            if (remaining != 0) {
+                const auto lead = static_cast<unsigned char>(data[0]);
+                if (lead < 0x80 && lead != '\\') {
+                    out.complete = true;
+                    out.bytes[0] = data[0];
+                    out.length = out.raw = out.consumed = 1;
+                    return out;
+                }
+            }
             const std::size_t window = remaining < JSON_CHAR_WINDOW ? remaining : JSON_CHAR_WINDOW;
             if (brokenUtf8Prefix(data, window)) {
                 out.complete = true;
@@ -429,7 +443,7 @@ private:
             const std::size_t want = c->pendingNeed < remaining ? static_cast<std::size_t>(c->pendingNeed) : remaining;
             const bool utf8 = utf8LeadLength(c->pending.bytes[0]) != 0;
             std::size_t fed = 0;
-            while (fed < want && (!utf8 || isUtf8Continuation(data[fed]))) ++fed;
+            while (fed < want && (utf8 ? isUtf8Continuation(data[fed]) : (c->pendingLength + fed < 2 || data[fed] != '"'))) ++fed;
             std::memcpy(c->pending.bytes + c->pendingLength, data, fed);
             c->pendingLength += fed;
             c->pendingNeed -= fed;
@@ -640,6 +654,25 @@ private:
                 ++position;
                 break;
             case STATE_KEY_TEXT: {
+                if (c->pendingNeed == 0 && c->pendingLength == 0) {
+                    const std::size_t keyCap = keySize();
+                    const std::size_t room = keyCap > c->length + 1 ? keyCap - 1 - c->length : 0;
+                    const std::size_t limit = position + (room < total - position ? room : total - position);
+                    const std::size_t start = position;
+                    char* const dst = key() + c->length;
+                    while (position < limit) {
+                        const auto s = static_cast<unsigned char>(data[position]);
+                        if (s >= 0x80 || s == '\\' || s == '"') break;
+                        dst[position - start] = static_cast<char>(s);
+                        ++position;
+                    }
+                    const std::size_t copied = position - start;
+                    if (copied != 0) {
+                        c->length += static_cast<std::uint32_t>(copied);
+                        consume(copied);
+                        if (position == total) break;
+                    }
+                }
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (decoded.complete && (c->length + decoded.length >= keySize() || decoded.IsQuote())) {
                     key()[c->length] = '\0';
@@ -731,6 +764,25 @@ private:
                 ++position;
                 break;
             case STATE_STRING: {
+                if (c->pendingNeed == 0 && c->pendingLength == 0) {
+                    const std::size_t textCap = textSize();
+                    const std::size_t room = textCap > c->length + 1 ? textCap - 1 - c->length : 0;
+                    const std::size_t limit = position + (room < total - position ? room : total - position);
+                    const std::size_t start = position;
+                    char* const dst = text() + c->length;
+                    while (position < limit) {
+                        const auto s = static_cast<unsigned char>(data[position]);
+                        if (s >= 0x80 || s == '\\' || s == '"') break;
+                        dst[position - start] = static_cast<char>(s);
+                        ++position;
+                    }
+                    const std::size_t copied = position - start;
+                    if (copied != 0) {
+                        c->length += static_cast<std::uint32_t>(copied);
+                        consume(copied);
+                        if (position == total) break;
+                    }
+                }
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (!decoded.complete) {
                     consume(decoded.consumed);
@@ -742,8 +794,8 @@ private:
                     const int result = deliver(false, true);
                     if (result < 0) return result;
                     state = STATE_NEXT;
-                    consume(1);
-                    ++position;
+                    consume(decoded.consumed);
+                    position += decoded.consumed;
                     break;
                 }
                 if (c->length + decoded.length >= textSize()) {
@@ -812,8 +864,8 @@ private:
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (decoded.IsQuote()) {
                     state = STATE_SKIP;
-                    consume(1);
-                    ++position;
+                    consume(decoded.consumed);
+                    position += decoded.consumed;
                     break;
                 }
                 consume(decoded.consumed);
@@ -909,10 +961,21 @@ int HttpStatusError(std::int32_t httpStatus) {
 int ServerErrorCode(std::int32_t httpStatus, const char* json, std::size_t length, const NpJsonRuleSet* rules,
     NpJsonCallback callback) {
     if (json == nullptr || length == 0) return HttpStatusError(httpStatus);
+    if (length > static_cast<std::size_t>(std::numeric_limits<int>::max())) return HttpStatusError(httpStatus);
+    std::string body;
+    try {
+        body.resize(length);
+    } catch (...) {
+        return HttpStatusError(httpStatus);
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(body.data(), json, length);
+    errno = savedErrno;
+    if (!copied) return HttpStatusError(httpStatus);
     NpJsonParseContext context{};
     NpServerErrorJsonResult result{0, NP_SERVER_ERROR_NO_CODE};
     if (InitServerError(&context, &result, rules, callback) < 0) return HttpStatusError(httpStatus);
-    const int parsed = JsonParser<NpJsonParseContext>(&context).Parse(json, static_cast<int>(length));
+    const int parsed = JsonParser<NpJsonParseContext>(&context).Parse(body.data(), static_cast<int>(length));
     if (parsed < 0) return HttpStatusError(httpStatus);
     if (result.found == 0 || result.code == NP_SERVER_ERROR_NO_CODE) return HttpStatusError(httpStatus);
     if (static_cast<std::uint32_t>(result.code) < NP_SERVER_ERROR_CODE_LIMIT) return NP_SERVER_ERROR_BASE | result.code;
@@ -1000,8 +1063,11 @@ namespace {
 int InitServerError(NpJsonParseContext* context, NpServerErrorJsonResult* result, const NpJsonRuleSet* rules,
     NpJsonCallback callback) {
     if (result == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    result->found = 0;
-    result->code = NP_SERVER_ERROR_NO_CODE;
+    NpServerErrorJsonResult local{};
+    if (!GuestCopyIn_nid_no_patch(&local, result, sizeof(local))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    local.found = 0;
+    local.code = NP_SERVER_ERROR_NO_CODE;
+    if (!GuestCopyOut_nid_no_patch(result, &local, sizeof(local))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return sceNpJsonParseInit(context, rules, callback, result);
 }
 

@@ -1,13 +1,24 @@
 #include "prx/libSceNKWebKitRequirements/include/Sqlite.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "tests/GuardedBuffer.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <sys/mman.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -577,12 +588,173 @@ void CheckFileDatabase(const std::filesystem::path& directory) {
     Require(sqlite3_close_nid_postfix(writer) == SQLITE_OK, "close writer");
 }
 
+std::uintptr_t g_openHostWriteAddr = 0;
+std::size_t g_openHostWriteHits = 0;
+
+void OpenHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_openHostWriteAddr && bytes == sizeof(sqlite3*)) ++g_openHostWriteHits;
+    errno = EIO;
+}
+
+void CheckOpenHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+    void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(rwPage != nullptr && roPage != nullptr, "allocate sqlite host-write test pages");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect readonly sqlite page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(rwPage != MAP_FAILED && roPage != MAP_FAILED, "allocate sqlite host-write test pages");
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect readonly sqlite page");
+#endif
+    auto* rwDb = static_cast<sqlite3**>(rwPage);
+    auto* roDb = static_cast<sqlite3**>(roPage);
+    *rwDb = nullptr;
+
+    g_openHostWriteAddr = reinterpret_cast<std::uintptr_t>(roDb);
+    g_openHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&OpenHostWriteHook);
+    errno = 71;
+    Require(sqlite3_open_v2_nid_postfix(":memory:", roDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_MISUSE,
+        "readonly db output is rejected");
+    Require(errno == 71, "errno preserved on rejected sqlite3_open_v2");
+    Require(g_openHostWriteHits == 1, "host-write guard runs before writable check");
+
+    g_openHostWriteAddr = reinterpret_cast<std::uintptr_t>(rwDb);
+    g_openHostWriteHits = 0;
+    errno = 71;
+    Require(sqlite3_open_v2_nid_postfix(":memory:", rwDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
+        "writable db output succeeds");
+    Require(errno == 71, "errno preserved on successful sqlite3_open_v2");
+    Require(g_openHostWriteHits == 2, "host-write guard runs for writable check and copy-out");
+    Require(*rwDb != nullptr, "db handle written");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(sqlite3_close_nid_postfix(*rwDb) == SQLITE_OK, "close host-write db");
+    *rwDb = nullptr;
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            Require(sqlite3_open_v2_nid_postfix(":memory:", rwDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK,
+                "tracked page db output succeeds");
+            Require(*rwDb != nullptr, "tracked page db handle written");
+            Require(sqlite3_close_nid_postfix(*rwDb) == SQLITE_OK, "close tracked page db");
+            *rwDb = nullptr;
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+    }
+    munmap(rwPage, pageSize);
+    munmap(roPage, pageSize);
+#else
+    VirtualFree(rwPage, 0, MEM_RELEASE);
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#endif
+}
+
+template<typename TCall>
+void RequireGuestFault(TCall&& call, const char* exportName) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        Require(std::string(error.what()).find(exportName) != std::string::npos, "guest fault should name the export");
+        return;
+    }
+    Require(false, "expected GuestFaultError");
+}
+
+void CheckGuestBindPointers(sqlite3* db) {
+    sqlite3_stmt* insert = Prepare(db, "INSERT INTO t VALUES(?, ?, ?, ?)");
+    auto* unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    Require(sqlite3_bind_blob_nid_postfix(insert, 4, nullptr, 4, SQLITE_STATIC) == SQLITE_OK, "null blob binds null");
+    Require(sqlite3_bind_text_nid_postfix(insert, 3, nullptr, -1, SQLITE_STATIC) == SQLITE_OK, "null text binds null");
+    Require(sqlite3_bind_text16_nid_postfix(insert, 3, nullptr, -1, SQLITE_STATIC) == SQLITE_OK, "null text16 binds null");
+
+    const unsigned char blob[] = {1, 2, 3, 4};
+    Require(sqlite3_bind_blob_nid_postfix(insert, 4, blob, 4, SQLITE_TRANSIENT) == SQLITE_OK, "valid blob");
+    Require(sqlite3_bind_text_nid_postfix(insert, 3, "plain", -1, SQLITE_TRANSIENT) == SQLITE_OK, "valid text");
+    Require(sqlite3_bind_text_nid_postfix(insert, 3, "plain", 5, SQLITE_TRANSIENT) == SQLITE_OK, "valid sized text");
+    const char16_t wide[] = u"wide";
+    Require(sqlite3_bind_text16_nid_postfix(insert, 3, wide, -1, SQLITE_TRANSIENT) == SQLITE_OK, "valid text16");
+    Require(sqlite3_bind_text16_nid_postfix(insert, 3, wide, 8, SQLITE_TRANSIENT) == SQLITE_OK, "valid sized text16");
+
+    RequireGuestFault([&] { sqlite3_bind_blob_nid_postfix(insert, 4, unmapped, 4, SQLITE_TRANSIENT); }, "sqlite3_bind_blob");
+    RequireGuestFault([&] { sqlite3_bind_text_nid_postfix(insert, 3, static_cast<const char*>(unmapped), -1, SQLITE_TRANSIENT); },
+        "sqlite3_bind_text");
+    RequireGuestFault([&] { sqlite3_bind_text_nid_postfix(insert, 3, static_cast<const char*>(unmapped), 4, SQLITE_TRANSIENT); },
+        "sqlite3_bind_text");
+    RequireGuestFault([&] { sqlite3_bind_text16_nid_postfix(insert, 3, unmapped, -1, SQLITE_TRANSIENT); }, "sqlite3_bind_text16");
+    RequireGuestFault([&] { sqlite3_bind_text16_nid_postfix(insert, 3, unmapped, 8, SQLITE_TRANSIENT); }, "sqlite3_bind_text16");
+
+    {
+        GuardedBuffer readOnly;
+        std::memcpy(readOnly.Front<unsigned char>(), blob, sizeof(blob));
+        readOnly.ReadOnly();
+        Require(sqlite3_bind_blob_nid_postfix(insert, 4, readOnly.Front<unsigned char>(), 4, SQLITE_TRANSIENT) == SQLITE_OK,
+            "read-only blob");
+    }
+    {
+        GuardedBuffer readOnly;
+        std::memcpy(readOnly.Front<char>(), "plain", 6);
+        readOnly.ReadOnly();
+        Require(sqlite3_bind_text_nid_postfix(insert, 3, readOnly.Front<char>(), -1, SQLITE_TRANSIENT) == SQLITE_OK, "read-only text");
+    }
+    {
+        GuardedBuffer readOnly;
+        std::memcpy(readOnly.Front<char16_t>(), wide, sizeof(wide));
+        readOnly.ReadOnly();
+        Require(sqlite3_bind_text16_nid_postfix(insert, 3, readOnly.Front<char16_t>(), -1, SQLITE_TRANSIENT) == SQLITE_OK,
+            "read-only text16");
+    }
+    {
+        GuardedBuffer crossing;
+        crossing.ReadableAfter();
+        unsigned char* place = crossing.At<unsigned char>(sizeof(blob));
+        std::memcpy(place, blob, sizeof(blob));
+        Require(sqlite3_bind_blob_nid_postfix(insert, 4, place, 4, SQLITE_TRANSIENT) == SQLITE_OK, "page-straddling blob");
+        char* text = crossing.At<char>(6);
+        std::memcpy(text, "plain", 6);
+        Require(sqlite3_bind_text_nid_postfix(insert, 3, text, -1, SQLITE_TRANSIENT) == SQLITE_OK, "page-straddling text");
+        char16_t* text16 = crossing.At<char16_t>(5);
+        std::memcpy(text16, wide, sizeof(wide));
+        Require(sqlite3_bind_text16_nid_postfix(insert, 3, text16, -1, SQLITE_TRANSIENT) == SQLITE_OK, "page-straddling text16");
+    }
+    {
+        GuardedBuffer truncated;
+        unsigned char* place = truncated.At<unsigned char>(2);
+        std::memcpy(place, blob, 2);
+        RequireGuestFault([&] { sqlite3_bind_blob_nid_postfix(insert, 4, place, 4, SQLITE_TRANSIENT); }, "sqlite3_bind_blob");
+        char* text = truncated.At<char>(4);
+        std::memcpy(text, "abcd", 4);
+        RequireGuestFault([&] { sqlite3_bind_text_nid_postfix(insert, 3, text, -1, SQLITE_TRANSIENT); }, "sqlite3_bind_text");
+        RequireGuestFault([&] { sqlite3_bind_text_nid_postfix(insert, 3, text, 8, SQLITE_TRANSIENT); }, "sqlite3_bind_text");
+        char16_t* text16 = truncated.At<char16_t>(2);
+        const char16_t partial[] = u"ab";
+        std::memcpy(text16, partial, 4);
+        RequireGuestFault([&] { sqlite3_bind_text16_nid_postfix(insert, 3, text16, -1, SQLITE_TRANSIENT); }, "sqlite3_bind_text16");
+        RequireGuestFault([&] { sqlite3_bind_text16_nid_postfix(insert, 3, text16, 8, SQLITE_TRANSIENT); }, "sqlite3_bind_text16");
+    }
+    Require(sqlite3_finalize_nid_postfix(insert) == SQLITE_OK, "finalize guest bind statement");
+}
+
 }
 
 int main() {
+    CheckOpenHostWrite();
     Require(sqlite3_initialize_nid_postfix() == SQLITE_OK, "initialize");
     sqlite3* db = Open(":memory:");
     CheckStatements(db);
+    CheckGuestBindPointers(db);
     CheckUtf8Adapters(db);
     CheckFunctions(db);
     CheckCollation(db);

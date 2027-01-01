@@ -1,0 +1,9 @@
+# libSceAvSetting
+
+## change [Unknown NIDs `Iv3zoMND6xU` and `kvYuLJa0CyU`]
+
+- [Unknown NIDs `Iv3zoMND6xU` and `kvYuLJa0CyU`](../../../core/libs/prx/libSceAvSetting/Export.cpp) (libSceAvSetting) - names, parameter types and the meaning of the results are unknown; only the 32-bit return is claimed. In firmware 13.42's `libSceAvSetting.sprx` (SHA-256 `0328842b052c8741c970f603292ae97caac93865363abd225e2d887ab3eb0c37`), read from disassembly and not run on a console, `Iv3zoMND6xU` (`0x8d50`) returns `0x802A00FF` without reading an argument, and `kvYuLJa0CyU` (`0x7630`) returns bit 8 of the 32-bit field at offset `0x30` of its first argument, the field `sceAvControlIsModeGen1Vr` and `sceAvControlIsModeSystemDefault` read. That body has no null check, so a null or unreadable pointer faults on the console, and here it is a guest fault.
+
+## change [the NID-bound exports `7kywfNahIbw`, `Dxe4ybR-NaM`, `JUxonNYB9xk`, `V-IcK9eokeE`, `bXmd6MGBaNI`, `ftQASJeHi6M`, `m1Wi0Yp38v0` and `xVRs9kzSP7I`]
+
+- [the NID-bound exports `7kywfNahIbw`, `Dxe4ybR-NaM`, `JUxonNYB9xk`, `V-IcK9eokeE`, `bXmd6MGBaNI`, `ftQASJeHi6M`, `m1Wi0Yp38v0` and `xVRs9kzSP7I`](../../../core/libs/prx/libSceAvSetting/Export.cpp) (libSceAvSetting) - only the answer before initialization is implemented, from firmware 13.42 read in disassembly, not measured on a console: the state word at `0x1e10` of the object at `0x20420` is set to 2 only by `sceAvControlInit`, `sceAvControlInit2` and `sceAvSettingInit`, which still throw here, so these return `0x802A001A`; the module's "AvCtrl is not initialized" debug print is not reproduced. Before it they check their arguments the same way; `JUxonNYB9xk` and `ftQASJeHi6M` also read a 32-bit value through a pointer, and an unreadable one is a guest fault, because the module reads it without a further check. Arguments after the last one checked are not declared; names are not from a header.

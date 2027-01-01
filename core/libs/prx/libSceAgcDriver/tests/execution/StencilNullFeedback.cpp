@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -71,6 +72,7 @@ alignas(256) std::array<std::byte, Width * Height * 4> NullBindingTexture{};
 alignas(256) std::array<std::byte, 128 * 128 * 4> DepthMemory{};
 alignas(256) std::array<std::byte, 256 * 256> StencilMemory{};
 constexpr VkExtent2D LargeDepthExtent{512u, 256u};
+constexpr VkExtent2D Ps4DepthExtent{512u, 64u};
 constexpr std::size_t LargeStencilPlaneBytes = 512u * 256u;
 alignas(256) std::array<std::byte, 512 * 256 * 4> LargeDepthMemory{};
 
@@ -271,10 +273,11 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     }
     if (!pixelResult.stencilReferences.empty()) {
         Require(pixelResult.stencilReferenceDword * sizeof(std::uint32_t) + sizeof(std::uint32_t) == pixelResult.pushConstants.size(), "dynamic reference is not reserved after the stage payload");
-        for (std::size_t cursor = 5; cursor < pixelResult.spirv.size();) {
-            const auto count = pixelResult.spirv[cursor] >> 16u;
-            Require(count != 0u && count <= pixelResult.spirv.size() - cursor, "invalid materialized replay module");
-            Require((pixelResult.spirv[cursor] & 0xffffu) != spv::OpSpecConstant, "expected reference remains a pipeline specialization");
+        const auto words = pixelResult.spirv.Words();
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            Require(count != 0u && count <= words.size() - cursor, "invalid materialized replay module");
+            Require((words[cursor] & 0xffffu) != spv::OpSpecConstant, "expected reference remains a pipeline specialization");
             cursor += count;
         }
     }
@@ -358,6 +361,23 @@ int main() {
         };
         Draw(*device, alternating, exported, replace(), 6u, 2u, false, largeDepth, {}, followingVertices, VertexCode, {}, {}, true);
         Check(all, "a vertex buffer right after the stencil plane of a 512x256 depth target is replayed as a plain read");
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        const auto limits = context.limits;
+        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & context.truncatedCoverageSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
+            const auto ps4Depth = [&](AgcDriver::Graphics::State& state) {
+                largeDepth(state);
+                state.samples = 4u;
+                state.truncatedCoverage = true;
+                state.depth->extent = Ps4DepthExtent;
+                state.depth->samples = 4u;
+                state.depth->gcn = true;
+                state.depth->gcnSliceTiles = Ps4DepthExtent.width * Ps4DepthExtent.height / 64u;
+            };
+            Require(AgcDriver::Graphics::DepthPlaneBytes([&] { AgcDriver::Graphics::State state{}; ps4Depth(state); return *state.depth; }(), 1u) == LargeStencilPlaneBytes, "the four-sample PS4 stencil plane does not end where the following page begins");
+            Draw(*device, alternating, exported, replace(), 6u, 2u, false, ps4Depth, {}, followingVertices, VertexCode, {}, {}, true);
+        } else {
+            std::puts("four-sample PS4 stencil plane check skipped: the device has no four-sample depth and stencil with truncated coverage reduction");
+        }
         Draw(*device, PlainPixelCode, plain, equal(255u));
         Check(even, "an empty typed image element preserves the even stencil reference");
         Draw(*device, PlainPixelCode, plain, equal(0u));

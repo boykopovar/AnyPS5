@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,11 +18,14 @@
 #include "SceTypes.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 
 namespace {
 
@@ -37,6 +41,18 @@ std::uint32_t ParseVideoOutHostDimension(const char* text, const char* name) {
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed == 0) {
         throw std::runtime_error(std::string("VideoOut: invalid ") + name + " '" + std::string(value) + "'");
+    }
+    return parsed;
+}
+
+std::optional<int> ForcedFlipRate() {
+    const char* text = std::getenv("APS5_FLIP_RATE");
+    if (text == nullptr || text[0] == '\0') return std::nullopt;
+    const std::string_view value(text);
+    int parsed = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed < 0 || parsed > 2) {
+        throw std::runtime_error("APS5_FLIP_RATE must be 0, 1 or 2, not '" + std::string(value) + "'");
     }
     return parsed;
 }
@@ -61,6 +77,7 @@ bool VideoOutHostResolutionLimited() {
 static constexpr std::uint32_t VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD = 0x00FF0000;
 static constexpr std::size_t VIDEO_OUT_OUTPUT_OPTIONS_FREE_WORD = 3;
 static constexpr int VIDEO_OUT_ERROR_0x8029001C = -2144796644;
+static constexpr int WINDOW_MODE_MARGIN_REFUSED = 4096;
 
 static VideoOutOutputStatus outputStatus(const auto& cfg) {
     VideoOutOutputStatus status{};
@@ -77,7 +94,7 @@ int ValidateVideoOutOutputMode_nid_no_patch(uint64_t mode, const VideoOutOutputO
     case VIDEO_OUT_OUTPUT_MODE_DEFAULT:
         break;
     case VIDEO_OUT_OUTPUT_MODE_119_88HZ:
-        if (displayRefreshRate < 120) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
+        if (displayRefreshRate < VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
         break;
     case 0x4: case 0x7: case 0x8: case 0xC: case 0xD: case 0xE: case 0x10: case 0x11: case 0x13:
         return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
@@ -85,9 +102,14 @@ int ValidateVideoOutOutputMode_nid_no_patch(uint64_t mode, const VideoOutOutputO
         return VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE;
     }
     if (options != nullptr) {
-        for (std::size_t index = 0; index < std::size(options->internalData); ++index) {
+        VideoOutOutputOptions localOptions{};
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&localOptions, options, sizeof(localOptions));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(__func__);
+        for (std::size_t index = 0; index < std::size(localOptions.internalData); ++index) {
             const std::uint32_t expected = index == 0 ? VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD : 0;
-            if (index != VIDEO_OUT_OUTPUT_OPTIONS_FREE_WORD && options->internalData[index] != expected) return VIDEO_OUT_ERROR_INVALID_VALUE;
+            if (index != VIDEO_OUT_OUTPUT_OPTIONS_FREE_WORD && localOptions.internalData[index] != expected) return VIDEO_OUT_ERROR_INVALID_VALUE;
         }
     }
     return 0;
@@ -108,7 +130,10 @@ static int validateOutputConfig(int handle, uint64_t mode, const VideoOutOutputO
 static void validateOpenParam(const void* param) {
     if (param == nullptr) return;
     VideoOutOpenParam openParam{};
-    std::memcpy(&openParam, param, offsetof(VideoOutOpenParam, affinity));
+    const int savedErrno = errno;
+    const bool copiedHeader = GuestCopyIn_nid_no_patch(&openParam, param, offsetof(VideoOutOpenParam, affinity));
+    errno = savedErrno;
+    if (!copiedHeader) GuestFault_nid_no_patch(__func__);
     if (openParam.firstWord != VIDEO_OUT_OPEN_PARAM_FIRST_WORD) {
         throw std::runtime_error(std::string(__func__) + ": unsupported first word");
     }
@@ -119,28 +144,38 @@ static void validateOpenParam(const void* param) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (openParam.setAffinity == 1) {
-        std::memcpy(&openParam.affinity, static_cast<const std::byte*>(param) + offsetof(VideoOutOpenParam, affinity), sizeof(openParam.affinity));
+        const int affinityErrno = errno;
+        const bool copiedAffinity = GuestCopyIn_nid_no_patch(&openParam.affinity, static_cast<const std::byte*>(param) + offsetof(VideoOutOpenParam, affinity), sizeof(openParam.affinity));
+        errno = affinityErrno;
+        if (!copiedAffinity) GuestFault_nid_no_patch(__func__);
         if (openParam.affinity == 0 || (openParam.affinity & ~VIDEO_OUT_SERVICE_THREAD_AFFINITY_ALL) != 0) {
             throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
         }
     }
 }
 
+int ConfiguredFlipRate(int requested) {
+    if (const auto forced = ForcedFlipRate()) return *forced;
+    return requested;
+}
+
 extern "C" {
 
 int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* param) try {
-    if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && !AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) return VIDEO_OUT_ERROR_INVALID_VALUE;
     validateOpenParam(param);
     if (userId != 255 && userId != 0) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
-    if (busType != VIDEO_OUT_BUS_TYPE_MAIN && busType != VIDEO_OUT_BUS_TYPE_OVERLAY && busType != VIDEO_OUT_BUS_TYPE_SUB) {
+    if (busType != VIDEO_OUT_BUS_TYPE_MAIN && busType != VIDEO_OUT_BUS_TYPE_OVERLAY && busType != VIDEO_OUT_BUS_TYPE_SUB && busType != VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (index != 0) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
-    const int handle = VideoOutDriver::Get().Open(busType);
+    auto& driver = VideoOutDriver::Get();
+    if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && !AgcDriverOpenXrSessionActive_nid_no_patch()) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    const int handle = driver.Open(busType);
     if (handle < 0) return VIDEO_OUT_ERROR_RESOURCE_BUSY;
     return handle;
 } catch (const ProcessShutdown&) {
@@ -148,7 +183,9 @@ int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* pa
 }
 
 int APS5_VABI sceVideoOutClose(int handle) try {
-    return VideoOutDriver::Get().Close(handle) ? 0 : VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (!VideoOutDriver::Get().Close(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (handle == VIDEO_OUT_HMD_HANDLE) AgcDriverHmdWaitUnused_nid_no_patch();
+    return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -184,43 +221,35 @@ void APS5_VABI sceVideoOutModeSetAny_(void* mode, std::uint32_t size) {
 }
 
 int APS5_VABI sceVideoOutAllowOutputResolutionWqhdDetection(int handle) try {
-    if (!VideoOutDriver::Get().IsOpen(handle)) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (VideoOutDriver::Get().GetConfig(handle) == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutSetFlipRate(int handle, int rate) try {
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
-    if (rate < 0 || rate > 2) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (rate < 0 || rate > (sceKernelIsPs4Process() ? 2 : 3)) return VIDEO_OUT_ERROR_INVALID_VALUE;
     std::lock_guard lock(cfg->mutex);
     cfg->Check();
-    cfg->flipRate = rate;
+    cfg->flipRate = ConfiguredFlipRate(rate);
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) try {
-    const bool open = VideoOutDriver::Get().HasConfig(handle);
-    if (status == nullptr) {
-        if (!open) {
-            throw std::runtime_error(std::string(__func__) + ": a null output with an invalid handle is not measured");
-        }
-        return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    }
-    if (!open) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     if (cfg->ps4 || sceKernelIsPs4Process()) {
         const auto& current = cfg->flipStatus;
-        const VideoOutFlipStatusPs4 legacy{current.count, current.processTime, 0, current.flipArg, 0, 0, current.gcQueueNum, current.flipPendingNum, current.currentBuffer, 0};
+        const VideoOutFlipStatusPs4 legacy{current.count, current.processTime, current.tsc, current.flipArg, current.submitTsc, 0, current.gcQueueNum, current.flipPendingNum, current.currentBuffer, 0};
         if (!GuestPtr<VideoOutFlipStatusPs4>(status).CopyOut(legacy)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     } else {
         if (!GuestPtr<VideoOutFlipStatus>(status).CopyOut(cfg->flipStatus)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
@@ -231,18 +260,14 @@ int APS5_VABI sceVideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) t
 }
 
 int APS5_VABI sceVideoOutGetVblankStatus(int handle, VideoOutVblankStatus* status) try {
-    if (status == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     if (cfg->ps4 || sceKernelIsPs4Process()) {
         const auto& current = cfg->vblankStatus;
-        const VideoOutVblankStatusPs4 legacy{current.count, current.processTime, 0, current.flags};
+        const VideoOutVblankStatusPs4 legacy{current.count, current.processTime, current.reserved, current.flags};
         if (!GuestPtr<VideoOutVblankStatusPs4>(status).CopyOut(legacy)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     } else {
         if (!GuestPtr<VideoOutVblankStatus>(status).CopyOut(cfg->vblankStatus)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
@@ -253,13 +278,10 @@ int APS5_VABI sceVideoOutGetVblankStatus(int handle, VideoOutVblankStatus* statu
 }
 
 int APS5_VABI sceVideoOutGetOutputStatus(int handle, VideoOutOutputStatus* status) try {
-    if (status == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     if (!GuestPtr<VideoOutOutputStatus>(status).CopyOut(outputStatus(*cfg))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
@@ -287,20 +309,19 @@ int APS5_VABI sceVideoOutGetOutputStatusWithVrr(int handle, void* status) try {
 }
 
 int APS5_VABI sceVideoOutGetResolutionStatus(int handle, VideoOutResolutionStatus* status) try {
-    if (status == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) {
+        return VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     VideoOutResolutionStatus value{};
-    value.fullWidth = cfg->width;
-    value.fullHeight = cfg->height;
-    value.paneWidth = cfg->width;
-    value.paneHeight = cfg->height;
+    const bool uhd = VideoOutDriver::Get().GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
+    value.fullWidth  = uhd ? 3840 : 1920;
+    value.fullHeight = uhd ? 2160 : 1080;
+    value.paneWidth  = value.fullWidth;
+    value.paneHeight = value.fullHeight;
     value.refreshRate = (cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ) ? VIDEO_OUT_REFRESH_RATE_119_88HZ : VIDEO_OUT_REFRESH_RATE_59_94HZ;
     if (!GuestPtr<VideoOutResolutionStatus>(status).CopyOut(value)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
@@ -322,21 +343,17 @@ static bool isFreshHandle(int handle) {
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    return !cfg->buffersEverRegistered;
+    return cfg->buffersEverRegistered.none();
 }
 
 int APS5_VABI sceVideoOutSetFlipMaster(std::int32_t handle, std::int32_t masterHandle) try {
-    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if ((masterHandle == 0 || masterHandle == 1) && isFreshHandle(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    NotImplemented_nid_no_patch(__func__);
+    return VideoOutDriver::Get().SetFlipMaster(handle, masterHandle);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutClearFlipMaster(std::int32_t handle) try {
-    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (isFreshHandle(handle)) return VIDEO_OUT_ERROR_0x8029001C;
-    NotImplemented_nid_no_patch(__func__);
+    return VideoOutDriver::Get().ClearFlipMaster(handle);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -392,10 +409,9 @@ int APS5_VABI sceVideoOutCursorSet2xMagnify(int32_t handle, int32_t index, bool)
 }
 
 int APS5_VABI sceVideoOutWaitVblank(int handle) try {
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (cfg == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     const uint64_t count = cfg->vblankStatus.count;
@@ -411,7 +427,7 @@ int APS5_VABI sceVideoOutInitializeOutputOptions(VideoOutOutputOptions* options)
     VideoOutOutputOptions localOptions{};
     localOptions.internalData[0] = VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD;
     const bool copied = GuestCopyOut_nid_no_patch(options, &localOptions, sizeof(localOptions));
-    if (!copied) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -443,20 +459,20 @@ int APS5_VABI sceVideoOutConfigureOutput(int handle, uint64_t mode, const VideoO
 }
 
 int APS5_VABI sceVideoOutSetWindowModeMargins(int handle, int top, int bottom) try {
-    (void)top;
-    (void)bottom;
-    if (!VideoOutDriver::Get().IsOpen(handle)) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (top < 0 || bottom < 0 || top >= WINDOW_MODE_MARGIN_REFUSED || bottom >= WINDOW_MODE_MARGIN_REFUSED) return VIDEO_OUT_ERROR_INVALID_VALUE;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
-int APS5_VABI sceVideoOutLatencyControlWaitBeforeInput(int handle) try {
+int APS5_VABI sceVideoOutLatencyControlWaitBeforeInput(int handle, const void* input) try {
+    if (input == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     if (!VideoOutDriver::Get().IsOpen(handle)) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
+    std::uint8_t probe = 0;
+    if (!GuestCopyIn_nid_no_patch(&probe, input, sizeof(probe))) GuestFault_nid_no_patch(__func__);
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -464,9 +480,7 @@ int APS5_VABI sceVideoOutLatencyControlWaitBeforeInput(int handle) try {
 
 int APS5_VABI sceVideoOutLatencyMeasureSetStartPoint(int handle, uint32_t point) try {
     (void)point;
-    if (!VideoOutDriver::Get().IsOpen(handle)) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -479,7 +493,8 @@ int APS5_VABI sceVideoOutColorSettingsSetGamma(VideoOutColorSettings* settings, 
     if (!std::isfinite(gamma) || gamma < 0.1f || gamma > 2.0f) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
-    const bool copied = GuestCopyOut_nid_no_patch(&settings->gamma, &gamma, sizeof(gamma));
+    static_assert(offsetof(VideoOutColorSettings, gamma) == 0);
+    const bool copied = GuestCopyOut_nid_no_patch(settings, &gamma, sizeof(gamma));
     if (!copied) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
@@ -520,7 +535,13 @@ int APS5_VABI sceVideoOutColorSpaceConversionSettingsSetSdrToHdrConversion(Video
     if (settings == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
-    const bool writable = GuestWritable_nid_no_patch(settings, sizeof(VideoOutColorSpaceConversionSettings));
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        GuestArena::HostWrite guard(settings, sizeof(VideoOutColorSpaceConversionSettings));
+        writable = guard.Open() && GuestWritable_nid_no_patch(settings, sizeof(VideoOutColorSpaceConversionSettings));
+    }
+    errno = savedErrno;
     if (!writable) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
@@ -573,10 +594,8 @@ int APS5_VABI sceVideoOutAdjustColorSpaceConversion_(int handle, const VideoOutC
 }
 
 int APS5_VABI sceVideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option) try {
-    auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (VideoOutDriver::Get().GetConfig(handle) == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     (void)space;
     (void)option;
     return 0;
@@ -586,9 +605,7 @@ int APS5_VABI sceVideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_
 
 int APS5_VABI sceVideoOutVrrUnpegFromFixedRate(int handle) try {
     if (handle == -1) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (VideoOutDriver::Get().GetConfig(handle) == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -596,9 +613,7 @@ int APS5_VABI sceVideoOutVrrUnpegFromFixedRate(int handle) try {
 
 int APS5_VABI sceVideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t arg2) try {
     if (handle == -1) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (VideoOutDriver::Get().GetConfig(handle) == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (arg1 != 0 || arg2 != 0) {
         throw std::runtime_error(std::string(__func__) + ": unknown arguments " + std::to_string(arg1) + ", " + std::to_string(arg2));
     }

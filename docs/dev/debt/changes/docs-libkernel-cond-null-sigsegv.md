@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_cond_init, pthread_cond_wait, pthread_cond_timedwait, pthread_cond_reltimedwait_np, pthread_cond_signal, pthread_cond_broadcast]
+
+- [pthread_cond_init, pthread_cond_wait, pthread_cond_timedwait, pthread_cond_reltimedwait_np, pthread_cond_signal, pthread_cond_broadcast](../../../core/libs/prx/libkernel/Pthread/Posix/Cond.cpp) (libkernel) - title processes, simultaneous null pointers and the order of mixed errors are unmeasured. Non-null condition and mutex pointers are not probed. `pthread_cond_timedwait` copies the deadline once and returns `EINVAL` for a null, unreadable or malformed deadline before checking the objects. The null deadline and `tv_nsec` checks follow FreeBSD 11.4. In [two 11.60 payload runs](https://github.com/boykopovar/AnyPS5/pull/33156#issuecomment-8102854602) with assumed prototypes, all three waits raised signal 11 with either a null condition or a null mutex. The waits report a guest fault in those cases, as do init, signal, broadcast and destroy for a null condition.

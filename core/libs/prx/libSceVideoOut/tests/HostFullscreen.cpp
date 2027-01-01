@@ -213,6 +213,16 @@ static void ParseTest() {
     Require(multilineWarning.find('\r') == std::string::npos && multilineWarning.find('\n') == std::string::npos, "the warning contained raw line breaks");
 }
 
+static void WindowSizeParseTest() {
+    Require(ParseHostWindowSize("1920x1080") == HostWindowSize{1920, 1080}, "1920x1080 was not parsed");
+    Require(ParseHostWindowSize("1x1") == HostWindowSize{1, 1}, "1x1 was not parsed");
+    Require(ParseHostWindowSize("16384x16384") == HostWindowSize{16384, 16384}, "the largest size was refused");
+    for (const char* invalid : {"", "1920", "x1080", "1920x", "0x1080", "1920x0", "1920X1080", " 1920x1080", "1920x1080 ", "+1920x1080", "-1x5", "16385x100", "1920x1080x1", "99999999999x1", "1920,1080"}) {
+        Require(!ParseHostWindowSize(invalid).has_value(), (std::string("an invalid window size was accepted: ") + invalid).c_str());
+    }
+    Require(!ParseHostWindowSize(nullptr).has_value(), "unset was accepted as a window size");
+}
+
 static bool Borderless(const DisplayWindow& window) {
     return (SDL_GetWindowFlags(window.Handle()) & SDL_WINDOW_BORDERLESS) != 0;
 }
@@ -234,8 +244,14 @@ static bool DisplayRequired() {
 }
 
 static bool SkipsWithoutDisplay(const std::string& reason, bool required) {
+    const bool missingVulkanLoader =
+        reason.starts_with("DisplayWindow: Failed loading ") &&
+        (reason.find("vulkan-1.dll") != std::string::npos ||
+         reason.find("libvulkan.1.dylib") != std::string::npos ||
+         reason.find("libvulkan.so.1") != std::string::npos);
     return !required && (reason.find("Vulkan support") != std::string::npos ||
-                         reason.find("doesn't implement the VK_KHR_surface extension") != std::string::npos);
+                         reason.find("doesn't implement the VK_KHR_surface extension") != std::string::npos ||
+                         missingVulkanLoader);
 }
 
 static void SkipPolicyTest() {
@@ -245,11 +261,18 @@ static void SkipPolicyTest() {
     const std::string noSurface = "DisplayWindow: Installed Vulkan doesn't implement the VK_KHR_surface extension";
     Require(SkipsWithoutDisplay(noSurface, false), "a Vulkan driver without surface support did not skip");
     Require(!SkipsWithoutDisplay(noSurface, true), "a Vulkan driver without surface support skipped although a display was required");
-    for (const char* unexpected : {"DisplayWindow: failed to decode icon0.png", "DisplayWindow: initial window extent is smaller than the minimum", "SetWindowSubclass failed", ""}) {
+
+    for (const char* missingLoader : {
+             "DisplayWindow: Failed loading vulkan-1.dll: The specified module could not be found.",
+             "DisplayWindow: Failed loading libvulkan.1.dylib: image not found",
+             "DisplayWindow: Failed loading libvulkan.so.1: cannot open shared object file"}) {
+        Require(SkipsWithoutDisplay(missingLoader, false), "a missing Vulkan loader did not skip");
+        Require(!SkipsWithoutDisplay(missingLoader, true), "a missing Vulkan loader skipped although a display was required");
+    }
+    for (const char* unexpected : {"DisplayWindow: failed to decode icon0.png", "DisplayWindow: initial window extent is smaller than the minimum", "SetWindowSubclass failed", "unrelated error mentioning vulkan-1.dll", ""}) {
         Require(!SkipsWithoutDisplay(unexpected, false), (std::string("an unexpected failure was skipped: ") + unexpected).c_str());
     }
 }
-
 static std::filesystem::path OwnDirectory() {
     const auto base = std::filesystem::temp_directory_path();
     for (int attempt = 0; attempt < 100; ++attempt) {
@@ -473,6 +496,64 @@ static int WaylandWindowTest(bool expectTimeout) {
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     return 0;
 }
+
+static bool ReachesSize(const DisplayWindow& window, HostWindowSize wanted) {
+    constexpr auto AnswerTime = std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + AnswerTime;
+    for (;;) {
+        SDL_PumpEvents();
+        HostWindowSize size;
+        SDL_GetWindowSize(window.Handle(), &size.width, &size.height);
+        if (size == wanted) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        SDL_Delay(1);
+    }
+}
+
+static int WaylandBorderlessTest() {
+    OwnedDirectory owned;
+    Require(SDL_InitSubSystem(SDL_INIT_VIDEO) == 0, SDL_GetError());
+    {
+        DisplayWindow window;
+        window.Ensure(640, 360);
+        HostWindowSize before;
+        SDL_GetWindowSize(window.Handle(), &before.width, &before.height);
+        SDL_Rect display{};
+        Require(SDL_GetDisplayBounds(SDL_GetWindowDisplayIndex(window.Handle()), &display) == 0, SDL_GetError());
+        window.ToggleBorderless();
+        Require(Fullscreen(window), "F2 did not ask the compositor for a fullscreen window");
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F2 did not size the window to its display");
+        window.ToggleBorderless();
+        Require(!Fullscreen(window), "leaving borderless kept the window fullscreen");
+        Require(ReachesSize(window, before), "leaving borderless did not restore the windowed size");
+        window.ToggleBorderless();
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "a second F2 did not size the window to its display");
+        SDL_SetWindowTitle(window.Handle(), "leave fullscreen");
+        Require(ReachesSize(window, before) && !Fullscreen(window), "the compositor did not end the fullscreen window");
+        window.ToggleBorderless();
+        Require(Fullscreen(window), "F2 did nothing after the compositor had ended the fullscreen window");
+        window.ToggleBorderless();
+        Require(!Fullscreen(window), "leaving borderless after the compositor had ended it once kept the window fullscreen");
+        Require(ReachesSize(window, before), "leaving borderless after the compositor had ended it once did not restore the windowed size");
+        window.ToggleBorderless();
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F2 before F11 did not size the window to its display");
+        SDL_SetWindowTitle(window.Handle(), "answer late");
+        window.ToggleFullscreen();
+        Require(Fullscreen(window), "F11 in borderless did not go to fullscreen");
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F11 in borderless did not keep the window at the size of its display");
+        window.ToggleFullscreen();
+        Require(!Fullscreen(window), "a second F11 did not leave fullscreen");
+        Require(ReachesSize(window, before), "F2, F11 and F11 did not bring the window back to its size");
+        window.ToggleFullscreen();
+        Require(ReachesSize(window, HostWindowSize{display.w, display.h}), "F11 did not size the window to its display");
+        window.ToggleBorderless();
+        Require(Fullscreen(window), "F2 in fullscreen did not keep the display covered");
+        window.ToggleBorderless();
+        Require(!Fullscreen(window) && ReachesSize(window, before), "F11, F2 and F2 did not bring the window back to its size");
+    }
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return 0;
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -481,10 +562,12 @@ int main(int argc, char** argv) {
 #ifdef __linux__
     if (argc > 1 && std::strcmp(argv[1], "server-decoration") == 0) return WaylandWindowTest(false);
     if (argc > 1 && std::strcmp(argv[1], "configure-timeout") == 0) return WaylandWindowTest(true);
+    if (argc > 1 && std::strcmp(argv[1], "borderless") == 0) return WaylandBorderlessTest();
     if (argc > 1 && std::strcmp(argv[1], "libdecor-configure") == 0) return WaylandWindowTest(false);
     if (argc > 1 && std::strcmp(argv[1], "libdecor-retry") == 0) return WaylandWindowTest(false);
 #endif
     ParseTest();
+    WindowSizeParseTest();
     Require(WindowModeStartsBorderless("borderless") && !WindowModeStartsBorderless(nullptr), "ANYPS5_WINDOW_MODE=borderless was not recognised");
     for (const char* other : {"", "windowed", "1", "0", "Borderless", "borderless ", "yes"}) {
         Require(!WindowModeStartsBorderless(other), (std::string("a window mode other than borderless started borderless: ") + other).c_str());

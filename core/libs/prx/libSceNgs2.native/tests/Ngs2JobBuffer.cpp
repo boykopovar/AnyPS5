@@ -15,7 +15,7 @@ static constexpr bool Ps4Library = true;
 static constexpr bool Ps4Library = false;
 #endif
 
-enum class Update { Play, Start, Pause, Kill, Volume, Matrix, Combined, Pitch, Gain, PlayStop, StopPlay, PauseResume, KillPlay, PlayKill, PlayPause, StopResume, LongPause, Mute, SelectMatrix, Over, Odd, OddPatch, Shift, ExternalShift, UnchangedShift };
+enum class Update { Play, Start, Pause, Kill, Volume, Matrix, Combined, Pitch, Gain, GainRamp, PlayStop, StopPlay, PauseResume, KillPlay, PlayKill, PlayPause, StopResume, LongPause, Mute, SelectMatrix, Over, Odd, OddPatch, Shift, ExternalShift, UnchangedShift };
 struct BufferedState {
     std::uintptr_t voice;
     std::uintptr_t master;
@@ -159,6 +159,7 @@ static int APS5_VABI UpdatePeer(Ngs2UserFxProcessContext* context) {
                 WorkerEvent(state, second);
                 break;
             }
+            case Update::GainRamp:
             case Update::Gain:
                 Control(state.master, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 0.25f, 0.5f});
                 break;
@@ -232,6 +233,8 @@ static void TestBuffer(Update update, bool custom, bool commands, unsigned order
         Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 1, &level});
         if (update != Update::SelectMatrix) Control(voice, SCE_NGS2_VOICE_PARAM_PORT_MATRIX, Ngs2VoicePortMatrixParam{{}, 0, 0});
     }
+    if (update == Update::GainRamp)
+        Control(master, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 0.5f, 1.0f});
     BufferedState state{voice, master, update, commands, custom};
     Control(sender, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
             Ngs2SubmixerVoiceUserFxParam{{}, UpdatePeer, reinterpret_cast<std::uintptr_t>(&state), 0, 0});
@@ -291,6 +294,10 @@ static void TestBuffer(Update update, bool custom, bool commands, unsigned order
             const float target = update == Update::Mute ? 0.0f : update == Update::Volume ? 0.25f : update == Update::Matrix || update == Update::SelectMatrix ? 0.5f : update == Update::Combined ? 0.125f : 1.0f;
             expected *= grain == 0 ? 1.0f : grain == 1 ? 1.0f + (target - 1.0f) * static_cast<float>(i) / grainFrames : target;
             if (update == Update::Gain && grain > 0) expected *= 0.25f;
+            if (update == Update::GainRamp) {
+                const float level = grain == 1 ? 0.5f - 0.25f * static_cast<float>(i) / grainFrames : grain == 0 ? 0.5f : 0.25f;
+                expected *= level;
+            }
             if (std::fabs(samples[i] - expected) > 1.0e-7f) std::fprintf(stderr,
                 "update=%u custom=%d commands=%d order=%u frames=%u grain=%u sample=%u actual=%g expected=%g\n",
                 static_cast<unsigned>(update), custom, commands, order, grainFrames, grain, i, samples[i], expected);
@@ -550,6 +557,51 @@ static void TestCaptureValidation() {
     ResetBuffers(firstBuffer);
 }
 
+struct QueriedShape {
+    std::uint32_t channels;
+    std::uint32_t levels;
+    bool operator==(const QueriedShape&) const = default;
+};
+
+static QueriedShape QueryShape(std::uintptr_t voice) {
+    Ngs2VoiceChannelsInfo channels{};
+    Require(sceNgs2VoiceQueryInfo(voice, SCE_NGS2_VOICE_INFO_CHANNELS, &channels, sizeof(channels)) == SCE_NGS2_OK);
+    Ngs2VoiceMatrixInfo matrix{};
+    Require(sceNgs2VoiceGetMatrixInfo(voice, 0, &matrix, sizeof(matrix)) == SCE_NGS2_OK);
+    return {channels.num_channels, matrix.num_levels};
+}
+
+static void TestBufferedSetupQueries() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto cleared = Voice(CreateRack(setup.system, SCE_NGS2_RACK_ID_SUBMIXER));
+    const auto refilled = Voice(CreateRack(setup.system, SCE_NGS2_RACK_ID_SUBMIXER));
+    const std::array<float, 4> levels{0.5f, 0.25f, 0.125f, 1.0f};
+    for (const auto voice : {cleared, refilled}) {
+        Control(voice, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+        Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 4, levels.data()});
+    }
+    QueriedShape pendingCleared{}, pendingRefilled{};
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        Control(cleared, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 2, levels.data()});
+        Control(cleared, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 1, 0});
+        Control(refilled, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 1, 0});
+        Control(refilled, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 3, levels.data()});
+        pendingCleared = QueryShape(cleared);
+        pendingRefilled = QueryShape(refilled);
+    };
+    RenderGrain(setup.system);
+    Require((pendingCleared == QueriedShape{1, 0}));
+    Require((pendingRefilled == QueriedShape{1, 3}));
+    RenderGrain(setup.system);
+    Require(QueryShape(cleared) == pendingCleared);
+    Require(QueryShape(refilled) == pendingRefilled);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static int AddNoBlocks(std::uintptr_t voice, std::uint32_t flags) {
     const Ngs2WaveformBlock unused{};
     Ngs2SamplerVoiceWaveformBlocksParam param{{sizeof(param), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS}, &unused, flags, 0, &unused};
@@ -596,6 +648,33 @@ static void TestBufferedWaveformCodes() {
     Require(Flags(ignored) == 0);
     for (unsigned grain = 0; grain < 3; ++grain) RenderGrain(setup.system);
     Require(Flags(leading) == (playing | SCE_NGS2_VOICE_STATE_FLAG_EMPTY) && Flags(reopened) == (playing | SCE_NGS2_VOICE_STATE_FLAG_EMPTY) && Flags(never) == 0);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
+static std::pair<std::uint32_t, std::uint32_t> ActiveWork(std::uintptr_t rack) {
+    Ngs2RackInfo info{};
+    Require(sceNgs2RackGetInfo(rack, &info, sizeof(info)) == SCE_NGS2_OK);
+    return {info.active_voice_count, info.active_channel_work_count};
+}
+
+static void TestBufferedSetupRackInfo() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto rack = CreateRack(setup.system, SCE_NGS2_RACK_ID_SUBMIXER);
+    const auto voice = Voice(rack);
+    std::pair<std::uint32_t, std::uint32_t> pending{};
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        Control(voice, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        pending = ActiveWork(rack);
+    };
+    RenderGrain(setup.system);
+    Require((pending == std::pair<std::uint32_t, std::uint32_t>{1, 2}));
+    RenderGrain(setup.system);
+    Require(ActiveWork(rack) == pending);
     Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
     ResetBuffers(firstBuffer);
 }
@@ -663,6 +742,46 @@ static void TestBufferedSamplerFilter() {
     ResetBuffers(firstBuffer);
 }
 
+static float PortVolume(std::uintptr_t voice) {
+    Ngs2VoicePortInfo info{};
+    Require(sceNgs2VoiceGetPortInfo(voice, 0, &info, sizeof(info)) == SCE_NGS2_OK);
+    return info.volume;
+}
+
+static int RunVolumePlayVolume(std::uintptr_t voice) {
+    std::array<Ngs2VoiceCommand, 3> commands{};
+    commands[0].id = 6;
+    commands[0].type = 1;
+    commands[0].value.f = 0.5f;
+    commands[1].id = 2;
+    commands[1].type = 4;
+    commands[1].value.u = SCE_NGS2_VOICE_EVENT_PLAY;
+    commands[2] = commands[0];
+    commands[2].value.f = 0.25f;
+    return sceNgs2VoiceRunCommands(voice, commands.data(), commands.size());
+}
+
+static void TestBufferedCommandsKeepEarlierOnes() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto immediate = Sampler(setup.system, false);
+    const auto buffered = Sampler(setup.system, false);
+    Require(RunVolumePlayVolume(immediate) == static_cast<int>(SCE_NGS2_ERROR_INVALID_VOICE_ACCESS));
+    Require(PortVolume(immediate) == 0.5f && Flags(immediate) == 0);
+    int result = SCE_NGS2_OK;
+    peer.action = [&](unsigned tick) {
+        if (tick == 0) result = RunVolumePlayVolume(buffered);
+    };
+    RenderGrain(setup.system);
+    Require(result == static_cast<int>(SCE_NGS2_ERROR_INVALID_VOICE_ACCESS));
+    Require(PortVolume(buffered) == 0.5f);
+    RenderGrain(setup.system);
+    Require(PortVolume(buffered) == 0.5f && Flags(buffered) == 0);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static void TestBufferedAppendAfterDrain() {
     const auto firstBuffer = usedBuffers;
     std::array<std::int16_t, 64> pcm{};
@@ -687,6 +806,48 @@ static void TestBufferedAppendAfterDrain() {
     Require(Flags(voice) == waiting);
     Ngs2VoicePortInfo info{};
     Require(sceNgs2VoiceGetPortInfo(voice, 0, &info, sizeof(info)) == SCE_NGS2_OK && info.volume == 0.5f && info.dest_handle == setup.master);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
+static void TestBufferedStereoAppend() {
+    const auto firstBuffer = usedBuffers;
+    std::array<std::int16_t, 32> pcm{};
+    pcm.fill(1000);
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto drained = Sampler(setup.system, false);
+    const auto reset = Sampler(setup.system, false);
+    const auto reconfigured = Sampler(setup.system, false);
+    const Ngs2SamplerVoiceSetupParam stereo{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}};
+    for (const auto voice : {drained, reset, reconfigured}) {
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, stereo);
+        const auto flags = voice == drained ? SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE : 0u;
+        Require(AddBlocks(voice, pcm.data(), flags, {0, sizeof(pcm), 0, 0, 16, 0, 0}) == SCE_NGS2_OK);
+    }
+    Patch(drained, setup.master);
+    Event(drained, SCE_NGS2_VOICE_EVENT_PLAY);
+    peer.action = [&](unsigned tick) {
+        if (tick != 1) return;
+        const auto append = [&](std::uintptr_t voice) {
+            return AddBlocks(voice, pcm.data(), SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND, {0, 4, 0, 0, 1, 0, 0});
+        };
+        unsigned accepted = 0;
+        ExpectRejected<std::invalid_argument>(accepted, "a stereo append after drain", [&] { append(drained); });
+        Control(drained, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{});
+        ExpectRejected<std::invalid_argument>(accepted, "a stereo append after an empty setup", [&] { append(drained); });
+        Require(accepted == 0);
+        Require(AddNoBlocks(reset, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET | SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE) == SCE_NGS2_OK);
+        Control(reconfigured, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, stereo);
+        for (const auto voice : {reset, reconfigured}) {
+            Require(append(voice) == SCE_NGS2_OK);
+            Patch(voice, setup.master);
+            Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        }
+    };
+    Require(RenderEnergy(setup.system) > 0.0f && (Flags(drained) & SCE_NGS2_VOICE_STATE_FLAG_EMPTY) != 0);
+    for (unsigned grain = 0; grain < 3; ++grain) Require(RenderEnergy(setup.system) == 0.0f);
+    Require(peer.tick == 4 && Flags(reset) == 0 && Flags(reconfigured) == 0);
     Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
     ResetBuffers(firstBuffer);
 }
@@ -718,6 +879,51 @@ static void TestEmptySetupPort() {
         RequirePort(configured, setup.master, 0.25f);
         RequirePort(bare, 0, 1.0f);
     }
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
+static std::uint32_t MatrixLevelCount(std::uintptr_t voice) {
+    Ngs2VoiceMatrixInfo info{};
+    Require(sceNgs2VoiceGetMatrixInfo(voice, 0, &info, sizeof(info)) == SCE_NGS2_OK);
+    return info.num_levels;
+}
+
+static void TestBufferedEmptyMatrixLevels() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto controlled = Sampler(setup.system, false);
+    const auto commanded = Sampler(setup.system, false);
+    const float level = 0.5f;
+    for (const auto voice : {controlled, commanded}) {
+        Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 1, &level});
+        Require(MatrixLevelCount(voice) == 1);
+    }
+    unsigned accepted = 0;
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        try {
+            Control(controlled, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 0, &level});
+            ++accepted;
+        } catch (const std::invalid_argument&) {
+        }
+        Ngs2VoiceCommand command{};
+        command.id = 5;
+        command.type = 0x11;
+        command.count = 0;
+        command.value.levels = &level;
+        try {
+            Require(sceNgs2VoiceRunCommands(commanded, &command, 1) == SCE_NGS2_OK);
+            ++accepted;
+        } catch (const std::invalid_argument&) {
+        }
+    };
+    RenderGrain(setup.system);
+    Require(accepted == 2);
+    for (const auto voice : {controlled, commanded}) Require(MatrixLevelCount(voice) == 0);
+    RenderGrain(setup.system);
+    for (const auto voice : {controlled, commanded}) Require(MatrixLevelCount(voice) == 0);
     Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
     ResetBuffers(firstBuffer);
 }
@@ -833,6 +1039,262 @@ static void TestBlockQueueRace() {
     ResetBuffers(firstBuffer);
 }
 
+static int APS5_VABI SubmitPcmReset(std::uintptr_t handle, Ngs2JobHandler handler, void* context, std::uint32_t count) {
+    auto& manager = *reinterpret_cast<RaceManager*>(handle);
+    if (!manager.started && manager.control) {
+        manager.started = true;
+        manager.control();
+    }
+    return RaceSubmit(handle, handler, context, count);
+}
+
+static void TestScheduledPcmReset() {
+    const auto firstBuffer = usedBuffers;
+    RaceManager manager{{{}, 2}, {}, false};
+    Ngs2JobSchedulerOption scheduler{};
+    scheduler.size = sizeof(scheduler);
+    scheduler.user_data = reinterpret_cast<std::uintptr_t>(&manager);
+    scheduler.query_handler = Query;
+    scheduler.init_handler = Initialize;
+    scheduler.destroy_handler = RaceDestroy;
+    scheduler.submit_handler = SubmitPcmReset;
+    scheduler.flush_handler = RaceComplete;
+    scheduler.join_handler = RaceComplete;
+    scheduler.num_workers = 2;
+    scheduler.max_jobs = 16;
+    PeerAction peer{[](unsigned) {}};
+    const auto setup = CreatePeerSystem(peer, &scheduler);
+    const auto queued = MonoSampler(setup.system);
+    const auto playing = MonoSampler(setup.system);
+    std::array<std::int16_t, 512> silence{};
+    for (const auto voice : {queued, playing}) {
+        Require(AddBlocks(voice, silence.data(), 0, {0, sizeof(silence), 0, 0, silence.size(), 0, 0}) == SCE_NGS2_OK);
+        Patch(voice, setup.master);
+    }
+    Event(playing, SCE_NGS2_VOICE_EVENT_PLAY);
+    RenderGrain(setup.system);
+    Ngs2SamplerVoiceState state{};
+    Require(sceNgs2VoiceGetState(playing, &state.voice_state, sizeof(state)) == SCE_NGS2_OK && state.num_decoded_samples == 64);
+    std::array<std::int16_t, 200> pcm{};
+    for (unsigned i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::int16_t>(1000 + i);
+    const Ngs2WaveformBlock blocks[] = {{0, 200, 2, 0, 200, 0, 0}, {200, 200, 0, 0, 100, 0, 0}};
+    const std::array<std::int16_t, 200> replay{};
+    const auto reset = [&](std::uintptr_t voice, const std::int16_t* data) {
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+                Ngs2SamplerVoiceWaveformBlocksParam{{}, data, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET, 2, blocks});
+    };
+    manager.control = [&] {
+        unsigned accepted = 0;
+        reset(queued, pcm.data());
+        const auto resetPlaying = [&] { reset(playing, replay.data()); };
+        ExpectRejected<std::invalid_argument>(accepted, "a short loop with an inherited PCM cursor", resetPlaying);
+        Event(playing, SCE_NGS2_VOICE_EVENT_PLAY);
+        Event(playing, SCE_NGS2_VOICE_EVENT_KILL);
+        ExpectRejected<std::invalid_argument>(accepted, "a short loop after a cancelled replay", resetPlaying);
+        Require(accepted == 0);
+        Event(playing, SCE_NGS2_VOICE_EVENT_PLAY);
+        resetPlaying();
+        Event(queued, SCE_NGS2_VOICE_EVENT_PLAY);
+    };
+    RenderGrain(setup.system);
+    Require(manager.started);
+    std::array<float, 64> samples{};
+    const Ngs2RenderBufferInfo output{samples.data(), sizeof(samples), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+    for (unsigned grain = 0; grain < 4; ++grain) {
+        Require(sceNgs2SystemRender(setup.system, &output, 1) == SCE_NGS2_OK);
+        if (grain == 0) {
+            Require(sceNgs2VoiceGetState(playing, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+            Require(state.num_decoded_samples == samples.size() && state.waveform_data == replay.data() + samples.size());
+        }
+        for (unsigned i = 0; i < samples.size(); ++i) {
+            const auto frame = grain * samples.size() + i;
+            const auto expected = frame < 3 ? 0 : pcm[frame < 103 ? frame - 3 : frame - 103];
+            Require(samples[i] == expected / 32768.0f);
+        }
+    }
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
+struct ControlledRun {
+    std::vector<float> samples;
+    std::vector<std::uint32_t> flags;
+    bool operator==(const ControlledRun&) const = default;
+};
+
+template <typename TBuild>
+static ControlledRun RunControls(bool duringRender, unsigned grains, TBuild build) {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto [voice, control] = build(setup);
+    ControlledRun run;
+    unsigned refused = 0;
+    const auto send = [&](unsigned tick) {
+        try {
+            control(tick);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "NGS2 control sent during grain %u: %s\n", tick, error.what());
+            ++refused;
+        }
+    };
+    peer.action = [&](unsigned tick) { if (duringRender) send(tick); };
+    for (unsigned grain = 0; grain < grains; ++grain) {
+        std::array<float, 64> samples{};
+        const Ngs2RenderBufferInfo output{samples.data(), sizeof(samples), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+        Require(sceNgs2SystemRender(setup.system, &output, 1) == SCE_NGS2_OK);
+        run.samples.insert(run.samples.end(), samples.begin(), samples.end());
+        std::uint32_t flags = 0;
+        Require(sceNgs2VoiceGetStateFlags(voice, &flags) == SCE_NGS2_OK);
+        run.flags.push_back(flags);
+        if (!duringRender) send(grain);
+    }
+    Require(refused == 0 && sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+    return run;
+}
+
+static void TestBufferedReverbControls() {
+    static const auto pcm = [] {
+        std::array<std::int16_t, 64> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) values[i] = static_cast<std::int16_t>((i * 7919 % 4001) * 4 - 8000);
+        return values;
+    }();
+    const auto build = [](const PeerSystem& setup) {
+        const auto source = MonoSampler(setup.system);
+        const auto reverb = Voice(CreateRack(setup.system, SCE_NGS2_RACK_ID_REVERB));
+        Control(reverb, SCE_NGS2_REVERB_VOICE_PARAM_SETUP, Ngs2ReverbVoiceSetupParam{{}, 1, 1, 0});
+        Patch(reverb, setup.master);
+        Patch(source, reverb);
+        Require(AddBlocks(source, pcm.data(), 0, {0, sizeof(pcm), 0xffffffffu, 0, 64, 0, 0}) == SCE_NGS2_OK);
+        Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+        const auto control = [reverb](unsigned tick) {
+            Ngs2ReverbI3DL2Param room{};
+            room.wet = tick < 12 ? 0.75f : 0.25f;
+            room.dry = 0.5f;
+            room.decay_time = 1.5f;
+            room.decay_hf_ratio = 0.8f;
+            room.reflections_delay = 0.001f;
+            room.reverb_delay = 0.002f;
+            room.diffusion = room.density = 100.0f;
+            room.hf_reference = 5000.0f;
+            switch (tick) {
+                case 0:
+                    Control(reverb, SCE_NGS2_REVERB_VOICE_PARAM_I3DL2, Ngs2ReverbVoiceI3DL2Param{{}, room});
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY);
+                    break;
+                case 12: Control(reverb, SCE_NGS2_REVERB_VOICE_PARAM_I3DL2, Ngs2ReverbVoiceI3DL2Param{{}, room}); break;
+                case 16: Event(reverb, SCE_NGS2_VOICE_EVENT_PAUSE); break;
+                case 18: Event(reverb, SCE_NGS2_VOICE_EVENT_RESUME); break;
+                case 22: Event(reverb, SCE_NGS2_VOICE_EVENT_STOP_IMM); break;
+                case 24: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 36: Event(reverb, SCE_NGS2_VOICE_EVENT_STOP); break;
+                case 38: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 46:
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY);
+                    break;
+                case 54:
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_STOP);
+                    break;
+                case 58: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 66: Event(reverb, SCE_NGS2_VOICE_EVENT_PAUSE); break;
+                case 68: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 70: Event(reverb, SCE_NGS2_VOICE_EVENT_RESUME); break;
+                default: break;
+            }
+        };
+        return std::pair{reverb, control};
+    };
+    const auto between = RunControls(false, 76, build);
+    const auto during = RunControls(true, 76, build);
+    Require(std::any_of(between.samples.begin(), between.samples.end(), [](float sample) { return sample != 0.0f; }));
+    Require(during.samples == between.samples);
+    const auto killAndPlay = [&](const PeerSystem& setup) {
+        const auto [voice, control] = build(setup);
+        return std::pair{voice, [voice, control](unsigned tick) {
+            if (tick == 0) control(tick);
+            if (tick != 20) return;
+            Event(voice, SCE_NGS2_VOICE_EVENT_KILL);
+            Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        }};
+    };
+    const auto killedBetween = RunControls(false, 40, killAndPlay);
+    const auto killedDuring = RunControls(true, 40, killAndPlay);
+    Require(std::equal(killedDuring.samples.begin() + 21 * 64, killedDuring.samples.end(), killedBetween.samples.begin() + 21 * 64));
+    const auto killed = RunControls(true, 6, [&](const PeerSystem& setup) {
+        const auto [voice, control] = build(setup);
+        return std::pair{voice, [voice, control](unsigned tick) {
+            if (tick == 0) control(tick);
+            if (tick == 4) Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+            if (tick == 2) Event(voice, SCE_NGS2_VOICE_EVENT_KILL);
+        }};
+    });
+    Require((killed.flags[1] & SCE_NGS2_VOICE_STATE_FLAG_INUSE) != 0 && killed.flags[3] == 0 && (killed.flags[5] & SCE_NGS2_VOICE_STATE_FLAG_INUSE) != 0);
+    Require(std::any_of(killed.samples.end() - 64, killed.samples.end(), [](float sample) { return sample != 0.0f; }));
+}
+
+static void TestBufferedExitLoop() {
+    static const auto pcm = [] {
+        std::array<std::int16_t, 192> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) values[i] = static_cast<std::int16_t>(i < 64 ? 4000 + i : 8000 + i);
+        return values;
+    }();
+    const auto build = [](const PeerSystem& setup) {
+        const auto voice = MonoSampler(setup.system);
+        Patch(voice, setup.master);
+        const std::array<Ngs2WaveformBlock, 2> blocks{{{0, 128, 0xffffffffu, 0, 64, 0, 0}, {128, 256, 0, 0, 128, 0, 0}}};
+        const Ngs2SamplerVoiceWaveformBlocksParam param{{sizeof(param), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS}, pcm.data(), 0, 2, blocks.data()};
+        Require(sceNgs2VoiceControl(voice, &param.header) == SCE_NGS2_OK);
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        return std::pair{voice, [voice](unsigned tick) {
+            const Ngs2VoiceParamHeader exitLoop{sizeof(Ngs2VoiceParamHeader), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP};
+            if (tick == 3) Require(sceNgs2VoiceControl(voice, &exitLoop) == SCE_NGS2_OK);
+        }};
+    };
+    const auto between = RunControls(false, 10, build);
+    const auto during = RunControls(true, 10, build);
+    Require(between.samples[5 * 64 + 32] > between.samples[3 * 64 + 32] && between.flags.back() == 0);
+    Require(during == between);
+}
+
+static void TestExitLoopSkipsSinglePassBlock() {
+    static const auto pcm = [] {
+        std::array<std::int16_t, 320> values{};
+        std::fill_n(values.begin(), 128, 4000);
+        std::fill_n(values.begin() + 128, 64, 8000);
+        std::fill_n(values.begin() + 192, 128, 12000);
+        return values;
+    }();
+    const auto run = [](bool buffered, std::uint32_t passes) {
+        return RunControls(buffered, 8, [passes](const PeerSystem& setup) {
+            const auto voice = MonoSampler(setup.system);
+            Patch(voice, setup.master);
+            const std::array<Ngs2WaveformBlock, 3> blocks{{
+                {0, 256, passes, 0, 128, 0, 0},
+                {256, 128, UINT32_MAX, 0, 64, 0, 0},
+                {384, 256, 0, 0, 128, 0, 0},
+            }};
+            Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+                Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 3, blocks.data()});
+            Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+            return std::pair{voice, [voice](unsigned tick) {
+                if (tick != 0) return;
+                const Ngs2VoiceParamHeader exitLoop{sizeof(Ngs2VoiceParamHeader), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP};
+                Require(sceNgs2VoiceControl(voice, &exitLoop) == SCE_NGS2_OK);
+            }};
+        });
+    };
+    const auto reference = run(false, 0);
+    Require(reference.samples[3 * 64 + 32] > reference.samples[2 * 64 + 32] && reference.flags.back() == 0);
+    for (bool buffered : {false, true}) {
+        Require(run(buffered, 1) == reference);
+        const auto twoPass = run(buffered, 2);
+        Require(twoPass.samples[2 * 64 + 32] == reference.samples[2 * 64 + 32] && twoPass.flags.back() != 0);
+    }
+}
+
 static void TestPortVolumeOver() {
     for (bool custom : {false, true}) for (bool commands : {false, true}) for (unsigned order = 0; order < 3; ++order) TestBuffer(Update::Over, custom, commands, order, 64);
 }
@@ -840,7 +1302,7 @@ static void TestPortVolumeOver() {
 int main(int argc, char** argv) {
     if (argc > 1) {
         const std::pair<const char*, void (*)()> scenarios[] = {{"over", TestPortVolumeOver}, {"validation", TestCaptureValidation}, {"filter", TestBufferedSamplerFilter}, {"drained", TestBufferedAppendAfterDrain},
-            {"emptysetup", TestEmptySetupPort}, {"destroyed", TestPendingPatchDestroyedDest}, {"race", TestBlockQueueRace}};
+            {"stereoappend", TestBufferedStereoAppend}, {"emptysetup", TestEmptySetupPort}, {"destroyed", TestPendingPatchDestroyedDest}, {"race", TestBlockQueueRace}, {"pcmreset", TestScheduledPcmReset}};
         for (const auto& [name, run] : scenarios) {
             if (std::strcmp(argv[1], name) != 0) continue;
             run();
@@ -863,6 +1325,10 @@ int main(int argc, char** argv) {
             TestBuffer(update, true, false, order, 64);
             cases += 2;
         }
+    }
+    if (!Ps4Library) {
+        for (unsigned order = 0; order < 3; ++order) TestBuffer(Update::GainRamp, false, false, order, 64);
+        cases += 3;
     }
     TestBuffer(Update::Combined, true, true, 2, 256);
     TestPortVolumeOver();
@@ -892,14 +1358,27 @@ int main(int argc, char** argv) {
     }
     TestBufferedSamplerSetup();
     ++cases;
+    TestBufferedSetupQueries();
+    ++cases;
+    TestBufferedReverbControls();
+    TestBufferedExitLoop();
+    TestExitLoopSkipsSinglePassBlock();
+    cases += 3;
     TestCaptureValidation();
     TestBufferedWaveformCodes();
+    TestBufferedSetupRackInfo();
+    ++cases;
     TestBufferedSamplerFilter();
     TestBufferedAppendAfterDrain();
+    if (!Ps4Library) { TestBufferedStereoAppend(); ++cases; }
     TestEmptySetupPort();
+    TestBufferedCommandsKeepEarlierOnes();
+    ++cases;
     TestPendingPatchDestroyedDest();
     TestBlockQueueRace();
-    cases += 7;
+    if (!Ps4Library) { TestScheduledPcmReset(); ++cases; }
+    TestBufferedEmptyMatrixLevels();
+    cases += 8;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
     return 0;
 }

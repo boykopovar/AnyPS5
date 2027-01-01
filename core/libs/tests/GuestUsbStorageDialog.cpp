@@ -4,7 +4,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <array>
+#include <barrier>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include "ProcessParametersFixture.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -12,6 +16,18 @@
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 constexpr int kStatusNone = 0;
 constexpr int kStatusInitialized = 1;
@@ -25,6 +41,47 @@ constexpr int kResultNone = static_cast<int>(0x80B80007);
 constexpr int kErrNotRunning = static_cast<int>(0x80B8000B);
 constexpr int kErrArgNull = static_cast<int>(0x80B8000D);
 constexpr int kResultUserCanceled = 1;
+
+void CheckConcurrentUsbDialogLifecycle(const UsbStorageDialogParam& param) {
+    const auto raceOpen = [&](auto operation) {
+        std::barrier start(2);
+        int opened = 0;
+        std::thread caller([&] {
+            start.arrive_and_wait();
+            opened = sceUsbStorageDialogOpen(&param);
+        });
+        start.arrive_and_wait();
+        const int other = operation();
+        caller.join();
+        return std::pair{opened, other};
+    };
+
+    for (int round = 0; round < 16; ++round) {
+        Require(sceUsbStorageDialogInitialize() == 0);
+        const auto [opened, terminated] = raceOpen(sceUsbStorageDialogTerminate);
+        Require(terminated == 0 && (opened == 0 || opened == kErrNotInitialized));
+        Require(sceUsbStorageDialogGetStatus() == kStatusNone);
+
+        Require(sceUsbStorageDialogInitialize() == 0);
+        const auto [first, second] = raceOpen([&] { return sceUsbStorageDialogOpen(&param); });
+        Require((first == 0 && second == kErrInvalidState) || (second == 0 && first == kErrInvalidState));
+        Require(sceUsbStorageDialogGetStatus() == kStatusRunning);
+
+        const auto [reopened, closed] = raceOpen(sceUsbStorageDialogClose);
+        Require(closed == 0);
+        UsbStorageDialogResult result{};
+        if (reopened == 0) {
+            Require(sceUsbStorageDialogGetStatus() == kStatusRunning);
+            Require(sceUsbStorageDialogGetResult(&result) == kErrNotFinished);
+        } else {
+            Require(reopened == kErrInvalidState);
+            Require(sceUsbStorageDialogGetStatus() == kStatusFinished);
+            Require(sceUsbStorageDialogGetResult(&result) == 0);
+            Require(result.result == kErrNotFinished && result.status == 0);
+        }
+        Require(sceUsbStorageDialogTerminate() == 0);
+    }
+}
 
 }
 
@@ -47,7 +104,7 @@ int main() {
 
     Require(sceUsbStorageDialogTerminate() == kErrNotInitialized);
     Require(sceUsbStorageDialogOpen(nullptr) == kErrArgNull);
-    Require(sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)) == kErrArgNull);
+    Require(Faults("sceUsbStorageDialogOpen", [] { sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)); }));
     Require(sceUsbStorageDialogOpen(&param) == kErrNotInitialized);
     Require(sceUsbStorageDialogClose() == kErrNotInitialized);
     Require(sceUsbStorageDialogGetResult(nullptr) == kErrArgNull);
@@ -60,7 +117,7 @@ int main() {
     Require(sceUsbStorageDialogGetStatus() == kStatusInitialized);
 
     Require(sceUsbStorageDialogOpen(nullptr) == kErrArgNull);
-    Require(sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)) == kErrArgNull);
+    Require(Faults("sceUsbStorageDialogOpen", [] { sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)); }));
     Require(sceUsbStorageDialogGetResult(&result) == kErrNotFinished);
 
     param.path[1023] = 'a';
@@ -83,7 +140,7 @@ int main() {
     Require(sceUsbStorageDialogGetStatus() == kStatusFinished);
 
     Require(sceUsbStorageDialogGetResult(nullptr) == kErrArgNull);
-    Require(sceUsbStorageDialogGetResult(reinterpret_cast<UsbStorageDialogResult*>(0x10)) == static_cast<int>(0x80B8000Au));
+    Require(Faults("sceUsbStorageDialogGetResult", [] { sceUsbStorageDialogGetResult(reinterpret_cast<UsbStorageDialogResult*>(0x10)); }));
     result.size = 79;
     Require(sceUsbStorageDialogGetResult(&result) == static_cast<int>(0x80B8000Au));
     result.size = sizeof(result);
@@ -99,7 +156,7 @@ int main() {
     Require(sceUsbStorageDialogTerminate() == 0);
     Require(sceUsbStorageDialogTerminate() == kErrNotInitialized);
     Require(sceUsbStorageDialogOpen(nullptr) == kErrArgNull);
-    Require(sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)) == kErrArgNull);
+    Require(Faults("sceUsbStorageDialogOpen", [] { sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)); }));
     Require(sceUsbStorageDialogGetResult(nullptr) == kErrArgNull);
     Require(sceUsbStorageDialogGetStatus() == kStatusNone);
 
@@ -111,7 +168,9 @@ int main() {
     result.result = 0;
     Require(sceUsbStorageDialogGetResult(&result) == 0);
     Require(result.result == kErrNotFinished && result.status == 0);
+    Require(Faults("sceUsbStorageDialogGetResult", [] { sceUsbStorageDialogGetResult(reinterpret_cast<UsbStorageDialogResult*>(0x10)); }));
     Require(sceUsbStorageDialogTerminate() == 0);
+    CheckConcurrentUsbDialogLifecycle(param);
     sdkVersion = 0x04400000;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     Require(sceUsbStorageDialogInitialize() == 0);
@@ -122,9 +181,10 @@ int main() {
     result.result = 0;
     Require(sceUsbStorageDialogGetResult(&result) == kResultUserCanceled);
     Require(result.size == 0 && result.result == kResultUserCanceled);
+    Require(Faults("sceUsbStorageDialogGetResult", [] { sceUsbStorageDialogGetResult(reinterpret_cast<UsbStorageDialogResult*>(0x10)); }));
     Require(sceUsbStorageDialogTerminate() == 0);
     Require(sceUsbStorageDialogOpen(nullptr) == kErrArgNull);
-    Require(sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)) == kErrArgNull);
+    Require(Faults("sceUsbStorageDialogOpen", [] { sceUsbStorageDialogOpen(reinterpret_cast<const UsbStorageDialogParam*>(0x10)); }));
     Require(sceUsbStorageDialogGetResult(nullptr) == kErrArgNull);
     Require(sceUserServiceTerminate() == 0);
     return 0;

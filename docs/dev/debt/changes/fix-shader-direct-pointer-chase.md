@@ -1,0 +1,5 @@
+# shader
+
+## add Functional
+
+- A pointer-keyed [image table](../../../core/shader/recompiler/Optimization/src/ResourceTracker.cpp) chase stays refused when it loops through a Phi, chains more than 8 chase sites, edits a V# word other than by one constant left shift, AND or OR, or reads the high word at the low word's immediate or through another V#, pointer or offset. The [snapshot](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) ends a chase at a V# that is not a buffer, at a read past the V# or outside the snapshot, and at a chased V# base that leaves either word's address unaligned; the GPU faults when it selects the pointer reached there. Whether the console reads the dword-aligned address instead is not measured. A chase arm is two words, each at its own immediate, that `s_load` reads at a fixed offset of the record pointer or another arm, or one scalar buffer load offset reads through a V# loaded there. The snapshot captures the pointers the chases reach, up to the shader's depth.

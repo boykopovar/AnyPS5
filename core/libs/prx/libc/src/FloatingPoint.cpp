@@ -12,6 +12,8 @@ namespace {
 
 constexpr unsigned Exceptions = 0x3f;
 constexpr unsigned Rounding = 0xc00;
+constexpr unsigned DenormalsAreZero = 0x40;
+constexpr unsigned FlushToZero = 0x8000;
 
 void ReplaceFlags(unsigned mask, unsigned flags) {
     GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~mask) | (flags & mask)));
@@ -65,11 +67,10 @@ void APS5_VABI _Feraise_nid_postfix(int exceptions) {
     auto raised = static_cast<unsigned>(exceptions);
     if ((raised & ~Exceptions) != 0) throw std::invalid_argument("_Feraise: unsupported exception bits");
     if ((raised & Overflows) != 0) raised |= Inexact;
-    *__error_nid_postfix() = GuestEdom;
+    const int targetErrno = (raised & Invalid) != 0 || (raised & Ranges) == 0 ? GuestEdom : GuestErange;
+    *__error_nid_postfix() = targetErrno;
     ReplaceFlags(raised, raised);
     GuestCpu::X87Wait();
-    if ((raised & Invalid) != 0) *__error_nid_postfix() = GuestEdom;
-    else if ((raised & Ranges) != 0) *__error_nid_postfix() = GuestErange;
 }
 
 int APS5_VABI fesetexceptflag_nid_postfix(const std::uint16_t* flags, int exceptions) {
@@ -87,6 +88,7 @@ int APS5_VABI fesetexceptflag_nid_postfix(const std::uint16_t* flags, int except
 
 int APS5_VABI feraiseexcept_nid_postfix(int exceptions) {
     const auto raised = static_cast<unsigned>(exceptions);
+    if ((raised == DenormalsAreZero || raised == FlushToZero) && (GuestCpu::Mxcsr() & raised) != 0) return 0;
     if ((raised & ~Exceptions) != 0) throw std::invalid_argument("feraiseexcept: unsupported exception bits");
     ReplaceFlags(raised, raised);
     GuestCpu::X87Wait();

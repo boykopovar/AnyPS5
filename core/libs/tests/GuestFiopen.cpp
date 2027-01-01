@@ -170,6 +170,36 @@ int main() {
     Require(stream != nullptr && std::fgetc(stream->GetHandle()) == 'k');
     fclose_nid_postfix(stream);
 
+    constexpr int V2Binary = 0x20, V2Nocreate = 0x40, V2Noreplace = 0x80;
+    const auto openV2 = [](const char* name, int mode) {
+        return _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(name, mode, 0x1b6);
+    };
+    const char* v2 = "guest_fiopen_dir/v2";
+    for (const int mode : {Out | V2Nocreate, Out | V2Binary | 0x100, -1}) {
+        Require(openV2(v2, mode) == nullptr);
+        Require(!Exists(v2));
+    }
+    Write(openV2(v2, Out | V2Binary), "abc");
+    for (const int mode : {In | V2Noreplace, In | Trunc, Out | App | Trunc,
+             In | Out | V2Noreplace, Out | V2Binary | V2Noreplace}) {
+        Require(openV2(v2, mode) == nullptr);
+        Require(Contents(v2) == "abc");
+    }
+    Write(openV2(v2, Out | V2Nocreate), "A");
+    stream = openV2(v2, In | V2Binary | Ate);
+    Require(stream != nullptr && ftello_nid_postfix(stream) == 3);
+    Require(fclose_nid_postfix(stream) == 0);
+    Write(openV2(v2, App | V2Binary), "d");
+    Require(Contents(v2) == "Abcd");
+    const char* exclusive = "guest_fiopen_dir/v2-exclusive";
+    Write(openV2(exclusive, Out | V2Binary | V2Noreplace), "new");
+    Require(Contents(exclusive) == "new");
+    const char* update = "guest_fiopen_dir/v2-update";
+    Require(openV2(update, Out | V2Nocreate) == nullptr);
+    Require(!Exists(update));
+    Write(openV2(update, Out | Trunc | V2Nocreate), "created");
+    Require(Contents(update) == "created");
+
 #ifdef __linux__
     auto* full = std::fopen("/dev/full", "wb");
     Require(full != nullptr);

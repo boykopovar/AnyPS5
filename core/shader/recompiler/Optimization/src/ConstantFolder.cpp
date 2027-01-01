@@ -1,4 +1,5 @@
 #include "Optimization/ConstantFolder.hpp"
+#include "IntermediateRepresentation/IdMap.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "IntermediateRepresentation/IrMetadata/StageIO.hpp"
 
@@ -390,6 +391,14 @@ KnownBits commonBits(const KnownBits& lhs, const KnownBits& rhs) {
     return {lhs.zero & rhs.zero, lhs.one & rhs.one};
 }
 
+std::uint32_t reverseBits(std::uint32_t value) {
+    value = ((value & 0x55555555u) << 1u) | ((value >> 1u) & 0x55555555u);
+    value = ((value & 0x33333333u) << 2u) | ((value >> 2u) & 0x33333333u);
+    value = ((value & 0x0f0f0f0fu) << 4u) | ((value >> 4u) & 0x0f0f0f0fu);
+    value = ((value & 0x00ff00ffu) << 8u) | ((value >> 8u) & 0x00ff00ffu);
+    return (value << 16u) | (value >> 16u);
+}
+
 KnownBits knownBits(const IrValue& value, std::uint32_t depth, std::uint32_t& budget) {
     if (isImmediate(value, IrType::U32)) return {~value.ImmediateU32(), value.ImmediateU32()};
     if (value.Type() != IrType::U32 || depth == 0u || budget == 0u) return {};
@@ -434,6 +443,14 @@ KnownBits knownBits(const IrValue& value, std::uint32_t depth, std::uint32_t& bu
             const KnownBits lhs = argument(0);
             const KnownBits rhs = argument(1);
             return {(lhs.zero & rhs.zero) | (lhs.one & rhs.one), (lhs.zero & rhs.one) | (lhs.one & rhs.zero)};
+        }
+        case IrOpcode::BitwiseNot32: {
+            const KnownBits source = argument(0);
+            return {source.one, source.zero};
+        }
+        case IrOpcode::BitReverse32: {
+            const KnownBits source = argument(0);
+            return {reverseBits(source.zero), reverseBits(source.one)};
         }
         case IrOpcode::IAdd32: {
             const KnownBits lhs = argument(0);
@@ -552,10 +569,20 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
         case IrOpcode::IAdd32: {
             const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
             const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
-            if (!rhs || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
+            if (!rhs || lhs->empty() || rhs->empty() || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
             std::vector<std::uint32_t> values;
             for (const std::uint32_t left : *lhs) {
                 for (const std::uint32_t right : *rhs) values.push_back(left + right);
+            }
+            return normalizedSet(std::move(values));
+        }
+        case IrOpcode::ISub32: {
+            const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
+            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
+            if (!rhs || lhs->empty() || rhs->empty() || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
+            std::vector<std::uint32_t> values;
+            for (const std::uint32_t left : *lhs) {
+                for (const std::uint32_t right : *rhs) values.push_back(left - right);
             }
             return normalizedSet(std::move(values));
         }
@@ -565,6 +592,18 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
             if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::min(v, limit); });
             if (limit >= ValueSetLimit) return std::nullopt;
             return rangeSet(limit + 1u);
+        }
+        case IrOpcode::UMax32: {
+            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            const std::uint32_t limit = immediate;
+            if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::max(v, limit); });
+            constexpr std::uint32_t maxValues = static_cast<std::uint32_t>(ValueSetLimit);
+            if (limit < UINT32_MAX - (maxValues - 1u)) return std::nullopt;
+            const std::uint32_t count = UINT32_MAX - limit + 1u;
+            std::vector<std::uint32_t> values;
+            values.reserve(count);
+            for (std::uint32_t index = 0u; index < count; ++index) values.push_back(limit + index);
+            return values;
         }
         case IrOpcode::SelectU32: {
             ValueSet lhs = possibleValues(resolveArg(value, 1), depth - 1u, budget);
@@ -581,20 +620,22 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
 class OperandFacts {
 public:
     KnownBits Bits(const IrValue& value) {
-        if (const auto found = bits.find(&value); found != bits.end()) return found->second;
+        if (const auto* found = bits.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return bits.emplace(&value, knownBits(value, KnownBitsDepth, budget)).first->second;
+        bits.Emplace(&value, knownBits(value, KnownBitsDepth, budget));
+        return bits.At(&value);
     }
 
     const ValueSet& Values(const IrValue& value) {
-        if (const auto found = values.find(&value); found != values.end()) return found->second;
+        if (const auto* found = values.Find(&value)) return *found;
         std::uint32_t budget = FactBudget;
-        return values.emplace(&value, possibleValues(value, ValueSetDepth, budget)).first->second;
+        values.Emplace(&value, possibleValues(value, ValueSetDepth, budget));
+        return values.At(&value);
     }
 
 private:
-    std::unordered_map<const IrValue*, KnownBits> bits;
-    std::unordered_map<const IrValue*, ValueSet> values;
+    IdMap<IrValue, KnownBits> bits;
+    IdMap<IrValue, ValueSet> values;
 };
 
 bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, OperandFacts& facts) {
@@ -617,20 +658,22 @@ bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, Opera
 bool foldULessThanByRange(IrBuilder& builder, IrValue& inst, OperandFacts& facts) {
     auto& lhs = resolveArg(inst, 0);
     auto& rhs = resolveArg(inst, 1);
-    if (!isImmediate(rhs, IrType::U32) || isImmediate(lhs, IrType::U32)) return false;
-    const std::uint32_t limit = rhs.ImmediateU32();
-    const KnownBits bits = facts.Bits(lhs);
+    const bool constantOnLeft = isImmediate(lhs, IrType::U32) && !isImmediate(rhs, IrType::U32);
+    if (!constantOnLeft && (!isImmediate(rhs, IrType::U32) || isImmediate(lhs, IrType::U32))) return false;
+    const std::uint32_t limit = constantOnLeft ? lhs.ImmediateU32() : rhs.ImmediateU32();
+    const IrValue& variable = constantOnLeft ? rhs : lhs;
+    const KnownBits bits = facts.Bits(variable);
     std::uint32_t lowest = bits.one;
     std::uint32_t highest = ~bits.zero;
-    if (const ValueSet& values = facts.Values(lhs); values && !values->empty()) {
+    if (const ValueSet& values = facts.Values(variable); values && !values->empty()) {
         lowest = std::max(lowest, values->front());
         highest = std::min(highest, values->back());
     }
-    if (highest < limit) {
+    if (constantOnLeft ? lowest > limit : highest < limit) {
         replaceWith(inst, builder.ConstantBool(true));
         return true;
     }
-    if (lowest >= limit) {
+    if (constantOnLeft ? highest <= limit : lowest >= limit) {
         replaceWith(inst, builder.ConstantBool(false));
         return true;
     }
@@ -671,6 +714,29 @@ bool replaceBinaryIdentity(IrValue& inst, IrType type, std::uint64_t identity) {
     return false;
 }
 
+bool foldXorCancellation(IrBuilder& builder, IrValue& inst) {
+    auto& lhs = resolveArg(inst, 0);
+    auto& rhs = resolveArg(inst, 1);
+    if (&lhs == &rhs) {
+        replaceWith(inst, builder.Constant(0u));
+        return true;
+    }
+    for (std::size_t side = 0; side < 2u; ++side) {
+        auto& inner = side == 0u ? lhs : rhs;
+        const auto& other = side == 0u ? rhs : lhs;
+        if (inner.Opcode() != IrOpcode::BitwiseXor32) {
+            continue;
+        }
+        for (std::size_t index = 0; index < 2u; ++index) {
+            if (&resolveArg(inner, index) == &other) {
+                replaceWith(inst, resolveArg(inner, 1u - index));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool foldSelect(IrValue& inst) {
     auto& condition = resolveArg(inst, 0);
     if (isImmediate(condition, IrType::U1)) {
@@ -680,14 +746,20 @@ bool foldSelect(IrValue& inst) {
     bool folded = false;
     for (std::size_t arm = 1; arm <= 2; arm++) {
         auto& nested = resolveArg(inst, arm);
-        if (nested.Opcode() == inst.Opcode() && nested.ArgumentCount() == 3u && &resolveArg(nested, 0) == &condition) {
-            inst.ReplaceArgument(arm, &resolveArg(nested, arm));
-            folded = true;
+        if (nested.Opcode() != inst.Opcode() || nested.ArgumentCount() != 3u) continue;
+        auto& nestedCondition = resolveArg(nested, 0);
+        std::size_t nestedArm = arm;
+        if (&nestedCondition != &condition) {
+            if (nestedCondition.Opcode() != IrOpcode::LogicalNot || nestedCondition.ArgumentCount() != 1u ||
+                &resolveArg(nestedCondition, 0) != &condition) continue;
+            nestedArm = 3u - arm;
         }
+        inst.ReplaceArgument(arm, &resolveArg(nested, nestedArm));
+        folded = true;
     }
     auto& trueValue = resolveArg(inst, 1);
     auto& falseValue = resolveArg(inst, 2);
-    if (trueValue == falseValue) {
+    if (&trueValue == &falseValue || (trueValue.HasImmediate() && falseValue.HasImmediate() && trueValue == falseValue)) {
         replaceWith(inst, trueValue);
         return true;
     }
@@ -806,8 +878,8 @@ bool isPackedAncillary(const IrValue& builtin) {
     return isImmediate(kind, IrType::U32) && static_cast<StageInputKind>(kind.ImmediateU32()) == StageInputKind::PackedAncillary;
 }
 
-IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrValue& lhs, IrValue& rhs) {
-    IrValue& created = program.CreateValue(opcode, IrType::U32);
+IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrType type = IrType::U32) {
+    IrValue& created = program.CreateValue(opcode, type);
     created.AddArgument(&lhs);
     created.AddArgument(&rhs);
     next.Parent()->InsertInstructionBefore(&next, &created);
@@ -816,6 +888,65 @@ IrValue& insertBefore(IrProgram& program, IrValue& next, IrOpcode opcode, IrValu
 
 IrValue& insertBuiltin(IrProgram& program, IrBuilder& builder, IrValue& next, StageInputKind kind) {
     return insertBefore(program, next, IrOpcode::GetBuiltin, builder.Constant(static_cast<std::uint32_t>(kind)), builder.Constant(0u));
+}
+
+bool isCompleteWave32Mask(const IrValue& root) {
+    std::vector<const IrValue*> pending{&root};
+    std::unordered_set<const IrValue*> seen;
+    while (!pending.empty()) {
+        const auto& value = *pending.back()->Resolve();
+        pending.pop_back();
+        if (!seen.insert(&value).second) continue;
+        if (value.Type() != IrType::U32) return false;
+        if (value.HasImmediate() || value.Opcode() == IrOpcode::GetUserData) continue;
+        switch (value.Opcode()) {
+            case IrOpcode::BitwiseNot32:
+            case IrOpcode::BitwiseAnd32:
+            case IrOpcode::BitwiseOr32:
+            case IrOpcode::BitwiseXor32:
+                pending.insert(pending.end(), value.Arguments().begin(), value.Arguments().end());
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+void resolveWave32VccUse(IrProgram& program, IrBuilder& builder, IrValue& use) {
+    auto& word = resolveArg(use, 0u);
+    if (!isCompleteWave32Mask(word)) {
+        replaceWith(use, resolveArg(use, 1u));
+        return;
+    }
+    auto& zero = builder.Constant(0u);
+    if (use.Opcode() == IrOpcode::ResolveWave32VccZero) {
+        auto& result = word.HasImmediate() ? builder.ConstantBool(word.ImmediateU32() == 0u)
+                                           : insertBefore(program, use, IrOpcode::IEqual32, word, zero, IrType::U1);
+        replaceWith(use, result);
+        return;
+    }
+    auto& invocation = insertBuiltin(program, builder, use, StageInputKind::LocalInvocationIndex);
+    auto& lane = insertBefore(program, use, IrOpcode::BitwiseAnd32, invocation, builder.Constant(31u));
+    auto& shifted = insertBefore(program, use, IrOpcode::ShiftRightLogical32, word, lane);
+    auto& bit = insertBefore(program, use, IrOpcode::BitwiseAnd32, shifted, builder.Constant(1u));
+    replaceWith(use, insertBefore(program, use, IrOpcode::INotEqual32, bit, zero, IrType::U1));
+}
+
+void resolveWave32VccUses(IrProgram& program) {
+    if (program.Resources().stage != IrShaderStage::Compute || program.WaveSize() != 32u) return;
+    std::vector<IrValue*> uses;
+    for (IrBlock* block : program.BlockOrder()) {
+        for (IrValue* instruction : block->Instructions()) {
+            if (instruction->Opcode() == IrOpcode::ResolveWave32VccLane || instruction->Opcode() == IrOpcode::ResolveWave32VccZero) {
+                uses.push_back(instruction);
+            }
+        }
+    }
+    IrBuilder builder(program);
+    for (IrValue* use : uses) {
+        resolveWave32VccUse(program, builder, *use);
+    }
 }
 
 IrValue& sampleNumber(IrProgram& program, IrBuilder& builder, IrValue& next) {
@@ -1216,7 +1347,8 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
                 return true;
             }
             if (replaceBinaryIdentity(value, IrType::U32, 0u)) return true;
-            return opcode == IrOpcode::BitwiseOr32 && mergeMaskedParts(program, value);
+            if (opcode == IrOpcode::BitwiseXor32) return foldXorCancellation(builder, value);
+            return mergeMaskedParts(program, value);
         }
         case IrOpcode::BitwiseNot32: {
             auto& operand = resolveArg(value, 0);
@@ -1374,7 +1506,7 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
         OperandFacts facts;
         for (IrBlock* block : blocks) {
             for (IrValue* inst : block->Instructions()) {
-                const auto success = tryFoldValue(program, *inst, facts);
+                tryFoldValue(program, *inst, facts);
             }
         }
         std::vector<IrValue*> phis;
@@ -1414,6 +1546,7 @@ void ConstantFolder::Fold(IrProgram& program, std::span<IrBlock* const> blocks) 
 
 void ConstantFolder::Fold(IrProgram& program) const {
     Fold(program, program.BlockOrder());
+    resolveWave32VccUses(program);
     ResolveControlFlowIdentities(program);
 }
 

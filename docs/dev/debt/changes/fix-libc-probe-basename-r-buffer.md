@@ -2,4 +2,4 @@
 
 ## add Unknown function info
 
-- [basename_r buffer](../../../core/libs/prx/libc/src/StringExtensions.cpp) (libc) - the last path component is written with `GuestCopyOut_nid_no_patch`; for a non-null unwritable buffer the call returns null with `errno` 14 (`EFAULT`), the same error channel as its `ENAMETOOLONG` result. This is a host-safety fallback; the console module writes in user space, and whether it faults on unmapped memory is unmeasured. The path is still read in place.
+- [basename_r buffer](../../../core/libs/prx/libc/src/StringExtensions.cpp) (libc) - checked guest reads stop at the terminator. `GuestWritable_nid_no_patch` validates the complete destination span, including watched pages, before `GuestCopyOut_nid_no_patch` prepares and writes the result. Checked read or write failures return null with `errno` 14 (`EFAULT`). Input read failures and rejected destination spans leave the buffer untouched. Console behavior for unmapped user pointers is unmeasured.

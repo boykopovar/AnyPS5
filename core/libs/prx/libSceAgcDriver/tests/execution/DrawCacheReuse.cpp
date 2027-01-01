@@ -1,7 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "VulkanTestDevice.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Recompiler.hpp"
@@ -31,6 +35,9 @@ namespace {
 using AgcDriver::Graphics::Require;
 using AgcDriver::DriverDetail::DrawMiss;
 using AgcDriver::DriverDetail::DrawKeySightings;
+
+constexpr std::uint32_t TriangleList = 4u;
+constexpr std::uint32_t TriangleStrip = 6u;
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 16> TriangleVertexCode{
@@ -85,7 +92,7 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> Draws(float scale, const std::uint32_t* vertexCode, std::uint32_t vertexUserSgprs, const std::uint32_t* pixelCode, std::uint32_t pixelUserSgprs, const std::vector<std::vector<std::uint32_t>>& pixelWords) {
+std::vector<std::uint32_t> Draws(float scale, const std::uint32_t* vertexCode, std::uint32_t vertexUserSgprs, const std::uint32_t* pixelCode, std::uint32_t pixelUserSgprs, const std::vector<std::vector<std::uint32_t>>& pixelWords, std::uint32_t primitive = TriangleList) {
     const auto color = reinterpret_cast<std::uintptr_t>(ColorMemory.data());
     const auto vertex = reinterpret_cast<std::uintptr_t>(vertexCode);
     const auto pixel = reinterpret_cast<std::uintptr_t>(pixelCode);
@@ -117,7 +124,7 @@ std::vector<std::uint32_t> Draws(float scale, const std::uint32_t* vertexCode, s
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, resources(pixelUserSgprs)},
     };
     std::vector<std::uint32_t> commands;
-    Append(commands, 0x79, {0x242, 4});
+    Append(commands, 0x79, {0x242, primitive});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
     for (const auto& words : pixelWords) {
@@ -140,10 +147,10 @@ AgcDriver::DriverDetail::DrawEntryCounters Submit(float scale, std::initializer_
     return Submit(Draws(scale, VertexCode.data(), 1, PixelCode.data(), 1, words));
 }
 
-AgcDriver::DriverDetail::DrawEntryCounters SubmitConstantDraws(std::size_t draws) {
+AgcDriver::DriverDetail::DrawEntryCounters SubmitConstantDraws(std::size_t draws, std::uint32_t primitive = TriangleList) {
     const auto constant = reinterpret_cast<std::uintptr_t>(PixelConstant.data());
     const std::vector<std::vector<std::uint32_t>> words(draws, {static_cast<std::uint32_t>(constant), static_cast<std::uint32_t>(constant >> 32u)});
-    return Submit(Draws(32.0f, TriangleVertexCode.data(), 0, ConstantPixelCode.data(), 2, words));
+    return Submit(Draws(32.0f, TriangleVertexCode.data(), 0, ConstantPixelCode.data(), 2, words, primitive));
 }
 
 unsigned BrightestColorByte() {
@@ -151,6 +158,38 @@ unsigned BrightestColorByte() {
     unsigned brightest = 0;
     for (const auto value : ColorMemory) brightest = std::max(brightest, static_cast<unsigned>(value));
     return brightest;
+}
+
+void GraphicsPipelineClockTests(bool enabled) {
+    Require(KernelGuestClockPauseEnabled_nid_no_patch() == enabled, "unexpected clock setting for the graphics pipeline test");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+    ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.125f;
+    SubmitConstantDraws(1, TriangleStrip);
+    Require(BrightestColorByte() == 32, "the shader warmup produced the wrong pixel");
+    PixelConstant[0] = 0.25f;
+    const auto before = AgcDriver::Graphics::PipelineStoreTotals();
+    const auto initial = KernelGuestClockPauseGeneration_nid_no_patch();
+    SubmitConstantDraws(1);
+    const auto cold = KernelGuestClockPauseGeneration_nid_no_patch();
+    const auto built = AgcDriver::Graphics::PipelineStoreTotals();
+    Require(built.misses == before.misses + 1, "the triangle list did not build a graphics pipeline");
+    Require(BrightestColorByte() == 64, "the first triangle list draw produced the wrong pixel");
+    PixelConstant[0] = 1.0f;
+    SubmitConstantDraws(1);
+    const auto warm = KernelGuestClockPauseGeneration_nid_no_patch();
+    const auto hit = AgcDriver::Graphics::PipelineStoreTotals();
+    Require(hit.misses == built.misses && hit.hits > built.hits, "the repeated triangle list missed the graphics pipeline store");
+    Require(BrightestColorByte() == 255, "the repeated triangle list did not refresh the pixel");
+    Require(warm == cold, "a graphics pipeline hit held the guest clock");
+    std::cout << "Graphics clock holds on miss " << cold - initial << ", on hit " << warm - cold << '\n';
+    Require(enabled ? cold == initial + 1 : cold == initial, "unexpected guest clock hold count on a graphics pipeline miss");
+    if (enabled) {
+        KernelPauseGuestClock_nid_no_patch();
+        KernelResumeGuestClock_nid_no_patch();
+        Require(KernelGuestClockPauseGeneration_nid_no_patch() == warm + 1, "graphics pipeline creation left the clock paused");
+    }
 }
 
 void ThirdDrawHitsTheCache(bool libraries) {
@@ -207,6 +246,31 @@ void StageDataHitsRefreshTheirWords(bool libraries) {
         Require(refreshed.inserts == cached.inserts, mode + ": a stage data hit inserted a draw entry");
     }
     Require(BrightestColorByte() == 255, mode + ": the draw of constant 1.0 wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
+}
+
+void OversizedEntriesAreNotInserted() {
+    using AgcDriver::DriverDetail::Driver;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+    ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.25f;
+    const auto limit = AgcDriver::DriverDetail::Driver::DrawCacheEntryBytes();
+    Require(limit != 0, "the entry limit run did not set APS5_DRAW_CACHE_ENTRY_BYTES");
+    const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const auto rejected = SubmitConstantDraws(3);
+    const auto counts = std::to_string(rejected.lookups - before.lookups) + " lookups, " + std::to_string(rejected.inserts - before.inserts) + " inserts, " + std::to_string(rejected.hits - before.hits) + " hits, " + std::to_string(rejected.oversized - before.oversized) + " entries over the limit";
+    Require(rejected.lookups - before.lookups == 3 && rejected.oversized - before.oversized == 2, "three draws under a " + std::to_string(limit) + " byte entry limit made " + counts + ", expected 3 lookups and the two insert attempts over the limit");
+    Require(rejected.oversizedBytes - before.oversizedBytes > 2 * limit, "the two entries over the limit were counted as " + std::to_string(rejected.oversizedBytes - before.oversizedBytes) + " bytes, expected more than the limit each");
+    Require(rejected.inserts == before.inserts && rejected.hits == before.hits && AgcDriver::DriverDetail::Driver::Get().DrawCacheSize().entries == 0, "an entry over the limit was cached: " + counts);
+    Require(rejected.stageDataInserts == before.stageDataInserts && rejected.stageDataPositions == before.stageDataPositions, "entries over the limit were counted as " + std::to_string(rejected.stageDataInserts - before.stageDataInserts) + " stage inserts with " + std::to_string(rejected.stageDataPositions - before.stageDataPositions) + " data positions, expected none");
+    Require(BrightestColorByte() == 64, "the draws of constant 0.25 whose entries were not kept wrote " + std::to_string(BrightestColorByte()) + ", expected 64");
+    PixelConstant[0] = 1.0f;
+    const auto next = SubmitConstantDraws(1);
+    Require(next.hits == rejected.hits && next.oversized - rejected.oversized == 1, "a draw after its entry was refused hit the cache or was not refused again");
+    Require(BrightestColorByte() == 255, "the draw of constant 1.0 after its entry was refused wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
 }
 
 void RefreshedStageDataVerifies() {
@@ -437,6 +501,43 @@ void CheckUniformIndirectRecords(bool bufferBackedPixelLds) {
     if (bufferBackedPixelLds) CheckIndirectPixelLds();
 }
 
+void CheckMultiDrawStartIndices() {
+    Registered(OffsetTriangleVertexHeader, OffsetTriangleVertexCode.data(), sizeof(OffsetTriangleVertexCode), 2);
+    alignas(256) static std::array<std::uint32_t, 10> records{};
+    alignas(256) static const std::array<std::uint16_t, 8> indices{0, 0, 1, 2, 0, 1, 2, 0};
+    const auto check = [&](std::uint32_t first, std::uint32_t second, bool named, std::uint32_t leftmost, const std::string& what) {
+        ColorMemory.fill(std::byte{0});
+        records = {3, 1, first, 0, 0, 3, 1, second, 0, 0};
+        auto commands = Draws(32.0f, OffsetTriangleVertexCode.data(), 1, PixelCode.data(), 1, {});
+        Append(commands, 0x76, {0x08c, 0});
+        Append(commands, 0x76, {0x00c, std::bit_cast<std::uint32_t>(1.0f)});
+        Append(commands, 0x79, {0x24a, 0});
+        const auto arguments = reinterpret_cast<std::uintptr_t>(records.data());
+        const auto indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+        Append(commands, 0x11, {1, static_cast<std::uint32_t>(arguments), static_cast<std::uint32_t>(arguments >> 32u)});
+        Append(commands, 0x2a, {0});
+        Append(commands, 0x26, {static_cast<std::uint32_t>(indexBase), static_cast<std::uint32_t>(indexBase >> 32u)});
+        Append(commands, 0x13, {static_cast<std::uint32_t>(indices.size())});
+        Append(commands, 0x38, {0, named ? 0x008c0280u : 0x280u, 0x280, named ? 0x10000280u : 0x280u, 2, 0, 0, 20, 0});
+        constexpr auto startIndex = static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::StartIndex);
+        const auto before = AgcDriver::Graphics::IndirectDrawCounts();
+        Submit(commands);
+        const auto after = AgcDriver::Graphics::IndirectDrawCounts();
+        Require(after[startIndex] - before[startIndex] == (named ? 1u : 0u), what + ": the draw did not take the expected path");
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        for (std::uint32_t pixel = 0; pixel < ColorMemory.size() / 4; ++pixel) {
+            const bool drawn = ColorMemory[pixel * 4] != std::byte{0};
+            const auto column = pixel % 64u;
+            const auto row = pixel / 64u;
+            Require(drawn == (column >= leftmost && column < leftmost + 16u * row + 8u), what + ": pixel " + std::to_string(column) + "," + std::to_string(row) + (drawn ? " was drawn" : " was not drawn"));
+        }
+    };
+    check(1, 4, true, 32, "start index 1 in the first record");
+    check(4, 1, true, 32, "start index 1 in the second record");
+    check(4, 4, true, 64, "start index 4 in both records");
+    check(1, 4, false, 0, "no start-index register");
+}
+
 void RecordWordsReachTheShader(bool libraries) {
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
     const bool cached = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
@@ -600,11 +701,24 @@ void FullVertexPushDataLeavesRoomForTheFragment(bool libraries) {
 
 }
 
+void PlansCameFromTheFinisher(const char* arm, bool on, bool onlyHandedOff = false) {
+    const auto counts = AgcDriver::Graphics::TakePreparedDrawCounts();
+    const auto text = std::string(arm) + ": the finisher prepared " + std::to_string(counts.prepared) + " handed-off draws and planned " + std::to_string(counts.planned) + " of them (" + std::to_string(counts.failed) + " refused), the committer took " + std::to_string(counts.used) + " plans (" + std::to_string(counts.otherDevice) + " for another device) and planned " + std::to_string(counts.inlinePlans) + " draws itself";
+    std::cout << text << '\n';
+    Require(counts.failed == 0 && counts.otherDevice == 0, text + ", expected no refused plan and none for another device");
+    if (on && onlyHandedOff) Require(counts.inlinePlans == 0 && counts.prepared == counts.planned, text + ", expected the finisher to plan every one of these handed-off draws and the committer none");
+    if (!on && onlyHandedOff) Require(counts.prepared != 0 && counts.inlinePlans == counts.prepared, text + ", expected every one of these draws to be handed off and then planned by the committer");
+    if (on) Require(counts.planned != 0 && counts.used == counts.planned, text + ", expected the committer to take every plan the finisher made");
+    else Require(counts.planned == 0 && counts.used == 0 && counts.inlinePlans != 0, text + ", expected the committer to plan every draw itself");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_NO_GPU_UNFOLDED_INDIRECT", "1");
+    _putenv_s("APS5_NO_DRAW_RELOCATION", "1");
 #else
     setenv("APS5_NO_GPU_UNFOLDED_INDIRECT", "1", 1);
+    setenv("APS5_NO_DRAW_RELOCATION", "1", 1);
 #endif
     try {
         SightingsKeepCollidingKeys();
@@ -616,10 +730,21 @@ int main(int argc, char** argv) {
             libraries = device->GraphicsPipelineLibraries();
             bufferBackedPixelLds = device->Target().largePixelFunctionLdsBuffer;
         }
+        if (argc == 2 && (std::string_view(argv[1]) == "--graphics-clock" || std::string_view(argv[1]) == "--graphics-clock-off")) {
+            GraphicsPipelineClockTests(std::string_view(argv[1]) == "--graphics-clock");
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "uniform-records") {
             CheckUniformIndirectRecords(bufferBackedPixelLds);
             AgcDriverShutdown_nid_postfix();
             std::cout << "uniform indirect record tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "start-indices") {
+            CheckMultiDrawStartIndices();
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "multi draw start index tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]).starts_with("--dump-")) {
@@ -630,7 +755,27 @@ int main(int argc, char** argv) {
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         if (std::getenv("APS5_VERIFY_DRAW_ENTRIES") != nullptr) {
             RefreshedStageDataVerifies();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--entry-limit") {
+            OversizedEntriesAreNotInserted();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--finisher-prepare-switch") {
+            using AgcDriver::Graphics::RuntimeSwitch;
+            namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+            Require(Switches::Set(RuntimeSwitch::NoFinisherPrepare), "the run did not start with APS5_NO_FINISHER_PREPARE set");
+            static_cast<void>(AgcDriver::Graphics::TakePreparedDrawCounts());
+            ThirdDrawHitsTheCache(libraries);
+            UserDataDrawsReuseTheirShape(libraries);
+            PlansCameFromTheFinisher("with APS5_NO_FINISHER_PREPARE set", false);
+            Switches::Assign(RuntimeSwitch::NoFinisherPrepare, false);
+            StageDataHitsRefreshTheirWords(libraries);
+            RetainedPixelCacheTransitions();
+            PlansCameFromTheFinisher("after APS5_NO_FINISHER_PREPARE was cleared mid-run", true, true);
+            Switches::Assign(RuntimeSwitch::NoFinisherPrepare, true);
+            FullVertexPushDataLeavesRoomForTheFragment(libraries);
+            PlansCameFromTheFinisher("after APS5_NO_FINISHER_PREPARE was set again mid-run", false, true);
         } else {
+            const std::string_view arm = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+            Require(arm.empty() || arm == "--finisher-prepare" || arm == "--no-finisher-prepare", "unknown draw cache reuse argument");
+            static_cast<void>(AgcDriver::Graphics::TakePreparedDrawCounts());
             ThirdDrawHitsTheCache(libraries);
             UserDataDrawsReuseTheirShape(libraries);
             StageDataHitsRefreshTheirWords(libraries);
@@ -640,6 +785,8 @@ int main(int argc, char** argv) {
             FullVertexPushDataLeavesRoomForTheFragment(libraries);
             RecordWordsReachTheShader(libraries);
             IndirectPointsKeepTheirPointSize(libraries);
+            if (arm == "--finisher-prepare") PlansCameFromTheFinisher("by default", true);
+            if (arm == "--no-finisher-prepare") PlansCameFromTheFinisher("with APS5_NO_FINISHER_PREPARE set", false);
         }
         AgcDriverShutdown_nid_postfix();
         Require(AgcDriver::Graphics::PipelineLibraryWorkers() == 0, "the driver's shutdown left the pipeline library worker running");

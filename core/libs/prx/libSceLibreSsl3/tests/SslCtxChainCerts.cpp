@@ -1,13 +1,22 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -198,7 +207,7 @@ void TestReleaseWithOwnedSubAllocations() {
 
     auto* sigAlg = static_cast<LibreSsl3X509Algor*>(Callocate_nid_no_patch(1, sizeof(LibreSsl3X509Algor)));
     auto* algObject = static_cast<Asn1Object_nid_no_patch*>(Callocate_nid_no_patch(1, sizeof(Asn1Object_nid_no_patch)));
-    algObject->flags = 0x08;
+    algObject->flags = 0x01 | 0x08;
     algObject->data = static_cast<unsigned char*>(Allocate_nid_no_patch(8));
     sigAlg->algorithm = algObject;
     cert->sigAlg = sigAlg;
@@ -383,10 +392,90 @@ void TestAllocationTracking() {
     Require(activeAllocations == 0);
 }
 
+void TestArmedWatchedPages() {
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return;
+    const auto baseline = activeAllocations;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* ctxPage = static_cast<LibreSslCtx*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(ctxPage != nullptr);
+    auto* certPage = static_cast<LibreSsl3X509*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(certPage != nullptr);
+#else
+    const long hostPage = sysconf(_SC_PAGESIZE);
+    Require(hostPage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(hostPage);
+    auto* ctxPage = static_cast<LibreSslCtx*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(ctxPage != MAP_FAILED);
+    auto* certPage = static_cast<LibreSsl3X509*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(certPage != MAP_FAILED);
+#endif
+    std::memset(ctxPage, 0, sizeof(*ctxPage));
+    std::memset(certPage, 0, sizeof(*certPage));
+    certPage->valid = 1;
+    certPage->references = 2;
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(ctxPage, pageSize);
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(certPage, pageSize);
+    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(ctxPage, pageSize, 0x3) == 0);
+    Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(certPage, pageSize, 0x3) == 0);
+    auto collect = [](void*, std::uintptr_t, std::uintptr_t) {};
+    Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(ctxPage), pageSize, collect, nullptr));
+    Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(certPage), pageSize, collect, nullptr));
+    errno = 71;
+    Require(SSL_CTX_add0_chain_cert_nid_postfix(ctxPage, certPage) == 1 && errno == 71);
+    Require(ctxPage->extraCerts != nullptr);
+    Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(ctxPage), pageSize, collect, nullptr));
+    Require(SSL_CTX_clear_chain_certs_nid_postfix(ctxPage) == 1 && errno == 71);
+    Require(ctxPage->extraCerts == nullptr && certPage->references == 1);
+    Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(ctxPage, pageSize));
+    Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(certPage, pageSize));
+#ifdef _WIN32
+    VirtualFree(ctxPage, 0, MEM_RELEASE);
+    VirtualFree(certPage, 0, MEM_RELEASE);
+#else
+    munmap(ctxPage, pageSize);
+    munmap(certPage, pageSize);
+#endif
+    Require(activeAllocations == baseline);
+}
+
+LibreSsl3X509* NewCertificate(std::int32_t references) {
+    auto* const certificate = static_cast<LibreSsl3X509*>(Callocate_nid_no_patch(1, sizeof(LibreSsl3X509)));
+    Require(certificate != nullptr);
+    certificate->valid = 1;
+    certificate->references = references;
+    return certificate;
+}
+
+void TestContextFreeReleasesChain() {
+    LibreSslCtx* const first = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    SSL_free_nid_postfix(SSL_new_nid_postfix(first));
+    SSL_CTX_free_nid_postfix(first);
+    const auto baseline = activeAllocations;
+    for (const bool throughConnection : {false, true}) {
+        LibreSslCtx* const context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(context != nullptr);
+        auto* const shared = NewCertificate(2);
+        Require(SSL_CTX_add0_chain_cert_nid_postfix(context, NewCertificate(1)) == 1);
+        Require(SSL_CTX_add0_chain_cert_nid_postfix(context, shared) == 1);
+        LibreSslSsl* const ssl = throughConnection ? SSL_new_nid_postfix(context) : nullptr;
+        SSL_CTX_free_nid_postfix(context);
+        if (throughConnection) {
+            Require(ssl != nullptr && shared->references == 2);
+            SSL_free_nid_postfix(ssl);
+        }
+        Require(shared->references == 1);
+        FreeCertificate_nid_no_patch(shared);
+        Require(activeAllocations == baseline);
+    }
+}
+
 }
 
 int main() {
-    std::array<void*, 7> api{
+    std::array<void*, 10> api{
         reinterpret_cast<void*>(Allocate_nid_no_patch),
         reinterpret_cast<void*>(Free_nid_no_patch),
         reinterpret_cast<void*>(Callocate_nid_no_patch),
@@ -405,7 +494,9 @@ int main() {
     TestVerifyModeLayoutIndependence();
     TestNonpositiveReferences();
     TestClearDetachesBeforeRelease();
+    TestArmedWatchedPages();
     TestAllocationTracking();
+    TestContextFreeReleasesChain();
 
     std::puts("libSceLibreSsl3 SSL_CTX chain certs tests passed");
     return 0;

@@ -55,8 +55,36 @@ public:
         Require(munmap(allocation, page * 3) == 0);
 #endif
     }
+    void ReadOnly() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(allocation + page, page, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(allocation + page, page, PROT_READ) == 0);
+#endif
+    }
+    void ReadableAfter() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(allocation + page * 2, page, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(allocation + page * 2, page, PROT_READ) == 0);
+#endif
+    }
+    void NoAccess() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(allocation + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(allocation + page, page, PROT_NONE) == 0);
+#endif
+    }
     GuardedBuffer(const GuardedBuffer&) = delete;
     GuardedBuffer& operator=(const GuardedBuffer&) = delete;
+    template<class T = unsigned char>
+    T* Front() {
+        return reinterpret_cast<T*>(allocation + page);
+    }
     template<class T = unsigned char>
     T* At(std::size_t count) {
         Require(count <= (page - 32) / sizeof(T));

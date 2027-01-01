@@ -1,6 +1,7 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "BacktraceInternal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,10 @@
 #endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
 #endif
 #include <climits>
 #include <fcntl.h>
@@ -77,6 +82,7 @@ namespace {
 
 constexpr const char* ReportName = "anyps5-report.json";
 constexpr const char* RecipeName = "anyps5-recipe.json";
+constexpr const char* PadInputName = "anyps5-pad.txt";
 
 const char* KindName(Kind kind) {
     switch (kind) {
@@ -281,6 +287,38 @@ std::int64_t WholeGiB(std::uint64_t bytes) {
 
 }
 
+std::optional<RedZoneInfo> ParseRedZoneRecord(const std::uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size < 12u) return std::nullopt;
+    const auto readLeU32 = [](const std::uint8_t* bytes) noexcept {
+        return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8u)
+            | (static_cast<std::uint32_t>(bytes[2]) << 16u) | (static_cast<std::uint32_t>(bytes[3]) << 24u);
+    };
+    return RedZoneInfo{readLeU32(data), readLeU32(data + 4u), readLeU32(data + 8u)};
+}
+
+std::optional<RedZoneInfo> ReadExecutableRedZoneRecord() noexcept {
+#ifdef _WIN32
+    const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+    if (base == nullptr) return std::nullopt;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return std::nullopt;
+    const auto ntOffset = static_cast<std::size_t>(dos->e_lfanew);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + ntOffset);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return std::nullopt;
+    const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        const auto& section = sections[index];
+        if (std::memcmp(section.Name, ".rzframe", 8u) != 0) continue;
+        if (section.VirtualAddress > imageSize || imageSize - section.VirtualAddress < 12u) return std::nullopt;
+        const std::size_t sectionSize = std::max<std::size_t>(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (sectionSize < 12u) return std::nullopt;
+        return ParseRedZoneRecord(base + section.VirtualAddress, 12u);
+    }
+#endif
+    return std::nullopt;
+}
+
 SystemInfo ProbeHost() {
     SystemInfo info;
     info.cpu = CpuBrand();
@@ -451,6 +489,27 @@ std::vector<std::string> OsIdentityFromOsRelease(std::istream& stream) {
     return words;
 }
 
+namespace {
+
+std::optional<std::string> EnvironmentValue(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wideName(name, name + std::strlen(name));
+    const wchar_t* value = _wgetenv(wideName.c_str());
+    if (value == nullptr) return std::nullopt;
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return std::string();
+    std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8.data(), bytes, nullptr, nullptr);
+    return utf8;
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
+}
+
+}
+
 HostIdentifiers CurrentHostIdentifiers() {
     HostIdentifiers host;
     const auto add = [&](std::vector<std::string>& category, std::string value) {
@@ -459,10 +518,10 @@ HostIdentifiers CurrentHostIdentifiers() {
         category.push_back(std::move(value));
     };
     for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.users, value);
+        if (auto value = EnvironmentValue(name)) add(host.users, std::move(*value));
     }
     for (const char* name : {"HOSTNAME", "COMPUTERNAME"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.hosts, value);
+        if (auto value = EnvironmentValue(name)) add(host.hosts, std::move(*value));
     }
 #ifdef _WIN32
     wchar_t account[257] = {};
@@ -546,7 +605,8 @@ Toggle ResolveToggle(std::optional<std::string_view> flag, std::optional<std::st
         if (!value) return Choice::Default;
         if (*value == on) return Choice::On;
         if (*value == off) return Choice::Off;
-        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) + "'");
+        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) +
+                                  "' (expected " + std::string(on) + " or " + std::string(off) + ")");
         return Choice::Default;
     };
     Choice choice = parse(flag, "on", "off", "--aps5-report");
@@ -595,14 +655,27 @@ std::vector<std::string> CommandLineArguments() {
     return arguments;
 }
 
+namespace {
+
+std::string UpperRecipeName(std::string_view name) {
+    std::string upper(name);
+    for (auto& character : upper) {
+        if (character >= 'a' && character <= 'z') character = static_cast<char>(character - 'a' + 'A');
+    }
+    return upper;
+}
+
+}
+
 bool RecipeVariableAllowed(std::string_view name) {
-    if (!name.starts_with("ANYPS5_")) return false;
-    const auto upper = [&](std::string_view text) {
-        std::string result(text);
-        for (auto& character : result) character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
-        return result;
-    }(name);
-    for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN"}) {
+    const auto upper = UpperRecipeName(name);
+#ifdef _WIN32
+    const std::string_view matchingName = upper;
+#else
+    const std::string_view matchingName = name;
+#endif
+    if (!matchingName.starts_with("ANYPS5_")) return false;
+    for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN", "SERIAL"}) {
         if (upper.find(secret) != std::string::npos) return false;
     }
     return true;
@@ -643,15 +716,52 @@ EnvironmentVariables ProcessEnvironment() {
         const auto equals = entry.find('=');
         if (equals == std::string::npos || equals == 0u) continue;
         const auto name = entry.substr(0, equals);
-        if (RecipeVariableAllowed(name)) all.emplace_back(name, entry.substr(equals + 1u));
+        if (!RecipeVariableAllowed(name) || std::ranges::any_of(all, [&](const auto& kept) { return kept.first == name; })) continue;
+        all.emplace_back(name, entry.substr(equals + 1u));
     }
     return RecipeEnvironment(all);
+}
+
+InputSetup InputSetupFrom(const std::function<std::optional<std::string>(const char*)>& variable) {
+    const auto set = [&](const char* name) {
+        const auto value = variable(name);
+        return value && !value->empty();
+    };
+    const auto leaf = [&](const char* name) -> std::optional<std::string> {
+        const auto value = variable(name);
+        if (!value) return std::nullopt;
+        const auto slash = value->find_last_of("/\\");
+        auto file = slash == std::string::npos ? *value : value->substr(slash + 1u);
+        if (file.empty()) return std::nullopt;
+        return file;
+    };
+    InputSetup input;
+    input.script = leaf("APS5_PAD_SCRIPT");
+    input.replay = leaf("APS5_PAD_REPLAY");
+    input.record = leaf("APS5_PAD_RECORD");
+    if (const auto loop = variable("APS5_PAD_SCRIPT_LOOP_MS"); input.script && loop) {
+        std::int64_t milliseconds = 0;
+        const auto [end, error] = std::from_chars(loop->data(), loop->data() + loop->size(), milliseconds);
+        if (error == std::errc{} && end == loop->data() + loop->size() && milliseconds > 0) input.scriptLoopMs = milliseconds;
+    }
+    input.live = set("APS5_PAD_INPUT_FILE") || set("APS5_PAD_SCRIPT_LIVE");
+    input.keyboardIgnored = variable("APS5_NO_PAD_INPUT").has_value();
+    return input;
+}
+
+InputSetup ProcessInputSetup() {
+    return InputSetupFrom(EnvironmentValue);
 }
 
 std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
     std::vector<std::string> names;
     for (const auto& [name, value] : environment) {
-        if (name != "ANYPS5_INPUT_CONFIG" || value.empty()) continue;
+#ifdef _WIN32
+        const bool inputConfig = UpperRecipeName(name) == "ANYPS5_INPUT_CONFIG";
+#else
+        const bool inputConfig = name == "ANYPS5_INPUT_CONFIG";
+#endif
+        if (!inputConfig || value.empty()) continue;
         const auto leaf = fs::path(value).filename().string();
         if (!leaf.empty()) names.push_back(leaf);
     }
@@ -680,7 +790,7 @@ fs::path ExecutableDirectory() {
 
 fs::path UserStateDirectory() {
 #if defined(_WIN32)
-    if (const char* base = std::getenv("LOCALAPPDATA"); base != nullptr && *base != '\0') return fs::path(base) / "AnyPS5";
+    if (const wchar_t* base = _wgetenv(L"LOCALAPPDATA"); base != nullptr && *base != L'\0') return fs::path(base) / "AnyPS5";
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') return fs::path(home) / "Library" / "Application Support" / "AnyPS5";
 #else
@@ -786,6 +896,10 @@ bool Matches(const std::string& text, const char* pattern) {
     return std::regex_match(text, std::regex(pattern));
 }
 
+bool ValidCaller(std::string_view caller) {
+    return Matches(std::string(caller), R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})");
+}
+
 std::int64_t CountOf(const FunctionEntry& entry) { return entry.calls; }
 template <typename Entry> std::int64_t CountOf(const Entry& entry) { return entry.count; }
 
@@ -803,7 +917,16 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
     const auto optionalOk = [&](std::optional<std::string>& value, const char* pattern) {
         if (value && (!Matches(*value, pattern) || !SafeText(*value, host).has_value())) value.reset();
     };
-    for (auto& entry : o.functions) optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+    for (auto& entry : o.functions) {
+        optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+        std::erase_if(entry.callers, [&](const std::string& caller) {
+            const auto plus = caller.rfind("+0x");
+            if (plus == std::string::npos || plus == 0u) return true;
+            const auto mod = caller.substr(0, plus);
+            return !Matches(caller, R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})") || !SafeText(mod, host).has_value();
+        });
+        if (entry.callers.size() > 8u) entry.callers.resize(8u);
+    }
     clean(o.functions, o.truncated.functions, MaxListedFunctions,
           [&](const FunctionEntry& entry) { return Matches(entry.name, "[A-Za-z0-9_.$]{1,128}") && SafeText(entry.name, host).has_value(); },
           [](const FunctionEntry& a, const FunctionEntry& b) { return a.calls != b.calls ? a.calls > b.calls : std::tie(a.library, a.name) < std::tie(b.library, b.name); });
@@ -826,11 +949,19 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
           [](const FormatEntry& a, const FormatEntry& b) { return a.count != b.count ? a.count > b.count : std::tie(a.format, a.usage) < std::tie(b.format, b.usage); });
     clean(o.descriptors, o.truncated.descriptors, MaxListedFormats, [](const DescriptorEntry& entry) { return entry.type >= 0 && entry.type < 7; },
           [](const DescriptorEntry& a, const DescriptorEntry& b) { return a.count != b.count ? a.count > b.count : std::tie(a.type, a.usage, a.status) < std::tie(b.type, b.usage, b.status); });
+    if (o.graphicsWarnings) {
+        auto& list = *o.graphicsWarnings;
+        std::erase_if(list, [](const GraphicsWarning& entry) { return entry.count <= 0 || !Matches(entry.id, "[a-z0-9][a-z0-9-]{0,63}"); });
+        for (auto& entry : list) entry.firstSeconds = entry.firstSeconds >= 0.0 && entry.firstSeconds <= 1.0e9 ? entry.firstSeconds : 0.0;
+        std::ranges::sort(list, [](const GraphicsWarning& a, const GraphicsWarning& b) { return a.count != b.count ? a.count > b.count : a.id < b.id; });
+        if (list.size() > MaxListedWarnings) list.resize(MaxListedWarnings);
+    }
     if (!o.coverage.milestones) {
         o.loaded = o.started = o.firstDraw = o.firstPresent = std::nullopt;
         o.framesPresented = 0;
         o.averageFps = o.fpsWindowSeconds = std::nullopt;
         o.frameMs.reset();
+        o.longestFrameMs.reset();
     }
     if (o.frameMs) {
         const auto valid = [](double value) { return value >= 0.0 && value <= 1.0e9; };
@@ -844,6 +975,7 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
     if (o.averageFps && !(*o.averageFps >= 0.0 && *o.averageFps <= 1.0e6)) o.averageFps.reset();
     if (o.fpsWindowSeconds && !(*o.fpsWindowSeconds >= 0.001 && *o.fpsWindowSeconds <= 1.0e9)) o.fpsWindowSeconds.reset();
     if (o.framesPresented <= 1 || !o.fpsWindowSeconds) o.averageFps.reset(), o.fpsWindowSeconds.reset();
+    if (o.longestFrameMs && (o.framesPresented <= 1 || !(*o.longestFrameMs >= 0.0 && *o.longestFrameMs <= 1.0e9))) o.longestFrameMs.reset();
     if (o.framesPresented < 0) o.framesPresented = 0;
     for (auto* seconds : {&o.loaded, &o.started, &o.firstDraw, &o.firstPresent}) {
         if (*seconds && !(**seconds >= 0.0 && **seconds <= 1.0e9)) seconds->reset();
@@ -911,6 +1043,14 @@ std::string RenderReport(const Report& report) {
     } else {
         json.Null("frameMs");
     }
+    if (o.longestFrameMs) json.Number("longestFrameMs", *o.longestFrameMs); else json.Null("longestFrameMs");
+    if (report.redZone) {
+        json.BeginObject("redZone");
+        json.Int("leaves", static_cast<std::int64_t>(report.redZone->leaves));
+        json.Int("unframed", static_cast<std::int64_t>(report.redZone->unframed));
+        json.Int("imagesWithoutBounds", static_cast<std::int64_t>(report.redZone->imagesWithoutBounds));
+        json.EndObject();
+    }
     json.Bool("recovered", report.recovered);
     json.Bool("incomplete", report.incomplete);
     json.EndObject();
@@ -935,6 +1075,11 @@ std::string RenderReport(const Report& report) {
         json.String("library", entry.library);
         json.String("name", std::string_view(entry.name));
         json.Int("calls", entry.calls);
+        if (!entry.callers.empty()) {
+            json.BeginArray("callers");
+            for (const auto& caller : entry.callers) json.String(nullptr, std::string_view(caller));
+            json.EndArray();
+        }
         json.EndObject();
     }
     json.EndArray();
@@ -984,6 +1129,19 @@ std::string RenderReport(const Report& report) {
     }
     json.EndArray();
     json.EndObject();
+    if (o.graphicsWarnings) {
+        json.BeginObject("graphics");
+        json.BeginArray("warnings");
+        for (const auto& entry : *o.graphicsWarnings) {
+            json.BeginObject();
+            json.String("id", std::string_view(entry.id));
+            json.Int("count", entry.count);
+            json.Number("firstSeconds", entry.firstSeconds);
+            json.EndObject();
+        }
+        json.EndArray();
+        json.EndObject();
+    }
     json.BeginObject("stop");
     json.String("kind", std::string_view(KindName(report.stop.kind)));
     json.String("reason", std::string_view(ReasonName(report.stop.reason)));
@@ -1019,6 +1177,17 @@ std::string SerializeRecipe(const Recipe& recipe, const HostIdentifiers& host) {
     json.BeginArray("configFiles");
     for (const auto& name : recipe.configFiles) json.String(nullptr, std::string_view(RedactedValue(name, host)));
     json.EndArray();
+    const auto file = [&](const std::optional<std::string>& name) { return name ? std::optional<std::string>(RedactedValue(*name, host)) : std::nullopt; };
+    json.BeginObject("input");
+    json.String("recording", recipe.recording);
+    json.Bool("recordingTruncated", recipe.recording && recipe.recordingTruncated);
+    json.String("script", file(recipe.input.script));
+    json.Int("scriptLoopMs", recipe.input.scriptLoopMs);
+    json.String("replay", file(recipe.input.replay));
+    json.String("record", file(recipe.input.record));
+    json.Bool("live", recipe.input.live);
+    json.Bool("keyboardIgnored", recipe.input.keyboardIgnored);
+    json.EndObject();
     json.EndObject();
     return json.Take();
 }
@@ -1362,9 +1531,11 @@ struct Collector::GameState {
     bool known = false;
     int attempts = 0;
     int pending = 0;
+    bool again = false;
 };
 
 constexpr std::size_t TrackedEntries = 512;
+constexpr unsigned long long MaxCount = 9007199254740991ull;
 
 struct Collector::Tables {
     std::timed_mutex mutex;
@@ -1410,35 +1581,42 @@ bool Collector::Start() {
 
 void Collector::NoteGame() {
     try {
-        RefreshGame();
+        RefreshGame(false, false);
     } catch (...) {
     }
 }
 
-void Collector::RefreshGame(bool force) {
+void Collector::RefreshGame(bool force, bool wait) {
     const auto current = game;
     std::unique_lock guard(current->mutex);
     if (current->known || !settings.game) return;
     if (current->pending == 0) {
         if (!force && current->attempts >= 5) return;
+        std::thread([provider = settings.game, current] {
+            for (;;) {
+                GameInfo fields;
+                try {
+                    fields = provider();
+                } catch (...) {
+                }
+                std::lock_guard guard(current->mutex);
+                if (fields.titleId) {
+                    current->cache = std::move(fields);
+                    current->known = true;
+                }
+                if (!current->known && std::exchange(current->again, false)) continue;
+                --current->pending;
+                current->done.notify_all();
+                return;
+            }
+        }).detach();
         ++current->attempts;
         ++current->pending;
-        std::thread([provider = settings.game, current] {
-            GameInfo fields;
-            try {
-                fields = provider();
-            } catch (...) {
-            }
-            std::lock_guard guard(current->mutex);
-            if (fields.titleId) {
-                current->cache = std::move(fields);
-                current->known = true;
-            }
-            --current->pending;
-            current->done.notify_all();
-        }).detach();
+        current->again = false;
+    } else {
+        current->again = true;
     }
-    current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
+    if (wait) current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
 }
 
 Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exitCode) const {
@@ -1473,6 +1651,7 @@ Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exi
     report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     report.exit = exit;
     report.exitCode = exitCode;
+    report.redZone = settings.redZone;
     report.stop = std::move(stop);
     report.observed = Observe();
     if (report.observed.lostObservations) report.incomplete = true;
@@ -1525,13 +1704,34 @@ void Collector::NoteFramePresented() {
         NoteMilestone(3);
     }
     std::lock_guard guard(frameMutex);
-    if (lastFrameNanos >= 0) frameTimes.Push(static_cast<double>(now - lastFrameNanos) / 1.0e6);
+    if (lastFrameNanos >= 0) {
+        const std::int64_t gap = now - lastFrameNanos;
+        frameTimes.Push(static_cast<double>(gap) / 1.0e6);
+        longestFrameNanos = std::max(longestFrameNanos, gap);
+    }
     lastFrameNanos = now;
 }
 
 std::vector<double> Collector::FrameTimesMilliseconds() const {
     std::lock_guard guard(frameMutex);
     return frameTimes.Values();
+}
+
+void Collector::NotePadInput(std::string_view text) {
+    if (!started_ || text.empty()) return;
+    std::lock_guard guard(padMutex);
+    if (padInputTruncated) return;
+    if (padInput.size() + text.size() > PadInputLimit) {
+        padInputTruncated = true;
+        return;
+    }
+    padInput.append(text);
+}
+
+std::string Collector::PadInput(bool* truncated) const {
+    std::lock_guard guard(padMutex);
+    if (truncated != nullptr) *truncated = padInputTruncated;
+    return padInput;
 }
 
 void Collector::NoteShader(int what) {
@@ -1581,6 +1781,12 @@ void Collector::SetFormatCounters(const std::atomic<unsigned long long>* counter
     formatCounters = counters;
 }
 
+void Collector::SetGraphicsWarnings(std::vector<std::string> ids, const RunReportGraphicsWarning* warnings) {
+    std::lock_guard guard(graphicsWarningsMutex);
+    graphicsWarningIds = std::move(ids);
+    graphicsWarnings = warnings;
+}
+
 void Collector::NoteImageFormat(std::int64_t format, std::optional<std::string> name, Status status, int usage) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -1624,7 +1830,7 @@ void Collector::NoteQuitRequested(bool windowClosed) noexcept {
     }
 }
 
-void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view) {
+void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view, std::string_view caller) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (!guard.try_lock_for(settings.tableWait)) {
@@ -1637,8 +1843,15 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     });
     if (found != list.end()) {
         ++found->calls;
+        if (!caller.empty() && ValidCaller(caller) && found->callers.size() < 8u) {
+            if (std::ranges::find(found->callers, caller) == found->callers.end()) {
+                found->callers.emplace_back(caller);
+            }
+        }
     } else if (list.size() < TrackedEntries) {
-        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1});
+        std::vector<std::string> callers;
+        if (!caller.empty() && ValidCaller(caller)) callers.emplace_back(caller);
+        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1, std::move(callers)});
     } else if (tables->droppedFunctionKeys.size() < 4096u) {
         if (tables->droppedFunctionKeys.insert(std::string(library) + "|" + std::string(name)).second) ++tables->dropped.functions;
     } else {
@@ -1659,6 +1872,10 @@ Observations Collector::Observe() const {
         const double window = static_cast<double>(lastFrameNanos - firstFrameNanos) / 1.0e9;
         o.fpsWindowSeconds = window;
         o.averageFps = static_cast<double>(o.framesPresented - 1) / window;
+    }
+    {
+        std::lock_guard guard(frameMutex);
+        if (longestFrameNanos >= 0) o.longestFrameMs = static_cast<double>(longestFrameNanos) / 1.0e6;
     }
     auto intervals = FrameTimesMilliseconds();
     if (!intervals.empty()) {
@@ -1684,6 +1901,14 @@ Observations Collector::Observe() const {
         for (unsigned format = 0; format < formatCounterCount.load(); ++format) {
             const auto count = counters[format].load(std::memory_order_relaxed);
             if (count != 0) o.imageFormats.push_back({static_cast<std::int64_t>(format), std::nullopt, Status::Accepted, 5, static_cast<std::int64_t>(count)});
+        }
+    }
+    if (std::lock_guard guard(graphicsWarningsMutex); graphicsWarnings != nullptr) {
+        auto& list = o.graphicsWarnings.emplace();
+        for (std::size_t index = 0; index < graphicsWarningIds.size(); ++index) {
+            const auto count = std::min(graphicsWarnings[index].count.load(std::memory_order_acquire), MaxCount);
+            const std::chrono::steady_clock::time_point first{std::chrono::steady_clock::duration{graphicsWarnings[index].first.load(std::memory_order_relaxed)}};
+            if (count != 0) list.push_back({graphicsWarningIds[index], static_cast<std::int64_t>(count), std::chrono::duration<double>(first - started).count()});
         }
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -1724,7 +1949,12 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (quitWithoutWindowClose && !stop.message) stop.message = "The run was asked to quit without its window being closed, for example by SIGTERM from a time cap, Ctrl+C or a Quit command.";
             }
         }
-        if (exit == Exit::Clean) RefreshGame(true);
+        if (exit == Exit::Clean) {
+            RefreshGame(true);
+        } else {
+            std::unique_lock guard(game->mutex);
+            game->done.wait_for(guard, std::chrono::seconds(1), [this] { return game->pending == 0; });
+        }
         try {
             const auto text = Serialize(Snapshot(exit, std::move(stop), exitCode), host);
             Recipe recipe;
@@ -1734,7 +1964,9 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
             recipe.arguments = settings.arguments;
             recipe.environment = settings.environment;
             recipe.configFiles = settings.configFiles;
-            const auto recipeText = SerializeRecipe(recipe, host);
+            recipe.input = settings.input;
+            bool padTruncated = false;
+            const auto padText = PadInput(&padTruncated);
             std::string error;
             bool written = false;
             for (const auto& directory : candidates) {
@@ -1750,6 +1982,18 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (WriteAtomically(target, text, settings.runId.substr(0, 8), error)) {
                     reportPath = target;
                     written = true;
+                    std::error_code stale;
+                    std::string padError;
+                    if (padText.empty()) {
+                        fs::remove(directory / PadInputName, stale);
+                    } else if (WriteAtomically(directory / PadInputName, padText, settings.runId.substr(0, 8), padError)) {
+                        recipe.recording = PadInputName;
+                        recipe.recordingTruncated = padTruncated;
+                    } else {
+                        fs::remove(directory / PadInputName, stale);
+                        std::fprintf(stderr, "[run-report] could not write %s: %s\n", PadInputName, padError.c_str());
+                    }
+                    const auto recipeText = SerializeRecipe(recipe, host);
                     std::string recipeError;
                     if (!WriteAtomically(directory / RecipeName, recipeText, settings.runId.substr(0, 8), recipeError)) {
                         std::fprintf(stderr, "[run-report] could not write %s: %s\n", RecipeName, recipeError.c_str());
@@ -1758,8 +2002,10 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 }
             }
             if (exit != Exit::Abort) {
-                if (written) std::fprintf(stderr, "[run-report] wrote %s\n", reportPath.filename().string().c_str());
-                else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+                if (written) {
+                    const auto shown = reportPath.u8string();
+                    std::fprintf(stderr, "[run-report] wrote %s\n", reinterpret_cast<const char*>(shown.c_str()));
+                } else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
             }
         } catch (const std::exception& failure) {
             if (exit != Exit::Abort) std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());
@@ -1851,6 +2097,8 @@ bool StartRunReport() noexcept {
         settings.arguments = arguments;
         settings.environment = RunReport::ProcessEnvironment();
         settings.configFiles = RunReport::ConfigFileNames(settings.environment);
+        settings.input = RunReport::ProcessInputSetup();
+        settings.redZone = RunReport::ReadExecutableRedZoneRecord();
         auto* created = new RunReport::Collector(std::move(settings));
         if (!created->Start()) {
             delete created;
@@ -1946,6 +2194,14 @@ extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept {
     if (collector != nullptr) collector->NoteFramePresented();
 }
 
+extern "C" void LibcRunReportPadInput_nid_no_patch(const char* text, unsigned long long size) noexcept {
+    if (collector == nullptr || text == nullptr) return;
+    try {
+        collector->NotePadInput(std::string_view(text, static_cast<std::size_t>(size)));
+    } catch (...) {
+    }
+}
+
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept {
     if (collector != nullptr) collector->NoteShader(what);
 }
@@ -1984,10 +2240,38 @@ extern "C" void LibcRunReportSetDescriptorCounters_nid_no_patch(const std::atomi
     if (collector != nullptr) collector->SetDescriptorCounters(counters);
 }
 
+extern "C" RunReportGraphicsWarning* LibcRunReportGraphicsWarnings_nid_no_patch(const char* const* ids, unsigned count) noexcept {
+    static std::array<RunReportGraphicsWarning, RunReport::MaxListedWarnings> warnings;
+    if (count > warnings.size()) return nullptr;
+    try {
+        if (collector != nullptr) collector->SetGraphicsWarnings({ids, ids + count}, warnings.data());
+    } catch (...) {
+    }
+    return warnings.data();
+}
+
 extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<unsigned long long>* counters, unsigned count) noexcept {
     if (collector != nullptr) collector->SetFormatCounters(counters, count);
 }
 
+namespace {
+
+std::string CaptureCallerSite() {
+    const auto frames = LibcBacktrace::CaptureFrames(-1, __builtin_return_address(0));
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    for (const auto& frame : frames) {
+        if (frame.module.size() <= guestSuffix.size() ||
+            frame.module.compare(frame.module.size() - guestSuffix.size(), guestSuffix.size(), guestSuffix) != 0) continue;
+        const auto module = frame.module.substr(0, frame.module.size() - guestSuffix.size());
+        if (module.empty()) return {};
+        char buffer[128];
+        std::snprintf(buffer, sizeof(buffer), "%s+0x%x", module.c_str(), static_cast<unsigned int>(frame.offset));
+        return buffer;
+    }
+    return {};
+}
+
+}
 extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, const char* file, int line) noexcept {
     try {
         if (collector == nullptr || name == nullptr) return;
@@ -1998,7 +2282,8 @@ extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, cons
         missing.library = source ? LibraryOf(*source) : std::string();
         missing.name = std::string(ExportName(name));
         missing.source = source;
-        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""));
+        const auto caller = CaptureCallerSite();
+        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""), caller);
     } catch (...) {
     }
 }

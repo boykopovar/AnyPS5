@@ -8,6 +8,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #ifdef _WIN32
 #include <windows.h>
@@ -147,7 +148,11 @@ private:
 template<typename TCall> void Rejects(TCall call) {
     errno = EINVAL;
     bool threw = false;
-    try { call(); } catch (const std::runtime_error&) { threw = true; }
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        threw = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
     Require(threw);
     Require(errno == EINVAL);
 }
@@ -324,8 +329,24 @@ void GuestPointers() {
         Rejects([&] { RSA_set0_key_nid_postfix(roRsa, first, second, nullptr); });
         Rejects([&] { RSA_set0_factors_nid_postfix(roRsa, first, second); });
         Rejects([&] { RSA_set0_crt_params_nid_postfix(roRsa, first, second, third); });
+        Require(RSA_set0_key_nid_postfix(roRsa, nullptr, nullptr, nullptr) == 1);
+        Require(RSA_set0_factors_nid_postfix(roRsa, nullptr, nullptr) == 1);
+        Require(RSA_set0_crt_params_nid_postfix(roRsa, nullptr, nullptr, nullptr) == 1);
         Require(frees == beforeFrees);
         BN_clear_free_nid_postfix(old);
+    }
+
+    {
+        ReadOnlyPage page;
+        const LibreSsl3Bignum replacement{nullptr, 0, 0, 0, 2};
+        auto* roReplacement = page.Set(replacement);
+        page.Protect();
+        LibreSsl3Rsa rsa{};
+        rsa.n = first;
+        rsa.e = second;
+        Require(RSA_set0_key_nid_postfix(&rsa, nullptr, nullptr, roReplacement) == 1);
+        Require(rsa.n == first && rsa.e == second && rsa.d == roReplacement);
+        Require(std::memcmp(roReplacement, &replacement, sizeof(replacement)) == 0);
     }
 
     {
@@ -359,6 +380,26 @@ void GuestPointers() {
     BN_clear_free_nid_postfix(second);
     BN_clear_free_nid_postfix(third);
     Clean();
+    {
+        std::array<std::uint64_t, 1> exponentLimb{65537};
+        LibreSsl3Bignum exponent{exponentLimb.data(), 1, 1, 0, 0};
+        LibreSsl3Bignum unreadableLimbs{badData, 1, 1, 0, 0};
+        unsigned char input[1]{};
+        unsigned char output[16]{};
+        LibreSsl3Rsa rsa{};
+        rsa.e = &exponent;
+        rsa.n = badBn;
+        Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, &rsa, 3); });
+        rsa.n = &unreadableLimbs;
+        Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, &rsa, 3); });
+    }
+
+    {
+        unsigned char input[1]{};
+        unsigned char output[16]{};
+        Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, badRsa, 3); });
+        Rejects([&] { RSA_size_nid_disambig1_nid_postfix(badRsa); });
+    }
 }
 
 }

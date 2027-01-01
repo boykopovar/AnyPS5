@@ -14,10 +14,20 @@
 static_assert(sizeof(FT_MM_Var) == 32 && offsetof(FT_MM_Var, num_namedstyles) == 8 && offsetof(FT_MM_Var, axis) == 16);
 static_assert(sizeof(FT_UInt) == sizeof(std::uint32_t) && sizeof(FreeType::GuestVector) == 16);
 
+namespace {
+
+FT_Library ReadLibraryHost(const FreeType::GuestLibrary* library) {
+    FT_Library host = nullptr;
+    if (!library || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) return nullptr;
+    return host;
+}
+
+}
+
 extern "C" {
 
 int APS5_VABI freetypeLegacyLibrarySetLcdGeometry_nid_no_patch(FreeType::GuestLibrary* library, const FreeType::GuestVector* sub) {
-    const FT_Library host = library ? library->host : nullptr;
+    const FT_Library host = ReadLibraryHost(library);
     if (!host || !sub) return FT_Library_SetLcdGeometry(host, nullptr);
     std::array<FreeType::GuestVector, 3> guest{};
     if (!GuestCopyIn_nid_no_patch(guest.data(), sub, sizeof(guest))) return FT_Library_SetLcdGeometry(host, nullptr);

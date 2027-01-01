@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -326,14 +327,14 @@ std::vector<std::byte> passPresent(const Context& context, PresentationPass& pas
     return bytesOf(readback, bytes);
 }
 
-std::vector<std::byte> passDump(const Context& context, PresentationPass& pass, const Source& source, const Image& resident, std::uint32_t stride, std::uint32_t layer = 0, float whiteNits = AgcDriver::SdrToneMapLuminanceNits) {
+std::vector<std::byte> passDump(const Context& context, PresentationPass& pass, const Source& source, const Image& resident, std::uint32_t stride, std::uint32_t layer = 0, float whiteNits = AgcDriver::SdrToneMapLuminanceNits, VkFormat format = VK_FORMAT_B8G8R8A8_UNORM) {
     const auto extent = PresentationPass::DumpExtent(source.width, source.height, stride);
     const auto bytes = static_cast<std::size_t>(extent.width) * extent.height * 4;
     Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     pass.Bind(1, resident.Handle(), source.width, source.height, source.pixelFormat, whiteNits, layer);
     {
         CommandBatch batch(context);
-        pass.RecordDump(batch.Handle(), 1, stride, readback.Handle());
+        pass.RecordDump(batch.Handle(), 1, stride, readback.Handle(), format);
         batch.SubmitAndWait();
     }
     pass.Release(1);
@@ -410,6 +411,22 @@ void passPassesPqThrough(const Context& context, PresentationPass& pass, const S
                 const auto blue = [](std::uint32_t value, bool redLow) { return redLow ? (value >> 20u) & 0x3ffu : value & 0x3ffu; };
                 Require(red(word, redLowDestination) == red(sourceWord, redLowSource) && ((word >> 10u) & 0x3ffu) == ((sourceWord >> 10u) & 0x3ffu) && blue(word, redLowDestination) == blue(sourceWord, redLowSource) && (word >> 30u) == 3u, "the HDR10 presentation changed the PQ code values: " + describe(source, extent) + " into VkFormat " + std::to_string(static_cast<int>(format)));
             }
+        }
+    }
+}
+
+void passPreservesPqDump(const Context& context, PresentationPass& pass, const Source& source, const Image& resident) {
+    using AgcDriver::Screenshot::PixelFormat;
+    const VkExtent2D extent{source.width, source.height};
+    for (const auto format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32}) {
+        if (!renderable(context, format)) continue;
+        const auto expected = passPresent(context, pass, source, resident, extent, format, 0, 1000.0f, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+        const auto pq = passDump(context, pass, source, resident, 1, 0, 1000.0f, format);
+        Require(pq == expected, "the HDR dump changed the PQ code values: " + describe(source, extent));
+        if (source.pixelFormat == Rgb10Pq && AgcDriver::Screenshot::HdrRequested() && std::getenv("ANYPS5_SCREENSHOTS")) {
+            const bool redLow = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            const auto png = AgcDriver::Screenshot::Write(redLow ? "HDRGPU01" : "HDRGPU02", source.width, source.height, pq, redLow ? PixelFormat::Rgb10Pq : PixelFormat::Bgr10Pq);
+            std::printf("HDR_GPU_PNG pq_pixels=%zu png=%s\n", pq.size() / 4, png.string().c_str());
         }
     }
 }
@@ -565,7 +582,7 @@ void passConvertsPq(const Context& context, PresentationPass& pass, const Source
     }
 }
 
-std::vector<std::byte> overlayPresent(const Context& context, PresentationPass& pass, PresentationPass& planes, const Source& main, const Image* mainImage, const Source& overlay, const Image* overlayImage, VkExtent2D extent) {
+std::vector<std::byte> overlayPresent(const Context& context, PresentationPass& pass, PresentationPass& planes, const Source& main, const Image* mainImage, const Source& overlay, const Image* overlayImage, VkExtent2D extent, bool capture = false) {
     Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     const auto bytes = static_cast<std::size_t>(extent.width) * extent.height * 4;
     Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -585,7 +602,8 @@ std::vector<std::byte> overlayPresent(const Context& context, PresentationPass& 
         }
         if (overlayImage != nullptr) planes.Bind(1, overlayImage->Handle(), overlay.width, overlay.height, overlay.pixelFormat, AgcDriver::SdrToneMapLuminanceNits);
         else planes.BindTexels(1, commands, overlay.words, overlay.width, overlay.height, overlay.pixelFormat, AgcDriver::SdrToneMapLuminanceNits);
-        planes.RecordOverlay(commands, 1, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, loaded, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        planes.RecordOverlay(commands, 1, destination.Handle(), VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, loaded, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, capture,
+                             mainImage != nullptr ? AgcDriver::AspectFitSize{main.width, main.height} : AgcDriver::AspectFitSize{});
         readImage(context, commands, destination, readback);
         batch.SubmitAndWait();
     }
@@ -825,6 +843,7 @@ void residentPresentTests(const Context& context) {
         passConvertsPq(context, pass, source, *resident, AgcDriver::SdrToneMapLuminanceNits);
         passConvertsPq(context, pass, source, *resident, 1000.0f);
         passPassesPqThrough(context, pass, source, *resident);
+        passPreservesPqDump(context, pass, source, *resident);
     }
     passRefusesSdrToHdr10(context, pass);
     passPresentsSlice(context, pass);
@@ -947,6 +966,51 @@ void stretchWiringTests() {
     const auto staged = PresentationUpscaler::StageExtent(1920, 1080, {2560, 1000});
     Require(PresentationUpscaler::Upscales(1920, 1080, {2560, 1000}) && staged.width == 1920 && staged.height == 1080, "a stretch that is wider and shorter than the display buffer does not stage it at its own size for EASU");
     Require(!PresentationUpscaler::Upscales(1920, 1080, {1280, 720}), "a stretched downscale upscales");
+}
+
+void nativeWiringTests() {
+    Require(!AgcDriver::PresentationStretches_nid_postfix(), "native stretches the presentation");
+    const auto rect = AgcDriver::ComputePresentationRect_nid_postfix(1920, 1080, 3840, 2160);
+    Require(rect.x == 960 && rect.y == 540 && rect.width == 1920 && rect.height == 1080, "native does not center the display buffer at its own size");
+    const auto size = AgcDriver::ComputePresentationSize_nid_postfix(1920, 1080, 3840, 2160);
+    Require(size.width == rect.width && size.height == rect.height, "native mouse mapping has a different size from the presentation");
+    Require(!PresentationUpscaler::Upscales(1920, 1080, {3840, 2160}), "native activates FSR for a larger window");
+}
+
+void nativePresentTests(const Context& context) {
+    PresentationPass pass(context, 1);
+    const auto source = makeSource(Bgra8, VK_FORMAT_B8G8R8A8_UNORM, 200, 130);
+    const auto resident = residentImage(context, source);
+    const auto reference = convertPathPresent(context, source, {source.width, source.height});
+    const VkExtent2D large{237, 155};
+    const auto drawn = passPresent(context, pass, source, *resident, large, VK_FORMAT_B8G8R8A8_UNORM);
+    const std::array black{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{255}};
+    for (std::uint32_t y = 0; y < large.height; ++y) {
+        for (std::uint32_t x = 0; x < large.width; ++x) {
+            const auto offset = (static_cast<std::size_t>(y) * large.width + x) * 4;
+            const bool inside = x >= 18 && x < 218 && y >= 12 && y < 142;
+            const auto* expected = inside ? reference.data() + (static_cast<std::size_t>(y - 12) * source.width + x - 18) * 4 : black.data();
+            Require(std::equal(expected, expected + 4, drawn.data() + offset), "native presentation changes a source pixel or a black border");
+        }
+    }
+    const VkExtent2D small{100, 100};
+    Require(largestDifference(convertPathPresent(context, source, small), passPresent(context, pass, source, *resident, small, VK_FORMAT_B8G8R8A8_UNORM)) <= 2,
+            "native downscale differs from the filtered blit");
+
+    PresentationPass planes(context, 2);
+    for (const auto overlayExtent : {VkExtent2D{400, 260}, VkExtent2D{100, 65}}) {
+        const auto overlay = makeSource(Bgra8, VK_FORMAT_B8G8R8A8_UNORM, overlayExtent.width, overlayExtent.height, 0x0f0f0f0fu, true);
+        const auto overlayImage = residentImage(context, overlay);
+        const auto captured = overlayPresent(context, pass, planes, source, resident.get(), overlay, overlayImage.get(), {source.width, source.height}, true);
+        auto expected = drawn;
+        const auto rowBytes = static_cast<std::size_t>(source.width) * 4;
+        for (std::uint32_t y = 0; y < source.height; ++y) {
+            std::memcpy(expected.data() + (static_cast<std::size_t>(y + 12) * large.width + 18) * 4,
+                        captured.data() + static_cast<std::size_t>(y) * rowBytes, rowBytes);
+        }
+        Require(overlayPresent(context, pass, planes, source, resident.get(), overlay, overlayImage.get(), large) == expected,
+                "native overlay of a different size does not match the centered capture");
+    }
 }
 
 void stageExtentTests() {
@@ -1425,12 +1489,15 @@ int main(int argc, char** argv) {
         const bool fsr = argc == 2 && std::string_view(argv[1]) == "--fsr";
         const bool fsrCostMode = argc == 2 && std::string_view(argv[1]) == "--fsr-cost";
         const bool stretch = argc == 2 && std::string_view(argv[1]) == "--stretch";
+        const bool native = argc == 2 && std::string_view(argv[1]) == "--native";
         if (fsr) {
             upscaleModeTests();
             stageExtentTests();
             exitDependencyTests();
         } else if (stretch) {
             stretchWiringTests();
+        } else if (native) {
+            nativeWiringTests();
         } else if (!fsrCostMode) {
             letterboxBandTests();
             aspectTests();
@@ -1449,6 +1516,13 @@ int main(int argc, char** argv) {
             overlayPlaneTests(device->GetContext());
             overlayCaptureKeepsAspect(device->GetContext());
             std::cout << "stretched presentation, overlay plane and capture tests passed\n";
+            return 0;
+        }
+        if (native) {
+            nativePresentTests(device->GetContext());
+            overlayPlaneTests(device->GetContext());
+            overlayCaptureKeepsAspect(device->GetContext());
+            std::cout << "native presentation, overlay plane and capture tests passed\n";
             return 0;
         }
         if (fsr) {

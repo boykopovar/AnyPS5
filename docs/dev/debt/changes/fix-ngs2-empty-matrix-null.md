@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 voices without a format]
+
+- [NGS2 voices without a format](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) (libSceNgs2.native) - blocks with data on a sampler voice whose setup has no format (all zero) throw while its waveform is open in the PS5 build (the PS4 build returns `0x804A0151`, as PS4 11.00 does), though PS5 firmware 3.20 and 4.03 return 0 for a one-block add on a never-set-up voice (only the return code was run). For a valid matrix of a native voice with no format, an empty matrix control with a NULL level pointer returns `0x804A8030` and preserves the matrix, as measured in the PS5 modules; a non-null empty level range keeps the prior clearing behavior, which is unmeasured. An empty matrix on a voice with a format is still refused, and PS4 retains its previous behavior. Such a voice accepts an add of no waveform blocks, which only applies `RESET` and the `CONTINUE` state. PPSA36591 sets such a voice up, adds no blocks and sets no levels when a button is pressed at its title screen. Run on the PS5 firmware 3.20 and 4.03 module and the PS4 11.00 module on a PC, not a console; no firmware in the repository

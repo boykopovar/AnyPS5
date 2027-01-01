@@ -1,0 +1,5 @@
+# shader
+
+## change [3D image accesses bound to a 2D or 2D-array T#]
+
+- [3D image accesses bound to a 2D or 2D-array T#](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) throw for comparisons, gathers but `image_gather4_lz[_o]`, `image_get_lod`, and samples with `_cd`, A16 or G16. The rest follow [hardware oracle](../HW_ORACLE.md) runs (gfx1036, gfx1035), not the PS5's gfx1013. On a 2D T#, samples and gathers equal DIM 2D and ignore r, its gradients and the offset's z, whatever `CLAMP_Z` and `Z_FILTER` hold; on a 2D-array T# they equal DIM 2D_ARRAY with r as the layer. `image_gather4` and `_l` do so too, but no 3D gather with an LOD is implemented. `image_load[_mip]` reads (x,y) of a 2D T# at z = 0 and zero otherwise, and takes z as an array's layer. `image_get_resinfo` returns (width, height, 1 or layers, levels). `image_store[_mip]` (mip 0, 8x8 32_FLOAT) drops lanes whose z is not 0 or is past the array; other formats, `dmask`s and mips follow that rule unmeasured.

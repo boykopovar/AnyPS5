@@ -1,0 +1,5 @@
+# libSceAudioOut
+
+## change [sceAudioOut2PortGetState]
+
+- [sceAudioOut2PortGetState](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp) (libSceAudioOut) - a title's values are unverified on console (a non-foreground payload on PS5 13.60 read output 0, volume -1, reroute counter 5, and 6 channels for an 8-channel port on 5.1), including pad output, other port types, volume after `sceAudioOut2PortSetAttributes`, and reroute counter changes. Reports the format channel count, output `4` for pad-speaker ports (`0x3`, 1-2 ch) when the context has an open controller pad device and `1` otherwise, volume 127, and zero reroute/flags, following [SharpEmu](https://github.com/sharpemu/sharpemu/blob/17c8055f76505a6cd190e87c82cc29f492c012e1/src/SharpEmu.Libs/Audio/AudioOut2Exports.cs#L955-L960). Titles read output (PPSA01494, PPSA21564), channels/volume (PPSA21564), and flags bit 0 (PPSA03984, PPSA21564, PPSA30839, PPSA31162).

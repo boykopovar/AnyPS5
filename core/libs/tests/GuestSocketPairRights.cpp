@@ -426,6 +426,31 @@ static void CheckRefusedSend() {
     ClosePair(pair);
 }
 
+static void CheckUnknownControlType() {
+    int pair[2];
+    Pair(Stream, pair);
+    int closed[2] = {-1, -1};
+    Require(pipe_nid_postfix(closed) == 0);
+    Require(close_nid_postfix(closed[0]) == 0 && close_nid_postfix(closed[1]) == 0);
+    for (const int type : {0, 7, 0x10, -1}) {
+        auto control = Control({{0}});
+        std::memcpy(control.data() + 8, &type, sizeof(type));
+        *__error_nid_postfix() = 0;
+        Require(SendWith(pair[0], "bad", control) == -1 && *__error_nid_postfix() == 22);
+    }
+    const int unknownType = 7;
+    auto closedFirst = Control({{closed[0]}, {0}});
+    std::memcpy(closedFirst.data() + Space(sizeof(int)) + 8, &unknownType, sizeof(unknownType));
+    Require(SendWith(pair[0], "bad", closedFirst) == -1 && *__error_nid_postfix() == 9);
+    auto unknownFirst = Control({{0}, {closed[0]}});
+    std::memcpy(unknownFirst.data() + 8, &unknownType, sizeof(unknownType));
+    Require(SendWith(pair[0], "bad", unknownFirst) == -1 && *__error_nid_postfix() == 22);
+    Require(SendWith(pair[0], "next", {}) == 4);
+    const auto received = ReceiveWith(pair[1], 16, Space(sizeof(int)));
+    Require(received.bytes == 4 && received.controlLength == 0);
+    ClosePair(pair);
+}
+
 static void CheckSequencedRecords() {
     int pair[2];
     Pair(SequencedPacket, pair);
@@ -492,6 +517,7 @@ int main() {
     CheckReplacedReceiver();
     CheckShutReceiver();
     CheckRefusedSend();
+    CheckUnknownControlType();
     CheckSequencedRecords();
     CheckDatagramRefused();
 }

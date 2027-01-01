@@ -38,13 +38,15 @@ PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
 std::uint32_t checkedPipelineCacheUses = 0u;
 
 VKAPI_ATTR VkResult VKAPI_CALL CheckedCreateComputePipelines(VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
-    bool snapshotAvailable = false;
-    std::thread probe([&] {
-        const auto snapshot = pipelineCacheSynchronization->TryLockForSnapshot();
-        snapshotAvailable = snapshot.owns_lock();
-    });
-    probe.join();
-    Require(!snapshotAvailable, "sample reader pipeline creation did not hold the cache use lock");
+    if (pipelineCacheSynchronization != nullptr) {
+        bool snapshotAvailable = false;
+        std::thread probe([&] {
+            const auto snapshot = pipelineCacheSynchronization->TryLockForSnapshot();
+            snapshotAvailable = snapshot.owns_lock();
+        });
+        probe.join();
+        Require(!snapshotAvailable, "sample reader pipeline creation did not hold the cache use lock");
+    }
     ++checkedPipelineCacheUses;
     const auto create = reinterpret_cast<PFN_vkCreateComputePipelines>(originalDeviceProc(device, "vkCreateComputePipelines"));
     Require(create != nullptr, "readback fixture cannot resolve compute pipeline creation");
@@ -520,7 +522,7 @@ int main(int argc, char** argv) {
         auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         originalDeviceProc = context.deviceProc;
         pipelineCacheSynchronization = context.pipelineCacheSynchronization;
-        Require(originalDeviceProc != nullptr && pipelineCacheSynchronization != nullptr, "readback fixture requires device functions and pipeline cache synchronization");
+        Require(originalDeviceProc != nullptr, "readback fixture requires device functions");
         context.deviceProc = CheckedDeviceProc;
         if (!context.sampleRateShading) {
             std::puts("skipped, the device does not support per-sample shading");

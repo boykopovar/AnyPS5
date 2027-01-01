@@ -1,11 +1,22 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <type_traits>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static_assert(std::is_same_v<
     decltype(&ures_getFunctionalEquivalent_nid_postfix),
@@ -86,5 +97,63 @@ int main() {
     Require(std::memcmp(defaultActual.data(), explicitActual.data(), defaultActual.size()) == 0);
     defaultStatus = 0;
     uloc_setDefault_nid_postfix(nullptr, &defaultStatus);
+
+    static int hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        ++hostWriteHits;
+        errno = 99;
+    });
+    hostWriteHits = 0;
+    errno = 71;
+    actualStatus = 0;
+    actualAvail = -1;
+    Require(ures_getFunctionalEquivalent_nid_postfix(
+        actual.data(), static_cast<std::int32_t>(actual.size()), nullptr, "calendar", "calendar", "en_US@calendar=gregorian", &actualAvail, 0, &actualStatus) == expectedLen);
+    Require(hostWriteHits >= 3);
+    Require(errno == 71);
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t roSize = sysInfo.dwPageSize;
+    void* const roPage = VirtualAlloc(nullptr, roSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr);
+    *static_cast<std::int32_t*>(roPage) = 0;
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, roSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t roSize = static_cast<std::size_t>(rawPageSize);
+    void* const roPage = mmap(nullptr, roSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+    *static_cast<std::int32_t*>(roPage) = 0;
+    Require(mprotect(roPage, roSize, PROT_READ) == 0);
+#endif
+    for (int testCase = 0; testCase < 3; ++testCase) {
+        bool rejected = false;
+        hostWriteHits = 0;
+        errno = 71;
+        status = 0;
+        available = 0;
+        try {
+            if (testCase == 0) {
+                ures_getFunctionalEquivalent_nid_postfix(buffer, sizeof(buffer), nullptr, "calendar", "calendar", "en_US", &available, 0, static_cast<std::int32_t*>(roPage));
+            } else if (testCase == 1) {
+                ures_getFunctionalEquivalent_nid_postfix(static_cast<char*>(roPage), 16, nullptr, "calendar", "calendar", "en_US", &available, 0, &status);
+            } else {
+                ures_getFunctionalEquivalent_nid_postfix(buffer, sizeof(buffer), nullptr, "calendar", "calendar", "en_US", static_cast<std::int8_t*>(roPage), 0, &status);
+            }
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        Require(rejected && hostWriteHits > 0 && errno == 71);
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, roSize) == 0);
+#endif
     return 0;
 }

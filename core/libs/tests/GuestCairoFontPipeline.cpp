@@ -1,16 +1,21 @@
 #include "prx/libcairo/libcairo.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "CairoFontPipelineReference.hpp"
 
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -60,6 +65,32 @@ void Rejects(F function) {
     bool threw = false;
     try { function(); } catch (const std::runtime_error&) { threw = true; }
     Check(threw && errno == EDOM, "invalid guest memory throws and preserves errno");
+}
+
+template<class F>
+void Faults(F function, const char* message = "a null scaled font is a guest fault") {
+    bool faulted = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Check(faulted, message);
+}
+
+void NullScaledFont() {
+    Faults([] { cairo_scaled_font_get_font_face(nullptr); });
+    CairoTextExtents extents{1, 2, 3, 4, 5, 6};
+    Faults([&] { cairo_scaled_font_glyph_extents(nullptr, nullptr, 0, &extents); });
+    Check(extents.x_bearing == 0 && extents.y_bearing == 0 && extents.width == 0 && extents.height == 0 &&
+        extents.x_advance == 0 && extents.y_advance == 0, "a null scaled font zeroes the extents before it faults");
+    CairoGlyph* glyphs = nullptr;
+    int glyphCount = 0;
+    Faults([&] { cairo_scaled_font_text_to_glyphs(nullptr, 0, 0, "A", -1, &glyphs, &glyphCount,
+        nullptr, nullptr, nullptr); });
+    auto* options = cairo_font_options_create();
+    Faults([&] { cairo_scaled_font_get_font_options(nullptr, options); });
+    cairo_font_options_destroy(options);
 }
 
 void Creation() {
@@ -114,8 +145,19 @@ void Creation() {
     Font faceBeforeNull(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), nullptr, nullptr,
         options), cairo_scaled_font_destroy);
     Check(cairo_scaled_font_status(faceBeforeNull.get()) == 1, "face status precedes null arguments");
-    Rejects([&] { cairo_scaled_font_create(face, reinterpret_cast<const CairoMatrix*>(1), &ctm, options); });
-    Rejects([&] { cairo_scaled_font_create(face, &matrix, reinterpret_cast<const CairoMatrix*>(1), options); });
+    const auto* unreadable = reinterpret_cast<const CairoMatrix*>(1);
+    Font faceBeforeUnreadable(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), unreadable,
+        unreadable, options), cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(faceBeforeUnreadable.get()) == 1, "face status precedes unreadable matrices");
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    Faults([&] { cairo_scaled_font_create(face, unreadable, &ctm, options); });
+    Faults([&] { cairo_scaled_font_create(face, &matrix, unreadable, options); });
+    Font invalidBeforeUnreadable(cairo_scaled_font_create(face, &undefined, unreadable, options),
+        cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(invalidBeforeUnreadable.get()) == 5, "font matrix is validated before ctm is read");
+    Font nullBeforeUnreadable(cairo_scaled_font_create(face, nullptr, unreadable, options), cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(nullBeforeUnreadable.get()) == 7, "null font matrix precedes an unreadable ctm");
+    Check(NotImplementedCalls_nid_no_patch() == notImplemented, "unreadable matrices are guest faults");
     cairo_font_options_destroy(options);
 }
 
@@ -211,6 +253,14 @@ void APS5_VABI Finalized(void* data) {
     finalized += *static_cast<int*>(data);
 }
 
+CairoFontFace* finalizingFace;
+CairoFontFace* referencedWhileFinalizing;
+
+void APS5_VABI ReferenceWhileFinalizing(void* data) {
+    Finalized(data);
+    referencedWhileFinalizing = cairo_font_face_reference(finalizingFace);
+}
+
 void Faces() {
     int value = 3;
     CairoUserDataKey key{};
@@ -254,6 +304,18 @@ void Faces() {
     cairo_surface_destroy(drawSurface);
     cairo_font_face_destroy(unbacked);
     cairo_font_options_destroy(options);
+
+    auto* finalSurface = cairo_image_surface_create(0, 96, 64);
+    auto* finalContext = cairo_create(finalSurface);
+    cairo_select_font_face(finalContext, "fantasy", 0, 0);
+    finalizingFace = Reference::Face(finalContext);
+    Check(cairo_font_face_set_user_data(finalizingFace, &key, &value, ReferenceWhileFinalizing) == 0,
+        "native-backed face stores a finalizer");
+    cairo_destroy(finalContext);
+    cairo_surface_destroy(finalSurface);
+    FlushScaledFonts();
+    Check(finalized == 6, "last native release runs the finalizer");
+    Check(referencedWhileFinalizing == finalizingFace, "a finalizer references its native-backed face as Cairo does");
 }
 
 void Contexts() {
@@ -283,7 +345,95 @@ void Contexts() {
     cairo_surface_destroy(surface);
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteBytes = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteBytes) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void HostWriteGuards(CairoScaledFont* font) {
+    const ScopedHostWriteHook hostWriteHook;
+    auto expectHostWrite = [](const void* address, std::size_t bytes) {
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(address);
+        g_expectedHostWriteBytes = bytes;
+        g_expectedHostWriteHits = 0;
+    };
+
+    auto* badExtents = reinterpret_cast<CairoTextExtents*>(1);
+    expectHostWrite(badExtents, sizeof(CairoTextExtents));
+    Faults([&] { cairo_scaled_font_glyph_extents(font, nullptr, 0, badExtents); }, "an unreadable or unwritable argument is a guest fault");
+    Check(g_expectedHostWriteHits == 1, "glyph extents opens HostWrite for invalid extents");
+
+    CairoTextExtents extents{};
+    expectHostWrite(&extents, sizeof(CairoTextExtents));
+    errno = EBUSY;
+    cairo_scaled_font_glyph_extents(font, nullptr, 0, &extents);
+    Check(g_expectedHostWriteHits >= 2 && errno == EBUSY,
+        "glyph extents opens HostWrite and preserves errno");
+
+    CairoGlyph* glyphs = nullptr;
+    CairoTextCluster* clusters = nullptr;
+    int glyphCount = 0;
+    int clusterCount = 0;
+    int flags = 0;
+    auto* badInt = reinterpret_cast<int*>(1);
+    auto* badGlyphs = reinterpret_cast<CairoGlyph**>(1);
+    auto* badClusters = reinterpret_cast<CairoTextCluster**>(1);
+
+    expectHostWrite(badInt, sizeof(int));
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", -1,
+        &glyphs, badInt, nullptr, nullptr, nullptr); }, "an unreadable or unwritable argument is a guest fault");
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid numGlyphs");
+
+    expectHostWrite(badInt, sizeof(int));
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", -1,
+        nullptr, &glyphCount, nullptr, badInt, nullptr); }, "an unreadable or unwritable argument is a guest fault");
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid numClusters");
+
+    expectHostWrite(badGlyphs, sizeof(CairoGlyph*));
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        badGlyphs, &glyphCount, nullptr, nullptr, nullptr); }, "an unreadable or unwritable argument is a guest fault");
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid glyphs");
+
+    expectHostWrite(badClusters, sizeof(CairoTextCluster*));
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        &glyphs, &glyphCount, badClusters, &clusterCount, &flags); }, "an unreadable or unwritable argument is a guest fault");
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid clusters");
+
+    expectHostWrite(badInt, sizeof(int));
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        &glyphs, &glyphCount, &clusters, &clusterCount, badInt); }, "an unreadable or unwritable argument is a guest fault");
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid clusterFlags");
+
+    CairoGlyph glyphStorage{};
+    CairoTextCluster clusterStorage{};
+    glyphs = &glyphStorage;
+    clusters = &clusterStorage;
+    glyphCount = 1;
+    clusterCount = 1;
+    expectHostWrite(&glyphCount, sizeof(int));
+    errno = EBUSY;
+    Check(cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        &glyphs, &glyphCount, &clusters, &clusterCount, &flags) == 0,
+        "text_to_glyphs succeeds with HostWrite hook");
+    Check(g_expectedHostWriteHits >= 2 && errno == EBUSY,
+        "text_to_glyphs opens HostWrite and preserves errno");
+}
+
 void Errors() {
+    NullScaledFont();
     auto font = Create();
     int glyphCount = 99, clusterCount = 99, flags = 99;
     Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, "A", -1, nullptr, &glyphCount,
@@ -294,16 +444,16 @@ void Errors() {
     Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, "A", -1, &glyphs, &glyphCount,
         &clusters, &clusterCount, nullptr) == 7, "cluster flags are mandatory with clusters");
     Check(cairo_scaled_font_status(font.get()) == 0, "argument errors do not poison font");
-    Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
-        reinterpret_cast<const char*>(1), -1, &glyphs, &glyphCount, nullptr, nullptr, nullptr); });
-    Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
-        "A", 1, reinterpret_cast<CairoGlyph**>(1), &glyphCount, nullptr, nullptr, nullptr); });
-    Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
-        "A", -1, nullptr, reinterpret_cast<int*>(1), nullptr, nullptr, nullptr); });
-    Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
-        "A", -1, &glyphs, reinterpret_cast<int*>(1), nullptr, nullptr, nullptr); });
-    Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
-        "A", -1, nullptr, &glyphCount, nullptr, reinterpret_cast<int*>(1), nullptr); });
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
+        reinterpret_cast<const char*>(1), -1, &glyphs, &glyphCount, nullptr, nullptr, nullptr); }, "unreadable text is a guest fault");
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
+        "A", 1, reinterpret_cast<CairoGlyph**>(1), &glyphCount, nullptr, nullptr, nullptr); }, "an unreadable or unwritable argument is a guest fault");
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
+        "A", -1, nullptr, reinterpret_cast<int*>(1), nullptr, nullptr, nullptr); }, "an unreadable or unwritable argument is a guest fault");
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
+        "A", -1, &glyphs, reinterpret_cast<int*>(1), nullptr, nullptr, nullptr); }, "an unreadable or unwritable argument is a guest fault");
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
+        "A", -1, nullptr, &glyphCount, nullptr, reinterpret_cast<int*>(1), nullptr); }, "an unreadable or unwritable argument is a guest fault");
     glyphs = nullptr;
     glyphCount = 0;
     Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, "A", -1, &glyphs, &glyphCount,
@@ -330,8 +480,16 @@ void Errors() {
     cairo_glyph_free(glyphs);
     std::free(clusters);
 
-    Rejects([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 1,
-        reinterpret_cast<CairoTextExtents*>(1)); });
+    const std::string longText((std::size_t{1} << 20) + 3, 'A');
+    glyphs = nullptr;
+    glyphCount = 0;
+    Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, longText.c_str(), -1, &glyphs, &glyphCount,
+        nullptr, nullptr, nullptr) == 0 && glyphCount == static_cast<int>(longText.size()),
+        "terminated text longer than 1 MiB converts in full");
+    cairo_glyph_free(glyphs);
+
+    Faults([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 1,
+        reinterpret_cast<CairoTextExtents*>(1)); }, "an unreadable or unwritable argument is a guest fault");
     auto failed = Create(CairoMatrix{std::numeric_limits<double>::infinity(), 0, 0, 1, 0, 0});
     glyphCount = 17;
     Check(cairo_scaled_font_text_to_glyphs(failed.get(), 0, 0, reinterpret_cast<const char*>(1), -1,
@@ -341,10 +499,16 @@ void Errors() {
     cairo_scaled_font_glyph_extents(failed.get(), reinterpret_cast<const CairoGlyph*>(1), 1, &empty);
     Check(std::bit_cast<std::array<double, 6>>(empty) == std::array<double, 6>{},
         "failed font gives empty extents without reading glyphs");
-#ifdef _WIN32
-    CairoGlyph wide{std::uint64_t{1} << 32, 0, 0};
-    Rejects([&] { cairo_scaled_font_glyph_extents(font.get(), &wide, 1, &empty); });
-#endif
+    const std::vector<CairoGlyph> wide{{(std::uint64_t{1} << 32) + 'A', 0, 0}, {~std::uint64_t{0}, 7.5, 2}, {0x80000000f0000067ULL, 15, -1}};
+    std::vector<CairoGlyph> lowBits = wide;
+    for (auto& glyph : lowBits) glyph.index &= 0x0fffffff;
+    CairoTextExtents wideExtents{}, lowBitExtents{};
+    cairo_scaled_font_glyph_extents(font.get(), wide.data(), static_cast<int>(wide.size()), &wideExtents);
+    cairo_scaled_font_glyph_extents(font.get(), lowBits.data(), static_cast<int>(lowBits.size()), &lowBitExtents);
+    Check(std::bit_cast<std::array<double, 6>>(wideExtents) == std::bit_cast<std::array<double, 6>>(lowBitExtents) &&
+        std::bit_cast<std::array<double, 6>>(lowBitExtents) == std::bit_cast<std::array<double, 6>>(Reference::Extents(matrix, ctm, values, lowBits)),
+        "a glyph index is measured by its low 28 bits on every host");
+    HostWriteGuards(font.get());
 }
 
 }

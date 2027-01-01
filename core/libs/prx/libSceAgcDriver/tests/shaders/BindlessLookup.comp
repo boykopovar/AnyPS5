@@ -1,0 +1,174 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform utexture2D direct;
+layout(set = 4, binding = 1) uniform utexture2D heapImages[];
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Ring { uint count; uint reserved0; uint reserved1; uint reserved2; uint records[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Seen { uint words[]; };
+
+layout(push_constant) uniform Parameters {
+    uint64_t header;
+    uint64_t descriptors;
+    uint64_t indices;
+    uint64_t results;
+    uint64_t slots;
+    uint64_t samplers;
+    uint interfaceLow;
+    uint interfaceHigh;
+    uint mode;
+    uint iterations;
+    uint listMask;
+    uint pc;
+} p;
+
+const uint KeyWords = 15u;
+const uint BucketWords = 20u;
+const uint StateWord = 15u;
+const uint SlotWord = 16u;
+const uint ModeWord = 17u;
+const uint FaultWord = 18u;
+const uint SamplerSlotWord = 19u;
+const uint TableSamplerClass = 0x80000000u;
+const uint TableImageKeyClass = 0xa0000000u;
+const uint TableSamplerKeyClass = 0x90000000u;
+const uint NoSamplerVariant = 0x40u;
+const uint LiveState = 1u;
+const uint ProbeSteps = 16u;
+const uint RecordWords = 16u;
+const uint SlotMask = 0xfffffu;
+
+uint rotl(uint value, uint bits) {
+    return (value << bits) | (value >> (32u - bits));
+}
+
+uint hashWord(uint hash, uint word) {
+    uint mixed = rotl(word * 0xcc9e2d51u, 15u) * 0x1b873593u;
+    return rotl(hash ^ mixed, 13u) * 5u + 0xe6546b64u;
+}
+
+uint hashFinish(uint hash) {
+    hash ^= KeyWords * 4u;
+    hash ^= hash >> 16u;
+    hash *= 0x85ebca6bu;
+    hash ^= hash >> 13u;
+    hash *= 0xc2b2ae35u;
+    return hash ^ (hash >> 16u);
+}
+
+bool lookup(uint key[15], uint reported[15], out uvec4 hit) {
+    hit = uvec4(0u);
+    Words header = Words(p.header);
+    uint64_t table = packUint2x32(uvec2(header.words[1], header.words[2]));
+    uint mask = header.words[3];
+    uint hash = 0x9747b28cu;
+    for (uint word = 0u; word < KeyWords; ++word) hash = hashWord(hash, key[word]);
+    hash = hashFinish(hash);
+    for (uint step = 0u; step < ProbeSteps; ++step) {
+        Words bucket = Words(table + uint64_t((hash + step) & mask) * uint64_t(BucketWords * 4u));
+        if (bucket.words[StateWord] != LiveState) break;
+        bool equal = true;
+        for (uint word = 0u; word < KeyWords; ++word) equal = equal && bucket.words[word] == key[word];
+        if (equal) {
+            hit = uvec4(bucket.words[SlotWord], bucket.words[ModeWord], bucket.words[FaultWord], bucket.words[SamplerSlotWord]);
+            return true;
+        }
+    }
+    uint seenSlots = header.words[9];
+    bool report = true;
+    if (seenSlots != 0u) {
+        Seen seen = Seen(packUint2x32(uvec2(header.words[7], header.words[8])));
+        uint tag = 0x811c9dc5u;
+        for (uint word = 0u; word < KeyWords; ++word) tag = (tag ^ reported[word]) * 0x01000193u;
+        tag |= 1u;
+        bool settled = false;
+        for (uint step = 0u; step < 8u && !settled; ++step) {
+            uint index = ((p.mode == 4u ? hash ^ tag : hash) + step) & (seenSlots - 1u);
+            uint current = atomicAdd(seen.words[index], 0u);
+            if (current == 0u) current = atomicCompSwap(seen.words[index], 0u, tag);
+            if (current == 0u || current == tag) {
+                report = current == 0u;
+                settled = true;
+            }
+        }
+    }
+    if (!report) return false;
+    Ring ring = Ring(packUint2x32(uvec2(header.words[4], header.words[5])));
+    uint at = atomicAdd(ring.count, 1u);
+    if (at < header.words[6]) {
+        for (uint word = 0u; word < KeyWords; ++word) ring.records[at * RecordWords + word] = reported[word];
+        ring.records[at * RecordWords + KeyWords] = p.pc;
+    }
+    return false;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint sum = 0u;
+    for (uint iteration = 0u; iteration < p.iterations; ++iteration) {
+        uint record = Words(p.indices).words[(id * 7u + iteration * 131u) & p.listMask];
+        if (p.mode == 3u) record = subgroupBroadcastFirst(record);
+        ivec2 coord = ivec2(record & 63u, (record >> 6u) & 63u);
+        if (p.mode == 0u) {
+            sum += texelFetch(direct, coord, 0).x;
+            continue;
+        }
+        uint slot = 0u;
+        uint modeWord = 0u;
+        if (p.mode == 1u) {
+            slot = Words(p.slots).words[record];
+        } else if (p.mode == 6u) {
+            slot = record + 1u;
+        } else {
+            uint key[15];
+            Words descriptor = Words(p.descriptors + uint64_t(record) * 32ul);
+            for (uint word = 0u; word < 8u; ++word) key[word] = descriptor.words[word];
+            key[5] &= ~((0xfffu << 8u) | (1u << 25u));
+            key[6] &= ~0xffu;
+            key[8] = p.interfaceLow;
+            key[9] = p.interfaceHigh;
+            for (uint word = 10u; word < KeyWords; ++word) key[word] = 0u;
+            if (p.mode == 5u) {
+                key[10] = TableSamplerClass;
+                Words samplerWords = Words(p.samplers + uint64_t(record) * 16ul);
+                for (uint word = 0u; word < 4u; ++word) key[11u + word] = samplerWords.words[word];
+            }
+            uint reported[15] = key;
+            if (p.mode == 4u) {
+                key[10] = TableImageKeyClass;
+                reported = key;
+                Words samplerWords = Words(p.samplers + uint64_t(record) * 16ul);
+                for (uint word = 0u; word < 4u; ++word) reported[11u + word] = samplerWords.words[word];
+            }
+            uvec4 hit;
+            bool found = lookup(key, reported, hit);
+            slot = hit.x & SlotMask;
+            modeWord = hit.y;
+            if (p.mode == 5u) {
+                if (!found || hit.z != 0u) continue;
+                modeWord += (hit.w & SlotMask) << 16u;
+            }
+            if (p.mode == 4u) {
+                if (!found || hit.z != 0u) continue;
+                if ((hit.w & NoSamplerVariant) == 0u) {
+                    for (uint word = 0u; word < KeyWords; ++word) key[word] = 0u;
+                    key[9] = hit.w;
+                    key[10] = TableSamplerKeyClass;
+                    for (uint word = 11u; word < KeyWords; ++word) key[word] = reported[word];
+                    uvec4 paired;
+                    if (!lookup(key, key, paired) || paired.z != 0u) continue;
+                    modeWord += (paired.w & SlotMask) << 16u;
+                }
+            }
+        }
+        sum += texelFetch(heapImages[nonuniformEXT(slot)], coord, 0).x + modeWord;
+    }
+    Words(p.results).words[id] = sum;
+}

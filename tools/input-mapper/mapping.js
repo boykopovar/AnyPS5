@@ -11,8 +11,7 @@ export const actions = groups.flatMap(group => group.actions);
 export const padButtons = new Set(['Cross', 'Circle', 'Triangle', 'Square', 'L1', 'R1', 'L2', 'R2', 'L3', 'R3', 'Options', 'Up', 'Right', 'Down', 'Left']);
 export const mouseValues = ['Left', 'Middle', 'Right', 'X1', 'X2'];
 export const wheelValues = ['Up', 'Down', 'Left', 'Right'];
-export const emulatorActions = ['ToggleFullscreen', 'TogglePerformanceOverlay', 'Screenshot', 'ShowPadStatus', 'VolumeUp', 'VolumeDown', 'ToggleMute', 'ReloadInputMapping'];
-export const keyboardOnlyActions = ['ToggleBorderless'];
+export const emulatorActions = ['ToggleFullscreen', 'ToggleBorderless', 'TogglePerformanceOverlay', 'Screenshot', 'ShowPadStatus', 'VolumeUp', 'VolumeDown', 'ToggleMute', 'ReloadInputMapping'];
 export const chordButtons = ['Cross', 'Circle', 'Triangle', 'Square', 'L1', 'R1', 'L2', 'R2', 'L3', 'R3', 'Options', 'Up', 'Right', 'Down', 'Left', 'TouchPad'];
 
 export const defaults = {
@@ -27,7 +26,7 @@ export const defaults = {
 };
 
 export function actionsForInput(search, bindings) {
-    let query = search.trim().toLowerCase();
+    let query = search.trim().toLowerCase().replace(/^(key|mouse|wheel|pad)\s*:\s*/u, '$1:');
     if (!query) return new Set();
     if (query.startsWith('pad:')) {
         const chord = canonicalChord(query.slice(4));
@@ -62,7 +61,6 @@ export function inputTitleId(filename) {
 
 export function typesForAction(action) {
     if (!actions.includes(action)) return [];
-    if (keyboardOnlyActions.includes(action)) return ['KEY'];
     if (emulatorActions.includes(action)) return ['KEY', 'PAD'];
     return padButtons.has(action) ? ['KEY', 'MOUSE', 'WHEEL'] : ['KEY', 'MOUSE'];
 }

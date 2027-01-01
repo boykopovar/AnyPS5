@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -31,6 +32,7 @@ using namespace AgcDriver::Graphics;
 constexpr std::uint32_t Side = 64;
 constexpr std::size_t BlockBytes = 65536;
 alignas(4096) std::array<std::uint8_t, BlockBytes * 2> Storage{};
+alignas(4096) std::array<std::uint8_t, BlockBytes * 3> UploadStorage{};
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format8Uint = 5;
 
@@ -205,7 +207,10 @@ void Run(Context context, std::uint8_t* block) {
     const auto stencilAddress = address + BlockBytes / 2;
     const auto submit = [&](Recorder& recorder) {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     Recorder recorder(context);
     recorder.Activate();
@@ -253,8 +258,8 @@ void Run(Context context, std::uint8_t* block) {
     auto layeredDepth = PlaneResource(address, Format32Float);
     layeredDepth.dimension = TextureDimension::k2DArray;
     const auto arrayDepth = DepthSurfaceStorage(context, {}, layeredDepth, 0);
-    Require(arrayDepth != nullptr && arrayDepth != depth, "a one-layer 2D array view of the depth plane was not taken for the depth surface as a storage image of its own");
-    ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *depth)); }, "through a view that another view of the plane", "a store back through the 2D view that the one-layer 2D array view replaced was accepted");
+    Require(arrayDepth == depth, "a one-layer 2D array view of the depth plane does not share the storage image of its 2D view");
+    Require(DepthSurfaceStoreBack(context, *depth), "the storage image shared by both views of the depth plane was not stored back");
     submit(recorder);
     readBack(*arrayDepth);
     Require(CountFloats(block, 0.5f) == Side * Side, "the one-layer 2D array view did not receive the depth plane");
@@ -268,6 +273,11 @@ void Run(Context context, std::uint8_t* block) {
     Require(std::count(block + BlockBytes / 2, block + BlockBytes / 2 + stencilBytes, 7) == static_cast<std::ptrdiff_t>(Side * Side), "the one-layer 2D array view did not receive the stencil plane");
     layeredStencil.depthOrLastArray = 1;
     ExpectFailure([&] { static_cast<void>(DepthSurfaceStorage(context, {}, layeredStencil, 0)); }, "storage image access to depth/stencil surface", "a two-layer 2D array view of the stencil plane was accepted");
+    for (const auto dimension : {TextureDimension::k1D, TextureDimension::kCube, TextureDimension::k3D, TextureDimension::k1DArray}) {
+        auto otherDepth = PlaneResource(address, Format32Float);
+        otherDepth.dimension = dimension;
+        ExpectFailure([&] { static_cast<void>(DepthSurfaceStorage(context, {}, otherDepth, 0)); }, "storage image access to depth/stencil surface", "a view of the depth plane that is neither 2D nor a one-layer 2D array was accepted");
+    }
     layeredDepth.depthOrLastArray = 1;
     const auto layerPitch = static_cast<std::uint64_t>(DescribeSurface(layeredDepth).GuestLayerOffset(1));
     const auto sliceBytes = DepthSliceBytes({Side, Side}, 4u);
@@ -349,7 +359,10 @@ void RunUnclaimed(Context context, std::uint8_t* block) {
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the retired depth surface was not bound again");
     Require(plane(context, address, Format32Float) != nullptr, "a retired depth surface bound again was not found");
     recorder.Submit();
-    Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    {
+        const AgcDriver::Graphics::QueueAccess access(context.queue);
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    }
     ClearDepthSurfaces(context.device);
     Require(plane(context, address, Format32Float) == nullptr, "a depth surface cleared with its device was still found");
 }
@@ -358,7 +371,10 @@ void RunPairings(Context context, std::uint8_t* block) {
     const auto address = reinterpret_cast<std::uint64_t>(block);
     const auto submit = [&](Recorder& recorder) {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     Recorder recorder(context);
     recorder.Activate();
@@ -383,9 +399,9 @@ void RunPairings(Context context, std::uint8_t* block) {
     submit(recorder);
     readBack(*reread);
     Require(CountFloats(block, 0.75f) == Side * Side, "a storage image stored back went into an older pairing instead of the pairing that handed it out");
-    auto layered = PlaneResource(address, Format32Float);
-    layered.dimension = TextureDimension::k2DArray;
-    Require(DepthSurfaceStorage(context, {}, layered, 0) != nullptr, "a one-layer 2D array view of the depth plane was not taken");
+    auto tiled = PlaneResource(address, Format32Float);
+    tiled.tileMode = TextureTileMode::kStandard64KB;
+    Require(DepthSurfaceStorage(context, {}, tiled, 0) != nullptr, "a 64 KiB view of the depth plane was not taken");
     ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *depth)); }, "through a view that another view of the plane", "a store back through a replaced view was taken by an older pairing that covers the plane");
 }
 
@@ -395,7 +411,10 @@ std::vector<std::uint32_t> RoundTrip(Context context, std::uint8_t* block, VkFor
     const auto address = reinterpret_cast<std::uint64_t>(block);
     const auto submit = [&](Recorder& recorder) {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     Recorder recorder(context);
     recorder.Activate();
@@ -454,6 +473,53 @@ void RunRoundTrips(Context context, std::uint8_t* block) {
     SetDepthTransferPasses(true);
 }
 
+bool RunLayeredUpload(Context context, std::uint8_t* block) {
+    context.depthUploadImage = true;
+    context.maintenance8 = false;
+    constexpr std::uint32_t side = 128;
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    auto resource = PlaneResource(address, Format32Float, side);
+    resource.dimension = TextureDimension::k2DArray;
+    resource.depthOrLastArray = 1u;
+    Require(DescribeSurface(resource).GuestLayerOffset(1) == BlockBytes, "the native layered upload fixture has an unexpected layer pitch");
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto submit = [&] {
+        recorder.Submit();
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
+    };
+    for (std::uint64_t layer = 0; layer < 2; ++layer) {
+        const DepthTarget target{address + BlockBytes * layer, 0, {side, side}, VK_FORMAT_D32_SFLOAT, 1.0f};
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the native layered upload fixture could not create a depth surface");
+    }
+    auto storage = DepthSurfaceStorage(context, {}, resource, 0);
+    Require(storage != nullptr && storage->ImageLayers() == 2u, "the native layered upload fixture could not bind a two-layer image");
+    constexpr std::array values{0.25f, 0.75f};
+    for (std::uint32_t layer = 0; layer < values.size(); ++layer) {
+        const auto bits = std::bit_cast<std::uint32_t>(values[layer]);
+        const std::array pattern{bits, bits, bits, bits};
+        const char* refusal = nullptr;
+        Require(storage->FillClear(pattern, layer, refusal), refusal != nullptr ? refusal : "the native layered storage image could not be filled");
+    }
+    const auto uploads = DepthUploadCount();
+    Require(DepthSurfaceStoreBack(context, *storage), "the native layered storage image was not stored back");
+    submit();
+    const bool uploadedBothSlices = DepthUploadCount() == uploads + 2u;
+    Require(DepthSurfaceStorage(context, {}, resource, 0) == storage, "the native layered storage image was not reused");
+    storage->MarkDirty();
+    storage->WriteBack();
+    submit();
+    for (std::size_t layer = 0; layer < values.size(); ++layer) {
+        const std::vector<float> expected(side * side, values[layer]);
+        Require(std::memcmp(block + BlockBytes * layer, expected.data(), BlockBytes) == 0, "the native layered storage image wrote incorrect depth");
+    }
+    ClearDepthSurfaces(context.device);
+    return uploadedBothSlices;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -481,9 +547,18 @@ int main(int argc, char** argv) {
             ClearDepthSurfaces(context.device);
             RunRoundTrips(context, block);
         }
+        auto* upload = UploadStorage.data() + (BlockBytes - reinterpret_cast<std::uintptr_t>(UploadStorage.data()) % BlockBytes) % BlockBytes;
+        GuestAllocations::Mutation().Add(upload, BlockBytes * 2, true, true, true);
+        bool uploadedBothSlices = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            uploadedBothSlices = RunLayeredUpload(context, upload);
+        }
+        GuestAllocations::Mutation().Remove(upload);
         const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
         Require(passesOff ? DepthTransferPassCount() == 0 : !context.pushDescriptors || DepthTransferPassCount() > 0, passesOff ? "a depth plane transfer ran in shader passes with APS5_NO_DEPTH_TRANSFER_PASS set" : "the device enables VK_KHR_push_descriptor but no depth plane transfer ran in shader passes");
         GuestAllocations::Mutation().Remove(block);
+        Require(uploadedBothSlices, "the native layered store-back did not use each slice's upload image");
         std::cout << "depth surface storage access tests passed\n";
         return 0;
     } catch (const std::exception& error) {

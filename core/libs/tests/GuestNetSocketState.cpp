@@ -36,6 +36,7 @@ static void CheckStateErrors(int family) {
     Require(sceNetSocketClose(closed) == 0);
     for (const int how : {-1, 3}) RequireError(sceNetShutdown(stream, how), 22);
     RequireError(sceNetShutdown(closed, 1), 9);
+    for (const int how : {-1, 3}) RequireError(sceNetShutdown(closed, how), 9);
     RequireError(sceNetListen(closed, 1), 9);
     RequireError(sceNetListen(datagram, 1), 45);
     RequireError(sceNetAccept(closed, nullptr, nullptr), 9);
@@ -97,10 +98,9 @@ int main() {
         int value = 0;
         size = sizeof(value);
         for (const int option : {2, 0x1008}) {
-            Require(sceNetGetsockopt(listener, 0xffff, option, nullptr, &size) == static_cast<int>(0x80410116u));
-            Require(*sceNetErrnoLoc() == 22);
-            Require(sceNetGetsockopt(listener, 0xffff, option, &value, nullptr) == static_cast<int>(0x80410116u));
-            Require(*sceNetErrnoLoc() == 22);
+            Require(sceNetGetsockopt(listener, 0xffff, option, nullptr, &size) == 0 && size == 0);
+            Require(sceNetGetsockopt(listener, 0xffff, option, &value, nullptr) == static_cast<int>(0x8041010eu));
+            Require(*sceNetErrnoLoc() == 14);
         }
         for (const int socket : {accepted, client, listener, datagram}) Require(sceNetSocketClose(socket) == 0);
         for (const int option : {2, 0x1008}) {

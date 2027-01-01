@@ -3,6 +3,7 @@
 #include "Translation/TranslationContext.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -142,6 +143,23 @@ bool isCodeTableLoad(const ControlFlowGraph& cfg, std::uint32_t programCounter) 
     return std::find(cfg.codeTableLoadProgramCounters.begin(), cfg.codeTableLoadProgramCounters.end(), programCounter) != cfg.codeTableLoadProgramCounters.end();
 }
 
+void validateLiftedOffsets(const RdnaProgram& decoded, const ControlFlowGraph& cfg, const TranslateOptions& options) {
+    constexpr std::uint32_t NullScalarOffset = 0x7du;
+    if (options.stage != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
+    if (options.liftedOffsets.size() > LiftedOffsetCapacity) throw LiftedOffsetError("a program lifts more load offsets than " + std::to_string(LiftedOffsetCapacity));
+    for (std::size_t index = 0; index < options.liftedOffsets.size(); ++index) {
+        const auto programCounter = options.liftedOffsets[index];
+        if (index != 0u && programCounter <= options.liftedOffsets[index - 1u]) throw LiftedOffsetError("lifted load offsets are not in ascending order");
+        const auto found = std::ranges::find_if(decoded.instructions, [&](const RdnaInstruction& instruction) { return instruction.programCounter == programCounter; });
+        const bool load = found != decoded.instructions.end() && found->family == RdnaInstructionFamily::SMEM && (found->op == RdnaOpcode::SBufferLoadDword || found->op == RdnaOpcode::SBufferLoadDwordx2);
+        if (!load || ((found->rawWords[1] >> 25u) & 0x7fu) == NullScalarOffset || isCodeTableLoad(cfg, programCounter)) {
+            char reason[128];
+            std::snprintf(reason, sizeof(reason), "a lifted load offset at pc 0x%x is not an s_buffer_load_dword or _dwordx2 with an SGPR offset", programCounter);
+            throw LiftedOffsetError(reason);
+        }
+    }
+}
+
 template<typename TAction>
 void forEachExternalFetchLoad(const RdnaInstruction& call, const ShaderVertexInputInfo* input, TAction action) {
     if (input == nullptr || input->resourcesNum <= 0) {
@@ -176,7 +194,7 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     const bool memoryFamily = instruction.family == RdnaInstructionFamily::MUBUF || instruction.family == RdnaInstructionFamily::MTBUF || instruction.family == RdnaInstructionFamily::FLAT || instruction.family == RdnaInstructionFamily::DS || instruction.family == RdnaInstructionFamily::MIMG;
     includeVector(instruction.destination, memoryFamily ? std::max(instruction.dataDwordCount, 1u) : 1u);
     includeVector(instruction.destination2);
-    includeVector(instruction.source0);
+    includeVector(instruction.source0, instruction.addr64 ? 2u : 1u);
     includeVector(instruction.source1);
     includeVector(instruction.source2);
     includeVector(instruction.source3);
@@ -191,6 +209,21 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
         case RdnaOpcode::DsWriteB128:
             includeVector(instruction.source1, instruction.dataDwordCount);
             break;
+        case RdnaOpcode::DsAddSrc2U64:
+        case RdnaOpcode::DsSubSrc2U64:
+        case RdnaOpcode::DsRsubSrc2U64:
+        case RdnaOpcode::DsIncSrc2U64:
+        case RdnaOpcode::DsDecSrc2U64:
+        case RdnaOpcode::DsMinSrc2I64:
+        case RdnaOpcode::DsMaxSrc2I64:
+        case RdnaOpcode::DsMinSrc2U64:
+        case RdnaOpcode::DsMaxSrc2U64:
+        case RdnaOpcode::DsAndSrc2B64:
+        case RdnaOpcode::DsOrSrc2B64:
+        case RdnaOpcode::DsXorSrc2B64:
+        case RdnaOpcode::DsWriteSrc2B64:
+        case RdnaOpcode::DsMinSrc2F64:
+        case RdnaOpcode::DsMaxSrc2F64:
         case RdnaOpcode::DsWrite2B32:
         case RdnaOpcode::DsWrite2st64B32:
         case RdnaOpcode::DsWrite2B64:
@@ -208,6 +241,18 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     }
     for (std::uint32_t index = 0; index + 1u < instruction.imageAddressComponents && index < MaxRdnaImageNsaAddressComponents; index++) {
         vectorLimit = std::min(NumVectorRegs, std::max(vectorLimit, instruction.imageNsaVectorRegisters[index] + 1u));
+    }
+}
+
+bool readsOtherLanes(const RdnaInstruction& instruction) {
+    switch (instruction.op) {
+        case RdnaOpcode::VReadlaneB32:
+        case RdnaOpcode::VPermlane16B32:
+        case RdnaOpcode::VPermlanex16B32:
+        case RdnaOpcode::DsSwizzleB32:
+        case RdnaOpcode::DsBpermuteB32:
+        case RdnaOpcode::DsPermuteB32: return true;
+        default: return instruction.source0.dpp || instruction.source1.dpp;
     }
 }
 
@@ -248,7 +293,7 @@ std::unordered_set<std::uint32_t> vectorWindowRegion(const ControlFlowGraph& cfg
     return region;
 }
 
-void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool vectorWindowActive) {
+void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool vectorWindowActive, bool laneReads) {
     IrBuilder entryIr(program);
     entryIr.SetInsertionPoint(entryBlock);
     entryIr.SetVectorWindowActive(vectorWindowActive);
@@ -294,7 +339,9 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
     const auto* workgroup = shaderWorkgroupInput(options.stage, options.inputInfo);
     if (workgroup != nullptr) {
         totalThreads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
-        if (options.waveSize == 64u && workgroup->hostSubgroupSize == 32u && totalThreads % 64u != 0u) {
+        const bool splitWave = options.waveSize == 64u && workgroup->hostSubgroupSize == 32u;
+        program.Metadata().wholeWaveWorkgroup = options.stage == ShaderStageKind::Compute && options.splitState == nullptr && totalThreads % options.waveSize != 0u && !splitWave && laneReads;
+        if (program.Metadata().wholeWaveWorkgroup || (splitWave && totalThreads % 64u != 0u)) {
             initialExec = &entryIr.ULessThan(builtin(StageInputKind::LocalInvocationIndex), entryIr.Constant(totalThreads));
         }
     }
@@ -336,6 +383,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         if (mesh.primitivesPerGroup == 0u || mesh.verticesPerGroup != mesh.InputVertexCount(mesh.primitivesPerGroup) || mesh.verticesPerGroup > totalThreads || mesh.primitivesPerGroup > totalThreads || totalThreads % options.waveSize != 0u || totalThreads / options.waveSize > 15u || mesh.esgsItemSize == 0u || mesh.esgsItemSize * mesh.verticesPerGroup > 0xffffu) {
             throw std::runtime_error("mesh shader translation configuration is not supported (wave " + std::to_string(options.waveSize) + ", primitives per group " + std::to_string(mesh.primitivesPerGroup) + ", vertices per group " + std::to_string(mesh.verticesPerGroup) + ", threads " + std::to_string(totalThreads) + ", ESGS item size " + std::to_string(mesh.esgsItemSize) + ")");
         }
+        constexpr std::uint32_t kLineStripPrimitiveType = 3u;
         constexpr std::uint32_t kTriFanPrimitiveType = 5u;
         constexpr std::uint32_t kTriStripPrimitiveType = 6u;
         const bool fan = mesh.inputPrimitive == kTriFanPrimitiveType;
@@ -365,7 +413,8 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& firstIndex = argument(MeshArgumentFirstIndexDword);
         IrValue& vertices = minimum(subtractSaturate(indexCount, firstVertex), u32(mesh.verticesPerGroup));
         IrValue& primitives = entryIr.Select(entryIr.ULessThan(vertices, u32(size)), u32(0u), entryIr.IAdd(entryIr.Emit(IrOpcode::UDiv32, IrOpcodeType(IrOpcode::UDiv32), {&subtractSaturate(vertices, u32(size)), &step}), u32(1u)));
-        entryIr.SetScalarReg(static_cast<ScalarReg>(2), entryIr.BitwiseOr(entryIr.ShiftLeftLogical(vertices, u32(12u)), entryIr.ShiftLeftLogical(primitives, u32(22u))));
+        IrValue& groupVertices = minimum(entryIr.IMul(primitives, u32(mesh.verticesPerPrimitive != 0u ? mesh.verticesPerPrimitive : mesh.outputPrimitiveSize)), u32(mesh.maxVertices));
+        entryIr.SetScalarReg(static_cast<ScalarReg>(2), entryIr.BitwiseOr(entryIr.ShiftLeftLogical(groupVertices, u32(12u)), entryIr.ShiftLeftLogical(primitives, u32(22u))));
         IrValue& wave = entryIr.ShiftRightLogical(local, u32(options.waveSize == 32u ? 5u : 6u));
         IrValue& waveBase = entryIr.BitwiseAnd(local, u32(~(options.waveSize - 1u)));
         IrValue& vertexCount = mesh.capturedInput ? u32(0u) : minimum(subtractSaturate(vertices, waveBase), u32(options.waveSize));
@@ -373,16 +422,19 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& waveInfo = entryIr.BitwiseOr(entryIr.ShiftLeftLogical(wave, u32(24u)), u32((totalThreads / options.waveSize) << 28u));
         entryIr.SetScalarReg(static_cast<ScalarReg>(3), entryIr.BitwiseOr(waveInfo, entryIr.BitwiseOr(entryIr.ShiftLeftLogical(primitiveCount, u32(8u)), vertexCount)));
         const bool strip = mesh.inputPrimitive == kTriStripPrimitiveType;
-        const bool restartable = strip || fan;
+        const bool restartable = mesh.inputPrimitive == kLineStripPrimitiveType || strip || fan;
         IrValue& stripPosition = entryIr.IAdd(entryIr.IAdd(firstPrimitive, local), firstIndex);
         IrValue& restartTable = entryIr.INotEqual(entryIr.BitwiseAnd(indexWord, u32(MeshIndexRestartTable)), u32(0u));
+        const auto restartWord = [&](IrValue& position, std::uint32_t column) -> IrValue& {
+            return entryIr.Emit(IrOpcode::MeshRestartWord, IrOpcodeType(IrOpcode::MeshRestartWord), {&position, &restartTable, &u32(column)});
+        };
         const auto restartStart = [&](IrValue& position) -> IrValue& {
-            return entryIr.Emit(IrOpcode::MeshRestartStart, IrOpcodeType(IrOpcode::MeshRestartStart), {&position, &restartTable});
+            return restartWord(position, MeshRestartPositionColumn);
         };
         const auto atLeastFirstIndex = [&](IrValue& position) -> IrValue& {
             return entryIr.Emit(IrOpcode::UMax32, IrOpcodeType(IrOpcode::UMax32), {&position, &firstIndex});
         };
-        IrValue& stripStart = restartable ? restartStart(entryIr.IAdd(stripPosition, u32(2u))) : u32(0u);
+        IrValue& stripStart = restartable ? restartStart(entryIr.IAdd(stripPosition, u32(size - 1u))) : u32(0u);
         IrValue& parity = strip ? entryIr.BitwiseAnd(entryIr.ISub(stripPosition, atLeastFirstIndex(stripStart)), u32(1u)) : u32(0u);
         IrValue& groupPosition = entryIr.IAdd(firstPrimitive, firstIndex);
         IrValue& fanCenter = fan ? atLeastFirstIndex(restartStart(groupPosition)) : u32(0u);
@@ -402,7 +454,8 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& third = fan ? (last ? fanThird : fanCenterSlot) : size == 3u ? unlessRestarted(entryIr.IMul(last ? entryIr.IAdd(vertex, u32(2u)) : entryIr.ISub(entryIr.IAdd(vertex, u32(2u)), parity), item)) : u32(0u);
         setVector(static_cast<VectorReg>(0), entryIr.BitwiseOr(entryIr.BitwiseAnd(first, u32(0xffffu)), entryIr.ShiftLeftLogical(second, u32(16u))));
         setVector(static_cast<VectorReg>(1), entryIr.BitwiseAnd(third, u32(0xffffu)));
-        setVector(static_cast<VectorReg>(2), entryIr.IAdd(firstPrimitive, local));
+        IrValue& primitivePosition = entryIr.IAdd(firstPrimitive, local);
+        setVector(static_cast<VectorReg>(2), restartable ? entryIr.Select(restartTable, entryIr.ISub(restartWord(stripPosition, MeshRestartPrimitiveColumn), restartWord(firstIndex, MeshRestartPrimitiveColumn)), primitivePosition) : primitivePosition);
         setVector(static_cast<VectorReg>(3), u32(0u));
         setVector(static_cast<VectorReg>(4), u32(0u));
         if (options.userDataBaseRegister != 0u || options.userDataCount < 8u) {
@@ -428,14 +481,16 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
             setVector(static_cast<VectorReg>(8), builtin(StageInputKind::WorkgroupId, 1u));
             return;
         }
-        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), entryIr.IAdd(firstVertex, local)) : entryIr.IAdd(firstVertex, local);
+        IrValue& groupVertex = entryIr.IAdd(firstVertex, local);
+        IrValue& inputVertex = fan ? entryIr.Select(entryIr.IEqual(local, u32(0u)), entryIr.ISub(fanCenter, firstIndex), groupVertex) : restartable ? groupVertex : entryIr.Select(restartTable, restartWord(groupVertex, MeshRestartPositionColumn), groupVertex);
         IrValue& indexBytes = entryIr.BitwiseAnd(indexWord, u32(0xffu));
         IrValue& indexed = entryIr.INotEqual(indexBytes, u32(0u));
-        IrValue& byteOffset = entryIr.IMul(entryIr.IAdd(inputVertex, firstIndex), indexBytes);
+        IrValue& startByte = entryIr.BitwiseAnd(entryIr.ShiftRightLogical(indexWord, u32(MeshIndexStartByteShift)), u32(3u));
+        IrValue& byteOffset = entryIr.IAdd(entryIr.IMul(entryIr.IAdd(inputVertex, firstIndex), indexBytes), startByte);
         IrValue& indexResource = entryIr.Emit(IrOpcode::GetBufferResource, IrOpcodeType(IrOpcode::GetBufferResource), {&entryIr.GetUserData(static_cast<ScalarReg>(4)), &entryIr.GetUserData(static_cast<ScalarReg>(5)), &entryIr.GetUserData(static_cast<ScalarReg>(6)), &entryIr.GetUserData(static_cast<ScalarReg>(7))});
         const std::uint32_t memoryIndex = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
         program.Resources().memoryInfo.push_back(MemoryInfo{.kind = ResourceKind::Buffer, .resource = 1u, .offen = true});
-        IrValue& packedIndex = entryIr.Emit(IrOpcode::LoadBufferU32, IrOpcodeType(IrOpcode::LoadBufferU32), {&indexResource, &u32(0u), &entryIr.BitwiseAnd(byteOffset, u32(~3u)), &u32(0u), &entryIr.LogicalAnd(indexed, entryIr.ULessThan(local, vertices))}, MemoryFlags{.index = memoryIndex});
+        IrValue& packedIndex = entryIr.Emit(IrOpcode::LoadBufferU32, IrOpcodeType(IrOpcode::LoadBufferU32), {&indexResource, &u32(0u), &entryIr.BitwiseAnd(byteOffset, u32(~3u)), &u32(0u), &u32(0u), &entryIr.LogicalAnd(indexed, entryIr.ULessThan(local, vertices))}, MemoryFlags{.index = memoryIndex});
         IrValue& index = entryIr.Emit(IrOpcode::BitFieldUExtract, IrOpcodeType(IrOpcode::BitFieldUExtract), {&packedIndex, &entryIr.IMul(entryIr.BitwiseAnd(byteOffset, u32(3u)), u32(8u)), &entryIr.IMul(indexBytes, u32(8u))});
         for (std::uint32_t reg = 4u; reg < 8u; reg++) {
             entryIr.SetScalarReg(static_cast<ScalarReg>(reg), u32(0u));
@@ -487,7 +542,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         const auto loaded = [&](PixelInput input) { return vgpr(input) != ShaderPixelInputInfo::NoPixelInputVgpr; };
         const bool iterated = ps->psIteratesSamples;
         program.Metadata().pixelIteratesSamples = iterated;
-        const bool offsets = options.interpolationFunctions && options.fragmentShaderBarycentricEnabled;
+        const bool offsets = options.interpolationFunctions && (options.fragmentShaderBarycentricEnabled || options.hostInterpolationOffsets);
         const bool centers = iterated && offsets;
         if (ps->mergeSamples > 1u && !offsets && ps->SampleLocationsOffCenter() && (loaded(PixelInput::PerspectiveCenter) || loaded(PixelInput::LinearCenter))) {
             throw std::runtime_error("a partial write of a multisampled packed color target runs the pixel shader once per sample, and without interpolation functions and fragment shader barycentrics its centre-located barycentrics would follow the sample");
@@ -573,7 +628,11 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         }
         if (options.gcnLegacyVertexInputs) {
             setVector(static_cast<VectorReg>(0), drawIndex(StageInputKind::VertexIndex));
-            for (std::uint32_t reg = 1u; reg <= 3u; reg++) setVector(static_cast<VectorReg>(reg), drawIndex(StageInputKind::InstanceIndex));
+            const auto stepRate = options.inputInfo.vertex != nullptr ? options.inputInfo.vertex->instanceStepRate : 1u;
+            if (stepRate == 0u) throw std::invalid_argument("GCN vertex instance step rate 0 is not implemented");
+            IrValue& instance = drawIndex(StageInputKind::InstanceIndex);
+            setVector(static_cast<VectorReg>(1), stepRate == 1u ? instance : entryIr.Emit(IrOpcode::UDiv32, IrOpcodeType(IrOpcode::UDiv32), {&instance, &entryIr.Constant(stepRate)}));
+            for (std::uint32_t reg = 2u; reg <= 3u; reg++) setVector(static_cast<VectorReg>(reg), instance);
         } else {
             setVector(static_cast<VectorReg>(5), drawIndex(StageInputKind::VertexIndex));
             setVector(static_cast<VectorReg>(8), drawIndex(StageInputKind::InstanceIndex));
@@ -622,6 +681,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
 
     std::uint32_t vectorLimit = 1u;
+    bool laneReads = false;
     for (const auto& cfgBlock : cfg.blocks) {
         for (std::uint32_t index = cfgBlock.instructionBegin; index < cfgBlock.instructionEnd; index++) {
             if (index >= decoded.instructions.size()) {
@@ -632,6 +692,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
                 continue;
             }
             includeInstructionVectorRegisters(instruction, vectorLimit);
+            laneReads = laneReads || readsOtherLanes(instruction);
             if (cfg.hasFetchCall && instruction.programCounter == cfg.fetchCallProgramCounter) {
                 forEachExternalFetchLoad(instruction, options.inputInfo.vertex, [&](std::uint32_t, const RdnaInstruction& fetch) {
                     vectorLimit = std::min(NumVectorRegs, std::max(vectorLimit, fetch.destination.reg + fetch.dataDwordCount));
@@ -642,6 +703,11 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
 
     IrProgram program;
     program.SetWaveSize(options.waveSize);
+    if (!options.liftedOffsets.empty()) {
+        validateLiftedOffsets(decoded, cfg, options);
+        program.Metadata().liftedOffsets.assign(options.liftedOffsets.begin(), options.liftedOffsets.end());
+        program.Metadata().liftedOffsetValues.assign(options.liftedOffsets.size(), 0u);
+    }
     std::uint32_t windowBase = NumVectorRegs;
     std::uint32_t indexedReadBase = NumVectorRegs;
     std::uint32_t indexedWriteBase = NumVectorRegs;
@@ -847,7 +913,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
     blocks.front()->AddBranch(blocks[blockIndices.at(cfg.blocks.front().id)]);
 
-    emitEntryPrologue(program, *blocks.front(), options, !scopedWindow);
+    emitEntryPrologue(program, *blocks.front(), options, !scopedWindow, laneReads);
     if (program.Metadata().vectorWindowSize != 0u) {
         vectorLimit = program.Metadata().vectorWindowBase + program.Metadata().vectorWindowSize;
     }
@@ -864,12 +930,17 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
         }
     }
 
+    const auto* compute = options.inputInfo.compute;
+    const bool smallComputeSubgroup = options.stage == ShaderStageKind::Compute && compute != nullptr &&
+        compute->hostSubgroupSize > 0u && compute->hostSubgroupSize < 32u;
     const auto entryRounding = ComputeEntryRounding(cfg, decoded, options.floatMode.has_value() ? options.floatMode->floatMode : ModeUndeclaredSeed);
     for (const auto& cfgBlock : cfg.blocks) {
         const auto typedIndex = blockIndices.at(cfgBlock.id);
         TranslationContext context(program, *blocks[typedIndex], vectorLimit);
         if (const auto* workgroup = shaderWorkgroupInput(options.stage, options.inputInfo)) context.SetBufferLdsSize(workgroup->ldsSizeDwords * 4u);
-        context.SetPixelInput(options.inputInfo.pixel, options.fragmentShaderBarycentricEnabled);
+        context.SetBufferLoadsIgnorePrevious(options.bufferLoadsIgnorePrevious);
+        context.SetSmallComputeSubgroup(smallComputeSubgroup);
+        context.SetPixelInput(options.inputInfo.pixel, options.fragmentShaderBarycentricEnabled, options.hostInterpolatedInputs);
         context.SetFloatMode(options.floatMode);
         context.SetNativeFloat16(options.nativeFloat16, options.nativeFloat16Fma, options.float16HostNans);
         context.SetNativeInteger16(options.nativeInteger16);

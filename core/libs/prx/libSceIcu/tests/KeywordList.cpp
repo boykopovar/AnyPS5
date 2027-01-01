@@ -172,6 +172,23 @@ void CheckUnreadableList() {
 #endif
 }
 
+void CheckLocaleKeywords() {
+    std::int32_t status = 0;
+    UEnumeration* keywords = uloc_openKeywords_nid_postfix("de_DE@collation=phonebook;calendar=buddhist", &status);
+    Require(keywords && status == 0, "locale keywords open");
+    Require(Drain(keywords, status) == std::vector<std::string>{"calendar", "collation"}, "locale keywords are sorted");
+    uenum_close_nid_postfix(keywords);
+    Require(!uloc_openKeywords_nid_postfix("de_DE", &status) && status == 0, "locale without keywords has no enumeration");
+    status = 1;
+    Require(!uloc_openKeywords_nid_postfix(nullptr, &status) && status == 1, "failed status skips the locale");
+    status = 0;
+    errno = 71;
+    RejectsInvalid([&] { uloc_openKeywords_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), &status); },
+                   "unreadable locale is rejected");
+    Require(errno == 71 && status == 0, "unreadable locale keeps errno and status");
+    Require(!uloc_openKeywords_nid_postfix("de@calendar=buddhist", nullptr), "null status opens nothing");
+}
+
 }
 
 int main() {
@@ -183,5 +200,6 @@ int main() {
     CheckKeywordList();
     CheckStatus();
     CheckUnreadableList();
+    CheckLocaleKeywords();
     return 0;
 }

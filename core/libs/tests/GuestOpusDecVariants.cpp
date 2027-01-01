@@ -1,15 +1,22 @@
 #include "prx/libSceOpusCeltDec/libSceOpusCeltDec.hpp"
 #include "prx/libSceOpusDec/libSceOpusDec.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <opus.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <source_location>
 #include <stdexcept>
 
 namespace {
 
-void Require(bool value) { if (!value) std::abort(); }
+void Require(bool value, std::source_location source = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "Opus decode assertion failed at %s:%u\n", source.file_name(), source.line());
+    std::abort();
+}
 
 template <typename TFunction>
 void RequireThrows(TFunction function) {
@@ -37,7 +44,6 @@ struct Api {
     int (APS5_VABI* destroy)(void*);
 };
 
-float Converted(std::int16_t sample) { return sample > 0 ? sample / 32767.0f : sample / 32768.0f; }
 
 void RequireValidation(const Api& api) {
     std::array<std::uint8_t, 640> invalidState{};
@@ -68,7 +74,11 @@ void RequireDecoding(const Api& api) {
     Require(api.initialize(&context) == 0);
     std::array<std::array<std::uint8_t, 640>, 4> states{};
     for (auto& state : states) Require(api.createEx(&context, state.data(), 48000, 2) == 0);
+    int opusError = 0;
+    auto* opus = opus_decoder_create(48000, 2, &opusError);
+    Require(opus != nullptr && opusError == OPUS_OK);
     std::array<std::int16_t, 1922> reference{}, prioritized{};
+    std::array<float, 1920> expected{};
     std::array<float, 1922> floats{}, prioritizedFloats{};
     for (int frame = 0; frame < 3; ++frame) {
         reference.fill(12345);
@@ -82,7 +92,8 @@ void RequireDecoding(const Api& api) {
         Require(prioritized == reference);
         Require(std::any_of(reference.begin() + 1, reference.end() - 1, [](auto value) { return value != 0; }));
         Require(floats.front() == 2.0f && floats.back() == 2.0f && floats == prioritizedFloats);
-        for (std::size_t index = 1; index <= 1920; ++index) Require(floats[index] == Converted(reference[index]));
+        Require(opus_decode_float(opus, CELT_PACKET, sizeof(CELT_PACKET), expected.data(), 960, 0) == 960);
+        Require(std::equal(expected.begin(), expected.end(), floats.begin() + 1));
         reference.fill(12345);
         prioritized.fill(12345);
         floats.fill(2.0f);
@@ -93,8 +104,10 @@ void RequireDecoding(const Api& api) {
         Require(api.decodeFloatWithPriority(states[3].data(), nullptr, 0, prioritizedFloats.data() + 1, 7680, 20) == 7680);
         Require(prioritized == reference && floats == prioritizedFloats);
         Require(reference.front() == 12345 && reference.back() == 12345);
-        for (std::size_t index = 1; index <= 1920; ++index) Require(floats[index] == Converted(reference[index]));
+        Require(opus_decode_float(opus, nullptr, 0, expected.data(), 960, 0) == 960);
+        Require(std::equal(expected.begin(), expected.end(), floats.begin() + 1));
     }
+    opus_decoder_destroy(opus);
     floats.fill(2.0f);
     RequireThrows([&] { api.decodeFloat(states[2].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data() + 1, 7679); });
     Require(std::all_of(floats.begin(), floats.end(), [](auto value) { return value == 2.0f; }));
@@ -102,10 +115,43 @@ void RequireDecoding(const Api& api) {
     Require(api.terminate(&context) == 0);
 }
 
+void RequireFirstPacketLossAt24KhzMono() {
+    std::uint32_t context = 0;
+    Require(sceOpusDecInitialize(&context) == 0);
+    std::array<std::array<std::uint8_t, 640>, 4> states{};
+    for (auto& state : states) Require(sceOpusDecCreateEx(&context, state.data(), 24000, 1) == 0);
+
+    std::array<float, 514> pcm{};
+    pcm.fill(2.0f);
+    RequireThrows([&] { sceOpusDecDecodeFloat(states[0].data(), nullptr, 0, pcm.data() + 1, 239); });
+    Require(std::all_of(pcm.begin(), pcm.end(), [](float value) { return value == 2.0f; }));
+
+    const auto checkCapacity = [&](std::size_t state, int capacity, int expectedSamples) {
+        int opusError = 0;
+        auto* reference = opus_decoder_create(24000, 1, &opusError);
+        Require(reference != nullptr && opusError == OPUS_OK);
+        std::array<float, 480> expected{};
+        Require(opus_decode_float(reference, nullptr, 0, expected.data(), expectedSamples, 0) == expectedSamples);
+        pcm.fill(2.0f);
+        Require(sceOpusDecDecodeFloat(states[state].data(), nullptr, 0, pcm.data() + 1, capacity) ==
+                expectedSamples * static_cast<int>(sizeof(float)));
+        Require(std::equal(expected.begin(), expected.begin() + expectedSamples, pcm.begin() + 1));
+        Require(std::all_of(pcm.begin(), pcm.begin() + 1, [](float value) { return value == 2.0f; }));
+        Require(std::all_of(pcm.begin() + expectedSamples + 1, pcm.end(), [](float value) { return value == 2.0f; }));
+        opus_decoder_destroy(reference);
+    };
+    checkCapacity(1, 240, 60);
+    checkCapacity(2, 479, 60);
+    checkCapacity(3, 2048, 480);
+
+    for (auto& state : states) Require(sceOpusDecDestroy(state.data()) == 0);
+    Require(sceOpusDecTerminate(&context) == 0);
+}
+
 void RequireTimeoutVariants() {
     std::uint32_t context = 0;
     Require(sceOpusDecInitialize(&context) == 0);
-    std::array<std::array<std::uint8_t, 640>, 2> states{};
+    std::array<std::array<std::uint8_t, 640>, 3> states{};
     for (auto& state : states) Require(sceOpusDecCreateEx(&context, state.data(), 48000, 2) == 0);
     std::array<std::uint8_t, 640> invalidState{};
     std::int16_t output = 12345;
@@ -115,25 +161,26 @@ void RequireTimeoutVariants() {
     Require(sceOpusDecDecodeWithPriorityAndTimeout(invalidState.data(), &packet, 1, &output, 2, 20, 0xFFFFFFFFu, &batch) == static_cast<int>(0x81740001u));
     Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(nullptr, &packet, 1, nullptr, 2, 20, 0, &batch) == static_cast<int>(0x81740000u));
     Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(invalidState.data(), &packet, -1, nullptr, 2, 20, 1000, &batch) == static_cast<int>(0x81740007u));
+    int opusError = 0;
+    auto* opus = opus_decoder_create(48000, 2, &opusError);
+    Require(opus != nullptr && opusError == OPUS_OK);
     std::array<std::int16_t, 1920> reference{}, pcm{};
-    std::array<float, 1920> floats{};
-    for (int frame = 0; frame < 2; ++frame) {
-        Require(sceOpusDecDecode(states[0].data(), CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 3840) == 3840);
-        Require(sceOpusDecDecodeWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), pcm.data(), 3840, 40, 0xFFFFFFFFu, &batch) == 3840);
-        Require(pcm == reference);
-    }
-    pcm.fill(12345);
-    floats.fill(2.0f);
-    for (std::uint32_t timeout : {0u, 1u, 1000u, 0xFFFFFFFEu}) {
-        RequireThrows([&] { sceOpusDecDecodeWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), pcm.data(), 3840, 40, timeout, &batch); });
-        RequireThrows([&] { sceOpusDecDecodeFloatWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data(), 7680, 40, timeout, &batch); });
+    std::array<float, 1920> expected{}, floats{};
+    for (const std::uint32_t timeout : {0u, 1u, 1000u, 0xFFFFFFFEu, 0xFFFFFFFFu}) {
+        for (const int bytes : {static_cast<int>(sizeof(CELT_PACKET)), 0, static_cast<int>(sizeof(CELT_PACKET))}) {
+            const auto* data = bytes != 0 ? CELT_PACKET : nullptr;
+            pcm.fill(12345);
+            floats.fill(2.0f);
+            Require(sceOpusDecDecode(states[0].data(), data, bytes, reference.data(), 3840) == 3840);
+            Require(sceOpusDecDecodeWithPriorityAndTimeout(states[1].data(), data, bytes, pcm.data(), 3840, 40, timeout, &batch) == 3840);
+            Require(pcm == reference);
+            Require(opus_decode_float(opus, data, bytes, expected.data(), 960, 0) == 960);
+            Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(states[2].data(), data, bytes, floats.data(), 7680, 40, timeout, timeout == 0 ? nullptr : &batch) == 7680);
+            Require(floats == expected);
+        }
     }
     Require(batch == 0xA5A5A5A5u);
-    Require(std::all_of(pcm.begin(), pcm.end(), [](auto value) { return value == 12345; }));
-    Require(std::all_of(floats.begin(), floats.end(), [](auto value) { return value == 2.0f; }));
-    Require(sceOpusDecDecode(states[0].data(), CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 3840) == 3840);
-    Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data(), 7680, 40, 0xFFFFFFFFu, nullptr) == 7680);
-    for (std::size_t index = 0; index < floats.size(); ++index) Require(floats[index] == Converted(reference[index]));
+    opus_decoder_destroy(opus);
     for (auto& state : states) Require(sceOpusDecDestroy(state.data()) == 0);
     Require(sceOpusDecTerminate(&context) == 0);
 }
@@ -149,5 +196,6 @@ int main() {
         RequireValidation(*api);
         RequireDecoding(*api);
     }
+    RequireFirstPacketLossAt24KhzMono();
     RequireTimeoutVariants();
 }

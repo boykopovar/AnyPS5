@@ -49,6 +49,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -65,14 +66,14 @@ struct ErrnoGuard {
 void* Field(void* pointer, std::uintptr_t offset, const char* caller) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     if (!pointer || address > std::numeric_limits<std::uintptr_t>::max() - offset)
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return reinterpret_cast<void*>(address + offset);
 }
 
 template<class TValue>
 TValue Read(const void* pointer, const char* caller) {
     TValue value{};
-    if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(value))) GuestFault_nid_no_patch(caller);
     return value;
 }
 
@@ -87,17 +88,21 @@ void APS5_VABI _ZN3rtc6Thread4QuitEv_nid_postfix(void* thread) {
     {
         ErrnoGuard guard;
         auto* stop = static_cast<std::uint32_t*>(Field(thread, StopOffset, __func__));
-        if (reinterpret_cast<std::uintptr_t>(stop) % std::atomic_ref<std::uint32_t>::required_alignment != 0)
-            NotImplemented_nid_no_patch(__func__);
         {
             GuestArena::HostWrite access(stop, sizeof(*stop));
-            if (!access.Open() || !GuestWritable_nid_no_patch(stop, sizeof(*stop))) NotImplemented_nid_no_patch(__func__);
-            std::atomic_ref(*stop).store(1, std::memory_order_release);
+            if (!access.Open() || !GuestWritable_nid_no_patch(stop, sizeof(*stop))) GuestFault_nid_no_patch(__func__);
+            if (reinterpret_cast<std::uintptr_t>(stop) % std::atomic_ref<std::uint32_t>::required_alignment == 0) {
+                std::atomic_ref(*stop).store(1, std::memory_order_release);
+            } else {
+                constexpr std::uint32_t quitting = 1;
+                std::atomic_thread_fence(std::memory_order_release);
+                std::memcpy(stop, &quitting, sizeof(quitting));
+            }
         }
         server = Read<void*>(Field(thread, SocketServerOffset, __func__), __func__);
         void* vtable = Read<void*>(Field(server, 0, __func__), __func__);
         wakeUp = Read<WakeUp>(Field(vtable, WakeUpOffset, __func__), __func__);
-        if (!wakeUp) NotImplemented_nid_no_patch(__func__);
+        if (!wakeUp) GuestFault_nid_no_patch(__func__);
     }
     wakeUp(server);
 }

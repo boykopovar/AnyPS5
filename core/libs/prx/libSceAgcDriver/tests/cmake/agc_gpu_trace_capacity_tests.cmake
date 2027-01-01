@@ -22,8 +22,14 @@ if(BUILD_TESTING)
     set_tests_properties(agc_gpu_trace_capacity_large PROPERTIES
             ENVIRONMENT "APS5_TRACE_FRAMES=0:1;APS5_TRACE_EVENTS=262145"
     )
+    add_test(NAME agc_gpu_trace_batch_detail COMMAND agc_gpu_trace_capacity_tests batch-detail)
+    set_tests_properties(agc_gpu_trace_batch_detail PROPERTIES
+            ENVIRONMENT "APS5_TRACE_FRAMES=0:1;APS5_TRACE_GPU_BATCH_DETAIL=1;APS5_PROFILE_GPU=1"
+            TIMEOUT 20
+            SKIP_RETURN_CODE 77
+    )
     if(WIN32)
-        set_tests_properties(agc_gpu_trace_capacity_small agc_gpu_trace_capacity_large PROPERTIES
+        set_tests_properties(agc_gpu_trace_capacity_small agc_gpu_trace_capacity_large agc_gpu_trace_batch_detail PROPERTIES
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     endif()
 endif()

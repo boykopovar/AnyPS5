@@ -7,7 +7,7 @@ extern "C" {
 int APS5_VABI sceUgcServiceS3Unknown00(void);
 int APS5_VABI sceUgcServiceS3Unknown01(void);
 int APS5_VABI sceUgcServiceS3CreateRequest(void);
-int APS5_VABI sceUgcServiceS3Unknown02(void);
+int APS5_VABI sceUgcServiceS3DeleteRequest(void);
 int APS5_VABI sceUgcServiceS3CancelRequest(void);
 int APS5_VABI sceUgcServiceS3Unknown03(void);
 int APS5_VABI sceUgcServiceS3Unknown04(void);

@@ -15,6 +15,8 @@ constexpr int ErrorNotInit = static_cast<int>(0x802E0002u);
 constexpr int ErrorNotOpen = static_cast<int>(0x802E0004u);
 constexpr int ErrorFormatUnknown = static_cast<int>(0x802E0007u);
 constexpr int ErrorNotConnected = static_cast<int>(0x802E0010u);
+constexpr int MbisAccessDenied = static_cast<int>(0x809B0080u);
+constexpr int MbisFatal = static_cast<int>(0x809B00FFu);
 constexpr std::int32_t SystemUser = 0xFF;
 
 void Require(bool condition, const char* message) {
@@ -106,6 +108,83 @@ void CheckOpen() {
     Require(errno == 71, "preserve errno on unmapped count");
 }
 
+void CheckVideoSync(bool open) {
+    const std::uint32_t option = 16;
+    const std::uint32_t wrongOption = 8;
+    CameraVideoSyncParameter param{16, 1, nullptr};
+    Require(sceCameraSetVideoSync(0, &param) == ErrorParam && sceCameraSetVideoSync(-1, &param) == ErrorParam, "video sync must reject a non-positive handle");
+    Require(sceCameraSetVideoSync(1, nullptr) == ErrorParam, "video sync must reject a null parameter");
+    errno = 71;
+    Require(sceCameraSetVideoSync(1, reinterpret_cast<const CameraVideoSyncParameter*>(0x10)) == ErrorParam, "video sync must reject an unreadable parameter");
+    Require(errno == 71, "video sync must preserve errno");
+    for (const CameraVideoSyncParameter refused : {CameraVideoSyncParameter{16, 0, &option}, CameraVideoSyncParameter{16, 2, nullptr}, CameraVideoSyncParameter{24, 0, nullptr}}) {
+        Require(sceCameraSetVideoSync(1, &refused) == ErrorParam, "video sync must reject an option, a mode above 1 or a wrong size");
+    }
+    Require(sceCameraSetVideoSyncInternal(1, &param) == ErrorParam, "internal video sync must require an option");
+    for (const CameraVideoSyncParameter refused : {CameraVideoSyncParameter{16, 2, &option}, CameraVideoSyncParameter{24, 0, &option}, CameraVideoSyncParameter{16, 0, &wrongOption}}) {
+        Require(sceCameraSetVideoSyncInternal(1, &refused) == ErrorParam, "internal video sync must reject a mode above 1 or a wrong size");
+    }
+    Require(sceCameraSetVideoSyncInternal(0, &param) == ErrorParam && sceCameraSetVideoSyncInternal(1, nullptr) == ErrorParam, "internal video sync must reject a bad handle or parameter");
+    const CameraVideoSyncParameter withOption{16, 0, &option};
+    if (!open) {
+        Require(sceCameraSetVideoSync(99, &param) == ErrorNotOpen, "video sync before open must report NOT_OPEN");
+        Require(sceCameraSetVideoSyncInternal(99, &withOption) == ErrorNotOpen, "internal video sync before open must report NOT_OPEN");
+        return;
+    }
+    Require(sceCameraSetVideoSync(99, &param) == ErrorNotConnected, "video sync while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraSetVideoSyncInternal(99, &withOption) == ErrorNotConnected, "internal video sync while open with no camera must report NOT_CONNECTED");
+}
+
+void CheckSystemCalls(bool open) {
+    std::array<std::uint8_t, 0x100> calib{};
+    std::array<std::uint8_t, 0x40> info{};
+    const std::uint8_t value = 0;
+    Require(sceCameraSetCalibData(1, nullptr, 0, info.data()) == ErrorParam && sceCameraSetCalibData(1, calib.data(), 0, nullptr) == ErrorParam, "calibration data must reject a null buffer");
+    Require(sceCameraSetCalibDataForEve(3, nullptr, 0, info.data()) == ErrorParam && sceCameraSetCalibDataForEve(3, calib.data(), 0, nullptr) == ErrorParam, "Eve calibration data must reject a null buffer");
+    Require(sceCameraSetCalibDataForEve(1, calib.data(), 0, info.data()) == ErrorParam, "Eve calibration data must reject an id other than 3");
+    Require(sceCameraGetCalibDataFromDevice(1, nullptr) == ErrorParam, "device calibration must reject a null buffer");
+    Require(sceCameraSetRegister(1, 0, nullptr, 1) == ErrorParam, "a register write must reject null data");
+    Require(sceCameraSetRegister(1, 0, &value, 13) == ErrorParam, "a register write must reject more than 12 bytes");
+    for (const std::uint32_t device : {0u, 3u, 0x31u, 0xABu, 0x100u}) {
+        Require(sceCameraSetRegister(device, 0, &value, 1) == ErrorParam, "a register write must reject an unknown device");
+    }
+    Require(sceCameraSetTrackerMode(2) == ErrorParam && sceCameraSetTrackerMode(UINT32_MAX) == ErrorParam, "a tracker mode above 1 must be rejected");
+    Require(sceCameraSetDebugStop(2) == ErrorParam && sceCameraSetDebugStop(UINT32_MAX) == ErrorParam, "a debug stop above 1 must be rejected");
+    Require(sceCameraSetDebugStop(0) == 0 && sceCameraSetDebugStop(1) == 0, "debug stop 0 and 1 must answer 0");
+    Require(sceCameraSetForceActivate(0) == ErrorParam && sceCameraSetForceActivate(-1) == ErrorParam, "force activate must reject a non-positive handle");
+    Require(sceCameraOpenByModuleId(1, 0, 0, nullptr, 0) == ErrorParam, "open by module must reject a user other than the system user");
+    Require(sceCameraOpenByModuleId(SystemUser, 1, 0, nullptr, 0) == ErrorParam && sceCameraOpenByModuleId(SystemUser, 0, 1, nullptr, 0) == ErrorParam, "open by module must reject a type or index other than 0");
+    CheckVideoSync(open);
+    Require(sceCameraSetTrackerMode(0) == ErrorNotConnected, "tracker mode without a camera must report NOT_CONNECTED");
+    Require(sceCameraSetRegister(0xFF, 0, &value, 12) == ErrorNotConnected, "register write without a camera must report NOT_CONNECTED");
+    Require(sceCameraSetRegister(0x16, 0, &value, -1) == ErrorNotConnected, "register write with negative size without a camera must report NOT_CONNECTED");
+    Require(sceCameraOpenByModuleId(SystemUser, 0, 0, nullptr, 1) == ErrorNotConnected, "open by module without a camera must report NOT_CONNECTED");
+    if (!open) {
+        Require(sceCameraSetCalibData(2, calib.data(), 0, info.data()) == ErrorNotInit, "calibration data before open must report NOT_INIT before the id");
+        Require(sceCameraSetCalibData(1, calib.data(), 0, info.data()) == ErrorNotInit, "calibration data before open must report NOT_INIT");
+        Require(sceCameraSetCalibDataForEve(3, calib.data(), 0, info.data()) == ErrorNotInit, "Eve calibration data before open must report NOT_INIT");
+        Require(sceCameraInitializeRegistryCalibData() == ErrorNotInit, "registry calibration before open must report NOT_INIT");
+        Require(sceCameraGetCalibDataFromDevice(1, calib.data()) == ErrorNotInit, "device calibration before open must report NOT_INIT");
+        Require(sceCameraSetForceActivate(1) == ErrorNotOpen, "force activate before open must report NOT_OPEN");
+        return;
+    }
+    {
+        bool forceThrew = false;
+        try {
+            static_cast<void>(sceCameraSetForceActivate(1));
+        } catch (const std::runtime_error&) {
+            forceThrew = true;
+        }
+        Require(forceThrew, "force activate on an open handle must throw");
+    }
+    Require(sceCameraSetCalibData(2, calib.data(), 0, info.data()) == ErrorParam, "calibration data while open must reject an id other than 1");
+    Require(sceCameraSetCalibData(1, calib.data(), 0, info.data()) == ErrorNotConnected, "calibration data while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraSetCalibDataForEve(3, calib.data(), 0, info.data()) == ErrorNotConnected, "Eve calibration data while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraInitializeRegistryCalibData() == ErrorNotConnected, "registry calibration while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraGetCalibDataFromDevice(1, calib.data()) == ErrorNotConnected, "device calibration while open must report NOT_CONNECTED");
+    for (const std::uint8_t byte : calib) Require(byte == 0, "a refused device calibration must not write the buffer");
+}
+
 void CheckStart() {
     CameraStartParameter start = Start(1, 1);
     Require(sceCameraStart(0, &start) == ErrorParam, "handle 0 must be rejected");
@@ -180,6 +259,7 @@ void CheckClose() {
         Require(sceCameraStop(handle) == ErrorNotOpen, "stop must reject a stale or fabricated handle");
         Require(sceCameraStopByHandle(handle) == ErrorNotOpen, "stop by handle must reject a stale or fabricated handle");
         Require(sceCameraIsValidFrameData(handle, &frame) == ErrorNotOpen, "frame validation must reject a stale or fabricated handle");
+        Require(sceCameraSetForceActivate(handle) == ErrorNotOpen, "force activate must reject a stale or fabricated handle");
         Require(sceCameraStop(2) == 0, "the second session must remain open");
     }
     const int third = sceCameraOpen(SystemUser, 0, 0, nullptr);
@@ -193,6 +273,25 @@ void CheckClose() {
     Require(sceCameraClose(reopened) == 0, "closing the reopened handle must succeed");
 }
 
+}
+
+void CheckMbusAndInertAnswers() {
+    Require(sceCameraChangeAppModuleState(0) == MbisAccessDenied, "change module state 0 must answer MBIS_ACCESS_DENIED");
+    for (const std::int32_t id : {1, 2, 3, -1}) {
+        Require(sceCameraChangeAppModuleState(id) == MbisFatal, "change module state must answer MBIS_FATAL for a non-zero id");
+    }
+    unsigned char buffer[16];
+    for (unsigned char& byte : buffer) byte = 0xA5;
+    Require(sceCameraSetAppModuleFocus(0, buffer) == MbisAccessDenied, "app module focus 0 must answer MBIS_ACCESS_DENIED");
+    Require(sceCameraSetAppModuleFocus(1, buffer) == MbisAccessDenied, "app module focus 1 must answer MBIS_ACCESS_DENIED");
+    Require(sceCameraSetAppModuleFocus(1, nullptr) == MbisAccessDenied, "app module focus must not read its second argument");
+    bool untouched = true;
+    for (unsigned char byte : buffer) untouched = untouched && byte == 0xA5;
+    Require(untouched, "app module focus must write nothing");
+    Require(sceCameraWaitForEveReady() == 0, "waiting for Eve must answer 0");
+    Require(sceCameraSetUacModeInternal() == 0, "the UAC mode setter must answer 0");
+    Require(sceCameraSetProcessFocus(0, buffer) == 0, "process focus must answer 0");
+    Require(sceCameraSetProcessFocusByHandle(0) == 0, "process focus by handle must answer 0");
 }
 
 int main() {
@@ -232,12 +331,14 @@ int main() {
         for (std::size_t i = 16; i < mode.size(); ++i) Require(mode[i] == 0x5A, "the device mode write must stay within sixteen bytes");
     }
     CheckClosed();
+    CheckSystemCalls(false);
     CheckOpen();
+    CheckSystemCalls(true);
     RequireNotImplemented([] { sceCameraGetDeviceID(); }, "sceCameraGetDeviceID");
     CheckStart();
     CheckFrames();
     CheckClose();
-    Require(sceCameraSetVideoSync() == ErrorParam, "set video sync before open must report PARAM");
+    CheckMbusAndInertAnswers();
     Require(sceCameraGetCalibData() == ErrorNotConnected, "calibration data must report NOT_CONNECTED after closing");
     return 0;
 }

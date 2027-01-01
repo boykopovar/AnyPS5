@@ -1,3 +1,4 @@
+#include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 
@@ -74,11 +75,16 @@ void APS5_VABI WKInspectorTogglePageProfiling(const void* inspectorRef) {
     NKWebKit::Cast<NKWebKit::Inspector>(inspectorRef, __func__);
 }
 
+const void* APS5_VABI WKInspectorGetPage(const void* inspectorRef) {
+    return NKWebKit::Cast<NKWebKit::Inspector>(inspectorRef, __func__)->page;
+}
+
 const void* APS5_VABI WKPageGetInspector(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     if (page->isClosed) return nullptr;
     if (!page->inspector) {
         page->inspector = NKWebKit::Make<NKWebKit::Inspector>();
+        page->inspector->page = const_cast<NKWebKit::Page*>(page);
     }
     return page->inspector.Get();
 }

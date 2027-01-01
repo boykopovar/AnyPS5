@@ -1,6 +1,7 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_SFNT_NAMES_H
@@ -15,7 +16,11 @@ namespace {
 
 bool GuestWritablePreservingErrno(void* destination, std::size_t size) {
     const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, size);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(destination, size);
+        ok = guard.Open() && GuestWritable_nid_no_patch(destination, size);
+    }
     errno = savedErrno;
     return ok;
 }

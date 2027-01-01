@@ -122,12 +122,24 @@ void Ngs2ApplyMasteringLfe(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t 
     const auto count = grain - grain % 4;
     for (auto& section : filter.sections) {
         auto& h = section.history;
+        const float gain = section.gain;
+        const float gain2 = 2.0f * gain;
+        const float a1 = section.a1;
+        const float a2 = section.a2;
+        float x1 = h.x1;
+        float x2 = h.x2;
+        float y1 = h.y1;
+        float y2 = h.y2;
         for (std::uint32_t i = 0; i < count; i++) {
             const float x = samples[i];
-            const float y = section.gain * x + (2.0f * section.gain) * h.x1 + section.gain * h.x2 + section.a1 * h.y1 + section.a2 * h.y2;
-            h = {x, h.x1, y, h.y1};
+            const float y = gain * x + gain2 * x1 + gain * x2 + a1 * y1 + a2 * y2;
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
             samples[i] = y;
         }
+        h = {x1, x2, y1, y2};
     }
     if (!voice.hasSamples) voice.hasSamples = std::any_of(samples, samples + count, [](float sample) { return sample != 0.0f; });
 }
@@ -165,27 +177,73 @@ void Ngs2ApplyFilter(Ngs2Voice& voice, Ngs2Filter& filter, std::uint32_t grain) 
 }
 
 void Ngs2FilterChannels(Ngs2Filter& filter, float* buffer, std::uint32_t channels, std::uint32_t grain) {
+    const std::array<float, 4> fh{filter.h[0], filter.h[1], filter.h[2], filter.h[3]};
+    const std::array<float, 4> fc{filter.c[0], filter.c[1], filter.c[2], filter.c[3]};
+    const std::array<float, 4> fd{filter.d[0], filter.d[1], filter.d[2], filter.d[3]};
+    const std::array<float, 4> fe1{filter.e1[0], filter.e1[1], filter.e1[2], filter.e1[3]};
+    const std::array<float, 4> fe2{filter.e2[0], filter.e2[1], filter.e2[2], filter.e2[3]};
     for (std::uint32_t channel = 0; channel < channels; channel++) {
         if (Bypasses(filter, channel)) continue;
         auto& h = filter.history[channel];
+        float hx1 = h.x1;
+        float hx2 = h.x2;
+        float hy1 = h.y1;
+        float hy2 = h.y2;
         float* samples = buffer + static_cast<std::size_t>(channel) * grain;
         for (std::uint32_t k = 0; k < grain; k += 4) {
-            const float x[4] = {samples[k], samples[k + 1], samples[k + 2], samples[k + 3]};
-            float y[4];
-            for (int j = 0; j < 4; j++) {
-                const auto weight = [&](int m) { return m <= j ? filter.h[j - m] : 0.0f; };
-                float a = weight(2) * x[2];
-                a = std::fma(filter.e2[j], h.x2, a);
-                a = std::fma(weight(0), x[0], a);
-                a = std::fma(filter.d[j], h.y2, a);
-                float b = weight(3) * x[3];
-                b = std::fma(filter.e1[j], h.x1, b);
-                b = std::fma(weight(1), x[1], b);
-                b = std::fma(filter.c[j], h.y1, b);
-                y[j] = a + b;
-            }
-            h = {x[3], x[2], y[3], y[2]};
-            std::copy(y, y + 4, samples + k);
+            const float x0 = samples[k];
+            const float x1 = samples[k + 1];
+            const float x2 = samples[k + 2];
+            const float x3 = samples[k + 3];
+            float a0 = 0.0f * x2;
+            a0 = std::fma(fe2[0], hx2, a0);
+            a0 = std::fma(fh[0], x0, a0);
+            a0 = std::fma(fd[0], hy2, a0);
+            float b0 = 0.0f * x3;
+            b0 = std::fma(fe1[0], hx1, b0);
+            b0 = std::fma(0.0f, x1, b0);
+            b0 = std::fma(fc[0], hy1, b0);
+            const float y0 = a0 + b0;
+
+            float a1 = 0.0f * x2;
+            a1 = std::fma(fe2[1], hx2, a1);
+            a1 = std::fma(fh[1], x0, a1);
+            a1 = std::fma(fd[1], hy2, a1);
+            float b1 = 0.0f * x3;
+            b1 = std::fma(fe1[1], hx1, b1);
+            b1 = std::fma(fh[0], x1, b1);
+            b1 = std::fma(fc[1], hy1, b1);
+            const float y1 = a1 + b1;
+
+            float a2 = fh[0] * x2;
+            a2 = std::fma(fe2[2], hx2, a2);
+            a2 = std::fma(fh[2], x0, a2);
+            a2 = std::fma(fd[2], hy2, a2);
+            float b2 = 0.0f * x3;
+            b2 = std::fma(fe1[2], hx1, b2);
+            b2 = std::fma(fh[1], x1, b2);
+            b2 = std::fma(fc[2], hy1, b2);
+            const float y2 = a2 + b2;
+
+            float a3 = fh[1] * x2;
+            a3 = std::fma(fe2[3], hx2, a3);
+            a3 = std::fma(fh[3], x0, a3);
+            a3 = std::fma(fd[3], hy2, a3);
+            float b3 = fh[0] * x3;
+            b3 = std::fma(fe1[3], hx1, b3);
+            b3 = std::fma(fh[2], x1, b3);
+            b3 = std::fma(fc[3], hy1, b3);
+            const float y3 = a3 + b3;
+
+            hx1 = x3;
+            hx2 = x2;
+            hy1 = y3;
+            hy2 = y2;
+            samples[k] = y0;
+            samples[k + 1] = y1;
+            samples[k + 2] = y2;
+            samples[k + 3] = y3;
         }
+        h = {hx1, hx2, hy1, hy2};
     }
 }

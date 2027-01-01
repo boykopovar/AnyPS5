@@ -99,6 +99,7 @@ int main() {
         Require(parsed.downloadDataSizeMiB == 64, "Incorrect download data size");
         Require(parsed.userDefinedParams[0] == 23566 && parsed.userDefinedParams[1] == 0 && parsed.userDefinedParams[2] == -7 && parsed.userDefinedParams[3] == 0, "Incorrect user defined params");
         Require(parsed.paramSfoAttribute == 0u, "An absent ATTRIBUTE is not 0");
+        Require(parsed.contentVersion.empty(), "An absent APP_VER is not empty");
 
         auto entries = Valid();
         entries.push_back(Integer("ATTRIBUTE", 0x00800000));
@@ -110,6 +111,17 @@ int main() {
         entries.back() = Integer("ATTRIBUTE", 0x00800000);
         entries.back().data.pop_back();
         Rejects(path, Build(entries), "ATTRIBUTE is not a 32-bit integer");
+
+        entries = Valid();
+        entries.push_back(Text("APP_VER", "01.02"));
+        Require(Parse(path, Build(entries)).contentVersion == "01.02", "Incorrect contentVersion");
+        entries.back() = Text("APP_VER", "");
+        Require(Parse(path, Build(entries)).contentVersion.empty(), "An empty APP_VER was not ignored");
+        entries.back() = Integer("APP_VER", 102);
+        Require(Parse(path, Build(entries)).contentVersion.empty(), "An integer APP_VER was read as contentVersion");
+        entries.back() = Text("APP_VER", "01.02");
+        entries.back().data.back() = 'x';
+        Rejects(path, Build(entries), "APP_VER is not a terminated string");
 
         entries = Valid();
         entries.erase(entries.begin() + 2);

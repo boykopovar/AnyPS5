@@ -15,6 +15,16 @@ void Require(bool condition) {
     }
 }
 
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
+
 void TestStorageAccountBound() {
     bool threw = false;
     try {
@@ -73,7 +83,7 @@ void TestUserNameBoundaryLengths() {
 }
 
 void TestFourUserLoginLimitsAndTransitions() {
-    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_ERROR_ALREADY_INITIALIZED);
 
     UserServiceLoginUserIdList loginList{};
     Require(sceUserServiceGetLoginUserIdList(&loginList) == USER_SERVICE_OK);
@@ -124,7 +134,7 @@ void TestFourUserLoginLimitsAndTransitions() {
     int number = -1;
     Require(sceUserServiceGetUserNumber(fifthUserId, &number) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     int color = -1;
-    Require(sceUserServiceGetUserColor(fifthUserId, &color) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([&] { sceUserServiceGetUserColor(fifthUserId, &color); }));
     char name[32]{};
     Require(sceUserServiceGetUserName(fifthUserId, name, sizeof(name)) == USER_SERVICE_ERROR_UNKNOWN_USER);
     uint64_t accountId = 0xDEADBEEF;
@@ -162,6 +172,7 @@ void TestFourUserLoginLimitsAndTransitions() {
 }
 
 void TestNpAccountIdQueryBounds() {
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
     const int invalidIds[] = {
@@ -183,32 +194,33 @@ void TestNpAccountIdQueryBounds() {
     uint64_t validAccountId = 0xCAFEBABE;
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &validAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(validAccountId == 0xCAFEBABE);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
 }
 
 void TestNullPointerValidation() {
     Require(sceUserServiceGetInitialUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr); }));
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 32) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 0) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetLoginUserIdList(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
-    Require(sceUserServiceGetEvent(nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetLoginUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(sceUserServiceGetEvent(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetTraditionalChineseInputType(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetIsSpartacusEnabled(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
 
     for (int invalidId : {0, -1, USER_SERVICE_USER_ID_INVALID, 123}) {
         Require(sceUserServiceGetUserNumber(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-        Require(sceUserServiceGetUserColor(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, nullptr); }));
         Require(sceUserServiceGetUserName(invalidId, nullptr, 32) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceGetKeyboardType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceGetJapaneseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceGetTraditionalChineseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-        Require(sceUserServiceGetNpAccountId(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+        Require(sceUserServiceGetNpAccountId(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceGetIsSpartacusEnabled(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     }
 }
@@ -216,6 +228,7 @@ void TestNullPointerValidation() {
 } // namespace
 
 int main() {
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     TestStorageAccountBound();
     TestUserNameBoundaryLengths();
     TestNpAccountIdQueryBounds();

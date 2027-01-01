@@ -1,0 +1,5 @@
+# libc
+
+## change [recallocarray]
+
+- [recallocarray](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) - adapted from OpenBSD `lib/libc/stdlib/recallocarray.c` at commit `2cb7cdfc21` (ISC licensed, Otto Moerbeek); console behaviour is unmeasured. Delegates to `calloc` on null, checks count overflow (`ENOMEM` 12, `EINVAL` 22), zeroes a small shrunken tail in place (under half the old size and a modelled 16 KiB page), trusting `oldnmemb` as the reference, otherwise allocates, copies the retained elements, zeroes the new tail or clears the old block, then frees it. Reading and clearing the old block use checked copies, and a backend exception is a copy failure; an unmapped or unwritable block calls `GuestFault_nid_no_patch` with the exported name, keeps `errno` unchanged, frees the replacement and leaves the block allocated, as firmware faults. A part-way clear can leave it partly zeroed, and a free callback that throws leaves the replacement unreleased in that heap with no safe retry; only ownership is promised.

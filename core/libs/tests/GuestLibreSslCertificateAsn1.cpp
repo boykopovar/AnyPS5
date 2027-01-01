@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include <array>
+#include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -78,5 +79,19 @@ int main() {
     }
     Require(minimumLengthThrew && ERR_get_error_nid_postfix() == 0,
         "INT_MIN length stays unsupported where the source narrows its decremented bound");
+
+    const auto* unmapped = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    for (const int badLength : {-1, 2}) {
+        bool threwUnmapped = false;
+        ERR_clear_error_nid_postfix();
+        errno = ENOENT;
+        try {
+            SSL_CTX_use_certificate_ASN1_nid_postfix(nullptr, badLength, unmapped);
+        } catch (const std::exception&) {
+            threwUnmapped = true;
+        }
+        Require(threwUnmapped && errno == ENOENT && ERR_get_error_nid_postfix() == 0,
+            "unreadable DER input throws without faulting or clobbering errno");
+    }
     return 0;
 }

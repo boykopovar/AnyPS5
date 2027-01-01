@@ -12,7 +12,7 @@ def compare(base, head):
     for section in ("libraries", "shaders"):
         before = {group["name"] for group in base[section]["groups"]}
         after = {group["name"]: group for group in head[section]["groups"]}
-        owners = {name: group["shared_sources"] for name, group in after.items() if "shared_sources" in group}
+        owners = progress.comparison_owners(after)
         groups = {}
         for name in sorted(before | after.keys()):
             presence = "added" if name not in before else "removed" if name not in after else "both"
@@ -24,8 +24,7 @@ def compare(base, head):
             new = progress.names(head[section], state, owners)
             for action, changes in (("added", new - old), ("removed", old - new)):
                 for name, symbol in sorted(changes):
-                    if name in groups:
-                        groups[name][f"{state}_names"][action].append(symbol)
+                    groups[name][f"{state}_names"][action].append(symbol)
         result[section] = {"baseline_percent": base[section]["percent"], "candidate_percent": head[section]["percent"],
                            "change_percentage_points": round(head[section]["percent"] - base[section]["percent"], 2),
                            "groups": list(groups.values())}
@@ -45,9 +44,17 @@ def read_snapshot(path):
     try:
         snapshot = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
         progress.validate_snapshot(snapshot)
+        validate_shared_sources(snapshot)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{path}: {error}") from error
     return snapshot
+
+
+def validate_shared_sources(snapshot):
+    owner_resolver = getattr(progress, "comparison_owners", None) or comparison_owners
+    for section in ("libraries", "shaders"):
+        groups = {group["name"]: group for group in snapshot[section]["groups"]}
+        owner_resolver(groups)
 
 
 def main(argv=None):
@@ -63,7 +70,8 @@ def main(argv=None):
         text = json.dumps(compare(*snapshots), ensure_ascii=False, allow_nan=False, indent=2)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
-    print(text)
+    with progress.closed_stdout_ignored():
+        print(text)
     return 0
 
 

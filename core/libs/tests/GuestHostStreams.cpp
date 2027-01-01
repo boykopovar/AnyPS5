@@ -1,10 +1,13 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,14 +24,42 @@ static void Require(bool value) { if (!value) std::abort(); }
 
 constexpr int GuestEperm = 1;
 constexpr int GuestEbadf = 9;
+constexpr int GuestEinval = 22;
+constexpr int GuestEoverflow = 84;
 constexpr int SceKernelErrorEperm = static_cast<int>(0x80020001);
 constexpr int SceKernelErrorEbadf = static_cast<int>(0x80020009);
+constexpr int SceKernelErrorEinval = static_cast<int>(0x80020016);
+constexpr int SceKernelErrorEoverflow = static_cast<int>(0x80020054);
 
 static bool Open(int fd) {
     const int duplicate = dup_nid_postfix(fd);
     if (duplicate < 0) return false;
     Require(close_nid_postfix(duplicate) == 0);
     return true;
+}
+
+static void CheckArchivedSeekOverflow() {
+    int pipe[2]{-1, -1};
+    Require(pipe_nid_postfix(pipe) == 0);
+    const int fd = pipe[0];
+    const auto maxOffset = (std::numeric_limits<std::int64_t>::max)();
+    AppArchiveAttach_nid_no_patch(fd, AppArchiveNode{1, false, 16});
+    Require(sceKernelLseek(fd, 5, 0) == 5);
+    Require(sceKernelLseek(fd, maxOffset, 1) == SceKernelErrorEoverflow);
+    Require(sceKernelLseek(fd, 0, 1) == 5);
+    Require(sceKernelLseek(fd, maxOffset, 2) == SceKernelErrorEoverflow);
+    Require(sceKernelLseek(fd, 0, 1) == 5);
+    *__error_nid_postfix() = 0;
+    Require(lseek_nid_postfix(fd, maxOffset, 1) == -1 && *__error_nid_postfix() == GuestEoverflow);
+    Require(sceKernelLseek(fd, 0, 1) == 5);
+    Require(sceKernelLseek(fd, -1, 0) == SceKernelErrorEinval);
+    Require(sceKernelLseek(fd, -6, 1) == SceKernelErrorEinval);
+    Require(sceKernelLseek(fd, -17, 2) == SceKernelErrorEinval);
+    Require(sceKernelLseek(fd, maxOffset - 5, 1) == maxOffset);
+    Require(sceKernelLseek(fd, 1, 1) == SceKernelErrorEoverflow);
+    Require(sceKernelLseek(fd, 0, 1) == maxOffset);
+    AppArchiveDetach_nid_no_patch(fd);
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
 }
 
 #ifdef _WIN32
@@ -109,9 +140,11 @@ static void RunClosedStdinChild(const char* executable) {
 #endif
 
 int main(int argc, char** argv) {
-    const int entryErrno = errno;
+    [[maybe_unused]] const int entryErrno = errno;
     if (argc > 1 && std::strcmp(argv[1], "--closed-stdin") == 0) {
+#ifndef __APPLE__
         Require(entryErrno == 0);
+#endif
         Require(Open(0));
         Require(close_nid_postfix(0) == -1 && *__error_nid_postfix() == GuestEperm);
         Require(sceKernelClose(0) == SceKernelErrorEperm);
@@ -144,6 +177,7 @@ int main(int argc, char** argv) {
     Require(sceKernelClose(-1) == SceKernelErrorEbadf);
     Require(sceKernelClose(-2) == SceKernelErrorEbadf);
 
+    CheckArchivedSeekOverflow();
     RunClosedStdinChild(argv[0]);
     return 0;
 }

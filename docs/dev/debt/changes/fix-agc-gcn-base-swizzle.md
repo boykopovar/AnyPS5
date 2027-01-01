@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Unknown function info
+
+- [PS4 (GCN) base address swizzle](../../../core/libs/prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp) (libSceAgcDriver, PS4) - not checked on a console. The pipe bits [10:8] and bank bits [14:11] ([13:11] with 8 banks) of the base of a single-sample 2D-tiled color target or color T# are its pipe and bank swizzle, not address bits, as addrlib's [`ExtractBankPipeSwizzle`](https://github.com/openbsd/xenocara/blob/483f148565a7/lib/mesa/src/amd/addrlib/src/r800/egbaddrlib.cpp#L2771-L2798) reads them; the bank swizzle is added to the layer rotation and both are XORed in ([L2510-L2516](https://github.com/openbsd/xenocara/blob/483f148565a7/lib/mesa/src/amd/addrlib/src/r800/egbaddrlib.cpp#L2510-L2516)). A multisampled color target with a swizzled base throws. So does one whose blending or partial write is merged in the shader, such as unclamped normalized blending. The swizzle of a depth plane, a depth-tiled T# and a multisampled T# is not taken out of the base.

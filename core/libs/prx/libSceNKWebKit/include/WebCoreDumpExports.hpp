@@ -16,18 +16,23 @@ struct FloatPoint3D {
     float m_z;
 };
 
-struct AbsolutePositionConstraints {
-    FloatSize m_alignmentOffset;
+template<typename TSize>
+struct AbsolutePositionConstraintsOf {
+    TSize m_alignmentOffset;
     FloatPoint m_layerPositionAtLastLayout;
 };
 
-struct FixedPositionViewportConstraints {
+template<typename TSize, typename TRect>
+struct FixedPositionViewportConstraintsOf {
     const void* m_vtable;
-    FloatSize m_alignmentOffset;
+    TSize m_alignmentOffset;
     std::uint32_t m_anchorEdges;
-    FloatRect m_viewportRectAtLastLayout;
+    TRect m_viewportRectAtLastLayout;
     FloatPoint m_layerPositionAtLastLayout;
 };
+
+using AbsolutePositionConstraints = AbsolutePositionConstraintsOf<FloatSize>;
+using FixedPositionViewportConstraints = FixedPositionViewportConstraintsOf<FloatSize, FloatRect>;
 
 static_assert(sizeof(AbsolutePositionConstraints) == 16);
 static_assert(offsetof(AbsolutePositionConstraints, m_layerPositionAtLastLayout) == 8);
@@ -148,7 +153,7 @@ enum class GraphicsLayerPaintingPhase : int {
 enum class ScrollPositioningBehavior : std::uint8_t { None, Moves, Stationary };
 
 struct GraphicsLayer {
-    enum class CustomAppearance : std::uint8_t { None, ScrollingOverhang, ScrollingShadow };
+    enum class CustomAppearance : std::uint8_t { None, ScrollingOverhang, ScrollingShadow, LightBackdrop, DarkBackdrop };
 };
 
 struct ScrollAlignment {

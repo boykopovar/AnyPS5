@@ -1,6 +1,13 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "prx/libSceNKWebKit/tests/GuestPages.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using Jsc::WtfAbi::GraphemeClusterIterator;
 using Jsc::WtfAbi::GraphemeClusterIteratorImpl;
@@ -203,14 +211,77 @@ void TestGraphemeClusterIterator() {
     Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(&a, nullptr); }), __LINE__);
     Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(&null, &a); }), __LINE__);
     Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(&a, &null); }), __LINE__);
+    auto* const unmappedIterator = reinterpret_cast<const GraphemeClusterIterator*>(0x10);
+    GraphemeClusterIterator badImpl{reinterpret_cast<GraphemeClusterIteratorImpl*>(0x10)};
+    for (const auto& pair : {std::pair{unmappedIterator, static_cast<const GraphemeClusterIterator*>(&a)},
+                             std::pair{static_cast<const GraphemeClusterIterator*>(&a), unmappedIterator},
+                             std::pair{static_cast<const GraphemeClusterIterator*>(&badImpl), static_cast<const GraphemeClusterIterator*>(&a)},
+                             std::pair{static_cast<const GraphemeClusterIterator*>(&a), static_cast<const GraphemeClusterIterator*>(&badImpl)}}) {
+        errno = 71;
+        Check(ThrowsInvalidArgument([&] { _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(pair.first, pair.second); }), __LINE__);
+        Check(errno == 71, __LINE__);
+    }
+}
+
+void TestGraphemeIndexRead(std::size_t offset) {
+    constexpr auto different = _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_;
+    GuestPages pages;
+    auto* const bytes = pages.LastBytes(offset + sizeof(unsigned));
+    const unsigned index = 1;
+    std::memcpy(bytes + offset, &index, sizeof(index));
+    pages.MakeReadOnly();
+    GraphemeClusterIterator lastReadable{reinterpret_cast<GraphemeClusterIteratorImpl*>(bytes)};
+    GraphemeClusterIterator truncated{reinterpret_cast<GraphemeClusterIteratorImpl*>(pages.LastBytes(offset))};
+    alignas(8) unsigned char storage[40]{};
+    GraphemeClusterIterator zero{reinterpret_cast<GraphemeClusterIteratorImpl*>(storage)};
+    errno = 71;
+    Check(different(&lastReadable, &zero) && errno == 71, __LINE__);
+    Check(ThrowsInvalidArgument([&] { different(&zero, &truncated); }) && errno == 71, __LINE__);
+}
+
+void TestModernGraphemeClusterIterator() {
+    struct Impl {
+        const char* characters;
+        unsigned length;
+        bool is8Bit;
+        void* handle;
+        bool engaged;
+        unsigned char padding[7];
+        unsigned index;
+        unsigned indexEnd;
+    };
+    static_assert(sizeof(Impl) == 40 && offsetof(Impl, engaged) == 24 && offsetof(Impl, index) == 32);
+    constexpr auto different = _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_;
+    const char text[] = "ab";
+    int handle = 0;
+    Impl first{text, 2, true, &handle, true, {}, 0, 1};
+    Impl end{text, 2, true, &handle, true, {}, 2, 2};
+    GraphemeClusterIterator a{reinterpret_cast<GraphemeClusterIteratorImpl*>(&first)};
+    GraphemeClusterIterator b{reinterpret_cast<GraphemeClusterIteratorImpl*>(&end)};
+    Check(different(&a, &b) && different(&b, &a), __LINE__);
+    first.index = 1;
+    first.indexEnd = 2;
+    Check(different(&a, &b), __LINE__);
+    first.index = 2;
+    first.padding[0] = 0x55;
+    Check(!different(&a, &b), __LINE__);
 }
 
 } // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x05ffffffu);
     TestSixCharacterHash();
     TestAppendHex();
     TestMediaTime();
     TestGraphemeClusterIterator();
+    for (const auto sdk : {0x06000000u, 0x08ffffffu, 0x09000000u, 0u}) {
+        ProgramSdkVersion::Set(sdk);
+        TestModernGraphemeClusterIterator();
+        TestGraphemeIndexRead(32);
+    }
+    ProgramSdkVersion::Set(0x02000000u);
+    TestGraphemeClusterIterator();
+    TestGraphemeIndexRead(24);
     return 0;
 }

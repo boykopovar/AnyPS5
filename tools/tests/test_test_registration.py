@@ -119,7 +119,7 @@ class RegistrationJsonTests(unittest.TestCase):
                         "mode": "executables", "tests": ["covered", "fixed", "kept", "lost"],
                         "registered": ["covered", "fixed"], "unregistered": ["kept", "lost"],
                         "known_unrun": sorted({"kept", "lost"} & known), "stale_exceptions": stale,
-                        "new_unregistered": fresh, "unbuilt_exports": None})
+                        "new_unregistered": fresh, "unbuilt_exports": None, "displaced_exports": []})
             library = root / "core/libs/prx/libProbe"
             library.mkdir(parents=True)
             (library / "built.cpp").write_text("int built() { return 0; }\n")
@@ -594,6 +594,66 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 class ScriptRegistrationTests(unittest.TestCase):
+    def test_script_audit_uses_files_present_in_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            for name in ("kept.yml", "removed.yml"):
+                (workflows / name).write_text("jobs:\n  tests:\n    steps:\n      - run: python3 test_kept.py\n", encoding="utf-8")
+            (root / "test_kept.py").touch()
+            removed_test = root / "test_removed.py"
+            removed_test.touch()
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            (workflows / "removed.yml").unlink()
+            removed_test.unlink()
+
+            self.assertEqual(check_test_registration.unrun_scripts(root), (["test_kept.py"], []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux filename bytes")
+    def test_script_audit_keeps_undecodable_path_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            test_dir = root / "non_utf8_\udcff"
+            test_dir.mkdir()
+            (test_dir / "test_unregistered.py").touch()
+
+            name = "non_utf8_\udcff/test_unregistered.py"
+            self.assertEqual(check_test_registration.unrun_scripts(root), ([name], [name]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires the Linux C locale")
+    def test_script_audit_reads_utf8_paths_in_the_c_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            tools = root / "tools"
+            tools.mkdir()
+            checker = tools / "check_test_registration.py"
+            shutil.copyfile(check_test_registration.__file__, checker)
+            name = "caf\u00e9"
+            test_dir = root / os.fsdecode(name.encode("utf-8"))
+            test_dir.mkdir()
+            (test_dir / "CMakeLists.txt").write_text(
+                'add_test(NAME kept COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/test_kept.py" SelectedTests)\n',
+                encoding="utf-8")
+            (test_dir / "test_kept.py").write_text(
+                "import unittest\n"
+                "class SelectedTests(unittest.TestCase):\n"
+                "    def test_selected(self): pass\n"
+                "class MissedTests(unittest.TestCase):\n"
+                "    def test_missed(self): pass\n", encoding="utf-8")
+            (test_dir / "test_lost.py").touch()
+            (root / os.fsdecode("test_caf\u00e9.py".encode("utf-8"))).touch()
+
+            result = subprocess.run([sys.executable, str(checker), "--scripts", "--json"],
+                                    env=dict(os.environ, LC_ALL="C", PYTHONUTF8="0"), capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["unregistered"], [name + "/test_lost.py", "test_caf\u00e9.py"])
+            self.assertEqual(report["unselected"], {name + "/test_kept.py": ["MissedTests"]})
+
     def unrun(self, files):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -662,6 +722,124 @@ class ScriptRegistrationTests(unittest.TestCase):
             ".github/workflows/pages.yml": "jobs:\n  web:\n    steps:\n      - run: python3 tools/test_web.py --build build-wasm\n",
             ".github/workflows/web.yml": "on:\n  pull_request:\n    paths:\n      - tools/test_paths.py\n",
             "tools/test_web.py": "", "tools/test_paths.py": ""}), ["tools/test_paths.py"])
+
+    def test_workflow_mentions_do_not_register_a_script(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"echo python3 {script}", f'echo "ok && python3 {script}"',
+                        f'echo "&&" python3 {script}', f"echo ok # ignored; python3 {script}",
+                        f"python3 helper.py {script}", f"python3 -m py_compile {script}",
+                        f"python3 -m pytest --ignore {script}", f'python3 "{script}',
+                        f'''python3 -c "print('{script}')"''', f"python3 --version && cat {script}",
+                        f"python3 tools/tests/test_b.py --input {script}"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {command}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
+
+    def test_workflow_python_commands_keep_their_own_arguments(self):
+        workflow = ("jobs:\n  t:\n    steps:\n"
+                    "      - run: '\"$RUNNER_TEMP/venv/bin/python\" tools/test_a.py'\n"
+                    "      - run: |\n"
+                    "          echo ready && PYTHONPATH=. python3 -B ./tools/test_b.py;python3 tools/test_c.py\n"
+                    "          env MODE=ci /usr/bin/python3.12 -X dev \\\n"
+                    "            \"tools/test_d.py\"\n")
+        self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, "tools/test_a.py": "",
+                                    "tools/test_b.py": "", "tools/test_c.py": "", "tools/test_d.py": ""}), [])
+
+    def test_workflow_test_runners_register_explicit_script_paths(self):
+        for runner in ("unittest", "pytest"):
+            with self.subTest(runner=runner):
+                workflow = ("jobs:\n  t:\n    steps:\n"
+                            f"      - run: python3 -m {runner} -v tools/test_a.py ./tools/test_b.py\n")
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow,
+                                            "tools/test_a.py": "", "tools/test_b.py": ""}), [])
+
+    def test_workflow_execution_wrappers_register_only_their_command(self):
+        script = "tools/tests/test_a.py"
+        for prefix in ("env -u PYTHONPATH", "env --unset=PYTHONPATH -i MODE=ci",
+                       "/usr/bin/env --unset PYTHONPATH --", "timeout 60",
+                       "timeout -k 5 -s TERM 60", "/usr/bin/timeout --signal=TERM --kill-after=5 1m",
+                       "timeout 60 env -u PYTHONPATH", "time -p"):
+            with self.subTest(prefix=prefix):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {prefix} python3 {script}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+        for prefix in ("echo", "env -u PYTHONPATH echo", "timeout 60 echo", "env --unknown"):
+            with self.subTest(prefix=prefix):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {prefix} python3 {script}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
+
+    def test_workflow_else_branch_registers_a_python_command(self):
+        script = "tools/tests/test_a.py"
+        workflow = f"jobs:\n  t:\n    steps:\n      - run: if false; then :; else python3 {script}; fi\n"
+        self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+
+    def test_workflow_control_prefixes_register_python_commands(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"{{ python3 {script}; }}", f"while python3 {script}; do :; done",
+                        f"until python3 {script}; do :; done", f"if false; then :; elif python3 {script}; then :; fi"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: |\n          {command}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+        for prefix in ("{", "while", "until", "elif"):
+            with self.subTest(prefix=prefix):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: echo {prefix} python3 {script}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
+
+    def test_workflow_yaml_escaped_newlines_register_separate_commands(self):
+        first, second = "tools/tests/test_a.py", "tools/tests/test_b.py"
+        for separator in (r"\n", r"\x0a", r"\u000a", r"\U0000000a"):
+            with self.subTest(separator=separator):
+                workflow = f'jobs:\n  t:\n    steps:\n      - run: "python3 {first}{separator}python3 {second}"\n'
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, first: "", second: ""}), [])
+        for command in (f"python3 {first} # first\\npython3 {second}",
+                        f"python3 \\\\\\n{first}\\npython3 {second}",
+                        f'python3 \\"{first}\\"\\npython3 {second}'):
+            with self.subTest(command=command):
+                workflow = f'jobs:\n  t:\n    steps:\n      - run: "{command}"\n'
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, first: "", second: ""}), [])
+        scalar = f"'echo ''ready; python3 {first}''; python3 {second}'"
+        workflow = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+        self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, first: "", second: ""}), [first])
+        for quote in ("'", '"'):
+            with self.subTest(quote=quote):
+                scalar = json.dumps(f"echo {quote}python3 {first}\npython3 {second}{quote}")
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, first: "", second: ""}), [first, second])
+
+    def test_workflow_yaml_carriage_returns_remain_in_shell_words(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"python3 {script}\r\n", f"python3\r {script}"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - shell: bash\n        run: {json.dumps(command)}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
+
+    def test_workflow_keyword_filters_register_explicit_paths(self):
+        script = "tools/tests/test_a.py"
+        for runner in ("pytest", "unittest"):
+            for options in ("-k ATests", "-k 'ATests and not BTests'", "-kATests", "-k=ATests", "-k ''", "-k="):
+                for arguments in (f"{script} {options}", f"{options} {script}"):
+                    with self.subTest(runner=runner, arguments=arguments):
+                        workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m {runner} {arguments}\n"
+                        self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+
+    def test_workflow_pytest_node_ids_register_their_script(self):
+        script = "tools/tests/test_a.py"
+        for selector in ("ATests", "ATests::test_a"):
+            with self.subTest(selector=selector):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest ./{script}::{selector}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [])
+
+    def test_workflow_runner_flags_and_option_operands_are_separate(self):
+        script = "tools/tests/test_a.py"
+        operand = "tools/tests/test_operand.py"
+        for runner, options in (("unittest", "-f -b --durations 5"),
+                                ("unittest", "-vf"), ("pytest", "-xsv"),
+                                ("pytest", "-x -s"), ("pytest", f"--ignore {operand}"),
+                                ("pytest", f"--ignore={operand}"), ("pytest", f"-c {operand}")):
+            for arguments in (f"{options} {script}", f"{script} {options}"):
+                with self.subTest(runner=runner, arguments=arguments):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m {runner} {arguments}\n"
+                    self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow,
+                                                script: "", operand: ""}), [operand])
 
     def test_workflow_script_inside_a_longer_name_does_not_run(self):
         self.assertEqual(self.unrun({
@@ -1055,10 +1233,138 @@ class ScriptClassSelectionTests(unittest.TestCase):
                               '    add_test(NAME a_${test_class} COMMAND python "${a_source}" ${test_class})\nendforeach()\n',
             "tools/tests/test_a.py": self.CASES}), {})
 
+    def test_naming_all_methods_across_registrations_selects_the_class(self):
+        script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME first COMMAND python {self.SCRIPT} ATests.test_a BTests)\n"
+                              f"add_test(NAME second COMMAND python {self.SCRIPT} ATests.test_another)\n",
+            "tools/tests/test_a.py": script}), {})
+
     def test_a_method_selector_does_not_run_its_whole_class(self):
+        script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
-            "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["ATests"]})
+            "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
+
+    def test_inherited_method_counts_for_the_selected_subclass(self):
+        script = self.CASES + "\n\nclass InheritedTests(ATests):\n    pass\n"
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests BTests InheritedTests.test_a)\n",
+            "tools/tests/test_a.py": script}), {})
+
+    def test_unresolved_base_prevents_counting_method_selections_as_complete(self):
+        for bases in ("unittest.TestCase, ExternalMixin", "unittest.TestCase, ExternalMixin[int]", "fixtures.TestCase"):
+            with self.subTest(bases=bases):
+                script = self.CASES.replace("ATests(unittest.TestCase)", f"ATests({bases})")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
+
+    def test_a_conditional_method_also_needs_selection(self):
+        script = self.CASES.replace("class BTests", "    if True:\n        def test_platform(self):\n            pass\n\nclass BTests")
+        for selectors, expected in (
+            ("ATests.test_a BTests", {"tools/tests/test_a.py": ["ATests"]}),
+            ("ATests.test_a ATests.test_platform BTests", {}),
+        ):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_method_alias_also_needs_selection(self):
+        script = self.CASES.replace(
+            "class BTests",
+            "    def other_case(self):\n        pass\n\n    test_alias = other_case\n"
+            "    test_count = -1\n    test_cases = [\"alpha\", \"beta\"]\n"
+            "    import testsupport\n    values = [test_item for test_item in range(2)]\n"
+            "    test_values = [item for item in range(2)]\n"
+            "    test_set = {item for item in range(2)}\n"
+            "    test_dict = {item: item for item in range(2)}\n"
+            "    test_generator = (item for item in range(2))\n\nclass BTests",
+        )
+        for selectors, expected in (
+            ("ATests.test_a BTests", {"tools/tests/test_a.py": ["ATests"]}),
+            ("ATests.test_a ATests.test_alias BTests", {}),
+        ):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_boolean_attribute_is_ignored_but_alias_in_operand_counts(self):
+        for expression, expected in (
+            ("not False", {}),
+            ("not (test_alias := test_a)", {"tools/tests/test_a.py": ["ATests"]}),
+        ):
+            with self.subTest(expression=expression):
+                script = self.CASES.replace("class BTests", f"    test_enabled = {expression}\n\nclass BTests")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_class_decorator_prevents_counting_method_selections_as_complete(self):
+        decorator = "def add_test(cls):\n    cls.test_generated = lambda self: None\n    return cls\n\n"
+        for suite in (
+            "@add_test\nclass ATests(unittest.TestCase):\n    def test_a(self):\n        pass",
+            "@add_test\nclass Mixin:\n    pass\n\nclass ATests(unittest.TestCase, Mixin):\n    def test_a(self):\n        pass",
+            "@add_test\nclass ATests(unittest.TestCase):\n    pass",
+        ):
+            script = self.CASES.replace("class ATests(unittest.TestCase):\n    def test_a(self):\n        pass", decorator + suite)
+            method = "test_a" if "def test_a" in suite else "test_generated"
+            for selector, expected in (
+                (f"ATests.{method}", {"tools/tests/test_a.py": ["ATests"]}),
+                ("ATests", {}),
+            ):
+                with self.subTest(suite=suite, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), expected)
+
+    def test_unittest_skip_decorators_leave_method_selections_known(self):
+        for decorator in ('skip("optional")', 'skipIf(False, "optional")', 'skipUnless(True, "optional")'):
+            with self.subTest(decorator=decorator):
+                script = self.CASES.replace("class ATests", f"@unittest.{decorator}\nclass ATests")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), {})
+
+    def test_metaclass_can_add_tests_to_a_suite_or_its_base(self):
+        metaclass = ("class AddTests(type):\n    def __new__(mcls, name, bases, namespace):\n"
+                     '        namespace["test_generated"] = lambda self: None\n'
+                     "        return super().__new__(mcls, name, bases, namespace)\n\n")
+        for base_metaclass, class_metaclass, binding, expected in (
+            ("", ", metaclass=AddTests", "", {"tools/tests/test_a.py": ["ATests"]}),
+            (", metaclass=AddTests", "", "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("", ", metaclass=type", "", {}),
+            ("", ", metaclass=type", "type = AddTests\n\n", {"tools/tests/test_a.py": ["ATests"]}),
+        ):
+            suite = f"class Mixin(object{base_metaclass}):\n    pass\n\nclass ATests(unittest.TestCase, Mixin{class_metaclass})"
+            script = self.CASES.replace("class ATests(unittest.TestCase)", metaclass + binding + suite)
+            for selector, missing in (("ATests.test_a", expected), ("ATests", {})):
+                with self.subTest(base_metaclass=base_metaclass, class_metaclass=class_metaclass, binding=binding, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), missing)
+
+    def test_inherited_subclass_hook_prevents_counting_method_selections_as_complete(self):
+        hook = ("    def __init_subclass__(cls):\n"
+                "        super().__init_subclass__()\n"
+                "        cls.test_generated = lambda self: None\n")
+        helper = ("def create_test(cls):\n    super(Mixin, cls).__init_subclass__()\n"
+                  "    cls.test_generated = lambda self: None\n\n")
+        for inherited, own, expected in (
+            (hook, "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("    __init_subclass__ = classmethod(create_test)\n", "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("    pass\n", hook, {}),
+            ("    pass\n", "", {}),
+        ):
+            suite = helper + f"class Mixin:\n{inherited}\nclass ATests(Mixin, unittest.TestCase):\n{own}"
+            script = self.CASES.replace("class ATests(unittest.TestCase):\n", suite)
+            for selector, missing in (("ATests.test_a", expected), ("ATests", {})):
+                with self.subTest(inherited=inherited, own=own, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), missing)
 
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
@@ -1087,6 +1393,127 @@ class ScriptClassSelectionTests(unittest.TestCase):
             ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: python3 \"./tools/tests/test_a.py\" ATests && echo BTests\n",
             "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["BTests"]})
 
+    def test_workflow_redirections_preserve_class_selectors(self):
+        script = "tools/tests/test_a.py"
+        for arguments, missing in (("2>&1 ATests", ["BTests"]), ("ATests 2>&1 BTests", []),
+                                   ("&> BTests ATests", ["BTests"]), ("> BTests ATests", ["BTests"]),
+                                   ("ATests 2>>BTests", ["BTests"]), ("< BTests ATests", ["BTests"])):
+            with self.subTest(arguments=arguments):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 {script} {arguments}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: missing} if missing else {})
+
+    def test_workflow_wrappers_and_else_keep_class_selection(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"env -u PYTHONPATH python3 {script} ATests", f"timeout 60 python3 {script} ATests",
+                        f"if false; then :; else python3 {script} ATests; fi"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: {command}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: ["BTests"]})
+
+    def test_workflow_control_prefixes_keep_class_selection(self):
+        script = "tools/tests/test_a.py"
+        for command in (f"{{ python3 {script} ATests; }}", f"while python3 {script} ATests; do :; done",
+                        f"until python3 {script} ATests; do :; done",
+                        f"if false; then :; elif python3 {script} ATests; then :; fi"):
+            with self.subTest(command=command):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: |\n          {command}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: ["BTests"]})
+
+    def test_workflow_yaml_newlines_keep_class_selection_scoped(self):
+        script = "tools/tests/test_a.py"
+        for second, missing in (("echo BTests", ["BTests"]), (f"python3 {script} BTests", [])):
+            with self.subTest(second=second):
+                workflow = f'jobs:\n  t:\n    steps:\n      - run: "python3 {script} ATests\\n{second}"\n'
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: missing} if missing else {})
+
+    def test_workflow_pytest_node_ids_keep_class_and_method_selection(self):
+        script = "tools/tests/test_a.py"
+        cases = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
+        for arguments, missing in ((f"{script}::ATests", ["BTests"]),
+                                   (f"{script}::ATests::test_a", ["ATests", "BTests"]),
+                                   (f"{script}::ATests {script}::BTests", []),
+                                   (f"{script}::ATests::test_a {script}::ATests::test_another {script}::BTests", [])):
+            with self.subTest(arguments=arguments):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {arguments}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
+                                 {script: missing} if missing else {})
+
+    def test_workflow_unittest_filters_do_not_select_the_whole_script(self):
+        script = "tools/tests/test_a.py"
+        for options, missing in (("-k ATests", ["BTests"]), ("-kATests", ["BTests"]),
+                                 ("-k '*ATests*'", ["BTests"]), ("-k ATests.test_a", ["BTests"]),
+                                 ("-k missing", ["ATests", "BTests"]), ("-k ATests -k BTests", []),
+                                 ("-k ''", []), ("-k=", [])):
+            for arguments in (f"{script} {options}", f"{options} {script}"):
+                with self.subTest(arguments=arguments):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m unittest {arguments}\n"
+                    self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                     {script: missing} if missing else {})
+
+    def test_workflow_unittest_method_filter_does_not_select_the_whole_class(self):
+        script = "tools/tests/test_a.py"
+        cases = self.CASES.replace("    def test_a(self):", "    def test_other(self):\n        pass\n    def test_a(self):")
+        workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m unittest {script} -k ATests.test_a\n"
+        self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
+                         {script: ["ATests", "BTests"]})
+
+    def test_unittest_filters_use_the_execution_module(self):
+        script = "tools/tests/test_a.py"
+        for runner in ("", "-m unittest "):
+            for pattern, missing in (("__main__.*", ["ATests", "BTests"] if runner else []),
+                                     ("tools.tests.test_a.*", [] if runner else ["ATests", "BTests"]),
+                                     ("*.ATests.*", ["BTests"])):
+                command = f"python3 {runner}{script} -k '{pattern}'"
+                registrations = {
+                    ".github/workflows/ci.yml": f"jobs:\n  t:\n    steps:\n      - run: {command}\n",
+                    "CMakeLists.txt": (f'add_test(NAME a COMMAND python3 {runner}{self.SCRIPT} -k "{pattern}" '
+                                       'WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")\n'),
+                }
+                for name, content in registrations.items():
+                    with self.subTest(runner=runner, pattern=pattern, registration=name):
+                        self.assertEqual(self.unselected({name: content, script: self.CASES}),
+                                         {script: missing} if missing else {})
+
+    def test_unittest_class_filters_cover_unknown_inherited_methods(self):
+        script = "tools/tests/test_a.py"
+        cases = self.CASES.replace("ATests(unittest.TestCase)", "ATests(ExternalMixin, unittest.TestCase)")
+        cases = cases.replace("import unittest", "import unittest\nfrom external import ExternalMixin")
+        for runner in ("", "-m unittest "):
+            options_and_missing = [("-k ATests", ["BTests"]), ("-k '*ATests.*'", ["BTests"]),
+                                   ("-k ATests.test_a", ["ATests", "BTests"])]
+            if not runner:
+                options_and_missing.extend([("ATests.test_a -k ATests", ["ATests", "BTests"]),
+                                            ("ATests -k ATests", ["BTests"])])
+            for options, missing in options_and_missing:
+                with self.subTest(runner=runner, options=options):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 {runner}{script} {options}\n"
+                    self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
+                                     {script: missing})
+
+    def test_workflow_pytest_keyword_filters_keep_class_coverage_partial(self):
+        script = "tools/tests/test_a.py"
+        for options in ("-k ATests", "-k 'ATests and not BTests'", "-kATests", "-k=ATests", "-k 'ATests or BTests'"):
+            for arguments in (f"{script} {options}", f"{options} {script}", f"{script}::ATests {options}"):
+                with self.subTest(arguments=arguments):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {arguments}\n"
+                    self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                     {script: ["ATests", "BTests"]})
+        workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {script} -k ATests; python3 {script}\n"
+        self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}), {})
+
+    def test_workflow_mentions_do_not_mask_unselected_classes(self):
+        script = "tools/tests/test_a.py"
+        for other in (f"echo python3 {script}", f"python3 helper.py {script}",
+                      f"python3 test_b.py --input {script}", "echo BTests"):
+            with self.subTest(other=other):
+                workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 {script} ATests; {other}\n"
+                self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: self.CASES}),
+                                 {script: ["BTests"]})
+
     def test_folded_workflow_class_selection_is_checked(self):
         self.assertEqual(self.unselected({
             ".github/workflows/ci.yml": ("jobs:\n  t:\n    steps:\n      - run: >-\n"
@@ -1110,6 +1537,37 @@ class ScriptClassSelectionTests(unittest.TestCase):
 
 
 
+class TestExecutableConfigurationTests(unittest.TestCase):
+    @unittest.skipUnless(CXX_BUILD_TOOLS and shutil.which("ctest"), "CMake, CTest, Ninja and a C++ compiler are required")
+    def test_release_build_preserves_the_debug_test_executable(self):
+        source = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+
+            def run(*command):
+                result = subprocess.run(command, capture_output=True, timeout=60)
+                if result.returncode:
+                    self.fail((result.stdout + result.stderr).decode("utf-8", errors="replace"))
+                return result.stdout
+
+            def build_and_find(configuration):
+                run("cmake", "--build", str(build), "--config", configuration, "--parallel", "1",
+                    "--target", "console_progress_tests")
+                report = json.loads(run("ctest", "--test-dir", str(build), "-C", configuration,
+                                        "-R", "^console_progress$", "--show-only=json-v1"))
+                test, = report["tests"]
+                command = test["command"][0]
+                if os.name == "posix":
+                    command = os.fsdecode(command.encode("utf-8", "surrogateescape"))
+                return Path(command)
+
+            run("cmake", "-S", str(source), "-B", str(build), "-G", "Ninja Multi-Config",
+                "-DCMAKE_CONFIGURATION_TYPES=Debug;Release", "-DANYPS5_RELINKER_ONLY=ON", "-DBUILD_TESTING=ON")
+            debug = build_and_find("Debug")
+            debug_contents = debug.read_bytes()
+            release = build_and_find("Release")
+            self.assertNotEqual(debug, release)
+            self.assertEqual(debug.read_bytes(), debug_contents)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,21 @@
 import argparse
 import codecs
+import errno
+import io
 import json
 import math
+import os
 import re
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 DESCRIPTION = """Per-phase means of an in-run A/B (APS5_AB) log. The driver prints "[ab] phase <arm> <k> begins at present
 <n> (t <s> s)" when a phase starts and "[ab] phase <arm> <k> settled at present <n> (t <s> s)" APS5_AB_SETTLE seconds
 later; <arm> is A or B in the two-arm form and the arm's name in the multi-arm form. Each periodic report covers the time since the previous report of its kind, so a report counts for phase k
 only when the previous report of its kind came after phase k's settled line and the report came before phase k+1
-began. Presents per 10 s and frame time come from the [ab] lines (settled line to the next phase's begin), GPU busy
-and idle gaps per frame from [present], GPU time per present from [gputime] (APS5_PROFILE_GPU), the committer and
+began. Presents per 10 s and frame time require both the settled line and the begin line of phase k+1. GPU busy
+and idle gaps per frame come from [present], GPU time per present from [gputime] (APS5_PROFILE_GPU), the committer and
 drains from [draw] pipelined, unlocked hook waits from [syncwait] (APS5_PROFILE_DRAW). The noise column compares
 each B phase with the mean of its neighbouring A phases, which cancels a linear drift: mean difference, standard
 error, standard deviation and count. With more than two arms, or with APS5_AB_ROTATE, it compares each phase of an
@@ -20,17 +24,24 @@ lists arms): rotated orders put an arm before A in one cycle and after it in the
 the mean of the differences. Every arm other than A gets its own row of each metric, named "<metric> [<arm>]". A counted GPU timing report that dropped ranges refuses the comparison.
 A requested program's phase metric is omitted if a report lists 12 programs
 without it: the list may be truncated, so the program's time is unknown.
-A counted present report with missing batch completion records also refuses the comparison."""
+A counted present report with missing batch completion records also refuses the comparison.
+Logs with dropped native profiling output are refused because they may omit phase boundaries.
+A frame replay with --repeat restores the captured memory between two passes. No present falls into that time, so
+it is taken out of the frame time of the phase that holds it ("[frame-replay] pass <n> ran from <s> to <s>" lines), and a
+[present] report over it counts for GPU busy but not for idle gaps. If the log ends before the next pass does, the
+length of the break is unknown and that phase gets no frame time."""
 
 PHASE = re.compile(r"\[ab\] phase ([A-Za-z0-9_+]+) ([0-9]+) (begins|settled) at present ([0-9]+) \(t ([0-9]+(?:\.[0-9]+)?) s\)(:.*)?")
 ROTATION = re.compile(r", the arm order rotates by one at every cycle of (\d+) phases")
+PROFILE_OUTPUT_LOSS = re.compile(r"\[profile-output\] dropped [1-9][0-9]* chunks because the diagnostic writer fell behind\Z")
 ARM_ENTRY = re.compile(r"; ([A-Za-z0-9_+]+): ")
+REPLAY_PASS = re.compile(r"\[frame-replay\] pass ([0-9]+) ran from ([0-9]+(?:\.[0-9]+)?) to ([0-9]+(?:\.[0-9]+)?)")
 KINDS = (("present", re.compile(r"\[present\] \d+ presents")), ("gputime", re.compile(r"\[gputime\] [\d.]+ ms of GPU time")),
          ("draw", re.compile(r"\[draw\] pipelined \(")), ("syncwait", re.compile(r"\[syncwait\] unlocked hook waits")))
 
 
 def finite(value):
-    if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, (float, Decimal)) and not math.isfinite(value):
         raise ValueError("non-finite A/B statistic")
     if isinstance(value, dict):
         for item in value.values():
@@ -95,8 +106,34 @@ def read_log(lines):
     config, phases, current = None, [], None
     previous = {kind: None for kind, _ in KINDS}
     unmatched_settlement = None
+    last_pass = None
+    passes_seen = 0
+    passes_at_present = 0
     for line_number, line in enumerate(lines, 1):
         text = line.rstrip("\r\n")
+        if PROFILE_OUTPUT_LOSS.search(text):
+            raise ValueError(f"line {line_number}: profiling output dropped chunks; A/B phase boundaries and measurements may be incomplete")
+        if not text.startswith(("[ab]", "[present]", "[gputime]", "[draw]", "[syncwait]", "[frame-replay] pass ")):
+            continue
+        if text.startswith("[frame-replay] pass "):
+            ran = REPLAY_PASS.fullmatch(text.rstrip())
+            if ran is None:
+                raise ValueError(f"line {line_number}: invalid replay pass marker")
+            index, start, end = int(ran[1]), finite(Decimal(ran[2])), finite(Decimal(ran[3]))
+            if end < start:
+                raise ValueError(f"line {line_number}: replay pass {index} ended before it started")
+            if last_pass is not None:
+                if index != last_pass["index"] + 1 or start < last_pass["end"]:
+                    raise ValueError(f"line {line_number}: replay pass {index} does not follow pass {last_pass['index']}")
+                if last_pass["phase"] is not None:
+                    last_pass["phase"]["breaks"][last_pass["place"]] = start - last_pass["end"]
+            settled_phase = current if current is not None and current["settled"] is not None else None
+            last_pass = {"index": index, "end": end, "phase": settled_phase, "place": 0}
+            if settled_phase is not None:
+                last_pass["place"] = len(settled_phase["breaks"])
+                settled_phase["breaks"].append(None)
+            passes_seen += 1
+            continue
         if text.startswith("[ab] in-run A/B:"):
             if config is not None or phases:
                 raise ValueError("multiple A/B runs in one log; split the captures before comparing phases")
@@ -107,7 +144,7 @@ def read_log(lines):
             if marker is None or (marker[3] == "settled" and marker[6] is not None):
                 raise ValueError(f"line {line_number}: invalid A/B phase marker")
             kind, raw_index, event, raw_present, raw_seconds, _ = marker.groups()
-            index, present, seconds = int(raw_index), int(raw_present), finite(float(raw_seconds))
+            index, present, seconds = int(raw_index), int(raw_present), finite(Decimal(raw_seconds))
             point = (present, seconds)
 
             if event == "begins":
@@ -115,21 +152,24 @@ def read_log(lines):
                     raise ValueError("phase index restarts in one log (multiple A/B runs); split the captures before comparing phases")
 
                 if current is not None:
-                    if current["settled"] is None and unmatched_settlement is not None:
-                        raise ValueError(f"phase {unmatched_settlement[0]} {unmatched_settlement[1]} settled does not match active phase {current['kind']} {current['index']}")
+                    if unmatched_settlement is not None:
+                        raise ValueError(unmatched_settlement)
                     previous_point = current["settled"] or current["begin"]
                     if point[0] < previous_point[0] or point[1] < previous_point[1]:
                         raise ValueError("phase began before the previous phase boundary")
-                    current["end"] = point
+                    if index == current["index"] + 1:
+                        current["end"] = point
 
-                current = {"kind": kind, "index": index, "begin": point, "settled": None, "end": None,
+                current = {"kind": kind, "index": index, "begin": point, "settled": None, "end": None, "breaks": [],
                            "reports": {name: [] for name, _ in KINDS}}
                 unmatched_settlement = None
                 phases.append(current)
 
             elif current is not None:
                 if current["index"] != index or current["kind"] != kind:
-                    unmatched_settlement = (kind, index)
+                    if current["settled"] is None or index > current["index"]:
+                        unmatched_settlement = (f"phase {kind} {index} settled does not match active phase "
+                                                f"{current['kind']} {current['index']}")
                 else:
                     if current["settled"] is not None:
                         raise ValueError("phase settled more than once")
@@ -146,21 +186,31 @@ def read_log(lines):
                 if state is not None and state[1] and previous[name] == state:
                     report = parse_report(name, text)
                     if report is not None:
+                        if name == "present" and passes_seen != passes_at_present:
+                            report["gaps"] = None
                         current["reports"][name].append(report)
+                if name == "present":
+                    passes_at_present = passes_seen
                 previous[name] = state
                 break
+    if unmatched_settlement is not None:
+        raise ValueError(unmatched_settlement)
     return config, phases
 
 
 def weighted(rows, value, weight):
+    rows = [row for row in rows if row[value] is not None]
     total = finite_sum(row[weight] for row in rows)
     return finite_sum(row[value] * row[weight] for row in rows) / total if total else None
 
 
 def metrics(phase, programs, classes):
     out = {}
-    if phase["settled"] is not None and phase["end"] is not None and phase["end"][1] > phase["settled"][1]:
-        presents, seconds = phase["end"][0] - phase["settled"][0], phase["end"][1] - phase["settled"][1]
+    if phase["settled"] is not None and phase["end"] is not None and phase["end"][1] > phase["settled"][1] and None not in phase["breaks"]:
+        presents = phase["end"][0] - phase["settled"][0]
+        seconds = float(phase["end"][1] - phase["settled"][1] - finite_sum(phase["breaks"]))
+        if seconds <= 0:
+            raise ValueError(f"the breaks between replay passes are as long as or longer than phase {phase['kind']} {phase['index']}")
         out["presents/10s"] = presents / seconds * 10
         if presents > 0:
             out["frame ms"] = seconds / presents * 1000
@@ -239,7 +289,7 @@ def split_report(lines, programs, classes):
                 mean_a, mean_b = finite_sum(a) / len(a), finite_sum(b) / len(b)
                 row = {"metric": name, "a": mean_a, "b": mean_b, "change": mean_b - mean_a,
                        "change_pct": (mean_b / mean_a - 1) * 100 if mean_a else None, "noise": noise(values, phases, arm, cycle)}
-                if len(arms) > 1:
+                if arm != "B" or len(arms) > 1 or (cycle is not None and cycle > 2):
                     row["metric"], row["arm"] = f"{name} [{arm}]", arm
                 rows.append(row)
     return {"config": config,
@@ -290,15 +340,20 @@ def program_key(value):
 
 
 def open_log(path):
-    with Path(path).open("rb") as raw:
-        bom = raw.read(4)
-    if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
-        raise ValueError(f"{path} is UTF-32; "
-                         'capture the run with cmd /d /c "<command> 2> run.log" instead')
-    if bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
-        raise ValueError(f"{path} is UTF-16, as Windows PowerShell 5.1 writes a redirected 2>, which also wraps long lines; "
-                         'capture the run with cmd /d /c "<command> 2> run.log" instead')
-    return Path(path).open(encoding="utf-8-sig", errors="replace")
+    raw = Path(path).open("rb")
+    try:
+        bom = raw.peek(4)[:4]
+        if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+            raise ValueError(f"{path} is UTF-32; "
+                             'capture the run with cmd /d /c "<command> 2> run.log" instead')
+        if bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            raise ValueError(f"{path} is UTF-16, as Windows PowerShell 5.1 writes a redirected 2>, which also wraps long lines; "
+                             'capture the run with cmd /d /c "<command> 2> run.log" instead')
+        return io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace")
+    except BaseException:
+        raw.close()
+        raise
+
 
 
 def main(arguments=None):
@@ -309,8 +364,24 @@ def main(arguments=None):
     parser.add_argument("--json", action="store_true", help="print the phases and metrics as JSON")
     options = parser.parse_args(arguments)
     with open_log(options.log) as source:
-        result = split(source, options.program, options.classes)
-    sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else text_report(result))
+        try:
+            result = split(source, options.program, options.classes)
+        except ValueError as error:
+            raise ValueError(f"{error} (input: {options.log})") from error
+    output = json.dumps(result, indent=1) + "\n" if options.json else text_report(result)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

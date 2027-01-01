@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceVideoOut/include/InventoryExports.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
 namespace {
@@ -18,7 +20,27 @@ constexpr int VideoOutErrorDeviceFailure = static_cast<int>(0x802900FFu);
 constexpr int VideoOutErrorNoDevice = static_cast<int>(0x80290018u);
 constexpr int VideoOutErrorNoMemory = static_cast<int>(0x8029100Cu);
 constexpr int VideoOutErrorPortUnsupported = static_cast<int>(0x8029001Bu);
-constexpr std::uintptr_t VideoOutEventDisplayPosition = 12;
+constexpr std::uint64_t VideoOutMainOutputBus = 0x7000;
+constexpr std::uint8_t VideoOutOutputModeEncodingRgb = 1;
+constexpr std::uint8_t VideoOutOutputModeRangeLimited = 1;
+constexpr std::uint8_t VideoOutOutputModeColorimetryBt709 = 1;
+constexpr std::uint8_t VideoOutOutputModeColorimetryBt2020Pq = 12;
+constexpr std::uint8_t VideoOutOutputModeDepth8 = 0x18;
+constexpr std::uint8_t VideoOutOutputModeDepth10 = 0x1e;
+constexpr std::uint64_t VideoOutOutputModeResolution1080p = 0x0b;
+constexpr std::uint64_t VideoOutOutputModeResolution2160p = 0x0c;
+
+struct VideoOutCurrentOutputMode {
+    std::uint32_t size;
+    std::uint8_t encoding;
+    std::uint8_t range;
+    std::uint8_t colorimetry;
+    std::uint8_t depth;
+    std::uint64_t refreshRate;
+    std::uint64_t resolution;
+    std::uint64_t reserved;
+};
+static_assert(sizeof(VideoOutCurrentOutputMode) == 0x20);
 
 bool OpenPort(int handle) {
     return VideoOutDriver::Get().HasConfig(handle) && VideoOutDriver::Get().IsOpen(handle);
@@ -28,6 +50,30 @@ std::uint32_t ModeFlags(const void* mode) {
     std::uint32_t flags = 0;
     if (mode == nullptr || !GuestBytes(static_cast<const std::uint8_t*>(mode) + 0x20).CopyIn(&flags, sizeof(flags))) return 0;
     return flags;
+}
+
+int CurrentOutputMode(std::uint64_t bus, VideoOutCurrentOutputMode& record) {
+    if (bus != VideoOutMainOutputBus) return VideoOutErrorNoDevice;
+    auto& driver = VideoOutDriver::Get();
+    std::uint64_t refreshRate = VIDEO_OUT_REFRESH_RATE_59_94HZ;
+    const int mainHandle = VIDEO_OUT_BUS_TYPE_MAIN + 1;
+    if (auto cfg = driver.FindConfig(mainHandle)) {
+        std::lock_guard lock(cfg->mutex);
+        refreshRate = cfg->QueryOutputModeRefreshRate();
+    }
+    const bool hdr = AgcDriver::CurrentHostHdr().available;
+    const bool uhd = driver.GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
+    record = VideoOutCurrentOutputMode{
+        static_cast<std::uint32_t>(sizeof(VideoOutCurrentOutputMode)),
+        VideoOutOutputModeEncodingRgb,
+        VideoOutOutputModeRangeLimited,
+        static_cast<std::uint8_t>(hdr ? VideoOutOutputModeColorimetryBt2020Pq : VideoOutOutputModeColorimetryBt709),
+        static_cast<std::uint8_t>(hdr ? VideoOutOutputModeDepth10 : VideoOutOutputModeDepth8),
+        refreshRate,
+        uhd ? VideoOutOutputModeResolution2160p : VideoOutOutputModeResolution1080p,
+        std::numeric_limits<std::uint64_t>::max(),
+    };
+    return 0;
 }
 }
 
@@ -106,13 +152,14 @@ int APS5_VABI sceVideoOutConfigureOutputMode_(int handle, std::uint32_t reserved
     if (mode == nullptr || reserved != 0 || size != 0x10) return VIDEO_OUT_ERROR_INVALID_VALUE;
     if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (VideoOutDriver::Get().GetConfig(handle)->busType != VIDEO_OUT_BUS_TYPE_MAIN) NotImplemented_nid_no_patch(__func__);
+    std::array<std::uint8_t, 0x20> bytes{};
+    if (!GuestBytes(mode).CopyIn(bytes.data(), bytes.size())) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     std::uint32_t recordSize;
     std::uint64_t field8;
     std::uint64_t field10;
-    const auto* bytes = static_cast<const std::uint8_t*>(mode);
-    std::memcpy(&recordSize, bytes, sizeof(recordSize));
-    std::memcpy(&field8, bytes + 8, sizeof(field8));
-    std::memcpy(&field10, bytes + 0x10, sizeof(field10));
+    std::memcpy(&recordSize, bytes.data(), sizeof(recordSize));
+    std::memcpy(&field8, bytes.data() + 8, sizeof(field8));
+    std::memcpy(&field10, bytes.data() + 0x10, sizeof(field10));
     if (field10 == 0xffffffff21ffffffull && (field8 == 13 || field8 == 16 || field8 == 18)) NotImplemented_nid_no_patch(__func__);
     if (recordSize != 0x20) return VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE;
     bool anyMode = forwarded == 0;
@@ -164,7 +211,7 @@ int APS5_VABI sceVideoOutDebugTriggerRefresh() {
 int APS5_VABI sceVideoOutDeleteDisplayPositionEvent(KernelEqueue eq, int handle) {
     if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (VideoOutDriver::Get().GetConfig(handle)->busType != VIDEO_OUT_BUS_TYPE_MAIN) NotImplemented_nid_no_patch(__func__);
-    const int result = EqueueDeleteEvent_nid_postfix(eq, VideoOutEventDisplayPosition, EVFILT_VIDEO_OUT);
+    const int result = EqueueDeleteEvent_nid_postfix(eq, VideoOutEventIdent(VIDEO_OUT_EVENT_DISPLAY_POSITION, handle), EVFILT_VIDEO_OUT);
     if (result == 0) return 0;
     if (result == SCE_KERNEL_ERROR_ENOENT) return VIDEO_OUT_ERROR_INVALID_EVENT;
     if (result == SCE_KERNEL_ERROR_ENOMEM) return VideoOutErrorNoMemory;
@@ -224,12 +271,14 @@ int APS5_VABI sceVideoOutGetCoredumpOutputMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetCurrentOutputMode_(std::uint64_t bus, void* mode) {
+int APS5_VABI sceVideoOutGetCurrentOutputMode_(std::uint64_t bus, void* mode) try {
     if (mode == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    if (bus <= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) && VideoOutDriver::Get().IsOpen(static_cast<int>(bus))) {
-        return VideoOutErrorNoDevice;
-    }
-    NotImplemented_nid_no_patch(__func__);
+    VideoOutCurrentOutputMode record{};
+    if (const int result = CurrentOutputMode(bus, record); result != 0) return result;
+    if (!GuestBytes(mode).CopyOut(&record, sizeof(record))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutGetDeviceInfoExOts_() {
@@ -264,7 +313,9 @@ int APS5_VABI sceVideoOutGetMonitorInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetOutputStatusEx() {
+int APS5_VABI sceVideoOutGetOutputStatusEx(int handle, void* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -356,9 +407,13 @@ static bool ValidContentRecord(const std::uint8_t* record) {
 
 int APS5_VABI sceVideoOutSetContentType(std::uint32_t type, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (type > 4 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[2] = static_cast<std::uint8_t>(type);
+    auto* field = static_cast<std::uint8_t*>(record) + 2;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(type);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -674,10 +729,9 @@ int APS5_VABI libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch() {
 }
 APS5_EXPORT("Ek7XQBAkFYA", libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch);
 
-int APS5_VABI libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch() {
+int APS5_VABI sceVideoOutDebugReadCrc2() {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("F3cj7Bea07w", libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch);
 
 int APS5_VABI libSceVideoOutUnknown_IQMqDChUkMM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -992,9 +1046,13 @@ int APS5_VABI sceVideoOutPostProcessorRemoveCallback() {
 
 int APS5_VABI sceVideoOutSetContentDynamicRange(std::uint32_t range, void* record) {
     if (!record) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    auto* bytes = static_cast<std::uint8_t*>(record);
+    std::uint8_t bytes[0x40];
+    if (!GuestBytes(record).CopyIn(bytes, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     if (range > 1 || !ValidContentRecord(bytes)) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    bytes[4] = static_cast<std::uint8_t>(range);
+    auto* field = static_cast<std::uint8_t*>(record) + 4;
+    if (!GuestWritable_nid_no_patch(field, 1)) GuestFault_nid_no_patch(__func__);
+    const std::uint8_t value = static_cast<std::uint8_t>(range);
+    if (!GuestBytes(field).CopyOut(&value, 1)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1064,7 +1122,9 @@ int APS5_VABI libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch() {
 }
 APS5_EXPORT("rJmjlPlreu4", libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch);
 
-int APS5_VABI sceVideoOutGetFlipStatusNative() {
+int APS5_VABI sceVideoOutGetFlipStatusNative(int handle, void* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 

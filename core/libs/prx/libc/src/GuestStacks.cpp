@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestCpu.hpp"
 #include <atomic>
 #include <cstdlib>
 #include <iterator>
@@ -59,6 +60,19 @@ bool HostBounds(std::uintptr_t stackPointer, StackBounds& bounds) {
     bounds = {base + memory.RegionSize, base, reinterpret_cast<std::uintptr_t>(memory.AllocationBase)};
     return true;
 }
+
+[[noreturn]] void EnterStack(const StackBounds& bounds, void* arguments, void (APS5_VABI* entry)(void*)) {
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    context.Rsp = bounds.base - 40;
+    context.Rbp = 0;
+    context.Rdi = reinterpret_cast<DWORD64>(arguments);
+    context.Rip = reinterpret_cast<DWORD64>(entry);
+    *reinterpret_cast<std::uintptr_t*>(context.Rsp) = 0;
+    ApplyBounds(bounds);
+    RtlRestoreContext(&context, nullptr);
+    std::abort();
+}
 #endif
 
 }
@@ -84,6 +98,19 @@ void GuestStackRegister_nid_no_patch(const void* pointer, std::size_t bytes) {
 #endif
 }
 
+bool GuestStackWritable_nid_no_patch(const void* pointer, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto bounds = CurrentBounds();
+    return start >= bounds.limit && start < bounds.base && bytes <= bounds.base - start;
+#else
+    (void)pointer;
+    (void)bytes;
+    return false;
+#endif
+}
+
 void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
 #ifdef _WIN32
     const auto current = CurrentBounds();
@@ -100,6 +127,7 @@ void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
     if (entry == nullptr) throw std::invalid_argument("Guest main stack requires an entry point");
     const auto host = CurrentBounds();
     constexpr std::size_t guardBytes = 0x10000;
+    constexpr std::uint16_t initialFpuControl = 0x037f;
     if (host.base <= host.deallocation || host.base - host.deallocation > std::numeric_limits<std::size_t>::max() - guardBytes)
         throw std::runtime_error("Cannot obtain the host main stack capacity");
     const auto capacity = host.base - host.deallocation;
@@ -122,16 +150,14 @@ void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
         entered.clear();
         throw;
     }
-    CONTEXT context{};
-    RtlCaptureContext(&context);
-    context.Rsp = low + capacity - 40;
-    context.Rbp = 0;
-    context.Rdi = reinterpret_cast<DWORD64>(arguments);
-    context.Rip = reinterpret_cast<DWORD64>(entry);
-    *reinterpret_cast<std::uintptr_t*>(context.Rsp) = 0;
-    ApplyBounds({low + capacity, low, reinterpret_cast<std::uintptr_t>(allocation)});
-    RtlRestoreContext(&context, nullptr);
-    std::abort();
+    GuestCpu::X87ClearExceptions();
+    GuestCpu::SetX87Control(initialFpuControl);
+    EnterStack({low + capacity, low, reinterpret_cast<std::uintptr_t>(allocation)}, arguments, entry);
+}
+
+[[noreturn]] void APS5_VABI EnterHostStack_nid_no_patch(void* allocation, std::size_t bytes, void* arguments, void (APS5_VABI* entry)(void*)) {
+    const auto low = reinterpret_cast<std::uintptr_t>(allocation);
+    EnterStack({low + bytes, low, low}, arguments, entry);
 }
 #endif
 

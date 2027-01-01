@@ -12,12 +12,31 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace XmlDom {
+
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function);
+bool AppendGuestBuffer(std::string& destination, XmlString source);
+
+std::shared_ptr<Generation> NewGeneration() {
+    return std::shared_ptr<Generation>(new Generation, [](Generation* generation) {
+        generation->alive = false;
+        generation->buffers = {};
+        std::vector<Buffers>{}.swap(generation->lentBuffers);
+        generation->tree.reset();
+        static std::mutex retiredMutex;
+        static Generation* retired = nullptr;
+        std::lock_guard lock(retiredMutex);
+        generation->retiredNext = retired;
+        retired = generation;
+    });
+}
 
 namespace {
 
@@ -60,6 +79,13 @@ XmlHandle ReadGuestHandle(const XmlHandle* guest, const char* function) {
     return local;
 }
 
+void WriteGuestHandle(XmlHandle* guest, void* impl, const char* function) {
+    const XmlHandle local{impl};
+    if (!CopyOutGuest(guest, local)) {
+        throw std::logic_error(std::string(function) + ": writing to an unwritable object");
+    }
+}
+
 void WriteGuestNodeId(XmlNodeId* result, XmlNodeId value, const char* function) {
     if (!CopyOutGuest(result, value, XmlNodeIdFieldsSize)) {
         throw std::logic_error(std::string(function) + ": writing to an unwritable NodeId result");
@@ -70,12 +96,13 @@ void WriteGuestInvalid(XmlNodeId* result, const char* function) {
     WriteGuestNodeId(result, XmlNodeId{nullptr, nullptr, 0}, function);
 }
 
+XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
+    if (node == nullptr) return {};
+    return XmlNodeId{const_cast<Generation*>(generation), const_cast<DomNode*>(node), 0};
+}
+
 void WriteGuestWritableNode(XmlNodeId* result, const Generation* generation, const DomNode* node, const char* function) {
-    if (node == nullptr) {
-        WriteGuestInvalid(result, function);
-        return;
-    }
-    WriteGuestNodeId(result, XmlNodeId{const_cast<Generation*>(generation), const_cast<DomNode*>(node), 0}, function);
+    WriteGuestNodeId(result, MakeWritableNode(generation, node), function);
 }
 
 enum class GuestStringState { Null, Empty, Value };
@@ -86,27 +113,14 @@ struct GuestStringRead {
 };
 
 GuestStringRead ReadGuestString(const XmlString* guest, const char* function) {
-    if (guest == nullptr) return {GuestStringState::Null, {}};
-    XmlString local{};
-    if (!CopyInGuest(local, guest)) {
-        throw std::logic_error(std::string(function) + ": reading an unreadable string descriptor");
-    }
+    const XmlString local = ReadGuestStringDescriptor(guest, function);
     if (local.buffer == nullptr) {
         if (local.size != 0) throw std::invalid_argument(std::string(function) + ": null string buffer with non-zero size");
         return {GuestStringState::Null, {}};
     }
     if (local.size == 0) return {GuestStringState::Empty, {}};
-    constexpr std::size_t Chunk = 64 * 1024;
     std::string out;
-    for (std::size_t done = 0; done < local.size;) {
-        const std::size_t step = std::min(Chunk, local.size - done);
-        out.resize(done + step);
-        const int savedErrno = errno;
-        const bool ok = GuestCopyIn_nid_no_patch(out.data() + done, local.buffer + done, step);
-        errno = savedErrno;
-        if (!ok) throw std::logic_error(std::string(function) + ": reading an unreadable string buffer");
-        done += step;
-    }
+    if (!AppendGuestBuffer(out, local)) throw std::logic_error(std::string(function) + ": reading an unreadable string buffer");
     return {GuestStringState::Value, std::move(out)};
 }
 
@@ -134,8 +148,21 @@ void Attach(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std
     }
     for (std::size_t k = ScratchSizes.size(); k-- > 0;) allocator->vtable->deallocate(allocator, scratch[k], userData);
     DocumentRef* owned = ref.release();
-    std::memcpy(impl, &owned, sizeof(owned));
-    document->impl = impl;
+    const int savedErrno = errno;
+    const bool wroteImpl = GuestCopyOut_nid_no_patch(impl, &owned, sizeof(owned));
+    errno = savedErrno;
+    if (!wroteImpl) {
+        allocator->vtable->deallocate(allocator, impl, userData);
+        delete owned;
+        throw std::logic_error("sce::Xml::Dom::Document: writing to an unwritable document block");
+    }
+    try {
+        WriteGuestHandle(document, impl, "sce::Xml::Dom::Document");
+    } catch (...) {
+        allocator->vtable->deallocate(allocator, impl, userData);
+        delete owned;
+        throw;
+    }
 }
 
 const Generation& Live(const XmlHandle* document) {
@@ -154,41 +181,16 @@ void SetNode(XmlNodeId* result, const Generation* generation, std::uint64_t offs
     result->flag = 0;
 }
 
-void SetWritableNode(XmlNodeId* result, const Generation* generation, const DomNode* node) {
-    if (node == nullptr) {
-        result->first = nullptr;
-        result->second = nullptr;
-        result->flag = 0;
-        return;
-    }
-    result->first = const_cast<Generation*>(generation);
-    result->second = const_cast<DomNode*>(node);
-    result->flag = 0;
-}
-
 XmlNodeId MakeNode(const Generation* generation, std::uint64_t offset) {
     XmlNodeId id{};
     SetNode(&id, generation, offset);
     return id;
 }
 
-XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
-    XmlNodeId id{};
-    SetWritableNode(&id, generation, node);
-    return id;
-}
-
-void SetInvalid(XmlNodeId* result) {
-    result->first = nullptr;
-    result->second = nullptr;
-    result->flag = 0;
-}
-
 static_assert(std::is_trivially_copyable_v<XmlNodeId>);
 
-void SetString(XmlString* result, const char* text) {
-    result->buffer = text;
-    result->size = text != nullptr ? std::strlen(text) : 0;
+void SetString(XmlString* result, const char* text, const char* function) {
+    WriteResultString(result, text, text != nullptr ? std::strlen(text) : 0, function);
 }
 
 std::uint64_t OffsetOf(XmlNodeId node) {
@@ -246,6 +248,45 @@ const std::vector<Attribute>* ReadOptionalAttributeList(const XmlHandle* attrs, 
 
 }
 
+XmlString ReadGuestStringDescriptor(const XmlString* guest, const char* function) {
+    XmlString local{};
+    if (guest != nullptr && !CopyInGuest(local, guest)) {
+        throw std::logic_error(std::string(function) + ": reading an unreadable string descriptor");
+    }
+    return local;
+}
+
+bool AppendGuestBuffer(std::string& destination, XmlString source) {
+    constexpr std::size_t Chunk = 64 * 1024;
+    const std::size_t start = destination.size();
+    const auto address = reinterpret_cast<std::uintptr_t>(source.buffer);
+    if (source.size > UINTPTR_MAX - address || source.size > destination.max_size() - start) return false;
+    try {
+        for (std::size_t done = 0; done < source.size;) {
+            const std::size_t step = std::min(Chunk, source.size - done);
+            destination.resize(start + done + step);
+            if (!CopyInGuest(destination[start + done], reinterpret_cast<const char*>(address + done), step)) {
+                destination.resize(start);
+                return false;
+            }
+            done += step;
+        }
+    } catch (...) {
+        destination.resize(start);
+        throw;
+    }
+    return true;
+}
+
+XmlString* WriteResultString(XmlString* result, const char* text, std::size_t size, const char* function) {
+    const XmlString value{text, size};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": writing to an unwritable result");
+    return result;
+}
+
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document::initialize: null object");
     XmlHandle localDoc{};
@@ -257,10 +298,12 @@ int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
     if (localInit.impl == nullptr) return ErrorNotInitialized;
     const auto* parameter = static_cast<const XmlInitParameter*>(localInit.impl);
     if (parameter->allocator == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document::initialize: null allocator");
-    auto generation = std::make_shared<Generation>();
+    auto generation = NewGeneration();
     generation->writable = true;
     generation->alive = true;
     generation->tree = std::make_unique<WritableTree>();
+    generation->allocator = parameter->allocator;
+    generation->userData = parameter->userData;
     auto ref = std::make_unique<DocumentRef>(DocumentRef{std::move(generation), parameter->allocator, parameter->userData});
     void* impl = parameter->allocator->vtable->allocate(parameter->allocator, ImplSize, parameter->userData);
     if (impl == nullptr) return ErrorNoMemory;
@@ -276,72 +319,79 @@ int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
 }
 
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation) {
-    document->impl = nullptr;
+    WriteGuestHandle(document, nullptr, "sce::Xml::Dom::Document");
     Attach(document, allocator, userData, std::move(generation));
 }
 
 void DocumentCopy(XmlHandle* document, const XmlHandle* other) {
     if (document == nullptr || other == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    document->impl = nullptr;
-    if (other->impl == nullptr) return;
-    const DocumentRef* source = RefOf(other);
+    WriteGuestHandle(document, nullptr, "sce::Xml::Dom::Document");
+    const XmlHandle localOther = ReadGuestHandle(other, "sce::Xml::Dom::Document");
+    if (localOther.impl == nullptr) return;
+    const DocumentRef* source = RefOf(&localOther);
     Attach(document, source->allocator, source->userData, source->generation);
 }
 
-XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other) {
+XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other, const char* function) {
     if (document == nullptr || other == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
     if (document == other) return document;
-    if (other->impl == nullptr) {
-        if (document->impl != nullptr) throw std::logic_error("sce::Xml::Dom::Document: assigning an empty document over a document faults in 13.42");
+    const XmlHandle localOther = ReadGuestHandle(other, function);
+    const XmlHandle localDoc = ReadGuestHandle(document, function);
+    if (localOther.impl == nullptr) {
+        if (localDoc.impl != nullptr) GuestFault_nid_no_patch(function);
         return document;
     }
-    const DocumentRef* source = RefOf(other);
-    if (document->impl == nullptr) {
+    const DocumentRef* source = RefOf(&localOther);
+    if (localDoc.impl == nullptr) {
         Attach(document, source->allocator, source->userData, source->generation);
     } else {
-        RefOf(document)->generation = source->generation;
+        RefOf(&localDoc)->generation = source->generation;
     }
     return document;
 }
 
 void DocumentDestroy(XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return;
-    DocumentRef* ref = RefOf(document);
-    ref->allocator->vtable->deallocate(ref->allocator, document->impl, ref->userData);
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr) return;
+    DocumentRef* ref = RefOf(&localDoc);
+    WriteGuestHandle(document, nullptr, "sce::Xml::Dom::Document");
+    ref->allocator->vtable->deallocate(ref->allocator, localDoc.impl, ref->userData);
     delete ref;
-    document->impl = nullptr;
 }
 
 int DocumentTerminate(XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return ErrorNotInitialized;
+    if (ReadGuestHandle(document, "sce::Xml::Dom::Document").impl == nullptr) return ErrorNotInitialized;
     DocumentDestroy(document);
     return 0;
 }
 
 bool DocumentIsAvailable(const XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    return document->impl != nullptr;
+    return ReadGuestHandle(document, "sce::Xml::Dom::Document").impl != nullptr;
 }
 
 int DocumentGetStatus(const XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return ErrorNotInitialized;
-    return Live(document).status;
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr) return ErrorNotInitialized;
+    return Live(&localDoc).status;
 }
 
 void DocumentResetStatus(const XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return;
-    Live(document);
-    RefOf(document)->generation->status = 0;
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr) return;
+    Live(&localDoc);
+    RefOf(&localDoc)->generation->status = 0;
 }
 
 bool DocumentIsReadOnly(const XmlHandle* document) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return true;
-    return !Live(document).writable;
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr) return true;
+    return !Live(&localDoc).writable;
 }
 
 XmlNodeId* DocumentSetWritable(XmlNodeId* result, XmlHandle* document) {
@@ -359,11 +409,13 @@ XmlNodeId* DocumentSetWritable(XmlNodeId* result, XmlHandle* document) {
         WriteGuestWritableNode(result, ref->generation.get(), ref->generation->tree->DocRoot(), fn);
         return result;
     }
-    auto writable = std::make_shared<Generation>();
+    auto writable = NewGeneration();
     writable->writable = true;
     writable->alive = true;
     writable->status = 0;
     writable->tree = WritableTree::FromBuffers(ref->generation->buffers);
+    writable->allocator = ref->generation->allocator != nullptr ? ref->generation->allocator : ref->allocator;
+    writable->userData = ref->generation->allocator != nullptr ? ref->generation->userData : ref->userData;
     WriteGuestWritableNode(result, writable.get(), writable->tree->DocRoot(), fn);
     ref->generation = std::move(writable);
     return result;
@@ -688,14 +740,7 @@ int DocumentRemoveAttributes(XmlHandle* document, XmlNodeId node) {
     return status;
 }
 
-XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery query, XmlNodeId node) {
-    if (document == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) {
-        SetInvalid(result);
-        return result;
-    }
-    Generation& generation = *RefOf(document)->generation;
-    Live(document);
+XmlNodeId* GenerationNode(XmlNodeId* result, Generation& generation, NodeQuery query, XmlNodeId node, const char* function) {
     if (generation.writable && generation.tree != nullptr) {
         const WritableTree& tree = *generation.tree;
         DomNode* resolved = ResolveWritable(generation, node);
@@ -716,7 +761,7 @@ XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery 
         case NodeQuery::Parent:
             if (IsNullNodeId(node)) {
                 generation.status = StatusInvalidNode;
-                SetInvalid(result);
+                WriteGuestInvalid(result, function);
                 return result;
             }
             found = tree.Parent(resolved, generation.status);
@@ -731,7 +776,7 @@ XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery 
             found = tree.NextAttribute(resolved);
             break;
         }
-        SetWritableNode(result, &generation, found);
+        WriteGuestWritableNode(result, &generation, found, function);
         return result;
     }
     const Reader reader(generation.buffers);
@@ -754,7 +799,7 @@ XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery 
         found = reader.Parent(offset, generation.status);
         break;
     case NodeQuery::LastChild:
-        SetNode(result, &generation, reader.LastChild(offset));
+        WriteGuestNodeId(result, MakeNode(&generation, reader.LastChild(offset)), function);
         return result;
     case NodeQuery::FirstAttribute:
         found = reader.FirstAttribute(offset);
@@ -764,21 +809,25 @@ XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery 
         break;
     }
     if (found == 0) {
-        SetInvalid(result);
+        WriteGuestInvalid(result, function);
     } else {
-        SetNode(result, &generation, found);
+        WriteGuestNodeId(result, MakeNode(&generation, found), function);
     }
     return result;
 }
 
-XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node) {
+XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery query, XmlNodeId node, const char* function) {
     if (document == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) {
-        SetString(result, nullptr);
+    const XmlHandle localDoc = ReadGuestHandle(document, function);
+    if (localDoc.impl == nullptr) {
+        WriteGuestInvalid(result, function);
         return result;
     }
-    Live(document);
-    Generation& generation = *RefOf(document)->generation;
+    Live(&localDoc);
+    return GenerationNode(result, *RefOf(&localDoc)->generation, query, node, function);
+}
+
+XmlString* GenerationString(XmlString* result, Generation& generation, StringQuery query, XmlNodeId node, const char* function) {
     const char* text = nullptr;
     if (generation.writable && generation.tree != nullptr) {
         const WritableTree& tree = *generation.tree;
@@ -803,7 +852,7 @@ XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQu
             text = tree.Entity(resolved);
             break;
         }
-        SetString(result, text);
+        SetString(result, text, function);
         return result;
     }
     const Reader reader(generation.buffers);
@@ -829,23 +878,41 @@ XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQu
         break;
     }
     if (text != nullptr) generation.lent = true;
-    SetString(result, text);
+    SetString(result, text, function);
     return result;
 }
 
-XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name) {
+XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node, const char* function) {
     if (document == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr || name == nullptr || name->buffer == nullptr || name->size == 0) {
-        SetString(result, nullptr);
+    const XmlHandle localDoc = ReadGuestHandle(document, function);
+    if (localDoc.impl == nullptr) {
+        SetString(result, nullptr, function);
         return result;
     }
-    Live(document);
-    Generation& generation = *RefOf(document)->generation;
+    Live(&localDoc);
+    return GenerationString(result, *RefOf(&localDoc)->generation, query, node, function);
+}
+
+XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name, const char* function) {
+    if (document == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
+    const XmlHandle localDoc = ReadGuestHandle(document, function);
+    XmlString localName{};
+    if (localDoc.impl == nullptr || name == nullptr) {
+        SetString(result, nullptr, function);
+        return result;
+    }
+    if (!CopyInGuest(localName, name)) GuestFault_nid_no_patch(function);
+    if (localName.buffer == nullptr) {
+        SetString(result, nullptr, function);
+        return result;
+    }
+    Live(&localDoc);
+    Generation& generation = *RefOf(&localDoc)->generation;
     std::string read;
     const auto nameByte = [&](std::size_t index) {
         while (read.size() <= index) {
             char byte = 0;
-            if (!GuestCopyIn_nid_no_patch(&byte, name->buffer + read.size(), 1)) throw std::logic_error("sce::Xml::Dom::Document: getAttribute reading the name where it is not readable faults in 13.42");
+            if (!GuestCopyIn_nid_no_patch(&byte, localName.buffer + read.size(), 1)) GuestFault_nid_no_patch(function);
             read.push_back(byte);
         }
         return read[index];
@@ -866,14 +933,15 @@ XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNo
         text = reader.Attribute(OffsetOf(node), matches);
         if (text != nullptr) generation.lent = true;
     }
-    SetString(result, text);
+    SetString(result, text, function);
     return result;
 }
 
 std::uint32_t DocumentNumber(const XmlHandle* document, NumberQuery query, XmlNodeId node) {
     if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr) return query == NumberQuery::NodeType ? InvalidNodeTypeValue : 0;
-    const Generation& generation = Live(document);
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr) return query == NumberQuery::NodeType ? InvalidNodeTypeValue : 0;
+    const Generation& generation = Live(&localDoc);
     if (generation.writable && generation.tree != nullptr) {
         const DomNode* resolved = ResolveWritable(generation, node);
         switch (query) {
@@ -903,11 +971,7 @@ std::uint32_t DocumentNumber(const XmlHandle* document, NumberQuery query, XmlNo
     return 0;
 }
 
-int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* list) {
-    if (document == nullptr || list == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr || list->impl == nullptr) return ListNotInitialized;
-    Live(document);
-    Generation& generation = *RefOf(document)->generation;
+int GenerationChildren(Generation& generation, XmlNodeId node, XmlHandle* list) {
     std::vector<XmlNodeId> items;
     if (generation.writable && generation.tree != nullptr) {
         const DomNode* resolved = ResolveWritable(generation, node);
@@ -923,11 +987,16 @@ int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* lis
     return NodeListReplace(list, items);
 }
 
-int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* list) {
+int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* list) {
     if (document == nullptr || list == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr || list->impl == nullptr) return ListNotInitialized;
-    Live(document);
-    Generation& generation = *RefOf(document)->generation;
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    const XmlHandle localList = ReadGuestHandle(list, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr || localList.impl == nullptr) return ListNotInitialized;
+    Live(&localDoc);
+    return GenerationChildren(*RefOf(&localDoc)->generation, node, list);
+}
+
+int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list) {
     std::vector<XmlNodeId> items;
     if (generation.writable && generation.tree != nullptr) {
         const DomNode* resolved = ResolveWritable(generation, node);
@@ -943,20 +1012,28 @@ int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* lis
     return NodeListReplace(list, items);
 }
 
-int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list) {
+int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* list) {
     if (document == nullptr || list == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    if (document->impl == nullptr || list->impl == nullptr) return ListNotInitialized;
-    if (name == nullptr || name->buffer == nullptr || name->size == 0) return NodeListReplace(list, {});
-    Live(document);
-    Generation& generation = *RefOf(document)->generation;
-    constexpr std::size_t Chunk = 64 * 1024;
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    const XmlHandle localList = ReadGuestHandle(list, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr || localList.impl == nullptr) return ListNotInitialized;
+    Live(&localDoc);
+    return GenerationAttributes(*RefOf(&localDoc)->generation, node, list);
+}
+
+int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list) {
+    constexpr const char* GetElementsFunction = "_ZNK3sce3Xml3Dom8Document20getElementsByTagNameENS1_6NodeIdEPKNS0_6StringEPNS1_8NodeListE";
+    if (document == nullptr || list == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    const XmlHandle localList = ReadGuestHandle(list, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr || localList.impl == nullptr) return ListNotInitialized;
+    if (name == nullptr) return NodeListReplace(list, {});
+    const XmlString localName = ReadGuestStringDescriptor(name, GetElementsFunction);
+    if (localName.buffer == nullptr || localName.size == 0) return NodeListReplace(list, {});
+    Live(&localDoc);
+    Generation& generation = *RefOf(&localDoc)->generation;
     std::string wanted;
-    for (std::size_t done = 0; done < name->size;) {
-        const std::size_t step = std::min(Chunk, name->size - done);
-        wanted.resize(done + step);
-        if (!GuestCopyIn_nid_no_patch(wanted.data() + done, name->buffer + done, step)) throw std::logic_error("sce::Xml::Dom::Document: getElementsByTagName reading a name where it is not readable faults in 13.42");
-        done += step;
-    }
+    if (!AppendGuestBuffer(wanted, localName)) GuestFault_nid_no_patch(GetElementsFunction);
     std::vector<XmlNodeId> items;
     if (generation.writable && generation.tree != nullptr) {
         const WritableTree& tree = *generation.tree;
@@ -1011,6 +1088,113 @@ struct WritableSerializerView {
     const char* Entity(const DomNode* node) const { return tree.Entity(node); }
 };
 
+namespace {
+
+template <typename TTree>
+std::string SerializeTree(const TTree& tree, bool declaration) {
+    constexpr std::uint32_t EntityReference = 2;
+    constexpr std::uint32_t Element = 4;
+    constexpr std::uint32_t EmptyElement = 5;
+    constexpr std::uint32_t Text = 8;
+    constexpr std::uint32_t Comment = 31;
+    constexpr std::uint32_t TextAlternate = 40;
+    constexpr std::array<const char*, 5> Entities{"&", "\"", "<", ">", "'"};
+    using Node = std::decay_t<decltype(std::declval<const TTree&>().Root())>;
+    std::string out;
+    bool startTagOpen = false;
+    if (declaration) out += SerializeDeclaration;
+    const auto closeStartTag = [&] {
+        if (!startTagOpen) return;
+        out += '>';
+        startTagOpen = false;
+    };
+    const auto printed = [](const char* text) {
+        return text != nullptr ? text : "(null)";
+    };
+    Node node = tree.Root();
+    struct Parent {
+        Node node;
+        const char* closeName;
+    };
+    std::vector<Parent> parents;
+    const char* closeName = nullptr;
+    while (node != Node{}) {
+        switch (tree.NodeType(node)) {
+        case Element:
+        case EmptyElement: {
+            closeName = tree.NodeName(node);
+            if (closeName == nullptr) throw std::logic_error("sce::Xml::Dom::Document::serialize: the console measures a null element name with strlen and faults");
+            closeStartTag();
+            out += '<';
+            out += closeName;
+            for (Node attribute = tree.FirstAttribute(node); attribute != Node{}; attribute = tree.NextAttribute(attribute)) {
+                out += ' ';
+                out += printed(tree.AttributeName(attribute));
+                out += "=\"";
+                out += printed(tree.AttributeValue(attribute));
+                out += '"';
+            }
+            startTagOpen = true;
+            break;
+        }
+        case EntityReference: {
+            const std::uint32_t entity = tree.EntityType(node);
+            out += entity < Entities.size() ? Entities[entity] : printed(tree.Entity(node));
+            break;
+        }
+        case Text:
+        case TextAlternate:
+            if (const char* text = tree.Text(node)) {
+                closeStartTag();
+                out += text;
+            }
+            break;
+        case Comment:
+            if (const char* text = tree.SkippedText(node)) {
+                closeStartTag();
+                out += "<!--";
+                out += text;
+            }
+            break;
+        default:
+            if (const char* text = tree.SkippedText(node)) {
+                closeStartTag();
+                out += text;
+            }
+            break;
+        }
+        const Node child = tree.FirstChild(node);
+        if (child != Node{}) {
+            parents.push_back({node, closeName});
+            node = child;
+            closeName = nullptr;
+            continue;
+        }
+        for (;;) {
+            node = tree.Sibling(node);
+            if (closeName != nullptr) {
+                if (startTagOpen) {
+                    out += "/>";
+                    startTagOpen = false;
+                } else {
+                    out += "</";
+                    out += closeName;
+                    out += '>';
+                    closeName = nullptr;
+                }
+            }
+            if (node != Node{} || parents.empty()) break;
+            node = parents.back().node;
+            closeName = parents.back().closeName;
+            parents.pop_back();
+        }
+    }
+    if (out.empty()) throw std::logic_error("sce::Xml::Dom::Document::serialize: with nothing written the console returns its new output buffer unterminated, so the result is whatever that memory held");
+    return out;
+}
+
+}
+
 std::uint32_t GenerationNodeType(const Generation& generation, XmlNodeId id) {
     if (generation.writable && generation.tree != nullptr) {
         const DomNode* resolved = ResolveWritable(generation, id);
@@ -1044,15 +1228,17 @@ const char* GenerationNodeName(const Generation& generation, XmlNodeId id) {
 }
 
 const std::string& DocumentSerialize(const XmlHandle* document, bool declaration) {
-    if (document == nullptr || document->impl == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
-    const Generation& generation = Live(document);
-    DocumentRef* ref = RefOf(document);
+    if (document == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
+    const XmlHandle localDoc = ReadGuestHandle(document, "sce::Xml::Dom::Document");
+    if (localDoc.impl == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
+    const Generation& generation = Live(&localDoc);
+    DocumentRef* ref = RefOf(&localDoc);
     if (generation.writable && generation.tree != nullptr) {
         const WritableSerializerView view{*generation.tree};
-        ref->serialized = Serializer<WritableSerializerView>(view).Run(declaration);
+        ref->serialized = SerializeTree(view, declaration);
     } else {
         const Reader reader(generation.buffers);
-        ref->serialized = Serializer<Reader>(reader).Run(declaration);
+        ref->serialized = SerializeTree(reader, declaration);
     }
     return ref->serialized;
 }
@@ -1068,6 +1254,74 @@ XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name) {
         if (itemName != nullptr && name == itemName) return item;
     }
     return XmlNodeId{nullptr, nullptr, 0};
+}
+
+XmlNodeId GenerationAppendChild(Generation& generation, XmlNodeId parent, XmlNodeId child) {
+    if (!generation.writable || generation.tree == nullptr) {
+        generation.status = ErrorReadOnly;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    DomNode* parentNode = ResolveWritable(generation, parent);
+    DomNode* childNode = ResolveWritable(generation, child);
+    int status = 0;
+    if (!generation.tree->AppendChild(parentNode, childNode, status)) {
+        generation.status = status;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    generation.status = 0;
+    return MakeWritableNode(&generation, childNode);
+}
+
+XmlNodeId GenerationRemoveChild(Generation& generation, XmlNodeId parent, XmlNodeId child) {
+    if (!generation.writable || generation.tree == nullptr) {
+        generation.status = ErrorReadOnly;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    DomNode* parentNode = ResolveWritable(generation, parent);
+    DomNode* childNode = ResolveWritable(generation, child);
+    int status = 0;
+    if (!generation.tree->RemoveChild(childNode, parentNode, status)) {
+        generation.status = status;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    generation.status = 0;
+    return MakeWritableNode(&generation, childNode);
+}
+
+XmlNodeId GenerationInsertBefore(Generation& generation, XmlNodeId parent, XmlNodeId newChild, XmlNodeId refChild) {
+    if (!generation.writable || generation.tree == nullptr) {
+        generation.status = ErrorReadOnly;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    DomNode* parentNode = ResolveWritable(generation, parent);
+    DomNode* childNode = ResolveWritable(generation, newChild);
+    DomNode* refNode = nullptr;
+    if (!IsNullNodeId(refChild)) {
+        refNode = ResolveWritable(generation, refChild);
+        if (refNode == nullptr) {
+            generation.status = StatusNodeNotFound;
+            return XmlNodeId{nullptr, nullptr, 0};
+        }
+    }
+    int status = 0;
+    if (!generation.tree->InsertBefore(parentNode, refNode, childNode, status)) {
+        generation.status = status;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    generation.status = 0;
+    return MakeWritableNode(&generation, childNode);
+}
+
+void GenerationOwnerDocument(Generation& generation, XmlHandle* result) {
+    if (result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node::getOwnerDocument: null result");
+    XmlHandle local{nullptr};
+    if (generation.allocator != nullptr) {
+        DocumentCreate(&local, generation.allocator, generation.userData, generation.shared_from_this());
+    }
+    if (!CopyOutGuest(result, local)) {
+        if (local.impl != nullptr) DocumentDestroy(&local);
+        throw std::logic_error("sce::Xml::Dom::Node::getOwnerDocument: unwritable result");
+    }
 }
 
 }

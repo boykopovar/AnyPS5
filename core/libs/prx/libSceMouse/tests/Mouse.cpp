@@ -2,6 +2,7 @@
 #include "prx/libSceMouse/include/mouse_structs.h"
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "SDL_events.h"
 #include "SDL_mouse.h"
 
@@ -27,6 +28,8 @@ bool MouseIsOpen_nid_no_patch();
 }
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static void IgnoreText(ImeHostInputKind, const char16_t*, std::size_t) {}
 
 struct AbsoluteRecord {
     std::uint64_t timestamp;
@@ -273,6 +276,40 @@ int main() {
     input.HandleEvent(event, 7);
     Require(sceMouseRead(MOUSE_HANDLE, data, 2) == 2 && data[0].buttons == 0 && data[1].buttons == 0);
     input.SetPadOwnsMouse(false);
+
+    event = {};
+    event.type = SDL_MOUSEBUTTONDOWN;
+    event.button.windowID = 7;
+    event.button.button = SDL_BUTTON_LEFT;
+    input.HandleEvent(event, 7);
+    Require(sceMouseRead(MOUSE_HANDLE, data, 1) == 1 && data[0].buttons == 1);
+    ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    event.type = SDL_MOUSEBUTTONUP;
+    input.HandleEvent(event, 7);
+    Require(sceMouseRead(MOUSE_HANDLE, data, 2) == 1 && data[0].buttons == 0);
+    event.type = SDL_MOUSEBUTTONDOWN;
+    input.HandleEvent(event, 7);
+    event = {};
+    event.type = SDL_MOUSEMOTION;
+    event.motion.windowID = 7;
+    event.motion.xrel = 4;
+    input.HandleEvent(event, 7);
+    event = {};
+    event.type = SDL_MOUSEWHEEL;
+    event.wheel.windowID = 7;
+    event.wheel.y = 1;
+    input.HandleEvent(event, 7);
+    Require(sceMouseRead(MOUSE_HANDLE, data, 1) == 0);
+    ImeSetHostTextSink_nid_no_patch(nullptr);
+    event = {};
+    event.type = SDL_MOUSEBUTTONDOWN;
+    event.button.windowID = 7;
+    event.button.button = SDL_BUTTON_LEFT;
+    input.HandleEvent(event, 7);
+    Require(sceMouseRead(MOUSE_HANDLE, data, 1) == 1 && data[0].buttons == 1);
+    event.type = SDL_MOUSEBUTTONUP;
+    input.HandleEvent(event, 7);
+    Require(sceMouseRead(MOUSE_HANDLE, data, 1) == 1 && data[0].buttons == 0);
 
     for (int i = 0; i < 300; ++i) {
         MouseInputEvent motion{};

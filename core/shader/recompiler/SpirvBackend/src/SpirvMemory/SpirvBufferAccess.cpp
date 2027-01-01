@@ -5,14 +5,29 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
 #include <spirv/unified1/spirv.hpp>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <vector>
 #include <SpirvBackend/SpirvEmitterInstructions.hpp>
 #include <SpirvBackend/SpirvMemory/SpirvConstants.hpp>
 
 namespace ShaderRecompiler
 {
 namespace {
+
+    std::uint32_t DefineWorkgroupBlockArray(SpirvEmitterState& state, const char* name, std::uint32_t elementType, std::uint32_t count, std::uint32_t stride, std::uint32_t offset) {
+        const auto array = state.module.DecoratedType(spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, stride}}}, elementType, ConstantU32(state, std::max(count, 1u)));
+        const auto block = state.module.DecoratedType(spv::OpTypeStruct,
+            {{spv::OpDecorate, {spv::DecorationBlock}},
+             {spv::OpMemberDecorate, {0u, spv::DecorationOffset, offset}}},
+            array);
+        const auto variable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, block), spv::StorageClassWorkgroup);
+        state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
+        state.module.AddName(variable, name);
+        return variable;
+    }
 
     void EnsureLdsStorage(SpirvEmitterState& state) {
         if (state.ldsVariable != 0) {
@@ -21,8 +36,34 @@ namespace {
         if (ShaderWorkgroupInput(state) == nullptr) {
             FailEmit("function LDS was not prepared before function emission");
         }
+        if (state.requirements.ldsSharedInt64Atomics) {
+            const auto dwords = LdsDwordCount(state);
+            state.ldsVariable = DefineWorkgroupBlockArray(state, "lds_dwords", TypeU32(state), dwords, 4u, 0u);
+            state.ldsU64Variable = DefineWorkgroupBlockArray(state, "lds_u64", TypeScalarU64(state), dwords / 2u, 8u, 0u);
+            state.nextWorkgroupOffset = std::max(state.nextWorkgroupOffset, dwords * 4u);
+            return;
+        }
         state.ldsVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, LdsStorageDwords(state)), spv::StorageClassWorkgroup);
         state.module.AddName(state.ldsVariable, "lds_dwords");
+    }
+
+    bool InLoop(SpirvEmitterState& state) {
+        const auto* block = state.currentBlock;
+        if (block == nullptr) return true;
+        const auto [entry, added] = state.loopBlocks.try_emplace(block, false);
+        if (!added) return entry->second;
+        std::vector<const IrBlock*> pending(block->Successors().begin(), block->Successors().end());
+        std::unordered_set<const IrBlock*> seen;
+        while (!pending.empty()) {
+            const auto* next = pending.back();
+            pending.pop_back();
+            if (next == block) {
+                entry->second = true;
+                break;
+            }
+            if (seen.insert(next).second) pending.insert(pending.end(), next->Successors().begin(), next->Successors().end());
+        }
+        return entry->second;
     }
 
 }
@@ -166,6 +207,39 @@ std::uint32_t EmitLdsBufferU64Pointer(SpirvEmitterState& state, std::uint32_t in
     return pointer;
 }
 
+std::uint32_t EmitLdsSharedU64Pointer(SpirvEmitterState& state, std::uint32_t index) {
+    if (!state.requirements.ldsSharedInt64Atomics) {
+        FailEmit("64-bit shared memory LDS atomics were not requested");
+    }
+    EnsureLdsStorage(state);
+    const auto pointer = state.module.AllocateId();
+    state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassWorkgroup, TypeScalarU64(state)), pointer, state.ldsU64Variable, ConstantU32(state, 0u), EmitBinaryU32(state, spv::OpShiftRightLogical, index, ConstantU32(state, 1u)));
+    return pointer;
+}
+
+std::uint32_t DefineWorkgroupU32Array(SpirvEmitterState& state, const char* name, std::uint32_t count) {
+    const auto elements = std::max(count, 1u);
+    state.workgroupArrayBytes += static_cast<std::uint64_t>(elements) * 4u;
+    if (state.requirements.ldsSharedInt64Atomics) {
+        const auto offset = state.nextWorkgroupOffset;
+        state.nextWorkgroupOffset += elements * 4u;
+        return DefineWorkgroupBlockArray(state, name, TypeU32(state), elements, 4u, offset);
+    }
+    const auto variable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, elements), spv::StorageClassWorkgroup);
+    state.module.AddName(variable, name);
+    return variable;
+}
+
+std::uint32_t EmitWorkgroupU32ElementPointer(SpirvEmitterState& state, std::uint32_t variable, std::uint32_t index) {
+    const auto pointer = state.module.AllocateId();
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, variable, ConstantU32(state, 0u), index);
+    } else {
+        state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, variable, index);
+    }
+    return pointer;
+}
+
 std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t index) {
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
@@ -178,6 +252,10 @@ std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t inde
     const auto pointer = state.module.AllocateId();
     state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, address);
     return pointer;
+}
+
+std::uint32_t EmitGdsAtomicLockPointer(SpirvEmitterState& state) {
+    return EmitAtomicLockPointer(state, ConstantU32(state, 0u));
 }
 
 std::uint32_t EmitQwordAtomicLockPointer(SpirvEmitterState& state, std::uint32_t guest) {
@@ -221,7 +299,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(SpirvEmitterState& state, const
             FailEmit("GDS length was not prepared at function entry");
         }
         access.objectPointer = state.gdsVariable;
-        access.length = state.gdsLength;
+        access.length = state.gdsGuestLength;
         return access;
     case ResourceKind::Scratch:
         if (ScratchPoolActive(state)) {
@@ -277,9 +355,29 @@ bool LoadsSelectable(const SpirvEmitterState& state, const MemoryResourceAccess&
     return state.robustBufferAccess2;
 }
 
+bool CoherentLoadNeedsBarrier(SpirvEmitterState& state) {
+    return state.coherentLoopLoadBarriers && InLoop(state);
+}
+
+void EmitCoherentLoadBarrier(SpirvEmitterState& state) {
+    if (!CoherentLoadNeedsBarrier(state)) return;
+    const auto semantics = static_cast<std::uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | static_cast<std::uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+    state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, semantics));
+}
+
+void EmitCoherentLoad(SpirvEmitterState& state, std::uint32_t value, std::uint32_t pointer, std::uint32_t memoryAccess) {
+    static const bool atomicLoads = std::getenv("APS5_COHERENT_ATOMIC_LOADS") != nullptr;
+    if (atomicLoads) {
+        state.module.AddFunction(spv::OpAtomicLoad, TypeU32(state), value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
+        return;
+    }
+    EmitCoherentLoadBarrier(state);
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, memoryAccess);
+}
+
 std::uint32_t GuardedElementIndex(SpirvEmitterState& state, const MemoryResourceAccess& access, std::uint32_t condition, std::uint32_t index) {
     if (access.kind == ResourceKind::Lds) FailEmit("LDS loads keep their branch and have no guarded element");
-    const auto fallback = access.kind == ResourceKind::Scratch ? 0u : 0xfffffffeu;
+    const auto fallback = access.kind == ResourceKind::Scratch ? 0u : 0xffffffffu;
     return Select(state, TypeU32(state), condition, index, ConstantU32(state, fallback));
 }
 
@@ -294,6 +392,9 @@ std::uint32_t EmitMemoryElementPointer(SpirvEmitterState& state, const MemoryRes
         return EmitScratchPoolElementPointer(state, index);
     }
     if (access.kind == ResourceKind::Lds || access.kind == ResourceKind::Scratch) {
+        if (access.kind == ResourceKind::Lds && state.requirements.ldsSharedInt64Atomics && !InFunctionStorage(state, access.kind)) {
+            return EmitWorkgroupU32ElementPointer(state, access.objectPointer, index);
+        }
         const auto pointer = state.module.AllocateId();
         const std::uint32_t storageClass = InFunctionStorage(state, access.kind) ? spv::StorageClassFunction : spv::StorageClassWorkgroup;
         state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, storageClass), pointer, access.objectPointer, index);

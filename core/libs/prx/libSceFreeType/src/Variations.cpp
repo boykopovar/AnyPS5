@@ -19,10 +19,16 @@ using namespace FreeType;
 
 namespace {
 
+void SyncVariationMetrics(GuestFace* owner) {
+    if (!owner) return;
+    SyncFaceMetrics(*owner);
+    SyncSize(*owner);
+}
+
 FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
     if (!library) return nullptr;
     FT_Library host = nullptr;
-    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) NotImplemented_nid_no_patch(func);
+    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(func);
     return host;
 }
 
@@ -176,7 +182,7 @@ int APS5_VABI FreeTypeSetVarDesignCoordinates_nid_no_patch(GuestFaceRec* face, s
     std::vector<FT_Fixed> host = HostCoordinates(coordinates, count, "FT_Set_Var_Design_Coordinates_nid_postfix");
     FT_Fixed placeholder = 0;
     const FT_Error error = FT_Set_Var_Design_Coordinates(owner ? owner->host : nullptr, count, coordinates ? (host.empty() ? &placeholder : host.data()) : nullptr);
-    if (owner) SyncFace(*owner);
+    SyncVariationMetrics(owner);
     return error;
 }
 
@@ -198,7 +204,7 @@ int APS5_VABI FreeTypeSetVarBlendCoordinates_nid_no_patch(GuestFaceRec* face, st
     std::vector<FT_Fixed> host = HostCoordinates(coordinates, count, "FT_Set_Var_Blend_Coordinates_nid_postfix");
     FT_Fixed placeholder = 0;
     const FT_Error error = FT_Set_Var_Blend_Coordinates(owner ? owner->host : nullptr, count, coordinates ? (host.empty() ? &placeholder : host.data()) : nullptr);
-    if (owner) SyncFace(*owner);
+    SyncVariationMetrics(owner);
     return error;
 }
 
@@ -219,8 +225,11 @@ int APS5_VABI FreeTypeSetMMBlendCoordinates_nid_no_patch(GuestFaceRec* face, std
     GuestFace* owner = FaceOf(face);
     std::vector<FT_Fixed> host = HostCoordinates(coordinates, count, "FT_Set_MM_Blend_Coordinates_nid_postfix");
     FT_Fixed placeholder = 0;
-    const FT_Error error = FT_Set_MM_Blend_Coordinates(owner ? owner->host : nullptr, count, coordinates ? (host.empty() ? &placeholder : host.data()) : nullptr);
-    if (owner) SyncFace(*owner);
+    FT_Fixed* const values = coordinates ? (host.empty() ? &placeholder : host.data()) : nullptr;
+    const FT_Face native = owner ? owner->host : nullptr;
+    const auto setter = native && FT_IS_SFNT(native) ? FT_Set_Var_Blend_Coordinates : FT_Set_MM_Blend_Coordinates;
+    const FT_Error error = setter(native, count, values);
+    SyncVariationMetrics(owner);
     return error;
 }
 
@@ -233,7 +242,7 @@ int APS5_VABI FreeTypeSetMMDesignCoordinates_nid_no_patch(GuestFaceRec* face, st
     std::vector<FT_Fixed> host = HostCoordinates(coordinates, count, "FT_Set_MM_Design_Coordinates_nid_postfix");
     FT_Fixed placeholder = 0;
     const FT_Error error = FT_Set_MM_Design_Coordinates(owner ? owner->host : nullptr, count, coordinates ? reinterpret_cast<FT_Long*>(host.empty() ? &placeholder : host.data()) : nullptr);
-    if (owner) SyncFace(*owner);
+    SyncVariationMetrics(owner);
     return error;
 }
 

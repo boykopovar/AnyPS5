@@ -2,21 +2,33 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/SonyCrt.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
+#include <process.h>
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -59,12 +71,17 @@ static void MutexBasics() {
     void* mutex = CreateMutex(tryable);
     Require(_Mtx_lock_nid_postfix(&mutex) == success);
     Require(_Mtx_lock_nid_postfix(&mutex) == busy);
-    RequireThrows<std::logic_error>([&] { _Mtx_destroy_nid_postfix(&mutex); });
+    void* const locked = mutex;
+    _Mtx_destroy_nid_postfix(&mutex);
+    Require(mutex == locked && _Mtx_lock_nid_postfix(&mutex) == busy);
     std::thread([&] { Require(_Mtx_unlock_nid_postfix(&mutex) == success); }).join();
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
-    void* invalidMutex = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Mtx_lock_nid_postfix(&invalidMutex); });
+    void* zeroedMutex = nullptr;
+    Require(_Mtx_lock_nid_postfix(&zeroedMutex) == success && zeroedMutex != nullptr);
+    Require(_Mtx_lock_nid_postfix(&zeroedMutex) == busy);
+    Require(_Mtx_unlock_nid_postfix(&zeroedMutex) == success);
+    _Mtx_destroy_nid_postfix(&zeroedMutex);
     void* foreignCondition = nullptr;
     Require(_Cnd_init_nid_postfix(&foreignCondition) == success && foreignCondition != nullptr);
     void* foreignMutex = foreignCondition;
@@ -72,12 +89,13 @@ static void MutexBasics() {
     _Cnd_destroy_nid_postfix(&foreignCondition);
     _Mtx_destroy_nid_postfix(&mutex);
 
-    Require(mutex == nullptr);
-    RequireThrows<std::invalid_argument>([&] { _Mtx_lock_nid_postfix(&mutex); });
+    Require(_Mtx_trylock_nid_postfix(&mutex) == 4);
+    Require(_Mtx_lock_nid_postfix(&mutex) == 4);
+    Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     void* emptyMutex = nullptr;
     _Mtx_destroy_nid_postfix(&emptyMutex);
 
-    RequireThrows<std::invalid_argument>([] { _Mtx_destroy_nid_postfix(nullptr); });
+    RequireThrows<std::runtime_error>([] { _Mtx_destroy_nid_postfix(nullptr); });
 
     void* plainMutex = CreateMutex(plain);
     Require(_Mtx_lock_nid_postfix(&plainMutex) == success && _Mtx_lock_nid_postfix(&plainMutex) == busy);
@@ -101,7 +119,7 @@ static void MutexBasics() {
     Require(_Mtx_unlock_nid_postfix(&unknownBitsMutex) == success);
     _Mtx_destroy_nid_postfix(&unknownBitsMutex);
 
-    RequireThrows<std::invalid_argument>([] { _Mtx_init_nid_postfix(nullptr, tryable); });
+    RequireThrows<GuestFaultError>([] { _Mtx_init_nid_postfix(nullptr, tryable); });
     RequireThrows<std::invalid_argument>([] { _Mtx_lock_nid_postfix(nullptr); });
     RequireThrows<std::invalid_argument>([] { _Mtx_unlock_nid_postfix(nullptr); });
 }
@@ -112,7 +130,7 @@ static void DefaultNameOverrideMutex() {
     Require(_Mtx_lock_nid_postfix(&mutex) == success && _Mtx_lock_nid_postfix(&mutex) == busy);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     _Mtx_destroy_nid_postfix(&mutex);
-    Require(mutex == nullptr);
+    Require(_Mtx_trylock_nid_postfix(&mutex) == 4);
 
     void* unnamedMutex = nullptr;
     Require(_Mtx_init_with_default_name_override_nid_postfix(&unnamedMutex, 0, nullptr) == success && unnamedMutex != nullptr);
@@ -126,7 +144,7 @@ static void DefaultNameOverrideMutex() {
     Require(_Mtx_unlock_nid_postfix(&recursiveMutex) == success && _Mtx_unlock_nid_postfix(&recursiveMutex) == success);
     _Mtx_destroy_nid_postfix(&recursiveMutex);
 
-    RequireThrows<std::invalid_argument>([] { _Mtx_init_with_default_name_override_nid_postfix(nullptr, tryable, "null"); });
+    RequireThrows<GuestFaultError>([] { _Mtx_init_with_default_name_override_nid_postfix(nullptr, tryable, "null"); });
 }
 
 static void RecursiveMutex() {
@@ -163,12 +181,17 @@ static void TimedMutex() {
     Require(_Mtx_timedlock_nid_postfix(&plainOwned, &plainDeadline) == timedout);
     Require(std::chrono::steady_clock::now() - plainStart >= std::chrono::milliseconds(90));
     const auto shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
-        Xtime brief = RelativeTime(2);
-        Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+    auto fastestPair = std::chrono::steady_clock::duration::max();
+    for (int round = 0; round < 10 || (round < 200 && fastestPair >= std::chrono::milliseconds(12)); ++round) {
+        const auto pairStart = std::chrono::steady_clock::now();
+        for (int wait = 0; wait < 2; ++wait) {
+            Xtime brief = RelativeTime(2);
+            Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+        }
+        fastestPair = std::min(fastestPair, std::chrono::steady_clock::now() - pairStart);
     }
-    const auto shortWaits = std::chrono::steady_clock::now() - shortStart;
-    Require(shortWaits >= std::chrono::milliseconds(38) && shortWaits < std::chrono::milliseconds(200));
+    Require(std::chrono::steady_clock::now() - shortStart >= std::chrono::milliseconds(38));
+    Require(fastestPair < std::chrono::milliseconds(12));
     Require(_Mtx_unlock_nid_postfix(&plainOwned) == success);
     _Mtx_destroy_nid_postfix(&plainOwned);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
@@ -184,9 +207,11 @@ static void TimedMutex() {
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
 
     void* empty = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Mtx_timedlock_nid_postfix(&empty, &future); });
-    RequireThrows<std::invalid_argument>([&] { _Mtx_timedlock_nid_postfix(nullptr, &future); });
-    RequireThrows<std::invalid_argument>([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); });
+    Require(_Mtx_timedlock_nid_postfix(&empty, &future) == success && empty != nullptr);
+    Require(_Mtx_unlock_nid_postfix(&empty) == success);
+    _Mtx_destroy_nid_postfix(&empty);
+    RequireThrows<std::runtime_error>([&] { _Mtx_timedlock_nid_postfix(nullptr, &future); });
+    RequireThrows<std::runtime_error>([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); });
     _Mtx_destroy_nid_postfix(&mutex);
 
     void* recursiveMutex = CreateMutex(recursive);
@@ -252,18 +277,30 @@ static void ConditionBroadcast() {
     _Mtx_destroy_nid_postfix(&recursiveMutex);
 
     RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&mutex, &mutex); });
-    void* invalidCondition = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&invalidCondition); });
+    void* unset = nullptr;
+    Require(_Cnd_broadcast_nid_postfix(&unset) == success);
+    _Cnd_destroy_nid_postfix(&unset);
+    unset = nullptr;
+    Require(_Cnd_signal_nid_postfix(&unset) == success);
+    _Cnd_destroy_nid_postfix(&unset);
     RequireThrows<std::invalid_argument>([] { _Cnd_broadcast_nid_postfix(nullptr); });
-    RequireThrows<std::invalid_argument>([] { _Cnd_init_nid_postfix(nullptr); });
+    RequireThrows<GuestFaultError>([] { _Cnd_init_nid_postfix(nullptr); });
     _Cnd_destroy_nid_postfix(&condition);
 
-    Require(condition == nullptr);
-    RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&condition); });
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
+    Require(_Cnd_broadcast_nid_postfix(&condition) == success);
+    Require(_Cnd_signal_nid_postfix(&condition) == success);
+    Require(_Cnd_wait_nid_postfix(&condition, &mutex) == success);
+    const Xtime passed{0, 0};
+    Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &passed) == 4);
+    _Cnd_destroy_nid_postfix(&condition);
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
+    Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_signal_nid_postfix(&condition) == success);
+    _Cnd_destroy_nid_postfix(&condition);
     void* emptyCondition = nullptr;
     _Cnd_destroy_nid_postfix(&emptyCondition);
 
-    RequireThrows<std::invalid_argument>([] { _Cnd_destroy_nid_postfix(nullptr); });
+    RequireThrows<GuestFaultError>([] { _Cnd_destroy_nid_postfix(nullptr); });
     _Mtx_destroy_nid_postfix(&mutex);
 
 }
@@ -667,15 +704,16 @@ static void** ReadOnlyHandleSlot(void* value) {
 static void UnusableHandlePointers() {
     auto** const unmapped = reinterpret_cast<void**>(std::uintptr_t{0x10});
     auto** const readOnlyNull = ReadOnlyHandleSlot(nullptr);
-    RequireThrows<std::invalid_argument>([&] { _Mtx_init_nid_postfix(unmapped, plain); });
-    RequireThrows<std::invalid_argument>([&] { _Mtx_init_nid_postfix(readOnlyNull, plain); });
-    RequireThrows<std::invalid_argument>([&] { _Mtx_init_with_name_nid_postfix(unmapped, plain, "unmapped"); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_init_nid_postfix(unmapped); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_init_nid_postfix(readOnlyNull); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_init_with_default_name_override_nid_postfix(readOnlyNull, "read-only"); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_destroy_nid_postfix(unmapped); });
+    RequireThrows<GuestFaultError>([&] { _Mtx_init_nid_postfix(unmapped, plain); });
+    RequireThrows<GuestFaultError>([&] { _Mtx_init_nid_postfix(readOnlyNull, plain); });
+    RequireThrows<GuestFaultError>([&] { _Mtx_init_with_name_nid_postfix(unmapped, plain, "unmapped"); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_init_nid_postfix(unmapped); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_init_nid_postfix(readOnlyNull); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_init_with_default_name_override_nid_postfix(readOnlyNull, "read-only"); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_destroy_nid_postfix(unmapped); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v219_Mtx_init_with_nameEPP13pthread_mutexiPKc_nid_postfix(unmapped, plain, "unmapped"); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v29_Mtx_initEPP13pthread_mutexi_nid_postfix(readOnlyNull, plain); });
+    RequireThrows<std::invalid_argument>([&] { _Mtx_trylock_nid_postfix(readOnlyNull); });
     Require(*static_cast<void* volatile*>(readOnlyNull) == nullptr);
     _Cnd_destroy_nid_postfix(readOnlyNull);
 
@@ -686,10 +724,152 @@ static void UnusableHandlePointers() {
     Require(*static_cast<void* volatile*>(readOnlyCondition) == condition);
     Require(_Cnd_signal_nid_postfix(&condition) == success);
     _Cnd_destroy_nid_postfix(&condition);
-    Require(condition == nullptr);
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
 }
 
-int main() {
+#ifdef _WIN32
+static void WriteWatchedNullHandle() {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
+    constexpr std::size_t bytes = 0x10000;
+    auto* const watched = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+    Require(watched != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(watched, bytes, section, 0, PAGE_READWRITE);
+    CloseHandle(section);
+    auto** const slot = reinterpret_cast<void**>(watched);
+    *slot = nullptr;
+    std::array<void*, 16> pages{};
+    std::size_t count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(watched), bytes, pages.data(), &count, true));
+    count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(watched), bytes, pages.data(), &count, true));
+    Require(count == 0);
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(slot, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READONLY);
+    Require(_Mtx_trylock_nid_postfix(slot) == success);
+    Require(*slot != nullptr);
+    Require(_Mtx_unlock_nid_postfix(slot) == success);
+    _Mtx_destroy_nid_postfix(slot);
+}
+#endif
+
+static void RunThrdAbortChild(const char* probeDirectory, const char* variant) {
+    AddPathAlias_nid_no_patch("/guest-thrd-abort", probeDirectory);
+    if (freopen_nid_postfix("/guest-thrd-abort/probe.txt", "w", __stderrp_nid_postfix) != __stderrp_nid_postfix) std::exit(2);
+    _Thrd_abort_nid_postfix(std::string_view(variant) == "null" ? nullptr : "message");
+}
+
+static int SpawnSelf(const char* executable, const char* mode, const char* probe, const char* variant) {
+#ifdef _WIN32
+    std::string program = "\"" + std::string(executable) + "\"";
+    std::string flag = "\"" + std::string(mode) + "\"";
+    std::string path = "\"" + std::string(probe) + "\"";
+    std::string selection = "\"" + std::string(variant) + "\"";
+#else
+    std::string program(executable), flag(mode), path(probe), selection(variant);
+#endif
+    char* arguments[] = {program.data(), flag.data(), path.data(), selection.data(), nullptr};
+#ifdef _WIN32
+    return static_cast<int>(_spawnv(_P_WAIT, executable, arguments));
+#else
+    const pid_t child = ::fork();
+    Require(child >= 0);
+    if (child == 0) {
+        ::execv(executable, arguments);
+        ::_exit(127);
+    }
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child);
+    return status;
+#endif
+}
+
+static bool Aborted(int status) {
+#ifdef _WIN32
+    return static_cast<unsigned int>(status) == 0xC0000409u;
+#else
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+#endif
+}
+
+static void CheckThrdAbort(const char* executable) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path probeDirectory = std::filesystem::temp_directory_path() /
+        ("anyps5-thrd-abort-" + std::to_string(stamp));
+    Require(std::filesystem::create_directory(probeDirectory));
+    const std::filesystem::path probe = probeDirectory / "probe.txt";
+    const std::string path = probeDirectory.string();
+    auto content = [&probe] {
+        std::ifstream stream(probe, std::ios::binary);
+        std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        return text;
+    };
+    Require(Aborted(SpawnSelf(executable, "--thrd-abort-child", path.c_str(), "message")));
+    Require(content().starts_with("message\n"));
+    Require(Aborted(SpawnSelf(executable, "--thrd-abort-child", path.c_str(), "null")));
+    Require(content().starts_with("\n"));
+    Require(std::filesystem::remove_all(probeDirectory));
+}
+
+static void CheckZeroedMutexAndCondition() {
+    void* unowned = nullptr;
+    Require(_Mtx_unlock_nid_postfix(&unowned) == success);
+    _Mtx_destroy_nid_postfix(&unowned);
+    void* condition = nullptr;
+    void* destroyedCondition = nullptr;
+    Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_init_nid_postfix(&destroyedCondition) == success);
+    _Cnd_destroy_nid_postfix(&destroyedCondition);
+    const Xtime past{};
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(nullptr, &unowned); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&destroyedCondition, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, nullptr, &past); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, &unowned, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&destroyedCondition, &condition, &past); });
+    Require(_Cnd_wait_nid_postfix(&destroyedCondition, &unowned) == success);
+    _Cnd_destroy_nid_postfix(&condition);
+    for (int round = 0; round < 50; ++round) {
+        void* mutex = nullptr;
+        void* condition = nullptr;
+        int total = 0;
+        bool woken = false;
+        std::barrier start(3);
+        const auto add = [&] {
+            start.arrive_and_wait();
+            for (int count = 0; count < 200; ++count) {
+                Require(_Mtx_lock_nid_postfix(&mutex) == success);
+                ++total;
+                Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+            }
+        };
+        std::thread first(add);
+        std::thread second(add);
+        std::thread waiter([&] {
+            start.arrive_and_wait();
+            Require(_Mtx_lock_nid_postfix(&mutex) == success);
+            while (!woken) Require(_Cnd_wait_nid_postfix(&condition, &mutex) == success);
+            Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+        });
+        first.join();
+        second.join();
+        Require(_Mtx_lock_nid_postfix(&mutex) == success);
+        Require(total == 400);
+        woken = true;
+        Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+        Require(_Cnd_signal_nid_postfix(&condition) == success);
+        waiter.join();
+        _Cnd_destroy_nid_postfix(&condition);
+        _Mtx_destroy_nid_postfix(&mutex);
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--thrd-abort-child") {
+        Require(argc == 4);
+        RunThrdAbortChild(argv[2], argv[3]);
+    }
+    CheckThrdAbort(argv[0]);
     ThreadExitLifecycle();
     KernelKeys();
     VersionedSync();
@@ -701,10 +881,14 @@ int main() {
     TimedMutex();
     MutualExclusion();
     ConditionBroadcast();
+    CheckZeroedMutexAndCondition();
     ConditionSignal();
     PadLaunchAndJoin();
     PadLaunchWithAttributes();
     PadDetach();
     ThreadHelpers();
     UnusableHandlePointers();
+#ifdef _WIN32
+    WriteWatchedNullHandle();
+#endif
 }

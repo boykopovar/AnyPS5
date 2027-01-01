@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelReleaseDirectMemory](
+
+- [sceKernelReleaseDirectMemory](../../../core/libs/prx/libkernel/DirectMemory/MemoryPool.cpp) (libkernel) - releases the allocated pages of the range and skips pages that are not allocated, returning 0 (also for a length of 0 at any aligned start up to `DIRECT_MEMORY_SIZE`, the 13824 MiB constant the check uses and not the size `sceKernelGetDirectMemorySize` reports, while a larger start and a negative start return `EINVAL`; a PS5 payload process (firmware 11.60) returned 0 for a length of 0 on 2026-11-07 only at the aligned start of one block it had allocated; other aligned starts including 0, a start at the end, a misaligned start and a title process were not measured), while `sceKernelCheckedReleaseDirectMemory` returns `ENOENT` for them, as [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/c206f35a546230d9c9808b823c0f36f5850cd4af/src/core/memory.cpp#L295-L313) does; not measured on a console. Absolum (PPSA28311) releases such a range when it disposes of its video logos

@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/InputScript.hpp"
+#include "prx/libScePad/include/PadRecording.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -192,6 +193,45 @@ int main() {
         Check(preexisting.Sample(6000000, &continuedReport).buttons == (Cross | 0x40), "appended valid input still runs after truncation");
         Check(continuedReport.errors.size() == 1 && continuedReport.errors[0].find("line 3:") != std::string::npos, "line numbers continue from the truncated file");
         std::filesystem::remove(path);
+
+        const auto bomRecording = Pad::ParseRecording("\xef\xbb\xbf" "APS5_PAD_RECORDING 1\n0 4000 255 0 128 128 0 200\n");
+        const Pad::RecordedState expectedRecorded{Cross, {255, 0, 128, 128}, {0, 200}};
+        Check(bomRecording.has_value() && bomRecording->size() == 1, "UTF-8 BOM recording parses");
+        Check(bomRecording->at(0).ms == 0 && bomRecording->at(0).state == expectedRecorded, "UTF-8 BOM recording sample matches");
+        Check(!Pad::ParseRecording("APS5_PAD_RECORDING 1\n\xef\xbb\xbf" "0 4000 255 0 128 128 0 200\n").has_value(),
+            "embedded UTF-8 BOM on sample line is rejected");
+
+        const auto recordingPath = std::filesystem::temp_directory_path() /
+            ("anyps5-pad-recording-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::remove(recordingPath);
+        {
+            std::ofstream(recordingPath, std::ios::binary) << "\xef\xbb\xbf" "APS5_PAD_RECORDING 1\n0 4000 255 0 128 128 0 200\n";
+        }
+        bool replayedOk = false;
+        try {
+            Pad::RecordingPlayer bomPlayer(recordingPath);
+            replayedOk = bomPlayer.Active() && bomPlayer.At(0) == expectedRecorded;
+        } catch (...) {
+            std::filesystem::remove(recordingPath);
+            throw;
+        }
+        std::filesystem::remove(recordingPath);
+        Check(replayedOk, "RecordingPlayer replays UTF-8 BOM file");
+
+        const auto recordingDir = std::filesystem::temp_directory_path() /
+            ("anyps5-pad-recording-dir-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::remove_all(recordingDir);
+        std::filesystem::create_directories(recordingDir);
+        bool dirRejected = false;
+        try {
+            Pad::RecordingPlayer dirPlayer(recordingDir);
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            dirRejected = message.find("APS5_PAD_REPLAY: cannot read") != std::string::npos &&
+                message.find("is not a recording") == std::string::npos;
+        }
+        std::filesystem::remove_all(recordingDir);
+        Check(dirRejected, "RecordingPlayer on directory reports cannot read");
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";
         return 1;

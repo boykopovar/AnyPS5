@@ -1,6 +1,8 @@
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
@@ -485,6 +487,23 @@ void CheckLongDouble() {
     Require(_LXp_getw_nid_postfix(negative, -1) == 2.5L, "_LXp_getw tests only for a count of zero");
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(int)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 } // namespace
 
 template <typename TCall>
@@ -557,6 +576,17 @@ void CheckGuestPointers() {
     Require(_FDtento_nid_postfix(underflow, -60, &error) == 0.0f && error == 5, "_FDtento adds its range flag to the error flags");
     double scaled[3] = {1.5, 0.0, 0.0};
     Require(_Dtento_nid_postfix(scaled, 2, nullptr) == 150.0 && scaled[0] == 150.0, "_Dtento scales its accumulator");
+    {
+        const ScopedHostWriteHook hostWriteHook;
+        int checkedError = 4;
+        float unchanged[3] = {1.5f, 0.0f, 0.0f};
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&checkedError);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        Require(_FDtento_nid_postfix(unchanged, 0, &checkedError) == 1.5f && checkedError == 4, "_FDtento checks writable error flags under HostWrite hook");
+        Require(g_expectedHostWriteHits == 1, "_FDtento opens HostWrite before checking error flags writability");
+        Require(errno == EBUSY, "_FDtento preserves host errno across HostWrite check");
+    }
 }
 
 int main() {

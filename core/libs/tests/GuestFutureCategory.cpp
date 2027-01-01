@@ -97,7 +97,7 @@ static void CheckBaseCategory() {
     try {
         _ZNSt14error_categoryD0Ev_nid_postfix(nullptr);
     } catch (const std::runtime_error& error) {
-        trapped = std::strstr(error.what(), "traps (ud2)") != nullptr;
+        trapped = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
     REQUIRE(trapped);
 }

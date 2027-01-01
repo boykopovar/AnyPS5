@@ -1,20 +1,46 @@
 import argparse
+import errno
 import html
 import json
+import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+def stdout_is_regular_file_at(path):
+    try:
+        descriptor = os.fstat(sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not stat.S_ISREG(descriptor.st_mode):
+        return False
+    try:
+        target = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(descriptor, target)
+
 
 FAILED_STATUSES = ("fail", "notrun")
 SKIPPED_STATUSES = ("disabled",)
 CTEST_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 SANITIZERS = ("address", "undefined", "thread")
+NON_TIMESTAMP_PREFIX = (r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
+                        r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )")
 REPORT_LINES = (
     re.compile(r"SUMMARY: \w+Sanitizer: .*"),
     re.compile(r"(?:ERROR|WARNING|FATAL): \w+Sanitizer: .*"),
-    re.compile(r"^.*runtime error: .*", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".*runtime error: .*", re.MULTILINE),
     re.compile(r"^\w+Sanitizer:DEADLYSIGNAL\b", re.MULTILINE),
+)
+SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
+FAILURE_LINES = (
+    re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
+    re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
+    re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
 )
 REPORT_LENGTH = 200
 
@@ -34,15 +60,19 @@ def results(path, *, root=None):
         skipped, status = case.find("skipped"), case.get("status")
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name}")
-        reason = (skipped.get("message") or "").strip() if skipped is not None else ""
+        ctest_skip = skipped is not None and CTEST_SKIP.fullmatch(skipped.get("message", "").strip())
         if case.find("failure") is not None or case.find("error") is not None:
             outcome = "failed"
-        elif status == "notrun" and not CTEST_SKIP.fullmatch(reason):
+        elif status == "notrun" and not ctest_skip:
             outcome = "notrun"
-        elif status in SKIPPED_STATUSES or (skipped is not None and (CTEST_SKIP.fullmatch(reason) or status not in FAILED_STATUSES)):
+        elif status in SKIPPED_STATUSES:
             outcome = "skipped"
-        elif status in FAILED_STATUSES:
+        elif status in FAILED_STATUSES and not ctest_skip:
             outcome = "failed"
+        elif (skipped is None or ctest_skip) and first_report(case_output(case), FAILURE_LINES):
+            outcome = "failed"
+        elif skipped is not None:
+            outcome = "skipped"
         else:
             outcome = "passed"
         found[name] = outcome
@@ -51,12 +81,32 @@ def results(path, *, root=None):
     return found
 
 
-def first_report(output):
-    for pattern in REPORT_LINES:
+def case_output(case):
+    return (case.findtext("system-out") or "") + "\n" + (case.findtext("system-err") or "")
+
+
+def report_excerpt(text):
+    line = " ".join(text.split())
+    return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
+
+
+def first_report(output, patterns=REPORT_LINES):
+    if ((patterns is REPORT_LINES or patterns is FAILURE_LINES) and
+            "Sanitizer:" not in output and "runtime error: " not in output):
+        return ""
+    for pattern in patterns:
         if match := pattern.search(output):
-            line = " ".join(match.group(0).split())
-            return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
+            return report_excerpt(match.group(0))
     return ""
+
+
+def ctest_failure_reasons(root):
+    reasons = {}
+    for case in root.iter("testcase"):
+        for element in case:
+            if element.tag in ("failure", "error") and (message := report_excerpt(element.get("message", ""))):
+                reasons.setdefault(case.get("name"), message)
+    return reasons
 
 
 def reports(path, *, root=None):
@@ -64,18 +114,23 @@ def reports(path, *, root=None):
         root = ET.parse(path).getroot()
     found = {}
     for case in root.iter("testcase"):
-        output = [case.findtext(channel) or "" for channel in ("system-out", "system-err")]
+        output = [case_output(case)]
         for element in case:
             if element.tag in ("failure", "error"):
                 output.extend((element.text or "", element.get("message", "")))
-        if report := first_report("\n".join(output)):
+        text = "\n".join(output)
+        if report := first_report(text, FAILURE_LINES) or first_report(text):
             found[case.get("name")] = report
     return found
 
 
 def load_known(path, sanitizers):
     known, seen = {}, set()
-    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         location = f"{path}:{number}"
@@ -112,17 +167,20 @@ def test_name(text):
                             for character in text) + "</code>"
 
 
-def summarize(title, found, known=None, details=None):
-    known, details = known or {}, details or {}
+def summarize(title, found, known=None, details=None, *, ctest_reasons=None):
+    known, details, ctest_reasons = known or {}, details or {}, ctest_reasons or {}
     counts = {outcome: sum(1 for value in found.values() if value == outcome) for outcome in ("passed", "skipped")}
     failed = sorted(name for name, outcome in found.items() if unexpected_failure(name, outcome, known))
     expected = sorted(name for name, outcome in found.items() if outcome == "failed" and name in known)
     tally = f"{len(failed) + len(expected)} failed" + (f" ({len(expected)} known)" if expected else "")
     lines = [f"### {title}", "",
              f"{len(found)} tests: {counts['passed']} passed, {counts['skipped']} skipped, {tally}.", ""]
-    if failed and any(name in details for name in failed):
-        lines += ["| Failed test | First sanitizer report |", "| - | - |"]
-        lines += [f"| {test_name(name)} | {detail_cell(details.get(name, ''))} |" for name in failed] + [""]
+    has_ctest_reasons = any(name in ctest_reasons and name not in details for name in failed)
+    if has_ctest_reasons or any(name in details for name in failed):
+        heading = "First sanitizer report or CTest failure" if has_ctest_reasons else "First sanitizer report"
+        lines += [f"| Failed test | {heading} |", "| - | - |"]
+        lines += [f"| {test_name(name)} | {detail_cell(details.get(name, ctest_reasons.get(name, '')))} |"
+                  for name in failed] + [""]
     elif failed:
         lines += ["| Failed test |", "| - |"] + [f"| {test_name(name)} |" for name in failed] + [""]
     if expected:
@@ -156,6 +214,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.known and not args.sanitizer:
         parser.error("--known needs at least one --sanitizer")
+    if args.sanitizer and not args.known:
+        parser.error("--sanitizer needs --known")
     try:
         if args.summary:
             for source in (args.junit, args.known):
@@ -165,7 +225,7 @@ def main(argv=None):
         known = load_known(args.known, args.sanitizer) if args.known else {}
         root = ET.parse(args.junit).getroot()
         found, details = results(args.junit, root=root), reports(args.junit, root=root)
-        text, failing = summarize(args.title, found, known, details)
+        text, failing = summarize(args.title, found, known, details, ctest_reasons=ctest_failure_reasons(root))
         output = text
         if args.json:
             output = json.dumps({"title": args.title, "unexpected_failure": failing,
@@ -174,6 +234,8 @@ def main(argv=None):
                                             "unexpected": unexpected_failure(name, found[name], known)}
                                            for name in sorted(found)],
                                  "known_not_run": sorted(set(known) - set(found))}, ensure_ascii=False, indent=2) + "\n"
+        if args.json and args.summary and stdout_is_regular_file_at(args.summary):
+            raise ValueError(f"summary output must not be the same file as stdout: {args.summary}")
         if args.summary:
             with args.summary.open("a", encoding="utf-8") as summary:
                 summary.write(text)
@@ -183,7 +245,19 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError) as error:
         print(f"sanitizer_report: {error}", file=sys.stderr)
         return 2
-    sys.stdout.write(output)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 1 if failing else 0
 
 

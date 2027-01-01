@@ -175,6 +175,37 @@ class DebtSplitTests(unittest.TestCase):
             expected,
         )
 
+    def test_relink_keeps_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+
+        for title in ('"t"', "'t'", "(t)"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
+
+    def test_relink_keeps_link_titles_with_escaped_delimiters(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for title in (r'"a \"quote\""', r"'it\'s'", r"(a \(b\))"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
+    def test_relink_keeps_whitespace_after_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for link in ('../../core/x.cpp "t" ', "<../../core/x.cpp> 't'	", "../../core/x.cpp (t)  "):
+            with self.subTest(link=link):
+                self.assertEqual(
+                    debt_split.relink(f"[a]({link})", source, destination),
+                    f"[a]({link.replace('../../', '../../../')})",
+                )
 
     def test_split_preserves_root_relative_links(self):
         targets = ("/AnyPS5/guide.html#usage", "/images/example.png", "/")
@@ -213,7 +244,8 @@ class DebtSplitTests(unittest.TestCase):
         return (self.root / path).read_text(encoding="utf-8")
 
     def tool(self, command):
-        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True, timeout=20)
+        return subprocess.run([sys.executable, str(TOOL), command], cwd=self.root, capture_output=True, text=True,
+                              encoding="utf-8", timeout=20)
 
     def split(self):
         directory, streams = os.getcwd(), (sys.stdout, sys.stderr)
@@ -229,6 +261,25 @@ class DebtSplitTests(unittest.TestCase):
     def commit(self, message):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
+
+    def test_non_utf8_inputs_name_the_file(self):
+        (self.root / INDEX).write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str((self.root / INDEX).resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.write(INDEX, ORIGINAL)
+        debt = self.root / debt_split.debt_file("libSceA")
+        debt.parent.mkdir(parents=True, exist_ok=True)
+        debt.write_bytes(b"\xff\xfe")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        expected = str(debt.resolve()).replace("\\", "/").casefold()
+        self.assertIn(expected, result.stderr.replace("\\", "/").casefold())
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_split_preserves_external_urls_and_rewrites_local_links(self):
         links = ["HTTPS://example.test/guide#intro", "//example.test/guide#intro",
@@ -272,6 +323,27 @@ class DebtSplitTests(unittest.TestCase):
             self.assertIn(kept, text)
         for path in (INDEX, "docs/dev/debt/libSceA.md"):
             self.assertNotIn(b"\r", (self.root / path).read_bytes())
+
+
+    def test_split_validates_all_destinations_before_writing_any(self):
+        index_before = (self.root / INDEX).read_bytes()
+        b_path = self.root / "docs/dev/debt/libSceB.md"
+        b_path.parent.mkdir(parents=True, exist_ok=True)
+        invalid_b = b"# libSceB technical debt\n\n\xff\n"
+        b_path.write_bytes(invalid_b)
+
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("libSceB.md", result.stderr)
+        self.assertFalse((self.root / "docs/dev/debt/libSceA.md").exists())
+        self.assertEqual(b_path.read_bytes(), invalid_b)
+        self.assertEqual((self.root / INDEX).read_bytes(), index_before)
+
+        self.write("docs/dev/debt/libSceB.md", "# libSceB technical debt\n\n### Silent stubs\n\n")
+        repaired = self.tool("split")
+        self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+        a = self.read("docs/dev/debt/libSceA.md")
+        self.assertEqual(a.count(A_STUB.replace("../../", "../../../")), 1)
 
     def test_split_again_appends_to_existing_files(self):
         self.split()
@@ -620,6 +692,10 @@ class SectionsOfTests(unittest.TestCase):
         text = "# Title\n\n### Alpha\n- a\n\n### Beta\n- b\n"
         self.assertEqual(debt_split.sections_of(text), ["Alpha", "Beta"])
 
+    def test_section_order_counts_only_actual_third_level_headings(self):
+        text = "### Alpha\n#### Details\n##### Examples\n## Part two\n### Alpha\n### Beta\n"
+        self.assertEqual(debt_split.sections_of(text), ["Alpha", "Alpha", "Beta"])
+
     def test_text_without_sections_has_none(self):
         self.assertEqual(debt_split.sections_of("# Title\n- a\nbody\n"), [])
         self.assertEqual(debt_split.sections_of(""), [])
@@ -648,10 +724,250 @@ class ReadPreambleTests(unittest.TestCase):
             self.assertEqual(debt_split.read_preamble(Path(name), "lib"), [])
 
 
+class SplitMarkdownTests(unittest.TestCase):
+    def test_indented_example_keeps_its_literal_blank_lines(self):
+        example = "    first()\n\n      \n\n    last()"
+        text = f"### Build\n\n{example}\n\nA separate note.\n\n{A_STUB}\n"
+        index, files, _ = debt_split.split(text)
+        self.assertEqual(debt_split.render_index(index), f"### Build\n\n{example}\n\nA separate note.\n")
+        self.assertEqual(files, {"libSceA": {"Build": [A_STUB.replace("../../", "../../../")]}})
+
+    def test_lazy_prose_with_block_like_prefixes(self):
+        for line in (" <5 ms delay", " #hashtag is unsupported", " <https://example.org>", " ####### text", " | is prose"):
+            with self.subTest(line=line):
+                entry = A_STUB + "\n" + line
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+        for line in (" # Heading", " <div>", " <!-- note -->"):
+            with self.subTest(line=line):
+                index, _, _ = debt_split.split("### Build\n" + A_STUB + "\n" + line)
+                self.assertIn(("text", line), index)
+
+    def test_nested_paragraph_keeps_its_lazy_continuation(self):
+        for nested in ("- nested text", "1. nested text", "> quoted text", "- > quoted text"):
+            with self.subTest(nested=nested):
+                entry = A_STUB + "\n  " + nested + "\n continuation"
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+
+    def test_empty_marker_ends_fence_at_section(self):
+        for marker in ("-   ", "-     ", "-\t"):
+            with self.subTest(marker=marker):
+                example = marker + "\n  ~~~\n  sample"
+                index, files, order = debt_split.split(f"### Build\n{example}\n### Next\n{B_STUB}\n")
+                self.assertIn(("entry", example), index)
+                self.assertEqual(order, ["Build", "Next"])
+                self.assertEqual(files, {"libSceB": {"Next": [B_STUB.replace("../../", "../../../")]}})
+
+    def test_ordered_marker_in_paragraph(self):
+        for marker in ("2.", "10)", "0."):
+            with self.subTest(marker=marker):
+                entry = f"- prose\n  {marker} ~~~ " + B_STUB[2:]
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceB": {"Build": [entry.replace("../../", "../../../")]}})
+        for prefix in ("- prose\n  1.", "- prose\n\n  2.", "- prose\n  1. first\n  2."):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(debt_split.split("### Build\n" + prefix + " ~~~ " + B_STUB[2:])[1], {})
+
+    def test_lazy_lines_keep_content_columns(self):
+        for nested in ("  - detail\n  continued", "  - detail\n    - deeper\ncontinued"):
+            with self.subTest(nested=nested):
+                entry = f"{A_STUB}\n{nested}\n\n      See [guide](BUILD.md)"
+                moved = entry.replace("../../", "../../../").replace("(BUILD.md)", "(../BUILD.md)")
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1], {"libSceA": {"Build": [moved]}})
+        example = f"\ncontinued\n    - ~~~md\n      {B_STUB}\n      ~~~"
+        entry = "-   " + A_STUB[2:]
+        self.assertEqual(debt_split.split("### Build\n" + entry + example)[1],
+                         {"libSceA": {"Build": [entry.replace("../../", "../../../") + example]}})
+
+    def test_entry_fence_ends_before_the_next_section(self):
+        for marker, indent in (("- ", "  "), ("-   ", "    ")):
+            with self.subTest(marker=marker):
+                example = marker + "```md\n" + indent + A_STUB + "\n" + indent + "```"
+                text = f"### Build\n{example}\nA note\n### Runtime\n{B_STUB}\n"
+                index, files, order = debt_split.split(text)
+                self.assertIn(("entry", example), index)
+                self.assertEqual(order, ["Build", "Runtime"])
+                self.assertEqual(files, {"libSceB": {"Runtime": [B_STUB.replace("../../", "../../../")]}})
+
+    def test_nested_fences_keep_sample_links_literal(self):
+        for marker in ("- ", "1. "):
+            with self.subTest(marker=marker):
+                indent = " " * (2 + len(marker))
+                example = f"  {marker}~~~md\n{indent}{B_STUB}\n{indent}~~~"
+                entry = A_STUB + "\n" + example
+                moved = A_STUB.replace("../../", "../../../") + "\n" + example
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1], {"libSceA": {"Build": [moved]}})
+
+        example = "\n  -     " + B_STUB
+        moved = A_STUB.replace("../../", "../../../") + example
+        self.assertEqual(debt_split.split("### Build\n" + A_STUB + example)[1], {"libSceA": {"Build": [moved]}})
+
+    def test_list_fence_preserves_following_headings(self):
+        for marker in ("+ ", "* ", "1. "):
+            with self.subTest(marker=marker):
+                text = f"### Build\n{marker}~~~md\n   ### Example\n   ~~~\nA note\n### Later\n"
+                self.assertEqual(debt_split.sections_of(text), ["Build", "Later"])
+
+    def test_code_span_stops_at_a_paragraph_break(self):
+        link = "[libSceB](../../core/libs/prx/libSceB/Export.cpp)"
+        for blank in ("", "  ", "\t"):
+            with self.subTest(blank=blank):
+                entry = f"- Literal `\n{blank}\n  {link} and `"
+                self.assertEqual(debt_split.split("### Build\n" + entry)[1],
+                                 {"libSceB": {"Build": [entry.replace("../../", "../../../")]}})
+        sample = f"- Example `\n  {link} and `"
+        self.assertEqual(debt_split.split("### Build\n" + sample)[1], {})
+
+    def test_wrapped_entry_ends_at_the_next_markdown_block(self):
+        wrapped = "- The pending change affects\n" + A_STUB[2:] + "\nwhen the flag is set."
+        cases = ((wrapped, " > A separate note"), (wrapped, "***"),
+                 (wrapped, " ~~~md\n### Example\n" + B_STUB + "\n ~~~"),
+                 (wrapped + "\n\n      example output", "A separate paragraph"))
+        for entry, block in cases:
+            with self.subTest(block=block):
+                index, files, order = debt_split.split(f"### Build\n\n{entry}\n{block}\n")
+                self.assertEqual(files, {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+                self.assertEqual(order, ["Build"])
+                self.assertEqual(debt_split.render_index(index), f"### Build\n\n{block}\n")
+
+    def test_thematic_break_does_not_turn_the_next_paragraph_into_an_entry(self):
+        note = "- - -\n  " + A_STUB[2:]
+        entry = "- - " + B_STUB
+        index, files, _ = debt_split.split(f"### Build\n\n{note}\n\n{entry}\n")
+        self.assertEqual(debt_split.render_index(index), f"### Build\n\n{note}\n")
+        self.assertEqual(files, {"libSceB": {"Build": [entry.replace("../../", "../../../")]}})
+
+    def test_loose_list_continuations_must_reach_the_item_text_column(self):
+        for marker, indent, blank in (("- ", "  ", ""), ("-   ", "    ", " \t")):
+            with self.subTest(marker=marker):
+                entry = marker + A_STUB[2:] + f"\n{blank}\n{indent}Attached detail"
+                paragraph = indent[1:] + "General note"
+                text = f"### Build\n\n{entry}\n{blank}\n{paragraph}\n"
+                index, files, _ = debt_split.split(text)
+                self.assertEqual(debt_split.render_index(index), f"### Build\n\n{paragraph}\n")
+                self.assertEqual(files, {"libSceA": {"Build": [entry.replace("../../", "../../../")]}})
+
+    def test_moved_entry_relinks_indented_prose_but_keeps_example_links(self):
+        example = "\n\n      " + B_STUB
+        for prose in ("", "\n\n    " + C_STUB[2:]):
+            with self.subTest(prose=prose):
+                text = "### Build\n\n" + A_STUB + example + prose + "\n"
+                moved = A_STUB.replace("../../", "../../../") + example + prose.replace("../../", "../../../")
+                self.assertEqual(debt_split.split(text)[1], {"libSceA": {"Build": [moved]}})
+
+    def test_code_indentation_is_relative_to_the_list_item(self):
+        prose = "\n\n    " + C_STUB[2:]
+        for example in ("-     " + B_STUB, "-   Example\n\n    ~~~md\n    " + B_STUB + "\n    ~~~"):
+            with self.subTest(example=example):
+                text = "### Build\n\n" + example + prose + "\n"
+                moved = example + prose.replace("../../", "../../../")
+                self.assertEqual(debt_split.split(text)[1], {"libSceC": {"Build": [moved]}})
+
+    def test_only_links_outside_code_choose_the_destination(self):
+        sample = "[example](../../core/libs/prx/libSceA/Example.cpp)"
+        for code in (f"`{sample}`", f"\n\n  ~~~md\n  {sample}\n  ~~~", f"\n\n      {sample}"):
+            with self.subTest(code=code):
+                entry = "- Example: " + code
+                index, files, _ = debt_split.split("### Build\n\n" + entry)
+                self.assertEqual(index, [("heading", "### Build"), ("entry", entry)])
+                self.assertEqual(files, {})
+                text = "### Build\n\n" + entry + "\n\n  " + B_STUB[2:]
+                moved = entry + "\n\n  " + B_STUB[2:].replace("../../", "../../../")
+                self.assertEqual(debt_split.split(text)[1], {"libSceB": {"Build": [moved]}})
+
+    def test_fenced_example_stays_intact_and_does_not_change_the_next_entry(self):
+        for marker in ("````", "~~~~"):
+            with self.subTest(marker=marker):
+                example = f"{marker}markdown\n### Example\n\n\n{marker[:3]}\n{A_STUB}\n{marker}"
+                text = f"### Build\n\n{example}\n\n{B_STUB}\n"
+                index, files, order = debt_split.split(text)
+                self.assertEqual(debt_split.render_index(index), f"### Build\n\n{example}\n")
+                self.assertEqual(order, ["Build"])
+                self.assertEqual(files, {"libSceB": {"Build": [B_STUB.replace("../../", "../../../")]}})
+
+    def test_decorated_headings_group_entries_by_their_visible_title(self):
+        first = "###  C# support\t###  "
+        text = f"{first}\n\n{A_STUB}\n\n### C# support\n\n{A_FUNCTIONAL}\n"
+        index, files, order = debt_split.split(text)
+        self.assertEqual(debt_split.render_index(index), first + "\n\n### C# support\n")
+        self.assertEqual(order, ["C# support", "C# support"])
+        self.assertEqual(debt_split.render("# A", files["libSceA"], order),
+                         "# A\n\n### C# support\n\n" + (A_STUB + "\n" + A_FUNCTIONAL).replace("../../", "../../../") + "\n")
+
+
 class RenderTests(unittest.TestCase):
     def test_render_orders_sections_and_separates_entries(self):
         out = debt_split.render("# T", {"B": ["- b"], "A": ["- a"]}, ["A", "B"])
         self.assertEqual(out, "# T\n\n### A\n\n- a\n\n### B\n\n- b\n")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        subprocess.run(["git", "-C", str(self.root), "init", "-q", "-b", "main"], check=True, capture_output=True)
+        index = self.root / INDEX
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(ORIGINAL, encoding="utf-8")
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "split"], cwd=self.root,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=20)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = debt_split.sys.stdout
+        try:
+            debt_split.sys.stdout = None
+            debt_split.write_stdout("output")
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = debt_split.sys.stdout
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", side_effect=OSError(24, "too many open files")):
+                debt_split.write_stdout("output")
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = debt_split.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            debt_split.sys.stdout = broken
+            with patch.object(debt_split.os, "open", return_value=devnull), \
+                    patch.object(debt_split.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                debt_split.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(debt_split.sys.stdout, broken)
+            debt_split.sys.stdout.flush()
+        finally:
+            debt_split.sys.stdout = original
 
 
 if __name__ == "__main__":

@@ -179,6 +179,13 @@ int main() {
 
         const std::vector<Domain::ProgramHeader> oneRelro{Load(0x1000, 0x3000, 0x3000, Elfpatcher::PF_R | Elfpatcher::PF_W), Relro(0x1000, 0x800)};
         Require(builder.RequiredProgramHeaderCount(oneRelro) == 8, "a single RELRO range must reserve its own header slot");
+        const auto emptyWritable = Load(0x2900, 0, 0, Elfpatcher::PF_R | Elfpatcher::PF_W);
+        const auto relroPage = Relro(0x2000, 0x1000);
+        Require(builder.RequiredProgramHeaderCount({emptyWritable, relroPage}) == builder.RequiredProgramHeaderCount({emptyWritable}),
+            "an empty writable load must not retain an unmapped RELRO page");
+        const auto writableBss = Load(0x2000, 0x1000, 0, Elfpatcher::PF_R | Elfpatcher::PF_W);
+        Require(builder.RequiredProgramHeaderCount({writableBss, emptyWritable, relroPage}) == builder.RequiredProgramHeaderCount({writableBss, emptyWritable}) + 1,
+            "a nonempty writable BSS load must retain the RELRO page");
         const std::vector<Domain::ProgramHeader> twoDisjointRelros{Load(0x1000, 0x3000, 0x3000, Elfpatcher::PF_R | Elfpatcher::PF_W), Relro(0x1000, 0x800), Relro(0x2000, 0x800)};
         bool multiRelroRejected = false;
         try { (void)builder.RequiredProgramHeaderCount(twoDisjointRelros); } catch (const std::exception&) { multiRelroRejected = true; }
@@ -212,6 +219,6 @@ int main() {
         rejected = false;
         try { writeMany(manyHeaders, largeOutput, extendedCount); } catch (const Domain::RelinkerException&) { rejected = true; }
         Require(rejected && largeOutput == beforeLarge, "extended count written without section-zero encoding");
-        std::cout << "29 program layout cases passed\n";
+        std::cout << "31 program layout cases passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

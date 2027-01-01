@@ -272,7 +272,7 @@ JsonValue parseJsonValue(const std::string& text, std::size_t& position, std::si
 }
 
 JsonValue parseJsonDocument(const std::string& text) {
-    std::size_t position = 0;
+    std::size_t position = text.starts_with("\xEF\xBB\xBF") ? 3 : 0;
     JsonValue root = parseJsonValue(text, position, 0);
     skipWhitespace(text, position);
     if (position != text.size()) throw std::runtime_error("unexpected trailing data in param.json");
@@ -295,7 +295,10 @@ const std::string& asString(const JsonValue& value, const char* context) {
 }
 
 ParsedParamJson parseParamJson(const std::filesystem::path& paramJsonPath) {
-    const std::string text = readFileToString(paramJsonPath);
+    return parseParamJsonText(readFileToString(paramJsonPath));
+}
+
+ParsedParamJson parseParamJsonText(const std::string& text) {
     const JsonValue root = parseJsonDocument(text);
     if (root.type != JsonType::Object) throw std::runtime_error("param.json root is not an object");
     const JsonValue* titleIdValue = findObjectMember(root, "titleId");

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -15,6 +16,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -111,6 +113,100 @@ void ClosingDropsQueuedPrebuilds() {
     Require(RegistrationPreparationThreads() == 0, "closing the library prebuilds left their thread running");
 }
 
+void ClosingReleasesBackgroundWaiters() {
+    using namespace AgcDriver::DriverDetail;
+    if (std::getenv("APS5_ASYNC_DISPATCH_WAIT_MS") != nullptr) return;
+    struct Job {
+        std::mutex mutex;
+        bool finished = false;
+        bool ran = false;
+    };
+    Job running;
+    Job queued;
+    std::promise<void> started;
+    auto runningStarted = started.get_future();
+    std::promise<void> gate;
+    auto opened = gate.get_future().share();
+    SubmitLibraryPrebuild([&] {
+        started.set_value();
+        opened.wait();
+        std::lock_guard lock(running.mutex);
+        running.ran = true;
+        running.finished = true;
+    });
+    runningStarted.wait();
+    SubmitLibraryPrebuild([&] {
+        std::lock_guard lock(queued.mutex);
+        queued.ran = true;
+        queued.finished = true;
+    });
+    auto runningEntered = std::make_shared<std::promise<void>>();
+    auto runningDone = std::make_shared<std::promise<bool>>();
+    auto queuedEntered = std::make_shared<std::promise<void>>();
+    auto queuedDone = std::make_shared<std::promise<bool>>();
+    auto runningEnteredFuture = runningEntered->get_future();
+    auto runningDoneFuture = runningDone->get_future();
+    auto queuedEnteredFuture = queuedEntered->get_future();
+    auto queuedDoneFuture = queuedDone->get_future();
+    std::thread runningWaiter([&running, runningEntered, runningDone] {
+        const BackgroundWaitScope scope;
+        runningEntered->set_value();
+        bool waited = false;
+        runningDone->set_value(AwaitBackgroundJob(running.mutex, running.finished, waited));
+    });
+    std::thread queuedWaiter([&queued, queuedEntered, queuedDone] {
+        const BackgroundWaitScope scope;
+        queuedEntered->set_value();
+        bool waited = false;
+        queuedDone->set_value(AwaitBackgroundJob(queued.mutex, queued.finished, waited));
+    });
+    runningEnteredFuture.wait();
+    queuedEnteredFuture.wait();
+    const bool waitingBeforeClose = runningDoneFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout && queuedDoneFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+    auto closing = std::async(std::launch::async, [] { CloseRegistrationPreparation(); });
+    const bool closingWaits = closing.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+    const bool stillWaiting = runningDoneFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout && queuedDoneFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+    bool dropped = false;
+    const auto dropDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < dropDeadline) {
+        const auto pending = RegistrationPreparationsPending();
+        if (pending.has_value() && *pending == 1) {
+            dropped = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    gate.set_value();
+    const bool runningReturned = runningDoneFuture.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    const bool closingReturned = closing.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    bool queuedReturned = queuedDoneFuture.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+    if (!queuedReturned) {
+        {
+            std::lock_guard lock(queued.mutex);
+            queued.finished = true;
+        }
+        queuedReturned = queuedDoneFuture.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    }
+    closing.get();
+    runningWaiter.join();
+    queuedWaiter.join();
+    const bool runningResult = runningReturned && runningDoneFuture.get();
+    const bool queuedResult = queuedReturned && queuedDoneFuture.get();
+    bool queuedRan = false;
+    {
+        std::lock_guard lock(queued.mutex);
+        queuedRan = queued.ran;
+    }
+    Require(waitingBeforeClose, "a waiter for a library prebuild returned before closing");
+    Require(closingWaits, "closing returned while a library prebuild was still running");
+    Require(stillWaiting, "closing released a waiter for a running or queued library prebuild while closing");
+    Require(dropped, "closing did not drop the queued library prebuild while the running one was held");
+    Require(runningReturned && runningResult, "a waiter for a running library prebuild was not told it finished");
+    Require(closingReturned, "closing did not return once the running library prebuild ended");
+    Require(queuedReturned && !queuedResult, "a waiter for a library prebuild dropped by closing did not return false promptly");
+    Require(!queuedRan, "closing ran the queued library prebuild");
+}
+
 void StoppingJoinsCompareHelpers() {
     using namespace AgcDriver::Graphics;
     const std::vector<std::byte> first(std::size_t{2} << 20u, std::byte{1});
@@ -204,6 +300,7 @@ int main(int argc, char** argv) {
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (mode == "--joined") ClosingJoinsPreparation();
         else if (mode == "--queued-prebuilds") ClosingDropsQueuedPrebuilds();
+        else if (mode == "--background-waiter") ClosingReleasesBackgroundWaiters();
         else if (mode == "--compare-helpers") StoppingJoinsCompareHelpers();
         else if (mode == "--draw-committer") ShutdownJoinsDrawCommitter();
         else if (mode == "--shader-cache-writer") ShutdownJoinsShaderCacheWriter();

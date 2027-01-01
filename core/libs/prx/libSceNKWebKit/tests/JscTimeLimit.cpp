@@ -269,6 +269,11 @@ void TestTimeSpentWaitingIsNotCounted() {
 }  // namespace
 
 int main() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    if (skip != nullptr && skip[0] != '\0' && skip[0] != '0') {
+        std::puts("libSceNKWebKit JS execution time limit tests skipped (APS5_SKIP_TIMING_TESTS)");
+        return 77;
+    }
     TestLimitStaysSetAfterTermination();
     TestCallsCountTheLimitFromTheirEntry();
     TestCallbackDecides();

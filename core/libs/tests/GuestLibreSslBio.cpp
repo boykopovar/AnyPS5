@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,6 +19,7 @@
 #include <initializer_list>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -207,6 +209,11 @@ void RequireData(Bio* bio, const std::string& expected) {
     Require(expected.empty() || (bytes && std::memcmp(bytes, expected.data(), expected.size()) == 0), "buffer data bytes");
     Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == static_cast<std::int64_t>(expected.size()), "pending bytes");
     Require(BIO_ctrl_nid_postfix(bio, 2, 0, nullptr) == expected.empty(), "EOF flag");
+}
+
+std::filesystem::path UniqueTempPath(const char* name) {
+    static const std::string prefix = std::to_string(std::random_device{}()) + "-";
+    return std::filesystem::temp_directory_path() / (prefix + name);
 }
 
 void TestWritable() {
@@ -576,7 +583,30 @@ void TestUnsupported() {
     bio->initialized = 1;
     Require(bio->method->write(bio, nullptr, 1) == -1, "reject null raw write source");
     RequireError(0x20fff073);
+    Require(bio->method->write(bio, nullptr, -1) == -1, "null source is checked before a negative raw write size");
+    RequireError(0x20fff073);
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -1) == -1 && (bio->flags & 0xf) == 0 && bio->bytesWritten == 0,
+        "negative raw write on an empty BIO fails and clears retry flags");
+    RequireError(0x07fff041);
+    RequireData(bio, "");
+    Require(BIO_puts_nid_postfix(bio, "abc") == 3, "fill before negative raw writes");
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -4) == -1 && (bio->flags & 0xf) == 0, "negative raw write below the buffered length fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(bio->method->write(bio, "a", std::numeric_limits<int>::min()) == -1, "INT_MIN raw write fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(BIO_write_nid_postfix(bio, "a", -1) == 0, "BIO_write returns 0 for a negative size before dispatch");
+    RequireError(0);
+    RequireData(bio, "abc");
     Require(BIO_free_nid_postfix(bio) == 1, "free after method errors");
+    bio = BIO_new_mem_buf_nid_postfix("ab", 2);
+    Require(bio->method->write(bio, "a", -1) == -1, "read-only is checked before a negative raw write size");
+    RequireError(0x20fff07e);
+    RequireData(bio, "ab");
+    Require(BIO_free_nid_postfix(bio) == 1, "free read-only BIO after negative raw write");
 }
 
 #ifndef ANYPS5_BIO_DYNAMIC
@@ -600,6 +630,45 @@ void TestSslMethod() {
         "unattached get-SSL returns zero without writing its output");
     Require(BIO_ctrl_nid_postfix(bio, 119, 1, nullptr) == 0, "unattached SSL mode returns zero");
     Require(BIO_ctrl_nid_postfix(bio, 126, 0, nullptr) == 0, "unattached renegotiate count returns zero");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, wpending, flush and handshake return zero");
+    RequireError(0);
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_write_nid_postfix(bio, nullptr, 1) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write with null buffer fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, nullptr) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts with null string fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on unattached BIO fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on unattached BIO return zero");
+    char sslOutput[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    bool directReadThrew = false;
+    try { method->read(bio, sslOutput, sizeof(sslOutput)); }
+    catch (const std::invalid_argument& error) { directReadThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directReadThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on unattached BIO throws before clearing flags");
+    bool directWriteThrew = false;
+    try { method->write(bio, "abc", 3); }
+    catch (const std::invalid_argument& error) { directWriteThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directWriteThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on unattached BIO throws before clearing flags");
+    RequireError(0);
+    bio->flags = 0;
+    bio->retryReason = 0;
     bool nullSetThrew = false;
     try { BIO_ctrl_nid_postfix(bio, 109, 0, nullptr); }
     catch (const std::invalid_argument&) { nullSetThrew = true; }
@@ -757,6 +826,26 @@ void TestPkcs12BioReadErrors() {
         && ERR_get_error_nid_postfix() == 0, "uninitialized BIO error precedes ASN.1 read error");
     bio->initialized = 1;
     Require(BIO_free_nid_postfix(bio) == 1, "free empty PKCS12 BIO");
+
+    Bio customBio{};
+    BioMethod customMethod{};
+    customMethod.read = [](Bio* target, char*, int) APS5_VABI -> int {
+        target->bytesRead = 100;
+        return 3;
+    };
+    customBio.method = &customMethod;
+    customBio.initialized = 0;
+    customBio.bytesRead = 5;
+    customBio.callback = [](Bio* target, int operation, const char*, int, std::int64_t, std::int64_t result) APS5_VABI -> std::int64_t {
+        if (operation == 2) target->initialized = 1;
+        if (operation == 0x82) return 0;
+        return result;
+    };
+    ERR_clear_error_nid_postfix();
+    Require(d2i_PKCS12_bio_nid_postfix(&customBio, nullptr) == nullptr, "short custom PKCS12 BIO returns null");
+    Require(customBio.initialized == 1, "callback can initialize BIO before read");
+    Require(customBio.bytesRead == 103, "bytesRead re-read after custom read returns");
+    Require(ERR_get_error_nid_postfix() == headerTooLong && ERR_get_error_nid_postfix() == 0, "short custom read publishes HEADER_TOO_LONG");
 
 }
 
@@ -937,7 +1026,7 @@ void TestFileAndSocket() {
     for (const int closeFlag : {0, 1}) {
         Bio* negative = BIO_new_socket_nid_postfix(-1, closeFlag);
         Require(negative && negative->initialized && negative->number == -1, "socket BIO around a negative descriptor");
-        Require(negative->method && negative->method->type == 0x405, "negative descriptor BIO uses the socket method");
+        Require(negative->method && negative->method->type == 0x505, "negative descriptor BIO uses the socket method");
         Require(BIO_ctrl_nid_postfix(negative, 8, 0, nullptr) == closeFlag, "negative descriptor BIO keeps its close flag");
         char byte = 0;
         Require(negative->method->read(negative, &byte, 1) == -1, "read on a negative descriptor fails");
@@ -949,7 +1038,7 @@ void TestFileAndSocket() {
     Require(BIO_free_nid_postfix(lowest) == 1, "free socket BIO around the lowest descriptor");
     Bio* socket = BIO_new_socket_nid_postfix(42, 0);
     Require(socket && socket->initialized && socket->number == 42, "guest socket BIO descriptor");
-    Require(socket->method && socket->method->type == 0x405, "socket BIO method descriptor");
+    Require(socket->method && socket->method->type == 0x505, "socket BIO method descriptor");
     Require(BIO_ctrl_nid_postfix(socket, 8, 0, nullptr) == 0, "socket BIO no-close flag");
     int descriptor = 0;
     Require(BIO_ctrl_nid_postfix(socket, 105, 0, &descriptor) == 42 && descriptor == 42, "get descriptor control");
@@ -1104,8 +1193,8 @@ void TestPrivateKeyFilenameControl(const std::filesystem::path& path, const std:
 
 void TestPrivateKeyFileErrorPaths() {
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-private-key-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-private-key-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-privatekey-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1173,8 +1262,8 @@ void AddChainFilePriorErrors() {
 }
 
 void TestCertificateChainFileErrorPaths() {
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-chain-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-certificate-chain-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-chainfile-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1251,22 +1340,38 @@ void TestPemReadX509FileWrapper() {
             "empty PEM file frees only the borrowed BIO and keeps the stream open");
     RequireError(0x09fff06c);
 
-    constexpr char record[] = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
-    Require(fwrite_nid_postfix(record, 1, sizeof(record) - 1, &stream) == sizeof(record) - 1,
-            "write a certificate record to the borrowed PEM file");
-    Require(fflush_nid_postfix(&stream) == 0, "flush the certificate record before reading it back");
-    Require(fseek_nid_postfix(&stream, 0, SEEK_SET) == 0, "rewind the certificate record file");
-    bool conversionThrew = false;
-    try {
-        static_cast<void>(PEM_read_X509_nid_postfix(&stream, &output, nullptr, nullptr));
-    } catch (const std::runtime_error&) {
-        conversionThrew = true;
-    }
-    Require(conversionThrew, "a certificate record reaches the unsupported conversion and propagates");
+    constexpr char beginLine[] = "-----BEGIN CERTIFICATE-----\n";
+    Require(fwrite_nid_postfix(beginLine, 1, sizeof(beginLine) - 1, &stream) == sizeof(beginLine) - 1,
+            "write a BEGIN line to the borrowed PEM file");
+    Require(fflush_nid_postfix(&stream) == 0, "flush the BEGIN line before reading it back");
+    Require(fseek_nid_postfix(&stream, 0, SEEK_SET) == 0, "rewind the BEGIN line file");
+    Require(PEM_read_X509_nid_postfix(&stream, &output, nullptr, nullptr) == nullptr,
+            "a BEGIN line with no END line returns null through the reader");
     Require(allocations == 0 && stream.IsOpen() && output == sentinel,
-            "reader exception frees only the borrowed BIO and preserves stream and output");
-    Require(ERR_get_error_nid_postfix() == 0, "the unsupported conversion queues no OpenSSL errors");
-    Require(fclose_nid_postfix(&stream) == 0, "close borrowed PEM file after the reader exception");
+            "a missing END line frees only the borrowed BIO and preserves stream and output");
+    RequireError(0x09fff066);
+    Require(fclose_nid_postfix(&stream) == 0, "close borrowed PEM file after the missing END line");
+
+    std::FILE* undecodable = std::tmpfile();
+    Require(undecodable != nullptr, "open a temporary PEM file holding an undecodable record");
+    FileStream undecodableStream(undecodable);
+    constexpr char record[] = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+    Require(fwrite_nid_postfix(record, 1, sizeof(record) - 1, &undecodableStream) == sizeof(record) - 1,
+            "write a certificate record to the borrowed PEM file");
+    Require(fflush_nid_postfix(&undecodableStream) == 0, "flush the certificate record before reading it back");
+    Require(fseek_nid_postfix(&undecodableStream, 0, SEEK_SET) == 0, "rewind the certificate record file");
+    LibreSslX509* decoded = nullptr;
+    Require(PEM_read_X509_nid_postfix(&undecodableStream, &decoded, nullptr, nullptr) == nullptr,
+            "a record that is not a certificate returns null through the reader");
+    Require(allocations == 0 && undecodableStream.IsOpen() && output == sentinel,
+            "an undecodable record frees only the borrowed BIO and preserves stream and output");
+    Require(ERR_get_error_nid_postfix() == 0x0dfff07b, "the record header queues the ASN1 header reason");
+    Require(ERR_get_error_nid_postfix() == 0x0dfff066, "the record header queues the ASN1 object reason");
+    Require(ERR_get_error_nid_postfix() == 0x0dfff03a, "the record header queues the nested ASN1 reason");
+    Require(ERR_get_error_nid_postfix() == 0x09fff00d, "the undecodable record queues the PEM ASN1 reason");
+    Require(ERR_get_error_nid_postfix() == 0, "the undecodable record queues no further error");
+    Require(decoded == nullptr, "the undecodable record leaves the output null");
+    Require(fclose_nid_postfix(&undecodableStream) == 0, "close borrowed PEM file after the undecodable record");
 }
 
 std::uint64_t ErrorCode(int library, int reason) {
@@ -1287,7 +1392,7 @@ void TestCertificateFileLoadPaths() {
     constexpr int BioControlSetFilename = 108;
     constexpr int BioClose = 0x01;
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-test.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-test.pem");
     const auto directory = path.parent_path().string();
     AddPathAlias_nid_no_patch("/anyps5-cert-test", directory.c_str());
     const std::string filename = "/anyps5-cert-test/" + path.filename().string();
@@ -1363,12 +1468,55 @@ void TestCertificateFileLoadPaths() {
 }
 #endif
 
+#ifndef ANYPS5_BIO_DYNAMIC
+int APS5_VABI ShortWrite(LibreSsl::Bio*, const char*, int size) {
+    return size > 0 ? 1 : 0;
+}
+
+int APS5_VABI InitShort(LibreSsl::Bio* bio) {
+    bio->initialized = 1;
+    return 1;
+}
+
+void TestPrintfShortWrite() {
+    LibreSsl::BioMethod method{};
+    method.name = "short";
+    method.write = ShortWrite;
+    method.create = InitShort;
+    Bio* bio = BIO_new_nid_postfix(&method);
+    Require(bio != nullptr, "new short-write BIO");
+    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 3, "BIO_printf returns the formatted length on a short write");
+    Require(bio->bytesWritten == 1, "a short write counts the bytes it wrote");
+    Require(BIO_free_nid_postfix(bio) == 1, "free short-write BIO");
+}
+
+void TestPrintf() {
+    Bio* bio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(bio != nullptr, "new memory BIO for BIO_printf");
+    Require(BIO_printf_nid_postfix(bio, "%s-%d", "ab", 42) == 5, "BIO_printf returns the formatted length");
+    RequireData(bio, "ab-42");
+    Require(BIO_printf_nid_postfix(bio, "%0600d", 7) == 600, "BIO_printf output longer than the stack buffer");
+    RequireData(bio, "ab-42" + std::string(599, '0') + "7");
+    Require(BIO_printf_nid_postfix(bio, "") == 0, "BIO_printf empty format writes nothing");
+    Require(BIO_free_nid_postfix(bio) == 1, "free BIO_printf BIO");
+
+    Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
+    Require(readOnly != nullptr, "read-only memory BIO for BIO_printf");
+    Require(BIO_printf_nid_postfix(readOnly, "y") == 1, "BIO_printf returns the formatted length on a read-only BIO");
+    RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(readOnly, "%0600d", 7) == 600, "BIO_printf returns the length of long output on a read-only BIO");
+    RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(nullptr, "%s", "abc") == 3, "BIO_printf returns the formatted length for a null BIO");
+    Require(BIO_free_nid_postfix(readOnly) == 1, "free read-only BIO_printf BIO");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
 #ifdef ANYPS5_BIO_DYNAMIC
     Require(argc == 2, "patched BIO test needs the libraries directory");
-    InitializePatched(std::filesystem::absolute(argv[1]));
+    InitializePatched(std::filesystem::absolute(ArgumentPath(argv, 1)));
 #else
     static_cast<void>(argc);
     static_cast<void>(argv);
@@ -1392,6 +1540,8 @@ int main(int argc, char** argv) {
     TestCertificateChainFileErrorPaths();
     TestPemReadX509FileWrapper();
     TestCertificateFileLoadPaths();
+    TestPrintf();
+    TestPrintfShortWrite();
 #endif
     Require(allocations == 0, "BIO tests leaked guest heap storage");
     Require(ERR_get_error_nid_postfix() == 0, "BIO tests left an unexpected error");

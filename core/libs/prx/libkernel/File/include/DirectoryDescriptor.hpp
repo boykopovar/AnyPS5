@@ -18,12 +18,15 @@ extern "C" std::int64_t APS5_VABI SeekDirectoryDescriptorCallback_nid_no_patch(i
 extern "C" int OpenInDirectory_nid_no_patch(int directory, const char* path, int flags, std::uint16_t mode);
 extern "C" int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow);
 extern "C" int ChmodNative_nid_no_patch(const std::filesystem::path& native, int mode);
+extern "C" int ChmodNativeLink_nid_no_patch(const std::filesystem::path& native, int mode);
 
 namespace File {
 
 int OpenDirectoryDescriptor(const std::filesystem::path& path);
 bool IsDirectoryDescriptor(int fd);
 bool IsVirtualDirectoryDescriptor(int fd);
+bool IsArchiveOnlyDirectoryDescriptor(int fd);
+int LockAppArchiveEntry(int fd, int operation);
 bool IsNativeDirectoryDescriptor(int fd);
 std::optional<std::filesystem::path> DirectoryDescriptorPath(int fd);
 void ForgetDirectoryDescriptor(int fd);

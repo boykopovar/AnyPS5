@@ -4,6 +4,7 @@ import copy
 from functools import lru_cache
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -49,6 +50,45 @@ def pr(title="fix: x", body="", labels=()):
 
 
 class LabelPlanJsonTests(unittest.TestCase):
+    def test_invalid_comment_marker_counts_fail_the_json_plan(self):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [
+            {"name": pr_labels.PERF_LABEL}, {"name": pr_labels.MISSING_LABEL}], "state": "open"}
+        for response in ("", "-1", "0\nnope"):
+            with self.subTest(response=response):
+                def gh(*args):
+                    if args == ("api", "repos/test/repo/pulls/42"):
+                        return json.dumps(data)
+                    if args[:2] == ("api", "--paginate"):
+                        return response
+                    raise AssertionError(args)
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.object(pr_labels, "repository", return_value="test/repo"), patch.object(pr_labels, "gh", side_effect=gh), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    self.assertEqual(pr_labels.main(["--pr", "42", "--dry-run", "--json"]), 1)
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["failed"], [42])
+                self.assertIn("error", plan["plans"][0])
+                self.assertNotIn("comment_marker", plan["plans"][0])
+                self.assertIn("cannot label #42", errors.getvalue())
+
+
+    def test_marker_counts_on_separate_pages_suppress_a_repeat_comment(self):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [
+            {"name": pr_labels.PERF_LABEL}, {"name": pr_labels.MISSING_LABEL}], "state": "open"}
+        def gh(*args):
+            if args == ("api", "repos/test/repo/pulls/42"):
+                return json.dumps(data)
+            if args[:2] == ("api", "--paginate"):
+                return "0\n1"
+            raise AssertionError(args)
+        output = io.StringIO()
+        with patch.object(pr_labels, "repository", return_value="test/repo"), patch.object(pr_labels, "gh", side_effect=gh), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pr_labels.main(["--pr", "42", "--dry-run", "--json"]), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["failed"], [])
+        self.assertIsNone(plan["plans"][0]["comment_marker"])
+
     def test_batch_error_is_reported_and_later_items_continue(self):
         import subprocess
         records = [{"number": n, "title": "fix(core): example", "body": "", "labels": [], "state": "open"} for n in (1, 2)]
@@ -66,6 +106,28 @@ class LabelPlanJsonTests(unittest.TestCase):
         self.assertEqual(len(data["plans"]), 2)
         self.assertEqual(data["plans"][0]["error"], "read failed")
         self.assertEqual(run.call_count, 2)
+
+    def test_nonpositive_pr_numbers_are_rejected_without_lookup(self):
+        for number in ("0", "-2"):
+            with self.subTest(number=number):
+                errors = io.StringIO()
+                with patch.object(pr_labels, "repository") as repo, patch.object(pr_labels, "gh") as gh, \
+                        contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    pr_labels.main(["--pr", number, "--dry-run"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--pr must be positive", errors.getvalue())
+                repo.assert_not_called()
+                gh.assert_not_called()
+
+    def test_base_with_pr_is_rejected_before_access(self):
+        errors = io.StringIO()
+        with patch.object(pr_labels, "repository") as repo, patch.object(pr_labels, "gh") as gh, \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            pr_labels.main(["--pr", "42", "--base", "main", "--dry-run"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--base is only used with --all", errors.getvalue())
+        repo.assert_not_called()
+        gh.assert_not_called()
 
     def test_json_requires_dry_run_before_any_access(self):
         with patch.object(pr_labels, "gh", side_effect=AssertionError("unexpected access")), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
@@ -90,6 +152,25 @@ class LabelPlanJsonTests(unittest.TestCase):
         self.assertEqual(row["remove"], [])
         self.assertEqual(row["comment_marker"], pr_labels.MARKER)
         self.assertEqual(len(calls), 2)
+
+    def test_unblocks_plan_only_reads_standalone_fields(self):
+        bodies = (
+            ("This describes Unblocks: PPSA01325 #3232", []),
+            ("NotAnUnblocks: PPSA01325 #3232", []),
+            ("> Unblocks: PPSA01325 #3232", []),
+            ("    Unblocks: PPSA01325 #3232", []),
+            ("Details\r\nUnblocks: PPSA01325 #3232", [pr_labels.UNBLOCKS_LABEL]),
+            ("- Unblocks: PPSA01325 #3232", [pr_labels.UNBLOCKS_LABEL]),
+        )
+        for body, add in bodies:
+            with self.subTest(body=body):
+                output = io.StringIO()
+                with patch.object(pr_labels, "repository", return_value="test/repo"), \
+                        patch.object(pr_labels, "gh", return_value=json.dumps(pr(body=body))) as api, \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(pr_labels.main(["--pr", "7", "--dry-run", "--json"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["plans"][0]["add"], add)
+                api.assert_called_once_with("api", "repos/test/repo/pulls/7")
 
     def test_plan_rows_match_the_text_plan(self):
         body = "Unblocks: PPSA01325"
@@ -507,11 +588,23 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep_mock.assert_called_once_with(0.01)
 
+
+    def test_gh_retries_on_explicit_status_marker(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="status: 503")
+        success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")
+        with patch.object(pr_labels.subprocess, "run", side_effect=[failed, success]) as run, \
+                patch.object(pr_labels.time, "sleep") as sleep_mock:
+            self.assertEqual(pr_labels.gh("test", delay=0.01), "success\n")
+        self.assertEqual(run.call_count, 2)
+        sleep_mock.assert_called_once_with(0.01)
+
     def test_gh_retries_broken_responses_and_connection_timeouts(self):
         for message in ("stream error: stream ID 1; CANCEL; received from peer", "unexpected EOF",
                         "connectex: A connection attempt failed because the connected party "
                         "did not properly respond after a period of time",
-                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout'):
+                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout',
+                        'wsarecv: An existing connection was forcibly closed by the remote host.',
+                        'wsarecv: An established connection was aborted by the software in your host machine.'):
             with self.subTest(message=message):
                 failed = subprocess.CompletedProcess([], 1, stdout="", stderr=message)
                 success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")
@@ -526,7 +619,7 @@ class MainTests(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found for /repos/owner/repo/pulls/15003")
 
         with patch.object(pr_labels.subprocess, "run", side_effect=fake_run), \
                 patch.object(pr_labels.time, "sleep") as sleep_mock:
@@ -589,6 +682,215 @@ class PageDecodeTests(unittest.TestCase):
     def test_decode_pages_refuses_output_with_no_pages(self):
         with self.assertRaisesRegex(Exception, 'no JSON pages'):
             pr_labels.decode_pages('  ')
+
+
+class DefaultBaseBranchTests(unittest.TestCase):
+    def test_blank_explicit_base_is_rejected_before_repository_lookup(self):
+        for base in ("", "   ", "\t"):
+            with self.subTest(base=base):
+                errors = io.StringIO()
+                with patch.object(pr_labels, "repository") as repository, patch.object(pr_labels, "gh") as gh, \
+                        contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    pr_labels.main(["--all", "--base", base, "--dry-run"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--base must not be empty", errors.getvalue())
+                repository.assert_not_called()
+                gh.assert_not_called()
+
+
+    def test_explicit_slash_base_is_trimmed_and_url_encoded(self):
+        calls = []
+        def fake_gh(*args):
+            calls.append(args)
+            return "[]"
+        with patch.object(pr_labels, "repository", return_value="example/repo"), patch.object(pr_labels, "gh", side_effect=fake_gh), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_labels.main(["--all", "--base", " release/next ", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release%2Fnext&per_page=100")])
+
+
+    def test_explicit_base_overrides_default_branch(self):
+        calls = []
+
+        def fake_gh(*args):
+            calls.append(args)
+            return "[]"
+
+        output = io.StringIO()
+        with patch.object(pr_labels, "repository", return_value="example/repo"), \
+                patch.object(pr_labels, "gh", side_effect=fake_gh), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(pr_labels.main(["--all", "--base", "release", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release&per_page=100")])
+
+    def test_default_base_branch_uses_env_or_remote_head(self):
+        with patch.dict(pr_labels.os.environ, {"PR_LABELS_BASE": "refs/heads/release"}, clear=False):
+            self.assertEqual(pr_labels.default_base_branch(), "release")
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0, stdout="refs/remotes/origin/release\n", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "release")
+
+    def test_default_base_branch_falls_back_to_main(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 1, stdout="", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "main")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(pr_labels.default_base_branch(), "main")
+
+    def test_default_base_branch_matches_target_repository_remote(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\nupstream\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                urls = {
+                    "origin": "https://github.com/owner/fork.git\n",
+                    "upstream": "git@github.com:other/repo.git\n",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=urls[cmd[3]], stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                refs = {
+                    "refs/remotes/origin/HEAD": "refs/remotes/origin/main\n",
+                    "refs/remotes/upstream/HEAD": "refs/remotes/upstream/release\n",
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=refs[cmd[3]], stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True), \
+                patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
+            self.assertEqual(pr_labels.default_base_branch("other/repo"), "release")
+            self.assertEqual(pr_labels.default_base_branch("unmatched/repo"), "main")
+
+    def test_default_base_branch_prefers_advertised_remote_head_and_handles_missing_git(self):
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ssh://git@github.com:22/owner/fork.git\n", stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                self.assertEqual(kwargs.get("timeout"), pr_labels.REMOTE_HEAD_TIMEOUT)
+                return subprocess.CompletedProcess(cmd, 0, stdout="ref: refs/heads/trunk\tHEAD\nabcd\tHEAD\n", stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        def timeout_run(cmd, **_kwargs):
+            if cmd[:2] == ["git", "remote"] and len(cmd) == 2:
+                return subprocess.CompletedProcess(cmd, 0, stdout="origin\n", stderr="")
+            if cmd[:3] == ["git", "remote", "get-url"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="ssh://git@github.com:22/owner/fork.git\n", stderr="")
+            if cmd[:3] == ["git", "ls-remote", "--symref"]:
+                raise subprocess.TimeoutExpired(cmd, pr_labels.REMOTE_HEAD_TIMEOUT)
+            if cmd[:3] == ["git", "symbolic-ref", "--quiet"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="refs/remotes/origin/cached\n", stderr="")
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with patch.dict(pr_labels.os.environ, clean_env, clear=True):
+            with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "trunk")
+            with patch.object(pr_labels.subprocess, "run", side_effect=timeout_run):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "cached")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
+
+    def test_advertised_remote_head_uses_file_backed_stdout_without_pipes(self):
+        def fake_run(cmd, **kwargs):
+            self.assertNotIn("capture_output", kwargs)
+            self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertIs(kwargs.get("stderr"), subprocess.DEVNULL)
+            stdout_file = kwargs.get("stdout")
+            self.assertIsNotNone(stdout_file)
+            self.assertNotEqual(stdout_file, subprocess.PIPE)
+            stdout_file.fileno()
+            stdout_file.write(b"ref: refs/heads/release\tHEAD\n1234\tHEAD\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+
+        with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels._advertised_remote_head_branch("origin"), "release")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, argv):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [], "state": "open"}
+
+        def gh(*args):
+            if args == ("api", "repos/test/repo/pulls/42"):
+                return json.dumps(data)
+            if args[:2] == ("api", "--paginate"):
+                return "0"
+            raise AssertionError(args)
+
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with patch.object(pr_labels, "repository", return_value="test/repo"), \
+                    patch.object(pr_labels, "gh", side_effect=gh), \
+                    patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                code = pr_labels.main(list(argv))
+            return code, errors.getvalue()
+        finally:
+            stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for argv in (["--pr", "42", "--dry-run"], ["--pr", "42", "--dry-run", "--json"]):
+            with self.subTest(argv=argv):
+                code, errors = self.run_closed(argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pr_labels.sys.stdout
+        try:
+            pr_labels.sys.stdout = None
+            pr_labels.write_stdout("output")
+        finally:
+            pr_labels.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pr_labels.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pr_labels.sys.stdout = broken
+            with patch.object(pr_labels.os, "open", side_effect=OSError(24, "too many open files")):
+                pr_labels.write_stdout("output")
+            self.assertIsNot(pr_labels.sys.stdout, broken)
+            pr_labels.sys.stdout.flush()
+        finally:
+            pr_labels.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pr_labels.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pr_labels.sys.stdout = broken
+            with patch.object(pr_labels.os, "open", return_value=devnull), \
+                    patch.object(pr_labels.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pr_labels.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pr_labels.sys.stdout, broken)
+            pr_labels.sys.stdout.flush()
+        finally:
+            pr_labels.sys.stdout = original
 
 
 if __name__ == "__main__":

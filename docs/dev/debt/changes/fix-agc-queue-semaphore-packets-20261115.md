@@ -1,0 +1,5 @@
+# libSceAgc
+
+## change [sceAgcAcbMemSemaphore, sceAgcDcbMemSemaphore]
+
+- [sceAgcAcbMemSemaphore, sceAgcDcbMemSemaphore](../../../core/libs/prx/libSceAgc/Acb/src/Sync.cpp) (libSceAgc) - valid signal/wait packet envelopes and allocation-callback behavior follow PPSA06652's bundled compatibility module at 0x1D80 and 0x7CE0. A PS5 (firmware 11.60, payload process, [two runs](https://github.com/boykopovar/AnyPS5/pull/20405#issuecomment-7422491918)) wrote the same packets, user-data markers included, for 64 calls that vary the address, `waitForMailbox`, `signalType` and the operation; the callback, a full or malformed buffer and execution were not measured. The raw operation byte also selects marker/padding paths before its low three bits reach the semaphore control. The driver still refuses unsupported operations and mailbox waits when executing the packet. Malformed command buffers and exhausted buffers without a callback use host validation rather than reproducing undefined faults in the reference.

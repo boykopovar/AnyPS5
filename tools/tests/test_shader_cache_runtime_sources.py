@@ -69,7 +69,6 @@ set(CMAKE_CXX_STANDARD_COMPUTED_DEFAULT 17)
 set(CMAKE_CXX_EXTENSIONS_COMPUTED_DEFAULT ON)
 set(CMAKE_CXX_COMPILE_FEATURES cxx_std_20)
 project(ShaderCacheSourceFixture LANGUAGES CXX)
-set(CMAKE_BUILD_TYPE Release)
 set(ANYPS5_ENABLE_SPIRV_TOOLS {mode})
 set(ANYPS5_USE_SYSTEM_DEPS ON)
 set(ANYPS5_SYSTEM_DEPS_STAMP fixture)
@@ -82,21 +81,24 @@ include("${{CMAKE_CURRENT_SOURCE_DIR}}/core/shader/recompiler/CMakeLists.txt")
 add_shader_recompiler(shader_recompiler_probe fixture_runtime GUARD_SOURCES "${{CMAKE_CURRENT_SOURCE_DIR}}/driver.cpp")
 get_target_property(runtimeSources shader_recompiler_probe SOURCES)
 list(JOIN runtimeSources "\\n" runtimeSources)
-file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources.txt" "${{runtimeSources}}\\n")
+file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.txt" CONTENT "${{runtimeSources}}\\n")
 ''', encoding='utf-8')
         self.configure()
 
-    def configure(self, flags=''):
-        result = subprocess.run([CMAKE, '-S', str(self.root), '-B', str(self.build), '-G', 'Ninja', f'-DCMAKE_CXX_FLAGS={flags}'],
+    def cmake_configure(self, build, generator, *options):
+        result = subprocess.run([CMAKE, '-S', str(self.root), '-B', str(build), '-G', generator, *options],
                                 capture_output=True, encoding='utf-8', errors='replace', timeout=120)
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
         if (self.root / 'compiler-invoked').exists():
             raise AssertionError('The generator fixture invoked a compiler: ' + (self.root / 'compiler-invoked').read_text(encoding='utf-8'))
+
+    def configure(self, flags=''):
+        self.cmake_configure(self.build, 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_CXX_FLAGS={flags}')
         self.generated = self.build / 'shader_recompiler_probe_generated'
         self.listing = self.generated / 'sources.txt'
         ninja = (self.build / 'build.ninja').read_text(encoding=select_tests.Build(self.build).encoding)
-        command = next(line for line in ninja.splitlines() if line.startswith('  COMMAND = ') and 'ShaderCacheVersion.cmake' in line)
+        command = next(line for line in ninja.splitlines() if line.startswith('  COMMAND = ') and 'ShaderCacheVersion.cmake' in line and '-DEXTRA=' in line)
         self.extra = re.search(r'"-DEXTRA=([^"]*)"', command).group(1)
         self.compiled = []
         for line in ninja.splitlines():
@@ -130,6 +132,26 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='shader_cache_sources_')
         self.addCleanup(temporary.cleanup)
         return Fixture(Path(temporary.name), spirv_tools)
+
+    def test_driver_edit_checks_guard_without_regenerating_version(self):
+        fixture = self.fixture()
+        output = fixture.generated / 'ShaderCacheVersion.cpp'
+        command = [CMAKE, '--build', str(fixture.build), '--target',
+                   output.relative_to(fixture.build).as_posix(), 'shader_recompiler_probe_cache_guard']
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        stamp = fixture.generated / 'guard.stamp'
+        self.assertTrue(stamp.is_file())
+        fixture.version()
+        self.assertEqual(output.read_bytes(), (fixture.build / 'probe-version-1.cpp').read_bytes())
+        fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
+        result = subprocess.run([CMAKE, '--build', str(fixture.build), '--target', 'shader_recompiler_probe'],
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('has not been reviewed', result.stdout + result.stderr)
+        self.assertFalse((fixture.root / 'compiler-invoked').exists())
+        self.assertNotIn('Hashing the shader recompiler sources', result.stdout)
+        fixture.guard.write_text('int fixed;\n', encoding='utf-8')
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
 
     def test_compiler_metadata_queries_and_compilation_guard(self):
         fixture = self.fixture()
@@ -165,11 +187,11 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         for enabled in (False, True):
             with self.subTest(spirv_tools=enabled):
                 fixture = self.fixture(enabled)
-                generated = fixture.generated / 'ShaderCacheVersion.cpp'
-                selected = {Path(line) for line in (fixture.build / 'runtime-sources.txt').read_text(encoding='utf-8').splitlines()}
+                generated = {fixture.generated / 'ShaderCacheVersion.cpp', fixture.generated / 'RequestFieldTable.cpp'}
+                selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
                 self.assertEqual(set(fixture.compiled), selected)
-                self.assertNotIn(generated, fixture.sources())
-                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
+                self.assertTrue(generated.isdisjoint(fixture.sources()))
+                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - generated)
                 self.assertIn(fixture.recompiler / 'tests/DummyShaders.cpp', fixture.sources())
                 self.assertEqual(fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp' in fixture.sources(), enabled)
                 fixture.version()
@@ -247,6 +269,32 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
         self.assertIn('has not been reviewed', fixture.version(False))
 
+    def test_multi_config_builds_separate_versions(self):
+        fixture = self.fixture()
+        build = fixture.root / 'multi-config'
+        debug_flags = '-DCMAKE_CXX_FLAGS_DEBUG="-DSHADER_CACHE_HEADER=<vector>"'
+        fixture.cmake_configure(build, 'Ninja Multi-Config', '-DCMAKE_CONFIGURATION_TYPES=Debug;Release',
+                                f'{debug_flags} -DSHADER_CACHE_FIXTURE=1',
+                                '-DCMAKE_CXX_FLAGS_RELEASE=-DSHADER_CACHE_FIXTURE=2')
+
+        def build_version(configuration):
+            sources = (build / f'runtime-sources-{configuration}.txt').read_text(encoding='utf-8').splitlines()
+            output = next(Path(source) for source in sources if Path(source).name == 'ShaderCacheVersion.cpp')
+            result = subprocess.run([CMAKE, '--build', str(build), '--config', configuration,
+                                     '--target', output.relative_to(build).as_posix()],
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            version = re.search(r'SourceVersion = 0x([0-9a-f]+)ull', output.read_text(encoding='utf-8')).group(1)
+            return output, version
+
+        debug_output, debug_version = build_version('Debug')
+        release_output, release_version = build_version('Release')
+        self.assertNotEqual(debug_version, release_version)
+        self.assertNotEqual(debug_output, release_output)
+        fixture.cmake_configure(build, 'Ninja Multi-Config', f'{debug_flags} -DSHADER_CACHE_FIXTURE=3')
+        self.assertNotEqual(build_version('Debug')[1], debug_version)
+        self.assertEqual(build_version('Release')[1], release_version)
+
 
 def iter_test_cases(suite):
     for test in suite:
@@ -270,6 +318,14 @@ class ShardTests(unittest.TestCase):
             with self.subTest(count=count):
                 sharded = [test.id() for index in range(count) for test in iter_test_cases(shard_suite(index, count))]
                 self.assertEqual(sorted(sharded), discovered)
+
+    def test_registered_shard_count_gives_each_case_its_own_shard(self):
+        discovered = list(iter_test_cases(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+        registered = re.findall(r'^    def test_', Path(__file__).read_text(encoding='utf-8'), re.M)
+        self.assertEqual(len(registered), len(discovered))
+        for index in range(len(registered)):
+            with self.subTest(index=index):
+                self.assertEqual(len(list(iter_test_cases(shard_suite(index, len(registered))))), 1)
 
     def test_invalid_shard_is_rejected(self):
         for index, count in ((0, 0), (-1, 2), (2, 2)):

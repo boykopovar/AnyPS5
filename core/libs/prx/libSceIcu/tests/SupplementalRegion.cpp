@@ -3,6 +3,7 @@
 #include "ucmndata.h"
 #include "udataswp.h"
 #include "uresdata.h"
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -12,6 +13,16 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #undef uloc_canonicalize
 #undef uloc_getCountry
@@ -100,6 +111,88 @@ void RequireThrows(TCall call, const std::string& message) {
     Require(false, message);
 }
 
+template <typename TCall>
+void RequireInvalidArgument(TCall call, const std::string& message) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false, message);
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "VirtualAlloc");
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0, "VirtualProtect readonly");
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0, "VirtualProtect guard");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "mmap");
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0, "mprotect readonly");
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "mprotect guard");
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void CheckGuardedPointers() {
+    GuardedPages pages;
+    auto* guardText = reinterpret_cast<const char*>(pages.Guard());
+    auto* guardRegion = reinterpret_cast<char*>(pages.Guard());
+    auto* roRegion = reinterpret_cast<char*>(pages.ReadOnly());
+    auto* straddlingRegion = reinterpret_cast<char*>(pages.Guard() - 2);
+    auto* guardStatus = reinterpret_cast<std::int32_t*>(pages.Guard());
+    auto* straddlingStatus = reinterpret_cast<std::int32_t*>(pages.Guard() - 2);
+    auto* roStatus = reinterpret_cast<std::int32_t*>(pages.ReadOnly());
+    unsigned char* unterminated = pages.Guard() - 5;
+    std::memcpy(unterminated, "en_US", 5);
+
+    char out[8];
+    std::memset(out, 'x', sizeof(out));
+    std::int32_t status = ZeroError;
+
+    errno = EAGAIN;
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix(guardText, 0, out, 8, &status); }, "guard locale");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix(reinterpret_cast<const char*>(unterminated), 0, out, 8, &status); }, "unterminated locale");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, guardRegion, 8, &status); }, "guard region");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, roRegion, 8, &status); }, "readonly region");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, straddlingRegion, 8, &status); }, "straddling region");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, out, 8, guardStatus); }, "guard status");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, out, 8, straddlingStatus); }, "straddling status");
+    RequireInvalidArgument([&] { ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, out, 2, roStatus); }, "readonly status leaves region untouched");
+    Require(errno == EAGAIN && status == ZeroError && out[0] == 'x' && out[1] == 'x', "guarded rejections preserve errno, status, and output");
+
+    unsigned char* boundaryLocale = pages.Guard() - 6;
+    std::memcpy(boundaryLocale, "en_US", 6);
+    Require(ulocimp_getRegionForSupplementalData_nid_postfix(reinterpret_cast<const char*>(boundaryLocale), 0, out, 8, &status) == 2 &&
+            status == ZeroError && std::string(out) == "US" && errno == EAGAIN,
+            "boundary-terminated locale works");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -111,20 +204,13 @@ int main(int argc, char** argv) {
     const std::string overflows = LongLocale(157);
     Require(CanonicalLength(fits.c_str()) == 156, "the 156-byte locale has the wrong canonical length");
     Require(CanonicalLength(overflows.c_str()) == 157, "the 157-byte locale has the wrong canonical length");
-    if (likelyData) {
-        RequireRegion("en", true, "US");
-        RequireRegion("zh_Hant", true, "TW");
-        RequireRegion("sr_Cyrl", true, "RS");
-        RequireRegion("und", true, "US");
-        RequireRegion("en@rg=frxxxx", true, "US");
-        RequireRegion(fits.c_str(), true, "US");
-        RequireRegion(overflows.c_str(), true, "");
-    } else {
-        for (const char* locale : {"en", "zh_Hant", "sr_Cyrl", "und", "en@rg=frxxxx", fits.c_str()})
-            RequireThrows([&] { Region(locale, true); },
-                          std::string(locale) + " inferred a region without the likely subtags data");
-        RequireRegion(overflows.c_str(), true, "");
-    }
+    RequireRegion("en", true, "US");
+    RequireRegion("zh_Hant", true, "TW");
+    RequireRegion("sr_Cyrl", true, "RS");
+    RequireRegion("und", true, "US");
+    RequireRegion("en@rg=frxxxx", true, "US");
+    RequireRegion(fits.c_str(), true, "US");
+    RequireRegion(overflows.c_str(), true, "");
     RequireRegion(fits.c_str(), false, "");
     RequireRegion("en_US", false, "US");
     RequireRegion("en_US", true, "US");
@@ -231,5 +317,6 @@ int main(int argc, char** argv) {
             ulocimp_getRegionForSupplementalData_nid_postfix("en_US", 0, buffer, -1, &error);
         },
         "a negative capacity did not throw");
+    CheckGuardedPointers();
     return 0;
 }

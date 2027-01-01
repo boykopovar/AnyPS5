@@ -1,0 +1,13 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_writable_watch_tests ${LIBS_INCLUDE_DIR}/tests/GuestWritableWatch.cpp)
+    target_include_directories(guest_writable_watch_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_writable_watch_tests PRIVATE libc)
+    configure_windows_unwind(guest_writable_watch_tests)
+    configure_macos_unwind(guest_writable_watch_tests)
+    add_test(NAME guest_writable_watch COMMAND guest_writable_watch_tests)
+    set_tests_properties(guest_writable_watch PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(guest_writable_watch PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

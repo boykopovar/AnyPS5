@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -8,8 +9,10 @@
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -193,16 +196,16 @@ std::optional<DccKeys> MemoizedKeys(std::uint64_t begin, std::uint64_t end) {
     auto* recorder = MemoRecorder(memo);
     for (auto it = memo.entries.begin(); it != memo.entries.end(); ++it) {
         if (it->begin > begin || it->end < end) continue;
-        const auto bytes = static_cast<std::size_t>(it->end - it->begin);
+        const auto bytes = static_cast<std::size_t>(end - begin);
         bool pending = false;
         if (recorder != nullptr) {
             if (GuestMemory::GpuMutex().HeldByThisThread()) {
                 // The open batch is never signaled (also with APS5_NO_SYNC_THROUGH, where the info
                 // carries the open flag with the newest in-flight batch's fence state).
-                const auto info = recorder->DescribePendingWrite(it->begin, bytes);
+                const auto info = recorder->DescribePendingWrite(begin, bytes);
                 pending = info.has_value() && !info->signaled;
             } else {
-                pending = Recorder::SnapshotWriteOverlaps(it->begin, bytes);
+                pending = Recorder::SnapshotWriteOverlaps(begin, bytes);
             }
         }
         if (!pending) {
@@ -251,7 +254,7 @@ bool StoreUncompressedOnGpu(const Context& context, Recorder& recorder, std::uin
     if (AnyShadowedOverlaps(begin, count)) PublishShadow(begin, count, PublishScope::PartialUnits, PublishReason::Keys);
     // Queued on the open batch and recorded with the batch's other key stores as one run (or before
     // a later command writing the keys; see Recorder::QueueKeyStore).
-    recorder.QueueKeyStore(import->buffer, first, last, std::move(seed), begin, begin + count);
+    recorder.QueueKeyStore(import->buffer, first, last, std::move(seed), begin, begin + count, import->address != 0 ? HostImportDeviceAddress(*import, begin) : 0);
     recorder.NotePendingFill(begin, count, 0xff);
     GuestMemory::MarkWritten(begin, count);
     // After the note: an unlocked memo lookup drops an entry the snapshot does not cover yet. The
@@ -298,10 +301,16 @@ struct LandedKeys {
     bool unknown = false;
 };
 
+bool memoryShows(DccKeys keys, std::uint64_t begin, std::size_t count) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(begin);
+    return ByteKeys(bytes[0]) == keys && AllKeysEqual(bytes + 1, count - 1, bytes[0]);
+}
+
 LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin, std::size_t count) {
     auto writes = recorder.PendingWritesOver(begin, count);
     std::sort(writes.begin(), writes.end(), [](const Recorder::PendingWrite& a, const Recorder::PendingWrite& b) { return a.note > b.note; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> unwritten{{begin, begin + count}};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
     LandedKeys landed;
     const auto see = [&](int key) {
         if (landed.value < 0) landed.value = key;
@@ -311,13 +320,15 @@ LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin,
         if (landed.mixed || unwritten.empty()) break;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> rest;
         bool covered = false;
+        const bool known = write.value >= 0 || write.word >= 0;
         for (const auto& [from, to] : unwritten) {
             if (write.end <= from || to <= write.begin) {
                 rest.emplace_back(from, to);
                 continue;
             }
             covered = true;
-            if (write.value < 0 && write.word >= 0) {
+            if (known && write.finished) stored.emplace_back(std::max(from, write.begin), std::min(to, write.end));
+            else if (known && write.value < 0) {
                 const auto first = std::max(from, write.begin);
                 const auto last = std::min(std::min(to, write.end), first + 4u);
                 for (auto byte = first; byte < last; ++byte) see(static_cast<int>((static_cast<std::uint64_t>(write.word) >> (8u * ((byte - write.begin) % 4u))) & 0xffu));
@@ -327,10 +338,11 @@ LandedKeys KeysAfterPendingWrites(const Recorder& recorder, std::uint64_t begin,
         }
         unwritten = std::move(rest);
         if (!covered) continue;
-        if (write.value >= 0) see(write.value);
-        else if (write.word < 0) landed.unknown = true;
+        if (!known) landed.unknown = true;
+        else if (write.value >= 0 && !write.finished) see(write.value);
     }
-    for (const auto& [from, to] : unwritten) {
+    stored.insert(stored.end(), unwritten.begin(), unwritten.end());
+    for (const auto& [from, to] : stored) {
         if (landed.mixed) break;
         const auto* keys = reinterpret_cast<const std::uint8_t*>(from);
         if (AllKeysEqual(keys + 1, static_cast<std::size_t>(to - from) - 1, keys[0])) see(keys[0]);
@@ -358,8 +370,10 @@ std::optional<DccKeys> PendingStoreKeys(Recorder& recorder, std::uint64_t begin,
         PublishShadow(begin, count, PublishScope::Whole, PublishReason::Keys);
         if (AnyShadowedOverlaps(begin, count)) return std::nullopt;
     }
-    if (note != 0 && recorder.NewestWriteNote(begin, count) == note) return keys;
+    const bool newest = note != 0 && recorder.NewestWriteNote(begin, count) == note;
+    if (newest && !recorder.PendingWriteSettled(begin, count)) return keys;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), count)) return std::nullopt;
+    if (newest && memoryShows(keys, begin, count)) return keys;
     const auto landed = KeysAfterPendingWrites(recorder, begin, count);
     if (landed.mixed) return DccKeys::Mixed;
     if (landed.unknown || landed.value < 0) return std::nullopt;
@@ -392,7 +406,9 @@ struct Layout {
 bool LayoutFor(VkFormat format, Layout& layout) {
     switch (format) {
         case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: layout = {1, {8}, Kind::Unorm}; return true;
+        case VK_FORMAT_R8_SNORM: layout = {1, {8}, Kind::Snorm}; return true;
         case VK_FORMAT_R8_UINT: layout = {1, {8}, Kind::Uint}; return true;
+        case VK_FORMAT_R8_SINT: layout = {1, {8}, Kind::Sint}; return true;
         case VK_FORMAT_R16_UNORM: layout = {1, {16}, Kind::Unorm}; return true;
         case VK_FORMAT_R16_SNORM: layout = {1, {16}, Kind::Snorm}; return true;
         case VK_FORMAT_R16_UINT: layout = {1, {16}, Kind::Uint}; return true;
@@ -411,10 +427,14 @@ bool LayoutFor(VkFormat format, Layout& layout) {
         case VK_FORMAT_R16G16_SINT: layout = {2, {16, 16}, Kind::Sint}; return true;
         case VK_FORMAT_R16G16_SFLOAT: layout = {2, {16, 16}, Kind::Float}; return true;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: layout = {3, {11, 11, 10}, Kind::Float}; return true;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: layout = {4, {5, 5, 5, 1}, Kind::Unorm}; return true;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: layout = {3, {5, 6, 5}, Kind::Unorm}; return true;
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: layout = {4, {1, 5, 5, 5}, Kind::Unorm}; return true;
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: layout = {4, {8, 8, 8, 8}, Kind::Unorm}; return true;
-        case VK_FORMAT_R8G8B8A8_SNORM: layout = {4, {8, 8, 8, 8}, Kind::Snorm}; return true;
+        case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_B8G8R8A8_SNORM: layout = {4, {8, 8, 8, 8}, Kind::Snorm}; return true;
         case VK_FORMAT_R8G8B8A8_UINT: layout = {4, {8, 8, 8, 8}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_SINT: layout = {4, {8, 8, 8, 8}, Kind::Sint}; return true;
         case VK_FORMAT_R32G32_UINT: layout = {2, {32, 32}, Kind::Uint}; return true;
@@ -472,11 +492,8 @@ std::size_t DccKeyBytes(std::uint64_t surfaceBytes) {
 
 std::size_t DccKeyCount(TextureTileMode tileMode, std::uint32_t elementBytes, std::uint32_t width, std::uint32_t height, std::uint64_t surfaceBytes) {
     const auto keys = DccKeyBytes(surfaceBytes);
-    if (tileMode != TextureTileMode::kR64KBX || elementBytes != 4) return keys;
-    constexpr std::uint64_t MetaBlockEdge = 512;
-    constexpr std::uint64_t MetaBlockBytes = 4096;
-    const auto console = (width + MetaBlockEdge - 1) / MetaBlockEdge * ((height + MetaBlockEdge - 1) / MetaBlockEdge) * MetaBlockBytes;
-    return std::max(keys, static_cast<std::size_t>(console));
+    if (tileMode != TextureTileMode::kR64KBX || (elementBytes != 4 && elementBytes != 8)) return keys;
+    return std::max(keys, DccMipKeySlice(width, height, elementBytes));
 }
 
 std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes) {
@@ -486,11 +503,13 @@ std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfa
 }
 
 std::size_t DccMipKeySlice(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes) {
-    constexpr std::uint32_t MetaBlockEdge = 512;
+    constexpr std::uint32_t Log2MetaBlockTexelBytes = 20;
     constexpr std::size_t MetaBlockKeys = 4096;
-    const auto MetaBlockHeight = 1048576u / MetaBlockEdge / elementBytes;
-    const auto pitch = (width + MetaBlockEdge - 1u) / MetaBlockEdge;
-    const auto rows = (height + MetaBlockHeight - 1u) / MetaBlockHeight;
+    const auto log2Texels = Log2MetaBlockTexelBytes - static_cast<std::uint32_t>(std::countr_zero(elementBytes));
+    const auto metaBlockWidth = 1u << ((log2Texels + 1u) / 2u);
+    const auto metaBlockHeight = 1u << (log2Texels / 2u);
+    const auto pitch = (width + metaBlockWidth - 1u) / metaBlockWidth;
+    const auto rows = (height + metaBlockHeight - 1u) / metaBlockHeight;
     return static_cast<std::size_t>(pitch) * rows * MetaBlockKeys;
 }
 
@@ -539,14 +558,20 @@ DccKeys readDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized
 
 DccKeys currentDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized);
 
-DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
+DccKeys htileSampleKeys(HtileSample htile) {
+    if (htile == HtileSample::Stored) return DccKeys::Uncompressed;
+    return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
+}
+
+DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized, HtileSample htile) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
+    if (htile != HtileSample::Unknown) return htileSampleKeys(htile);
     DccKeys keys;
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
     if (keys == DccKeys::Uncompressed || (keys == DccKeys::ClearSingle && SingleKeysReadable(resource))) return keys;
-    if (DccClearTextureFormat(resource.format) == ResolveTextureFormat(resource.format) && IsConvertedTextureFormat(resource.format) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float)))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(resource.format) + " is not implemented");
+    RequireConvertedDccClearEncodable(resource.format, keys);
     std::byte probe[16]{};
     if (!IsDccClear(keys) || !FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) {
         static AgcDriver::Mutex reportedMutex;
@@ -664,6 +689,16 @@ std::optional<std::uint8_t> LandedUniformMetadataByte(std::uint64_t address, std
     return data[0];
 }
 
+void RequireDccKeysWritable(std::uint64_t metaAddress, std::uint64_t surfaceBytes, std::size_t keyCount) {
+    const auto keys = DccKeyBytes(surfaceBytes);
+    Require(keyCount >= keys, "a DCC key range covers fewer keys than one per 256 surface bytes");
+    if (metaAddress == 0 || keyCount == 0) return;
+    if (GuestMemory::Accessible(reinterpret_cast<const void*>(metaAddress), keyCount, true)) return;
+    char message[256];
+    std::snprintf(message, sizeof(message), "AGC graphics: DCC metadata 0x%llx is not writable over its 0x%zx key bytes, so a fast clear cannot be materialized into the surface texels with its keys replaced", static_cast<unsigned long long>(metaAddress), keyCount);
+    throw std::runtime_error(message);
+}
+
 void MarkDccUncompressed(std::uint64_t metaAddress, std::uint64_t surfaceBytes) {
     MarkDccUncompressed(metaAddress, surfaceBytes, DccKeyBytes(surfaceBytes));
 }
@@ -699,19 +734,26 @@ void MarkDccUncompressed(const Context& context, std::uint64_t metaAddress, std:
     StoreUncompressedOnCpu(metaAddress, count);
 }
 
+void RequireConvertedDccClearEncodable(std::uint32_t guestFormat, DccKeys keys) {
+    if (DccClearTextureFormat(guestFormat) == ResolveTextureFormat(guestFormat) && IsConvertedTextureFormat(guestFormat) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float) || ShaderRecompiler::IsConvertedSignedTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)) || ShaderRecompiler::IsConvertedScaledTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)))))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(guestFormat) + " is not implemented");
+}
+
 bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std::byte> bytes) {
     if (keys == DccKeys::Clear0000) {
         std::fill(bytes.begin(), bytes.end(), std::byte{0});
         return true;
     }
+    const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
+    const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
+    const bool unknownWithoutAlpha = format == VK_FORMAT_R5G6B5_UNORM_PACK16 && color != alpha;
     Layout layout{};
-    if (!IsDccClear(keys) || keys == DccKeys::ClearRegister || !LayoutFor(format, layout)) {
+    if (!IsDccClear(keys) || keys == DccKeys::ClearRegister || unknownWithoutAlpha || !LayoutFor(format, layout)) {
         std::fill(bytes.begin(), bytes.end(), std::byte{0});
         return false;
     }
-    const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
-    const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
-    const int alphaChannel = layout.channels == 3 ? -1 : alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;
+    const bool singleComponentColor = layout.channels == 1 && !alphaOnMsb && !ShaderRecompiler::GcnGuestShaders();
+    int alphaChannel = -1;
+    if (layout.channels != 3 && !singleComponentColor) alphaChannel = alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;
     std::uint32_t elementBits = 0;
     for (std::uint32_t channel = 0; channel < layout.channels; ++channel) elementBits += layout.bits[channel];
     std::vector<std::byte> element(elementBits / 8u);
@@ -750,7 +792,7 @@ DccKeys ScannedDccKeys(std::uint64_t metaAddress, std::size_t keyCount) {
 
 DccKeys TextureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
     bool memoized = false;
-    return textureClearKeys(resource, guestBytes, memoized);
+    return textureClearKeys(resource, guestBytes, memoized, SampledHtileClear(resource));
 }
 
 bool KeyFastPath() {
@@ -761,9 +803,14 @@ bool KeyFastPath() {
 DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeyProof& proof) {
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     auto& counters = Proofs();
+    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) {
+        counters.scanned.fetch_add(1, std::memory_order_relaxed);
+        return htileSampleKeys(htile);
+    }
     if (!KeyFastPath()) {
         counters.scanned.fetch_add(1, std::memory_order_relaxed);
-        return TextureClearKeys(resource, guestBytes);
+        bool unused = false;
+        return textureClearKeys(resource, guestBytes, unused, HtileSample::Unknown);
     }
     const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
     // The collect precedes the scan: a write landing between them is stamped above `collected`, so
@@ -774,7 +821,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
         return proof.keys;
     }
     bool memoized = false;
-    const auto keys = textureClearKeys(resource, guestBytes, memoized);
+    const auto keys = textureClearKeys(resource, guestBytes, memoized, HtileSample::Unknown);
     bool stable = collected != 0 && !memoized;
     if (stable) {
         // After the scan: a write noted since the collect is stamped above it anyway; one noted
@@ -875,18 +922,10 @@ bool ProvedSingleUniform(const GuestTextureResource& resource, std::uint64_t gue
     if (proof.generation != 0 && proof.address == resource.baseAddress && proof.bytes == guestBytes && proof.format == resource.format && collected != 0 && GuestMemory::UnchangedSince(resource.baseAddress, static_cast<std::size_t>(guestBytes), proof.generation)) return proof.uniform;
     std::byte first[16]{};
     bool uniform = true;
-    std::vector<std::byte> buffer(std::min<std::uint64_t>(guestBytes, std::uint64_t(1) << 20));
     {
         const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureRead);
         GuestMemory::ReadCommitted(resource.baseAddress, std::span(first, bytes));
-        for (std::size_t block = 1; block < blocks && uniform;) {
-            const auto offset = block * KeyBytes;
-            const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), guestBytes - offset));
-            GuestMemory::ReadCommitted(resource.baseAddress + offset, std::span(buffer).first(size));
-            const auto covered = size / KeyBytes;
-            for (std::size_t index = 0; index < covered && uniform; ++index) uniform = std::equal(first, first + bytes, buffer.begin() + index * KeyBytes);
-            block += covered;
-        }
+        if (blocks > 1) uniform = GuestMemory::RepeatsCommitted(resource.baseAddress + KeyBytes, KeyBytes, blocks - 1, std::span<const std::byte>(first, bytes));
     }
     proof = collected != 0 ? DccSingleProof{resource.baseAddress, guestBytes, collected, resource.format, uniform} : DccSingleProof{};
     return uniform;

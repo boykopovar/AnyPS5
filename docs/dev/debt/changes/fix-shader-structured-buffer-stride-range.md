@@ -1,0 +1,7 @@
+# shader
+
+## add Functional
+
+- [Structured buffer range of unaligned accesses](../../../core/shader/recompiler/SpirvBackend/src/SpirvRuntimeBuffer.cpp) (shader recompiler) - with `OOB_SELECT` 0 an access is in range when `index < NUM_RECORDS` and `offset + size <= stride`, measured on RDNA2 (gfx1036, AMD Windows driver 32.0.21043.5001, [hardware oracle](../HW_ORACLE.md)), where an unaligned `buffer_load_dword` reads the exact bytes, so that driver runs alignment mode UNALIGNED. The console runs mode DWORD (see V# bases off a DWORD boundary), which may align an unaligned dword before the range check, so a dword at an offset that is not a multiple of 4 near the end of a record is unmeasured there. Closes when: a gfx1013 kernel on a PS5 loads a dword at `stride - 3` of a structured V#.
+
+- [Structured formatted elements longer than the stride](../../../core/shader/recompiler/SpirvBackend/src/SpirvRuntimeBuffer.cpp) (shader recompiler) - with `OOB_SELECT` 0 RDNA2 range-checks a formatted access as the whole element of its format: at offset 0 of a stride 6 record, `buffer_load_format_x` through a 32_32 UINT V#, `buffer_load_format_xy` through a 32_32_32_32 UINT V# and `tbuffer_load_format_xy` of 32_32 return 0, and the matching `buffer_store_format` forms write nothing (gfx1036, AMD Windows driver 32.0.21044.64, [hardware oracle](../HW_ORACLE.md)). The recompiler checks only the components a load fetches, so a load that fetches only components inside the stride returns their data. Closes when: a formatted load checks the whole element of its format

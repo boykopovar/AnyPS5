@@ -1,30 +1,40 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetLift.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -35,6 +45,7 @@ namespace {
 struct PipelineSkips {
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> skipped;
+    std::atomic<bool> any{false};
 };
 
 PipelineSkips& pipelineSkips() {
@@ -43,18 +54,34 @@ PipelineSkips& pipelineSkips() {
 }
 
 void NotePipelineSkip(std::uint64_t address, std::size_t words) {
+    NoteResultWarning(ResultWarning::DispatchNotCompiled);
     auto& skips = pipelineSkips();
     std::lock_guard lock(skips.mutex);
+    skips.any.store(true, std::memory_order_relaxed);
     if (skips.skipped[address]++ == 0) std::fprintf(stderr, "[dispatch] skipping the dispatches of compute shader 0x%llx while its pipeline builds (%zu SPIR-V words)\n", static_cast<unsigned long long>(address), words);
 }
 
 void NotePipelineReady(std::uint64_t address) {
     auto& skips = pipelineSkips();
+    if (!skips.any.load(std::memory_order_relaxed)) return;
     std::lock_guard lock(skips.mutex);
     const auto found = skips.skipped.find(address);
     if (found == skips.skipped.end()) return;
     std::fprintf(stderr, "[dispatch] compute shader 0x%llx: its pipeline is ready after %llu skipped dispatches\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(found->second));
     skips.skipped.erase(found);
+    skips.any.store(!skips.skipped.empty(), std::memory_order_relaxed);
+}
+
+bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader) {
+    const auto total = 2 * AsyncComputeWait();
+    if (device.ComputePipelineWaitSpent(shader, total)) return false;
+    auto& budget = ComputePipelineWaitBudget();
+    const auto start = std::chrono::steady_clock::now();
+    const auto grant = budget.Take(start);
+    if (grant.allowed <= std::chrono::steady_clock::duration{}) return false;
+    const bool settled = device.AwaitComputePipelineAhead(shader, start + grant.allowed, total);
+    budget.Finish(grant, std::chrono::steady_clock::now());
+    return settled;
 }
 
 constexpr std::uint32_t computeStartX = 0x204;
@@ -67,6 +94,11 @@ bool DispatchItemsEnabled() {
         return text != nullptr && text[0] != '\0' && text[0] != '0';
     }();
     return enabled;
+}
+
+std::size_t ColdIndirectCheckWords() {
+    const char* text = std::getenv("APS5_COLD_INDIRECT_CHECK_WORDS");
+    return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{32768};
 }
 
 enum class ItemFallback : std::size_t { Miss, Reads, NoRecipe, Writes, Verify, Count };
@@ -82,6 +114,48 @@ std::atomic<std::uint64_t> itemNotPlain{0};
 
 bool DispatchMissItemsEnabled() {
     return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::PipelineDispatchMisses);
+}
+
+bool SplitWaveCandidate(const ShaderRecompiler::RecompileRequest& request, std::uint64_t indirectArguments) {
+    if (indirectArguments != 0 || !request.target.spannedWaves || request.target.subgroupSize != 32u || request.context.waveSize != 64u || !request.context.compute.has_value()) return false;
+    const auto& compute = *request.context.compute;
+    if (compute.PartialGroups() || compute.ldsSizeDwords != 0u || compute.scratchDwords != 0u) return false;
+    const auto threads = static_cast<std::uint64_t>(std::max(compute.numThreads[0], 1u)) * std::max(compute.numThreads[1], 1u) * std::max(compute.numThreads[2], 1u);
+    return threads > 64u && threads % 64u == 0u;
+}
+
+bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address, bool speculative) {
+    if (device == nullptr) return false;
+    if (const auto limit = MaxComputeSpirvWords(); limit != 0 && staged->spirv.size() > limit) return false;
+    const auto ahead = device->ComputePipelineAhead(*staged, VulkanDevice::AheadDemand::Speculative);
+    if (ahead != VulkanDevice::PipelineAhead::Start) return ahead == VulkanDevice::PipelineAhead::Building || ahead == VulkanDevice::PipelineAhead::Built;
+    const char* form = staged->groupMultiplier > 1u && staged->windowSelects ? "split-wave and window-select" : staged->groupMultiplier > 1u ? "split-wave" : "window-select";
+    const auto build = [device, staged, address, form] {
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            device->PrebuildComputePipeline(*staged, address);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), form, ms);
+            else std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was not built after %.0f ms; its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, ms);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[staged-form] 0x%llx: the %s form could not be built (%s); its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, error.what());
+        }
+    };
+    const auto announce = [&] { std::fprintf(stderr, "[staged-form] 0x%llx: building the %s form in the background; its dispatches run the plain form until it is built\n", static_cast<unsigned long long>(address), form); };
+    try {
+        if (!speculative) {
+            announce();
+            SubmitComputePrebuild(build);
+        } else if (TrySubmitComputePrebuild(build)) {
+            announce();
+        } else {
+            device->ReleaseComputePipelineAhead(*staged);
+        }
+    } catch (...) {
+        device->AbandonComputePipelineAhead(*staged);
+        throw;
+    }
+    return true;
 }
 
 void NoteItemFallback(ItemFallback reason) {
@@ -148,14 +222,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         std::snprintf(where, sizeof(where), "compute shader 0x%llx split into %zu table call parts: ", static_cast<unsigned long long>(address), partCount);
         return std::runtime_error(where + reason + describeIndirectSource());
     };
-    const auto compile = [&](std::span<const std::size_t> which) {
+    const bool ahead = AsyncDrawCompile() && localDevice != nullptr;
+    std::size_t buildingWords = 0;
+    const auto compile = [&](std::span<const std::size_t> which, bool skippable) {
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
                 partMemories[part] = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 memoryViews.push_back(partMemories[part].get());
             }
-            auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request);
+            auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request, true);
             static std::mutex reportedMutex;
             static std::set<std::uint64_t> reported;
             std::lock_guard reportedLock(reportedMutex);
@@ -169,18 +245,64 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         } catch (const std::exception& error) {
             throw fail(error.what());
         }
-        ForEachSplitTableCallPart(which.size(), [&](std::size_t index) {
+        std::vector<std::size_t> now;
+        for (const auto part : which) {
+            const auto result = parts[part].result;
+            if (!skippable || result->spirv.size() < AsyncComputePipelineWords()) {
+                now.push_back(part);
+                continue;
+            }
+            const auto state = localDevice->ComputePipelineAhead(*result);
+            if (state == VulkanDevice::PipelineAhead::Start) {
+                try {
+                    SubmitComputePrebuild([localDevice, result, address] {
+                        try { localDevice->PrebuildComputePipeline(*result, address); } catch (...) {}
+                    });
+                } catch (...) {
+                    localDevice->AbandonComputePipelineAhead(*result);
+                    throw;
+                }
+            }
+            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) {
+                buildingWords = std::max(buildingWords, result->spirv.size());
+                NoteSplitTableCallPartBuilding(split, part);
+            }
+        }
+        ForEachSplitTableCallPart(now.size(), [&](std::size_t index) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[which[index]].result, address);
+                localDevice->PrebuildComputePipeline(*parts[now[index]].result, address, false);
             } catch (const std::exception&) {
             }
         });
     };
+    const auto prepare = [&](std::span<const std::size_t> which, bool skippable) {
+        if (skippable) {
+            const auto first = SplitTableCallPartsToTryFirst(split, which);
+            if (!first.empty()) {
+                compile(first, true);
+                if (buildingWords != 0) return;
+                NoteSplitTableCallPartBuilding(split, std::nullopt);
+            }
+        }
+        std::vector<std::size_t> rest;
+        std::ranges::copy_if(which, std::back_inserter(rest), [&](std::size_t part) { return parts[part].result == nullptr; });
+        if (!rest.empty()) compile(rest, skippable);
+    };
+    const auto repeat = SplitTableCallRepeatPart(split);
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
-        if (part == 0 || part + 1u == partCount) first.push_back(part);
+        if (part == 0 || part + 1u == partCount || part == repeat) first.push_back(part);
     }
-    compile(first);
+    prepare(first, ahead);
+    if (buildingWords != 0) {
+        NotePipelineSkip(address, buildingWords);
+        return;
+    }
+    bool skippable = false;
+    if (ahead) {
+        bool bounded = true;
+        skippable = DispatchWriteRanges(*parts.front().result, bounded).empty() && bounded;
+    }
     std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
     if (indirectArguments == 0 && (packet[4] & 0x20u) != 0) {
         for (std::uint32_t axis = 0; axis < 3; ++axis) groups[axis] = ThreadDimensionGroups(groups[axis], std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u));
@@ -216,6 +338,8 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     const std::uint64_t rangeWords = localDevice->StorageBufferRangeLimit() / sizeof(std::uint32_t);
     if (!cpuRounds && rangeWords > listWords && (rangeWords - listWords) / sliceGroups > VulkanDevice::SplitSelectMaxTargets) base.listTargets = VulkanDevice::SplitSelectMaxTargets;
     base.lanesPerGroup = lanesPerGroup;
+    static std::atomic<std::uint64_t> guestDispatches{0};
+    base.guestDispatch = guestDispatches.fetch_add(1, std::memory_order_relaxed) + 1u;
     const std::uint64_t dispatchThreads = indirectArguments != 0 ? 0 : totalGroups * compute.numThreads[0] * compute.numThreads[1] * compute.numThreads[2];
     const auto borderColorTable = Graphics::BorderColorTableBase(queue.userConfig, Graphics::ComputeBorderColorBase);
     using GroupRuns = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
@@ -225,9 +349,15 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         if (!runs.empty() && runs.back().first + runs.back().second == group) runs.back().second++;
         else if (runs.empty() || runs.back().first + runs.back().second < group) runs.emplace_back(group, 1u);
     };
+    static const std::chrono::microseconds idleSubmitAfter{[] {
+        const char* text = std::getenv("APS5_SPLIT_IDLE_SUBMIT_US");
+        return text != nullptr ? std::strtoul(text, nullptr, 0) : 500ul;
+    }()};
+    std::optional<std::chrono::steady_clock::time_point> recordingSince;
     const auto run = [&](std::size_t part, std::uint64_t slice, bool readTargets, const GroupRuns* runs = nullptr, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
         const auto& compiled = *parts[part].result;
         const auto* views = &parts[part].capture->snapshot.registeredImages;
+        if (!recordingSince) recordingSince = std::chrono::steady_clock::now();
         try {
             auto prepared = localDevice->PrepareDispatch(compiled, partSnapshots[part], dispatchThreads, address, std::nullopt, views, borderColorTable);
             GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
@@ -254,8 +384,16 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
                 throw;
             }
             localDevice->SetSplitSlice(std::nullopt);
-            if (!readTargets) return std::vector<std::uint64_t>{};
+            if (!readTargets) {
+                if (std::chrono::steady_clock::now() - *recordingSince >= idleSubmitAfter && !localDevice->SubmittedWorkRunning()) {
+                    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+                    localDevice->SubmitRecorded(false);
+                    recordingSince.reset();
+                }
+                return std::vector<std::uint64_t>{};
+            }
             localDevice->WaitIdle();
+            recordingSince.reset();
             const auto words = localDevice->SplitTargets();
             constexpr auto header = ShaderRecompiler::SplitStateAbi::HeaderDwords;
             constexpr auto counts = ShaderRecompiler::SplitStateAbi::GroupCountDword;
@@ -293,6 +431,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         const auto rounds = text != nullptr ? std::strtoul(text, nullptr, 0) : 0ul;
         return rounds != 0ul ? static_cast<std::uint32_t>(rounds) : 1u << 12u;
     }();
+    std::lock_guard splitLock(splitTableCallMutex);
     for (std::uint64_t slice = 0; slice < slices; ++slice) {
         auto targets = run(0, slice, true);
         std::uint32_t gpuBatch = 4u;
@@ -312,12 +451,18 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (const auto part : served) {
                 if (parts[part].result == nullptr) missing.push_back(part);
             }
-            if (!missing.empty()) compile(missing);
+            if (!missing.empty()) prepare(missing, skippable);
+            if (buildingWords != 0) {
+                NotePipelineSkip(address, buildingWords);
+                return;
+            }
+            skippable = false;
             const auto servedRuns = targetRuns;
             const auto resumeRuns = callingRuns;
             for (std::size_t index = 0; index < targets.size(); ++index) static_cast<void>(run(served[index], slice, false, &servedRuns.at(targets[index])));
-            if (!continues) break;
-            targets = run(partCount - 1u, slice, true, &resumeRuns);
+            if (!continues && !repeat) break;
+            const auto closingPart = continues ? partCount - 1u : *repeat;
+            targets = run(closingPart, slice, true, &resumeRuns);
             const bool selectable = base.listTargets != 0u && !targets.empty() && targets.size() <= base.listTargets && std::ranges::all_of(targets, [&](const auto target) {
                 const auto part = SplitTableCallPartOf(split, target);
                 return part && parts[*part].result != nullptr;
@@ -328,7 +473,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (std::uint32_t gpuRound = 0; gpuRound < rounds; ++gpuRound) {
                 for (std::size_t index = 0; index < selected.size(); ++index) static_cast<void>(run(*SplitTableCallPartOf(split, selected[index]), slice, false, nullptr, static_cast<std::int32_t>(index), index == 0u ? &selected : nullptr, index == 0u && gpuRound == 0u));
                 const bool last = gpuRound + 1u == rounds;
-                auto read = run(partCount - 1u, slice, last, nullptr, static_cast<std::int32_t>(selected.size()));
+                auto read = run(closingPart, slice, last, nullptr, static_cast<std::int32_t>(selected.size()));
                 if (last) targets = std::move(read);
             }
             const auto ran = std::min(localDevice->SplitTargets()[ShaderRecompiler::SplitStateAbi::RoundDword], rounds);
@@ -342,7 +487,9 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             gpuBatch = ran == rounds ? std::min(gpuBatch * 2u, 256u) : 4u;
         }
         if (!continues) static_cast<void>(run(partCount - 1u, slice, false));
+        skippable = false;
     }
+    if (ahead) NotePipelineReady(address);
     if (writeEvidenceEnabled() || traceCapSync()) {
         for (const auto& part : parts) {
             if (part.result != nullptr) noteWrittenBuffers(address, submission.queue, *part.result);
@@ -350,10 +497,90 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
 }
 
+namespace {
+
+bool LiftOffsetTwins() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_LIFT_OFFSET_TWINS");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+struct OffsetLiftState {
+    std::filesystem::path path = OffsetLiftRecordPath();
+    OffsetLiftPlanner planner{path.empty() ? OffsetLiftRecord{} : LoadOffsetLiftRecord(path)};
+    std::mutex mutex;
+};
+
+OffsetLiftState& offsetLift() {
+    static OffsetLiftState state;
+    return state;
+}
+
+thread_local bool offsetLiftLiteralRetry = false;
+
+struct OffsetLiftLiteralRetry {
+    bool previous = std::exchange(offsetLiftLiteralRetry, true);
+    OffsetLiftLiteralRetry() = default;
+    OffsetLiftLiteralRetry(const OffsetLiftLiteralRetry&) = delete;
+    OffsetLiftLiteralRetry& operator=(const OffsetLiftLiteralRetry&) = delete;
+    ~OffsetLiftLiteralRetry() { offsetLiftLiteralRetry = previous; }
+};
+
+void saveOffsetLiftRecord(OffsetLiftState& state) noexcept {
+    try {
+        if (state.path.empty() || !state.planner.Registry().TakeChanged()) return;
+        std::lock_guard lock(state.mutex);
+        if (!SaveOffsetLiftRecord(state.path, state.planner.Registry().Record())) std::fprintf(stderr, "[offset-lift] could not write the family record %s\n", state.path.string().c_str());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] could not write the family record (%s)\n", error.what());
+    }
+}
+
+std::vector<std::uint32_t> offsetLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address) {
+    if (!LiftOffsetTwins() || snapshot->type != 0 || offsetLiftLiteralRetry) return {};
+    try {
+        auto& state = offsetLift();
+        auto result = state.planner.Plan(address, snapshot, codeOffset, std::span(snapshot->code).subspan(codeOffset));
+        saveOffsetLiftRecord(state);
+        if (result.failure) std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), result.failure->c_str());
+        if (result.announce) {
+            const auto totals = state.planner.Registry().Totals();
+            std::fprintf(stderr, "[offset-lift] 0x%llx: lifting %zu load offsets (families seen: %zu, from the record: %zu, widened: %zu)\n", static_cast<unsigned long long>(address), result.plan.size(), totals.families, totals.fromRecord, totals.widenings);
+        }
+        return std::move(result.plan);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), error.what());
+        return {};
+    }
+}
+
+void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::exception& failure) noexcept {
+    try {
+        auto& state = offsetLift();
+        state.planner.Refuse(address, std::span(snapshot->code).subspan(codeOffset), IsLiftedOffsetFailure(failure));
+        saveOffsetLiftRecord(state);
+        std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), failure.what());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: could not refuse its family (%s)\n", static_cast<unsigned long long>(address), error.what());
+    }
+}
+
+}
+
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
+    const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
-    if (SkippedShader(address) || RefusedDispatch(address)) return;
+    if (SkippedShader(address) || RefusedDispatch(address)) {
+        if (!resolvingAhead()) NoteResultWarning(ResultWarning::DispatchSkipped);
+        return;
+    }
+    const std::array<std::uint32_t, 3> start{readUserData(queue.shader, computeStartX), readUserData(queue.shader, computeStartY), readUserData(queue.shader, computeStartZ)};
+    if ((packet[4] & 0x4u) == 0 && start != std::array<std::uint32_t, 3>{}) {
+        throw std::runtime_error("AGC driver: a dispatch from COMPUTE_START " + std::to_string(start[0]) + "," + std::to_string(start[1]) + "," + std::to_string(start[2]) + " with FORCE_START_AT_000 clear is not implemented");
+    }
     auto registeredShader = RegisteredProgram(*submission.shaders, address, {0});
     if (!registeredShader) registeredShader = ReadRawShader(address);
     const auto& snapshot = *registeredShader;
@@ -366,6 +593,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
     const bool resolving = resolvingAhead();
+    if (!resolving) snapshot.prepared->dispatched.store(true, std::memory_order_relaxed);
     const std::array<ShaderRecompiler::MemoryRegion, 2> memoryRegions{{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
     const auto memory = std::span(memoryRegions).first(snapshot.header.empty() ? 1u : 2u);
 
@@ -400,6 +628,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto readStart = std::chrono::steady_clock::now();
         resolved = readDispatchArguments(submission.queue, indirectArguments, packet[4]);
         countIndirect(IndirectFillKernel, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+        stopOverLimit(queue, resolved, indirectArguments, submission);
         packet = resolved;
         indirectArguments = 0;
     }
@@ -407,15 +636,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (indirectArguments == 0 && (packet[4] & 0x2u) != 0) {
         partialGroups = Pm4::PartialGroupThreads({packet[1], packet[2], packet[3]}, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
     }
-    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && !matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) &&!MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute);
+    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && !matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesGcnDwordCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) &&!MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute);
     const bool partialLastGroup = partialGroups != std::array<std::uint32_t, 3>{};
     std::optional<std::pair<std::uint64_t, std::size_t>> htileClearCompletion;
     Graphics::HtileMaskClear htileMask;
+    Graphics::PendingHtileFill htileFill;
     if (resolving) {
         if (indirectArguments == 0 && Graphics::MatchMultisampledSingleClear(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads)) return;
         if (!partialLastGroup && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) return;
-        if (!partialLastGroup && indirectArguments == 0 && (MatchDwordPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchConstantDwordFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchClampedGlobalFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchMemoryValueBufferFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute))) return;
-        if (!partialLastGroup && indirectArguments == 0 && (matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute))) return;
+        if (!partialLastGroup && indirectArguments == 0 && (MatchDwordPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchConstantDwordFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchGcnDwordPairFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchClampedGlobalFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchMemoryValueBufferFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute))) return;
+        if (!partialLastGroup && indirectArguments == 0 && (matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesGcnDwordCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) || MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute))) return;
     } else {
         if (indirectArguments == 0 && Graphics::MatchMultisampledSingleClear(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads)) {
             if (DrawPipeline::Active()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "msaa_clear");
@@ -438,6 +668,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     if (resolvedAhead().empty()) gateOpened() = true;
                     return;
                 }
+                if (const auto after = Graphics::HtileHiZPatchAfter(localDevice->graphicsContext(), *patch)) htileMask = *after;
             }
         }
         if (DrawPipeline::Active() && !pipelineCandidate) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
@@ -451,13 +682,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             const auto threads = (packet[4] & 0x20u) != 0 ? static_cast<std::uint64_t>(packet[1]) : static_cast<std::uint64_t>(packet[1]) * compute.numThreads[0];
             const auto nativeBytes = Graphics::HtileDepthClearBytes_nid_no_patch(std::span(snapshot.code).subspan(codeOffset), userData, compute, packet, indirectArguments);
             const auto bytes = static_cast<std::size_t>(threads * 16u);
-            if (Graphics::NoteHtileDepthClear(htile, bytes, nativeBytes)) htileClearCompletion = std::pair{htile, bytes};
+            if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "htile_fill");
+            if (Graphics::NoteHtileDepthClear(htile, bytes, nativeBytes, htileFill.note)) htileClearCompletion = std::pair{htile, bytes};
             if (nativeBytes != 0u) htileMask = {htile, nativeBytes, userData[5], userData[4]};
         } else if (const auto buffered = Graphics::MatchHtileBufferMaskClear(std::span(snapshot.code).subspan(codeOffset), userData, compute, packet, indirectArguments)) {
-            if (Graphics::NoteHtileDepthClear(buffered->address, buffered->bytes, buffered->bytes)) htileClearCompletion = std::pair{buffered->address, buffered->bytes};
+            if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "htile_fill");
+            if (Graphics::NoteHtileDepthClear(buffered->address, buffered->bytes, buffered->bytes, htileFill.note)) htileClearCompletion = std::pair{buffered->address, buffered->bytes};
             htileMask = *buffered;
         }
         if (!partialLastGroup && indirectArguments == 0 && copyBuffer(queue, submission.queue, packet, std::span(snapshot.code).subspan(codeOffset), userData, compute, localDevice, address)) {
+            htileFill.Commit();
             pendingDispatchPhases().outcome = DispatchOutcome::CopyHle;
             if (resolvedAhead().empty()) gateOpened() = true;
             return;
@@ -481,14 +715,35 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         localDevice->ComputeTarget((packet[4] & 0x8000u) != 0 ? 32u : 64u),
         {0, 0, 0, threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}
     };
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::WindowSelects)) request.target.windowSelects = true;
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::SplitWaveGroups) && SplitWaveCandidate(request, indirectArguments)) request.target.splitWaveGroups = true;
     if (const auto rsrc1 = queue.shader.find(0x212); !fromAhead && rsrc1 != queue.shader.end()) {
         const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
-        if (const auto split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule)) {
+        std::shared_ptr<SplitTableCallParts> split;
+        try {
+            split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule, [&] {
+                if (pipelineCandidate && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "split_table_call");
+            });
+        } catch (const std::exception& error) {
+            if (resolving) throw;
+            std::string reason = error.what();
+            if (SkipRefusedDispatches()) {
+                ReportRefusedDispatch(address, reason);
+                return;
+            }
+            char where[64];
+            std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
+            throw std::runtime_error(where + reason);
+        }
+        if (split != nullptr) {
             if (resolving) return;
             dispatchSplitTableCall(queue, packet, submission, indirectArguments, *split, request, memory, address, compute, threadGroup, localDevice);
+            htileFill.Commit();
             return;
         }
     }
+    const auto liftPlan = offsetLiftPlan(registeredShader, codeOffset, address);
+    request.context.liftedOffsets = liftPlan;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::atomic<double> captureMs{0}, keyMs{0}, recompileMs{0}, deviceMs{0};
     static std::atomic<std::uint64_t> cacheHits{0};
@@ -523,16 +778,29 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         explicit ProbeScope(bool active) : active(active) { if (active) ShaderRecompiler::SetDebugProbeActive(true); }
         ~ProbeScope() { if (active) ShaderRecompiler::SetDebugProbeActive(false); }
     } probeScope{probeThis};
-    const bool noDispatchCache = noDispatchCacheEnv || probeThis;
+    bool noDispatchCache = noDispatchCacheEnv || probeThis;
     std::uint64_t key = 0xcbf29ce484222325ull;
+    std::uint64_t identity = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
+        key ^= value;
+        key *= 0x100000001b3ull;
+        identity ^= value;
+        identity *= 0x100000001b3ull;
+    };
+    const auto mixUser = [&](std::uint64_t value) {
         key ^= value;
         key *= 0x100000001b3ull;
     };
     mix(address);
     mix(packet[4] & 0x8000u);
     for (const auto threads : compute.partialThreads) mix(threads);
-    for (const auto word : userData) mix(word);
+    for (const auto word : userData) mixUser(word);
+    if (request.target.windowSelects) mix(0x57534c43u);
+    if (request.target.splitWaveGroups) mix(0x53504c49u);
+    if (!request.context.liftedOffsets.empty()) {
+        mix(0x4c494654u);
+        for (const auto programCounter : request.context.liftedOffsets) mix(programCounter);
+    }
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {
@@ -555,6 +823,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
     std::shared_ptr<ShaderMemory> shaderMemory;
     std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
+    const auto compareRequired = [&] { return behindWait || snapshot.header.empty() || (shaderMemory != nullptr && shaderMemory->ServedKnownValues()); };
     std::vector<ShaderRecompiler::MemoryRegion> captured;
 
     std::vector<std::uint32_t> liveWords;
@@ -570,7 +839,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (traceCache) {
         std::lock_guard traceLock(dispatchCacheMutex);
         struct Last { std::vector<std::uint32_t> userData; std::map<std::uint32_t, std::uint32_t> shader; std::uint64_t key; };
-        static std::map<std::uint64_t, Last> last;
+        static auto& last = *new std::map<std::uint64_t, Last>;
         static int reports = 0;
         auto& previous = last[address];
         if (previous.key != 0 && previous.key != key && reports < 200) {
@@ -599,6 +868,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     mix(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    const bool relocating = !noDispatchCache && !stampValidate() && dispatchRelocationEnabled();
+    if (relocating && !fromAhead) relocateDispatchEntry(identity, key, userData);
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
         ++groupStats.keyMismatches;
@@ -617,6 +888,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     timing.Mark("decode_key_device_setup");
     bool readsClear = false;
     const bool queueMisses = pipelineCandidate && DispatchMissItemsEnabled() && !noDispatchCache && !stampValidate() && !verifyDataHits();
+    const bool pendingAtStart = queueMisses && DrawPipeline::Queue0().Busy();
     bool lateItem = false;
     bool recipeLess = false;
     const char* drainSite = "cache_miss";
@@ -687,6 +959,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (!pipelined && !recipeLess && !lateItem && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
     }
     std::uint64_t forgetAtCapture = 0;
+    bool stagedPlain = false;
     if (cached) {
         require(keepVariant != nullptr && keepVariant->shader == registeredShader, "dispatch cache belongs to another registered shader");
         if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
@@ -696,14 +969,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
             const BackgroundWaitScope backgroundWait;
-            auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+            const bool deferPreparation = AsyncDrawCompile();
+            const bool pauseBuild = !resolving && !deferPreparation && PipelineBuildClockPause::Enabled();
+            auto invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
             timing.Mark("prepared_invocation");
 
             const auto waitedBefore = traceCapSync() ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             forgetAtCapture = GuestMemory::ForgetSerial();
             capture = [&] {
                 const SampledReadScope sampling(evidenceReads);
-                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
             }();
             captured = shaderMemory->Regions();
             request.context.memory = captured;
@@ -715,8 +990,36 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
 
             timing.Mark("capture_resources");
-            compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+            const auto materialize = [&] {
+                if (pauseBuild) {
+                    if (auto memoized = invocation.MaterializeIfMemoized(*capture)) return memoized;
+                }
+                const PipelineBuildClockPause pause(pauseBuild);
+                return MaterializeInBackground(invocation, capture, request.context.memory, address);
+            };
+            compiledResult = materialize();
+            if ((compiledResult->groupMultiplier > 1u || compiledResult->windowSelects) && !localDevice->ComputePipelineReady(*compiledResult)) {
+                stagedPlain = StartStagedBuild(localDevice, compiledResult, address, resolving);
+                if (!Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get())) noDispatchCache = true;
+                request.target.windowSelects = false;
+                request.target.splitWaveGroups = false;
+                request.context.memory = memory;
+                invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
+                shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
+                capture = [&] {
+                    const SampledReadScope sampling(evidenceReads);
+                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
+                }();
+                captured = shaderMemory->Regions();
+                request.context.memory = captured;
+                compiledResult = materialize();
+            }
             timing.Mark("materialize");
+            static const bool traceTwins = std::getenv("APS5_TRACE_OFFSET_TWINS") != nullptr;
+            if (traceTwins) {
+                static OffsetTwinTable twins;
+                if (const auto line = twins.Note(address, request.shader.code)) std::fprintf(stderr, "%s\n", line->c_str());
+            }
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -727,10 +1030,25 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
             if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult->spirv.size() > limit)
                 throw std::runtime_error(std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")");
+            if (!Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get())) noDispatchCache = true;
         } catch (const DrawCompilePending&) {
-            NoteDispatchDropped(address);
+            if (!resolving) NoteDispatchDropped(address);
             return;
         } catch (const std::exception& error) {
+            if (!request.context.liftedOffsets.empty()) {
+                refuseOffsetLift(registeredShader, codeOffset, address, error);
+                if (resolving) throw;
+                const OffsetLiftLiteralRetry literalRetry;
+                dispatch(queue, packet, submission, indirectArguments);
+                return;
+            }
+            if (resolving) throw;
+            if (lateItem && pendingAtStart) {
+                DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "item_refused");
+                const RecaptureScope recapture;
+                dispatch(queue, packet, submission, indirectArguments);
+                return;
+            }
             std::string dump;
             if (dumpShaders) {
                 const auto regions = shaderMemory->Regions();
@@ -740,7 +1058,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
 
             std::string reason = error.what();
-            if (const auto newline = reason.find('\n'); newline != std::string::npos) reason.resize(newline);
             if (SkipRefusedDispatches()) {
                 ReportRefusedDispatch(address, reason);
                 return;
@@ -752,16 +1069,19 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
-        if (!resolving) insertDispatch(address, key, noDispatchCache || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
+        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, relocating ? identity : 0, userData);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
     const auto* captureLinking = linking != nullptr ? linking.get() : keepVariant != nullptr ? keepVariant->linking.get() : nullptr;
     if (resolving) {
+        snapshot.prepared->dispatched.store(true, std::memory_order_relaxed);
         auto& parked = resolvedAhead()[currentPacketOffset()];
         parked = ResolvedDispatch{};
         parked.address = address;
         parked.key = key;
+        parked.identity = relocating ? identity : 0;
+        parked.userData = userData;
         parked.indirectArguments = indirectArguments;
         parked.forgetAtCapture = forgetAtCapture;
         std::copy_n(packet.begin(), std::min(packet.size(), parked.packet.size()), parked.packet.begin());
@@ -779,18 +1099,42 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.cached = cached;
         parked.validated = validated;
         parked.missedDiffering = missedDiffering;
-        parked.noDispatchCache = noDispatchCache || (compiledResult != nullptr && !CacheableResult(*compiledResult));
+        parked.noDispatchCache = noDispatchCache || stagedPlain || (compiledResult != nullptr && !CacheableResult(*compiledResult));
         parked.resolvedAt = std::chrono::steady_clock::now();
+        bool reserved = false;
+        try {
+            reserved = compiledResult != nullptr && (indirectArguments == 0 || compiledResult->spirv.size() < ColdIndirectCheckWords()) && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
+            if (reserved && !TrySubmitComputePrebuild([localDevice, compiledResult, address] {
+                    try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
+                })) {
+                localDevice->ReleaseComputePipelineAhead(*compiledResult);
+                reserved = false;
+            }
+        } catch (...) {
+            resolvedAhead().erase(currentPacketOffset());
+            if (reserved) localDevice->AbandonComputePipelineAhead(*compiledResult);
+            throw;
+        }
         ++groupStats.resolved;
         if (cached) ++groupStats.resolvedHits;
-        if (!cached && compiledResult != nullptr && !localDevice->HasComputePipeline(*compiledResult)) {
-            SubmitComputePrebuild([localDevice, compiledResult, address] {
-                try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
-            });
-        }
         return;
     }
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    if (indirectArguments != 0 && compiledResult != nullptr && localDevice != nullptr && !localDevice->HasReadyComputePipeline(*compiledResult) && compiledResult->spirv.size() >= ColdIndirectCheckWords()) {
+        if (recordQueuedLabelsAfterCapture(submission.queue, captured)) {
+            dispatch(queue, packet, submission, indirectArguments);
+            return;
+        }
+        recordQueuedLabelsBeforeRead(submission.queue);
+        std::array<std::uint32_t, 3> counts{};
+        if (localDevice->CheckColdIndirectArguments(indirectArguments, counts) == VulkanDevice::ColdIndirectResult::Empty) {
+            noteColdIndirectSkip(address, compiledResult->spirv.size(), indirectArguments, counts);
+            auto& resolved = resolvedAhead();
+            resolved.erase(currentPacketOffset());
+            if (resolved.empty()) gateOpened() = true;
+            return;
+        }
+    }
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);
         if (ahead == VulkanDevice::PipelineAhead::Start) {
@@ -803,11 +1147,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 throw;
             }
         }
-        if (ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) {
-            if (profile) NotePipelineSkip(address, compiledResult->spirv.size());
+        if ((ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *compiledResult)) {
+            NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }
-        if (profile) NotePipelineReady(address);
+        NotePipelineReady(address);
     }
 
     if (recordQueuedLabelsAfterCapture(submission.queue, captured)) {
@@ -865,7 +1209,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     phaseTiming.Phase(PhaseSnapshots);
 
     bool plain = false;
-    if ((pipelined && DispatchMissItemsEnabled()) || lateItem || recipeLess) {
+    if (pipelined || lateItem || recipeLess) {
         plain = compiledResult != nullptr && !htileClearCompletion.has_value() && htileMask.bytes == 0u;
         if (plain && !partialLastGroup && MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute)) plain = false;
         if (plain && !partialLastGroup) {
@@ -875,7 +1219,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
     }
-    if (pipelined && DispatchMissItemsEnabled() && !plain) {
+    if (pipelined && !plain) {
         pipelined = false;
         itemWrites.clear();
         itemNotPlain.fetch_add(1, std::memory_order_relaxed);
@@ -885,7 +1229,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         bool queued = plain;
         drainSite = "item_not_plain";
         if (queued && lateItem) {
-            queued = std::none_of(captured.begin(), captured.end(), [](const auto& region) { return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()); });
+            queued = std::all_of(captured.begin(), captured.end(), [](const auto& region) { return DrawPipeline::Queue0().LeavesBytes(region.guestAddress, region.bytes); });
             if (!queued) NoteItemFallback(ItemFallback::Reads);
             if (!queued) drainSite = "item_reads_queued";
         } else if (!plain) {
@@ -898,12 +1242,18 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!bounded) NoteItemFallback(ItemFallback::Writes);
             drainSite = "item_writes_unbounded";
         }
-        if (pipelined) (lateItem ? itemMisses : itemRecipeLess).fetch_add(1, std::memory_order_relaxed);
-        else if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+        if (pipelined) {
+            if (!htileFill.Noted()) (lateItem ? itemMisses : itemRecipeLess).fetch_add(1, std::memory_order_relaxed);
+        } else if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+    }
+    if (pipelined && htileFill.Noted()) {
+        pipelined = false;
+        itemWrites.clear();
+        if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "htile_fill");
     }
     if (pipelined) {
         runCaptureCheckHook();
-        if (capturedMemoryChanged(captured, {}, captureLinking)) {
+        if (capturedMemoryChanged(captured, {}, captureLinking, compareRequired())) {
             const RecaptureScope recapture;
             dispatch(queue, packet, submission, indirectArguments);
             return;
@@ -913,10 +1263,26 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const std::uint64_t prepareThreads = lateItem || recipeLess ? dispatchThreads : 0;
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
+        bool unorderedDispatch = false;
+        const auto dispatchOrderQueue = Graphics::Recorder::TakeDispatchOrder(unorderedDispatch);
+        try {
+            if (localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+                bool submitted = false;
+                try {
+                    submitted = TrySubmitComputePrebuild([localDevice, compiledResult, address] {
+                        try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+                    });
+                } catch (const std::bad_alloc&) {
+                }
+                if (!submitted) localDevice->ReleaseComputePipelineAhead(*compiledResult);
+            }
+        } catch (const std::bad_alloc&) {
+        }
+        const auto packetOpcode = GuestMemory::CurrentPacket().opcode;
         itemCommits.fetch_add(1, std::memory_order_relaxed);
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, packetOpcode, dispatchOrderQueue, unorderedDispatch, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
             DrawPipeline::FollowEpoch(epoch);
-            GuestMemory::SetCurrentPacket(0x15, queueId);
+            GuestMemory::SetCurrentPacket(packetOpcode, queueId);
             if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(snapshots);
             const auto& compiledCommit = *result;
             const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
@@ -934,6 +1300,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         noteWrittenBuffers(address, queueId, compiledCommit);
                         writersNoted = true;
                     }
+                    struct OrderScope {
+                        bool active;
+                        ~OrderScope() {
+                            if (active) Graphics::Recorder::SetDispatchOrder(0, false);
+                        }
+                    } orderScope{dispatchOrderQueue != 0};
+                    if (dispatchOrderQueue != 0) Graphics::Recorder::SetDispatchOrder(dispatchOrderQueue, unorderedDispatch);
                     if (recipeHit != nullptr) {
                         VulkanDevice::IndirectOutcome outcome{0, 0};
                         const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], 0, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit);
@@ -947,6 +1320,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
                     }
                     if (htileMask.bytes != 0u) localDevice->NoteHtileMask(htileMask);
+                    submitIfGpuIdle(*localDevice, true);
                     break;
                 }
                 if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, queueId, compiledCommit);
@@ -965,6 +1339,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 throw std::runtime_error(where + std::string(error.what()));
             }
         }, std::move(itemWrites));
+        htileFill.Commit();
         ReportDispatchItems(profile);
         return;
     }
@@ -981,7 +1356,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
     const auto keysFill = indirectArguments == 0 && !partialLastGroup ? MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) : std::nullopt;
     const auto filledKeys = keysFill ? KeysFillMemo(keysFill->pattern, false, true) : std::nullopt;
-    if (keysFill) Graphics::RetireMultisampleColorTargetsOnFmaskWrite(keysFill->base, keysFill->bytes);
+    if (keysFill) {
+        Graphics::RetireMultisampleColorTargetsOnFmaskWrite(keysFill->base, keysFill->bytes);
+        Graphics::ClaimMultisampleColorTargetsUnderFill(keysFill->base, keysFill->bytes);
+    }
 
     std::optional<Graphics::DepthPlaneClear> depthPlaneClear;
     if (indirectArguments == 0 && !partialLastGroup) {
@@ -1029,7 +1407,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (!captureChecked) {
             captureChecked = true;
             runCaptureCheckHook();
-            if (capturedMemoryChanged(captured, snapshots, captureLinking)) {
+            if (capturedMemoryChanged(captured, snapshots, captureLinking, compareRequired())) {
                 gpuLock.unlock();
                 const RecaptureScope recapture;
                 dispatch(queue, packet, submission, indirectArguments);
@@ -1083,6 +1461,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         break;
     }
+    htileFill.Commit();
     phaseTiming.Phase(PhaseDevice);
     if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, submission.queue, compiled);
     if (profile) deviceMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);

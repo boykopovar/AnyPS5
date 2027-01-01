@@ -126,6 +126,21 @@ void alloc_exhaustion_and_gap_reuse() {
     DirectMemoryFree(0, kPool);
 }
 
+void alloc_past_a_long_used_run() {
+    const uint64_t prefix = 96 * 1024 * kPage;
+    int64_t a, b, c, d;
+    CHECK(DirectMemoryAlloc(0, kPool, prefix, 0, 1, &a) == 0 && a == 0);
+    CHECK(DirectMemoryAlloc(0, kPool, kPage, 0, 1, &b) == 0 && b == static_cast<int64_t>(prefix));
+    CHECK(DirectMemoryAlloc(0, kPool, prefix, 0, 1, &c) == 0 && c == static_cast<int64_t>(prefix + kPage));
+    DirectMemoryFree(b, kPage);
+    CHECK(DirectMemoryAlloc(0, kPool, 2 * kPage, 0, 1, &d) == 0 && d == static_cast<int64_t>(2 * prefix + kPage));
+    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(prefix), kPage, 0, 1, &d) == SCE_KERNEL_ERROR_EAGAIN);
+    CHECK(DirectMemoryAlloc(0, static_cast<int64_t>(2 * prefix + kPage), 2 * kPage, 0, 1, &d) == SCE_KERNEL_ERROR_EAGAIN);
+    CHECK(DirectMemoryAlloc(0, kPool, kPage, 0, 1, &d) == 0 && d == static_cast<int64_t>(prefix));
+    DirectMemoryFree(0, kPool);
+    CHECK(PoolEmpty());
+}
+
 void free_out_of_range_is_ignored() {
     int64_t a;
     CHECK(DirectMemoryAlloc(0, kPool, 4 * kPage, 0, 7, &a) == 0 && a == 0);
@@ -433,6 +448,28 @@ void retype_node_bad_alloc_rolls_back() {
     DirectMemoryFree(0, kPool);
 }
 
+void retype_with_spares_allocates_nothing() {
+    int64_t a;
+    CHECK(DirectMemoryAlloc(0, kPool, 8 * kPage, 0, 3, &a) == 0 && a == 0);
+    DirectMemoryBlocks spares = DirectMemoryRetypeSpares();
+    CHECK(BlockIs(0, 0, 8 * kPage, 3));
+    bool retypeAllocated = false;
+    {
+        NewBudget guard(0);
+        try {
+            DirectMemoryRetypeWithSpares(static_cast<int64_t>(2 * kPage), 2 * kPage, 9, spares);
+        } catch (const std::bad_alloc&) {
+            retypeAllocated = true;
+        }
+    }
+    CHECK(!retypeAllocated);
+    CHECK(spares.empty());
+    CHECK(BlockIs(0, 0, 2 * kPage, 3));
+    CHECK(BlockIs(2 * kPage, 2 * kPage, 4 * kPage, 9));
+    CHECK(BlockIs(4 * kPage, 4 * kPage, 8 * kPage, 3));
+    DirectMemoryFree(0, kPool);
+}
+
 void forget_exception_propagates_and_rolls_back() {
     int64_t a;
     CHECK(DirectMemoryAlloc(0, kPool, 8 * kPage, 0, 3, &a) == 0 && a == 0);
@@ -467,6 +504,7 @@ const Case kCases[] = {
     {"alloc_rounding_alignment_and_clamping", alloc_rounding_alignment_and_clamping},
     {"alloc_non_power_of_two_alignment", alloc_non_power_of_two_alignment},
     {"alloc_exhaustion_and_gap_reuse", alloc_exhaustion_and_gap_reuse},
+    {"alloc_past_a_long_used_run", alloc_past_a_long_used_run},
     {"free_out_of_range_is_ignored", free_out_of_range_is_ignored},
     {"retype_out_of_range_is_ignored", retype_out_of_range_is_ignored},
     {"free_partial_and_spanning", free_partial_and_spanning},
@@ -481,6 +519,7 @@ const Case kCases[] = {
     {"alloc_unexpected_exception_propagates", alloc_unexpected_exception_propagates},
     {"free_node_bad_alloc_rolls_back", free_node_bad_alloc_rolls_back},
     {"retype_node_bad_alloc_rolls_back", retype_node_bad_alloc_rolls_back},
+    {"retype_with_spares_allocates_nothing", retype_with_spares_allocates_nothing},
     {"forget_exception_propagates_and_rolls_back", forget_exception_propagates_and_rolls_back},
 };
 
@@ -505,6 +544,11 @@ bool DirectMemoryTryAddReleaseClaim(std::uint64_t first, std::uint64_t last) {
     if (std::any_of(g_mapHolds.begin(), g_mapHolds.end(), [&](const auto& hold) { return hold.first < last && first < hold.second; })) return false;
     g_releaseClaims.emplace(first, last);
     return true;
+}
+
+bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last) {
+    std::lock_guard<std::mutex> lock(g_mapHoldLock);
+    return std::any_of(g_mapHolds.begin(), g_mapHolds.end(), [&](const auto& hold) { return hold.first < last && first < hold.second; });
 }
 
 void DirectMemoryRemoveReleaseClaim(std::uint64_t first) { g_releaseClaims.erase(first); }

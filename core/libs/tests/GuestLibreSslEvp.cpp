@@ -52,6 +52,15 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 static void RequireQueued(std::uint64_t reason, std::source_location location = std::source_location::current()) {
     Require(ERR_get_error_nid_postfix() == (6u << 24 | 0xfffu << 12 | reason), location);
     Require(ERR_get_error_nid_postfix() == 0, location);
@@ -595,9 +604,11 @@ int main() {
     Require(DigestInChunks(context, sha512, abc, 2) == algorithms[3].digests[1]);
     RequireThrows([&] { EVP_DigestInit_ex_nid_postfix(&context, nullptr, nullptr); });
     RequireThrows([&] { EVP_DigestUpdate_nid_postfix(&context, nullptr, 1); });
-    RequireThrows([&] { EVP_DigestUpdate_nid_postfix(nullptr, abc.data(), abc.size()); });
-    RequireThrows([&] { EVP_MD_CTX_init_nid_postfix(nullptr); });
-    RequireThrows([&] { EVP_MD_CTX_cleanup_nid_postfix(nullptr); });
+    RequireFault([&] { EVP_DigestUpdate_nid_postfix(nullptr, abc.data(), abc.size()); }, "EVP_DigestUpdate_nid_postfix");
+    RequireFault([&] { EVP_MD_CTX_init_nid_postfix(nullptr); }, "EVP_MD_CTX_init_nid_postfix");
+    RequireFault([&] { EVP_MD_CTX_cleanup_nid_postfix(nullptr); }, "EVP_MD_CTX_cleanup_nid_postfix");
+    RequireFault([&] { EVP_DigestInit_ex_nid_postfix(nullptr, sha256, nullptr); }, "EVP_DigestInit_ex_nid_postfix");
+    RequireFault([&] { EVP_DigestFinal_ex_nid_postfix(nullptr, nullptr, nullptr); }, "EVP_DigestFinal_ex_nid_postfix");
     EVP_MD_CTX_destroy_nid_postfix(nullptr);
     Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1);
 
@@ -687,8 +698,12 @@ int main() {
     Require(HMAC_nid_postfix(sha256, nullptr, 0, abc.data(), abc.size(), mac, &macSize) == nullptr);
     Require(HMAC_nid_postfix(sha256, "", 0, nullptr, 0, mac, &macSize) == mac && macSize == 32);
     Require(Hex(mac, macSize) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad");
-    RequireThrows([&] { HMAC_CTX_init_nid_postfix(nullptr); });
-    RequireThrows([&] { HMAC_Update_nid_postfix(nullptr, abc.data(), abc.size()); });
+    RequireFault([&] { HMAC_CTX_init_nid_postfix(nullptr); }, "HMAC_CTX_init_nid_postfix");
+    RequireFault([&] { HMAC_Update_nid_postfix(nullptr, abc.data(), abc.size()); }, "HMAC_Update_nid_postfix");
+    RequireFault([&] { HMAC_CTX_cleanup_nid_postfix(nullptr); }, "HMAC_CTX_cleanup_nid_postfix");
+    RequireFault([&] { HMAC_Init_ex_nid_postfix(nullptr, "", 0, sha256, nullptr); }, "HMAC_Init_ex_nid_postfix");
+    RequireFault([&] { HMAC_Init_nid_postfix(nullptr, "", 0, sha256); }, "HMAC_Init_nid_postfix");
+    RequireFault([&] { HMAC_Final_nid_postfix(nullptr, mac, &macSize); }, "HMAC_Final_nid_postfix");
     Require(liveBlocks == 0);
 
     EVP_MD_CTX_init_nid_postfix(&context);

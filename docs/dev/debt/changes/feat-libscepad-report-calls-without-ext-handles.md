@@ -1,0 +1,5 @@
+# libScePad
+
+## add Unknown function info
+
+- [scePadReadExt and the report calls for extended handles](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - `scePadReadExt` and the three report calls follow firmware 13.40 in PPSA01317 ([measured](https://github.com/boykopovar/AnyPS5/pull/5038#issuecomment-6408526452)). `ReadExt` refuses a null output or count outside 1 to 64, then unknown (`INVALID_HANDLE`); non-ext open handles get `NOT_PERMITTED`, open `scePadOpenExt` handles get 1 and one 0x80-byte rest record (sticks 0x80, `orientation_w`/`acceleration_y` 1.0, `connected` false), copied with `errno` preserved (unwritable output `INVALID_ARG`, host fallback). Reports refuse a null buffer (`INVALID_ARG`), size above 0x40 (0x80920102) or ID outside 0x30 to 0x4f (0x80920104), then 0 for unknown, `NOT_PERMITTED` for a non-ext open handle and `DEVICE_NOT_CONNECTED` for an open `scePadOpenExt` handle, buffer untouched. Closed handles answer like unknown ones (unmeasured); before `scePadInit` none match.

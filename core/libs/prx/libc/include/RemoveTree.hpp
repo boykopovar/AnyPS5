@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_REMOVETREE_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_REMOVETREE_HPP
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -45,28 +46,79 @@ inline void ForEachDirectoryEntry(const std::filesystem::path& directory, std::e
 #endif
 }
 
+#ifdef _WIN32
+inline bool EntryIsGone(DWORD code) {
+    return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+}
+
+inline bool EntryIsHeld(const std::wstring& path, DWORD code) {
+    if (code != ERROR_ACCESS_DENIED) return code == ERROR_SHARING_VIOLATION;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY) == 0;
+}
+
+inline constexpr ULONGLONG HeldEntryMilliseconds = 100;
+inline constexpr DWORD HeldEntryPauseMilliseconds = 5;
+
+inline DWORD EntryAttributes(const std::wstring& path) {
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_ACCESS_DENIED) return attributes;
+        if (GetTickCount64() - start >= HeldEntryMilliseconds) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return attributes;
+        }
+        Sleep(HeldEntryPauseMilliseconds);
+    }
+}
+
+inline DWORD RemoveEntry(const std::wstring& path, bool directory, bool wait) {
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (directory ? RemoveDirectoryW(path.c_str()) != 0 : DeleteFileW(path.c_str()) != 0) return ERROR_SUCCESS;
+        const DWORD code = GetLastError();
+        if (EntryIsGone(code)) return ERROR_SUCCESS;
+        if (!wait || GetTickCount64() - start >= HeldEntryMilliseconds || !EntryIsHeld(path, code)) return code;
+        Sleep(HeldEntryPauseMilliseconds);
+    }
+}
+#endif
+
 }
 
 inline void RemoveTree(const std::filesystem::path& target, std::error_code& error) {
     error.clear();
 #ifdef _WIN32
-    const std::wstring wide = target.wstring();
-    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    std::wstring wide = target.wstring();
+    const std::size_t rootLength = target.root_path().wstring().size();
+    const std::size_t minLength = rootLength > 0 ? rootLength : (wide.empty() ? 0 : 1);
+    while (wide.size() > minLength && (wide.back() == L'/' || wide.back() == L'\\')) {
+        wide.pop_back();
+    }
+    const DWORD attributes = File::EntryAttributes(wide);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         const DWORD missing = GetLastError();
-        if (missing != ERROR_FILE_NOT_FOUND && missing != ERROR_PATH_NOT_FOUND)
+        if (!File::EntryIsGone(missing))
             error = std::error_code(static_cast<int>(missing), std::system_category());
         return;
     }
     const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (directory && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-        File::ForEachDirectoryEntry(target, error, [&](const auto& child) { RemoveTree(child, error); });
+    const bool reparsePoint = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (directory && !reparsePoint) {
+        File::ForEachDirectoryEntry(std::filesystem::path(wide), error, [&](const auto& child) { RemoveTree(child, error); });
+        if (error && File::EntryIsGone(static_cast<DWORD>(error.value()))) error.clear();
         if (error) return;
     }
-    if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
-    const DWORD failed = GetLastError();
-    SetFileAttributesW(wide.c_str(), FILE_ATTRIBUTE_NORMAL);
-    if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
+    const DWORD failed = File::RemoveEntry(wide, directory, true);
+    if (failed == ERROR_SUCCESS) return;
+    if (!reparsePoint && (attributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        const DWORD writableAttributes = attributes & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY);
+        if (SetFileAttributesW(wide.c_str(), writableAttributes != 0 ? writableAttributes : FILE_ATTRIBUTE_NORMAL) != 0) {
+            if (File::RemoveEntry(wide, directory, false) == ERROR_SUCCESS) return;
+            SetFileAttributesW(wide.c_str(), attributes);
+        }
+    }
     error = std::error_code(static_cast<int>(failed), std::system_category());
 #else
     std::error_code removal;

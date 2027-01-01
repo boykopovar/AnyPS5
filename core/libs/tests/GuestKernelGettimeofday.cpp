@@ -5,6 +5,7 @@
 #include "SceTypes.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 static void Require(bool value) {
     if (!value) {
@@ -29,6 +30,29 @@ static void TestValidTimevalBounds() {
     Require(tv.tv_sec > 1600000000LL);
     Require(tv.tv_usec >= 0 && tv.tv_usec <= 999999LL);
     Require(tz.tz_minuteswest == 0 && tz.tz_dsttime == 0);
+
+    constexpr std::uint64_t page = 0x4000;
+    void* memory = nullptr;
+    Require(sceKernelMapFlexibleMemory(&memory, page * 2, 3, 0) == 0 && memory != nullptr);
+    auto* boundary = static_cast<unsigned char*>(memory) + page;
+    Require(sceKernelMprotect(boundary, page, 0) == 0);
+    auto* exact = reinterpret_cast<KernelTimeval*>(boundary - 16);
+    auto* shortOutput = reinterpret_cast<KernelTimeval*>(boundary - 8);
+    for (int wrapper = 0; wrapper < 2; ++wrapper) {
+        std::memset(boundary - 17, 0xa5, 17);
+        Require((wrapper ? sceKernelGettimeofday(exact) : gettimeofday_nid_postfix(exact, nullptr)) == 0);
+        std::int64_t words[2]{};
+        std::memcpy(words, boundary - 16, sizeof(words));
+        Require(boundary[-17] == 0xa5);
+        Require(words[0] > 1600000000LL);
+        Require(words[1] >= 0 && words[1] < 1000000);
+    }
+    *__error_nid_postfix() = 0;
+    Require(gettimeofday_nid_postfix(shortOutput, nullptr) == -1);
+    Require(*__error_nid_postfix() == 14);
+    Require(sceKernelGettimeofday(shortOutput) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelMprotect(boundary, page, 3) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(memory), page * 2) == 0);
 }
 
 static void TestNullTimezonePointer() {

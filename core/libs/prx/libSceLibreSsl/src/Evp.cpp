@@ -179,6 +179,7 @@
 #include <stdexcept>
 #include <string>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 static_assert(sizeof(EvpMd) == 120);
@@ -220,7 +221,13 @@ void CopyGuestInPreservingErrno(const void* guestAddress, T& hostValue, const ch
 }
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t bytes, const char* caller) {
-    const bool ok = GuestWritable_nid_no_patch(guestAddress, bytes);
+    const int savedErrno = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(guestAddress, bytes);
+        ok = write.Open() && GuestWritable_nid_no_patch(guestAddress, bytes);
+    }
+    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
@@ -303,7 +310,7 @@ int Fail(int reason) {
 }
 
 template<class TContext> TContext& RequireContext(TContext* context, const char* function) {
-    if (!context) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!context) GuestFault_nid_no_patch(function);
     return *context;
 }
 

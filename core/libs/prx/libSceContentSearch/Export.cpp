@@ -25,6 +25,7 @@ constexpr int ErrorLimitTooBig = static_cast<int>(0x809D100Au);
 constexpr int ErrorLegacyServiceUnavailable = static_cast<int>(0x809D100Du);
 constexpr int ErrorServiceUnavailable = static_cast<int>(0x809D0002u);
 constexpr std::uint32_t MaxSearchLimit = 92;
+constexpr std::size_t MetadataFieldScanLimit = 256;
 constexpr std::uint32_t DirectServiceErrorSdk = 0x06500000;
 constexpr std::int64_t LibraryUpdateId = 0;
 constexpr int ErrorAvEventState = static_cast<int>(0x809D1014u);
@@ -50,9 +51,9 @@ bool IsSortColumn(std::int32_t column) {
 bool IsConnector(std::int32_t connector) { return connector >= 0 && connector <= 2; }
 
 bool IsSpecialMetadataField(const char* field) {
-    return std::strcmp(field, "timestamp") == 0 ||
-           std::strcmp(field, "timeline_tag") == 0 ||
-           std::strcmp(field, "constant_tag") == 0;
+    std::string text;
+    if (CopyGuestString_nid_no_patch(field, MetadataFieldScanLimit, text) != 0) return false;
+    return text == "timestamp" || text == "timeline_tag" || text == "constant_tag";
 }
 
 template <typename T>
@@ -181,6 +182,7 @@ int APS5_VABI sceContentSearchSearchContent(const ContentSearchContentColumnSet*
     if (limit > MaxSearchLimit) return ErrorLimitTooBig;
     if (numOfContent == nullptr || lastUpdateId == nullptr || infos == nullptr) return ErrorInvalidArgument;
     if (!ValidateColumnSets(__func__, columnSet, columnSetLength) || !ValidateOrderBy(__func__, orderByConditions, orderByConditionsLength)) return ErrorInvalidArgument;
+    if (!GuestWritable_nid_no_patch(numOfContent, sizeof(*numOfContent)) || !GuestWritable_nid_no_patch(lastUpdateId, sizeof(*lastUpdateId))) return ErrorInvalidArgument;
     const std::int64_t zero = 0;
     const std::int64_t updateId = LibraryUpdateId;
     if (!GuestCopyOut_nid_no_patch(numOfContent, &zero, sizeof(zero))) return ErrorInvalidArgument;
@@ -275,6 +277,7 @@ int APS5_VABI sceContentSearchGetNumOfApplication(const ContentSearchContentColu
     if (!g_initialized.load()) return ErrorNotInitialized;
     if ((columnSet == nullptr) != (columnSetLength == 0) || (orderByConditions == nullptr) != (orderByConditionsLength == 0) || numOfApplication == nullptr || lastUpdateId == nullptr) return ErrorInvalidArgument;
     if (!ValidateColumnSets(__func__, columnSet, columnSetLength) || !ValidateOrderBy(__func__, orderByConditions, orderByConditionsLength)) return ErrorInvalidArgument;
+    if (!GuestWritable_nid_no_patch(numOfApplication, sizeof(*numOfApplication)) || !GuestWritable_nid_no_patch(lastUpdateId, sizeof(*lastUpdateId))) return ErrorInvalidArgument;
     const std::int64_t zero = 0;
     const std::int64_t updateId = LibraryUpdateId;
     if (!GuestCopyOut_nid_no_patch(numOfApplication, &zero, sizeof(zero))) return ErrorInvalidArgument;

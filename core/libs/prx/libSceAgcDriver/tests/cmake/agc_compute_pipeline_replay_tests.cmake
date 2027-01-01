@@ -11,5 +11,18 @@ if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS)
     configure_windows_unwind(agc_compute_pipeline_replay_tests)
     add_test(NAME agc_compute_pipeline_replay COMMAND agc_compute_pipeline_replay_tests)
     set_tests_properties(agc_compute_pipeline_replay PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
-    add_dependencies(agc_compute_pipeline_replay_tests agc_compute_pipeline_replay agc_driver_branch_past_endpgm_tests)
+    add_test(NAME agc_compute_pipeline_bindless_capture COMMAND ${CMAKE_COMMAND}
+            "-DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/capture-tests"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ComputePipelineCaptureRun.cmake"
+            --bindless $<TARGET_FILE:agc_driver_image_table_tests> $<TARGET_FILE:agc_compute_pipeline_replay_tests>)
+    set_tests_properties(agc_compute_pipeline_bindless_capture PROPERTIES TIMEOUT 100
+            SKIP_REGULAR_EXPRESSION "compute pipeline bindless capture: fixture skipped"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_compute_pipeline_bindless_capture PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_dependencies(agc_compute_pipeline_replay_tests
+            agc_compute_pipeline_replay
+            agc_driver_branch_past_endpgm_tests
+            agc_driver_image_table_tests)
 endif()

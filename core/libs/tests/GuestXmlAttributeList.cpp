@@ -1,12 +1,15 @@
 #include "prx/libSceXml/include/Api.hpp"
 #include "prx/libSceXml/include/InventoryExports.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -370,20 +373,44 @@ void TestUnreadableString() {
     Require(Read(result) == "one", "getAttribute from the last readable bytes");
 
     const XmlString past = XmlString{page.data + page.size - 2, 8};
+    const XmlString huge{page.data + page.size, std::size_t{1} << 40};
+    const auto missing = NotImplementedCalls_nid_no_patch();
+    const auto checkFault = [](auto call, const char* function) {
+        bool faulted = false;
+        errno = 71;
+        try {
+            call();
+        } catch (const GuestFaultError& error) {
+            faulted = std::string_view(error.what()).starts_with(function);
+        }
+        Require(faulted && errno == 71, "an unreadable attribute buffer faults at the export and preserves errno");
+    };
+    checkFault([&] { _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &past, &value); },
+            "_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_ ");
+    checkFault([&] { _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &readable, &huge); },
+            "_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_ ");
+    checkFault([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &list, &past); },
+            "_ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE ");
+    Require(Read(result) == "one" && _ZNK3sce3Xml13AttributeList9getLengthEv(&list) == 1, "failed reads leave the list and result unchanged");
+    XmlHandle attr{};
+    Require(_ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(&attr, &f.initializer) == 0, "initialize attr");
+    Require(_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &readable) == 0, "store a name");
+    Require(_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &value) == 0, "store a value");
+    checkFault([&] { _ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &past); }, "_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE ");
+    checkFault([&] { _ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &huge); }, "_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE ");
+    Require(NotImplementedCalls_nid_no_patch() == missing, "attribute faults are not missing exports");
     bool threw = false;
     try {
-        _ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &past, &value);
+        _ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, reinterpret_cast<const XmlString*>(page.data + page.size));
     } catch (const std::logic_error&) {
         threw = true;
     }
-    Require(threw, "a name that runs past the readable page throws instead of faulting the host");
-    threw = false;
-    try {
-        _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(&result, &list, &past);
-    } catch (const std::logic_error&) {
-        threw = true;
-    }
-    Require(threw, "getAttribute on a name past the readable page throws");
+    Require(threw, "a descriptor in the guard page is rejected");
+    _ZNK3sce3Xml4Attr7getNameEv(&result, &attr);
+    Require(Read(result) == "alpha", "failed assignment preserves the name");
+    _ZNK3sce3Xml4Attr8getValueEv(&result, &attr);
+    Require(Read(result) == "one", "failed assignment preserves the value");
+    _ZN3sce3Xml4AttrD1Ev(&attr);
 
     const XmlString nullBuffer = XmlString{nullptr, 4};
     threw = false;
@@ -393,6 +420,86 @@ void TestUnreadableString() {
         threw = true;
     }
     Require(threw, "a null buffer with a non-zero size throws");
+    _ZN3sce3Xml13AttributeListD1Ev(&list);
+}
+
+template <typename Call>
+bool ThrowsUnwritable(Call&& call) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const std::logic_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestUnwritableResult() {
+    Fixture f;
+    XmlHandle list{nullptr};
+    _ZN3sce3Xml13AttributeListC1Ev(&list);
+    Require(_ZN3sce3Xml13AttributeList10initializeEPKNS0_11InitializerE(&list, &f.initializer) == 0, "initialize");
+    const XmlString name = Text("alpha");
+    const XmlString value = Text("one");
+    Require(_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &name, &value) == 0, "addAttribute");
+    const XmlString missing = Text("gamma");
+
+    GuardedPage page;
+    const XmlString blank{nullptr, 0};
+    auto* const writable = reinterpret_cast<XmlString*>(page.End(reinterpret_cast<const char*>(&blank), sizeof(XmlString)));
+    auto* const unwritable = reinterpret_cast<XmlString*>(page.data + page.size);
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(writable, &list, &name);
+    Require(Read(*writable) == "one", "getAttribute by name fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(unwritable, &list, &name); }),
+            "getAttribute by name throws on an unwritable result");
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(writable, &list, &missing);
+    Require(writable->buffer == nullptr && writable->size == 0, "getAttribute by name finds nothing in a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(unwritable, &list, &missing); }),
+            "getAttribute by name throws on an unwritable result for a missing name");
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEj(writable, &list, 0);
+    Require(Read(*writable) == "one", "getAttribute by index fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEj(unwritable, &list, 0); }),
+            "getAttribute by index throws on an unwritable result");
+
+    _ZNK3sce3Xml13AttributeList12getAttributeEj(writable, &list, 7);
+    Require(writable->buffer == nullptr && writable->size == 0, "getAttribute by index finds nothing in a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEj(unwritable, &list, 7); }),
+            "getAttribute by index throws on an unwritable result past the end");
+
+    XmlHandle attr{nullptr};
+    _ZN3sce3Xml4AttrC1Ev(&attr);
+    Require(_ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(&attr, &f.initializer) == 0, "initialize an attr");
+    const XmlString attrName = Text("colour");
+    const XmlString attrValue = Text("green");
+    Require(_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &attrName) == 0, "setName");
+    Require(_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &attrValue) == 0, "setValue");
+    _ZNK3sce3Xml4Attr7getNameEv(writable, &attr);
+    Require(Read(*writable) == "colour", "getName fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr7getNameEv(unwritable, &attr); }), "getName throws on an unwritable result");
+    _ZNK3sce3Xml4Attr8getValueEv(writable, &attr);
+    Require(Read(*writable) == "green", "getValue fills a writable result");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr8getValueEv(unwritable, &attr); }), "getValue throws on an unwritable result");
+
+    XmlHandle uninitializedAttr{nullptr};
+    _ZN3sce3Xml4AttrC1Ev(&uninitializedAttr);
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr7getNameEv(unwritable, &uninitializedAttr); }),
+            "getName throws on an unwritable result for an uninitialized attr");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml4Attr8getValueEv(unwritable, &uninitializedAttr); }),
+            "getValue throws on an unwritable result for an uninitialized attr");
+
+    XmlHandle uninitializedList{nullptr};
+    _ZN3sce3Xml13AttributeListC1Ev(&uninitializedList);
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEPKNS0_6StringE(unwritable, &uninitializedList, &name); }),
+            "getAttribute by name throws on an unwritable result for an uninitialized list");
+    Require(ThrowsUnwritable([&] { _ZNK3sce3Xml13AttributeList12getAttributeEj(unwritable, &uninitializedList, 0); }),
+            "getAttribute by index throws on an unwritable result for an uninitialized list");
+
+    _ZN3sce3Xml4AttrD1Ev(&attr);
+    _ZN3sce3Xml13AttributeListD1Ev(&list);
 }
 
 void TestCopyAllocationFailureRetry() {
@@ -468,6 +575,7 @@ int main() {
     TestAllocationAccounting();
     TestUnreadableString();
     TestCopyAllocationFailureRetry();
+    TestUnwritableResult();
     std::puts("guest_xml_attribute_list: all checks passed");
     return 0;
 }

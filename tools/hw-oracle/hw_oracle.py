@@ -114,7 +114,7 @@ def detected_target(binary, visible_devices):
         environment.pop("ROCR_VISIBLE_DEVICES", None)
     else:
         environment["ROCR_VISIBLE_DEVICES"] = visible_devices
-    return subprocess.run([binary, "--target"], capture_output=True, text=True, check=True,
+    return subprocess.run([binary, "--target"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
                           env=environment).stdout.strip()
 
 
@@ -125,7 +125,7 @@ def hsa_identity(binary, visible_devices):
         environment.pop("ROCR_VISIBLE_DEVICES", None)
     else:
         environment["ROCR_VISIBLE_DEVICES"] = visible_devices
-    output = subprocess.run([binary, "--identity"], capture_output=True, text=True, check=True,
+    output = subprocess.run([binary, "--identity"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
                             env=environment).stdout
     fields = {}
     for line in output.splitlines():
@@ -297,6 +297,8 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
     modes = {name: getattr(args, name) for name in ("ieee", "denorm32", "denorm16", "dx10_clamp", "round32", "round16", "fp16_overflow")}
+    if (args.ieee is None) != (args.dx10_clamp is None):
+        parser.error("ieee and dx10_clamp must both be none (gfx12) or both numeric (other targets); no target accepts a mixed pair")
     if args.validate_only:
         wave = 64 if args.wave64 else 32
         padded = (len(rows) + wave - 1) // wave * wave

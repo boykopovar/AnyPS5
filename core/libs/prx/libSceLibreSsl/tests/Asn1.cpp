@@ -560,11 +560,11 @@ void FileAndSocketBio() {
     Require(writeOnlyBio->method->read(writeOnlyBio, scratch, -1) == -1, "initialized FileRead with negative size returns -1");
     Require(writeOnlyBio->method->write(writeOnlyBio, "abc", -1) == -1, "initialized FileWrite with negative size returns -1");
     ERR_clear_error_nid_postfix();
-    errno = 0;
+    errno = 77;
     char byte = 0;
     Require(writeOnlyBio->method->read(writeOnlyBio, &byte, 1) == -1, "FileRead on write-only FileStream returns -1");
     const int readErrno = errno;
-    Require(readErrno != 0, "FileRead sets non-zero errno on write-only FileStream");
+    Require(readErrno == 77, "FileRead on a write-only FileStream leaves errno alone");
     const std::uint64_t sysError = ERR_get_error_nid_postfix();
     const std::uint64_t bioError = ERR_get_error_nid_postfix();
     Require(sysError == ((2ULL << 24) | (0xfffULL << 12) | (static_cast<std::uint64_t>(readErrno) & 0xfff)),

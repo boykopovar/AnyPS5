@@ -47,7 +47,7 @@ void APS5_VABI FcPatternDestroy_nid_postfix(FcPattern* pattern);
 int APS5_VABI FcCharSetAddChar(FcCharSet* set, uint32_t character);
 void APS5_VABI FcMatrixMultiply(FcMatrix* result, const FcMatrix* first, const FcMatrix* second);
 FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, const FcCharSet* value);
-int APS5_VABI FcDefaultSubstitute();
+void APS5_VABI FcDefaultSubstitute(FcPattern* pattern);
 FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, const FcLangSet* value);
 FcResult APS5_VABI FcPatternGetLangSet(const FcPattern* pattern, const char* object, int id, FcLangSet** value);
 FcPattern* APS5_VABI FcPatternCreate();

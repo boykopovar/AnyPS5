@@ -1,8 +1,10 @@
 #include "prx/libharfbuzz/libharfbuzz.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <hb.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +12,18 @@
 #include <random>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -19,6 +33,61 @@ static void Check(bool value, int line) {
 }
 
 #define Require(value) Check((value), __LINE__)
+
+template<typename TException, typename TAction>
+static void RequireThrows(TAction action) {
+    try {
+        action();
+    } catch (const TException&) {
+        return;
+    } catch (...) {
+        Require(false);
+    }
+    Require(false);
+}
+
+struct GlyphLengthPages {
+    std::size_t pageSize = 0;
+    unsigned char* memory = nullptr;
+
+    GlyphLengthPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, 3 * pageSize, MEM_RESERVE, PAGE_NOACCESS));
+        Require(memory != nullptr && VirtualAlloc(memory, 2 * pageSize, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        pageSize = static_cast<std::size_t>(size);
+        void* mapping = mmap(nullptr, 3 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        memory = static_cast<unsigned char*>(mapping);
+        Require(mprotect(memory + 2 * pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GlyphLengthPages() {
+#ifdef _WIN32
+        Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(memory, 3 * pageSize) == 0);
+#endif
+    }
+
+    GlyphLengthPages(const GlyphLengthPages&) = delete;
+    GlyphLengthPages& operator=(const GlyphLengthPages&) = delete;
+
+    void Protect(unsigned char* page, bool writable) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, pageSize, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(page, pageSize, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0);
+#endif
+    }
+};
 
 struct BufferPair {
     hb_buffer_t* guest = hb_buffer_create_nid_postfix();
@@ -210,7 +279,9 @@ static void Properties() {
     auto* const funcs = hb_icu_get_unicode_funcs_nid_postfix();
     Require(funcs && funcs == hb_icu_get_unicode_funcs_nid_postfix());
     Require(hb_unicode_funcs_is_immutable(funcs));
+    Require(hb_unicode_combining_class(funcs, 'A') == HB_UNICODE_COMBINING_CLASS_NOT_REORDERED);
     Require(hb_unicode_combining_class(funcs, 0x0301) == HB_UNICODE_COMBINING_CLASS_ABOVE);
+    Require(hb_unicode_combining_class(funcs, 0x0327) == HB_UNICODE_COMBINING_CLASS_ATTACHED_BELOW);
     struct CategoryCase {
         hb_codepoint_t codePoint;
         hb_unicode_general_category_t category;
@@ -228,13 +299,24 @@ static void Properties() {
     };
     for (const auto& [codePoint, category] : categories)
         Require(hb_unicode_general_category(funcs, codePoint) == category);
+    Require(hb_unicode_script(funcs, 'A') == HB_SCRIPT_LATIN);
     Require(hb_unicode_script(funcs, 0x0627) == HB_SCRIPT_ARABIC);
+    Require(hb_unicode_script(funcs, 0x03B1) == HB_SCRIPT_GREEK);
+    Require(hb_unicode_script(funcs, 0x1F600) == HB_SCRIPT_COMMON);
+    Require(hb_unicode_script(funcs, 0x0378) == HB_SCRIPT_UNKNOWN);
     Require(hb_unicode_mirroring(funcs, '(') == ')');
+    Require(hb_unicode_mirroring(funcs, ')') == '(');
+    Require(hb_unicode_mirroring(funcs, '[') == ']');
+    Require(hb_unicode_mirroring(funcs, 'A') == 'A');
     hb_codepoint_t composed = 0;
     Require(hb_unicode_compose(funcs, 'e', 0x0301, &composed) && composed == 0x00e9);
+    Require(hb_unicode_compose(funcs, 0x11099, 0x110BA, &composed) && composed == 0x1109A);
+    Require(!hb_unicode_compose(funcs, 'a', 'b', &composed));
     hb_codepoint_t first = 0;
     hb_codepoint_t second = 0;
     Require(hb_unicode_decompose(funcs, 0x00e9, &first, &second) && first == 'e' && second == 0x0301);
+    Require(hb_unicode_decompose(funcs, 0x212B, &first, &second) && first == 0x00C5 && second == 0);
+    Require(hb_unicode_decompose(funcs, 0x1109A, &first, &second) && first == 0x11099 && second == 0x110BA);
     Require(!hb_unicode_decompose(funcs, 'e', &first, &second));
     pair.UnicodeFuncs(funcs);
     Require(hb_buffer_get_unicode_funcs(pair.guest) == funcs);
@@ -360,12 +442,75 @@ static void Lifetime() {
     Require(nativeTracker.destroys == 1);
 }
 
+static void GlyphLengthPointers() {
+    BufferPair pair;
+    const std::array<std::uint16_t, 4> text{'A', 'B', 'C', 0};
+    pair.Add(text.data(), -1, 0, -1);
+    const unsigned expected = hb_buffer_get_length_nid_postfix(pair.guest);
+    Require(expected == 3);
+
+    unsigned validLength = 0xFFFFFFFFu;
+    auto* infos = hb_buffer_get_glyph_infos_nid_postfix(pair.guest, &validLength);
+    Require(infos && validLength == expected);
+    Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, nullptr) == infos);
+    Require(!hb_buffer_has_positions(pair.guest));
+
+    GlyphLengthPages pages;
+    auto* mappedLength = reinterpret_cast<unsigned*>(pages.memory);
+    *mappedLength = 0xFFFFFFFFu;
+    Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, mappedLength) == infos && *mappedLength == expected);
+    Require(!hb_buffer_has_positions(pair.guest));
+
+    auto* readOnlyLength = reinterpret_cast<unsigned*>(pages.memory + pages.pageSize);
+    *readOnlyLength = 0xA5A5A5A5u;
+    pages.Protect(pages.memory + pages.pageSize, false);
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, readOnlyLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, nullptr) == infos);
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, readOnlyLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    pages.Protect(pages.memory + pages.pageSize, true);
+    Require(*readOnlyLength == 0xA5A5A5A5u);
+
+    auto* unmappedLength = reinterpret_cast<unsigned*>(pages.memory + 2 * pages.pageSize);
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, unmappedLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, unmappedLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+
+    unsigned char* straddlingBytes = pages.memory + 2 * pages.pageSize - 4;
+    straddlingBytes[0] = 0x11;
+    straddlingBytes[1] = 0x22;
+    straddlingBytes[2] = 0x33;
+    straddlingBytes[3] = 0x44;
+    auto* straddlingLength = reinterpret_cast<unsigned*>(pages.memory + 2 * pages.pageSize - 2);
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, straddlingLength); });
+    Require(straddlingBytes[0] == 0x11 && straddlingBytes[1] == 0x22 && straddlingBytes[2] == 0x33 && straddlingBytes[3] == 0x44);
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, straddlingLength); });
+    Require(straddlingBytes[0] == 0x11 && straddlingBytes[1] == 0x22 && straddlingBytes[2] == 0x33 && straddlingBytes[3] == 0x44);
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+
+    validLength = 0xFFFFFFFFu;
+    auto* positions = hb_buffer_get_glyph_positions_nid_postfix(pair.guest, &validLength);
+    Require(positions && validLength == expected);
+    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, nullptr) == positions);
+    Require(hb_buffer_has_positions(pair.guest));
+    *mappedLength = 0xFFFFFFFFu;
+    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, mappedLength) == positions && *mappedLength == expected);
+
+    validLength = 0;
+    Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, &validLength) == infos && validLength == expected);
+    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, &validLength) == positions && validLength == expected);
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
     if (mode == "utf16") Utf16();
     else if (mode == "properties") Properties();
     else if (mode == "lifetime") Lifetime();
+    else if (mode == "glyph_length") GlyphLengthPointers();
     else Require(false);
     std::printf("HarfBuzz buffer %s checks passed\n", argv[1]);
 }

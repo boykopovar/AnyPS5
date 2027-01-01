@@ -1,14 +1,24 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "ucmndata.h"
+#include "udataswp.h"
+#include "uresdata.h"
+#include "unicode/udata.h"
 #include "unicode/uloc.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <vector>
 
 static_assert(std::is_same_v<decltype(&uloc_getDisplayScript_nid_postfix),
     std::int32_t (APS5_VABI*)(const char*, const char*, char16_t*, std::int32_t, std::int32_t*)>);
@@ -35,6 +45,10 @@ struct Outcome {
 
 using NativeDisplay = std::int32_t (*)(const char*, const char*, char16_t*, std::int32_t, UErrorCode*);
 using WrappedDisplay = std::int32_t (APS5_VABI*)(const char*, const char*, char16_t*, std::int32_t, std::int32_t*);
+
+static_assert(std::is_same_v<decltype(&uloc_getDisplayName_nid_postfix), WrappedDisplay>);
+static_assert(std::is_same_v<decltype(&uloc_getDisplayLanguage_nid_postfix), WrappedDisplay>);
+static_assert(std::is_same_v<decltype(&uloc_getDisplayKeyword_nid_postfix), WrappedDisplay>);
 
 Outcome CallNative(NativeDisplay display, const char* locale, const char* displayLocale, std::int32_t capacity, std::int32_t incoming) {
     Outcome result{};
@@ -72,7 +86,15 @@ void CheckCase(NativeDisplay native, WrappedDisplay wrapped, const char* locale,
     const auto actual = CallWrapper(wrapped, locale, displayLocale, capacity, incoming);
     Require(actual.length == expected.length);
     Require(actual.status == expected.status);
-    Require(actual.output == expected.output);
+    if (native == uloc_getDisplayName && capacity > 0 &&
+        (actual.status <= U_ZERO_ERROR || actual.status == U_BUFFER_OVERFLOW_ERROR)) {
+        const auto written = actual.length < capacity ? actual.length + 1 : capacity;
+        Require(std::equal(actual.output.begin(), actual.output.begin() + written, expected.output.begin()));
+        Require(std::all_of(actual.output.begin() + written, actual.output.end(),
+                            [](char16_t value) { return value == Sentinel; }));
+    } else {
+        Require(actual.output == expected.output);
+    }
 }
 
 void CheckBehavior() {
@@ -217,10 +239,96 @@ void CheckLocaleBounds() {
     });
 }
 
+void CheckNewDisplayFunctions() {
+    const std::string longKeyword(180, 'a');
+    const std::string longLocale = "en_US@calendar=" + longKeyword;
+    constexpr const char* contexts[] = {"en", "fr", nullptr};
+    for (const char* context : contexts) {
+        for (const std::int32_t capacity : {-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 16, 63}) {
+            for (const char* locale : {"ja", "fr_CA@currency=EUR", "zh_Hant_TW", "", longLocale.c_str()}) {
+                CheckCase(uloc_getDisplayName, uloc_getDisplayName_nid_postfix, locale, context, capacity);
+                CheckCase(uloc_getDisplayLanguage, uloc_getDisplayLanguage_nid_postfix, locale, context, capacity);
+            }
+            for (const char* keyword : {"calendar", "currency", "", longKeyword.c_str()}) {
+                CheckCase(uloc_getDisplayKeyword, uloc_getDisplayKeyword_nid_postfix, keyword, context, capacity);
+            }
+        }
+    }
+    std::int32_t status = U_ZERO_ERROR;
+    uloc_setDefault_nid_postfix("fr_CA@collation=phonebook", &status);
+    Require(status == U_ZERO_ERROR);
+    CheckCase(uloc_getDisplayName, uloc_getDisplayName_nid_postfix, nullptr, "en", 63);
+    CheckCase(uloc_getDisplayLanguage, uloc_getDisplayLanguage_nid_postfix, nullptr, "en", 63);
+    uloc_setDefault_nid_postfix(nullptr, &status);
+    Require(status == U_ZERO_ERROR);
+    CheckCase(uloc_getDisplayName, uloc_getDisplayName_nid_postfix, "fr_CA", "en", 2, U_USING_FALLBACK_WARNING);
+    CheckCase(uloc_getDisplayLanguage, uloc_getDisplayLanguage_nid_postfix, "fr_CA", "en", 63, U_ILLEGAL_ARGUMENT_ERROR);
+    CheckCase(uloc_getDisplayKeyword, uloc_getDisplayKeyword_nid_postfix, "calendar", "en", 63, U_ILLEGAL_ARGUMENT_ERROR);
+
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{1});
+    Require(uloc_getDisplayName_nid_postfix(unreadable, unreadable, nullptr, 0, nullptr) == 0);
+    Require(uloc_getDisplayKeyword_nid_postfix(unreadable, unreadable, nullptr, 0, nullptr) == 0);
+    status = U_ILLEGAL_ARGUMENT_ERROR;
+    Require(uloc_getDisplayKeyword_nid_postfix(nullptr, unreadable, nullptr, 0, &status) == 0);
+    Require(status == U_ILLEGAL_ARGUMENT_ERROR);
 }
 
-int main() {
+std::vector<char> LoadLanguageData(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    Require(file.is_open());
+    const std::vector<char> raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    Require(!raw.empty() && raw.size() <= INT32_MAX);
+    auto status = U_ZERO_ERROR;
+    const auto length = static_cast<std::int32_t>(raw.size());
+    auto* swapper = udata_openSwapperForInputData(raw.data(), length, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &status);
+    Require(swapper && U_SUCCESS(status));
+    std::vector<char> data(raw.size());
+    const auto written = ures_swap(swapper, raw.data(), length, data.data(), &status);
+    udata_closeSwapper(swapper);
+    Require(written > 0 && written <= length && U_SUCCESS(status));
+    return data;
+}
+
+void CheckWithLanguageData(const std::string& directory) {
+    static const auto french = LoadLanguageData(directory + "/fr.res");
+    static const auto pool = LoadLanguageData(directory + "/pool.res");
+    struct Entry { const char* name; const void* data; };
+    struct Package { DataHeader header; std::uint32_t count; std::uint32_t reserved; Entry entries[2]; };
+    static const Package data{
+        {{sizeof(DataHeader), 0xda, 0x27},
+         {sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, U_SIZEOF_UCHAR, 0,
+          {'T', 'o', 'C', 'P'}, {1, 0, 0, 0}, {}}},
+        2, 0, {{U_ICUDATA_NAME "/lang/fr.res", french.data()}, {U_ICUDATA_NAME "/lang/pool.res", pool.data()}}};
+    auto native = U_ZERO_ERROR;
+    udata_setCommonData(&data, &native);
+    std::int32_t guest = U_ZERO_ERROR;
+    udata_setCommonData_nid_postfix(&data, &guest);
+    Require(native == U_ZERO_ERROR && guest == U_ZERO_ERROR);
+    const auto language = CallWrapper(uloc_getDisplayLanguage_nid_postfix, "ja", "fr", 63, U_ZERO_ERROR);
+    const auto name = CallWrapper(uloc_getDisplayName_nid_postfix, "ja", "fr", 63, U_ZERO_ERROR);
+    const auto keyword = CallWrapper(uloc_getDisplayKeyword_nid_postfix, "currency", "fr", 63, U_ZERO_ERROR);
+    for (const auto* result : {&language, &name}) {
+        Require(result->status == U_ZERO_ERROR && result->length == 8);
+        Require(std::u16string_view(result->output.data()) == u"japonais");
+    }
+    Require(keyword.status == U_ZERO_ERROR && keyword.length == 6);
+    Require(std::u16string_view(keyword.output.data()) == u"devise");
+    for (const auto capacity : {0, 2, 6, 8, 9, 63}) {
+        CheckCase(uloc_getDisplayLanguage, uloc_getDisplayLanguage_nid_postfix, "ja", "fr", capacity);
+        CheckCase(uloc_getDisplayName, uloc_getDisplayName_nid_postfix, "ja", "fr", capacity);
+        CheckCase(uloc_getDisplayKeyword, uloc_getDisplayKeyword_nid_postfix, "currency", "fr", capacity);
+    }
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        CheckWithLanguageData(argv[1]);
+        return 0;
+    }
     CheckBehavior();
     CheckGuestPointers();
     CheckLocaleBounds();
+    CheckNewDisplayFunctions();
 }

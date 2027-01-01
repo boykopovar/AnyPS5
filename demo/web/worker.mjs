@@ -1,5 +1,5 @@
-import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT } from "./batch.mjs";
-import { Archive, CONVERSION_LIMIT, createPackageWriter, packageArchive } from "./archive.mjs";
+import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
+import { Archive, CONVERSION_LIMIT, createPackageWriter, loadRelinker, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
 
 let archive;
@@ -43,7 +43,9 @@ export async function downloadLibraries(target, locale = "en") {
       || asset.path !== `libraries/${target}-${asset.sha256}.zip`
       || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 512 * 1024 * 1024
       || !Number.isSafeInteger(asset.expandedBytes) || asset.expandedBytes < 0 || asset.expandedBytes > 512 * 1024 * 1024) throw new Error(translate(locale, "invalidReleaseManifest"));
-  const latestResponse = await fetch("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
+  const latestUrl = "https://api.github.com/repos/boykopovar/AnyPS5/releases/latest";
+  const headers = { Accept: "application/vnd.github+json" };
+  const latestResponse = await fetch(latestUrl, { headers });
   if (!latestResponse.ok) {
     const rateLimited = latestResponse.status === 429 || (latestResponse.status === 403
       && (latestResponse.headers.get("x-ratelimit-remaining") === "0" || latestResponse.headers.has("retry-after")));
@@ -51,7 +53,11 @@ export async function downloadLibraries(target, locale = "en") {
     report({ phase: translate(locale, "phaseDownloadingLibraries"), phaseKey: "phaseDownloadingLibraries", message: translate(locale, "rateLimited") });
   } else {
     const latest = await latestResponse.json();
-    if (latest.tag_name !== release.tag) throw new Error(translate(locale, "releasePublishing"));
+    if (latest.tag_name !== release.tag) {
+      const refreshed = await fetch(latestUrl, { headers, cache: "no-cache" });
+      if (!refreshed.ok) throw new Error(translate(locale, "cannotVerifyRelease", { status: refreshed.status }));
+      if ((await refreshed.json()).tag_name !== release.tag) throw new Error(translate(locale, "releasePublishing"));
+    }
   }
   const download = await fetch(asset.path);
   if (!download.ok) throw new Error(translate(locale, "cannotDownloadLibraries", { status: download.status }));
@@ -92,6 +98,13 @@ async function convertInput(item, index, native, libraries, data, destination, d
     const itemReport = reportFor(item, index);
     if (inputs.length > 1) await current.inspect(itemReport);
     const input = await current.conversionInput(data.target, data.toIntel, itemReport);
+    if (data.mode === "memory" && summaries[index].pendingSelf) {
+      const summary = summaries[index];
+      const key = data.target === "windows" ? "windowsSelectedBytes" : "selectedBytes";
+      const measured = { ...summary, [key]: input.selectedBytes };
+      data.memoryBytes += batchMemoryEstimate([measured], data.target, 0, locale) - batchMemoryEstimate([summary], data.target, 0, locale);
+      if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
+    }
     if (data.patch !== undefined) input.patch = data.patch;
     const converted = native.Convert(input, itemReport);
     if (!converted.ok) throw new Error(converted.error);
@@ -138,7 +151,8 @@ self.onmessage = async ({ data }) => {
           }
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(inputs.length > 1 ? translate(locale, "errorPrefixed", { name: item.name, message }) : message);
         } finally {
           if (!keepOpen) await current.close();
         }
@@ -152,7 +166,7 @@ self.onmessage = async ({ data }) => {
       if (inputs.length > 1 && data.mode === "disk") throw new Error(translate(locale, "batchRequiresZip"));
       if (data.patchFile !== undefined) {
         if (inputs.length !== 1) throw new Error(translate(locale, "patchRequiresSingleApp"));
-        if (data.patchFile.size > 1024 * 1024) throw new Error(translate(locale, "patchTooLarge"));
+        if (data.patchFile.size > PATCH_LIMIT) throw new Error(translate(locale, "patchTooLarge"));
         try {
           data.patch = new TextDecoder("utf-8", { fatal: true }).decode(await data.patchFile.arrayBuffer());
         } catch {
@@ -165,10 +179,12 @@ self.onmessage = async ({ data }) => {
         if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target: data.target }));
       }
       const libraries = await downloadLibraries(data.target, locale);
-      if (data.mode === "memory" && batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale) > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
+      if (data.mode === "memory") {
+        data.memoryBytes = batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale);
+        if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
+      }
       report({ phase: translate(locale, "phaseLoadingConverter"), phaseKey: "phaseLoadingConverter" });
-      const { default: createRelinker } = await import("./native/relinker_wasm.mjs");
-      const native = await createRelinker();
+      const native = await loadRelinker();
       const chunks = [];
       let size = 0;
       let outputName = "anyps5-apps";

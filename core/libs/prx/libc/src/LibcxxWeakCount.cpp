@@ -10,6 +10,7 @@
 #include "prx/libc/include/LibcxxWeakCount.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -25,7 +26,13 @@ static_assert(offsetof(LibcxxWeakCountVtable, onZeroSharedWeak) == 32);
 
 namespace {
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
 void CheckControlBlock(LibcxxWeakCount* self) {
+    const ErrnoGuard savedErrno;
     if (reinterpret_cast<std::uintptr_t>(self) % alignof(LibcxxWeakCount) != 0 || !GuestWritable_nid_no_patch(self, sizeof(*self)))
         throw std::invalid_argument("libc++ weak reference: invalid control block");
 }
@@ -48,10 +55,23 @@ void APS5_VABI _ZNSt3__119__shared_weak_count14__release_weakEv_nid_postfix(Libc
     CheckControlBlock(self);
     std::atomic_ref owners(self->weakOwners);
     if (owners.fetch_sub(1, std::memory_order_acq_rel) != 0) return;
-    LibcxxWeakCountVtable vtable{};
-    if (!GuestCopyIn_nid_no_patch(&vtable, self->vtable, sizeof(vtable)) || !vtable.onZeroSharedWeak)
-        throw std::invalid_argument("libc++ weak reference: invalid cleanup callback");
-    vtable.onZeroSharedWeak(self);
+    void (APS5_VABI* cleanup)(LibcxxWeakCount*) = nullptr;
+    {
+        const ErrnoGuard savedErrno;
+        struct WeakCountRollback {
+            std::atomic_ref<std::int64_t> counter;
+            bool active = true;
+            ~WeakCountRollback() noexcept {
+                if (active) counter.fetch_add(1, std::memory_order_release);
+            }
+        } rollback{owners};
+        LibcxxWeakCountVtable vtable{};
+        if (!GuestCopyIn_nid_no_patch(&vtable, self->vtable, sizeof(vtable)) || !vtable.onZeroSharedWeak)
+            throw std::invalid_argument("libc++ weak reference: invalid cleanup callback");
+        cleanup = vtable.onZeroSharedWeak;
+        rollback.active = false;
+    }
+    cleanup(self);
 }
 
 }

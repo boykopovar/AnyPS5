@@ -41,14 +41,21 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
 namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
 
 bool CommitAndReturn(WebRtcRtcpCommonHeader* header, const WebRtcRtcpCommonHeader& hostHeader, bool result) {
     if (!GuestPtr<WebRtcRtcpCommonHeader>(header).CopyOut(hostHeader))
@@ -61,8 +68,14 @@ bool CommitAndReturn(WebRtcRtcpCommonHeader* header, const WebRtcRtcpCommonHeade
 extern "C" {
 
 bool APS5_VABI _ZN6webrtc4rtcp12CommonHeader5ParseEPKhm_nid_postfix(WebRtcRtcpCommonHeader* header, const std::uint8_t* buffer, std::size_t size) {
-    if (!header || !GuestWritable_nid_no_patch(header, sizeof(*header)))
+    if (!header)
         throw std::invalid_argument("CommonHeader::Parse requires a writable header");
+    {
+        ErrnoGuard guard;
+        const GuestArena::HostWrite hostWrite(header, sizeof(*header));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(header, sizeof(*header)))
+            throw std::invalid_argument("CommonHeader::Parse requires a writable header");
+    }
     WebRtcRtcpCommonHeader hostHeader{};
     if (!GuestPtr<WebRtcRtcpCommonHeader>(header).CopyIn(hostHeader))
         throw std::invalid_argument("CommonHeader::Parse requires a header");

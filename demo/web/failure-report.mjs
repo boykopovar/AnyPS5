@@ -7,7 +7,11 @@ export function failureReport({ message, phase, input, target, release, log, loc
   if (phase) context.push(translate(locale, "reportPhase", { phase }));
   if (input) context.push(translate(locale, "reportInput", { input }));
   if (target) context.push(translate(locale, "reportTarget", { target }));
-  if (release?.tag) context.push(translate(locale, "reportLibraries", { tag: release.tag }));
+  if (release?.tag) {
+    const revision = typeof release.revision === "string" && /^[0-9a-f]{40}$/u.test(release.revision) ? release.revision : null;
+    const tag = revision ? `${release.tag} (${revision})` : release.tag;
+    context.push(translate(locale, "reportLibraries", { tag }));
+  }
   const tail = (log ?? []).slice(-LOG_TAIL);
   const sections = [String(message)];
   if (context.length) sections.push(context.join("\n"));

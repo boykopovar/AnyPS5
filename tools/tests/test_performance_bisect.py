@@ -15,7 +15,8 @@ import performance_bisect
 
 GOOD = "1" * 40
 IDENTITY = {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU",
-            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00"}
+            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00", "pad_timeline": "none"}
+PERFORMANCE_BISECT_TEST_SHARDS = 4
 
 
 class RecipeTests(unittest.TestCase):
@@ -190,6 +191,52 @@ class MeasurementStabilityTests(unittest.TestCase):
         self.assertEqual(result["median_fps"], 60.0)
         self.assertAlmostEqual(result["spread_pct"], 200 / 60)
 
+    def test_accepts_decimal_spread_at_the_limit(self):
+        cases = (((39.4, 40.0, 40.6), 40.0), ((39.4, 40.6), 40.0),
+                 ((10.49025, 10.6, 10.7, 10.80975), 10.65))
+        for values, median in cases:
+            with self.subTest(values=values):
+                samples = [{"fps": value, "identity": IDENTITY} for value in values]
+                result = performance_bisect.summarize(samples, 3.0)
+                self.assertAlmostEqual(result["median_fps"], median)
+                self.assertEqual(result["spread_pct"], 3.0)
+                with self.assertRaisesRegex(ValueError, "exceeds"):
+                    performance_bisect.summarize(samples, math.nextafter(3.0, 0.0))
+
+    def test_exact_spread_for_nearby_samples(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (60, 60, 60.00000000000001)]
+        summary = performance_bisect.summarize(samples, 3)
+        self.assertEqual(summary["spread_pct"], 1e-12 / 60)
+
+    def test_large_spread_rejection_is_finite(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (1.0, 1.0, 1e307)]
+        with self.assertRaisesRegex(ValueError, "measurement spread .*exceeds") as caught:
+            performance_bisect.summarize(samples, 3)
+        self.assertNotIn("inf%", str(caught.exception))
+
+    def test_rejects_decimal_spread_just_above_the_limit(self):
+        samples = [{"fps": value, "identity": IDENTITY}
+                   for value in (39.4, 40.0, math.nextafter(40.6, math.inf))]
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            performance_bisect.summarize(samples, 3.0)
+
+    def test_spread_error_distinguishes_the_limit(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (39.4, 40.0, 40.6)]
+        limit = math.nextafter(3.0, 0.0)
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.summarize(samples, limit)
+        self.assertIn(f"3.00% exceeds the {limit}% limit", str(caught.exception))
+        samples = [{"fps": value, "identity": IDENTITY} for value in (60, 60, 60.01)]
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.summarize(samples, 1 / 60)
+        self.assertIn(f"measurement spread exceeds the {1 / 60}% limit", str(caught.exception))
+
+    def test_spread_error_retains_small_percentages(self):
+        samples = [{"fps": value, "identity": IDENTITY} for value in (50, 50, 50.001)]
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.summarize(samples, 0.001)
+        self.assertIn("0.002% exceeds the 0.001% limit", str(caught.exception))
+
     def test_rejects_noisy_samples_and_identity_drift(self):
         for samples, limit in (([], 5), ([{"fps": value, "identity": IDENTITY} for value in (50, 60, 70)], 5),
                                ([{"fps": 60, "identity": IDENTITY}, {"fps": 60, "identity": dict(IDENTITY, gpu="Other")}], 5)):
@@ -203,6 +250,19 @@ class MeasurementStabilityTests(unittest.TestCase):
     def test_regression_counts_a_decimal_value_at_the_threshold(self):
         self.assertTrue(performance_bisect.is_regression(43.7, 46.0, 5.0))
         self.assertFalse(performance_bisect.is_regression(43.7000000001, 46.0, 5.0))
+
+    def test_even_sample_median_counts_at_regression_threshold(self):
+        runs = {"good": [57.0] * 4, "middle": [54.0, 54.1, 54.2, 54.3], "bad": [53.0] * 4}
+        measurements = {}
+        for commit, values in runs.items():
+            samples = [{"fps": value, "identity": IDENTITY} for value in values]
+            measurements[commit] = performance_bisect.summarize(samples, 3.0)
+
+        self.assertEqual(measurements["middle"]["median_fps"], 54.15)
+        performance_bisect.validate_regression_endpoints(measurements["good"], measurements["middle"], 5.0)
+        bracket = performance_bisect.find_first_bad_commit(
+            "good", measurements["good"]["median_fps"], ["middle", "bad"], 5.0, measurements.__getitem__)
+        self.assertEqual(bracket, ("middle", "good"))
 
     def test_candidate_identity_must_match_baseline(self):
         with self.assertRaisesRegex(ValueError, "identity changed"):
@@ -343,8 +403,11 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"result": "first bad"})
 
     def test_report_falls_back_to_replace_when_hardlinks_are_unavailable(self):
-        for failure in (PermissionError(errno.EACCES, "denied"), NotImplementedError(), OSError(errno.ENOTSUP, "unsupported")):
-            with self.subTest(failure=type(failure).__name__):
+        windows_unsupported = OSError(errno.EINVAL, "Windows hard links are unsupported")
+        windows_unsupported.winerror = 50
+        for failure in (PermissionError(errno.EACCES, "denied"), NotImplementedError(),
+                        OSError(errno.ENOTSUP, "unsupported"), windows_unsupported):
+            with self.subTest(failure=failure):
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory) / "nested" / "report.json"
                     with patch("os.link", side_effect=failure):
@@ -366,6 +429,36 @@ class ReportTests(unittest.TestCase):
 
 
 class EndpointValidationTests(unittest.TestCase):
+    def test_endpoint_error_preserves_threshold(self):
+        baseline = {"median_fps": 50, "identity": IDENTITY}
+        endpoint = {"median_fps": 49.9995, "identity": IDENTITY}
+        with self.assertRaises(ValueError) as caught:
+            performance_bisect.validate_regression_endpoints(baseline, endpoint, 0.002)
+        self.assertIn("not at least 0.002% slower", str(caught.exception))
+        self.assertIn("FPS change -0.001%", str(caught.exception))
+        performance_bisect.validate_regression_endpoints(baseline, endpoint, 0.001)
+
+    def test_regression_errors_display_actual_percentage(self):
+        baseline = {"median_fps": 100, "identity": IDENTITY}
+        for fps, expected in ((96, "-4.00%"), (100, "0.00%"), (102, "2.00%")):
+            endpoint = {"median_fps": fps, "identity": IDENTITY}
+            with self.subTest(fps=fps):
+                with self.assertRaises(ValueError) as caught:
+                    performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+                self.assertIn(f"FPS change {expected}", str(caught.exception))
+
+    def test_endpoint_compares_unrounded_sample_medians(self):
+        for good, bad in (([60.0] * 4, [56.999, 57.001000000000005] * 2),
+                          ([59.998, 60.001999999999995] * 2, [57.0] * 4)):
+            with self.subTest(good=good, bad=bad):
+                baseline, endpoint = [
+                    performance_bisect.summarize([{"fps": fps, "identity": IDENTITY} for fps in values], 3)
+                    for values in (good, bad)
+                ]
+                self.assertEqual((baseline["median_fps"], endpoint["median_fps"]), (60.0, 57.0))
+                with self.assertRaisesRegex(ValueError, "bad endpoint"):
+                    performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+
     def test_requires_slow_endpoint_and_matching_measurement_identity(self):
         baseline = {"median_fps": 60.0, "identity": IDENTITY}
         self.assertIsNone(performance_bisect.validate_regression_endpoints(
@@ -379,6 +472,13 @@ class EndpointValidationTests(unittest.TestCase):
 
 
 class BisectSearchTests(unittest.TestCase):
+    def test_binary_search_uses_unrounded_medians(self):
+        samples = [{"fps": fps, "identity": IDENTITY} for fps in [56.999, 57.001000000000005] * 2]
+        results = {"good": {"median_fps": 60}, "middle": performance_bisect.summarize(samples, 3),
+                   "bad": {"median_fps": 56}}
+        bracket = performance_bisect.find_first_bad_commit("good", 60, ["middle", "bad"], 5, results.__getitem__)
+        self.assertEqual(bracket, ("bad", "middle"))
+
     def test_binary_search_returns_the_first_bad_and_previous_good_commit(self):
         commits = [f"commit-{index}" for index in range(1, 8)]
         values = {commit: 60.0 for commit in commits}
@@ -398,6 +498,33 @@ class BisectSearchTests(unittest.TestCase):
 
 
 class BisectReportTests(unittest.TestCase):
+    def test_unrepresentable_change_is_unknown(self):
+        measurements = {name: {"median_fps": fps, "identity": IDENTITY}
+                        for name, fps in (("good", 1), ("fast", 1e307), ("bad", 0.95))}
+        report = performance_bisect.make_report("good", "bad", ["fast", "bad"], "bad", "fast",
+                                                measurements, {"regression_pct": 5, "max_spread_pct": 3})
+        fast, bad = json.loads(json.dumps(report, allow_nan=False))["measurements"]
+        self.assertIsNone(fast["fps_change_pct_from_good"])
+        self.assertEqual((fast["median_fps"], fast["verdict"]), (1e307, "improvement"))
+        self.assertEqual((bad["fps_change_pct_from_good"], bad["verdict"]), (-5, "regression"))
+
+    def test_report_uses_exact_median_changes(self):
+        runs = {"good": [60.0] * 4, "faster": [59.999, 60.001000000000005] * 2,
+                "near": [56.999, 57.001000000000005] * 2, "bad": [57.0] * 4}
+        measurements = {
+            commit: performance_bisect.summarize([{"fps": fps, "identity": IDENTITY} for fps in values], 3)
+            for commit, values in runs.items()
+        }
+        report = performance_bisect.make_report("good", "bad", ["faster", "near", "bad"], "bad", "near",
+                                                measurements, {"regression_pct": 5, "max_spread_pct": 3})
+        faster, near, bad = report["measurements"]
+        self.assertEqual(faster["verdict"], "improvement")
+        self.assertGreater(faster["fps_change_pct_from_good"], 0)
+        self.assertEqual(near["verdict"], "within_threshold")
+        self.assertGreater(near["fps_change_pct_from_good"], -5)
+        self.assertEqual((bad["verdict"], bad["fps_change_pct_from_good"]), ("regression", -5))
+        json.dumps(report, allow_nan=False)
+
     def test_report_documents_assumption_and_orders_measured_commits(self):
         good, first_bad, previous_good, bad = "good", "bad-2", "bad-1", "bad-3"
         commits = ["bad-1", "bad-2", "bad-3"]
@@ -411,6 +538,23 @@ class BisectReportTests(unittest.TestCase):
         self.assertIn("monotonic", report["assumption"])
         self.assertEqual([row["commit"] for row in report["measurements"]], commits)
         self.assertEqual(report["first_bad"]["median_fps"], 54.0)
+
+
+    def test_measured_commits_carry_signed_change_and_verdict_against_good(self):
+        values = {commit: {"median_fps": fps, "identity": IDENTITY}
+                  for commit, fps in (("good", 100.0), ("slow", 90.0), ("fast", 105.0), ("flat", 100.0))}
+        report = performance_bisect.make_report(
+            "good", "flat", ["slow", "unmeasured", "fast", "flat"], "slow", "fast", values,
+            {"regression_pct": 10.0, "max_spread_pct": 3.0})
+        rows = {row["commit"]: row for row in report["measurements"]}
+        self.assertEqual(set(rows), {"slow", "fast", "flat"})
+        self.assertEqual((rows["slow"]["fps_change_pct_from_good"], rows["slow"]["verdict"]), (-10.0, "regression"))
+        self.assertEqual((rows["fast"]["fps_change_pct_from_good"], rows["fast"]["verdict"]), (5.0, "improvement"))
+        self.assertEqual((rows["flat"]["fps_change_pct_from_good"], rows["flat"]["verdict"]), (0.0, "unchanged"))
+        self.assertEqual(rows["slow"]["median_fps"], 90.0)
+        mild = performance_bisect.make_report(
+            "good", "flat", ["slow"], "slow", "good", values, {"regression_pct": 15.0, "max_spread_pct": 3.0})
+        self.assertEqual(mild["measurements"][0]["verdict"], "within_threshold")
 
 
 class EndToEndBisectTests(GitHistoryCase):
@@ -868,6 +1012,36 @@ class FocusedInputEdgeTests(unittest.TestCase):
                 performance_bisect.sample_summary(path, "PPSA00000", GOOD)
 
 
+    def test_bisect_distinguishes_missed_pad_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = self.sample_fixture()
+            run = summary["titles"]["PPSA00000"]["runs"][0]
+            path = self.write_summary(Path(directory), summary)
+            absent = performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+            samples = []
+            for queued in (8, 8.2, 0, None):
+                run["pad_queued_s"] = queued
+                self.write_summary(Path(directory), summary)
+                samples.append(performance_bisect.sample_summary(path, "PPSA00000", GOOD))
+            missed = samples.pop()
+            baseline = performance_bisect.summarize(samples, 3)
+            self.assertEqual(baseline["identity"]["pad_timeline"], "queued")
+            self.assertEqual(missed["identity"]["pad_timeline"], "missed")
+            self.assertEqual(absent["identity"]["pad_timeline"], "none")
+            invalid = dict(missed, identity=dict(missed["identity"], pad_timeline="unknown"))
+            self.assertFalse(performance_bisect.valid_checkpoint_sample(invalid, GOOD, "PPSA00000"))
+            for pair in ((samples[0], missed), (absent, missed), (absent, samples[0])):
+                with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "identity changed"):
+                    performance_bisect.summarize(pair, 3)
+            endpoint = performance_bisect.summarize([dict(missed, commit="2" * 40, fps=50)] * 3, 3)
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+            for invalid in (True, -1, "8", math.inf, math.nan):
+                run["pad_queued_s"] = invalid
+                self.write_summary(Path(directory), summary)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "pad_queued_s"):
+                    performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
     def test_sample_requires_gpu_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.sample_fixture()
@@ -904,6 +1078,22 @@ class FocusedInputEdgeTests(unittest.TestCase):
                         path = self.write_summary(root, summary)
                         with self.assertRaisesRegex(ValueError, f"identity.*{field}"):
                             performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
+    def test_sample_rejects_missing_catalog_content_and_keeps_older_fixtures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary = self.sample_fixture()
+            title = summary["titles"]["PPSA00000"]
+            self.assertEqual(performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)["fps"], 60.0)
+            title["missing_content"] = []
+            performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            title["missing_content"] = ["pak/pak0.pak", "data/level.bin"]
+            with self.assertRaisesRegex(ValueError, "did not load its catalog content: pak/pak0.pak, data/level.bin"):
+                performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
+            for malformed in ("pak0.pak", None, [""], [3], [" \t"], [["pak0.pak"]]):
+                with self.subTest(missing=malformed), self.assertRaisesRegex(ValueError, "missing_content must be a list"):
+                    title["missing_content"] = malformed
+                    performance_bisect.sample_summary(self.write_summary(root, summary), "PPSA00000", GOOD)
 
     def test_sample_requires_content_version(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1138,6 +1328,28 @@ class CheckpointTests(GitHistoryCase):
         self.assertEqual(resumed["first_bad"]["commit"], self.interrupted)
         self.assertEqual(resumed["previous_good"]["commit"], self.commits[3])
 
+    def test_resume_writes_report_elsewhere_after_output_failure(self):
+        self.interrupt = False
+        local_report = self.output
+        unavailable = self.root / "unavailable"
+        unavailable.write_bytes(b"existing file")
+        self.output = unavailable / "report.json"
+        with self.assertRaises(OSError):
+            self.run_bisect()
+
+        checkpoint = json.loads(self.checkpoint.read_text(encoding="utf-8"))
+        self.assertEqual(set(checkpoint["measurements"]), set(self.samples))
+        self.assertGreater(len(checkpoint["measurements"]), 2)
+        self.assertEqual(unavailable.read_bytes(), b"existing file")
+
+        self.output = local_report
+        self.samples.clear()
+        report = self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(report["first_bad"]["commit"], self.interrupted)
+        self.assertEqual(report["previous_good"]["commit"], self.commits[3])
+        self.assertEqual(json.loads(local_report.read_text(encoding="utf-8")), report)
+
     def test_resume_rejects_changed_inputs_and_host_identity(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_bisect()
@@ -1167,6 +1379,19 @@ class CheckpointTests(GitHistoryCase):
         self.identity = IDENTITY
         self.good_fps = 50.0
         with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: measurement spread"):
+            self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(self.checkpoint.read_bytes(), saved)
+        self.assertFalse(self.output.exists())
+
+    def test_resume_rejects_changed_pad_queue_status(self):
+        self.identity = dict(IDENTITY, pad_timeline="queued")
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_bisect()
+        saved = self.checkpoint.read_bytes()
+        self.samples.clear()
+        self.identity = dict(IDENTITY, pad_timeline="missed")
+        with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: .*identity changed"):
             self.run_bisect(resume=True)
         self.assertEqual(self.samples, [self.good])
         self.assertEqual(self.checkpoint.read_bytes(), saved)
@@ -1221,5 +1446,48 @@ class CheckpointFileTests(unittest.TestCase):
                 self.assertTrue(path.with_name(path.name + ".lock").exists())
 
 
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def performance_bisect_test_shard(shard, shard_count=PERFORMANCE_BISECT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PERFORMANCE_BISECT_TEST_SHARDS)
+                   for test in iter_test_cases(performance_bisect_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(performance_bisect_test_shard(shard)))) > 0
+                            for shard in range(PERFORMANCE_BISECT_TEST_SHARDS)))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_performance_bisect.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = performance_bisect_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

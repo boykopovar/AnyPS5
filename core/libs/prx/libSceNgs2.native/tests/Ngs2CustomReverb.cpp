@@ -106,7 +106,7 @@ static void TestReverb(std::uint32_t size, bool strongHf = false) {
     ResetBuffers(firstBuffer);
 }
 
-static void TestSamplerRestart() {
+static std::vector<float> SamplerRestart(std::uint32_t bufferCount, std::uint32_t grains) {
     const auto firstBuffer = usedBuffers;
     const auto system = CreateSystem();
     Require(sceNgs2SystemSetGrainSamples(system, RenderGrain) == SCE_NGS2_OK);
@@ -119,9 +119,11 @@ static void TestSamplerRestart() {
     common.max_matrices = 1;
     common.max_ports = 1;
     option.custom_rack_option.state_size = 48;
-    option.custom_rack_option.num_buffers = 1;
+    option.custom_rack_option.num_buffers = bufferCount;
     option.custom_rack_option.num_modules = 1;
     option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_REVERB;
+    option.custom_rack_option.module[0].dest_buffer_id = bufferCount - 1;
+    option.custom_rack_option.port[0].source_buffer_id = bufferCount - 1;
     option.max_channel_works = 2;
     option.max_waveform_blocks = 4;
     Ngs2ContextBufferInfo query{};
@@ -140,15 +142,19 @@ static void TestSamplerRestart() {
     const Ngs2ReverbI3DL2Param cave{1, 0, -1000, 0, 0, 2.91f, 1.3f, -602, .015f, -302, .022f, 100, 100, 5000, {}};
     Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB, Ngs2ReverbVoiceI3DL2Param{{}, cave});
     Patch(voice, master);
-    std::vector<std::int16_t> pcm(RenderGrain * 2);
+    std::vector<std::int16_t> pcm(grains * RenderGrain * 2);
     pcm[6] = 16384;
     pcm[7] = 8192;
-    Ngs2WaveformBlock block{0, pcm.size() * sizeof(std::int16_t), 0, 0, RenderGrain, 0, 0};
+    Ngs2WaveformBlock block{0, pcm.size() * sizeof(std::int16_t), 0, 0, grains * RenderGrain, 0, 0};
     Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
     Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
     std::vector<float> out(RenderGrain * 2);
     const Ngs2RenderBufferInfo output{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2};
-    for (std::uint32_t i = 0; i < 8; i++) Require(sceNgs2SystemRender(system, &output, 1) == SCE_NGS2_OK);
+    std::vector<float> response;
+    for (std::uint32_t i = 0; i < 8; i++) {
+        Require(sceNgs2SystemRender(system, &output, 1) == SCE_NGS2_OK);
+        response.insert(response.end(), out.begin(), out.end());
+    }
     Require(Flags(voice) == 0);
     std::vector<std::int16_t> silence(RenderGrain * 2 * 20);
     block.data_size = silence.size() * sizeof(std::int16_t);
@@ -162,6 +168,14 @@ static void TestSamplerRestart() {
     }
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
     ResetBuffers(firstBuffer);
+    return response;
+}
+
+static void TestSamplerRestart() {
+    SamplerRestart(1, 1);
+    const auto reference = SamplerRestart(1, 6);
+    Require(std::any_of(reference.begin(), reference.end(), [](float sample) { return sample != 0.0f; }));
+    Require(SamplerRestart(2, 6) == reference);
 }
 
 static void TestPitchShiftAndReverbSetup() {

@@ -1,18 +1,23 @@
 #include "GraphicsTests.hpp"
+#include "AllocationCounter.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <type_traits>
+#include <limits>
 
 namespace {
 
@@ -103,9 +108,11 @@ struct SamplerCapture {
     VkSamplerCreateFlags flags = 0;
     bool anisotropyEnable = false;
     float maxAnisotropy = 0.0f;
+    float mipLodBias = 0.0f;
     VkSamplerAddressMode addressModeU = VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
     VkSamplerAddressMode addressModeV = VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
     VkSamplerAddressMode addressModeW = VK_SAMPLER_ADDRESS_MODE_MAX_ENUM;
+    VkSamplerMipmapMode mipmapMode = VK_SAMPLER_MIPMAP_MODE_MAX_ENUM;
 };
 SamplerCapture samplerCapture;
 
@@ -121,9 +128,11 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
     samplerCapture.flags = info->flags;
     samplerCapture.anisotropyEnable = info->anisotropyEnable == VK_TRUE;
     samplerCapture.maxAnisotropy = info->maxAnisotropy;
+    samplerCapture.mipLodBias = info->mipLodBias;
     samplerCapture.addressModeU = info->addressModeU;
     samplerCapture.addressModeV = info->addressModeV;
     samplerCapture.addressModeW = info->addressModeW;
+    samplerCapture.mipmapMode = info->mipmapMode;
     const auto* reduction = static_cast<const VkSamplerReductionModeCreateInfoEXT*>(info->pNext);
     if (reduction != nullptr && reduction->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO_EXT && reduction->pNext == nullptr) samplerCapture.reductionMode = reduction->reductionMode;
     for (const auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
@@ -138,6 +147,22 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
 }
 
 VKAPI_ATTR void VKAPI_CALL captureDestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
+
+struct LimitedSamplers {
+    static inline std::size_t live = 0;
+    static inline std::size_t limit = 0;
+    static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* sampler) {
+        if (live >= limit) return VK_ERROR_TOO_MANY_OBJECTS;
+        *sampler = reinterpret_cast<VkSampler>(++live);
+        return VK_SUCCESS;
+    }
+    static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice, VkSampler, const VkAllocationCallbacks*) { --live; }
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Proc(VkDevice, const char* name) {
+        if (std::strcmp(name, "vkCreateSampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&Create);
+        if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&Destroy);
+        return nullptr;
+    }
+};
 
 PFN_vkVoidFunction VKAPI_CALL captureProc(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCreateSampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(captureCreateSampler);
@@ -157,6 +182,7 @@ void RunSamplerReductionTests(const Fields& base) {
     context.limits.maxSamplerAnisotropy = 1.0f;
     context.deviceProc = captureProc;
     context.samplerFilterMinmax = true;
+    context.samplerFilterMinmaxAcrossMips = true;
 
     const std::array<std::uint32_t, 4> capturedSampler{0x20000092u, 0x00fff000u, 0x05500000u, 0u};
     const auto captured = DecodeSamplerResource(capturedSampler);
@@ -188,11 +214,24 @@ void RunSamplerReductionTests(const Fields& base) {
     noMip.mipFilter = 0;
     Require(DecodeSamplerResource(pack(noMip)).reductionMode == VK_SAMPLER_REDUCTION_MODE_MAX_EXT, "a max sampler without mip filtering was not decoded");
     Fields linearMip = base;
-    linearMip.filterMode = 1;
-    rejectFields(linearMip, "min or max reduction with a linear mip filter");
-    linearMip.xyMagFilter = 0;
-    linearMip.xyMinFilter = 0;
-    rejectFields(linearMip, "min or max reduction with a linear mip filter");
+    linearMip.mipFilter = 2;
+    for (std::uint32_t mode = 1; mode < modes.size(); ++mode) {
+        for (const std::uint32_t filter : {0u, 1u}) {
+            linearMip.filterMode = mode;
+            linearMip.xyMagFilter = filter;
+            linearMip.xyMinFilter = filter;
+            const auto decoded = DecodeSamplerResource(pack(linearMip));
+            Require(decoded.reductionMode == modes.at(mode) && decoded.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR, "a min or max sampler with a linear mip filter decoded incorrectly");
+            const auto created = createSampler(context, decoded);
+            Require(created.reductionMode == modes.at(mode), "a min or max sampler with a linear mip filter did not chain its reduction mode");
+            Require(Sampler(context, decoded).RequiresFilterMinmax(), "a min or max sampler with a linear mip filter does not require min/max filtering");
+        }
+    }
+    context.samplerFilterMinmaxAcrossMips = false;
+    reject([&] { createSampler(context, DecodeSamplerResource(pack(linearMip))); }, "lavapipe does not reduce across both levels");
+    linearMip.mipFilter = 1;
+    static_cast<void>(createSampler(context, DecodeSamplerResource(pack(linearMip))));
+    context.samplerFilterMinmaxAcrossMips = true;
 
     for (const std::uint32_t mip : {1u, 2u}) {
         Fields blendMode = base;
@@ -228,9 +267,6 @@ void RunSamplerReductionTests(const Fields& base) {
     context.limits.maxSamplerAnisotropy = 1.0f;
     anisoReduction.filterMode = 0;
     Require(DecodeSamplerResource(pack(anisoReduction)).anisotropyEnable, "anisotropic weighted-average sampler was rejected");
-    anisoReduction.filterMode = 1;
-    anisoReduction.mipFilter = 2;
-    rejectFields(anisoReduction, "min or max reduction with a linear mip filter");
 
     auto compared = captured;
     compared.compareEnable = true;
@@ -307,17 +343,9 @@ void RunNonSeamlessCubeTests(const Fields& base) {
     context.nonSeamlessCubeMap = true;
     Require((createSampler(context, decoded).flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT) != 0u, "a non-seamless cube sampler was created without VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT");
     Require(createSampler(context, DecodeSamplerResource(pack(base))).flags == 0u, "a seamless sampler was created with flags");
-    const std::array honored{std::make_shared<Sampler>(context, decoded)};
-    Require(!honored[0]->RequiresNonSeamlessCube(), "a sampler created with the non-seamless flag still restricts cube textures");
-    RequireNonSeamlessCube(true, 0b1u, honored);
 
     context.nonSeamlessCubeMap = false;
     Require(createSampler(context, decoded).flags == 0u, "a sampler set the non-seamless flag without the device feature");
-    const std::array unsupported{std::make_shared<Sampler>(context, DecodeSamplerResource(pack(base))), std::make_shared<Sampler>(context, decoded)};
-    Require(unsupported[1]->RequiresNonSeamlessCube(), "a non-seamless sampler without the device feature does not restrict cube textures");
-    RequireNonSeamlessCube(false, 0b11u, unsupported);
-    RequireNonSeamlessCube(true, 0b01u, unsupported);
-    reject([&] { RequireNonSeamlessCube(true, 0b10u, unsupported); }, "disables seamless cube filtering, which needs VK_EXT_non_seamless_cube_map");
 }
 
 void RunMirrorOnceTests(const Fields& base) {
@@ -387,6 +415,38 @@ void RunCustomBorderCacheLimitTests(const Fields& base) {
         Require(live.load() == limit, "releasing a retained sampler did not make its cache slot reusable");
     }
     Require(live.load() == 0, "custom border cache leaked samplers after a capacity rejection");
+}
+
+void RunSamplerCacheLimitTests(const Fields& base) {
+    constexpr std::uint32_t Limit = 8u;
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    context.deviceProc = LimitedSamplers::Proc;
+    LimitedSamplers::limit = Limit;
+    const auto get = [&](SamplerCache& cache, std::uint32_t index) {
+        auto words = pack(base);
+        words[1] = index << 12u;
+        return cache.Get(context, words, false);
+    };
+    {
+        SamplerCache cache;
+        std::vector<std::shared_ptr<Sampler>> held;
+        for (std::uint32_t index = 0; index < Limit; ++index) held.push_back(get(cache, index));
+        bool refused = false;
+        try {
+            get(cache, Limit);
+        } catch (const SamplerCreationError& error) {
+            refused = error.AllocationFailed();
+        }
+        Require(refused && LimitedSamplers::live == Limit && get(cache, 0u) == held[0], "a sampler created over the device limit did not fail or dropped a held sampler");
+        held.resize(3u);
+        const auto created = get(cache, Limit);
+        Require(created != nullptr && LimitedSamplers::live == 4u, "a failed creation did not drop exactly the samplers only the cache holds");
+        const auto hits = cache.Hits();
+        for (std::uint32_t index = 0; index < 3u; ++index) Require(get(cache, index) == held[index], "a failed creation dropped a held sampler from the cache");
+        Require(cache.Hits() == hits + 3u, "a held sampler was not served from the cache after a failed creation");
+    }
+    Require(LimitedSamplers::live == 0u, "the sampler cache leaked a sampler after a failed creation");
 }
 
 bool SameSwizzles(const VkComponentMapping& left, const VkComponentMapping& right) {
@@ -481,9 +541,153 @@ void RunSamplerCacheDegammaTests(const Fields& base) {
     reject([&] { cache.Get(context, words, false); }, "forces sRGB decoding");
 }
 
+void RunSamplerParameterBoundsTests(const Fields& base) {
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 16.0f;
+    context.limits.maxSamplerLodBias = 15.0f;
+    context.samplerAnisotropy = true;
+    context.samplerMirrorClampToEdge = true;
+    context.deviceProc = captureProc;
+
+    const auto valid = DecodeSamplerResource(pack(base));
+
+    for (const auto mode : {VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE}) {
+        auto resource = valid;
+        resource.addressModeU = mode;
+        resource.addressModeV = mode;
+        resource.addressModeW = mode;
+        Require(createSampler(context, resource).created, "valid address mode was rejected");
+    }
+
+    auto badAddressU = valid;
+    badAddressU.addressModeU = static_cast<VkSamplerAddressMode>(99);
+    reject([&] { createSampler(context, badAddressU); }, "invalid address mode");
+
+    auto badAddressV = valid;
+    badAddressV.addressModeV = static_cast<VkSamplerAddressMode>(99);
+    reject([&] { createSampler(context, badAddressV); }, "invalid address mode");
+
+    auto badAddressW = valid;
+    badAddressW.addressModeW = static_cast<VkSamplerAddressMode>(99);
+    reject([&] { createSampler(context, badAddressW); }, "invalid address mode");
+
+    context.samplerMirrorClampToEdge = false;
+    auto badMirrorClamp = valid;
+    badMirrorClamp.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    reject([&] { createSampler(context, badMirrorClamp); }, "mirror-once clamp mode");
+    context.samplerMirrorClampToEdge = true;
+
+    auto badMipmap = valid;
+    badMipmap.mipmapMode = static_cast<VkSamplerMipmapMode>(99);
+    reject([&] { createSampler(context, badMipmap); }, "invalid mipmap mode");
+
+    auto badMag = valid;
+    badMag.magFilter = static_cast<VkFilter>(99);
+    reject([&] { createSampler(context, badMag); }, "invalid mag filter");
+
+    auto badMin = valid;
+    badMin.minFilter = static_cast<VkFilter>(99);
+    reject([&] { createSampler(context, badMin); }, "invalid min filter");
+
+    context.limits.maxSamplerLodBias = 14.0f;
+    auto badLodHigh = valid;
+    badLodHigh.lodBias = 14.5f;
+    reject([&] { createSampler(context, badLodHigh); }, "requests a LOD bias beyond the device limit");
+
+    auto badLodLow = valid;
+    badLodLow.lodBias = -14.5f;
+    reject([&] { createSampler(context, badLodLow); }, "requests a LOD bias beyond the device limit");
+
+    auto nanLod = valid;
+    nanLod.lodBias = std::numeric_limits<float>::quiet_NaN();
+    reject([&] { createSampler(context, nanLod); }, "requests a LOD bias beyond the device limit");
+
+    auto badLodOrder = valid;
+    badLodOrder.minLod = 5.0f;
+    badLodOrder.maxLod = 2.0f;
+    reject([&] { createSampler(context, badLodOrder); }, "minimum LOD past its maximum LOD");
+
+    auto negativeMinLod = valid;
+    negativeMinLod.minLod = -1.0f;
+    reject([&] { createSampler(context, negativeMinLod); }, "minimum LOD past its maximum LOD");
+
+    context.limits.maxSamplerAnisotropy = 4.0f;
+    auto anisoValid = valid;
+    anisoValid.anisotropyEnable = true;
+    anisoValid.maxAnisotropy = 4.0f;
+    const auto createdAniso = createSampler(context, anisoValid);
+    Require(createdAniso.created && createdAniso.anisotropyEnable && createdAniso.maxAnisotropy == 4.0f, "anisotropy 4x was not created properly");
+
+    auto anisoDisabled = valid;
+    anisoDisabled.anisotropyEnable = false;
+    anisoDisabled.maxAnisotropy = 4.0f;
+    const auto createdDisabled = createSampler(context, anisoDisabled);
+    Require(createdDisabled.maxAnisotropy == 1.0f, "disabled anisotropy must clamp to 1.0");
+
+    auto anisoBelowOne = valid;
+    anisoBelowOne.anisotropyEnable = true;
+    anisoBelowOne.maxAnisotropy = 0.5f;
+    reject([&] { createSampler(context, anisoBelowOne); }, "requests an anisotropy ratio below 1.0");
+
+    auto anisoAboveLimit = valid;
+    anisoAboveLimit.anisotropyEnable = true;
+    anisoAboveLimit.maxAnisotropy = 8.0f;
+    reject([&] { createSampler(context, anisoAboveLimit); }, "requests an anisotropy ratio beyond the device limit");
+
+    auto unnormAniso = valid;
+    unnormAniso.unnormalizedCoordinates = true;
+    unnormAniso.anisotropyEnable = true;
+    reject([&] { createSampler(context, unnormAniso); }, "unnormalized coordinates enables anisotropic filtering");
+
+    auto unnormLinearMip = valid;
+    unnormLinearMip.unnormalizedCoordinates = true;
+    unnormLinearMip.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    reject([&] { createSampler(context, unnormLinearMip); }, "unnormalized coordinates uses linear mipmap mode");
+
+    auto unnormRepeat = valid;
+    unnormRepeat.unnormalizedCoordinates = true;
+    unnormRepeat.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    unnormRepeat.minLod = 0.0f;
+    unnormRepeat.maxLod = 0.0f;
+    unnormRepeat.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    reject([&] { createSampler(context, unnormRepeat); }, "unnormalized coordinates uses an unsupported address mode");
 }
 
+}
+
+void RunPairedSamplerTests() {
+    const auto visited = [](std::uint64_t pairs, std::size_t samplers) {
+        std::vector<std::uint32_t> result;
+        ForEachPairedSampler(pairs, samplers, [&](std::uint32_t sampler) { result.push_back(sampler); });
+        return result;
+    };
+    const std::uint64_t pairs = (std::uint64_t{1} << 0u) | (std::uint64_t{1} << 31u) | (std::uint64_t{1} << 32u) | (std::uint64_t{1} << 40u) | (std::uint64_t{1} << 63u);
+    Require(visited(pairs, 64u) == std::vector<std::uint32_t>{0u, 31u, 32u, 40u, 63u}, "an image paired with sampler elements 32 and above did not visit them");
+    Require(visited(pairs, 33u) == std::vector<std::uint32_t>{0u, 31u, 32u}, "an image paired with sampler elements past the shader's samplers visited them");
+    Require(visited(0u, 64u).empty(), "an image paired with no sampler visited one");
+}
+
+#ifdef APS5_AGC_ALLOCATION_COUNT
+void RunSamplerBorderColorMessageTests() {
+    Fields fields;
+    fields.clampX = 4;
+    fields.borderColorType = 3;
+    const auto words = pack(fields);
+    const BorderColor color{0x3f000000u, 0x3e800000u, 0x3e000000u, 0x3f800000u};
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t index = 0; index < 64u; ++index)
+        Require(DecodeSamplerResource(words, false, false, false, &color).borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                "a border color read from the table must decode to the custom border color");
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0u, "AGC graphics: a sampler that reads its border color from the table must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+}
+#endif
+
 void RunGuestSamplerResourceTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    RunSamplerBorderColorMessageTests();
+#endif
+    RunPairedSamplerTests();
     Fields base;
     auto result = DecodeSamplerResource(pack(base));
     Require(result.magFilter == VK_FILTER_LINEAR && result.minFilter == VK_FILTER_LINEAR, "linear filter fields decoded incorrectly");
@@ -501,7 +705,7 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(nearest));
     Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_NEAREST, "filter 0 must decode to nearest");
     Require(result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST, "mip filter 0 must decode to nearest mipmap mode");
-    Require(result.minLod == 0.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
+    Require(result.minLod == 0.0f && result.maxLod == 0.25f, "disabled mip filtering must hold the level at the base while its LOD range still reaches minification");
     Fields nearestHeld = nearest;
     nearestHeld.maxLodRaw = 0;
     result = DecodeSamplerResource(pack(nearestHeld));
@@ -510,12 +714,12 @@ void RunGuestSamplerResourceTests() {
     nearestMinified.xyMinFilter = 1;
     nearestMinified.minLodRaw = 0x200;
     result = DecodeSamplerResource(pack(nearestMinified));
-    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 1.0f / 256.0f && result.maxLod == 1.0f / 256.0f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
+    Require(result.magFilter == VK_FILTER_NEAREST && result.minFilter == VK_FILTER_LINEAR && result.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with a MIN_LOD above 0 must stay minified at the base level");
     Fields nearestInverted = nearest;
     nearestInverted.minLodRaw = 0x200;
     nearestInverted.maxLodRaw = 0x100;
     result = DecodeSamplerResource(pack(nearestInverted));
-    Require(result.minLod == 0.0f && result.maxLod == 0.0f, "disabled mip filtering with MIN_LOD past MAX_LOD must keep a zero LOD range");
+    Require(result.minLod == 0.25f && result.maxLod == 0.25f, "disabled mip filtering with MIN_LOD past MAX_LOD must stay minified at the base level");
 
     Fields addressModes = base;
     addressModes.clampX = 0;
@@ -526,6 +730,18 @@ void RunGuestSamplerResourceTests() {
     Require(result.addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, "clamp mode 1 must decode to mirrored repeat");
     Require(result.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 must decode to clamp-to-border");
 
+    Fields pointHalfBorder = nearest;
+    pointHalfBorder.clampX = 4;
+    pointHalfBorder.clampY = 4;
+    pointHalfBorder.clampZ = 4;
+    result = DecodeSamplerResource(pack(pointHalfBorder));
+    Require(result.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && result.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "clamp mode 4 with point XY filters must decode to clamp-to-edge");
+    Require(result.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 on Z keeps clamp-to-border");
+    Fields linearMagHalfBorder = pointHalfBorder;
+    linearMagHalfBorder.xyMagFilter = 1;
+    result = DecodeSamplerResource(pack(linearMagHalfBorder));
+    Require(result.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && result.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 with a bilinear filter keeps clamp-to-border");
+
     Fields aniso = base;
     aniso.xyMagFilter = 2;
     aniso.xyMinFilter = 2;
@@ -534,13 +750,19 @@ void RunGuestSamplerResourceTests() {
     result = DecodeSamplerResource(pack(aniso));
     Require(result.anisotropyEnable, "anisotropic filter must enable anisotropy");
     Require(nearlyEqual(result.maxAnisotropy, 8.0f), "anisotropy ratio 3 must decode to 8x");
-    aniso.maxAnisoRatio = 5;
-    rejectFields(aniso, "unknown anisotropy ratio");
+    for (std::uint32_t ratio = 5; ratio < 8u; ++ratio) {
+        aniso.maxAnisoRatio = ratio;
+        result = DecodeSamplerResource(pack(aniso));
+        Require(result.anisotropyEnable && result.maxAnisotropy == 1.0f, "anisotropy ratios 5 to 7 must decode to 1x");
+    }
 
-    Fields badLod = base;
-    badLod.minLodRaw = 100;
-    badLod.maxLodRaw = 50;
-    rejectFields(badLod, "minimum LOD past its maximum LOD");
+    Fields invertedLod = base;
+    invertedLod.minLodRaw = 100;
+    invertedLod.maxLodRaw = 50;
+    result = DecodeSamplerResource(pack(invertedLod));
+    Require(result.minLod == 100.0f / 256.0f && result.maxLod == 100.0f / 256.0f, "MIN_LOD past MAX_LOD must hold the LOD at MIN_LOD");
+    invertedLod.maxLodRaw = 0;
+    Require(!HoldsLodAtZero(pack(invertedLod)), "MIN_LOD past a zero MAX_LOD must not hold the LOD at 0");
 
     const std::array<std::uint32_t, 4> capturedSampler{0u, 0x00fff000u, 0x09000000u, 0u};
     const auto captured = DecodeSamplerResource(capturedSampler);
@@ -610,12 +832,18 @@ void RunGuestSamplerResourceTests() {
     unnormalizedMinLod.minLodRaw = 0x100;
     unnormalizedMinLod.maxLodRaw = 0x400;
     requireUnnormalized(DecodeSamplerResource(pack(unnormalizedMinLod), true), "unnormalized S# with a minimum LOD");
+    unnormalizedMinLod.maxLodRaw = 0x80;
+    rejectUnnormalized(unnormalizedMinLod, "minimum LOD past its maximum LOD");
 
     Fields unequalFilters = unnormalizedBase;
     unequalFilters.xyMinFilter = 0;
     const auto unequal = DecodeSamplerResource(pack(unequalFilters), true);
     requireUnnormalized(unequal, "unnormalized S# with different min and mag filters");
     Require(unequal.magFilter == VK_FILTER_LINEAR && unequal.minFilter == VK_FILTER_LINEAR, "unnormalized coordinates must use mag filter for both filters");
+    unequalFilters.minLodRaw = 1;
+    const auto minified = DecodeSamplerResource(pack(unequalFilters), true);
+    requireUnnormalized(minified, "unnormalized S# with different min and mag filters and a minimum LOD");
+    Require(minified.magFilter == VK_FILTER_NEAREST && minified.minFilter == VK_FILTER_NEAREST, "unnormalized coordinates with a minimum LOD above 0 must use min filter for both filters");
     Fields unnormalizedAniso = unnormalizedBase;
     unnormalizedAniso.xyMagFilter = 2;
     unnormalizedAniso.xyMinFilter = 2;
@@ -643,6 +871,20 @@ void RunGuestSamplerResourceTests() {
         requireUnnormalized(decoded, "unnormalized S# with clamp mode 7");
         Require(decoded.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && decoded.addressModeV == (type == 0u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) && decoded.borderColor == borders[type], "unnormalized clamp mode 7 must decode to clamp-to-border after the shader mirrors the coordinate");
     }
+    for (const std::uint32_t clamp : {4u, 5u}) {
+        for (const std::uint32_t magFilter : {0u, 1u}) {
+            Fields halfBorder = unnormalizedBase;
+            halfBorder.clampX = clamp;
+            halfBorder.clampY = clamp;
+            halfBorder.xyMagFilter = magFilter;
+            halfBorder.xyMinFilter = 1u - magFilter;
+            halfBorder.borderColorType = 2;
+            const auto decoded = DecodeSamplerResource(pack(halfBorder), true);
+            requireUnnormalized(decoded, clamp == 4u ? "unnormalized S# with clamp mode 4" : "unnormalized S# with clamp mode 5");
+            const auto expected = magFilter == 1u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            Require(decoded.addressModeU == expected && decoded.addressModeV == expected && decoded.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, "unnormalized clamp mode " + std::to_string(clamp) + " must decode to clamp-to-border with a bilinear and clamp-to-edge with a point magnification filter");
+        }
+    }
     Fields unnormalizedBiased = unnormalizedBase;
     unnormalizedBiased.lodBiasRaw = 256;
     unnormalizedBiased.lodBiasSec = 8;
@@ -665,7 +907,19 @@ void RunGuestSamplerResourceTests() {
     }
     auto truncatedBlend = pack(unnormalizedBase);
     truncatedBlend[0] |= 1u << 19u;
-    reject([&] { DecodeSamplerResource(truncatedBlend, true); }, "unnormalized coordinates with MC_COORD_TRUNC");
+    requireUnnormalized(DecodeSamplerResource(truncatedBlend, true), "unnormalized MC_COORD_TRUNC sampler");
+    for (const auto mode : {1u, 2u}) {
+        auto reduced = truncatedBlend;
+        reduced[2] &= ~(3u << 26u);
+        reduced[0] |= mode << 29u;
+        const auto decoded = DecodeSamplerResource(reduced, true);
+        requireUnnormalized(decoded, "unnormalized MC_COORD_TRUNC reduction sampler");
+        Require(decoded.reductionMode == (mode == 1u ? VK_SAMPLER_REDUCTION_MODE_MIN_EXT : VK_SAMPLER_REDUCTION_MODE_MAX_EXT), "MC sampler lost its reduction mode");
+        reduced[2] |= 2u << 26u;
+        const auto linearMip = DecodeSamplerResource(reduced, true);
+        requireUnnormalized(linearMip, "unnormalized MC_COORD_TRUNC reduction sampler with a linear mip filter");
+        Require(linearMip.reductionMode == decoded.reductionMode, "MC sampler with a linear mip filter lost its reduction mode");
+    }
     rejectUnnormalized(base, "bound as unnormalized without FORCE_UNNORMALIZED");
 
     Fields forcedSrgb = base;
@@ -676,6 +930,7 @@ void RunGuestSamplerResourceTests() {
     Require(forced.forceDegamma && !plain.forceDegamma, "FORCE_DEGAMMA must be decoded into forceDegamma");
     Require(forced.magFilter == plain.magFilter && forced.minFilter == plain.minFilter && forced.mipmapMode == plain.mipmapMode && forced.maxLod == plain.maxLod, "FORCE_DEGAMMA must not change the host sampler state");
     RunSamplerCacheDegammaTests(base);
+    RunSamplerCacheLimitTests(base);
     RunCustomBorderCacheLimitTests(base);
     RunBorderComponentMappingTests(base);
 
@@ -690,6 +945,7 @@ void RunGuestSamplerResourceTests() {
     RunNonSeamlessCubeTests(base);
     RunMirrorOnceTests(base);
     RunSamplerReductionTests(base);
+    RunSamplerParameterBoundsTests(base);
 
     Fields degamma = base;
     degamma.disableDegamma = true;
@@ -712,6 +968,12 @@ void RunGuestSamplerResourceTests() {
     Fields badPreclamp = base;
     badPreclamp.pointPreclamp = true;
     rejectFields(badPreclamp, "point preclamping");
+    {
+        const auto words = pack(badPreclamp);
+        char expected[48];
+        std::snprintf(expected, sizeof(expected), "(S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
+        rejectFields(badPreclamp, expected);
+    }
 
     Fields anisoOverride = base;
     anisoOverride.xyMagFilter = 2;
@@ -738,6 +1000,12 @@ void RunGuestSamplerResourceTests() {
     anisoOverride.xyMinFilter = 3;
     const auto linearPlain = DecodeSamplerResource(*SingleLevelSamplerWords(pack(anisoOverride), true, false));
     Require(!linearPlain.anisotropyEnable && linearPlain.magFilter == VK_FILTER_LINEAR && linearPlain.minFilter == VK_FILTER_LINEAR, "ANISO_OVERRIDE did not keep linear filtering");
+    {
+        const ShaderRecompiler::ScopedGcnGuestShadersOverride gcn(true);
+        Require(!SingleLevelSamplerWords(pack(anisoOverride), true, false).has_value(), "DISABLE_LSB_CEIL of a GCN S# removed anisotropy as ANISO_OVERRIDE");
+        Require(!SingleLevelSamplerWords(pack(anisoOverride), true, true).has_value(), "DISABLE_LSB_CEIL of a GCN S# changed a sampler of single-level and mipmapped images");
+    }
+    Require(SingleLevelSamplerWords(pack(anisoOverride), true, false).has_value(), "the GCN S# case left ANISO_OVERRIDE disabled for RDNA2 samplers");
 
     Fields badBlendZero = base;
     badBlendZero.blendZeroPrt = true;

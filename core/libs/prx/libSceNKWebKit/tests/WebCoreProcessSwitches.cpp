@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/WebCoreProcessSwitchesExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -92,14 +93,34 @@ void TestMediaEngineConfigurationMock() {
 }
 
 void TestPhysicalFootprint() {
-    const OptionalUInt64 footprint = _ZN7WebCore18PerformanceLogging17physicalFootprintEv();
-    Require(!footprint.hasValue);
-    Require(footprint.value == 0);
+    const auto untouched = reinterpret_cast<void*>(std::uintptr_t{1});
+    for (const std::uint32_t sdkVersion : {0x06000000u, 0x08600000u, 0x09000000u, 0x13400000u, 0u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        const auto returned = _ZN7WebCore18PerformanceLogging17physicalFootprintEv(untouched);
+        Require(!static_cast<unsigned char>(returned.second));
+    }
+    for (const std::uint32_t sdkVersion : {0x03200000u, 0x05000000u, 0x05ffffffu}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        OptionalUInt64 results[2]{{true, 77}, {true, 77}};
+        const auto returned = _ZN7WebCore18PerformanceLogging17physicalFootprintEv(results);
+        Require(returned.first == reinterpret_cast<std::uintptr_t>(results));
+        Require(!results[0].hasValue && !results[0].value);
+        Require(results[1].hasValue && results[1].value == 77);
+        bool rejected = false;
+        try {
+            _ZN7WebCore18PerformanceLogging17physicalFootprintEv(nullptr);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+    ProgramSdkVersion::Set(0);
 }
 
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
     const auto before = NotImplementedCalls_nid_no_patch();
     TestCookieApiPermission();
     TestSharedResourceLoadObserver();

@@ -1,0 +1,5 @@
+# shader
+
+## change [3D image accesses bound to a 1D T#]
+
+- [3D image accesses bound to a 1D T#](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) throw for storage loads, atomics, queries (but a lone `image_get_resinfo`: own entry), gathers but `image_gather4_lz[_o]` and samples with `_cd`, A16 or G16. The rest follow [hardware oracle](../HW_ORACLE.md) runs (gfx1010, gfx1036; stores above mip 0: gfx1036). `image_load[_mip]` reads x at z = 0 for any y and returns zero for other z, x past the level and mips past the last. `image_store[_mip]` ignores y and drops other z, x past the level and mips past the last. Samples and gathers equal DIM 1D and ignore v, r, their gradients and the y and z offsets: point and trilinear filters, wrap, clamp and border, wave32 and wave64 (plain, `_lz` and `_l`: point only). Pixel and compute shaders take the implicit LOD, also under a bias, from the quad's derivatives of u. Other stages, and compute shaders without full derivative quads or with a table T# or S#, use LOD 0.

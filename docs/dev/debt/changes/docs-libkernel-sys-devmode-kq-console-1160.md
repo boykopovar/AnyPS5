@@ -6,4 +6,4 @@
 
 ## change [sceKernelGetKqueueFromEqueue]
 
-- [sceKernelGetKqueueFromEqueue](../../../core/libs/prx/libkernel_sys/Export.Discovery.cpp) (libkernel_sys) - the descriptor is written with `GuestCopyOut`; an unwritable `kq` returns `EINVAL` like a null one and preserves `errno`. Firmware 13.42 writes through the pointer, so this is a host-safety fallback: on a PS5 payload process (firmware 11.60) a null `kq` returned `0x80020016` with `errno` untouched and the pointer 0x1 raised `SIGSEGV`; titles not measured.
+- [sceKernelGetKqueueFromEqueue](../../../core/libs/prx/libkernel_sys/Export.Discovery.cpp) (libkernel_sys) - an unwritable `kq` calls `GuestFault_nid_no_patch`. Firmware 13.42 writes through the pointer, and on a PS5 payload process (firmware 11.60) the pointer 0x1 raised `SIGSEGV` and a null `kq` returned `0x80020016` with `errno` untouched, as here; titles not measured.

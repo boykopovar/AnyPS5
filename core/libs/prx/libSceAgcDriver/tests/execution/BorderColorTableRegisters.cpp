@@ -247,7 +247,11 @@ int main() {
         } catch (const std::exception& error) {
             if (std::string_view(error.what()).find("VK_EXT_custom_border_color") == std::string_view::npos) throw;
             std::puts("skipped, the device has no VK_EXT_custom_border_color with customBorderColorWithoutFormat");
-            AgcDriverShutdown_nid_postfix();
+            try {
+                AgcDriverShutdown_nid_postfix();
+            } catch (const std::exception& shutdownError) {
+                if (std::string_view(shutdownError.what()).find("VK_EXT_custom_border_color") == std::string_view::npos) throw;
+            }
             return VulkanTestSkipped;
         }
         Dispatch("dispatch with TA_BC_BASE_ADDR naming another table", {{0x79u, Table(0)}, {0x69u, Table(1)}}, first);

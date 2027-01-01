@@ -86,7 +86,22 @@ static void RawLog(const char* format, ...) {
     RawWrite(buffer, static_cast<std::size_t>(length));
 }
 
+#ifdef __APPLE__
+static const char* HostCaughtWhat() {
+    try {
+        if (const auto current = std::current_exception()) std::rethrow_exception(current);
+    } catch (const std::exception& exception) {
+        return exception.what();
+    } catch (...) {
+    }
+    return nullptr;
+}
+#endif
+
 const char* CaughtWhat(const char** typeName) {
+#ifdef __APPLE__
+    if (!globals.caught) return HostCaughtWhat();
+#endif
     if (!globals.caught || !Native(globals.caught->unwind.exception_class)) return nullptr;
     Header* primary = Primary(globals.caught);
     if (typeName != nullptr) *typeName = primary->type ? primary->type->name() : nullptr;
@@ -134,10 +149,41 @@ inline std::atomic<void(*)()> terminateHandler {DefaultTerminate};
 }
 [[noreturn]] void Terminate() { InvokeTerminate(terminateHandler.load(std::memory_order_acquire)); }
 
+#ifdef __APPLE__
+static void (*hostTerminate)() = nullptr;
+
+[[noreturn]] static void TerminateFromHost() {
+    const auto handler = terminateHandler.load(std::memory_order_acquire);
+    if (handler == DefaultTerminate && !globals.caught && hostTerminate != nullptr) {
+        LibcRunReportTerminate_nid_no_patch(CaughtWhat(nullptr));
+        hostTerminate();
+    }
+    InvokeTerminate(handler);
+}
+
+[[maybe_unused]] static const bool hostTerminateInstalled = [] {
+    hostTerminate = std::set_terminate(TerminateFromHost);
+    return true;
+}();
+#endif
+
 _Unwind_Exception* UnwindOf(Header* header) {
     return Native(header->unwind.exception_class) ? &header->unwind : reinterpret_cast<_Unwind_Exception*>(header->landing);
 }
 void DeleteForeignHeader(Header* header) { header->~Header(); std::free(header); }
+
+bool RethrowThroughHost(_Unwind_Exception* exception, void* returnAddress) {
+#if defined(__linux__)
+    if (!Gnu(exception->exception_class)) return false;
+    using Rethrow = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+    const auto rethrow = reinterpret_cast<Rethrow>(LibcUnwind::HostUnwinder(returnAddress, "_Unwind_Resume_or_Rethrow", reinterpret_cast<void*>(&_Unwind_Resume_or_Rethrow_nid_postfix)));
+    if (!rethrow) return false;
+    rethrow(exception);
+    return true;
+#else
+    return false;
+#endif
+}
 
 void Release(void* object) {
     if (!object) return;
@@ -164,12 +210,57 @@ void Release(void* object) {
 static void APS5_VABI Cleanup(_Unwind_Reason_Code reason, _Unwind_Exception* exception) {
     if (reason != _URC_FOREIGN_EXCEPTION_CAUGHT) Terminate();
     auto* header = FromUnwind(exception);
-    if (exception->exception_class == DependentClass) {
+#ifdef __APPLE__
+    for (auto* caught = globals.caught; caught; caught = caught->next) {
+        if (!caught->hostCatch || Primary(caught) != header) continue;
+        header = caught;
+        break;
+    }
+    if (header->hostCatch) {
+        header->hostCatch = 0;
+        if (--header->handlers != 0) return;
+        auto** caught = &globals.caught;
+        while (*caught && *caught != header) caught = &(*caught)->next;
+        if (*caught) *caught = header->next;
+        header->next = nullptr;
+    }
+#endif
+    if (header->unwind.exception_class == DependentClass) {
         Release(reinterpret_cast<void*>(header->type));
         header->~Header();
         std::free(header);
     } else Release(header + 1);
 }
+
+#ifdef __APPLE__
+extern "C" void** HostExceptionGlobals() asm("___cxa_get_globals");
+
+_Unwind_Exception* RecordHostCatch(Header* header) {
+    __cxa_begin_catch_nid_postfix(&header->unwind);
+    header->hostCatch = 1;
+    auto* primary = Primary(header);
+    if (!primary->unwind.exception_cleanup) primary->unwind.exception_cleanup = Cleanup;
+    return &primary->unwind;
+}
+
+bool HostHoldsGuestException() {
+    return *HostExceptionGlobals() != nullptr && abi::__cxa_current_exception_type() == nullptr &&
+        globals.caught && globals.caught->hostCatch;
+}
+
+[[noreturn]] void RethrowHostCatch() {
+    auto* header = globals.caught;
+    if (HostHoldsGuestException()) *HostExceptionGlobals() = nullptr;
+    globals.caught = header->next;
+    header->next = nullptr;
+    header->hostCatch = 0;
+    header->handlers = 0;
+    ++globals.uncaught;
+    _Unwind_RaiseException_nid_postfix(&header->unwind);
+    __cxa_begin_catch_nid_postfix(&header->unwind);
+    InvokeTerminate(header->terminate ? header->terminate : terminateHandler.load());
+}
+#endif
 
 bool Equal(const std::type_info* a, const std::type_info* b) {
     return a == b || (a && b && std::strcmp(a->name(), b->name()) == 0);
@@ -461,6 +552,20 @@ bool PointerMatch(const __cxxabiv1::__pbase_type_info* caught, const __cxxabiv1:
     return true;
 }
 
+static bool MemberPointerMatch(const __cxxabiv1::__pointer_to_member_type_info* caught, const std::type_info* thrown,
+                               void*& object) {
+    if (std::strcmp(thrown->name(), "Dn") == 0) {
+        static const std::ptrdiff_t nullData = -1;
+        static const std::ptrdiff_t nullFunction[2] {};
+        const bool function = std::strcmp(Kind(caught->__pointee), "N10__cxxabiv120__function_type_infoE") == 0;
+        object = const_cast<std::ptrdiff_t*>(function ? nullFunction : &nullData);
+        return true;
+    }
+    if (std::strcmp(Kind(thrown), "N10__cxxabiv129__pointer_to_member_type_infoE") != 0) return false;
+    auto* t = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(thrown);
+    return Equal(caught->__context, t->__context) && Equal(caught->__pointee, t->__pointee) && PointerMatch(caught, t, object, 0, true);
+}
+
 bool Match(const std::type_info* caught, const std::type_info* thrown, void*& object) {
     if (!caught || Equal(caught, thrown)) return true;
     if (!thrown) return false;
@@ -475,12 +580,8 @@ bool Match(const std::type_info* caught, const std::type_info* thrown, void*& ob
         object = nullptr;
         return true;
     }
-    if (std::strcmp(caughtKind, "N10__cxxabiv129__pointer_to_member_type_infoE") == 0 &&
-        std::strcmp(thrownKind, "N10__cxxabiv129__pointer_to_member_type_infoE") == 0) {
-        auto* c = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(caught);
-        auto* t = static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(thrown);
-        return Equal(c->__context, t->__context) && PointerMatch(c, t, object, 0, true);
-    }
+    if (std::strcmp(caughtKind, "N10__cxxabiv129__pointer_to_member_type_infoE") == 0)
+        return MemberPointerMatch(static_cast<const __cxxabiv1::__pointer_to_member_type_info*>(caught), thrown, object);
     Search search {caught};
     Bases(thrown, object, search);
     if (search.count == 1) { object = search.found; return true; }
@@ -498,11 +599,15 @@ void* APS5_VABI __cxa_allocate_exception_nid_postfix(std::size_t size) {
     auto* allocation = new (storage) Allocation;
     return &allocation->header + 1;
 }
-void APS5_VABI __cxa_free_exception_nid_postfix(void* object) {
+void APS5_VABI __cxa_free_exception_nid_no_patch(void* object) {
     if (!object) return;
     auto* allocation = LibcException::AllocationOf(LibcException::FromObject(object));
     allocation->~Allocation();
     std::free(allocation);
+}
+
+void APS5_VABI __cxa_free_exception_nid_postfix(void* a0) {
+    __cxa_free_exception_nid_no_patch(a0);
 }
 
 [[noreturn]] static void ThrowFromSite(void* object, std::type_info* type, void (*destructor)(void*), void* throwSite) {
@@ -540,7 +645,7 @@ LibcException::Header* APS5_VABI __cxa_init_primary_exception_nid_postfix(void* 
     return header;
 }
 
-void* APS5_VABI __cxa_begin_catch_nid_postfix(void* exception) {
+void* APS5_VABI __cxa_begin_catch_nid_no_patch(void* exception) {
     using namespace LibcException;
     auto* unwind = static_cast<_Unwind_Exception*>(exception);
     if (!unwind) Terminate();
@@ -556,14 +661,18 @@ void* APS5_VABI __cxa_begin_catch_nid_postfix(void* exception) {
         header = new (storage) Header;
         header->unwind.exception_class = unwind->exception_class;
         header->landing = reinterpret_cast<std::uintptr_t>(unwind);
-        header->adjusted = unwind + 1;
     }
+    if (!Native(unwind->exception_class)) header->adjusted = ForeignObject(unwind);
     header->handlers = header->handlers < 0 ? -header->handlers + 1 : header->handlers + 1;
     if (globals.caught != header) { header->next = globals.caught; globals.caught = header; }
     return header->adjusted;
 }
 
-void APS5_VABI __cxa_end_catch_nid_postfix() {
+void* APS5_VABI __cxa_begin_catch_nid_postfix(void* a0) {
+    return __cxa_begin_catch_nid_no_patch(a0);
+}
+
+void APS5_VABI __cxa_end_catch_nid_no_patch() {
     using namespace LibcException;
     auto* header = globals.caught;
     if (!header) return;
@@ -581,21 +690,35 @@ void APS5_VABI __cxa_end_catch_nid_postfix() {
     }
 }
 
-[[noreturn]] void APS5_VABI __cxa_rethrow_nid_postfix() {
+void APS5_VABI __cxa_end_catch_nid_postfix() {
+    __cxa_end_catch_nid_no_patch();
+}
+
+[[noreturn]] void APS5_VABI __cxa_rethrow_nid_no_patch() {
     using namespace LibcException;
     auto* header = globals.caught;
+#ifdef __APPLE__
+    if (!header && abi::__cxa_current_exception_type()) abi::__cxa_rethrow();
+#endif
     if (!header) Terminate();
+#ifdef __APPLE__
+    if (header->hostCatch) RethrowHostCatch();
+#endif
     header->handlers = -header->handlers;
     if (Native(header->unwind.exception_class)) ++globals.uncaught;
-    _Unwind_RaiseException_nid_postfix(UnwindOf(header));
+    if (!RethrowThroughHost(UnwindOf(header), __builtin_return_address(0))) _Unwind_RaiseException_nid_postfix(UnwindOf(header));
     __cxa_begin_catch_nid_postfix(UnwindOf(header));
 
     InvokeTerminate(header->terminate ? header->terminate : terminateHandler.load());
 }
 
+[[noreturn]] void APS5_VABI __cxa_rethrow_nid_postfix() {
+    __cxa_rethrow_nid_no_patch();
+}
+
 void* APS5_VABI __cxa_get_exception_ptr_nid_postfix(void* exception) {
     auto* unwind = static_cast<_Unwind_Exception*>(exception);
-    return LibcException::Native(unwind->exception_class) ? LibcException::FromUnwind(unwind)->adjusted : unwind + 1;
+    return LibcException::Native(unwind->exception_class) ? LibcException::FromUnwind(unwind)->adjusted : LibcException::ForeignObject(unwind);
 }
 std::type_info* APS5_VABI __cxa_current_exception_type_nid_postfix() {
     using namespace LibcException;
@@ -603,24 +726,39 @@ std::type_info* APS5_VABI __cxa_current_exception_type_nid_postfix() {
 }
 void* APS5_VABI __cxa_get_globals_nid_postfix() { return &LibcException::globals; }
 void* APS5_VABI __cxa_get_globals_fast_nid_postfix() { return &LibcException::globals; }
-bool APS5_VABI __cxa_uncaught_exception_nid_postfix() { return LibcException::globals.uncaught != 0; }
-unsigned APS5_VABI __cxa_uncaught_exceptions_nid_postfix() { return LibcException::globals.uncaught; }
-bool APS5_VABI _ZSt18uncaught_exceptionv_nid_postfix() { return __cxa_uncaught_exception_nid_postfix(); }
+bool APS5_VABI __cxa_uncaught_exception_nid_postfix() { return __cxa_uncaught_exceptions_nid_postfix() != 0; }
+unsigned APS5_VABI __cxa_uncaught_exceptions_nid_postfix() {
+    using namespace LibcException;
+#ifdef __APPLE__
+    if (globals.caught && globals.caught->hostCatch && *HostExceptionGlobals() == nullptr) return globals.uncaught + 1;
+#endif
+    return globals.uncaught;
+}
+bool APS5_VABI _ZSt18uncaught_exceptionv_nid_no_patch() { return __cxa_uncaught_exception_nid_postfix(); }
+
+bool APS5_VABI _ZSt18uncaught_exceptionv_nid_postfix() {
+    return _ZSt18uncaught_exceptionv_nid_no_patch();
+}
 int APS5_VABI _ZSt19uncaught_exceptionsv_nid_postfix() { return static_cast<int>(__cxa_uncaught_exceptions_nid_postfix()); }
 [[noreturn]] void APS5_VABI _ZSt9terminatev_nid_postfix() { LibcException::Terminate(); }
 
 LibcTerminateHandler APS5_VABI _ZSt13set_terminatePFvvE_nid_postfix(LibcTerminateHandler handler) {
-#ifdef __APPLE__
-    std::set_terminate(handler ? handler : std::abort);
-#endif
     return LibcException::terminateHandler.exchange(handler ? handler : std::abort);
 }
 LibcTerminateHandler APS5_VABI _ZSt13get_terminatev_nid_postfix() { return LibcException::terminateHandler.load(); }
 
-void APS5_VABI __cxa_increment_exception_refcount_nid_postfix(void* object) {
+void APS5_VABI __cxa_increment_exception_refcount_nid_no_patch(void* object) {
     if (object) LibcException::AllocationOf(LibcException::FromObject(object))->references.fetch_add(1, std::memory_order_relaxed);
 }
-void APS5_VABI __cxa_decrement_exception_refcount_nid_postfix(void* object) { LibcException::Release(object); }
+
+void APS5_VABI __cxa_increment_exception_refcount_nid_postfix(void* object) {
+    __cxa_increment_exception_refcount_nid_no_patch(object);
+}
+void APS5_VABI __cxa_decrement_exception_refcount_nid_no_patch(void* object) { LibcException::Release(object); }
+
+void APS5_VABI __cxa_decrement_exception_refcount_nid_postfix(void* object) {
+    __cxa_decrement_exception_refcount_nid_no_patch(object);
+}
 void* APS5_VABI __cxa_current_primary_exception_nid_postfix() {
     using namespace LibcException;
     if (!globals.caught || !Native(globals.caught->unwind.exception_class)) return nullptr;
@@ -639,7 +777,7 @@ void APS5_VABI __cxa_free_dependent_exception_nid_postfix(void* storage) {
     static_cast<LibcException::Header*>(storage)->~Header();
     std::free(storage);
 }
-void APS5_VABI __cxa_rethrow_primary_exception_nid_postfix(void* object) {
+void APS5_VABI __cxa_rethrow_primary_exception_nid_no_patch(void* object) {
     using namespace LibcException;
     if (!object) return;
     auto* header = static_cast<Header*>(__cxa_allocate_dependent_exception_nid_postfix());
@@ -657,7 +795,11 @@ void APS5_VABI __cxa_rethrow_primary_exception_nid_postfix(void* object) {
     InvokeTerminate(header->terminate);
 }
 
-void* APS5_VABI __dynamic_cast_nid_postfix(const void* source, const __cxxabiv1::__class_type_info* sourceType,
+void APS5_VABI __cxa_rethrow_primary_exception_nid_postfix(void* object) {
+    __cxa_rethrow_primary_exception_nid_no_patch(object);
+}
+
+void* APS5_VABI __dynamic_cast_nid_no_patch(const void* source, const __cxxabiv1::__class_type_info* sourceType,
                                          const __cxxabiv1::__class_type_info* destinationType, std::ptrdiff_t) {
     using namespace LibcException;
     if (!source) return nullptr;
@@ -689,11 +831,19 @@ void* APS5_VABI __dynamic_cast_nid_postfix(const void* source, const __cxxabiv1:
     return publicTarget.count == 1 ? publicTarget.found : nullptr;
 }
 
+void* APS5_VABI __dynamic_cast_nid_postfix(const void* source, const __cxxabiv1::__class_type_info* sourceType, const __cxxabiv1::__class_type_info* destinationType, std::ptrdiff_t a3) {
+    return __dynamic_cast_nid_no_patch(source, sourceType, destinationType, a3);
+}
+
 [[noreturn]] void APS5_VABI __cxa_call_terminate_nid_postfix(void* exception) {
     __cxa_begin_catch_nid_postfix(exception);
 
     LibcException::Terminate();
 }
-[[noreturn]] void APS5_VABI __cxa_pure_virtual_nid_postfix() { LibcException::Terminate(); }
+[[noreturn]] void APS5_VABI __cxa_pure_virtual_nid_no_patch() { LibcException::Terminate(); }
+
+[[noreturn]] void APS5_VABI __cxa_pure_virtual_nid_postfix() {
+    __cxa_pure_virtual_nid_no_patch();
+}
 [[noreturn]] void APS5_VABI __cxa_deleted_virtual_nid_postfix() { LibcException::Terminate(); }
 }

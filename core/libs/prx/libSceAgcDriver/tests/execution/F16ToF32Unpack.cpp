@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
@@ -39,6 +40,12 @@ alignas(256) constexpr std::array<std::uint32_t, 13> ByteCode{
 alignas(256) constexpr std::array<std::uint32_t, 22> CompareCode{
     0x34020082, 0x34040083, 0x8f098708, 0x8f0a8808, 0x4a020209, 0x4a04040a, 0xe0301000, 0x80000401,
     0x7e0c02ff, 0x00003c00, 0xbf8c3f70, 0x7dd00904, 0xd5010005, 0x01a90280, 0x7d920d04, 0xd5010007,
+    0x01a90280, 0xe0701000, 0x80010502, 0xe0701004, 0x80010702, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 22> ConstantNanCompareCode{
+    0x34020082, 0x34040083, 0x8f098708, 0x8f0a8808, 0x4a020209, 0x4a04040a, 0xe0301000, 0x80000401,
+    0x7e0c02ff, 0x00007e00, 0xbf8c3f70, 0x7dd00d06, 0xd5010005, 0x01a90280, 0x7d920d04, 0xd5010007,
     0x01a90280, 0xe0701000, 0x80010502, 0xe0701004, 0x80010702, 0xbf810000,
 };
 
@@ -119,7 +126,7 @@ void VerifySpirv() {
     target.vulkanVersion = 0x00403000u;
     target.spirvVersion = 0x00010600u;
     target.subgroupSize = 32;
-    target.bdaAbiVersion = 1;
+    target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     target.supportedCapabilities = capabilities;
     target.supportedExtensions = extensions;
     target.maxWorkgroupSize = {1024, 1024, 64};
@@ -183,6 +190,11 @@ void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& t
         const std::uint32_t less = value < 1.0f ? 1u : 0u;
         Require(Output[lane * 2u] == unordered, std::string("f16 to f32 unpack (") + name + "): v_cmp_u_f16 of " + Hex(lane) + " with itself is " + Hex(Output[lane * 2u]) + ", expected " + Hex(unordered));
         Require(Output[lane * 2u + 1u] == less, std::string("f16 to f32 unpack (") + name + "): v_cmp_lt_f16 of " + Hex(lane) + " and 1.0 is " + Hex(Output[lane * 2u + 1u]) + ", expected " + Hex(less));
+    }
+    Dispatch(device, ConstantNanCompareCode, target);
+    for (std::uint32_t lane = 0; lane < Halves; ++lane) {
+        Require(Output[lane * 2u] == 1u, std::string("f16 to f32 unpack (") + name + "): v_cmp_u_f16 of a constant NaN with itself is " + Hex(Output[lane * 2u]) + ", expected 0x00000001");
+        Require(Output[lane * 2u + 1u] == 0u, std::string("f16 to f32 unpack (") + name + "): v_cmp_lt_f16 of " + Hex(lane) + " and a constant NaN is " + Hex(Output[lane * 2u + 1u]) + ", expected 0x00000000");
     }
 }
 

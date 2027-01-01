@@ -3,8 +3,10 @@
 #include "prx/libc/include/Shutdown.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -23,6 +25,18 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+template <typename TAction>
+void expectFault(TAction action) {
+    constexpr const char* expected = "sceAgcGetDataPacketPayloadRange called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        check(std::strncmp(error.what(), expected, std::strlen(expected)) == 0, "exception was not a console fault");
+        return;
+    }
+    throw std::runtime_error("expected a console-fault exception");
 }
 
 void testPacketSize() {
@@ -97,9 +111,15 @@ void testDataPacketPayloadRange() {
     check(sceAgcGetDataPacketPayloadRange(&range, zeroMaskPacket.data(), 0) == 0, "zero mask payload range query succeeded");
     check(range.base == nullptr && range.size == 0, "zero mask payload range empty");
 
-    expectFailure([&] { sceAgcGetDataPacketPayloadRange(nullptr, packet.data(), 1); });
+    expectFault([&] { sceAgcGetDataPacketPayloadRange(nullptr, packet.data(), 1); });
     expectFailure([&] { sceAgcGetDataPacketPayloadRange(&range, nullptr, 1); });
-    expectFailure([&] { sceAgcGetDataPacketPayloadRange(reinterpret_cast<SceAgcMemoryRange*>(std::uintptr_t{0x10}), packet.data(), 1); });
+    auto* const unwritableRange = reinterpret_cast<SceAgcMemoryRange*>(std::uintptr_t{0x10});
+    for (const int type : {0, 1}) {
+        errno = 71;
+        expectFault([&] { sceAgcGetDataPacketPayloadRange(unwritableRange, packet.data(), type); });
+        check(errno == 71, "an unwritable payload range output changed errno");
+    }
+    check(packet[0] == 0xc0040000u && packet[1] == 0x11111111u, "an unwritable payload range output modified the packet");
     expectFailure([&] { sceAgcGetDataPacketPayloadRange(&range, reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), 0); });
     expectFailure([&] { sceAgcGetDataPacketPayloadRange(&range, reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), 1); });
 }

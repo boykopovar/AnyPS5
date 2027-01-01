@@ -23,6 +23,40 @@ INDEX_BASE = ("# Project technical debt\n\n#### Fragments\n\n### Functional\n\n"
               f"- [Example tool]({TOOL}) does not handle every input\n")
 
 
+DEBT_FRAGMENTS_TEST_SHARDS = 4
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def debt_fragments_test_shard(shard, shard_count=DEBT_FRAGMENTS_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(DEBT_FRAGMENTS_TEST_SHARDS)
+                   for test in iter_test_cases(debt_fragments_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(debt_fragments_test_shard(shard)))) > 0
+                            for shard in range(DEBT_FRAGMENTS_TEST_SHARDS)))
+
+
 class DebtFragmentTests(unittest.TestCase):
     def check(self, fragment):
         with tempfile.TemporaryDirectory() as directory:
@@ -116,7 +150,7 @@ class DebtFragmentTests(unittest.TestCase):
         self.assertEqual(findings, [("doc-anchor", FRAGMENT, 5, "TechnicalDebt.md#missing")])
 
 
-    def check_against_target(self, main_files, head_files, shared=None):
+    def check_against_target(self, main_files, head_files, shared=None, settings=()):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
@@ -135,6 +169,8 @@ class DebtFragmentTests(unittest.TestCase):
 
             git("init", "-q")
             git("config", "core.safecrlf", "false")
+            for key, value in settings:
+                git("config", key, value)
             fork = commit({DEBT: BASE, INDEX: INDEX_BASE, "tools/example.py": "pass\n",
                            "core/libs/prx/libSceExample/Export.cpp": "int x;\n", **(shared or {})}, "docs: add base")
             target = commit(main_files, "docs(debt): change main") if main_files else fork
@@ -167,6 +203,39 @@ class DebtFragmentTests(unittest.TestCase):
             shared={FRAGMENT: "# libSceExample\n\n## remove returns 0\n"})
         self.assertEqual(findings, [])
 
+    def test_a_file_changed_on_both_sides_is_checked_as_the_merge_leaves_it(self):
+        def entry(name, value=0):
+            return f"- [sceExample{name}]({LINK}) (libSceExample) - returns {value}\n"
+
+        def fragment(library, *names):
+            return f"# {library}\n" + "".join(f"\n## change [sceExample{name}]\n\n{entry(name, 1)}" for name in names)
+
+        both = BASE.replace("without reading", "after reading")
+        libraries = {
+            "libSceAdded": (None, BASE, BASE + entry("Own")),
+            "libSceEntry": (BASE, BASE, BASE.replace("returns 0\n", "returns 2\n")),
+            "libSceHeading": (BASE, BASE, BASE.replace("### Silent stubs", "### Stubs")),
+            "libSceRemoved": (BASE, BASE, MOVED),
+            "libSceSamePlace": (BASE, both, both + entry("Own")),
+        }
+        changes = "docs/dev/debt/changes"
+        shared = {f"docs/dev/debt/{name}.md": before for name, (before, _, _) in libraries.items() if before}
+        main = {f"docs/dev/debt/{name}.md": target + entry("New") for name, (_, target, _) in libraries.items()}
+        main.update({f"{changes}/{name}.md": fragment(name, "A", "B", "New") for name in libraries})
+        head = {f"docs/dev/debt/{name}.md": branch for name, (_, _, branch) in libraries.items()}
+
+        shared[FRAGMENT] = fragment("libSceExample", "A", "B")
+        main.update({FRAGMENT: fragment("libSceExample", "B"), f"{changes}/moved.md": fragment("libSceExample", "A")})
+        head[FRAGMENT] = shared[FRAGMENT].removesuffix("1\n") + "2\n"
+
+        main[INDEX] = INDEX_BASE.replace("every input", "empty input") + "- [Second tool](../../tools/second.py) is not tested\n"
+        main[f"{changes}/conflict.md"] = "# TechnicalDebt\n\n## remove [Second tool]\n"
+        head[INDEX] = INDEX_BASE.replace("every input", "long input")
+
+        findings = self.check_against_target(main, head, shared, settings=[("merge.conflictStyle", "diff3")])
+        self.assertEqual([(rule, path, line) for rule, path, line, _ in findings],
+                         [("debt-fragment", f"{changes}/conflict.md", 3), ("debt-fragment", f"{changes}/libSceRemoved.md", 3)])
+
     def test_a_library_fragment_resolves_anchors_in_its_debt_file(self):
         findings = self.check(f"# libSceExample\n\n## add Silent stubs\n\n- [sceExampleC]({LINK}) (libSceExample) - returns 1, "
                               "see [stubs](#silent-stubs) and [missing](#missing)\n")
@@ -174,4 +243,16 @@ class DebtFragmentTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_check_conventions_debt_fragments.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = debt_fragments_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

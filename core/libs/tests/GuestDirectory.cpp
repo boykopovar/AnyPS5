@@ -4,6 +4,7 @@
 #include "prx/libc/include/RenameDot.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,8 +15,13 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -64,6 +70,59 @@ static bool CreateLinks(const std::filesystem::path& root) {
 #endif
     return true;
 }
+static int g_descriptorBatch = 0;
+
+static std::uint16_t WriteDescriptorRecord(char* destination, std::uint32_t fileNumber, std::uint8_t type, const char* name) {
+    const std::size_t nameLength = std::strlen(name);
+    const std::uint16_t recordLength = static_cast<std::uint16_t>(8 + ((nameLength + 1 + 3) & ~std::size_t{3}));
+    GuestDirectoryEntry entry{};
+    entry.fileNumber = fileNumber;
+    entry.recordLength = recordLength;
+    entry.type = type;
+    entry.nameLength = static_cast<std::uint8_t>(nameLength);
+    std::memcpy(entry.name, name, nameLength + 1);
+    std::memcpy(destination, &entry, recordLength);
+    return recordLength;
+}
+
+static int APS5_VABI TestReadDescriptor(int descriptor, char* buffer, int size) {
+    if (descriptor == 1) {
+        if (g_descriptorBatch == 0) {
+            ++g_descriptorBatch;
+            int offset = WriteDescriptorRecord(buffer, 0, 8, "deleted-one");
+            offset += WriteDescriptorRecord(buffer + offset, 0, 4, "deleted-two");
+            return offset;
+        }
+        if (g_descriptorBatch == 1) {
+            ++g_descriptorBatch;
+            return WriteDescriptorRecord(buffer, 77, 8, "after-deleted");
+        }
+        return 0;
+    }
+    if (descriptor == 2) {
+        Require(size == static_cast<int>(sizeof(GuestDirectoryEntry)));
+        const std::string paddedName(251, 'p');
+        const int offset = WriteDescriptorRecord(buffer, 1, 8, paddedName.c_str());
+        Require(offset == size - 4);
+        std::memset(buffer + offset, 0x5a, 4);
+        return size;
+    }
+    return 0;
+}
+
+static std::int64_t APS5_VABI TestSeekDescriptor(int descriptor, std::int64_t offset, int whence) {
+    if (descriptor == 1 && whence == 0 && offset == 0) {
+        g_descriptorBatch = 0;
+        return 0;
+    }
+    if (descriptor == 2 && whence == 0 && offset == 0) return 0;
+    if (descriptor == 3 && whence == 1 && offset == 0) {
+        *__error_nid_postfix() = 9;
+        return -1;
+    }
+    return 0;
+}
+
 int main() {
     const auto root = std::filesystem::path("anyps5-directory-test-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -197,6 +256,104 @@ int main() {
 
     Require(*__error_nid_postfix() == 9);
     Require(closedir_nid_postfix(directory) == 0);
+    for (void* badHandle : {static_cast<void*>(const_cast<char*>(UnreadablePage())), directory}) {
+        *__error_nid_postfix() = 0;
+        Require(readdir_nid_postfix(badHandle) == nullptr && *__error_nid_postfix() == 9);
+        *__error_nid_postfix() = 13;
+        Require(readdir_r_nid_postfix(badHandle, &buffer, &result) == 9 && *__error_nid_postfix() == 13);
+        *__error_nid_postfix() = 0;
+        Require(closedir_nid_postfix(badHandle) == -1 && *__error_nid_postfix() == 9);
+        *__error_nid_postfix() = 0;
+        rewinddir_nid_postfix(badHandle);
+        Require(*__error_nid_postfix() == 9);
+        *__error_nid_postfix() = 0;
+        Require(telldir_nid_postfix(badHandle) == -1 && *__error_nid_postfix() == 9);
+        *__error_nid_postfix() = 0;
+        seekdir_nid_postfix(badHandle, 0);
+        Require(*__error_nid_postfix() == 9);
+    }
+    {
+        const auto requireInvalidArg = [](auto&& action) {
+            bool threw = false;
+            try {
+                action();
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            Require(threw);
+        };
+        GuestDirectoryEntry validEntry{};
+        std::strcpy(validEntry.name, "alpha");
+        const GuestDirectoryEntry* validPtr = &validEntry;
+        const GuestDirectoryEntry* badEntryPtr = reinterpret_cast<const GuestDirectoryEntry*>(UnreadablePage());
+        const GuestDirectoryEntry* nullEntryPtr = nullptr;
+        const auto* badOuter = reinterpret_cast<const GuestDirectoryEntry* const*>(UnreadablePage());
+        requireInvalidArg([&] { alphasort_nid_postfix(nullptr, &validPtr); });
+        requireInvalidArg([&] { alphasort_nid_postfix(&validPtr, nullptr); });
+        requireInvalidArg([&] { alphasort_nid_postfix(badOuter, &validPtr); });
+        requireInvalidArg([&] { alphasort_nid_postfix(&validPtr, badOuter); });
+        requireInvalidArg([&] { alphasort_nid_postfix(&badEntryPtr, &validPtr); });
+        requireInvalidArg([&] { alphasort_nid_postfix(&validPtr, &badEntryPtr); });
+        requireInvalidArg([&] { alphasort_nid_postfix(&nullEntryPtr, &validPtr); });
+        requireInvalidArg([&] { alphasort_nid_postfix(&validPtr, &nullEntryPtr); });
+    }
+    {
+        g_descriptorBatch = 0;
+        void* skippedBatchDir = OpenDescriptorDirectory_nid_no_patch("", 1, nullptr, 0, TestReadDescriptor, TestSeekDescriptor);
+        Require(skippedBatchDir != nullptr);
+        *__error_nid_postfix() = 13;
+        auto* afterDeleted = readdir_nid_postfix(skippedBatchDir);
+        Require(afterDeleted != nullptr && afterDeleted->fileNumber == 77 && std::strcmp(afterDeleted->name, "after-deleted") == 0);
+        Require(*__error_nid_postfix() == 13);
+        Require(readdir_nid_postfix(skippedBatchDir) == nullptr && *__error_nid_postfix() == 13);
+        rewinddir_nid_postfix(skippedBatchDir);
+        GuestDirectoryEntry descEntry{};
+        GuestDirectoryEntry* descResult = nullptr;
+        *__error_nid_postfix() = 13;
+        Require(readdir_r_nid_postfix(skippedBatchDir, &descEntry, &descResult) == 0);
+        Require(descResult == &descEntry && descEntry.fileNumber == 77 && std::strcmp(descEntry.name, "after-deleted") == 0);
+        Require(*__error_nid_postfix() == 13);
+        Require(readdir_r_nid_postfix(skippedBatchDir, &descEntry, &descResult) == 0 && descResult == nullptr && *__error_nid_postfix() == 13);
+        Require(closedir_nid_postfix(skippedBatchDir) == 0);
+
+        void* shortRecordDir = OpenDescriptorDirectory_nid_no_patch("", 2, nullptr, 0, TestReadDescriptor, TestSeekDescriptor);
+        Require(shortRecordDir != nullptr);
+        GuestDirectoryEntry shortEntry{};
+        GuestDirectoryEntry* shortResult = &shortEntry;
+        *__error_nid_postfix() = 13;
+        Require(readdir_r_nid_postfix(shortRecordDir, &shortEntry, &shortResult) == 5);
+        Require(shortResult == &shortEntry && *__error_nid_postfix() == 5);
+        rewinddir_nid_postfix(shortRecordDir);
+        *__error_nid_postfix() = 13;
+        Require(readdir_nid_postfix(shortRecordDir) == nullptr && *__error_nid_postfix() == 5);
+        Require(closedir_nid_postfix(shortRecordDir) == 0);
+
+        void* seekErrorDir = OpenDescriptorDirectory_nid_no_patch("", 3, nullptr, 0, TestReadDescriptor, TestSeekDescriptor);
+        Require(seekErrorDir != nullptr);
+        *__error_nid_postfix() = 0;
+        Require(telldir_nid_postfix(seekErrorDir) == -1 && *__error_nid_postfix() == 9);
+        Require(closedir_nid_postfix(seekErrorDir) == 0);
+    }
+    for (int round = 0; round < 32; ++round) {
+        void* concurrent = opendir_nid_postfix(root.string().c_str());
+        Require(concurrent != nullptr);
+        std::atomic<bool> ready{false};
+        std::thread reader([&] {
+            ready.store(true, std::memory_order_release);
+            GuestDirectoryEntry localEntry{};
+            GuestDirectoryEntry* localResult = nullptr;
+            for (int iter = 0; iter < 64; ++iter) {
+                const int rc = readdir_r_nid_postfix(concurrent, &localEntry, &localResult);
+                if (rc == 9) break;
+                rewinddir_nid_postfix(concurrent);
+                (void)telldir_nid_postfix(concurrent);
+                seekdir_nid_postfix(concurrent, 0);
+            }
+        });
+        while (!ready.load(std::memory_order_acquire)) {}
+        Require(closedir_nid_postfix(concurrent) == 0);
+        reader.join();
+    }
     Require(opendir_nid_postfix((root / "missing").string().c_str()) == nullptr);
     Require(*__error_nid_postfix() == 2);
     const auto symlinkLoop = root / "symlink-loop";

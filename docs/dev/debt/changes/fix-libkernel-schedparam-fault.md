@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_getschedparam, pthread_setschedparam]
+
+- [pthread_getschedparam, pthread_setschedparam](../../../core/libs/prx/libkernel/Pthread/Posix/Thread.cpp) (libkernel) - a policy or parameter that is not accessible calls `GuestFault_nid_no_patch`: a payload process on a PS5 (firmware 11.60) took `SIGSEGV` for 0x1 as the policy or the parameter of `pthread_getschedparam`, and for 0x1 or null as the parameter of `pthread_setschedparam`. It returned `EINVAL`, as this does, for a null policy or parameter of `pthread_getschedparam` and for a null thread of either function. A null thread, and an unknown one (`ESRCH`) if the parameter cannot be read, are reported before the fault, as in FreeBSD 11.4's [`_pthread_setschedparam`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/libthr/thread/thr_setschedparam.c); with a readable parameter, an invalid policy or priority is reported before an unknown thread. Neither order is measured. A title process may differ, and what the console wrote before failing is not compared

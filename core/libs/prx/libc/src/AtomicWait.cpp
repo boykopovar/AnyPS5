@@ -2,8 +2,10 @@
 #include "prx/libc/include/AtomicWaitForwards.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -48,6 +50,25 @@ std::int64_t* CheckedLibcxxAtomic(const std::int64_t* storage, const char* funct
     if (!readable)
         throw std::invalid_argument(std::string(function) + ": invalid 64-bit atomic address");
     return const_cast<std::int64_t*>(storage);
+}
+
+struct alignas(64) ContentionEntry {
+    std::atomic<std::int64_t> waiters{0};
+    std::atomic<std::int64_t> sequence{0};
+};
+
+constexpr std::size_t ContentionEntries = 256;
+std::array<ContentionEntry, ContentionEntries> contentionTable;
+
+ContentionEntry& Contention(const void* location) {
+    const auto address = reinterpret_cast<std::uintptr_t>(location);
+    return contentionTable[(address ^ (address >> 8) ^ (address >> 16)) % ContentionEntries];
+}
+
+void NotifyLocation(const void* location) {
+    auto& entry = Contention(location);
+    entry.sequence.fetch_add(1, std::memory_order_seq_cst);
+    if (entry.waiters.load(std::memory_order_seq_cst) != 0) __std_atomic_notify_all_direct_nid_postfix(&entry.sequence);
 }
 
 template<typename TValue, typename TWait>
@@ -108,6 +129,30 @@ void APS5_VABI _ZNSt3__120__libcpp_atomic_waitEPVKNS_17__cxx_atomic_implIlNS_22_
 
 void APS5_VABI _ZNSt3__123__cxx_atomic_notify_oneEPVKNS_17__cxx_atomic_implIlNS_22__cxx_atomic_base_implIlEEEE_nid_postfix(const std::int64_t* storage) {
     __std_atomic_notify_one_direct_nid_postfix(CheckedLibcxxAtomic(storage, __func__));
+}
+
+std::int64_t APS5_VABI _ZNSt3__123__libcpp_atomic_monitorEPVKv_nid_postfix(const void* location) {
+    return Contention(location).sequence.load(std::memory_order_acquire);
+}
+
+void APS5_VABI _ZNSt3__120__libcpp_atomic_waitEPVKvl_nid_postfix(const void* location, std::int64_t expected) {
+    auto& entry = Contention(location);
+    entry.waiters.fetch_add(1, std::memory_order_seq_cst);
+    try {
+        __std_atomic_wait_direct_64_nid_postfix(&entry.sequence, static_cast<std::uint64_t>(expected), InfiniteMilliseconds);
+    } catch (...) {
+        entry.waiters.fetch_sub(1, std::memory_order_release);
+        throw;
+    }
+    entry.waiters.fetch_sub(1, std::memory_order_release);
+}
+
+void APS5_VABI _ZNSt3__123__cxx_atomic_notify_oneEPVKv_nid_postfix(const void* location) {
+    NotifyLocation(location);
+}
+
+void APS5_VABI _ZNSt3__123__cxx_atomic_notify_allEPVKv_nid_postfix(const void* location) {
+    NotifyLocation(location);
 }
 
 }

@@ -36,9 +36,8 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/filterednormalizer2.cpp
     ${ICU_SOURCE_DIR}/common/loadednormalizer2impl.cpp
     ${ICU_SOURCE_DIR}/common/errorcode.cpp
-        ${ICU_SOURCE_DIR}/common/locavailable.cpp
-    ${ICU_SOURCE_DIR}/common/locresdata.cpp
-        ${ICU_SOURCE_DIR}/common/locmap.cpp
+    ${ICU_SOURCE_DIR}/common/locavailable.cpp
+    ${ICU_SOURCE_DIR}/common/locmap.cpp
     ${ICU_SOURCE_DIR}/common/normalizer2.cpp
     ${ICU_SOURCE_DIR}/common/normalizer2impl.cpp
     ${ICU_SOURCE_DIR}/common/parsepos.cpp
@@ -75,6 +74,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/ucnvmbcs.cpp
     ${ICU_SOURCE_DIR}/common/ucnvscsu.cpp
     ${ICU_SOURCE_DIR}/common/uenum.cpp
+    ${ICU_SOURCE_DIR}/common/ushape.cpp
     ${ICU_SOURCE_DIR}/common/ustr_cnv.cpp
     ${ICU_SOURCE_DIR}/common/ustrfmt.cpp
     ${ICU_SOURCE_DIR}/common/ucase.cpp
@@ -100,10 +100,12 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/uniset_props.cpp
     ${ICU_SOURCE_DIR}/common/unisetspan.cpp
     ${ICU_SOURCE_DIR}/common/unistr.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_cnv.cpp
     ${ICU_SOURCE_DIR}/common/unistr_case.cpp
     ${ICU_SOURCE_DIR}/common/unormcmp.cpp
     ${ICU_SOURCE_DIR}/common/uobject.cpp
     ${ICU_SOURCE_DIR}/common/uprops.cpp
+    ${ICU_SOURCE_DIR}/common/uscript.cpp
     ${ICU_SOURCE_DIR}/common/uscript_props.cpp
     ${ICU_SOURCE_DIR}/common/ustrcase.cpp
     ${ICU_SOURCE_DIR}/common/ustring.cpp
@@ -126,14 +128,28 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/loclikelysubtags.cpp
     ${ICU_SOURCE_DIR}/common/locresdata.cpp
     ${ICU_SOURCE_DIR}/common/lsr.cpp
+    ${ICU_SOURCE_DIR}/common/bytestriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/locbased.cpp
     ${ICU_SOURCE_DIR}/common/resource.cpp
+    ${ICU_SOURCE_DIR}/common/sharedobject.cpp
+    ${ICU_SOURCE_DIR}/common/simpleformatter.cpp
+    ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
+    ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
     ${ICU_SOURCE_DIR}/common/ucol_swp.cpp
+    ${ICU_SOURCE_DIR}/common/ucurr.cpp
     ${ICU_SOURCE_DIR}/common/uloc.cpp
     ${ICU_SOURCE_DIR}/common/uloc_keytype.cpp
     ${ICU_SOURCE_DIR}/common/uloc_tag.cpp
+    ${ICU_SOURCE_DIR}/common/ulist.cpp
+    ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_case_locale.cpp
     ${ICU_SOURCE_DIR}/common/uresbund.cpp
     ${ICU_SOURCE_DIR}/common/uresdata.cpp
+    ${ICU_SOURCE_DIR}/common/usetiter.cpp
+    ${ICU_SOURCE_DIR}/common/ustrcase_locale.cpp
     ${ICU_SOURCE_DIR}/common/ustrenum.cpp
+    ${ICU_SOURCE_DIR}/common/util_props.cpp
     ${ICU_SOURCE_DIR}/common/utypes.cpp)
 if(WIN32)
     target_sources(icu_common PRIVATE ${ICU_SOURCE_DIR}/common/wintz.cpp)
@@ -141,24 +157,61 @@ endif()
 target_include_directories(icu_common SYSTEM PUBLIC ${ICU_SOURCE_DIR}/common)
 target_compile_definitions(icu_common PUBLIC U_STATIC_IMPLEMENTATION PRIVATE U_COMMON_IMPLEMENTATION UCONFIG_NO_FILE_IO=1 UCONFIG_USE_WINDOWS_LCID_MAPPING_API=0)
 target_compile_features(icu_common PUBLIC cxx_std_17)
-target_sources(icu_common PRIVATE ${ICU_SOURCE_DIR}/common/uset.cpp)
+target_sources(icu_common PRIVATE
+    ${ICU_SOURCE_DIR}/common/brkeng.cpp
+    ${ICU_SOURCE_DIR}/common/brkiter.cpp
+    ${ICU_SOURCE_DIR}/common/bytestriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/chariter.cpp
+    ${ICU_SOURCE_DIR}/common/dictbe.cpp
+    ${ICU_SOURCE_DIR}/common/filteredbrk.cpp
+    ${ICU_SOURCE_DIR}/common/locbased.cpp
+    ${ICU_SOURCE_DIR}/common/locdspnm.cpp
+    ${ICU_SOURCE_DIR}/common/locutil.cpp
+    ${ICU_SOURCE_DIR}/common/lstmbe.cpp
+    ${ICU_SOURCE_DIR}/common/messagepattern.cpp
+    ${ICU_SOURCE_DIR}/common/mlbe.cpp
+    ${ICU_SOURCE_DIR}/common/rbbi.cpp
+    ${ICU_SOURCE_DIR}/common/rbbi_cache.cpp
+    ${ICU_SOURCE_DIR}/common/rbbinode.cpp
+    ${ICU_SOURCE_DIR}/common/rbbirb.cpp
+    ${ICU_SOURCE_DIR}/common/rbbiscan.cpp
+    ${ICU_SOURCE_DIR}/common/rbbisetb.cpp
+    ${ICU_SOURCE_DIR}/common/rbbistbl.cpp
+    ${ICU_SOURCE_DIR}/common/rbbitblb.cpp
+    ${ICU_SOURCE_DIR}/common/resbund.cpp
+    ${ICU_SOURCE_DIR}/common/serv.cpp
+    ${ICU_SOURCE_DIR}/common/servlk.cpp
+    ${ICU_SOURCE_DIR}/common/servlkf.cpp
+    ${ICU_SOURCE_DIR}/common/servls.cpp
+    ${ICU_SOURCE_DIR}/common/servnotf.cpp
+    ${ICU_SOURCE_DIR}/common/servrbf.cpp
+    ${ICU_SOURCE_DIR}/common/servslkf.cpp
+    ${ICU_SOURCE_DIR}/common/sharedobject.cpp
+    ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/uchriter.cpp
+    ${ICU_SOURCE_DIR}/common/ucurr.cpp
+    ${ICU_SOURCE_DIR}/common/uhash_us.cpp
+    ${ICU_SOURCE_DIR}/common/ulist.cpp
+    ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_case_locale.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_cnv.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_titlecase_brkiter.cpp
+    ${ICU_SOURCE_DIR}/common/uset.cpp
+    ${ICU_SOURCE_DIR}/common/usetiter.cpp
+    ${ICU_SOURCE_DIR}/common/ustack.cpp
+    ${ICU_SOURCE_DIR}/common/ustr_titlecase_brkiter.cpp
+    ${ICU_SOURCE_DIR}/common/ustrcase_locale.cpp
+    ${ICU_SOURCE_DIR}/common/uvectr64.cpp)
 set_target_properties(icu_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(icu_common INTERFACE LINKER:--exclude-libs,libicu_common.a)
 endif()
 
-add_library(icu_i18n STATIC EXCLUDE_FROM_ALL
-    ${ICU_SOURCE_DIR}/i18n/csdetect.cpp
-    ${ICU_SOURCE_DIR}/i18n/csmatch.cpp
-    ${ICU_SOURCE_DIR}/i18n/csr2022.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrecog.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrmbcs.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrsbcs.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrucode.cpp
-    ${ICU_SOURCE_DIR}/i18n/csrutf8.cpp
-    ${ICU_SOURCE_DIR}/i18n/inputext.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucln_in.cpp
-    ${ICU_SOURCE_DIR}/i18n/ucsdet.cpp)
+file(STRINGS ${ICU_SOURCE_DIR}/i18n/sources.txt icu_i18n_sources)
+list(TRANSFORM icu_i18n_sources PREPEND ${ICU_SOURCE_DIR}/i18n/)
+list(REMOVE_DUPLICATES icu_i18n_sources)
+add_library(icu_i18n STATIC EXCLUDE_FROM_ALL ${icu_i18n_sources})
 target_include_directories(icu_i18n SYSTEM PUBLIC ${ICU_SOURCE_DIR}/i18n)
 target_compile_definitions(icu_i18n PRIVATE U_I18N_IMPLEMENTATION UCONFIG_NO_FILE_IO=1)
 target_link_libraries(icu_i18n PUBLIC icu_common)
@@ -167,8 +220,4 @@ if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(icu_i18n INTERFACE LINKER:--exclude-libs,libicu_i18n.a)
 endif()
 
-target_sources(icu_i18n PRIVATE
-    ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
-    ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
-    ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceIcu/FieldPositionBackend.cpp
-    ${ICU_SOURCE_DIR}/i18n/fphdlimp.cpp)
+include(${CMAKE_CURRENT_LIST_DIR}/IcuData.cmake)

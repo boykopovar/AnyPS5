@@ -17,7 +17,16 @@ async function one(scenario) {
   const calls = [];
   const rest = {
     pulls: {
-      get: async () => ({ data: { state: 'open', base: { ref: 'main' }, user: { login: 'author' } } }),
+      get: async () => {
+        if (scenario.getError) {
+          const error = new Error('Service Unavailable');
+          error.status = scenario.getError;
+          error.request = { method: 'GET', url: 'https://api.github.com/repos/boykopovar/AnyPS5/pulls/14000' };
+          error.response = { status: scenario.getError, data: { message: 'Service Unavailable' } };
+          throw error;
+        }
+        return { data: { state: 'open', base: { ref: 'main' }, user: { login: 'author' } } };
+      },
       list: async () => [],
       update: async () => { calls.push('close'); return { data: {} }; },
     },
@@ -28,7 +37,7 @@ async function one(scenario) {
       },
     },
     search: {
-      issuesAndPullRequests: async () => ({ data: { total_count: scenario.merged, incomplete_results: false } }),
+      issuesAndPullRequests: async () => ({ data: scenario.searchResponse ?? { total_count: scenario.merged, incomplete_results: false } }),
     },
     issues: {
       removeLabel: async () => {
@@ -47,11 +56,11 @@ async function one(scenario) {
       createComment: async () => { calls.push('createComment'); return { data: {} }; },
     },
   };
-  const others = Array.from({ length: scenario.others }, (_, index) => ({ number: 90 + index, user: { login: 'author' } }));
+  const others = scenario.pullList ?? Array.from({ length: scenario.others }, (_, index) => ({ number: 90 + index, user: { login: 'author' } }));
   const github = {
     rest,
     paginate: async (method) => {
-      if (method === rest.pulls.list) return others;
+      if (method === rest.pulls.list) { calls.push('listOpenPRs'); return others; }
       if (method === rest.issues.listComments) return [];
       throw new Error('unexpected paginate target');
     },
@@ -89,6 +98,21 @@ SCENARIOS = [
      "others": 0, "label_removed": True, "closed": False, "warned": False},
     {"name": "reopened over the limit", "action": "reopened", "permission": "read", "merged": 0, "others": 1,
      "label_removed": False, "closed": True, "warned": False},
+    {"name": "opened ignores a newer same-author PR", "action": "opened", "permission": "read", "merged": 0,
+     "pullList": [{"number": 14001, "user": {"login": "author"}}],
+     "label_removed": False, "closed": False, "warned": False},
+    {"name": "reopened counts a newer same-author PR", "action": "reopened", "permission": "read", "merged": 0,
+     "pullList": [{"number": 14001, "user": {"login": "author"}}],
+     "label_removed": False, "closed": True, "warned": False},
+    {"name": "19 distinct older PRs plus duplicate rows and other authors stay within 20", "action": "reopened",
+     "permission": "read", "merged": 1,
+     "pullList": ([{"number": 13980 + index, "user": {"login": "author"}} for index in range(19)] +
+                  [{"number": 13980, "user": {"login": "author"}},
+                   {"number": 13999, "user": {"login": "other"}}]),
+     "label_removed": True, "closed": False, "warned": False},
+    {"name": "20 distinct older PRs exceed the 20 limit", "action": "reopened", "permission": "read", "merged": 1,
+     "pullList": [{"number": 13980 + index, "user": {"login": "author"}} for index in range(20)],
+     "label_removed": False, "closed": True, "warned": False},
     {"name": "opened inside the limit", "action": "opened", "permission": "read", "merged": 0, "others": 0,
      "label_removed": False, "closed": False, "warned": False},
     {"name": "reopened when the permission check fails", "action": "reopened", "permissionError": True,
@@ -97,6 +121,28 @@ SCENARIOS = [
      "others": 0, "removeError": 404, "label_removed": True, "closed": False, "warned": False},
     {"name": "reopened when label removal fails", "action": "reopened", "permission": "read", "merged": 1,
      "others": 0, "removeError": 500, "label_removed": True, "closed": False, "warned": True},
+    {"name": "persistent API failure reports a machine-readable code", "action": "opened", "permission": "read",
+     "merged": 0, "others": 0, "getError": 503, "label_removed": False, "closed": False, "warned": False,
+     "failure": "PR_INTAKE_API_HTTP_503"},
+    {"name": "incomplete merged count", "action": "opened", "permission": "read", "merged": 0,
+     "searchResponse": {"total_count": 0, "incomplete_results": True},
+     "label_removed": False, "closed": False, "warned": False, "failure": "Could not reliably count merged pull requests"},
+    {"name": "missing merged count", "action": "opened", "permission": "read", "merged": 0,
+     "searchResponse": {"incomplete_results": False},
+     "label_removed": False, "closed": False, "warned": False, "failure": "Could not reliably count merged pull requests"},
+    {"name": "negative merged count", "action": "opened", "permission": "read", "merged": 0,
+     "searchResponse": {"total_count": -1, "incomplete_results": False},
+     "label_removed": False, "closed": False, "warned": False, "failure": "Could not reliably count merged pull requests"},
+    {"name": "fractional merged count", "action": "opened", "permission": "read", "merged": 0,
+     "searchResponse": {"total_count": 1.5, "incomplete_results": False},
+     "label_removed": False, "closed": False, "warned": False, "failure": "Could not reliably count merged pull requests"},
+    {"name": "unsafe merged count", "action": "opened", "permission": "read", "merged": 0,
+     "searchResponse": {"total_count": 9007199254740992, "incomplete_results": False},
+     "label_removed": False, "closed": False, "warned": False, "failure": "Could not reliably count merged pull requests"},
+    {"name": "complete zero merged count uses the open PR list", "action": "opened", "permission": "read",
+     "merged": 0, "others": 0, "label_removed": False, "closed": False, "warned": False},
+    {"name": "complete count at 20 skips the open PR list", "action": "opened", "permission": "read",
+     "merged": 20, "others": 0, "label_removed": False, "closed": False, "warned": False},
 ]
 
 
@@ -133,11 +179,41 @@ class PrIntakeReopenTests(unittest.TestCase):
         for scenario in SCENARIOS:
             with self.subTest(scenario=scenario["name"]):
                 calls = self.results[scenario["name"]]
-                self.assertFalse([call for call in calls if call.startswith("THREW")], calls)
+                thrown = [call for call in calls if call.startswith("THREW")]
+                if "failure" in scenario:
+                    self.assertTrue(any(scenario["failure"] in call for call in thrown), calls)
+                else:
+                    self.assertFalse(thrown, calls)
                 self.assertEqual("removeLabel" in calls, scenario["label_removed"], calls)
                 self.assertEqual("close" in calls, scenario["closed"], calls)
                 self.assertEqual("addLabels" in calls, scenario["closed"], calls)
                 self.assertEqual("warning" in calls, scenario["warned"], calls)
+
+    def test_persistent_api_failure_names_the_status_request_and_reason(self):
+        calls = self.results["persistent API failure reports a machine-readable code"]
+        thrown = [call for call in calls if call.startswith("THREW:")]
+        self.assertEqual(len(thrown), 1, calls)
+        message = thrown[0].removeprefix("THREW:")
+        self.assertIn("PR_INTAKE_API_HTTP_503:", message)
+        self.assertIn("GET https://api.github.com/repos/boykopovar/AnyPS5/pulls/14000", message)
+        self.assertIn("Service Unavailable", message)
+
+    def test_invalid_merged_counts_fail_before_listing_or_mutating(self):
+        invalid = [scenario for scenario in SCENARIOS if scenario.get("searchResponse")]
+        for scenario in invalid:
+            with self.subTest(scenario=scenario["name"]):
+                calls = self.results[scenario["name"]]
+                self.assertTrue(any("Could not reliably count merged pull requests" in call for call in calls), calls)
+                self.assertNotIn("listOpenPRs", calls)
+                self.assertFalse(any(call in calls for call in ("removeLabel", "addLabels", "createComment", "close")), calls)
+
+    def test_complete_zero_and_twenty_counts_keep_their_existing_paths(self):
+        zero = self.results["complete zero merged count uses the open PR list"]
+        twenty = self.results["complete count at 20 skips the open PR list"]
+        self.assertIn("listOpenPRs", zero)
+        self.assertNotIn("listOpenPRs", twenty)
+        for calls in (zero, twenty):
+            self.assertFalse(any(call in calls for call in ("addLabels", "createComment", "close")), calls)
 
 
 if __name__ == "__main__":

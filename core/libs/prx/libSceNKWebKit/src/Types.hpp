@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -13,10 +14,16 @@
 
 namespace NKWebKit {
 
+class BundleBackForwardList;
+class BundleBackForwardListItem;
+class BundlePageGroup;
+class BundlePage;
+
 std::optional<std::u16string> DecodeUtf8(const char* text, std::size_t length);
 std::optional<std::u16string> DecodeUtf8(const char* text);
 std::string EncodeUtf8(std::u16string_view text);
 std::size_t ConvertUtf16ToUtf8(std::u16string_view text, char* buffer, std::size_t bufferSize, bool strict);
+std::vector<const void*> CopyGuestRefs(const void* const* values, std::size_t count, const char* function);
 
 class String final : public ObjectOf<ObjectType::String> {
 public:
@@ -78,13 +85,6 @@ public:
     SerializedScriptValue() = default;
     SerializedScriptValue(std::string str, SerializedScriptValueKind k = SerializedScriptValueKind::Json)
         : data(std::move(str)), kind(k) {}
-};
-
-class SessionState final : public ObjectOf<ObjectType::SessionState> {
-public:
-    explicit SessionState(std::vector<std::uint8_t> data) : data(std::move(data)) {}
-
-    std::vector<std::uint8_t> data;
 };
 
 class CertificateInfo final : public ObjectOf<ObjectType::CertificateInfo> {
@@ -311,6 +311,14 @@ public:
     Retained<Object> bottomOverhangImage;
     std::uint64_t paintedObjectsCounterThreshold = 0;
     bool hasLocalDataForURL = false;
+    bool isUsingDarkAppearance = false;
+    double pageZoomFactor = 1.0;
+    double textZoomFactor = 1.0;
+};
+
+class BundlePageGroup final : public ObjectOf<ObjectType::BundlePageGroup> {
+public:
+    Retained<String> identifier;
 };
 
 class Download final : public ObjectOf<ObjectType::Download> {
@@ -420,6 +428,7 @@ public:
     bool isFront = false;
     bool isProfilingPage = false;
     bool isVisible = false;
+    Object* page = nullptr;
 };
 
 class Connection final : public ObjectOf<ObjectType::Connection> {
@@ -427,6 +436,7 @@ public:
     Retained<Object> lastMessageName;
     Retained<Object> lastMessageBody;
     bool clientConfigured = false;
+    WKConnectionClientV0 client{};
 };
 
 class MessageListener final : public ObjectOf<ObjectType::MessageListener> {
@@ -499,7 +509,6 @@ class Frame final : public ObjectOf<ObjectType::Frame> {
 public:
     bool isDisplayingMarkupDocument = false;
     bool isDisplayingStandaloneImageDocument = false;
-    bool isMainFrame = false;
     bool isFrameSet = false;
     std::uint64_t frameID = 0;
     std::uint32_t loadState = 2;
@@ -508,6 +517,28 @@ public:
     Retained<String> mimeType;
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
+    Retained<URL> lastUnreachableURL;
+    Object* page = nullptr;
+    Retained<CertificateInfo> certificateInfo;
+    InstanceCounter<Frame> counter;
+};
+
+class Navigation final : public ObjectOf<ObjectType::Navigation> {
+public:
+    explicit Navigation(std::uint64_t navigationID) : navigationID(navigationID) {}
+
+    std::uint64_t navigationID;
+};
+
+class Error final : public ObjectOf<ObjectType::Error> {
+public:
+    Error(std::u16string domain, std::int32_t code, std::u16string description, std::string failingURL)
+        : domain(std::move(domain)), code(code), description(std::move(description)), failingURL(std::move(failingURL)) {}
+
+    std::u16string domain;
+    std::int32_t code;
+    std::u16string description;
+    std::string failingURL;
 };
 
 class NavigationAction final : public ObjectOf<ObjectType::NavigationAction> {
@@ -557,28 +588,16 @@ public:
     std::optional<std::uint16_t> port;
     bool protocolNull = false;
     bool hostNull = false;
-};
-
-class ResourceCacheManager final : public ObjectOf<ObjectType::CacheManager> {
-public:
-    std::uint32_t lastCachesCleared = 0;
-    bool clearedAll = false;
-    std::vector<std::string> origins;
-
-    void ClearAll(std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        clearedAll = true;
-        origins.clear();
-    }
-
-    void ClearForOrigin(const std::string& origin, std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        std::erase(origins, origin);
-    }
+    bool isUnique = false;
 };
 
 class View final : public ObjectOf<ObjectType::View> {
 public:
+    View() = default;
+    explicit View(Retained<Object> page) : page(std::move(page)) {}
+    ~View() override;
+
+    Retained<Object> page;
     double pageScaleFactor = 1.0;
     double viewScaleFactor = 1.0;
     bool drawsBackground = true;
@@ -587,6 +606,20 @@ public:
     bool isFocused = false;
     bool isVisible = false;
     SizeValue size{ 0.0, 0.0 };
+};
+
+struct WKGeolocationProviderBase {
+    std::uint32_t version;
+    const void* clientInfo;
+};
+
+class GeolocationManager final : public ObjectOf<ObjectType::GeolocationManager> {
+public:
+    WKGeolocationProviderBase provider{0, nullptr};
+    bool hasProvider = false;
+    Retained<Object> lastPosition;
+    bool hasError = false;
+    std::u16string lastErrorMessage;
 };
 
 class ContentRuleListStore final : public ObjectOf<ObjectType::ContentRuleListStore> {
@@ -598,9 +631,16 @@ public:
 class FramePolicyListener final : public ObjectOf<ObjectType::FramePolicyListener> {
 public:
     enum class Decision { None, Use, UseInNewProcess, Download, Ignore };
+    using CompletionHandler = std::function<void(FramePolicyListener&)>;
+
+    void Answer(Decision answer) {
+        decision = answer;
+        if (const auto handler = std::exchange(completionHandler, nullptr)) handler(*this);
+    }
 
     Decision decision = Decision::None;
     Retained<Object> policies;
+    CompletionHandler completionHandler;
 };
 
 class FormSubmissionListener final : public ObjectOf<ObjectType::FormSubmissionListener> {
