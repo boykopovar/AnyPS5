@@ -1125,6 +1125,7 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         throw std::runtime_error("Guest thread is already finishing");
     CurrentGuestState().finishing = true;
     CurrentGuestState().exiting = true;
+    ThreadCancel::RetireIoStack(std::numeric_limits<std::uintptr_t>::max());
     UnregisterStack(self);
     if (const auto callback = threadDtors.load())
         callback();
@@ -1267,6 +1268,53 @@ void ThreadCancel::EndWait() {
 #else
     BeginWait(nullptr);
 #endif
+}
+
+static thread_local unsigned ioPoints = 0;
+
+ThreadCancel::IoPoint::IoPoint(IoRestart& restart) {
+#ifdef _WIN32
+    delivery.emplace();
+#endif
+    BeginIoSignals(CurrentGuestState().current, restart, delivery);
+    ++ioPoints;
+}
+
+ThreadCancel::IoPoint::~IoPoint() noexcept(false) {
+    --ioPoints;
+    EndIoSignals(delivery);
+}
+
+bool ThreadCancel::IoActive() { return ioPoints != 0; }
+
+bool ThreadCancel::IoRestartError() { return *__error_nid_postfix() == 4; }
+
+bool ThreadCancel::IoEnabled() {
+    return ioPoints != 0 && CurrentGuestState().current && !CurrentGuestState().exiting &&
+        CurrentGuestState().cancelState == GUEST_CANCEL_ENABLE;
+}
+
+ThreadCancel::IoWait::IoWait(Interrupt interrupt, void* argument)
+    : interrupt(interrupt), argument(argument), descriptorWake(interrupt, argument) {
+    BeginSignal();
+    if (!IoEnabled()) return;
+    thread = CurrentGuestState().current;
+    try {
+        std::lock_guard lock(thread->cancelLock);
+        previous = thread->cancelIo;
+        thread->cancelIo = this;
+    } catch (...) {
+        EndSignal();
+        throw;
+    }
+}
+
+ThreadCancel::IoWait::~IoWait() {
+    if (thread) {
+        std::lock_guard lock(thread->cancelLock);
+        thread->cancelIo = previous;
+    }
+    EndSignal();
 }
 
 extern "C" void* APS5_VABI Aps5CallGuestEntry_nid_no_patch(PthreadEntry entry, void* arg);
@@ -2016,6 +2064,7 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+    ThreadCancel::RetireIoStack(std::numeric_limits<std::uintptr_t>::max());
 #ifndef _WIN32
     {
         TimedWait::DeliveryDeferral deferral;
@@ -2129,8 +2178,10 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
     for (;;) {
         {
             std::lock_guard lock(thread->cancelLock);
-            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
-            thread->cancelWait->NotifyAll();
+            if (thread->_finished.load(std::memory_order_acquire) || thread->cancelWaitInactive) return SCE_OK;
+            if (thread->cancelIo) thread->cancelIo->Wake();
+            else if (!thread->cancelWait) return SCE_OK;
+            if (thread->cancelWait) thread->cancelWait->NotifyAll();
             if (thread == CurrentGuestState().current || thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
         scePthreadYield();
@@ -2141,8 +2192,12 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
         {
             TimedWait::DeliveryDeferral deferral;
             std::lock_guard lock(thread->cancelLock);
-            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) done = true;
-            else thread->cancelWait->NotifyAll();
+            if (thread->_finished.load(std::memory_order_acquire) || thread->cancelWaitInactive) done = true;
+            else {
+                if (thread->cancelIo) thread->cancelIo->Wake();
+                else if (!thread->cancelWait) done = true;
+                if (thread->cancelWait) thread->cancelWait->NotifyAll();
+            }
         }
         TimedWait::DeliverDeferred();
         if (done || thread == CurrentGuestState().current) return SCE_OK;
