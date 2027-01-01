@@ -28,7 +28,6 @@
 #include "prx/libSceNKWebKit/src/PageFiles.hpp"
 
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
-#include "prx/libSceNKWebKit/src/ShownText.hpp"
 
 #include <algorithm>
 
@@ -75,7 +74,7 @@ std::size_t PageFiles::HeldBy() const {
     return static_cast<std::size_t>(std::ranges::count_if(files, &PageFile::holdsLoad));
 }
 
-bool PageFiles::HoldsLayout(const Dom::Document& document, bool isReading) const {
+bool PageFiles::HoldsLayout(const Dom::Document& document, bool isReading) {
     constexpr std::size_t lengthOfLittleText = 200;
     std::vector<const Dom::Element*> openSheets;
     for (const auto& file : files) {
@@ -85,7 +84,9 @@ bool PageFiles::HoldsLayout(const Dom::Document& document, bool isReading) const
             openSheets.push_back(use.owner.Get());
         }
     }
-    if (HasShownText(document, openSheets, lengthOfLittleText)) return false;
+    if (!shownText) shownText.emplace(document, lengthOfLittleText);
+    if (shownText->IsPageHidden()) return true;
+    if (shownText->IsReachedBefore(openSheets)) return false;
     const bool ignoresInactive = ProgramWebKitVersion() == WebKitVersion::V616;
     return isReading || std::ranges::any_of(files, [&](const File& file) { return file->request.kind == FileKind::Sheet && !(ignoresInactive && file->request.isInactive); });
 }

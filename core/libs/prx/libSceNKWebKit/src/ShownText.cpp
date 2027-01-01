@@ -5,9 +5,13 @@
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 
 namespace NKWebKit {
 
@@ -21,6 +25,12 @@ constexpr ElementName kElementsWithoutText[] = {
     ElementName::HTML_area, ElementName::HTML_audio, ElementName::HTML_iframe, ElementName::HTML_link, ElementName::HTML_meta,
     ElementName::HTML_meter, ElementName::HTML_noembed, ElementName::HTML_noframes, ElementName::HTML_optgroup, ElementName::HTML_option, ElementName::HTML_param, ElementName::HTML_progress, ElementName::HTML_rp, ElementName::HTML_script, ElementName::HTML_style,
     ElementName::HTML_title, ElementName::HTML_video, ElementName::SVG_desc, ElementName::SVG_script, ElementName::SVG_style, ElementName::SVG_title,
+};
+constexpr ElementName kSheetElements[] = {ElementName::HTML_link, ElementName::HTML_style, ElementName::SVG_style};
+constexpr std::u16string_view kVisibilities[] = {u"visible", u"hidden", u"collapse", u"inherit", u"initial", u"unset", u"revert"};
+constexpr std::u16string_view kDisplays[] = {
+    u"none", u"block", u"inline", u"inline-block", u"flow-root", u"list-item", u"contents", u"flex", u"inline-flex", u"grid", u"inline-grid", u"table", u"inline-table",
+    u"table-row", u"table-cell", u"table-column", u"table-caption", u"table-row-group", u"table-column-group", u"table-header-group", u"table-footer-group", u"inherit", u"initial", u"unset", u"revert",
 };
 constexpr std::u16string_view kInputsWithoutText[] = {u"checkbox", u"color", u"hidden", u"image", u"radio", u"range"};
 constexpr ElementName kPartsOfSvgText[] = {ElementName::SVG_a, ElementName::SVG_textPath, ElementName::SVG_tref, ElementName::SVG_tspan};
@@ -41,31 +51,54 @@ std::size_t LengthOf(std::u16string_view text) {
     return static_cast<std::size_t>(std::ranges::count_if(text, [](char16_t unit) { return !IsSpaceUnit(unit); }));
 }
 
-bool IsInClosedDetails(const Dom::Node& node) {
-    const auto* parent = Dom::ParentElement(node);
-    if (!parent || !Dom::HasElementName(*parent, ElementName::HTML_details) || HasNamed(*parent, u"open")) return false;
-    const auto* child = Dom::FirstChild(*parent);
-    while (child && !Dom::HasElementName(*child, ElementName::HTML_summary)) child = Dom::NextSkippingChildren(*child, parent);
-    return child != &node;
-}
-
-bool IsShownText(const Dom::Node& text) {
-    if (IsInClosedDetails(text)) return false;
-    for (const auto* parent = Dom::ParentElement(text); parent && Dom::NamespaceOf(*parent) == Dom::Namespace::SVG; parent = Dom::ParentElement(*parent)) {
-        const auto name = Dom::ElementNameOf(*parent);
-        if (name == ElementName::SVG_text) return true;
-        if (std::ranges::find(kPartsOfSvgText, name) == std::end(kPartsOfSvgText)) return false;
+std::optional<std::u16string> ValueInStyle(const Element& element, std::u16string_view property, bool (*isValid)(std::u16string_view)) {
+    const auto style = Lowered(ValueOf(element, NodeName::styleAttr));
+    std::optional<std::u16string> value;
+    for (std::u16string_view rest = style; !rest.empty();) {
+        const auto declaration = rest.substr(0, rest.find(u';'));
+        rest.remove_prefix(std::min(rest.size(), declaration.size() + 1));
+        const auto colon = declaration.find(u':');
+        if (colon == std::u16string_view::npos || Trimmed(declaration.substr(0, colon)) != property) continue;
+        const auto text = declaration.substr(colon + 1);
+        const auto found = Trimmed(text.substr(0, text.find(u'!')));
+        if (isValid(found)) value = found;
     }
-    return true;
+    return value;
 }
 
-bool HidesItself(const Element& element) {
-    if (IsInClosedDetails(element)) return true;
-    if (Dom::HasElementName(element, ElementName::HTML_dialog) && ProgramWebKitVersion() != WebKitVersion::V610 && !HasNamed(element, u"open")) return true;
-    if (Dom::NamespaceOf(element) == Dom::Namespace::HTML && HasNamed(element, u"hidden")) return true;
-    auto style = Lowered(ValueOf(element, NodeName::styleAttr));
-    std::erase_if(style, IsSpaceUnit);
-    return style.find(u"display:none") != std::u16string::npos || style.find(u"visibility:hidden") != std::u16string::npos;
+std::optional<double> OpacityOf(std::u16string_view value) {
+    const std::string text(value.begin(), value.end());
+    double number = 1;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    const std::string_view unit(end, text.data() + text.size());
+    return error == std::errc() && (unit.empty() || unit == "%") ? std::optional(number) : std::nullopt;
+}
+
+bool IsTransparent(const Element& element) {
+    const auto value = ValueInStyle(element, u"opacity", [](std::u16string_view text) { return OpacityOf(text).has_value(); });
+    return value && *OpacityOf(*value) <= 0;
+}
+
+bool IsInvisible(const Element& element) {
+    const auto value = ValueInStyle(element, u"visibility", [](std::u16string_view text) { return std::ranges::find(kVisibilities, text) != std::end(kVisibilities); });
+    return value == u"hidden" || value == u"collapse";
+}
+
+std::optional<std::u16string> DisplayOf(const Element& element) {
+    return ValueInStyle(element, u"display", [](std::u16string_view text) { return std::ranges::find(kDisplays, text) != std::end(kDisplays); });
+}
+
+bool IsNotDisplayed(const Element& element, bool isHiddenWithoutStyle) {
+    const auto value = DisplayOf(element);
+    return value ? *value == u"none" : isHiddenWithoutStyle;
+}
+
+bool HasHiddenAttribute(const Element& element) {
+    return Dom::NamespaceOf(element) == Dom::Namespace::HTML && HasNamed(element, u"hidden");
+}
+
+bool IsHiddenRoot(const Element* element) {
+    return element && (IsNotDisplayed(*element, HasHiddenAttribute(*element)) || DisplayOf(*element) == u"contents" || IsInvisible(*element) || IsTransparent(*element));
 }
 
 bool HidesItsChildren(const Element& element) {
@@ -105,12 +138,40 @@ bool IsInHead(const Element& element) {
     return false;
 }
 
-bool HasShownText(const Dom::Document& document, std::span<const Element* const> ends, std::size_t moreThan) {
+bool ShownText::isInClosedDetails(const Dom::Node& node) {
+    const auto* parent = Dom::ParentElement(node);
+    if (!parent || !Dom::HasElementName(*parent, ElementName::HTML_details) || HasNamed(*parent, u"open")) return false;
+    if (std::exchange(details, parent) != parent) {
+        summary = Dom::FirstChild(*parent);
+        for (; summary && !Dom::HasElementName(*summary, ElementName::HTML_summary); ++steps) summary = Dom::NextSkippingChildren(*summary, parent);
+    }
+    return summary != &node;
+}
+
+bool ShownText::isShown(const Dom::Node& text) {
+    if (isInClosedDetails(text)) return false;
+    for (const auto* parent = Dom::ParentElement(text); parent && Dom::NamespaceOf(*parent) == Dom::Namespace::SVG; parent = Dom::ParentElement(*parent)) {
+        const auto name = Dom::ElementNameOf(*parent);
+        if (name == ElementName::SVG_text) return true;
+        if (std::ranges::find(kPartsOfSvgText, name) == std::end(kPartsOfSvgText)) return false;
+    }
+    return true;
+}
+
+bool ShownText::hidesItself(const Element& element) {
+    if (isInClosedDetails(element)) return true;
+    const bool isClosedDialog = Dom::HasElementName(element, ElementName::HTML_dialog) && ProgramWebKitVersion() != WebKitVersion::V610 && !HasNamed(element, u"open");
+    return IsNotDisplayed(element, isClosedDialog || HasHiddenAttribute(element)) || IsInvisible(element);
+}
+
+ShownText::ShownText(const Dom::Document& document, std::size_t moreThan) {
+    const auto* body = Dom::BodyOf(document);
+    isPageHidden = IsHiddenRoot(body ? Dom::ParentElement(*body) : nullptr) || IsHiddenRoot(body);
     std::size_t length = 0;
     const auto* node = Dom::FirstChild(document);
-    while (node && length <= moreThan) {
+    for (; node && length <= moreThan; ++steps) {
         if (Dom::IsText(*node)) {
-            if (IsShownText(*node)) length += LengthOf(Dom::UnitsOf(static_cast<const Dom::CharacterData&>(*node).data));
+            if (isShown(*node)) length += LengthOf(Dom::UnitsOf(static_cast<const Dom::CharacterData&>(*node).data));
             node = Dom::NextInTree(*node, nullptr);
             continue;
         }
@@ -119,15 +180,19 @@ bool HasShownText(const Dom::Document& document, std::span<const Element* const>
             continue;
         }
         const auto& element = static_cast<const Element&>(*node);
-        if (std::ranges::find(ends, &element) != ends.end()) break;
-        const bool isShown = !HidesItself(element);
+        if (std::ranges::find(kSheetElements, Dom::ElementNameOf(element)) != std::end(kSheetElements)) sheetsBefore.insert(&element);
+        const bool isVisible = !hidesItself(element);
         const bool isInput = Dom::HasElementName(element, ElementName::HTML_input), isSelect = Dom::HasElementName(element, ElementName::HTML_select);
-        if (isShown && isInput) length += LengthOf(TextOfInput(element));
-        if (isShown && Dom::HasElementName(element, ElementName::HTML_textarea) && !Dom::FirstChild(element)) length += LengthOf(ValueOf(element, NodeName::placeholderAttr));
-        if (isShown && isSelect) length += LengthOf(TextOfSelect(element));
-        node = isShown && !isSelect && !HidesItsChildren(element) ? Dom::NextInTree(element, nullptr) : Dom::NextSkippingChildren(element, nullptr);
+        if (isVisible && isInput) length += LengthOf(TextOfInput(element));
+        if (isVisible && Dom::HasElementName(element, ElementName::HTML_textarea) && !Dom::FirstChild(element)) length += LengthOf(ValueOf(element, NodeName::placeholderAttr));
+        if (isVisible && isSelect) length += LengthOf(TextOfSelect(element));
+        node = isVisible && !isSelect && !HidesItsChildren(element) ? Dom::NextInTree(element, nullptr) : Dom::NextSkippingChildren(element, nullptr);
     }
-    return length > moreThan;
+    isReached = length > moreThan;
+}
+
+bool ShownText::IsReachedBefore(std::span<const Element* const> sheets) const {
+    return isReached && std::ranges::none_of(sheets, [&](const Element* sheet) { return sheetsBefore.contains(sheet); });
 }
 
 }  // namespace NKWebKit

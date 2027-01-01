@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
+#include "prx/libSceNKWebKit/src/ShownText.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -67,7 +68,7 @@ public:
     void End(const File& file);
     void Close();
     std::size_t HeldBy() const;
-    bool HoldsLayout(const Dom::Document& document, bool isReading) const;
+    bool HoldsLayout(const Dom::Document& document, bool isReading);
     bool HasLoaded(const std::string& address) const;
     bool HasTrackedFile() const;
 
@@ -75,6 +76,7 @@ public:
     std::vector<DocumentFile> namedInHeader;
     std::optional<LoadError> documentError;
     std::vector<std::string> namedDomains;
+    std::optional<ShownText> shownText;
     bool isDocumentRead{};
     bool isReadEarly{};
     bool hasNewStyle{};
