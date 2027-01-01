@@ -73,13 +73,13 @@ void Aliases(const float* surface, const float* other) {
     Require(DirectMemoryAliases_nid_postfix(base + Block, 2 * Block, nullptr, 0) == 1, "an alias query without room does not count");
 }
 
-void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, std::uint32_t drawnSwizzle) {
     const auto depths = reinterpret_cast<std::uintptr_t>(MapView(Allocate(2 * PlaneBytes), 2 * PlaneBytes));
     const auto physical = Allocate(StencilBytes);
     auto* plane = MapView(physical, StencilBytes);
     auto* other = MapView(physical, StencilBytes);
     const auto base = reinterpret_cast<std::uintptr_t>(plane);
-    const Surface first{depths, base, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    const Surface first{depths, base, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, drawnSwizzle};
     const Surface second{depths + PlaneBytes, base, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
     const auto write = [&](const Surface& surface, std::uint32_t reference) {
         const VkStencilOpState replace{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, reference};
@@ -90,6 +90,7 @@ void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
         WriteThrough(device, other, 0, Vertex);
         device.WaitIdle();
     };
+    const auto drawnWith = " (drawn with swizzle " + std::to_string(drawnSwizzle) + ")";
     const auto store = [&] {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(base, StencilBytes));
         device.WaitIdle();
@@ -99,7 +100,7 @@ void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     writeThrough();
     bind(second);
     store();
-    Require(Held(plane, 0, Vertex) == UnitTexels, "a stencil plane another surface took was stored over memory written before through another address: " + std::to_string(Held(plane, 0, Vertex)) + " of " + std::to_string(UnitTexels) + " words are left");
+    Require(Held(plane, 0, Vertex) == UnitTexels, "a stencil plane another surface took was stored over memory written before through another address: " + std::to_string(Held(plane, 0, Vertex)) + " of " + std::to_string(UnitTexels) + " words are left" + drawnWith);
 
     write(second, 3);
     writeThrough();
@@ -107,7 +108,7 @@ void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     bind(second);
     store();
     const auto kept = Held(plane, 0, std::bit_cast<float>(0x05050505u));
-    Require(kept >= StencilWords, "a stencil draw after a write through another address was not stored by the surface that took the plane: " + std::to_string(kept) + " of " + std::to_string(StencilWords) + " words");
+    Require(kept >= StencilWords, "a stencil draw after a write through another address was not stored by the surface that took the plane: " + std::to_string(kept) + " of " + std::to_string(StencilWords) + " words" + drawnWith);
 }
 
 void DepthTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
@@ -174,7 +175,7 @@ int main() {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(mirrored.depth, PlaneBytes));
         store();
         Require(Held(plane, Overwritten, 0.5f) == UnitTexels, "an older depth plane saved through another address kept a newer one from being stored");
-        StencilTakenOver(*device, shaders, swizzle);
+        for (const auto drawnSwizzle : {swizzle, 0u}) StencilTakenOver(*device, shaders, swizzle, drawnSwizzle);
         DepthTakenOver(*device, shaders, swizzle);
         std::cout << "depth plane alias tests passed\n";
         return 0;
