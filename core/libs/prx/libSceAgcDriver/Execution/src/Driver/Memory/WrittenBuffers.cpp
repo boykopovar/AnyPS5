@@ -66,6 +66,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> dispatchWrites(const Shader
     return ranges;
 }
 
+bool overlaps(const SkippedWrites::Ranges& ranges, const SkippedWrites::Range& range) {
+    return std::ranges::any_of(ranges, [&](const auto& entry) { return entry.first < range.second && range.first < entry.second; });
+}
+
 }
 
 template<typename TVisit>
@@ -120,52 +124,59 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchReadRanges(const Sh
     return ranges;
 }
 
-void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame, std::optional<std::uint64_t> cause) {
+void SkippedWrites::expire(std::uint64_t frame) {
+    std::erase_if(writes, [&](const auto& entry) { return entry.second.frame < frame; });
+}
+
+void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame, const std::optional<Missing>& missing) {
     if (ranges.empty()) return;
     std::lock_guard lock(mutex);
-    const auto [found, inserted] = writes.try_emplace(program);
-    auto& skipped = found->second;
-    if (inserted) skipped.order = ++noted;
-    skipped.cause = cause.value_or(program);
-    std::erase_if(skipped.ranges, [&](const auto& entry) { return entry.second < frame; });
-    for (const auto& range : ranges) skipped.ranges[range] = frame;
+    expire(frame);
+    ++noted;
+    for (const auto& range : ranges) {
+        auto& skipped = writes.try_emplace({program, range}, Skipped{noted, frame, std::nullopt, false}).first->second;
+        skipped.frame = frame;
+        skipped.awaited = missing ? std::optional(missing->output) : std::nullopt;
+        skipped.waited = missing && !missing->building;
+    }
     any.store(true, std::memory_order_release);
 }
 
 void SkippedWrites::Forget(std::uint64_t program, const Ranges& written) {
     if (Empty()) return;
     std::lock_guard lock(mutex);
-    const auto found = writes.find(program);
-    if (found == writes.end()) return;
-    std::erase_if(found->second.ranges, [&](const auto& entry) {
-        return std::ranges::any_of(written, [&](const auto& range) { return range.first <= entry.first.first && entry.first.second <= range.second; });
+    std::erase_if(writes, [&](const auto& entry) {
+        const auto& [writer, output] = entry.first;
+        return writer == program && std::ranges::any_of(written, [&](const auto& range) { return range.first <= output.first && output.second <= range.second; });
     });
-    if (found->second.ranges.empty()) writes.erase(found);
     any.store(!writes.empty(), std::memory_order_release);
 }
 
-bool SkippedWrites::holds(std::uint64_t program, const Skipped& skipped, std::uint64_t reader) const {
-    if (program == reader || skipped.cause == reader) return false;
-    if (skipped.cause == program) return true;
-    const auto own = writes.find(reader);
-    if (own == writes.end() || skipped.order < own->second.order) return true;
-    const auto cause = writes.find(skipped.cause);
-    return cause != writes.end() && cause->second.cause == skipped.cause;
+SkippedWrites::Hold SkippedWrites::holds(const Output& output, std::uint64_t reader, const Ranges& written) const {
+    const auto own = [&](const Output& candidate) { return candidate.first == reader && overlaps(written, candidate.second); };
+    if (own(output)) return Hold::None;
+    auto entry = writes.find(output);
+    auto oldest = entry->second.order;
+    for (auto steps = writes.size(); steps != 0; --steps) {
+        if (!entry->second.awaited) return Hold::Building;
+        entry = writes.find(*entry->second.awaited);
+        if (entry == writes.end()) return Hold::Turn;
+        if (own(entry->first)) return oldest < entry->second.order ? Hold::Turn : Hold::None;
+        oldest = std::min(oldest, entry->second.order);
+    }
+    return Hold::Turn;
 }
 
-std::optional<SkippedWrites::Missing> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame) {
+std::optional<SkippedWrites::Missing> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, const Ranges& written, std::uint64_t frame) {
     if (Empty()) return std::nullopt;
     std::lock_guard lock(mutex);
-    for (auto& [program, skipped] : writes) std::erase_if(skipped.ranges, [&](const auto& entry) { return entry.second < frame; });
-    std::erase_if(writes, [](const auto& entry) { return entry.second.ranges.empty(); });
+    expire(frame);
     any.store(!writes.empty(), std::memory_order_release);
-    for (const auto& [program, skipped] : writes) {
-        if (!holds(program, skipped, reader)) continue;
-        for (const auto& [written, noteFrame] : skipped.ranges) {
-            for (const auto& read : reads) {
-                if (read.first < written.second && written.first < read.second) return Missing{program, skipped.cause, noteFrame};
-            }
-        }
+    const bool waited = std::ranges::any_of(writes, [&](const auto& entry) { return entry.second.waited && entry.first.first == reader && overlaps(written, entry.first.second); });
+    for (const auto& [output, skipped] : writes) {
+        if (!overlaps(reads, output.second)) continue;
+        const auto hold = holds(output, reader, written);
+        if (hold == Hold::Building || (hold == Hold::Turn && !waited)) return Missing{output, skipped.frame, hold == Hold::Building};
     }
     return std::nullopt;
 }

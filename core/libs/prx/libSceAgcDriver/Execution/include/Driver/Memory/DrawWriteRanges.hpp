@@ -24,30 +24,36 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
 
 class SkippedWrites {
 public:
-    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    using Range = std::pair<std::uint64_t, std::uint64_t>;
+    using Ranges = std::vector<Range>;
+    using Output = std::pair<std::uint64_t, Range>;
 
     struct Missing {
-        std::uint64_t writer;
-        std::uint64_t cause;
+        Output output;
         std::uint64_t frame;
+        bool building;
     };
 
-    void Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame, std::optional<std::uint64_t> cause = std::nullopt);
+    void Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame, const std::optional<Missing>& missing = std::nullopt);
     void Forget(std::uint64_t program, const Ranges& written);
     bool Empty() const { return !any.load(std::memory_order_acquire); }
-    std::optional<Missing> Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame);
+    std::optional<Missing> Writer(std::uint64_t reader, const Ranges& reads, const Ranges& written, std::uint64_t frame);
 
 private:
     struct Skipped {
         std::uint64_t order;
-        std::uint64_t cause;
-        std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> ranges;
+        std::uint64_t frame;
+        std::optional<Output> awaited;
+        bool waited;
     };
 
-    bool holds(std::uint64_t program, const Skipped& skipped, std::uint64_t reader) const;
+    enum class Hold { None, Turn, Building };
+
+    void expire(std::uint64_t frame);
+    Hold holds(const Output& output, std::uint64_t reader, const Ranges& written) const;
 
     std::mutex mutex;
-    std::map<std::uint64_t, Skipped> writes;
+    std::map<Output, Skipped> writes;
     std::uint64_t noted = 0;
     std::atomic<bool> any{false};
 };
