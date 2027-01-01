@@ -608,10 +608,14 @@ void SrtPointerWordsTrackLiveHighSlice() {
             Require(readable && keyAlt == keyFirst, "the SRT word failed to match identical bytes at a different 4 GiB slice");
 
             AgcDriver::QueueState queue;
+            queue.shader[UserBase - 1u] = 2u << 1u;
             queue.shader[UserBase] = Low(first);
             queue.shader[UserBase + 1u] = (hiWord & ~expectedMask) | altHigh;
             const auto liveAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
-            Require(liveAlias != 0u, "drawRegisterKey dropped the alias for an SRT pointer moved to a different 4 GiB slice");
+            auto* const altWord = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(alt) + RunOffset);
+            *altWord ^= 0x12345678u;
+            const auto mutatedAlias = DriverTestAccess::DrawAliasKey(queue, *learned);
+            Require(liveAlias != 0u && mutatedAlias != 0u && liveAlias != mutatedAlias, "drawRegisterKey did not read content from the live alternate 4 GiB slice");
 #ifdef _WIN32
             VirtualFree(reinterpret_cast<void*>(pageBase), 0, MEM_RELEASE);
 #else
