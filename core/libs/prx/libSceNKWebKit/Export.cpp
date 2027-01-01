@@ -21366,10 +21366,6 @@ int APS5_VABI _ZNK7WebCore8Document29useElevatedUserInterfaceLevelEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Document42shouldBypassMainWorldContentSecurityPolicyEv() {
     NotImplemented_nid_no_patch(__func__);
 }
